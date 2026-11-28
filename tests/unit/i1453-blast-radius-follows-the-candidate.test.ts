@@ -123,6 +123,29 @@ describe("#1453 classifier: with no migrations declared, migration-shaped paths 
   });
 });
 
+describe("#1453 classifier: tests and fixtures are not production", () => {
+  it.each([
+    "tests/unit/database-migration-restore.test.ts", "src/db/migrations.test.ts", "src/__fixtures__/migrations/0001.sql",
+    "tests/fixtures/db/schema.sql", "packages/api/__tests__/migrate.spec.ts",
+  ])("a DROP TABLE added to %s is not IRREVERSIBLE", (path) => {
+    expect(classify([change({ [path]: 'h.cp.db.run("DROP TABLE users");' })]).lane).not.toBe("IRREVERSIBLE");
+  });
+
+  it("deleting a migration test file or a fixture migration is reversible", () => {
+    for (const path of ["tests/unit/database-migration-restore.test.ts", "tests/fixtures/migrations/0001.sql"]) {
+      expect(classify([change({}, { touched: [path], deleted: [path] })]), path).toEqual({ lane: "CONTAINED", items: [] });
+    }
+    const declared = { migrations: [{ repositoryRole: "primary", path: "tests/fixtures/migrations" }] };
+    const fixture = "tests/fixtures/migrations/0001.sql";
+    expect(classify([change({}, { touched: [fixture], deleted: [fixture] })], declared).lane).not.toBe("IRREVERSIBLE");
+  });
+
+  it("the production migration and a real *.sql file stay IRREVERSIBLE", () => {
+    expect(classify([change({ "src/db/migrations.ts": 'raw.exec("DROP TABLE users");' })]).lane).toBe("IRREVERSIBLE");
+    expect(classify([change({ "db/0002.sql": "DROP TABLE users;" })]).lane).toBe("IRREVERSIBLE");
+  });
+});
+
 describe("#1453 classifier: what is not IRREVERSIBLE", () => {
   it("a table rebuild (DROP then RENAME TO or CREATE TABLE the same name) is WIDE", () => {
     const renamed = classify([change({ "db/0003.sql": "CREATE TABLE runs_new (id TEXT);\nDROP TABLE runs;\nALTER TABLE runs_new RENAME TO runs;" })]);

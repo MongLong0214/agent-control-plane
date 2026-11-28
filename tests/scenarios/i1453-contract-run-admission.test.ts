@@ -45,7 +45,7 @@ const verify = base.verificationCommands[0]!;
  * A STANDARD run of a project whose GUARDED profile runs one command more, with its one task's change committed. Its
  * manifest declares `migrations` unless `declared` is false, when it declares no blastRadius at all.
  */
-const drive = async (files: Record<string, string>, options: { declared?: boolean } = {}) => {
+const drive = async (files: Record<string, string>, options: { declared?: boolean; humanGate?: string[] } = {}) => {
   const harness = makeHarness();
   const { projectId, repositoryId, identity } = await registerFixtureProject(harness, "fixture-project", {
     verificationProfiles: { simple: ["verify"], standard: ["verify"], guarded: ["verify", "verify-guarded"] },
@@ -58,7 +58,7 @@ const drive = async (files: Record<string, string>, options: { declared?: boolea
   const created = harness.cp.runs.create({
     projectId,
     executionMode: ExecutionMode.STANDARD,
-    contract: CONTRACT,
+    contract: { ...CONTRACT, humanGate: options.humanGate ?? [] },
     repositories: [{ repositoryId, repositoryRole: "primary", baseBranch: "dev" }],
   });
   if (!created.allowed) throw new Error(created.message);
@@ -94,6 +94,11 @@ const drive = async (files: Record<string, string>, options: { declared?: boolea
     });
   };
   return { harness, runId, submit };
+};
+
+/** The run's pinned TASK_CONTRACT made unreadable: superseded, the one update its immutability trigger admits. */
+const withdrawContract = (h: Harness, runId: string): void => {
+  h.cp.db.run(`UPDATE run_artifacts SET superseded = 1 WHERE run_id = ? AND kind = 'TASK_CONTRACT'`, [runId]);
 };
 
 const frozenCandidate = (h: Harness, runId: string): CandidateSnapshot =>
@@ -186,6 +191,26 @@ describe("#1453 the lane follows the frozen candidate", () => {
       lane: "WIDE", items: [{ kind: "SQL_OUTSIDE_SCHEMA", repositoryRole: "primary", path: "src/store.js", line: 1, name: "users" }],
     });
     expect(harness.cp.runs.require(runId).executionMode).toBe(ExecutionMode.GUARDED);
+  });
+
+  it("a DROP TABLE string in a migration test beside other code is not returned mixed", async () => {
+    const test = "tests/unit/database-migration-restore.test.ts";
+    const { harness, runId, submit } = await drive({ ...PASSING, [test]: 'h.cp.db.run("DROP TABLE users");\n' }, { declared: false });
+    const outcome = await submit(["src/app.js", test]);
+
+    expect(outcome).toMatchObject({ allowed: true, value: { stage: "COMPLETED_REVIEW" } });
+    expect(frozenCandidate(harness, runId).blastRadius?.lane).not.toBe("IRREVERSIBLE");
+  });
+
+  it("an unreadable pinned contract refuses the freeze only for a run created with stated destructive actions", async () => {
+    const ordinary = await drive(PASSING);
+    withdrawContract(ordinary.harness, ordinary.runId);
+    expect(await ordinary.harness.cp.pipeline.freeze(ordinary.runId)).toMatchObject({ allowed: true });
+
+    const gated = await drive(PASSING, { humanGate: ["irreversible production action"] });
+    expect(gated.harness.cp.runs.require(gated.runId).humanGateRequired).toBe(true);
+    withdrawContract(gated.harness, gated.runId);
+    expect(await gated.harness.cp.pipeline.freeze(gated.runId)).toMatchObject({ allowed: false, reasonCode: "CONTRACT_UNVERIFIED" });
   });
 
   it("a CONTAINED candidate carries no lane and keeps its mode", async () => {

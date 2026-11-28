@@ -13,7 +13,9 @@ import type { ExecutionMode } from "../domain/types.ts";
  * - CONTAINED: everything else. A plain file deletion is CONTAINED, because `git revert` restores it.
  *
  * Conservative by default: a role whose manifest declares no `migrations` path has migration-shaped paths read as
- * its migrations (`isMigrationPath`), and paths under a `db`, `database` or `schema` directory as schema paths.
+ * its migrations (`isMigrationPath`), and paths under a `db`, `database` or `schema` directory as schema paths. Tests
+ * and fixtures (`isTestPath`) are not production: no default and no `*.sql` rule reads them as schema, and deleting
+ * one is reversible.
  */
 
 /** Consent is required for destructive operations, independent of the run's mode. */
@@ -142,20 +144,30 @@ const DEFAULT_SCHEMA_DIRECTORIES: ReadonlySet<string> = new Set(["db", "database
 const declaresNoMigrations = (declared: BlastRadiusDeclaration | undefined, repositoryRole: string): boolean =>
   !(declared?.migrations ?? []).some((entry) => entry.repositoryRole === repositoryRole);
 const directoriesOf = (path: string): string[] => path.toLowerCase().split("/").slice(0, -1);
+const TEST_DIRECTORIES: ReadonlySet<string> = new Set(["test", "tests", "__tests__", "fixtures", "__fixtures__"]);
+
+/** A test or fixture: under a `test`, `tests`, `__tests__`, `fixtures` or `__fixtures__` directory, or a `*.test.*` or `*.spec.*` file. */
+export const isTestPath = (path: string): boolean =>
+  directoriesOf(path).some((directory) => TEST_DIRECTORIES.has(directory)) || /\.(?:test|spec)\.[^/]+$/i.test(path);
 
 /**
- * A migration path: under a declared `migrations` prefix of its role, or, for a role that declares none, under a
- * `migrations`, `migration` or `migrate` directory or in a file whose name holds `migration`.
+ * A migration path: under a declared `migrations` prefix of its role, or, for a role that declares none, a path that is
+ * not a test or fixture and lies under a `migrations`, `migration` or `migrate` directory or names `migration`.
  */
 export const isMigrationPath = (declared: BlastRadiusDeclaration | undefined, repositoryRole: string, path: string): boolean =>
   declaresNoMigrations(declared, repositoryRole)
-    ? directoriesOf(path).some((directory) => DEFAULT_MIGRATION_DIRECTORIES.has(directory)) || /migration/i.test(path.slice(path.lastIndexOf("/") + 1))
+    ? !isTestPath(path) &&
+      (directoriesOf(path).some((directory) => DEFAULT_MIGRATION_DIRECTORIES.has(directory)) || /migration/i.test(path.slice(path.lastIndexOf("/") + 1)))
     : declares(declared?.migrations, repositoryRole, path);
 
-/** A schema or migration path: a `*.sql` file, a migration path, or, for a role that declares no migrations, a path under a `db`, `database` or `schema` directory. */
+/**
+ * A schema or migration path: a migration path, or a path that is not a test or fixture and is a `*.sql` file or, for a
+ * role that declares no migrations, lies under a `db`, `database` or `schema` directory.
+ */
 export const isSchemaPath = (declared: BlastRadiusDeclaration | undefined, repositoryRole: string, path: string): boolean =>
-  /\.sql$/i.test(path) || isMigrationPath(declared, repositoryRole, path) ||
-  (declaresNoMigrations(declared, repositoryRole) && directoriesOf(path).some((directory) => DEFAULT_SCHEMA_DIRECTORIES.has(directory)));
+  isMigrationPath(declared, repositoryRole, path) ||
+  (!isTestPath(path) && (/\.sql$/i.test(path) ||
+    (declaresNoMigrations(declared, repositoryRole) && directoriesOf(path).some((directory) => DEFAULT_SCHEMA_DIRECTORIES.has(directory)))));
 
 /** The added blocks of a unified patch (read with `-U0`), numbered by the candidate's file. */
 export const parseAddedBlocks = (patch: string): AddedBlock[] => {
@@ -300,7 +312,8 @@ export const classifyBlastRadius = (input: {
       if (isSchemaPath(declared, repositoryRole, path)) wide.push({ kind: "SCHEMA_CHANGE", repositoryRole, path });
     }
     for (const path of repository.deletedPaths) {
-      if (isMigrationPath(declared, repositoryRole, path)) irreversible.push({ kind: "MIGRATION_DELETED", repositoryRole, path });
+      // Deleting a test or fixture is reversible, even under a declared migrations path: git revert restores it.
+      if (isMigrationPath(declared, repositoryRole, path) && !isTestPath(path)) irreversible.push({ kind: "MIGRATION_DELETED", repositoryRole, path });
     }
   }
   for (const name of input.textItems) irreversible.push({ kind: "TEXT", name });
