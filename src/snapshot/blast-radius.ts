@@ -145,10 +145,23 @@ const declaresNoMigrations = (declared: BlastRadiusDeclaration | undefined, repo
   !(declared?.migrations ?? []).some((entry) => entry.repositoryRole === repositoryRole);
 const directoriesOf = (path: string): string[] => path.toLowerCase().split("/").slice(0, -1);
 const TEST_DIRECTORIES: ReadonlySet<string> = new Set(["test", "tests", "__tests__", "fixtures", "__fixtures__"]);
+const PRODUCTION_DIRECTORIES: ReadonlySet<string> = new Set([
+  "src", "lib", "app", "db", "database", "schema", "migrations", "migration", "migrate",
+]);
 
-/** A test or fixture: under a `test`, `tests`, `__tests__`, `fixtures` or `__fixtures__` directory, or a `*.test.*` or `*.spec.*` file. */
-export const isTestPath = (path: string): boolean =>
-  directoriesOf(path).some((directory) => TEST_DIRECTORIES.has(directory)) || /\.(?:test|spec)\.[^/]+$/i.test(path);
+/**
+ * A test or fixture, which no default reads as schema. Inside a production source tree (`src`, `lib`, `app`, `db`,
+ * `database`, `schema` or a migrations directory, at any depth) a `test`, `tests`, `__tests__`, `fixtures` or
+ * `__fixtures__` directory is production, since production code may load what it holds; outside one it marks a test.
+ * A `*.test.*` or `*.spec.*` file is a test anywhere, except a `*.sql` file inside a production source tree.
+ */
+export const isTestPath = (path: string): boolean => {
+  const directories = directoriesOf(path);
+  const marker = directories.findIndex((directory) => TEST_DIRECTORIES.has(directory));
+  const production = (until: number): boolean => directories.slice(0, until).some((directory) => PRODUCTION_DIRECTORIES.has(directory));
+  if (marker !== -1 && !production(marker)) return true;
+  return /\.(?:test|spec)\.[^/]+$/i.test(path) && !(/\.sql$/i.test(path) && production(directories.length));
+};
 
 /**
  * A migration path: under a declared `migrations` prefix of its role, or, for a role that declares none, a path that is

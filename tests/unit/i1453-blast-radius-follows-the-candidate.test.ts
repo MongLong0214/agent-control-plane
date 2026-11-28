@@ -125,8 +125,8 @@ describe("#1453 classifier: with no migrations declared, migration-shaped paths 
 
 describe("#1453 classifier: tests and fixtures are not production", () => {
   it.each([
-    "tests/unit/database-migration-restore.test.ts", "src/db/migrations.test.ts", "src/__fixtures__/migrations/0001.sql",
-    "tests/fixtures/db/schema.sql", "packages/api/__tests__/migrate.spec.ts",
+    "tests/unit/database-migration-restore.test.ts", "src/db/migrations.test.ts", "tests/fixtures/db/schema.sql",
+    "packages/api/__tests__/migrate.spec.ts", "test/fixtures/migrations/0001.sql",
   ])("a DROP TABLE added to %s is not IRREVERSIBLE", (path) => {
     expect(classify([change({ [path]: 'h.cp.db.run("DROP TABLE users");' })]).lane).not.toBe("IRREVERSIBLE");
   });
@@ -138,6 +138,13 @@ describe("#1453 classifier: tests and fixtures are not production", () => {
     const declared = { migrations: [{ repositoryRole: "primary", path: "tests/fixtures/migrations" }] };
     const fixture = "tests/fixtures/migrations/0001.sql";
     expect(classify([change({}, { touched: [fixture], deleted: [fixture] })], declared).lane).not.toBe("IRREVERSIBLE");
+  });
+
+  it.each([
+    "src/__fixtures__/x.sql", "src/db/fixtures/seed.sql", "packages/api/src/__fixtures__/migrations/0001.sql", "db/tests/seed.sql",
+    "src/db/seed.test.sql",
+  ])("under a production source tree %s is judged as production: a DROP TABLE there is IRREVERSIBLE", (path) => {
+    expect(classify([change({ [path]: "DROP TABLE users;" })]).lane).toBe("IRREVERSIBLE");
   });
 
   it("the production migration and a real *.sql file stay IRREVERSIBLE", () => {
