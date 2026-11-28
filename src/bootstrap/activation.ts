@@ -9,7 +9,7 @@ import { type ProjectManifest, manifestDigest } from "../contracts/manifest.ts";
 import type { AuditLog } from "../db/audit.ts";
 import type { ArtifactStore } from "../db/artifacts.ts";
 import { ArtifactKind, Role, RunKind, RunState, roleKeyFor } from "../domain/types.ts";
-import { missingHandoffFields, type CtoLifecycle, type HandoffPackage } from "../cto/cto-lifecycle.ts";
+import { PRIMARY_CTO_UNDELIVERABLE_REPLACED, missingHandoffFields, type CtoLifecycle, type HandoffPackage } from "../cto/cto-lifecycle.ts";
 import type { Db } from "../db/database.ts";
 import { MessageKind } from "../outbox/envelope.ts";
 import type { Outbox } from "../outbox/outbox.ts";
@@ -785,7 +785,8 @@ export class BootstrapActivation {
     }
     // Review of run_7717 (F3) — the handoff was opened to, and is acknowledged only by, one session. The
     // CONFIRM completes only while that session is the project's PRIMARY_CTO: a replacement bound since
-    // has received and acknowledged nothing.
+    // has received and acknowledged nothing. The only redelivery is the reissue that finishes a
+    // replacement an older build recorded (#246 C4), which reissues the handoff, and so this artifact, to it.
     if (primary !== null && primary.sessionId !== handoffArtifact.content.toSessionId) {
       return deny(
         ReasonCode.HANDOFF_ACK_REQUIRED,
@@ -962,9 +963,11 @@ export class BootstrapActivation {
     // persisted before they were delivered) is reissued: a fresh PENDING handoff, to the current
     // PRIMARY_CTO, of the same package with the observed facts, for a new ACK. Only that differs; the
     // earlier handoff row and artifact are kept as they are, and its ACK, if any, is evidence of nothing.
+    // #246 C4 — so is one whose recipient an older build replaced as undeliverable (`reissuedToReplacement`).
     // #1302 — and one whose adopted recipient a proven same-conversation restart succeeded (`reissuedToTakeoverSuccessor`).
     const reissues = recorded !== null &&
       (this.reissuable(projectId, recorded.content, handoff) ||
+        this.reissuedToReplacement(projectId, recorded.content, toSessionId, handoff) ||
         this.reissuedToTakeoverSuccessor(runId, projectId, recorded.content, toSessionId, handoff) ||
         this.reissuesUnreadablePackage(projectId, recorded.content, toSessionId, handoff));
     if (recorded && !reissues) {
@@ -1114,6 +1117,40 @@ export class BootstrapActivation {
     if (!chain || !run || chain.adoption.projectId !== projectId || chain.adoption.sessionId !== toSessionId) return false;
     if (!this.#adoptions.pinHolds(run, chain.adoption).allowed) return false;
     return chain.through.slice(0, -1).includes(recorded.toSessionId);
+  }
+
+  /**
+   * #246 C4 — whether a recorded BOOTSTRAP handoff is reissued to `toSessionId` because an older build
+   * replaced its recipient as undeliverable: that build recorded the replacement in its switch
+   * transaction and issued the new handoff only afterwards, so a crash between them stored the
+   * replacement with no handoff to its holder. It was never acknowledged (PENDING), the recorded
+   * replacement names it, its recipient and `toSessionId`, and `handoff` differs from it in nothing but
+   * the observed facts. The earlier row and artifact are kept; its ACK is never reused. Nothing writes
+   * the replacement any more (#1461); this reader of the rows that exist is kept rather than deleted
+   * with the writer, since without it such a run is refused BOOTSTRAP_CONTRACT_DRIFT on every retry
+   * and its current holder never receives the handoff.
+   */
+  private reissuedToReplacement(
+    projectId: string,
+    recorded: { handoffId: string; projectId: string; toSessionId: string; handoff: HandoffPackage },
+    toSessionId: string,
+    handoff: HandoffPackage,
+  ): boolean {
+    if (recorded.projectId !== projectId || recorded.toSessionId === toSessionId) return false;
+    const row = this.db.get<{ status: string; to_session_id: string }>(
+      `SELECT status, to_session_id FROM handoffs WHERE handoff_id = ? AND kind = 'BOOTSTRAP' AND project_id = ?`,
+      [recorded.handoffId, projectId],
+    );
+    if (row?.status !== "PENDING" || row.to_session_id !== recorded.toSessionId) return false;
+    const replaced = this.db.get<{ held: number }>(
+      `SELECT 1 AS held FROM audit_events
+        WHERE kind = ? AND project_id = ? AND session_id = ?
+          AND json_extract(evidence_json, '$.handoffId') = ? AND json_extract(evidence_json, '$.fromSession') = ?
+        LIMIT 1`,
+      [PRIMARY_CTO_UNDELIVERABLE_REPLACED, projectId, toSessionId, recorded.handoffId, recorded.toSessionId],
+    );
+    const factless = (pkg: Partial<HandoffPackage>) => digestOf({ ...pkg, repositoryFacts: [] });
+    return replaced !== undefined && factless(recorded.handoff) === factless(handoff);
   }
 
   /** The ack, as recorded by the incoming session itself. */

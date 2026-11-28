@@ -4,6 +4,7 @@ import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { bootstrapActivationHandoff } from "../../src/bootstrap/bootstrap-plan.ts";
 import type { ProjectManifest } from "../../src/contracts/manifest.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
+import type { UndeliverablePrimaryCto } from "../../src/cto/cto-lifecycle.ts";
 import { startLocalMcpListeners, wakeRoleHolder } from "../../src/daemon/agentcpd.ts";
 import { Role, type RoleBinding, RunState, SessionLifecycle } from "../../src/domain/types.ts";
 import { MessageKind } from "../../src/outbox/envelope.ts";
@@ -26,6 +27,9 @@ afterEach(() => vi.restoreAllMocks());
  *   completes;
  * - the live run_7717 shape (an interactive binding with no Buzz identity, its handoff PENDING, its
  *   HANDOFF_PACKAGE REJECTED undeliverable) keeps its holder on retry: no switch, no reissue, no GitHub call;
+ * - a replacement an older build recorded in its switch transaction, before activation issued the new
+ *   handoff, is finished by the retry: the handoff is reissued to the current holder, no one is replaced
+ *   again and the previous recipient's ACK is never reused;
  * - a healthy interactive binding with a Buzz identity is reused, not replaced.
  *
  * The run, its review, the owner's approval and GitHub are the runner fixture's; the CTO socket and the
@@ -241,6 +245,57 @@ describe("#1461, live run_7717: a retried activation never replaces its bound PR
       expect(w.audits("HANDOFF_SUBMITTED")).toHaveLength(1);
       expect(w.handoff(stale)).toEqual({ status: "PENDING", to_session_id: holder.sessionId });
       expect(w.message(stale)).toMatchObject({ status: "REJECTED", attempts: 1 });
+      expect(w.github()).toEqual(github);
+    });
+  });
+
+  it("a replacement an older build recorded without its new handoff: the retry issues it to the current holder, replaces no one again and reuses no ACK", async () => {
+    await withWorld("da-stored-replacement", async (w) => {
+      const { cp } = w;
+      const { handoffId: stale, holder } = await liveShape(w);
+      const github = w.github();
+      // The older build's switch transaction: it revoked the holder, bound a driven session and recorded
+      // the replacement; that build stopped before activation issued the new handoff.
+      const replacing: UndeliverablePrimaryCto = {
+        binding: holder,
+        reason: `bootstrap activation ${w.runId}: handoff ${stale} was rejected undeliverable to an interactive PRIMARY_CTO with no Buzz identity`,
+        stillUndeliverable: () => true,
+        evidence: { handoffId: stale, messageId: w.message(stale)!.message_id, failureClass: "contract" },
+      };
+      const switched = await cp.cto.ensureDrivenPrimaryCto(w.projectId, w.runId, replacing);
+      expect(switched.allowed, JSON.stringify(switched)).toBe(true);
+      const current = w.primary();
+      expect(current.sessionId).not.toBe(holder.sessionId);
+      expect(w.audits("PRIMARY_CTO_UNDELIVERABLE_REPLACED")).toHaveLength(1);
+      expect(w.audits("HANDOFF_SUBMITTED")).toHaveLength(1);
+
+      const retried = await w.activate();
+      expect(retried, JSON.stringify(retried)).toMatchObject({
+        allowed: false,
+        reasonCode: ReasonCode.BOOTSTRAP_ACTIVATION_INCOMPLETE,
+        evidence: { incomplete: ["handoffAck"] },
+      });
+      const reissued = retried.evidence["pendingHandoffId"] as string;
+      expect(reissued).not.toBe(stale);
+      // The current recipient receives the handoff, in band.
+      expect(w.handoff(reissued)).toEqual({ status: "PENDING", to_session_id: current.sessionId });
+      expect(w.message(reissued)).toMatchObject({ status: "PENDING", target_session_id: current.sessionId, binding_generation: current.bindingGeneration });
+      expect(w.audits("HANDOFF_SUBMITTED").map((row) => row.evidence["reissuedFrom"] ?? null)).toEqual([null, stale]);
+      // The existing CTO is not replaced again.
+      expect(w.primary()).toMatchObject({ assignmentId: current.assignmentId, sessionId: current.sessionId, bindingGeneration: current.bindingGeneration });
+      expect(w.audits("PRIMARY_CTO_UNDELIVERABLE_REPLACED")).toHaveLength(1);
+      expect(w.audits(DRIVEN_PRIMARY_CTO_SPAWN_RECORD)).toHaveLength(1);
+      // The previous recipient's ACK is not reused: it cannot ACK the old package, and nothing completes on it.
+      expect(cp.bootstrap.acknowledgeActivationHandoff(stale, holder.sessionId)).toMatchObject({ allowed: false, reasonCode: ReasonCode.HANDOFF_ACK_REQUIRED });
+      expect(w.handoff(stale)?.status).toBe("PENDING");
+      expect(await w.confirm()).toMatchObject({ allowed: false, reasonCode: ReasonCode.BOOTSTRAP_ACTIVATION_INCOMPLETE });
+
+      expect(await acknowledgeBootstrapHandoff(w.prepared.harness, reissued, current.sessionId)).toMatchObject({ allowed: true });
+      expect(await w.activate()).toMatchObject({
+        allowed: true,
+        value: { primaryCtoBinding: { sessionId: current.sessionId }, handoffAck: { handoffId: reissued } },
+      });
+      expect(await w.confirm()).toMatchObject({ allowed: true, value: { state: RunState.COMPLETED } });
       expect(w.github()).toEqual(github);
     });
   });

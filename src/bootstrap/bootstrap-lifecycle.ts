@@ -243,6 +243,7 @@ export const BOOTSTRAP_POST_CONFIRM_LIFECYCLE: readonly BootstrapLifecycleItem[]
         symbol: "activate",
         enforces: ['"awaiting resident canonical claim"', "this.cto.ensureDrivenPrimaryCto(projectId, input.runId)", "this.openActivationHandoff("],
       },
+      { file: ACTIVATION, symbol: "reissuedToReplacement", enforces: ["PRIMARY_CTO_UNDELIVERABLE_REPLACED", 'row?.status !== "PENDING"'] },
       { file: ACTIVATION, symbol: "acknowledgeActivationHandoffInTx", enforces: ["row.to_session_id !== ackBySessionId", "ack must come from the incoming session"] },
     ],
   },
