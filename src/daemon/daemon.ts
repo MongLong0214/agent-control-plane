@@ -3152,15 +3152,19 @@ export class Daemon {
       const tuple = { runId, roleKey: owner.roleKey, bindingGeneration: owner.bindingGeneration, ...state };
       // Keyed on (run, task, task state, worker generation): a renewed owner generation finds the same marker.
       // #1516 — a replacement worker does not: the marker its predecessor's staffing spent is not its own.
+      // A marker written before markers named the worker generation is the worker's that was newest when it
+      // was written: it stands for the current worker when written at or after that worker was bound. Matched
+      // by when it was written rather than for any worker, which would hide a replacement's one wake again.
       const marked = (kind: string): boolean =>
         Boolean(this.cp.db.get<{ n: number }>(
           `SELECT 1 AS n FROM audit_events
             WHERE kind = ? AND run_id = ?
               AND json_extract(evidence_json, '$.taskId') = ?
               AND json_extract(evidence_json, '$.taskState') = ?
-              AND json_extract(evidence_json, '$.workerBindingGeneration') IS ?
+              AND (json_extract(evidence_json, '$.workerBindingGeneration') IS ?
+                OR (json_extract(evidence_json, '$.workerBindingGeneration') IS NULL AND at >= ?))
             LIMIT 1`,
-          [kind, runId, tuple.taskId, tuple.taskState, tuple.workerBindingGeneration],
+          [kind, runId, tuple.taskId, tuple.taskState, tuple.workerBindingGeneration, tuple.workerBoundAt],
         ));
       // An UNSTAFFED tuple has no worker and records none, as before.
       const worker = tuple.workerBindingGeneration === null ? {} : { workerBindingGeneration: tuple.workerBindingGeneration };
@@ -3281,7 +3285,9 @@ export class Daemon {
   #standardWorkContinuation(
     runId: string,
     owner: { roleKey: string; sessionId: string; sessionIncarnation: string; bindingGeneration: number },
-  ): { taskId: string; taskState: string; workerBindingGeneration: number | null; messageId: string } | null {
+  ): {
+    taskId: string; taskState: string; workerBindingGeneration: number | null; workerBoundAt: string | null; messageId: string;
+  } | null {
     const run = this.cp.runs.get(runId);
     if (!run || run.state !== RunState.ACTIVE || run.kind !== RunKind.STANDARD_WORK || !run.projectId) return null;
     if (run.continuityHoldRoleKey) return null;
@@ -3301,7 +3307,7 @@ export class Daemon {
     if (executing) return null;
     const ready = tasks.filter((task) => task.state === TaskState.READY);
     if (ready.length === 0) return null;
-    const states: Array<{ taskState: string; workerBindingGeneration: number | null }> = [];
+    const states: Array<{ taskState: string; workerBindingGeneration: number | null; workerBoundAt: string | null }> = [];
     for (const task of ready) {
       const executed = this.cp.db.get<{ n: number }>(
         `SELECT 1 AS n FROM task_executions WHERE task_id = ? LIMIT 1`,
@@ -3316,6 +3322,7 @@ export class Daemon {
         taskState: worker === null ? STANDARD_CONTINUATION_STATE.UNSTAFFED
           : worker.retired !== null ? STANDARD_CONTINUATION_STATE.RETIRED : STANDARD_CONTINUATION_STATE.STAFFED,
         workerBindingGeneration: worker?.binding.bindingGeneration ?? null,
+        workerBoundAt: worker?.binding.createdAt ?? null,
       });
     }
     if (!this.#pinnedOwnerExact(run, owner, Role.PRIMARY_CTO)) return null;
