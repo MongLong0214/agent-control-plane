@@ -2008,15 +2008,16 @@ export class Daemon {
           : null;
         // Quota/coverage readings are advisory. A live holder keeps its role and gets the
         // next attempt; only loss of the session drives replacement or recovery.
-        // #1445 (R1) — a canonical PRIMARY_CTO is one conversation that is never revoked on a quota
-        // reading: unless its recorded process is proven DEAD it stays covered, even where its start
-        // token cannot be pinned. Nothing restores it after a revocation, so only a lost runtime may cause one.
+        // #1445 (R1) — a canonical PRIMARY_CTO is one conversation, and nothing restores it after a
+        // revocation, so only its own process proven DEAD (#1448's probe) loses it the role here. A quota
+        // reading never does, and neither does the provider's runtime probe (UNAVAILABLE): that runs the
+        // provider's binary and says nothing about this process. An unpinnable start token is not DEAD.
+        const canonical = required.role === Role.PRIMARY_CTO &&
+          isAdoptedCanonicalRuntime(this.cp.db, current.sessionId, current.assignmentId);
         const currentStillCovered = session?.lifecycle === SessionLifecycle.READY &&
-          currentCapacity?.runtimeHealth !== "UNAVAILABLE" &&
+          (canonical || currentCapacity?.runtimeHealth !== "UNAVAILABLE") &&
           (currentCapacity?.runtimeHealth === "HEALTHY" || session.osPid === null || this.incumbentIsLive(session) ||
-            (required.role === Role.PRIMARY_CTO &&
-              isAdoptedCanonicalRuntime(this.cp.db, current.sessionId, current.assignmentId) &&
-              probeSessionLiveness(session.osPid, session.osProcessStartedAt) !== "DEAD"));
+            (canonical && probeSessionLiveness(session.osPid, session.osProcessStartedAt) !== "DEAD"));
         // A new plan may prefer a recovered provider over an already healthy fallback.
         // That is restoration, not failure, and §15.8 keeps the acting owner in place
         // until the explicit non-preemptive restore path can safely move it.

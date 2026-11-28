@@ -6,8 +6,10 @@ import { ControlPlane } from "../../src/app/control-plane.ts";
 import { ManualClock } from "../../src/core/clock.ts";
 import { digestOf, sha256 } from "../../src/core/digest.ts";
 import { allow } from "../../src/core/errors.ts";
+import { readProcessStartToken } from "../../src/core/process-argv.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
 import { Daemon } from "../../src/daemon/daemon.ts";
+import { DEAD_CANONICAL_BINDING_RECOVERY_REASON_PREFIX } from "../../src/daemon/dead-binding-recovery.ts";
 import { ExecutionMode, Role, RunState, SessionLifecycle, roleKeyFor } from "../../src/domain/types.ts";
 import { SELF_CLAIM_EXECUTOR_KIND, SELF_CLAIM_PROTOCOL } from "../../src/registry/canonical-self-claim.ts";
 import type { CapacityReading } from "../../src/runtime/provider.ts";
@@ -40,7 +42,20 @@ const exhaustedOnDegradedRuntime = (clock: ManualClock): CapacityReading => ({
   buckets: [{ id: "weekly-all-models", remainingPercent: 0, resetAt: null, capabilities: ["ceo", "cto", "blind-review", "worker"] }],
 });
 
-const plane = () => {
+/**
+ * What `observeCapacity` records when the provider's `probeRuntime()` throws: the quota is fine and the
+ * runtime is UNAVAILABLE. That probe runs the provider's binary; it says nothing about the CTO's process.
+ */
+const probeFailed = (clock: ManualClock): CapacityReading => ({
+  provider: "claude",
+  sensorHealth: "HEALTHY",
+  runtimeHealth: "UNAVAILABLE",
+  observedAt: clock.nowIso(),
+  source: "claude-usage",
+  buckets: [{ id: "weekly-all-models", remainingPercent: 90, resetAt: null, capabilities: ["ceo", "cto", "blind-review", "worker"] }],
+});
+
+const plane = (holder: { pid: number; startedAt: string } = { pid: CLAUDE_PID, startedAt: "darwin-tv:1790000100.000001" }) => {
   const root = tempDir("acp-never-revoked-");
   const clock = new ManualClock("2026-11-28T09:00:00.000Z");
   const claude = new TestProductionAdapter(clock, "claude");
@@ -64,7 +79,7 @@ const plane = () => {
     authorization: cp.manifestAuthorizationForTests(manifest) });
   if (!registered.allowed) throw new Error(registered.message);
 
-  const session = cp.sessions.create({ provider: "claude", model: "claude-cli", osPid: CLAUDE_PID, osStartedAt: "darwin-tv:1790000100.000001" });
+  const session = cp.sessions.create({ provider: "claude", model: "claude-cli", osPid: holder.pid, osStartedAt: holder.startedAt });
   expect(cp.sessions.transition(session.sessionId, SessionLifecycle.READY).allowed).toBe(true);
   const claimed = { executorKind: SELF_CLAIM_EXECUTOR_KIND, targetLocator: CONVERSATION, targetLocatorDigest: sha256(CONVERSATION) };
   const bound = cp.bindings.bind({
@@ -89,7 +104,7 @@ const plane = () => {
   if (!active.allowed) throw new Error(active.message);
 
   claude.setCapacity(exhaustedOnDegradedRuntime(clock));
-  return { cp, binding: bound.value, runId: created.value.runId, daemon: new Daemon(cp, { stateDir: join(root, "daemon") }) };
+  return { cp, claude, clock, binding: bound.value, runId: created.value.runId, daemon: new Daemon(cp, { stateDir: join(root, "daemon") }) };
 };
 
 /** The claude process answers `kill(pid, 0)`; its start token is not readable, so nothing can pin it. */
@@ -114,13 +129,47 @@ describe("#1445: a canonical CTO is never revoked for capacity", () => {
     expect(f.cp.audit.byKind("BINDING_REVOKED").filter((row) => row.roleKey !== null)).toEqual([]);
   });
 
-  it("still pauses and revokes it once its process is dead", async () => {
+  it("keeps a live CTO bound when the provider's runtime probe fails once", async () => {
+    // This test process stands in for the CTO's claude: alive, with its real start token recorded.
+    const f = plane({ pid: process.pid, startedAt: readProcessStartToken(process.pid)! });
+    vi.spyOn(f.claude, "probeRuntime").mockRejectedValue(new Error("claude --version did not answer"));
+    f.claude.setCapacity(probeFailed(f.clock));
+
+    const report = await f.daemon.reconcileContinuity("the provider's runtime probe failed");
+
+    expect(f.cp.bindings.active(CTO)).toEqual(f.binding);
+    expect(f.cp.runs.require(f.runId).state).toBe(RunState.ACTIVE);
+    expect(report?.pausedRuns).toEqual([]);
+  });
+
+  it("keeps it bound when its process cannot be confirmed either way, the provider's probe failed as well", async () => {
+    // `kill(pid, 0)` answers and no start token is readable: the liveness probe says UNKNOWN, not DEAD.
     const f = plane();
+    processAnswers();
+    vi.spyOn(f.claude, "probeRuntime").mockRejectedValue(new Error("claude --version did not answer"));
+    f.claude.setCapacity(probeFailed(f.clock));
 
-    const report = await f.daemon.reconcileContinuity("the canonical CTO's claude process died");
+    await f.daemon.reconcile();
+    const report = await f.daemon.reconcileContinuity("nothing about the CTO's process is confirmed");
 
+    expect(f.cp.sessions.require(f.binding.sessionId).lifecycle).toBe(SessionLifecycle.READY);
+    expect(f.cp.bindings.active(CTO)).toEqual(f.binding);
+    expect(f.cp.runs.require(f.runId).state).toBe(RunState.ACTIVE);
+    expect(report?.pausedRuns).toEqual([]);
+  });
+
+  it("revokes it once the #1448 liveness sweep confirms its process is dead", async () => {
+    // Nothing answers on its pid: the sweep's probe says DEAD and settles the session, then continuity revokes.
+    const f = plane();
+    f.claude.setCapacity(probeFailed(f.clock));
+
+    await f.daemon.reconcile();
+    await f.daemon.reconcileContinuity("the canonical CTO's claude process died");
+
+    expect(f.cp.sessions.require(f.binding.sessionId).lifecycle).toBe(SessionLifecycle.ERROR);
     expect(f.cp.bindings.active(CTO)).toBeNull();
-    expect(f.cp.runs.require(f.runId).state).not.toBe(RunState.ACTIVE);
-    expect(report?.pausedRuns).toEqual([{ runId: f.runId, roleKey: CTO, reasonCode: ReasonCode.COVERAGE_INCOMPLETE }]);
+    // Released as proven gone, never for capacity, whatever the quota and the provider's probe read.
+    const revoked = f.cp.db.get<{ revoked_reason: string }>(`SELECT revoked_reason FROM assignments WHERE assignment_id = ?`, [f.binding.assignmentId]);
+    expect(revoked?.revoked_reason.startsWith(DEAD_CANONICAL_BINDING_RECOVERY_REASON_PREFIX), revoked?.revoked_reason).toBe(true);
   });
 });
