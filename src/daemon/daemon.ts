@@ -3153,8 +3153,17 @@ export class Daemon {
       // Keyed on (run, task, task state, worker generation): a renewed owner generation finds the same marker.
       // #1516 — a replacement worker does not: the marker its predecessor's staffing spent is not its own.
       // A marker written before markers named the worker generation is the worker's that was newest when it
-      // was written: it stands for the current worker when written at or after that worker was bound. Matched
-      // by when it was written rather than for any worker, which would hide a replacement's one wake again.
+      // was written. Its event id orders it against the audit row, written in the bind's own transaction, that
+      // gave the current worker its generation: after that row it is this worker's, before it a predecessor's.
+      // Ordered by event id rather than by `at`, which two rows can share; and rather than counted for any
+      // worker, which would hide a replacement's one wake again. With no such row the order is unknown and
+      // the marker counts as spent: the pass records the blocker the CEO is told of, never a second wake.
+      const boundEventId = tuple.workerBindingGeneration === null ? null : this.cp.db.get<{ id: number | null }>(
+        `SELECT MIN(event_id) AS id FROM audit_events
+          WHERE kind IN ('BINDING_CREATED', 'BINDING_SWITCHED') AND role_key = ?
+            AND COALESCE(json_extract(evidence_json, '$.generation'), json_extract(evidence_json, '$.toGeneration')) = ?`,
+        [roleKeyFor(Role.WORKER, { taskId: tuple.taskId }), tuple.workerBindingGeneration],
+      )?.id ?? null;
       const marked = (kind: string): boolean =>
         Boolean(this.cp.db.get<{ n: number }>(
           `SELECT 1 AS n FROM audit_events
@@ -3162,9 +3171,9 @@ export class Daemon {
               AND json_extract(evidence_json, '$.taskId') = ?
               AND json_extract(evidence_json, '$.taskState') = ?
               AND (json_extract(evidence_json, '$.workerBindingGeneration') IS ?
-                OR (json_extract(evidence_json, '$.workerBindingGeneration') IS NULL AND at >= ?))
+                OR (json_extract(evidence_json, '$.workerBindingGeneration') IS NULL AND (? IS NULL OR event_id > ?)))
             LIMIT 1`,
-          [kind, runId, tuple.taskId, tuple.taskState, tuple.workerBindingGeneration, tuple.workerBoundAt],
+          [kind, runId, tuple.taskId, tuple.taskState, tuple.workerBindingGeneration, boundEventId, boundEventId],
         ));
       // An UNSTAFFED tuple has no worker and records none, as before.
       const worker = tuple.workerBindingGeneration === null ? {} : { workerBindingGeneration: tuple.workerBindingGeneration };
@@ -3285,9 +3294,7 @@ export class Daemon {
   #standardWorkContinuation(
     runId: string,
     owner: { roleKey: string; sessionId: string; sessionIncarnation: string; bindingGeneration: number },
-  ): {
-    taskId: string; taskState: string; workerBindingGeneration: number | null; workerBoundAt: string | null; messageId: string;
-  } | null {
+  ): { taskId: string; taskState: string; workerBindingGeneration: number | null; messageId: string } | null {
     const run = this.cp.runs.get(runId);
     if (!run || run.state !== RunState.ACTIVE || run.kind !== RunKind.STANDARD_WORK || !run.projectId) return null;
     if (run.continuityHoldRoleKey) return null;
@@ -3307,7 +3314,7 @@ export class Daemon {
     if (executing) return null;
     const ready = tasks.filter((task) => task.state === TaskState.READY);
     if (ready.length === 0) return null;
-    const states: Array<{ taskState: string; workerBindingGeneration: number | null; workerBoundAt: string | null }> = [];
+    const states: Array<{ taskState: string; workerBindingGeneration: number | null }> = [];
     for (const task of ready) {
       const executed = this.cp.db.get<{ n: number }>(
         `SELECT 1 AS n FROM task_executions WHERE task_id = ? LIMIT 1`,
@@ -3322,7 +3329,6 @@ export class Daemon {
         taskState: worker === null ? STANDARD_CONTINUATION_STATE.UNSTAFFED
           : worker.retired !== null ? STANDARD_CONTINUATION_STATE.RETIRED : STANDARD_CONTINUATION_STATE.STAFFED,
         workerBindingGeneration: worker?.binding.bindingGeneration ?? null,
-        workerBoundAt: worker?.binding.createdAt ?? null,
       });
     }
     if (!this.#pinnedOwnerExact(run, owner, Role.PRIMARY_CTO)) return null;
