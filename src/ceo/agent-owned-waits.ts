@@ -23,6 +23,7 @@ import {
   runProgressedPast,
   runStateEntry,
 } from "./ceo-incident-notices.ts";
+import { notifyRunFailed } from "./failed-run-notice.ts";
 import type { ProductionGate } from "./production-gate.ts";
 
 /**
@@ -159,7 +160,7 @@ export interface AgentOwnedWaitsPorts {
   bindings: BindingRegistry;
   outbox: Outbox;
   artifacts: ArtifactStore;
-  gate: Pick<ProductionGate, "openEscalationOf" | "humanGateStatus">;
+  gate: Pick<ProductionGate, "openEscalationOf" | "humanGateStatus" | "notify">;
 }
 
 const evidenceOf = (json: string | null | undefined): Record<string, unknown> | null => {
@@ -750,9 +751,15 @@ export class AgentOwnedWaits {
       const recovery = step === AgentWaitStep.REASSIGN && wait.kind === AgentWaitKind.CONTINUITY_HOLD;
       if (step === AgentWaitStep.FAIL) {
         // The run's own edge clears the hold in the same statement (`runs_continuity_hold_only_while_blocked`).
-        const failed = this.ports.runs.transition(wait.runId, RunState.FAILED, `${wait.owner} was not covered by the end of its continuity hold's deadlines`,
-          { wait: wait.kind, episode: wait.episode, heldRole: wait.owner, steps: LADDER });
+        const failure = { wait: wait.kind, episode: wait.episode, heldRole: wait.owner, steps: LADDER };
+        const failed = this.ports.runs.transition(wait.runId, RunState.FAILED, `${wait.owner} was not covered by the end of its continuity hold's deadlines`, failure);
         if (!failed.allowed) return failed as unknown as Decision<string | null>;
+        // Told with the run's end, as any FAILED run's CEO is: at once, or kept owed for the finalizer's sweep.
+        notifyRunFailed({ db: this.ports.db, audit: this.ports.audit, ceo: this.ports.gate }, wait.runId, {
+          ...failure, owner: "CEO", blocker: wait.blocker,
+          action: "the run ended FAILED; start a new run once the role is covered if the change is still wanted",
+          whyItMatters: "continuity held the run through its whole deadline ladder and nothing covered the role",
+        });
       } else if (step === AgentWaitStep.CEO_ESCALATION) {
         // The wait's CRITICAL_SYSTEM_FAILURE is its run's RUN_STALLED incident: one notice per unchanged run,
         // whichever detector told the CEO first, delivered and deduplicated in `ceo-incident-notices.ts`.

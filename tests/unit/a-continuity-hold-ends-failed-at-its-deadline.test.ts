@@ -1,7 +1,8 @@
 import { afterAll, describe, expect, it, vi } from "vitest";
 
 import { AGENT_WAIT_DEADLINE, AgentOwnedWaits, DEFAULT_AGENT_WAIT_DEADLINES } from "../../src/ceo/agent-owned-waits.ts";
-import { ExecutionMode, RunState } from "../../src/domain/types.ts";
+import { ExecutionMode, Role, RunState, roleKeyFor } from "../../src/domain/types.ts";
+import { MessageKind } from "../../src/outbox/envelope.ts";
 import { cleanupTempDirs } from "../helpers/fixtures.ts";
 import { type Harness, bindCeo, makeHarness, registerFixtureProject } from "../helpers/harness.ts";
 
@@ -80,6 +81,40 @@ describe("#1447 a continuity hold ends FAILED at its deadline", () => {
     // A FAILED run is no wait: nothing more is taken.
     harness.clock.advance(10 * HOUR);
     expect(await waits.sweep(recover)).toEqual({ taken: [], deferred: [] });
+  });
+
+  it("the CEO is told of the FAIL once, as any FAILED run's CEO is, or the notice is kept owed when no CEO is bound", async () => {
+    const harness = makeHarness();
+    const run = await heldRun(harness);
+    const waits = waitsOf(harness);
+    const failedNotices = () => harness.cp.outbox.listByRun(run.runId)
+      .filter((message) => message.kind === MessageKind.CEO_NOTIFICATION && (message.payload as Record<string, unknown>)["wait"] === "CONTINUITY_HOLD");
+    for (let i = 0; i < 4; i++) {
+      harness.clock.advance(HOUR);
+      await waits.sweep(vi.fn());
+    }
+    expect(harness.cp.runs.require(run.runId).state).toBe(RunState.FAILED);
+    expect(failedNotices()).toEqual([expect.objectContaining({
+      payload: expect.objectContaining({ notification: "CRITICAL_SYSTEM_FAILURE", runId: run.runId, heldRole: run.ownerRoleKey, owner: "CEO" }),
+    })]);
+    harness.clock.advance(10 * HOUR);
+    await waits.sweep(vi.fn());
+    expect(failedNotices()).toHaveLength(1);
+
+    // No CEO bound when the deadline fails the run: nothing is enqueued, and the notice is kept owed once.
+    const unbound = makeHarness();
+    const held = await heldRun(unbound);
+    const unboundWaits = waitsOf(unbound);
+    for (let i = 0; i < 3; i++) {
+      unbound.clock.advance(HOUR);
+      await unboundWaits.sweep(vi.fn());
+    }
+    expect(unbound.cp.bindings.revoke(roleKeyFor(Role.CEO), "CEO runtime lost").allowed).toBe(true);
+    unbound.clock.advance(HOUR);
+    await unboundWaits.sweep(vi.fn());
+    expect(unbound.cp.runs.require(held.runId).state).toBe(RunState.FAILED);
+    expect(unbound.cp.audit.forRun(held.runId).filter((entry) => entry.kind === "FINALIZATION_FAILED_NOTICE").map((entry) => entry.evidence))
+      .toEqual([expect.objectContaining({ delivered: false, wait: "CONTINUITY_HOLD", heldRole: held.ownerRoleKey })]);
   });
 
   it("an escalation wait never fails, however long it sits after its ladder", async () => {
