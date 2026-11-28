@@ -97,6 +97,8 @@ export interface CtoMcpSource extends McpMutationSource {
   readonly workers: WorkerStaffing;
   /** #1456 — the CommitLore `contract_get` reads a run's constraints with; the one worker turns read theirs with. */
   readonly commitlore: CommitLorePort | null;
+  /** #1456 — the one deadline of that read, base and clone included; `BEFORE_CHANGE_LOOKUP_MS` unless a test shortens it. */
+  readonly commitloreLookupMs?: number;
 }
 
 /** Only ports constructed below may be attached to an MCP server. */

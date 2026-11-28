@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { accessSync, constants, existsSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -203,6 +204,32 @@ describe("#1456: contract_get answers CommitLore's constraints for the paths the
     const secondBase = gitSync(run.secondPath!, ["rev-parse", "dev"]);
     expect(calls.map((call) => [call.request.baseHead, call.head])).toEqual([[secondBase, secondBase]]);
     expect(constraintsOf(named)).toMatchObject({ status: "CONSULTED", baseHead: secondBase });
+  });
+
+  it("a git step that hangs while the clone is made is cut off by the one deadline the lookup shares: contract_get answers in time, with the contract and NOT_CONSULTED", { timeout: 90_000 }, async () => {
+    const { port, calls } = doublePort();
+    const run = await standardRun(port);
+    // A git that never finishes making the clone (its `git clone --template=`) and is git for everything else.
+    const wrapper = tempDir("acp-1456-slow-git-");
+    const realGit = execFileSync("/bin/sh", ["-c", "command -v git"], { encoding: "utf8", timeout: 10_000 }).trim();
+    writeFileSync(join(wrapper, "git"), `#!/bin/sh\nfor arg in "$@"; do [ "$arg" = "--template=" ] && exec /bin/sleep 60; done\nexec "${realGit}" "$@"\n`, { mode: 0o755 });
+    const path = process.env["PATH"];
+    process.env["PATH"] = `${wrapper}:${path ?? ""}`;
+    const started = Date.now();
+    let answer: Awaited<ReturnType<typeof callCtoToolAsOwner>>;
+    try {
+      answer = await callCtoToolAsOwner(run.harness, run.runId, "contract_get", { runId: run.runId, paths: ["src/app.js"] },
+        Object.create(run.harness.cp, { commitloreLookupMs: { value: 2_000 } }) as typeof run.harness.cp);
+    } finally {
+      process.env["PATH"] = path;
+    }
+
+    expect(Date.now() - started).toBeLessThan(15_000);
+    expect(answer.isError, answer.text).toBe(false);
+    expect(answer.body["value"]).toMatchObject({ run: { runId: run.runId }, contract: expect.objectContaining({ goal: CONTRACT.goal }) });
+    expect(constraintsOf(answer)).toEqual({ status: "NOT_CONSULTED", reason: expect.stringMatching(/deadline/) });
+    expect(calls).toHaveLength(0);
+    expect(leftoverScratch()).toEqual([]);
   });
 
   it("a path CommitLore failed on is reported failed, and the contract and the other paths are still answered", async () => {
