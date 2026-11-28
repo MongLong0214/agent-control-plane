@@ -2654,14 +2654,14 @@ export class Outbox {
           const woke = await wake(roleKey, messageIds);
           if (!woke.allowed) refused = woke.reasonCode;
         } catch {
-          refused = ReasonCode.ROLE_PEER_FAILED;
           threw = true;
         }
-        if (refused === null) return;
+        if (refused === null && !threw) return;
         try {
           this.audit.record({
             kind: "OUTBOX_IN_BAND_WAKE_FAILED",
-            reasonCode: refused,
+            // A wake that threw is recorded as ROLE_PEER_FAILED, spelled here at the sink.
+            reasonCode: threw ? ReasonCode.ROLE_PEER_FAILED : refused,
             roleKey,
             evidence: { trigger, messageIds, threw },
           });
