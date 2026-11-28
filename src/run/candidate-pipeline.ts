@@ -650,16 +650,18 @@ export class CandidatePipeline {
     }
 
     // #1453 — the lane is classified from what the candidate changes, the pinned manifest's declarations and the
-    // destructive actions the run's contract states, and is bound into the snapshot.
+    // destructive actions the run's contract states, and is bound into the snapshot. A run whose pinned contract cannot
+    // be read is classified from its goal; only a run created with stated destructive actions is refused for it, since
+    // its text items would otherwise be dropped.
     const taskContract = this.pinnedContract(runId, run.contractDigest);
-    if (!taskContract.allowed) return taskContract as Decision<CandidateSnapshot>;
+    if (!taskContract.allowed && run.humanGateRequired) return taskContract as Decision<CandidateSnapshot>;
     const blastRadius: BlastRadiusInput = {
       declared: this.blastRadiusDeclaration(run),
       textItems: deriveHumanGate({
         executionMode: run.executionMode,
         goal: run.goal,
-        scope: taskContract.value.scope,
-        declaredItems: taskContract.value.humanGate,
+        scope: taskContract.allowed ? taskContract.value.scope : [],
+        declaredItems: taskContract.allowed ? taskContract.value.humanGate : [],
       }).items,
     };
     const snapshot = participants.length === 0

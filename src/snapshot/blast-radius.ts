@@ -7,9 +7,13 @@ import type { ExecutionMode } from "../domain/types.ts";
  * Pure: the freeze reads the candidate's paths and added lines (`candidate-snapshot.ts`) and hands them here.
  *
  * - IRREVERSIBLE: a destructive SQL statement added to a schema path, a touched declared `irreversible` path, a
- *   file deleted under a declared `migrations` path, or a destructive action the run's text states.
- * - WIDE: a touched declared `wide` path, or any other schema or migration change.
+ *   file deleted under a migrations path, or a destructive action the run's text states.
+ * - WIDE: a touched declared `wide` path, any other schema or migration change, or a destructive SQL statement added
+ *   to any other file: that file cannot be judged, so it is never CONTAINED.
  * - CONTAINED: everything else. A plain file deletion is CONTAINED, because `git revert` restores it.
+ *
+ * Conservative by default: a role whose manifest declares no `migrations` path has migration-shaped paths read as
+ * its migrations (`isMigrationPath`), and paths under a `db`, `database` or `schema` directory as schema paths.
  */
 
 /** Consent is required for destructive operations, independent of the run's mode. */
@@ -66,7 +70,7 @@ type DestructiveSqlKind = (typeof DESTRUCTIVE_SQL_KINDS)[number];
 
 const blastRadiusPathItemSchema = z
   .object({
-    kind: z.enum([...DESTRUCTIVE_SQL_KINDS, "IRREVERSIBLE_PATH", "MIGRATION_DELETED", "WIDE_PATH", "SCHEMA_CHANGE"]),
+    kind: z.enum([...DESTRUCTIVE_SQL_KINDS, "IRREVERSIBLE_PATH", "MIGRATION_DELETED", "WIDE_PATH", "SCHEMA_CHANGE", "SQL_OUTSIDE_SCHEMA"]),
     repositoryRole: z.string().min(1),
     path: z.string().min(1),
     /** The line of the candidate's file the statement starts on. */
@@ -117,7 +121,10 @@ export interface BlastRadiusRepositoryChange {
   touchedPaths: readonly string[];
   /** Deleted paths, renames not detected: a renamed file's old path is a deletion. */
   deletedPaths: readonly string[];
-  /** The added lines of each schema path (`isSchemaPath`); any other path given here is ignored. */
+  /**
+   * The added lines of each schema path (`isSchemaPath`), and of any other path that may hold SQL: a destructive
+   * statement in a schema path is IRREVERSIBLE, and in any other path WIDE.
+   */
   addedLines: Readonly<Record<string, readonly AddedBlock[]>>;
 }
 
@@ -129,9 +136,26 @@ const within = (prefix: string, path: string): boolean => {
 const declares = (paths: readonly DeclaredPath[] | undefined, repositoryRole: string, path: string): boolean =>
   (paths ?? []).some((entry) => entry.repositoryRole === repositoryRole && within(entry.path, path));
 
-/** A schema or migration path: a `*.sql` file, or a path under a declared `migrations` prefix of its role. */
+/** Directories and file names read as migrations, and directories read as schema, for a role that declares none. */
+const DEFAULT_MIGRATION_DIRECTORIES: ReadonlySet<string> = new Set(["migrations", "migration", "migrate"]);
+const DEFAULT_SCHEMA_DIRECTORIES: ReadonlySet<string> = new Set(["db", "database", "schema"]);
+const declaresNoMigrations = (declared: BlastRadiusDeclaration | undefined, repositoryRole: string): boolean =>
+  !(declared?.migrations ?? []).some((entry) => entry.repositoryRole === repositoryRole);
+const directoriesOf = (path: string): string[] => path.toLowerCase().split("/").slice(0, -1);
+
+/**
+ * A migration path: under a declared `migrations` prefix of its role, or, for a role that declares none, under a
+ * `migrations`, `migration` or `migrate` directory or in a file whose name holds `migration`.
+ */
+export const isMigrationPath = (declared: BlastRadiusDeclaration | undefined, repositoryRole: string, path: string): boolean =>
+  declaresNoMigrations(declared, repositoryRole)
+    ? directoriesOf(path).some((directory) => DEFAULT_MIGRATION_DIRECTORIES.has(directory)) || /migration/i.test(path.slice(path.lastIndexOf("/") + 1))
+    : declares(declared?.migrations, repositoryRole, path);
+
+/** A schema or migration path: a `*.sql` file, a migration path, or, for a role that declares no migrations, a path under a `db`, `database` or `schema` directory. */
 export const isSchemaPath = (declared: BlastRadiusDeclaration | undefined, repositoryRole: string, path: string): boolean =>
-  /\.sql$/i.test(path) || declares(declared?.migrations, repositoryRole, path);
+  /\.sql$/i.test(path) || isMigrationPath(declared, repositoryRole, path) ||
+  (declaresNoMigrations(declared, repositoryRole) && directoriesOf(path).some((directory) => DEFAULT_SCHEMA_DIRECTORIES.has(directory)));
 
 /** The added blocks of a unified patch (read with `-U0`), numbered by the candidate's file. */
 export const parseAddedBlocks = (patch: string): AddedBlock[] => {
@@ -254,19 +278,21 @@ export const classifyBlastRadius = (input: {
   for (const repository of input.repositories) {
     const repositoryRole = repository.repositoryRole;
     const created = new Set<string>();
-    const statements: Array<Statement & { path: string; line: number }> = [];
+    const statements: Array<Statement & { path: string; line: number; schema: boolean }> = [];
     for (const [path, blocks] of Object.entries(repository.addedLines)) {
-      if (!isSchemaPath(declared, repositoryRole, path)) continue;
+      const schema = isSchemaPath(declared, repositoryRole, path);
       for (const block of blocks) {
         const text = withoutComments(block.text.join("\n"));
         for (const match of text.matchAll(CREATED)) created.add(sameObject(match[1]!));
-        for (const statement of destructiveStatements(text)) statements.push({ ...statement, path, line: block.line + statement.offset });
+        for (const statement of destructiveStatements(text)) statements.push({ ...statement, path, line: block.line + statement.offset, schema });
       }
     }
     for (const statement of statements) {
       // A table dropped and created again by the same change is rebuilt, not lost.
       if (statement.kind === "DROP_TABLE" && created.has(sameObject(statement.name))) continue;
-      irreversible.push({ kind: statement.kind, repositoryRole, path: statement.path, line: statement.line, name: statement.name });
+      const located = { repositoryRole, path: statement.path, line: statement.line, name: statement.name };
+      if (statement.schema) irreversible.push({ kind: statement.kind, ...located });
+      else wide.push({ kind: "SQL_OUTSIDE_SCHEMA", ...located });
     }
     for (const path of repository.touchedPaths) {
       if (declares(declared?.irreversible, repositoryRole, path)) irreversible.push({ kind: "IRREVERSIBLE_PATH", repositoryRole, path });
@@ -274,7 +300,7 @@ export const classifyBlastRadius = (input: {
       if (isSchemaPath(declared, repositoryRole, path)) wide.push({ kind: "SCHEMA_CHANGE", repositoryRole, path });
     }
     for (const path of repository.deletedPaths) {
-      if (declares(declared?.migrations, repositoryRole, path)) irreversible.push({ kind: "MIGRATION_DELETED", repositoryRole, path });
+      if (isMigrationPath(declared, repositoryRole, path)) irreversible.push({ kind: "MIGRATION_DELETED", repositoryRole, path });
     }
   }
   for (const name of input.textItems) irreversible.push({ kind: "TEXT", name });
@@ -291,8 +317,8 @@ const isDestructiveSql = (kind: string): boolean => (DESTRUCTIVE_SQL_KINDS as re
 
 /**
  * A destructive path change ships alone, as its own contract run: with a path-based IRREVERSIBLE item, every touched
- * path outside the declared `migrations` and `irreversible` paths and the `.sql` files a destructive statement was
- * found in. Empty for any other lane, and for a lane that only text items put there.
+ * path outside the migration paths (`isMigrationPath`), the declared `irreversible` paths and the files a destructive
+ * statement was found in. Empty for any other lane, and for a lane that only text items put there.
  */
 export const pathsOutsideContract = (
   radius: BlastRadius | undefined,
@@ -305,7 +331,7 @@ export const pathsOutsideContract = (
   const matched = new Set(pathItems.filter((item) => isDestructiveSql(item.kind)).map((item) => `${item.repositoryRole}\0${item.path}`));
   return repositories.flatMap(({ repositoryRole, touchedPaths }) =>
     touchedPaths
-      .filter((path) => !declares(declared?.migrations, repositoryRole, path) && !declares(declared?.irreversible, repositoryRole, path) &&
+      .filter((path) => !isMigrationPath(declared, repositoryRole, path) && !declares(declared?.irreversible, repositoryRole, path) &&
         !matched.has(`${repositoryRole}\0${path}`))
       .map((path) => ({ repositoryRole, path })));
 };

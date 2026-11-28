@@ -74,19 +74,52 @@ describe("#1453 classifier: destructive statements in schema files are IRREVERSI
     expect(result).toEqual({ lane: "IRREVERSIBLE", items: [expect.objectContaining({ kind: "DROP_TABLE", name: "canonical_turns", line: 1 })] });
   });
 
-  it("ignores the same SQL in a file that is neither *.sql nor under a migrations path", () => {
-    expect(classify([change({ "src/app.ts": "raw.exec(`DROP TABLE users`);" })])).toEqual({ lane: "CONTAINED", items: [] });
+  it("destructive SQL in any other changed file is WIDE: it cannot be judged, so it is never CONTAINED", () => {
+    expect(classify([change({ "src/app.ts": "raw.exec(`DROP TABLE users`);" })])).toEqual({
+      lane: "WIDE",
+      items: [{ kind: "SQL_OUTSIDE_SCHEMA", repositoryRole: "primary", path: "src/app.ts", line: 1, name: "users" }],
+    });
   });
 
   it("a declared migrations path is a prefix, not a substring", () => {
     const declared = { migrations: [{ repositoryRole: "primary", path: "db/migrate/" }] };
-    expect(classify([change({ "db/migrate2/001.rb": 'execute "DROP TABLE users"' })], declared).lane).toBe("CONTAINED");
+    expect(classify([change({ "db/migrate2/001.rb": 'execute "DROP TABLE users"' })], declared).lane).toBe("WIDE");
     expect(classify([change({ "db/migrate/001.rb": 'execute "DROP TABLE users"' })], declared).lane).toBe("IRREVERSIBLE");
   });
 
   it("a declaration applies to its own repository role only", () => {
-    const declared = { migrations: [{ repositoryRole: "api", path: "migrate" }] };
-    expect(classify([change({ "migrate/001.rb": 'execute "DROP TABLE users"' })], declared).lane).toBe("CONTAINED");
+    const declared = { migrations: [{ repositoryRole: "api", path: "deploy" }] };
+    expect(classify([change({ "deploy/001.rb": 'execute "DROP TABLE users"' })], declared).lane).toBe("WIDE");
+  });
+});
+
+describe("#1453 classifier: with no migrations declared, migration-shaped paths are migrations", () => {
+  it("a DROP TABLE added to src/db/migrations.ts with no manifest is IRREVERSIBLE", () => {
+    const result = classify([change({ "src/db/migrations.ts": '  raw.exec("DROP TABLE users");' })]);
+    expect(result).toEqual({ lane: "IRREVERSIBLE", items: [{ kind: "DROP_TABLE", repositoryRole: "primary", path: "src/db/migrations.ts", line: 1, name: "users" }] });
+  });
+
+  it.each([
+    "db/schema.rb", "app/migrations/0001_initial.py", "server/migrate/20260101_users.go", "lib/database/cleanup.ts", "src/add_users_migration.ts",
+  ])("%s", (path) => {
+    expect(classify([change({ [path]: 'execute("DROP TABLE users")' })]).lane).toBe("IRREVERSIBLE");
+  });
+
+  it("a migration-shaped path with no destructive statement is a WIDE schema change", () => {
+    expect(classify([change({ "src/db/audit.ts": "export const x = 1;" })])).toEqual({
+      lane: "WIDE", items: [{ kind: "SCHEMA_CHANGE", repositoryRole: "primary", path: "src/db/audit.ts" }],
+    });
+  });
+
+  it("a file deleted under a default migrations directory is IRREVERSIBLE; one deleted under db/ is not", () => {
+    expect(classify([change({}, { touched: ["migrations/0001.sql"], deleted: ["migrations/0001.sql"] })]).lane).toBe("IRREVERSIBLE");
+    expect(classify([change({}, { touched: ["src/db/old-helper.ts"], deleted: ["src/db/old-helper.ts"] })]).lane).toBe("WIDE");
+  });
+
+  it("declaring migrations for a role replaces the default paths for that role", () => {
+    const declared = { migrations: [{ repositoryRole: "primary", path: "deploy/sql" }] };
+    expect(classify([change({ "src/db/migrations.ts": 'raw.exec("DROP TABLE users");' })], declared).lane).toBe("WIDE");
+    expect(classify([change({ "src/db/migrations.ts": 'raw.exec("DROP TABLE users");' }, { role: "api" })], declared).lane).toBe("IRREVERSIBLE");
   });
 });
 

@@ -369,7 +369,9 @@ export interface BlastRadiusInput {
 
 /**
  * #1453 — what one repository's candidate changes, as the classifier reads it: its deleted paths (renames not
- * detected), and the added lines of each schema path, read one path at a time with no context.
+ * detected), and the added lines, read one path at a time with no context, of each schema path and of each other
+ * changed text file whose content at the candidate head holds one of the words a destructive statement starts with.
+ * A search git cannot answer reads every other changed path.
  */
 const blastRadiusChangeOf = async (
   checkoutPath: string,
@@ -378,15 +380,30 @@ const blastRadiusChangeOf = async (
 ): Promise<BlastRadiusRepositoryChange> => {
   const range = `${repository.baseHead}..${repository.candidateHead}`;
   const deleted = await git(checkoutPath, ["diff", "--name-only", "--no-renames", "--diff-filter=D", ...PATCH_WITHOUT_PROGRAMS, range]);
+  const deletedPaths = deleted.stdout.split("\n").map((line) => line.trim()).filter(Boolean);
+  const schema = repository.touchedPaths.filter((touched) => isSchemaPath(declared, repository.repositoryRole, touched));
+  const skipped = new Set([...schema, ...deletedPaths]);
+  const others = repository.touchedPaths.filter((touched) => !skipped.has(touched));
+  let mayHoldSql: string[] = [];
+  if (others.length > 0) {
+    const found = await git(checkoutPath, [
+      "--no-replace-objects", "grep", "-z", "-l", "-I", "-i", "-w", "-e", "drop", "-e", "truncate", "-e", "delete",
+      repository.candidateHead, "--", ...others.map((path) => `:(top,literal)${path}`),
+    ], { allowFailure: true });
+    const prefix = `${repository.candidateHead}:`;
+    mayHoldSql = found.exitCode === 0
+      ? found.stdout.split("\0").filter((entry) => entry.startsWith(prefix)).map((entry) => entry.slice(prefix.length))
+      : found.exitCode === 1 ? [] : others;
+  }
   const addedLines: Record<string, AddedBlock[]> = {};
-  for (const path of repository.touchedPaths.filter((touched) => isSchemaPath(declared, repository.repositoryRole, touched))) {
+  for (const path of [...schema, ...mayHoldSql]) {
     const patch = await git(checkoutPath, ["diff", "--no-color", "--no-renames", "-U0", ...PATCH_WITHOUT_PROGRAMS, range, "--", `:(top,literal)${path}`]);
     addedLines[path] = parseAddedBlocks(patch.stdout);
   }
   return {
     repositoryRole: repository.repositoryRole,
     touchedPaths: repository.touchedPaths,
-    deletedPaths: deleted.stdout.split("\n").map((line) => line.trim()).filter(Boolean),
+    deletedPaths,
     addedLines,
   };
 };

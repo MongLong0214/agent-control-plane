@@ -41,13 +41,18 @@ const CONTRACT: TaskContract = {
 const base = fixtureManifest("fixture-project");
 const verify = base.verificationCommands[0]!;
 
-/** A STANDARD run of a project whose GUARDED profile runs one command more, with its one task's change committed. */
-const drive = async (files: Record<string, string>) => {
+/**
+ * A STANDARD run of a project whose GUARDED profile runs one command more, with its one task's change committed. Its
+ * manifest declares `migrations` unless `declared` is false, when it declares no blastRadius at all.
+ */
+const drive = async (files: Record<string, string>, options: { declared?: boolean } = {}) => {
   const harness = makeHarness();
   const { projectId, repositoryId, identity } = await registerFixtureProject(harness, "fixture-project", {
     verificationProfiles: { simple: ["verify"], standard: ["verify"], guarded: ["verify", "verify-guarded"] },
     verificationCommands: [verify, { ...verify, id: "verify-guarded" }],
-    blastRadius: { wide: [], irreversible: [], migrations: [{ repositoryRole: "primary", path: "migrations" }], contractDelayHours: 24, recovery: [] },
+    ...(options.declared === false ? {} : {
+      blastRadius: { wide: [], irreversible: [], migrations: [{ repositoryRole: "primary", path: "migrations" }], contractDelayHours: 24, recovery: [] },
+    }),
   });
   bindCeo(harness);
   const created = harness.cp.runs.create({
@@ -159,6 +164,28 @@ describe("#1453 the lane follows the frozen candidate", () => {
     expect(outcome).toMatchObject({ allowed: true, value: { stage: "VERIFICATION_FAILED" } });
     expect(frozenCandidate(harness, runId).blastRadius?.lane).toBe("IRREVERSIBLE");
     expect(reportOf(harness, runId)).toMatchObject({ expectedInputs: 2 });
+  });
+
+  it("with no blastRadius declared, a DROP TABLE added to src/db/migrations.ts beside other code is returned IRREVERSIBLE_MIXED_CHANGE", async () => {
+    const { harness, runId, submit } = await drive({ ...PASSING, "src/db/migrations.ts": 'raw.exec("DROP TABLE users");\n' }, { declared: false });
+    const outcome = await submit(["src/app.js", "src/db/migrations.ts"]);
+
+    expect(outcome).toMatchObject({ allowed: true, value: { stage: "REVISION_REQUIRED", reasonCode: MIXED } });
+    expect(reportOf(harness, runId)).toBeUndefined();
+    expect(frozenCandidate(harness, runId).blastRadius).toEqual({
+      lane: "IRREVERSIBLE", items: [{ kind: "DROP_TABLE", repositoryRole: "primary", path: "src/db/migrations.ts", line: 1, name: "users" }],
+    });
+  });
+
+  it("destructive SQL in any other changed file makes the candidate WIDE, never CONTAINED", async () => {
+    const { harness, runId, submit } = await drive({ ...PASSING, "src/store.js": 'db.exec("DROP TABLE users");\n' }, { declared: false });
+    const outcome = await submit(["src/app.js", "src/store.js"]);
+
+    expect(outcome).toMatchObject({ allowed: true, value: { stage: "COMPLETED_REVIEW" } });
+    expect(frozenCandidate(harness, runId).blastRadius).toEqual({
+      lane: "WIDE", items: [{ kind: "SQL_OUTSIDE_SCHEMA", repositoryRole: "primary", path: "src/store.js", line: 1, name: "users" }],
+    });
+    expect(harness.cp.runs.require(runId).executionMode).toBe(ExecutionMode.GUARDED);
   });
 
   it("a CONTAINED candidate carries no lane and keeps its mode", async () => {
