@@ -61,8 +61,8 @@ const world = async (projectId: string) => {
   const ctoSocket = listeners.socketPaths[1]!;
   const claude = bootstrapCtoProvider(cp, harness.clock);
 
-  // The work turn does what its prompt asks: read what is addressed to it in band, accept a
-  // HANDOFF_PACKAGE with handoff_ack, acknowledge the row.
+  // The work turn does what its prompt asks: read what is addressed to it in band (which settles
+  // every row but a HANDOFF_PACKAGE), and accept a HANDOFF_PACKAGE with handoff_ack.
   const acks: Array<{ sessionId: string; handoffId: string; ok: unknown }> = [];
   let keys = 0;
   claude.onWorkTurn = async (_request, credential) => {
@@ -82,9 +82,6 @@ const world = async (projectId: string) => {
           bindingGeneration: row.bindingGeneration,
         });
         acks.push({ sessionId: credential.sessionId, handoffId: message.payload.handoffId!, ok: acked["ok"] });
-      }
-      if (message.kind !== MessageKind.HANDOFF_PACKAGE) {
-        await callMcpToolOverSocket(ctoSocket, as, "role_dispatch_ack", { messageId: message.messageId });
       }
     }
   };

@@ -270,21 +270,20 @@ export const bootstrapRuntimeFixture = async (harnessOptions: Parameters<typeof 
 
 export type BootstrapRuntimeFixture = Awaited<ReturnType<typeof bootstrapRuntimeFixture>>;
 
-/** What one work turn read in band and settled: the row's kind, generation and the ack's answer. */
+/** What one work turn read in band: the row's kind, generation and whether the read settled it (ACKED). */
 export interface HandledInBand {
   kind: string;
   generation: number;
-  acked: unknown;
+  acked: boolean;
 }
 
 /**
  * Makes every work turn behave as the CTO's prompt asks: read what is addressed to it in band
- * (`role_dispatch_pending`) and acknowledge each row — `run_ack` for a row that names a run,
- * `role_dispatch_ack` otherwise — over the connection its relay authenticated for that turn.
+ * (`role_dispatch_pending`, which settles each row it returns) over the connection its relay
+ * authenticated for that turn.
  */
 export const acknowledgeInBandOnWorkTurns = (f: BootstrapRuntimeFixture): HandledInBand[] => {
   const handled: HandledInBand[] = [];
-  let keys = 0;
   f.claude.onWorkTurn = async (_request, credential) => {
     if (!credential) return;
     const as = { sessionId: credential.sessionId, sessionSecret: credential.sessionSecret, token: credential.token ?? "" };
@@ -292,15 +291,8 @@ export const acknowledgeInBandOnWorkTurns = (f: BootstrapRuntimeFixture): Handle
     const messages = (pending["value"] as { messages?: Array<{ messageId: string; runId: string | null; kind: string }> } | undefined)
       ?.messages ?? [];
     for (const message of messages) {
-      const generation = f.harness.cp.outbox.get(message.messageId)?.bindingGeneration ?? -1;
-      const acked = message.runId
-        ? await callMcpToolOverSocket(f.ctoSocket, as, "run_ack", {
-            idempotencyKey: `inband-ack-${++keys}-${message.messageId}`,
-            runId: message.runId,
-            messageId: message.messageId,
-          })
-        : await callMcpToolOverSocket(f.ctoSocket, as, "role_dispatch_ack", { messageId: message.messageId });
-      handled.push({ kind: message.kind, generation, acked: acked["ok"] });
+      const row = f.harness.cp.outbox.get(message.messageId);
+      handled.push({ kind: message.kind, generation: row?.bindingGeneration ?? -1, acked: row?.status === "ACKED" });
     }
   };
   return handled;

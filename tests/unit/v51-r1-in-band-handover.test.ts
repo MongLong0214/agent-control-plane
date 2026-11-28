@@ -136,9 +136,10 @@ it("a surviving runtime move hands the unACKed RUN_DISPATCH to the successor, an
     expect(pendingFor(f, next)).toContain(f.dispatchId);
     f.h.cp.outbox.fenceUndeliverable();
     expect(row(f, f.dispatchId)).toMatchObject({ status: "PENDING", target_session_id: next.sessionId, binding_generation: f.generation });
-    // The outgoing runtime cannot settle what it no longer holds; the successor can.
-    expect(f.h.cp.outbox.acknowledgeInBand(f.dispatchId, f.first.sessionId, f.first.incarnation).allowed).toBe(false);
-    expect(f.h.cp.outbox.acknowledgeInBand(f.dispatchId, next.sessionId, next.incarnation).allowed).toBe(true);
+    // The outgoing runtime cannot take what it no longer holds; the successor's read settles it.
+    expect(f.h.cp.outbox.takeInBandFor(f.first.sessionId, f.first.incarnation).map((m) => m.messageId)).not.toContain(f.dispatchId);
+    expect(row(f, f.dispatchId)?.status).toBe("PENDING");
+    expect(f.h.cp.outbox.takeInBandFor(next.sessionId, next.incarnation).map((m) => m.messageId)).toContain(f.dispatchId);
     expect(row(f, f.dispatchId)?.status).toBe("ACKED");
   } finally { f.h.cp.close(); }
 });
@@ -160,7 +161,8 @@ it("an allowed revoke of a blocked owner keeps its dispatch for the next authent
     expect(row(f, f.dispatchId)).toMatchObject({ status: "PENDING", binding_generation: rebound.bindingGeneration,
       target_session_id: next.sessionId });
     expect(pendingFor(f, next)).toEqual([f.dispatchId]);
-    expect(f.h.cp.outbox.acknowledgeInBand(f.dispatchId, next.sessionId, next.incarnation).allowed).toBe(true);
+    expect(f.h.cp.outbox.takeInBandFor(next.sessionId, next.incarnation).map((m) => m.messageId)).toEqual([f.dispatchId]);
+    expect(row(f, f.dispatchId)?.status).toBe("ACKED");
   } finally { f.h.cp.close(); }
 });
 

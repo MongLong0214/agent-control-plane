@@ -261,7 +261,7 @@ const loseAgain = async (f: Fixture) => {
     .toEqual({ status: "REVOKED", revoked_reason: CONTINUITY_RUNTIME_LOST_REVOCATION_REASON });
 };
 
-/** Every refusal: still pinned to generation 1, no takeover recorded, the successor's run_ack fence refused. */
+/** Every refusal: still pinned to generation 1, no takeover recorded, the successor's run owner fence refused. */
 const expectStillStranded = async (f: Fixture, successor: CanonicalSelfClaimReceipt, why: string) => {
   const pass = await f.daemon.reconcileContinuity("test: the successor");
   expect(pass?.predecessorRuns).toEqual(report([], [{ runId: f.runId, why }]));
@@ -288,7 +288,7 @@ describe("a live run pinned to a dead canonical CTO's revoked generation follows
       expect(pass?.predecessorRuns).toEqual(report([f.runId]));
       expect(f.owner()).toEqual({ owner_session_id: successor.sessionId, owner_binding_generation: 2, state: RunState.ACTIVE });
       expect(f.harness.cp.runs.require(f.runId)).toMatchObject({ stateReason: "escalation resolved", continuityHoldRoleKey: null });
-      // run_ack: the owner fence admits the successor, and the CEO's reply addressed to it is acknowledged.
+      // The owner fence admits the successor, and the CEO's reply addressed to it is acknowledged.
       expect(f.harness.cp.runs.assertOwner(f.runId, successor.sessionId, 2).allowed).toBe(true);
       const reply = f.db.get<{ message_id: string }>(
         `SELECT message_id FROM outbox WHERE run_id = ? AND kind = 'ESCALATION_REPLY'`, [f.runId],
@@ -372,7 +372,7 @@ describe("a live run pinned to a dead canonical CTO's revoked generation follows
       expect(history()).toEqual(before);
       expect(f.db.all(`SELECT message_id FROM outbox WHERE run_id = ? AND kind = 'ESCALATION_REPLY'`, [f.runId])).toEqual([]);
 
-      // The CEO resolves later: ACTIVE under the successor, and its run_ack passes.
+      // The CEO resolves later: ACTIVE under the successor, and its owner fence passes.
       expect(f.resolve()).toMatchObject({ allowed: true, value: { state: RunState.ACTIVE, escalationId } });
       expect(f.owner()).toEqual({ owner_session_id: successor.sessionId, owner_binding_generation: 2, state: RunState.ACTIVE });
       expect(f.harness.cp.runs.require(f.runId).stateReason).toBe("escalation resolved");

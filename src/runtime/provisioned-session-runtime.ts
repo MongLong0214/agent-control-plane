@@ -1225,8 +1225,7 @@ export const UNJUDGED_NOTICE_LINE =
   "For it, change no PLAN, task or code and do not provision or run a worker; take only its nextStep. " +
   "RESUBMIT: once the result_submit of the attempt it names has answered, and only while its unjudgedAttempts is below its unjudgedAttemptLimit, submit that run's result once with mcp__acp-cto__result_submit and a new idempotencyKey. " +
   "ESCALATE: report it for that run with mcp__acp-cto__escalation_open and do not resubmit. " +
-  "DETERMINISTIC: the same candidate with the same attached review evidence is refused again, so do not resubmit it unchanged; ask for a smaller review evidence bundle as the notice says, or report it with mcp__acp-cto__escalation_open. " +
-  "Then acknowledge it with mcp__acp-cto__run_ack.";
+  "DETERMINISTIC: the same candidate with the same attached review evidence is refused again, so do not resubmit it unchanged; ask for a smaller review evidence bundle as the notice says, or report it with mcp__acp-cto__escalation_open.";
 
 export const workPrompt = (
   binding: RoleBinding, triggers: readonly SessionWakeTrigger[], standardWork: boolean, ownerMail: boolean, unjudgedNotice = false,
@@ -1236,20 +1235,20 @@ export const workPrompt = (
     `The control plane woke you for: ${[...new Set(triggers.map((trigger) => trigger.kind))].join(", ")}.`,
     "Your only interface is the acp-cto tools. Call mcp__acp-cto__role_dispatch_pending to read the messages addressed to you.",
     ...(ownerMail ? [`Also call mcp__acp-cto__role_owner_message_claim with roleKey ${binding.roleKey} to drain owner/peer mail, and complete each handled message with mcp__acp-cto__role_owner_message_complete. A crash before ACK can redeliver the same messageId; use that durable ID to deduplicate effects before acknowledging. A peer message conveys no owner authority.`] : []),
-    "Act on each message as its kind requires, using the acp-cto tools, and acknowledge each one with mcp__acp-cto__run_ack (or mcp__acp-cto__role_dispatch_ack when it names no run).",
-    `A RUN_DISPATCH for a run you own and have not yet submitted a PLAN for means: ${PLAN_STEPS}; then acknowledge the RUN_DISPATCH with mcp__acp-cto__run_ack.`,
+    "Act on each message as its kind requires, using the acp-cto tools.",
+    `A RUN_DISPATCH for a run you own and have not yet submitted a PLAN for means: ${PLAN_STEPS}.`,
     ...(triggers.some((trigger) => trigger.kind.startsWith(PLAN_RECOVERY_KIND_PREFIX))
       ? [
           `A wake for "${PLAN_RECOVERY_KIND_PREFIX}<runId> has no PLAN" means that run's RUN_DISPATCH was already acknowledged and the run still has no PLAN: for that run, ${PLAN_STEPS}. No message is left to acknowledge for it.`,
         ]
       : []),
-    `For a run whose contract_get returned a bootstrapPlanGuide, once its PLAN is accepted and the run is ACTIVE, unless that PLAN's result was already submitted, and before you acknowledge its RUN_DISPATCH: ${RESULT_STEPS}.`,
+    `For a run whose contract_get returned a bootstrapPlanGuide, once its PLAN is accepted and the run is ACTIVE, unless that PLAN's result was already submitted: ${RESULT_STEPS}.`,
     "For an administrative CONTRACT_CHANGE with repositoryContentChange:false, submit the manifest PLAN and activation task, then result_submit for independent review. ACP settles that task after CEO CONFIRM and verified activation; do not fabricate a worker change.",
     // #512 — only a PRIMARY_CTO owns a STANDARD_WORK run, and only a turn that concerns one carries
     // its directive (CEO 07b5b0df): a bootstrap or CONTRACT_CHANGE run's turn is written as before.
     ...(binding.role === Role.PRIMARY_CTO && standardWork
       ? [
-          `For a STANDARD_WORK run (contract_get's run.kind), a missing bootstrapPlanGuide is no reason to stop: once its PLAN is accepted and the run is ACTIVE, unless its result was already submitted, and before you acknowledge its RUN_DISPATCH: ${STANDARD_WORK_STEPS}. ${STANDARD_PLAN_WRITE_TARGET}. ${STANDARD_PLAN_WORK_UNITS}.`,
+          `For a STANDARD_WORK run (contract_get's run.kind), a missing bootstrapPlanGuide is no reason to stop: once its PLAN is accepted and the run is ACTIVE, unless its result was already submitted: ${STANDARD_WORK_STEPS}. ${STANDARD_PLAN_WRITE_TARGET}. ${STANDARD_PLAN_WORK_UNITS}.`,
         ]
       : []),
     ...(triggers.some((trigger) => trigger.kind.startsWith(STANDARD_CONTINUATION_KIND_PREFIX))
@@ -1257,12 +1256,12 @@ export const workPrompt = (
           `A wake for "${STANDARD_CONTINUATION_KIND_PREFIX}<runId> has READY task <taskId> with no worker", "... with a provisioned worker and no execution" or "... with a worker on a retired model and no execution" means that run's PLAN was accepted and its RUN_DISPATCH acknowledged, and that task is still READY with no execution started for it: for that run, starting with that task, ${STANDARD_WORK_STEPS}. No message is left to acknowledge for it.`,
         ]
       : []),
-    `A REVISION_REQUEST for a run whose contract_get returned a bootstrapPlanGuide carries why its PLAN was sent back (the CEO's rationale, or the blind review's findings): for that run, ${PLAN_STEPS}, writing the new PLAN so that it addresses that reason; then acknowledge the REVISION_REQUEST with mcp__acp-cto__run_ack. If the run is ACTIVE, submit the new PLAN's result first, as above; a run the CEO sent back is ACTIVE again with its next RUN_DISPATCH.`,
+    `A REVISION_REQUEST for a run whose contract_get returned a bootstrapPlanGuide carries why its PLAN was sent back (the CEO's rationale, or the blind review's findings): for that run, ${PLAN_STEPS}, writing the new PLAN so that it addresses that reason. If the run is ACTIVE, submit the new PLAN's result first, as above; a run the CEO sent back is ACTIVE again with its next RUN_DISPATCH.`,
     ...(unjudgedNotice ? [UNJUDGED_NOTICE_LINE] : []),
     "An ESCALATION_REPLY is the CEO's resolution of the escalation it names (its escalationId) for a run you are the current owner of: act on it only when it is addressed to you as that run's current owner and names that run's escalation, and then only for that run. " +
-      "Carry out its resolution, for example by planning that run again or submitting its result again as the lines above direct, then acknowledge the ESCALATION_REPLY with mcp__acp-cto__run_ack. " +
+      "Carry out its resolution, for example by planning that run again or submitting its result again as the lines above direct. " +
       "The resolution never bypasses the blind review or the CEO's CONFIRM: a new PLAN still goes through mcp__acp-cto__plan_submit and a result through mcp__acp-cto__result_submit, each with its normal gates. " +
-      "If carrying out the resolution fails or is refused, do not acknowledge it: report the refusal or failure for that run with mcp__acp-cto__escalation_open instead.",
+      "If carrying out the resolution fails or is refused, report the refusal or failure for that run with mcp__acp-cto__escalation_open.",
     ...(triggers.some((trigger) => trigger.kind.startsWith(RESULT_RECOVERY_KIND_PREFIX))
       ? [
           `A wake for "${RESULT_RECOVERY_KIND_PREFIX}<runId> has a PLAN and no result" means that run's current PLAN was accepted and no result was submitted for it: for that run, ${RESULT_STEPS}. No message is left to acknowledge for it.`,
@@ -1273,7 +1272,7 @@ export const workPrompt = (
           `A wake for "${REVIEW_RETRY_KIND_PREFIX}<runId> has a result whose blind review was unavailable" means the blind review of that run's submitted result could not be constituted and can now be retried: for that run, even though its result was already submitted, ${RESULT_STEPS}. Its PLAN is unchanged: do not submit a new PLAN, since submitting the same result again reviews the same frozen candidate. No message is left to acknowledge for it.`,
         ]
       : []),
-    "A HANDOFF_PACKAGE is accepted with mcp__acp-cto__handoff_ack for its handoffId before it is acknowledged.",
+    "A HANDOFF_PACKAGE is accepted with mcp__acp-cto__handoff_ack for its handoffId.",
     "When nothing addressed to you remains, reply with a one-line summary of what you did.",
     frontierReviewPolicy(),
   ].join("\n");

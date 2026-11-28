@@ -340,19 +340,19 @@ export const handOverEligibleSql = (alias: string): string =>
  * A canonical CTO is an interactive runtime no provider launched (`adoptedCanonicalRuntimeSql`). A
  * Buzz send to its room is signed with the daemon's outbound key, and the room's own sender admits
  * only the room's registered CEO and CTO — so the send is refused, non-retryably, and the row goes
- * REJECTED before the CTO can acknowledge it. These kinds are therefore withheld from
+ * REJECTED before the CTO can read it. These kinds are therefore withheld from
  * `claimDeliverable` when, and only when, the target is such a runtime: the row stays PENDING, the
- * role is woken, and the CTO reads it with `pendingInBandFor` and settles it with `acknowledge`,
- * both over its own authenticated connection.
+ * role is woken, and the CTO's read over its own authenticated connection (`takeInBandFor`) hands
+ * it over and settles it in one transaction.
  *
  * Every outward kind that can be addressed to a PRIMARY_CTO's bound session is here, so no message
  * to a canonical CTO depends on that send: `RUN_DISPATCH` (run engine, owner-decision resume),
  * `REVISION_REQUEST` (candidate pipeline, candidate invalidation), `ESCALATION_REPLY` (the CEO's
- * resolution), and `DRAIN_REQUEST` (replacement). All are settled by `run_ack`,
- * the only generic acknowledgement there is. A `HANDOFF_PACKAGE` is also in band when addressed
- * to its role's current holder (bootstrap); a switchover's unbound recipient keeps its Buzz route.
- * It is settled by `handoff_ack`. Left out: `CEO_NOTIFICATION`,
- * addressed to the CEO. Disjoint from `HOLDER_CLAIMED_KINDS`, which never reach the sweep at all.
+ * resolution), and `DRAIN_REQUEST` (replacement). All are settled by that read. A `HANDOFF_PACKAGE`
+ * is also in band when addressed to its role's current holder (bootstrap); a switchover's unbound
+ * recipient keeps its Buzz route. It is listed by the read and settled only by `handoff_ack`. Left
+ * out: `CEO_NOTIFICATION`, addressed to the CEO. Disjoint from `HOLDER_CLAIMED_KINDS`, which never
+ * reach the sweep at all.
  */
 export const IN_BAND_KINDS: ReadonlySet<MessageKind> = new Set<MessageKind>([
   MessageKind.RUN_DISPATCH,
@@ -2232,17 +2232,16 @@ export class Outbox {
     const row = this.db.get<RawOutbox>(`SELECT * FROM outbox WHERE message_id = ?`, [messageId]);
     if (!row) return deny(ReasonCode.NOT_FOUND, "unknown message", { messageId });
 
-    // A pending in-band row has one acknowledgement authority, the one `role_dispatch_ack` uses, so
-    // the run-scoped route and the runless one cannot disagree about who may settle it. `run_ack`
-    // has already fenced the caller to a run it owns; the row's own role generation decides the
-    // rest. A holder-claimed kind is never in band, so the refusal below still covers it.
+    // A pending in-band row has one settlement authority, the one `takeInBandFor` settles through,
+    // so this route and the read cannot disagree about who may settle it: the row's own role
+    // generation decides. A holder-claimed kind is never in band, so the refusal below still covers it.
     if (row.status === "PENDING" && this.#isInBand(row)) {
       return this.#acknowledgeInBandInTx(row, fromSessionId, sessionIncarnation ?? null);
     }
 
     // This route is scoped by a *tuple*, not by a message. The `messageId` is whatever the caller
     // supplied, and everything below checks that the caller holds the row's role generation — so a
-    // caller presenting its own perfectly valid `run_ack` tuple plus an arbitrary id could drive a
+    // caller presenting its own perfectly valid session tuple plus an arbitrary id could drive a
     // holder-claimed row straight to `ACKED`: terminal, and past `completeForHolder`, which is the
     // only place an owner-message's ingress claim is settled.
     //
@@ -2357,19 +2356,6 @@ export class Outbox {
     return allow(ReasonCode.OK, undefined);
   }
 
-  /**
-   * Acknowledges one in-band row, runless: the authority is the addressed row and the caller's own
-   * authenticated session, never a run (`role_dispatch_ack`). A `DRAIN_REQUEST` carries no run, and
-   * a canonical CTO that owns none still has to be able to settle it.
-   */
-  acknowledgeInBand(messageId: string, sessionId: string, sessionIncarnation: string): Decision<void> {
-    return this.db.tx(() => {
-      const row = this.db.get<RawOutbox>(`SELECT * FROM outbox WHERE message_id = ?`, [messageId]);
-      if (!row) return deny(ReasonCode.NOT_FOUND, "unknown message", { messageId });
-      return this.#acknowledgeInBandInTx(row, sessionId, sessionIncarnation);
-    });
-  }
-
   /** Called by the handoff service after its package checks, in the same transaction. */
   acknowledgeHandoffInBand(messageId: string, sessionId: string, sessionIncarnation: string): Decision<void> {
     return this.db.tx(() => {
@@ -2399,7 +2385,7 @@ export class Outbox {
   }
 
   /**
-   * The one in-band acknowledgement authority, for `run_ack` and `role_dispatch_ack` alike.
+   * The one in-band settlement authority: `takeInBandFor`'s read, `handoff_ack`, and `acknowledge`.
    *
    * The caller must be the row's exact target and, through `exactHolderTarget` with the row's own
    * role key and generation, that generation's ACTIVE holder at the incarnation its connection
@@ -2427,7 +2413,7 @@ export class Outbox {
       );
     }
     if (!this.#isInBand(row)) {
-      return refuse(ReasonCode.INVALID_ARGUMENT, "this message is not delivered in band; acknowledge it with run_ack");
+      return refuse(ReasonCode.INVALID_ARGUMENT, "this message is not delivered in band");
     }
     if (row.kind === MessageKind.HANDOFF_PACKAGE && !handoff) {
       return refuse(ReasonCode.HANDOFF_ACK_REQUIRED, "a handoff package is settled with handoff_ack");
@@ -2508,6 +2494,21 @@ export class Outbox {
         payload: readPayload(row.payload_json),
       }));
     });
+  }
+
+  /**
+   * `pendingInBandFor`, handed over: in the same transaction every returned in-band row except a
+   * `HANDOFF_PACKAGE` moves PENDING -> ACKED through `#acknowledgeInBandInTx`, with its
+   * compare-and-set, `exactHolderTarget` fence and `OUTBOX_ACKED_IN_BAND` audit. The read is the
+   * receipt: a lost turn after it is run state's to notice (plan recovery, the watchdog's run
+   * progress), not the outbox's. A `HANDOFF_PACKAGE` is returned unsettled, for `handoff_ack`.
+   */
+  takeInBandFor(sessionId: string, sessionIncarnation: string): InBandDispatch[] {
+    return this.db.tx(() => this.pendingInBandFor(sessionId, sessionIncarnation).filter((message) => {
+      if (message.kind === MessageKind.HANDOFF_PACKAGE) return true;
+      const row = this.db.get<RawOutbox>(`SELECT * FROM outbox WHERE message_id = ?`, [message.messageId]);
+      return row !== undefined && this.#acknowledgeInBandInTx(row, sessionId, sessionIncarnation).allowed;
+    }));
   }
 
   /**

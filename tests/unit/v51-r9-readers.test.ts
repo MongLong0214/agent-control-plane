@@ -1,5 +1,3 @@
-import { createCtoMcpPort } from "../../src/mcp/cto-server.ts";
-import { respond } from "../../src/mcp/shared.ts";
 import type { Node } from "typescript";
 import { afterAll, expect, it } from "vitest";
 import { MessageKind } from "../../src/outbox/envelope.ts";
@@ -28,15 +26,6 @@ const fixture = (outcome: "withheld" | "timeout" = "withheld") => {
       failureClass: "unknown_observed", retryable: false, error: "injected timeout", destination });
   return { h, seeded, session, claim, receipt };
 };
-
-it("FCR-17: external role_dispatch_ack refusal must disclose the held unknown outcome", () => {
-  const f = fixture();
-  try {
-    const receipt = respond(createCtoMcpPort(f.h.cp).acknowledgeInBand(f.claim.messageId, f.session.sessionId, f.session.incarnation));
-    const body = JSON.parse(receipt.content[0]!.text);
-    expect(body.evidence).toMatchObject({ status: "OUTCOME_UNKNOWN", delivery: UNKNOWN, delivered: false, completed: false, automaticResendHeld: true });
-  } finally { f.h.cp.close(); }
-});
 
 it("FCR-17: generic stale ACK refusal discloses the held unknown outcome", () => {
   const f = fixture();

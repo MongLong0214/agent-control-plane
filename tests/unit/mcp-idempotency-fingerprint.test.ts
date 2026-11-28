@@ -11,7 +11,6 @@ import { createHermesMcpPort, createHermesServer } from "../../src/mcp/hermes-se
 import { HERMES_PROVENANCE_META_KEY } from "../../src/mcp/hermes-provenance.ts";
 import { idempotentMcpMutation, ok, type McpMutationRequest } from "../../src/mcp/shared.ts";
 import { isMcpReservationInFlight } from "../../src/ingress/ingress-guard.ts";
-import { MessageKind } from "../../src/outbox/envelope.ts";
 import { cleanupTempDirs, seedRun, tempDir } from "../helpers/fixtures.ts";
 import { bindCeo, bindWorker, bootstrapCtoProvider, dispatchBootstrapRun, makeHarness, reviewerPass, type Harness } from "../helpers/harness.ts";
 import { callCtoTool } from "../helpers/cto-tool.ts";
@@ -56,14 +55,6 @@ function value<T>(d: { allowed: boolean; value?: T; message?: string }): T {
   if (!d.allowed) throw new Error(d.message);
   return d.value!;
 }
-function enqueue(f: Fixture, key: string) {
-  const row = value(f.h.cp.outbox.enqueue({ idempotencyKey: key, roleKey: f.run.roleKey,
-    bindingGeneration: 1, targetSessionId: f.run.sessionId, runId: f.run.runId,
-    kind: MessageKind.RUN_DISPATCH, payload: { runId: f.run.runId } }));
-  // A local fixture of a transport-accepted row; no transport is invoked.
-  f.h.cp.db.run("UPDATE outbox SET status = 'SENT' WHERE message_id = ?", [row.messageId]);
-  return row.messageId;
-}
 
 interface Case {
   name: string; server: "cto" | "hermes";
@@ -71,11 +62,6 @@ interface Case {
 }
 
 const cases: Case[] = [
-  { name: "run_ack", server: "cto", setup(f) {
-    const a = enqueue(f, "message-a"), b = enqueue(f, "message-b");
-    return { first: { runId: f.run.runId, messageId: a }, changed: { runId: f.run.runId, messageId: b }, spy: vi.spyOn(f.h.cp.outbox, "acknowledge"),
-      check: () => expect(f.h.cp.outbox.get(b)?.status).toBe("SENT") };
-  } },
   { name: "plan_submit", server: "cto", setup(f) {
     return { first: { runId: f.run.runId, plan: { summary: "first" }, tasks },
       changed: { runId: f.run.runId, plan: { summary: "second" }, tasks: [{ ...tasks[0], title: "second task" }] },
@@ -214,7 +200,7 @@ describe("completed MCP keys bind the parsed request", () => {
   });
 });
 
-it("run_ack refuses replay after a new generation is bound to the same session", async () => {
+it("escalation_open refuses replay after a new generation is bound to the same session", async () => {
   const f = fixture();
   // seedRun intentionally omits credentials. Give its fixture session a test-owned
   // credential before exercising the real socket authenticator.
@@ -225,9 +211,10 @@ it("run_ack refuses replay after a new generation is bound to the same session",
   const listeners = await startLocalMcpListeners(f.h.cp, tempDir("idem-sibling-sockets-"), token);
   const call = (args: Args) => callMcpToolOverSocket(listeners.socketPaths[1]!, {
     token, sessionId: f.run.sessionId, sessionSecret: rotated.sessionSecret,
-  }, "run_ack", args);
+  }, "escalation_open", args);
   try {
-    const args = { runId: f.run.runId, messageId: enqueue(f, "generation-message"), idempotencyKey: "generation-key" };
+    const args = { runId: f.run.runId, question: "generation?", options: ["yes"], ctoRecommendation: "yes", whyItMatters: "review",
+      blocksCriticalPath: false, idempotencyKey: "generation-key" };
     const first = await call(args);
     expect(first).toMatchObject({ ok: true });
     // Reconnect under the newly current assignment; keep the run pinned to the old generation.
@@ -279,7 +266,7 @@ it("escalation_resolve keeps its durable digest alongside shared replay verifica
 it.each(["cto", "hermes"] as const)("%s returns the first success on a legitimate lost-response retry", async server => {
   const f = fixture();
   try {
-    const c = cases.find(c => c.server === server && c.name === (server === "cto" ? "run_ack" : "run_create"))!;
+    const c = cases.find(c => c.server === server && c.name === (server === "cto" ? "escalation_open" : "run_create"))!;
     const setup = await c.setup(f);
     const args = { ...setup.first, idempotencyKey: "lost-response" };
     const call = () => server === "cto" ? callCtoTool(f.h, f.peer, c.name, args) : hermes(f.h, f.ceo, c.name, args);
