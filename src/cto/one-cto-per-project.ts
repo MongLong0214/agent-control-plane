@@ -6,8 +6,8 @@ import { readProcessArgv, readProcessStartToken } from "../core/process-argv.ts"
 
 /**
  * One project, one CTO process (owner directive 2026-11-18). This is the single check every door that
- * can start or admit a CTO asks: the resident provisioner before it creates a tmux session, the
- * canonical rotation launcher before it starts the target, the daemon's claim before it binds a
+ * can start or admit a CTO asks: the resident provisioner before it creates a tmux session,
+ * `agentctl cto` before it starts a canonical CTO, the daemon's claim before it binds a
  * claimant, and the doctor when it looks for two. Nothing here is copied into a caller; a caller passes
  * a role scope and a reader and gets the answer.
  *
