@@ -123,6 +123,27 @@ export interface WorkResources { repositoryNodeId: string; milestones: WorkMiles
  */
 export interface GenesisResourceUnmet { resource: "label" | "milestone" | "issue"; key: string; problem: "absent" | "differs" | "milestone" }
 
+/**
+ * A repository addressed by its immutable node id alone: each call takes no owner/name and must never be
+ * built from a request addressed by one, since a name can be re-pointed between any check and a write,
+ * and a readback afterwards cannot undo writing to another repository. A public genesis clears its create
+ * marker from the description, then makes the repository public: two requests, in that order, each read
+ * back through `observe`, never one request checked afterwards.
+ *
+ * The production port does not provide it: no ID-bound repository write is proven on GitHub.com for the
+ * `gh` user token. REST updates a repository by owner/name; GraphQL's UpdateRepositoryInput has no
+ * visibility; a numeric-id route (`/repositories/{id}`) is documented for reads only, and this port
+ * records no numeric id.
+ */
+export interface RepositoryByIdPort {
+  /** The repository at this node id, whatever name points at it now; null when none is. */
+  observe(repositoryNodeId: string): Promise<ObservedRepository | null>;
+  /** Sets the description empty, and nothing else. Returns GitHub's answer. */
+  clearDescription(repositoryNodeId: string): Promise<ObservedRepository>;
+  /** Sets the visibility public, and nothing else. Returns GitHub's answer. */
+  publish(repositoryNodeId: string): Promise<ObservedRepository>;
+}
+
 export interface GitHubWritePort {
   observeRepository(target: GitHubRepositoryTarget): Promise<ObservedRepository | null>;
   /**
@@ -137,6 +158,12 @@ export interface GitHubWritePort {
     description: string,
     autoInit?: boolean,
   ): Promise<ObservedRepository>;
+  /**
+   * Public genesis only: the repository addressed by its immutable node id (`RepositoryByIdPort`). The
+   * production port does not provide it, so a public genesis stops PUBLISH_UNBOUND before its first write
+   * after the create, with the repository private.
+   */
+  repositoryById?: RepositoryByIdPort;
   observeGenesisPull?(target:GitHubRepositoryTarget, marker:string):Promise<GenesisPull|null>;
   openGenesisPull?(target:GitHubRepositoryTarget, marker:string):Promise<void>;
   mergeGenesisPull?(target:GitHubRepositoryTarget, pull:GenesisPull, workflows:readonly {path:string;checkName:string;approvedDigest:string}[]):Promise<void>;

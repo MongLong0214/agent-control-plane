@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { expect } from "vitest";
 import { bytesDigest, type GenesisBundle } from "../../src/bootstrap/genesis-bundle.ts";
 import { currentBootstrapPlan, planForSubmission } from "../../src/bootstrap/bootstrap-plan.ts";
-import type { GenesisPull } from "../../src/bootstrap/github-write-port.ts";
+import type { GenesisPull, ObservedRepository, RepositoryByIdPort } from "../../src/bootstrap/github-write-port.ts";
 import { manifestDigest, projectManifestSchema } from "../../src/contracts/manifest.ts";
 import { digestOf } from "../../src/core/digest.ts";
 import { git } from "../../src/git/git.ts";
@@ -13,7 +13,7 @@ import {
   mergeBootstrapGenesis,
   observeApprovedWorkflowChecks,
 } from "../../src/github/github-kernel.ts";
-import { FakeGitHub, type Target } from "./fake-github-write-port.ts";
+import { type FakeRepository, FakeGitHub, type Target } from "./fake-github-write-port.ts";
 import { tempDir } from "./fixtures.ts";
 import { fixtureManifest } from "./harness.ts";
 
@@ -87,6 +87,28 @@ export class GenesisGitHub extends FakeGitHub {
   events: string[] = [];
   marker = "";
   fault: GenesisFault | null = null;
+  /** The branch GitHub's initialization makes, and whether its head is given a parent (not GitHub's own commit). */
+  autoInitBranch = "main";
+  autoInitParent = false;
+  /** ID-bound description clears and publishes sent, landed or not. */
+  clears = 0;
+  publishes = 0;
+  /** Every visibility and description change on any repository this double holds, with the node it changed. */
+  visibilityChanges: Array<{ nodeId: string; visibility: string }> = [];
+  descriptionChanges: Array<{ nodeId: string; description: string }> = [];
+  /** Every repository this double's create made, found by node id whatever name points at it later. */
+  readonly created: FakeRepository[] = [];
+  /**
+   * Where an ID-bound write is lost: `response` after it landed, `request` before, `response-and-readback`
+   * after it, with the read by id that follows failing too. `ignored` (clear only): answered, nothing changed.
+   */
+  clearFault: "response" | "request" | "response-and-readback" | "ignored" | null = null;
+  publishFault: "response" | "request" | "response-and-readback" | null = null;
+  /** Called inside an ID-bound write, before it changes anything: a name re-pointed at the moment of the change. */
+  beforeIdWrite: ((nodeId: string) => Promise<void>) | null = null;
+  /** Repository and `main` reads, the create, the ID-bound reads and writes, and protections, in order, with the identities they carried. */
+  trace: string[] = [];
+  private failIdRead = false;
   private readonly suites = new Map<number, { head: string; path: string }>();
   private readbackArmed = false;
   private nextId = 1;
@@ -101,17 +123,23 @@ export class GenesisGitHub extends FakeGitHub {
   override async createRepository(target: Target, visibility: string, description?: string, autoInit?: boolean) {
     expect(autoInit).toBe(true);
     this.events.push("create-repository");
+    this.trace.push(`create:${visibility}`);
     this.creates++;
     await super.createRepository(target, visibility, description);
     const repo = this.repository(target.owner, target.name)!;
+    this.created.push(repo);
     const seed = tempDir("github-autoinit-");
-    await git(seed, ["init", "-b", "main"]);
-    writeFileSync(join(seed, "README.md"), "# GitHub initialization\n");
-    await git(seed, ["add", "README.md"]);
-    await git(seed, ["-c", "user.name=GitHub", "-c", "user.email=github@local", "commit", "-m", "Initial commit"]);
-    await git(seed, ["push", repo.bare, "HEAD:refs/heads/main"]);
-    repo.defaultBranch = "main";
-    const shaped = (await this.observeRepository(target))!;
+    await git(seed, ["init", "-b", this.autoInitBranch]);
+    const commit = async (message: string) => {
+      writeFileSync(join(seed, "README.md"), `# ${message}\n`);
+      await git(seed, ["add", "README.md"]);
+      await git(seed, ["-c", "user.name=GitHub", "-c", "user.email=github@local", "commit", "-m", message]);
+    };
+    await commit("Initial commit");
+    if (this.autoInitParent) await commit("A commit on top of the initialization");
+    await git(seed, ["push", repo.bare, `HEAD:refs/heads/${this.autoInitBranch}`]);
+    repo.defaultBranch = this.autoInitBranch;
+    const shaped = (await super.observeRepository(target))!;
     this.lose("create-repository");
     // The create is answered; the read of its initialized head that follows is what fails.
     if (this.fault === "create-repository-readback") {
@@ -121,16 +149,77 @@ export class GenesisGitHub extends FakeGitHub {
     return shaped;
   }
 
+  override async observeRepository(target: Target) {
+    const observed = await super.observeRepository(target);
+    this.trace.push(observed === null ? "repository:absent" : `repository:${observed.nodeId}:${observed.visibility}`);
+    return observed;
+  }
+
   override async observeBranch(target: Target, branch: string) {
     if (this.readbackArmed && branch === "main") {
       this.readbackArmed = false;
       throw new Error("HTTP 502 on the initialized-head read");
     }
-    return super.observeBranch(target, branch);
+    const observed = await super.observeBranch(target, branch);
+    if (branch === "main") this.trace.push(`branch:main:${observed?.headSha ?? "absent"}`);
+    return observed;
+  }
+
+  /**
+   * A repository addressed by its node id, which the production port does not have (no ID-bound GitHub.com
+   * write is proven): each call finds the repository by its node id alone, whatever name now points where.
+   * Set to `undefined` to stand for the production port, on which a public genesis stops PUBLISH_UNBOUND.
+   */
+  repositoryById: RepositoryByIdPort | undefined = {
+    observe: async (nodeId) => {
+      if (this.failIdRead) {
+        this.failIdRead = false;
+        this.trace.push("id-read:unanswered");
+        throw new Error("HTTP 502 on the read by id");
+      }
+      const repo = this.created.find((candidate) => candidate.nodeId === nodeId);
+      this.trace.push(repo === undefined ? `id-read:${nodeId}:absent` : `id-read:${nodeId}:${repo.visibility}:${repo.description === "" ? "empty" : "described"}`);
+      return repo === undefined ? null : this.shapeOf(repo);
+    },
+    clearDescription: async (nodeId) => {
+      this.trace.push(`clear:${nodeId}`);
+      this.clears++;
+      return this.idWrite(nodeId, this.clearFault, () => { this.clearFault = null; }, (repo) => {
+        repo.description = "";
+        this.descriptionChanges.push({ nodeId: repo.nodeId, description: "" });
+      });
+    },
+    publish: async (nodeId) => {
+      this.trace.push(`publish:${nodeId}`);
+      this.publishes++;
+      return this.idWrite(nodeId, this.publishFault, () => { this.publishFault = null; }, (repo) => {
+        repo.visibility = "public";
+        this.visibilityChanges.push({ nodeId: repo.nodeId, visibility: "public" });
+      });
+    },
+  };
+
+  private shapeOf(repo: FakeRepository): ObservedRepository {
+    return { nodeId: repo.nodeId, fullName: `${repo.owner}/${repo.name}`, visibility: repo.visibility, description: repo.description, defaultBranch: repo.defaultBranch };
+  }
+
+  private async idWrite(nodeId: string, fault: string | null, spend: () => void, change: (repo: FakeRepository) => void): Promise<ObservedRepository> {
+    await this.beforeIdWrite?.(nodeId);
+    const repo = this.created.find((candidate) => candidate.nodeId === nodeId);
+    if (repo === undefined) throw new Error(`HTTP 404 no repository ${nodeId}`);
+    if (fault !== null) spend();
+    if (fault === "request") throw new Error("connection reset before the write reached GitHub");
+    if (fault !== "ignored") change(repo);
+    if (fault === "response" || fault === "response-and-readback") {
+      if (fault === "response-and-readback") this.failIdRead = true;
+      throw new Error("connection reset after the write reached GitHub");
+    }
+    return this.shapeOf(repo);
   }
 
   override async protectBranch(target: Target, branch: string, desired: Parameters<FakeGitHub["protectBranch"]>[2]) {
     this.events.push("protect-" + branch);
+    this.trace.push("protect:" + branch);
     await super.protectBranch(target, branch, desired);
     this.lose(branch === "main" ? "protect-main" : "protect-dev");
   }

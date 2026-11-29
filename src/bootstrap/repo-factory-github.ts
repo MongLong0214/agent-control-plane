@@ -531,6 +531,14 @@ export const pendingWriteSchema = z
       })
       .strict()
       .optional(),
+    /**
+     * Public genesis — repository: the ID-bound clear of this create's marker from the description, and
+     * then the ID-bound publish, of the node id this create was answered with, each recorded before it is
+     * sent. Once recorded neither is sent again: a readback by that id that does not show it done stops in
+     * doubt, the repository private. Optional, so a ledger stored before them still parses.
+     */
+    descriptionClearRequested: z.object({ nodeId: z.string().min(1), requestedAt: z.string().min(1) }).strict().optional(),
+    publishRequested: z.object({ nodeId: z.string().min(1), requestedAt: z.string().min(1) }).strict().optional(),
   })
   .strict();
 
@@ -912,8 +920,18 @@ export const applyGitHubOperations = async (
     visibility: observed.visibility,
   });
 
-  /** The repository GitHub reports must be the planned one, at the approved visibility. */
-  const judgeRepository = (observed: ObservedRepository, operationId: string | null): Decision<void> => {
+  /**
+   * A public genesis creates its repository private and publishes that node, by its id, only once its
+   * readback shows it on `main` at a parentless head (`publishById` below), so an initialization that does
+   * not match is never left public. The plan and the approval still say public.
+   */
+  const privateFirst = isGenesisPlan(execution.operations) && execution.visibility === "public";
+
+  /**
+   * The repository GitHub reports must be the planned one, at the approved visibility — or, `unpublished`,
+   * at one a public genesis's repository may show before its receipt.
+   */
+  const judgeRepository = (observed: ObservedRepository, operationId: string | null, unpublished?: readonly string[]): Decision<void> => {
     if (!sameGitHubName(observed.fullName, `${target.owner}/${target.name}`)) {
       return stop(
         ReasonCode.RESOURCE_COLLISION,
@@ -924,18 +942,27 @@ export const applyGitHubOperations = async (
         false,
       );
     }
-    if (observed.visibility !== execution.visibility) {
+    if (unpublished === undefined ? observed.visibility !== execution.visibility : !unpublished.includes(observed.visibility)) {
       return stop(
         ReasonCode.BOOTSTRAP_CONTRACT_DRIFT,
         "VISIBILITY_MISMATCH",
-        `GitHub reports ${observed.fullName} as ${observed.visibility}, and the approval covers ${execution.visibility}`,
+        unpublished === undefined
+          ? `GitHub reports ${observed.fullName} as ${observed.visibility}, and the approval covers ${execution.visibility}`
+          : `GitHub reports ${observed.fullName} as ${observed.visibility}; before this operation's publish is read back it may only be ${unpublished.join(" or ")}`,
         operationId,
-        { observed: readbackOf(observed) },
+        unpublished === undefined ? { observed: readbackOf(observed) } : { observed: readbackOf(observed), accepted: [...unpublished] },
         false,
       );
     }
     return allow(ReasonCode.OK, undefined);
   };
+
+  /**
+   * Public genesis: private until this operation has asked to publish it; after that, public too, since
+   * a publish whose answer was lost may have landed.
+   */
+  const unpublishedVisibilities = (intent: PendingWrite | undefined): readonly string[] | undefined =>
+    !privateFirst ? undefined : intent?.publishRequested === undefined ? ["private"] : ["private", "public"];
 
   /**
    * #1269 — a repository this operation's create made allows ordinary merge commits only, as the create
@@ -1140,7 +1167,7 @@ export const applyGitHubOperations = async (
           false,
         );
       }
-      const judged = judgeRepository(observed.value, id);
+      const judged = judgeRepository(observed.value, id, unpublishedVisibilities(pendingWrite));
       if (!judged.allowed) return judged as Decision<Step>;
       const merges = judgeMergeMethods(observed.value, pendingWrite);
       if (!merges.allowed) return merges as Decision<Step>;
@@ -1188,7 +1215,7 @@ export const applyGitHubOperations = async (
     };
     begin(intent);
     // The initialization option is always stated, never left to the port's default (#246 C5).
-    const created = await remote(id, () => port.createRepository(target, execution.visibility, marker, operation.desiredState.autoInit === true));
+    const created = await remote(id, () => port.createRepository(target, privateFirst ? "private" : execution.visibility, marker, operation.desiredState.autoInit === true));
     if (!created.allowed) return created as Decision<Step>;
     // Review C5I-R1-03 — an answer that names no valid repository identity is not an answer: the create
     // may still have landed, so it is neither recorded as the create's identity nor accepted, and the
@@ -1205,7 +1232,7 @@ export const applyGitHubOperations = async (
     }
     const answered: PendingWrite = { ...intent, respondedNodeId: created.value.nodeId };
     begin(answered);
-    const createdJudged = judgeRepository(created.value, id);
+    const createdJudged = judgeRepository(created.value, id, unpublishedVisibilities(answered));
     if (!createdJudged.allowed) return createdJudged as Decision<Step>;
     const reread = await remote(id, () => port.observeRepository(target));
     if (!reread.allowed) return reread as Decision<Step>;
@@ -1229,7 +1256,7 @@ export const applyGitHubOperations = async (
         false,
       );
     }
-    const rereadJudged = judgeRepository(reread.value, id);
+    const rereadJudged = judgeRepository(reread.value, id, unpublishedVisibilities(answered));
     if (!rereadJudged.allowed) return rereadJudged as Decision<Step>;
     const rereadMerges = judgeMergeMethods(reread.value, answered);
     if (!rereadMerges.allowed) return rereadMerges as Decision<Step>;
@@ -1247,6 +1274,117 @@ export const applyGitHubOperations = async (
       },
       outcome: "written",
     });
+  };
+
+  /**
+   * Public genesis — the repository this operation created private, read back at the node id its create was
+   * answered with (in the ledger since that answer), on `main`, at a parentless head, is published by that id
+   * in two requests, in order: the create marker cleared from its description, read back empty by the id; then
+   * its visibility made public, read back public by the id. With no port that addresses a repository by its id
+   * (production) neither is sent: the step stops PUBLISH_UNBOUND, the repository private, with what was
+   * verified. Each request is recorded with the pending create before it is sent and never sent again; a lost
+   * answer is recovered by reading the same id back, and a readback that does not show it done stops in doubt,
+   * unpublished. Nothing is deleted or created again.
+   */
+  const publishById = async (
+    id: string,
+    unpublished: ObservedRepository,
+    verified: { defaultBranch: string; initializedHead: string },
+  ): Promise<Decision<ObservedRepository>> => {
+    const nodeId = unpublished.nodeId;
+    const intentNow = (): PendingWrite | undefined => pending.get(id);
+    if (intentNow()?.respondedNodeId !== nodeId) {
+      return stop(
+        ReasonCode.RESOURCE_COLLISION,
+        "WRONG_TARGET",
+        `${target.owner}/${target.name} reads as ${nodeId}, and this operation's create was answered with ${intentNow()?.respondedNodeId ?? "no identity"}`,
+        id,
+        { recordedNodeId: intentNow()?.respondedNodeId ?? null, observedNodeId: nodeId },
+        false,
+      );
+    }
+    const byId = port.repositoryById;
+    if (byId === undefined) {
+      return stop(
+        ReasonCode.BOOTSTRAP_APPLICATION_NOT_AVAILABLE,
+        "PUBLISH_UNBOUND",
+        `${target.owner}/${target.name} (${nodeId}) is verified private on ${verified.defaultBranch} at the parentless ${verified.initializedHead}; this GitHub port cannot write to a repository by its id, so its description is not cleared, it is not published, and it stays private`,
+        id,
+        { repository: readbackOf(unpublished), ...verified, stoppedBefore: "clear-description" },
+        false,
+      );
+    }
+    const inDoubt = (refusal: string, message: string, more: Evidence): Decision<ObservedRepository> =>
+      stop(ReasonCode.BOOTSTRAP_APPLICATION_IN_PROGRESS, refusal, message, id, { indeterminate: true, repositoryNodeId: nodeId, ...more }, false);
+    /** By the id, never the name: the repository is the planned one, at a visibility it may show now. */
+    const readById = async (when: string): Promise<Decision<ObservedRepository>> => {
+      const read = await remote(id, () => byId.observe(nodeId));
+      if (!read.allowed) return read;
+      if (read.value === null) {
+        return stop(ReasonCode.BOOTSTRAP_CONTRACT_DRIFT, "RESUMED_RESOURCE_ABSENT", `no repository is at ${nodeId} ${when}`, id, { recordedNodeId: nodeId }, false);
+      }
+      if (read.value.nodeId !== nodeId) {
+        return stop(ReasonCode.RESOURCE_COLLISION, "WRONG_TARGET", `GitHub answered a read of ${nodeId} for ${read.value.nodeId}`, id, { recordedNodeId: nodeId, observedNodeId: read.value.nodeId }, false);
+      }
+      const judged = judgeRepository(read.value, id, unpublishedVisibilities(intentNow()));
+      if (!judged.allowed) return judged as Decision<ObservedRepository>;
+      return allow(ReasonCode.OK, read.value);
+    };
+    /** One request, sent once: its answer is kept only to be compared; what counts is the readback. */
+    const send = async (request: () => Promise<ObservedRepository>): Promise<Decision<Evidence>> => {
+      try {
+        const answered = await request();
+        if (answered.nodeId === nodeId) return allow(ReasonCode.OK, {});
+        return stop(ReasonCode.RESOURCE_COLLISION, "WRONG_TARGET", `GitHub answered a write to ${nodeId} for ${answered.nodeId}`, id, { recordedNodeId: nodeId, observedNodeId: answered.nodeId }, false);
+      } catch (error) {
+        return allow(ReasonCode.OK, { remote: describeFailure(error) });
+      }
+    };
+    const described = (repository: ObservedRepository): boolean => repository.description !== null && repository.description !== "";
+
+    let current = await readById("before its description is cleared");
+    if (!current.allowed) return current;
+    if (described(current.value)) {
+      const recorded = intentNow()?.descriptionClearRequested;
+      if (recorded !== undefined || intentNow()?.publishRequested !== undefined) {
+        return inDoubt("DESCRIPTION_CLEAR_UNCONFIRMED", `${nodeId} still has a description after a clear this operation sent; it is not sent again, and the repository is not published`, {
+          descriptionClearRequested: recorded ?? null,
+        });
+      }
+      const requested = { nodeId, requestedAt: clock.nowIso() };
+      begin({ ...intentNow()!, descriptionClearRequested: requested });
+      const cleared = await send(() => byId.clearDescription(nodeId));
+      if (!cleared.allowed) return cleared as Decision<ObservedRepository>;
+      current = await readById("after its description was cleared");
+      if (!current.allowed) return current;
+      if (described(current.value)) {
+        return inDoubt("DESCRIPTION_CLEAR_UNCONFIRMED", `${nodeId} still has a description after its clear; it is not sent again, and the repository is not published`, {
+          descriptionClearRequested: requested,
+          ...cleared.value,
+        });
+      }
+    }
+    // Public only after this operation asked (`unpublishedVisibilities`): its earlier publish landed.
+    if (current.value.visibility === "public") return allow(ReasonCode.OK, current.value);
+    const recordedPublish = intentNow()?.publishRequested;
+    if (recordedPublish !== undefined) {
+      return inDoubt("PUBLICATION_UNCONFIRMED", `${nodeId} reads ${current.value.visibility} after a publish this operation sent; it is not sent again, and the repository stays private`, {
+        publishRequested: recordedPublish,
+      });
+    }
+    const requested = { nodeId, requestedAt: clock.nowIso() };
+    begin({ ...intentNow()!, publishRequested: requested });
+    const published = await send(() => byId.publish(nodeId));
+    if (!published.allowed) return published as Decision<ObservedRepository>;
+    const after = await readById("after its publish");
+    if (!after.allowed) return after;
+    if (after.value.visibility !== "public") {
+      return inDoubt("PUBLICATION_UNCONFIRMED", `${nodeId} reads ${after.value.visibility} after its publish; it is not sent again, and the repository stays as GitHub shows it`, {
+        publishRequested: requested,
+        ...published.value,
+      });
+    }
+    return allow(ReasonCode.OK, after.value);
   };
 
   /**
@@ -1319,8 +1457,12 @@ export const applyGitHubOperations = async (
         false,
       );
     }
-    const judged = judgeRepository(observed.value, id);
+    // A resumed receipt was written after the publish was read back; anything else is still unpublished.
+    const unpublished = outcome === "resumed" ? undefined : unpublishedVisibilities(pending.get(id));
+    const judged = judgeRepository(observed.value, id, unpublished);
     if (!judged.allowed) return judged as Decision<Step>;
+    /** Public genesis: what a refusal before the publish leaves — this node, as GitHub reports it, private. */
+    const keptUnpublished: Evidence = unpublished === undefined ? {} : { repository: readbackOf(observed.value) };
     const reportedDefault = observed.value.defaultBranch;
     if (reportedDefault === null) {
       return unobserved(`GitHub reports no default branch for ${target.owner}/${target.name} after a create that asked it to initialize one`, {
@@ -1333,7 +1475,7 @@ export const applyGitHubOperations = async (
         "INITIALIZED_BRANCH_MISMATCH",
         `GitHub initialized ${reportedDefault} as the default branch, and the plan's default branch is ${branch}`,
         id,
-        { observed: reportedDefault, planned: branch },
+        { observed: reportedDefault, planned: branch, ...keptUnpublished },
         false,
       );
     }
@@ -1384,12 +1526,18 @@ export const applyGitHubOperations = async (
         "INITIALIZED_HEAD_HAS_PARENT",
         `${branch}'s head has a parent, so it is not the commit GitHub's initialization made`,
         id,
-        { head: initializedHead, parents },
+        { head: initializedHead, parents, ...keptUnpublished },
         false,
       );
     }
+    let final = observed.value;
+    if (unpublished !== undefined) {
+      const published = await publishById(id, observed.value, { defaultBranch: branch, initializedHead });
+      if (!published.allowed) return published as Decision<Step>;
+      final = published.value;
+    }
     return allow(ReasonCode.OK, {
-      receipt: { ...receipt, observed: { ...readbackOf(observed.value), defaultBranch: branch, initializedHead } },
+      receipt: { ...receipt, observed: { ...readbackOf(final), defaultBranch: branch, initializedHead } },
       outcome,
     });
   };
