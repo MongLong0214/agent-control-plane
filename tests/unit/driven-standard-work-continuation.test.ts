@@ -1150,6 +1150,161 @@ describe("#1486 — a retired-model worker is replaced however it got there: mov
       expect(markers(f, STANDARD_WORK_CONTINUATION_STALLED, runId).map((evidence) => evidence["taskState"])).toEqual([RETIRED]);
     });
   });
+
+  it("#1516 — the replacement's interruption is woken once: the STAFFED wake and blocker its retired predecessor spent do not stand for it", async () => {
+    await withBootstrapRuntime(async (f) => {
+      const cp = f.harness.cp;
+      const { owner, runId, sessionId, roleKey, taskId } = await stalledAfterPlan(f, "std-replaced-staffed", "ignore");
+      const at = (taskState: string) => ({ runId, roleKey, bindingGeneration: 1, taskId, taskState });
+      const workerRole = roleKeyFor(Role.WORKER, { taskId });
+      const pass = async (expected: { woken: unknown[]; stalled: unknown[] }) => {
+        const turns = f.finishedTurns(sessionId);
+        expect(f.daemon.wakeStandardWorkContinuation()).toEqual(expected);
+        if (expected.woken.length > 0) await f.awaitFinishedTurns(sessionId, turns + 1);
+        await idle(f, sessionId);
+      };
+      // Generation 1 is staffed and interrupted before its first execution: woken once, then a blocker.
+      bindRunWorker(f, runId, taskId);
+      await pass({ woken: [at(STAFFED)], stalled: [] });
+      await pass({ woken: [], stalled: [at(STAFFED)] });
+      // It moves onto a retired model, its owner is woken for that, and generation 2 replaces it.
+      moveWorker(f, runId, taskId, { provider: "gpt", model: "gpt-6.1-sol" });
+      await pass({ woken: [at(RETIRED)], stalled: [] });
+      expect(cp.bindings.revoke(workerRole, "test: retired worker replaced").allowed).toBe(true);
+      bindRunWorker(f, runId, taskId, { provider: "gpt", model: "gpt-6.2-sol" });
+      expect(cp.bindings.active(workerRole)).toMatchObject({ bindingGeneration: 2 });
+      // The replacement's turn ended before its first execution: a STAFFED state of its own, woken once, then one blocker.
+      await pass({ woken: [at(STAFFED)], stalled: [] });
+      expect(owner.prompts.at(-1)).toContain(
+        `The control plane woke you for: ${standardWorkContinuationTriggerKind(runId, taskId, STAFFED)}.`,
+      );
+      await pass({ woken: [], stalled: [at(STAFFED)] });
+      expect(f.daemon.wakeStandardWorkContinuation()).toEqual(nothing);
+      const keyed = (kind: string) =>
+        markers(f, kind, runId).map((evidence) => [evidence["taskState"], evidence["workerBindingGeneration"]]);
+      expect(keyed(STANDARD_WORK_CONTINUATION_WAKE)).toEqual([[STAFFED, 1], [RETIRED, 1], [STAFFED, 2]]);
+      expect(keyed(STANDARD_WORK_CONTINUATION_STALLED)).toEqual([[STAFFED, 1], [STAFFED, 2]]);
+    });
+  });
+
+  /** A once-marker as a build before #1516 wrote it, at the clock's now: no workerBindingGeneration, and a trigger id without one. */
+  const seedLegacyMarker = (
+    f: BootstrapRuntimeFixture,
+    kind: string,
+    run: { runId: string; roleKey: string; sessionId: string; dispatch: { messageId: string } },
+    taskId: string,
+    taskState: string,
+  ): void => {
+    const cp = f.harness.cp;
+    const wake = kind === STANDARD_WORK_CONTINUATION_WAKE;
+    const recorded = cp.audit.record({
+      kind,
+      reasonCode: wake ? ReasonCode.OK : ReasonCode.WORKER_BINDING_REQUIRED,
+      runId: run.runId,
+      projectId: cp.runs.require(run.runId).projectId,
+      sessionId: run.sessionId,
+      roleKey: run.roleKey,
+      evidence: {
+        bindingGeneration: 1, taskId, taskState, messageId: run.dispatch.messageId,
+        ...(wake
+          ? { triggerId: standardWorkContinuationTriggerId(run.runId, taskId, taskState) }
+          : { reason: "the continuation wake for this task ran and the task is still in that state, READY with no execution; it is not woken again" }),
+      },
+    });
+    expect(recorded.allowed).toBe(true);
+  };
+
+  it("#1516 — a STAFFED or RETIRED marker written before markers named the worker still stands for that worker: no wake after the upgrade", async () => {
+    await withBootstrapRuntime(async (f) => {
+      const run = await stalledAfterPlan(f, "std-legacy-same", "ignore");
+      const { runId, roleKey, taskId } = run;
+      const at = (taskState: string) => ({ runId, roleKey, bindingGeneration: 1, taskId, taskState });
+      bindRunWorker(f, runId, taskId);
+      f.harness.clock.advance(1_000);
+      seedLegacyMarker(f, STANDARD_WORK_CONTINUATION_WAKE, run, taskId, STAFFED);
+      // Its wake was spent before the upgrade: one blocker, and no second wake.
+      expect(f.daemon.wakeStandardWorkContinuation()).toEqual({ woken: [], stalled: [at(STAFFED)] });
+      expect(f.daemon.wakeStandardWorkContinuation()).toEqual(nothing);
+      // The same generation moves onto a retired model, and that wake was spent before the upgrade too.
+      moveWorker(f, runId, taskId, { provider: "gpt", model: "gpt-6.1-sol" });
+      f.harness.clock.advance(1_000);
+      seedLegacyMarker(f, STANDARD_WORK_CONTINUATION_WAKE, run, taskId, RETIRED);
+      expect(f.daemon.wakeStandardWorkContinuation()).toEqual({ woken: [], stalled: [at(RETIRED)] });
+      expect(f.daemon.wakeStandardWorkContinuation()).toEqual(nothing);
+      expect(markers(f, STANDARD_WORK_CONTINUATION_WAKE, runId).map((evidence) => evidence["workerBindingGeneration"])).toEqual([undefined, undefined]);
+    });
+  });
+
+  it("#1516 — a marker written before markers named the worker does not stand for a replacement bound after it: woken exactly once", async () => {
+    await withBootstrapRuntime(async (f) => {
+      const cp = f.harness.cp;
+      const run = await stalledAfterPlan(f, "std-legacy-replaced", "ignore");
+      const { runId, sessionId, roleKey, taskId } = run;
+      const at = (taskState: string) => ({ runId, roleKey, bindingGeneration: 1, taskId, taskState });
+      const workerRole = roleKeyFor(Role.WORKER, { taskId });
+      bindRunWorker(f, runId, taskId);
+      f.harness.clock.advance(1_000);
+      // Before the upgrade, generation 1 was woken for and stalled.
+      seedLegacyMarker(f, STANDARD_WORK_CONTINUATION_WAKE, run, taskId, STAFFED);
+      seedLegacyMarker(f, STANDARD_WORK_CONTINUATION_STALLED, run, taskId, STAFFED);
+      f.harness.clock.advance(1_000);
+      expect(cp.bindings.revoke(workerRole, "test: worker replaced").allowed).toBe(true);
+      bindRunWorker(f, runId, taskId, { provider: "gpt", model: "gpt-6.2-sol" });
+      expect(cp.bindings.active(workerRole)).toMatchObject({ bindingGeneration: 2 });
+      const turns = f.finishedTurns(sessionId);
+      expect(f.daemon.wakeStandardWorkContinuation()).toEqual({ woken: [at(STAFFED)], stalled: [] });
+      await f.awaitFinishedTurns(sessionId, turns + 1);
+      await idle(f, sessionId);
+      expect(f.daemon.wakeStandardWorkContinuation()).toEqual({ woken: [], stalled: [at(STAFFED)] });
+      expect(f.daemon.wakeStandardWorkContinuation()).toEqual(nothing);
+      expect(f.finishedTurns(sessionId)).toBe(turns + 1);
+    });
+  });
+
+  /** The `at` of the only audit row of `kind` for the run. */
+  const legacyAt = (f: BootstrapRuntimeFixture, kind: string, runId: string): string => {
+    const rows = f.harness.cp.audit.byKind(kind).filter((row) => row.runId === runId);
+    expect(rows).toHaveLength(1);
+    return rows[0]!.at;
+  };
+
+  it("#1516 — a marker stored at the same instant as its own worker's bind still stands for that worker: no wake", async () => {
+    await withBootstrapRuntime(async (f) => {
+      const cp = f.harness.cp;
+      const run = await stalledAfterPlan(f, "std-legacy-same-instant", "ignore");
+      const { runId, roleKey, taskId } = run;
+      const at = (taskState: string) => ({ runId, roleKey, bindingGeneration: 1, taskId, taskState });
+      bindRunWorker(f, runId, taskId);
+      seedLegacyMarker(f, STANDARD_WORK_CONTINUATION_WAKE, run, taskId, STAFFED);
+      expect(legacyAt(f, STANDARD_WORK_CONTINUATION_WAKE, runId)).toBe(cp.bindings.active(roleKeyFor(Role.WORKER, { taskId }))!.createdAt);
+      expect(f.daemon.wakeStandardWorkContinuation()).toEqual({ woken: [], stalled: [at(STAFFED)] });
+      expect(f.daemon.wakeStandardWorkContinuation()).toEqual(nothing);
+    });
+  });
+
+  it("#1516 — a predecessor's marker stored at the same instant as the replacement's bind does not stand for the replacement: woken exactly once", async () => {
+    await withBootstrapRuntime(async (f) => {
+      const cp = f.harness.cp;
+      const run = await stalledAfterPlan(f, "std-legacy-replaced-instant", "ignore");
+      const { runId, sessionId, roleKey, taskId } = run;
+      const at = (taskState: string) => ({ runId, roleKey, bindingGeneration: 1, taskId, taskState });
+      const workerRole = roleKeyFor(Role.WORKER, { taskId });
+      bindRunWorker(f, runId, taskId);
+      seedLegacyMarker(f, STANDARD_WORK_CONTINUATION_WAKE, run, taskId, STAFFED);
+      seedLegacyMarker(f, STANDARD_WORK_CONTINUATION_STALLED, run, taskId, STAFFED);
+      expect(cp.bindings.revoke(workerRole, "test: worker replaced").allowed).toBe(true);
+      bindRunWorker(f, runId, taskId, { provider: "gpt", model: "gpt-6.2-sol" });
+      expect(cp.bindings.active(workerRole)).toMatchObject({ bindingGeneration: 2 });
+      expect(legacyAt(f, STANDARD_WORK_CONTINUATION_WAKE, runId)).toBe(cp.bindings.active(workerRole)!.createdAt);
+      const turns = f.finishedTurns(sessionId);
+      expect(f.daemon.wakeStandardWorkContinuation()).toEqual({ woken: [at(STAFFED)], stalled: [] });
+      await f.awaitFinishedTurns(sessionId, turns + 1);
+      await idle(f, sessionId);
+      expect(f.daemon.wakeStandardWorkContinuation()).toEqual({ woken: [], stalled: [at(STAFFED)] });
+      expect(f.daemon.wakeStandardWorkContinuation()).toEqual(nothing);
+      expect(f.finishedTurns(sessionId)).toBe(turns + 1);
+    });
+  });
 });
 
 describe("R1-01 (b), CEO e64aa10b — re-entry goes by the run's record, and a provisioned worker that never ran resumes once", () => {
