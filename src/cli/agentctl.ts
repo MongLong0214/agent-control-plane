@@ -43,6 +43,10 @@ const USAGE = `agentctl — Agent Control Plane operator CLI
   agentctl capacity observe <provider> <json> record a short-lived, authenticated quota observation
   agentctl capacity show                  current provider capacity and admission
   agentctl project register <name> <path> register a project and its primary repository
+  agentctl project register <name> --no-repository [projectId]
+                                           register a project with no repository, for a bootstrap
+                                           that adopts its canonical CTO and binds the repository it
+                                           creates; entitle the CTO in ACP_CANONICAL_SESSIONS_JSON next
   agentctl project retire <id> <reason>    retire a project, preserving history
   agentctl project list                   list projects with derived activity and CI observations
   agentctl project rename-repository <id> <owner/name> [--role <role>] [--apply]
@@ -624,6 +628,10 @@ export const dispatch = async (
       print(decision.allowed ? decision.value : decision);
       const clones = decision.allowed ? (decision.value as { clones?: Array<{ result?: string }> }).clones ?? [] : [];
       return decision.allowed && !clones.some((clone) => clone.result === "FAILED") ? 0 : 1;
+    }
+    if (args[0] === "register" && args[2] === "--no-repository") {
+      if (args.length > 4) return fail(`unknown project register argument: ${args[4] ?? ""}`);
+      return call("project.register", { name: required(args[1], "name"), withoutRepository: true, projectId: args[3] ?? undefined });
     }
     if (args[0] === "register") {
       return call("project.register", {
