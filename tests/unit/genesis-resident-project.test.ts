@@ -681,3 +681,48 @@ it('completes a reviewed genesis bootstrap on its resident claim and same-sessio
   expect(h.cp.audit.byKind('REPOSITORY_CHECKOUT_MOVED').map(row => row.evidence)).toEqual([expect.objectContaining(movedPaths as Record<string,unknown>)]);
   probe.mockRestore();h.cp.close();
 });
+
+it('#1447: a daemon pass never activates or launches the resident of a PENDING row, its application reserved, whose run FAILED',async () => {
+  const root = realpathSync(tempDir('resident-failed-run-'));
+  const home = join(root,'home');mkdirSync(home,{recursive:true});
+  const port = new GenesisGitHub(root);const host = new FakeHost();const invoke = host.invoke.bind(host);
+  const h = makeHarness({repoFactory:{workRoot:join(root,'factory'),githubPort:port},residentProvisioner:{home,port:host}});
+  const doctor = h.cp.doctor.run.bind(h.cp.doctor);
+  const probe = vi.spyOn(h.cp.doctor,'run').mockImplementation(async (...args) => ({...await doctor(...args),status:'HEALTHY',findings:[]}));
+  const asked:HostOperation[] = [];
+  host.invoke = async (op,a) => {
+    asked.push(op);
+    if (op === 'ensure-checkout' && !existsSync(a.clonePath)) {
+      mkdirSync(join(home,'projects'),{recursive:true});await git(root,['clone','-b','dev',port.repository('acme','fixture')!.bare,a.clonePath]);await git(a.clonePath,['remote','set-url','origin','https://github.com/acme/fixture.git']);
+    }
+    return invoke(op,a);
+  };
+  h.cp.residentProjects.attachSubscriber(async () => true);
+  h.cp.bootstrapProducer.attachWriterLock(() => true);
+  const run = h.cp.runs.create({kind:RunKind.PROJECT_BOOTSTRAP,executionMode:'STANDARD',contract});if (!run.allowed) throw new Error(run.message);
+  await dispatchBootstrapRun(h.cp,h.clock,run.value.runId);
+  const f = planFixture();
+  const reviewed = await reviewBootstrapPlan(h,run.value.runId,{...f.artifact.content,githubOperations:undefined,requestDigest:h.cp.runs.get(run.value.runId)!.contractDigest});
+  // The CONFIRM reserved the application, wrote GitHub and launched the resident, whose claim never came: the row stays PENDING.
+  expect((await decideThroughHermes(h,{runId:run.value.runId,decision:'CONFIRM',candidateSnapshotDigest:reviewed.snapshotDigest,ceoSessionId:reviewed.ceoSessionId,rationale:'create and activate'})).allowed).toBe(false);
+  expect(asked).toContain('ensure-resident');
+  expect(h.cp.bootstrapApplications.get(run.value.runId)).not.toBeNull();
+  expect(h.cp.residentProjects.row(run.value.runId)?.status).toBe('PENDING');
+  // While the run is at CEO review, a pass carries the row on: activation, and ensure-resident with it.
+  const activate = vi.spyOn(h.cp.bootstrap,'activate');
+  const daemon = new Daemon(h.cp,{stateDir:join(root,'daemon')});
+  asked.length = 0;
+  await daemon.resumeResidentProjects();
+  expect(activate).toHaveBeenCalledTimes(1);
+  expect(asked).toContain('ensure-resident');
+  // Then the run FAILED (an owner decision it waited on, ended): nothing is asked of activation or the host again.
+  expect(h.cp.runs.transition(run.value.runId,RunState.AWAITING_HUMAN,'owner decision required').allowed).toBe(true);
+  expect(h.cp.runs.transition(run.value.runId,RunState.FAILED,'the owner declined').allowed).toBe(true);
+  asked.length = 0;activate.mockClear();
+  for (let i = 0; i < 2; i++) {h.clock.advance(10 * 60_000);await daemon.resumeResidentProjects();}
+  expect(activate).not.toHaveBeenCalled();
+  expect(asked).toEqual([]);
+  expect(h.cp.residentProjects.row(run.value.runId)?.status).toBe('PENDING');
+  expect(h.cp.runs.require(run.value.runId).state).toBe(RunState.FAILED);
+  probe.mockRestore();h.cp.close();
+});
