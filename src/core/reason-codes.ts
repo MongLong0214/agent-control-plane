@@ -493,6 +493,13 @@ export const ReasonCode = {
    */
   REVIEW_UNJUDGED_LIMIT_REACHED: "REVIEW_UNJUDGED_LIMIT_REACHED",
   /**
+   * #1454 — a result_submit refused before anything is frozen: the run's REVISION_LIMIT-th judged return asked for a
+   * re-plan, and its PLAN has not changed since. A changed PLAN through plan_submit clears it.
+   */
+  REVISION_LIMIT_REACHED: "REVISION_LIMIT_REACHED",
+  /** #1454 — the run's REVISION_BUDGET-th judged return: no revision was sent, and the run ended FAILED. */
+  REVISION_BUDGET_EXHAUSTED: "REVISION_BUDGET_EXHAUSTED",
+  /**
    * #1421 — private review evidence staged or attached whose rendered text, repeated in every reviewer prompt of the
    * run, leaves no workable chunk budget under the reviewer context bound. Deterministic: the answer carries the
    * measured size and the limit, and a smaller bundle is the only remedy.
@@ -1147,6 +1154,11 @@ export const ReasonCode = {
    * fresh pair sealed from the stopped current database, never a repair of this one.
    */
   ROLLBACK_PAIR_STALE_DATABASE: "ROLLBACK_PAIR_STALE_DATABASE",
+  /**
+   * #1453 — an IRREVERSIBLE candidate whose destructive path change came with other changes. It is returned to its
+   * CTO before verification: the reversible part is resubmitted, and the destructive part becomes its own run.
+   */
+  IRREVERSIBLE_MIXED_CHANGE: "IRREVERSIBLE_MIXED_CHANGE",
 } as const;
 
 export type ReasonCode = (typeof ReasonCode)[keyof typeof ReasonCode];
