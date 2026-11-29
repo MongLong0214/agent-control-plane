@@ -80,6 +80,9 @@ describe("local owner consent", () => {
       expect((await tools.owner_decision_submit!.handler(args, {})).isError).toBe(true);
       await expectPeerRefused("cto_suspend", suspension);
       expect((await tools.cto_suspend!.handler(suspension, {})).isError).toBe(true);
+      const forward = { idempotencyKey: "forward", projectId: "owner-suspend" };
+      await expectPeerRefused("owner_message_forward", forward);
+      expect((await tools.owner_message_forward!.handler(forward, {})).isError).toBe(true);
       expect(harness.cp.db.all("SELECT nonce FROM inbound_messages WHERE channel = 'mcp'")).toEqual([]);
       expect(harness.cp.ceo.humanGateStatus(runId).satisfied).toBe(false);
       expect(harness.cp.projects.get("owner-suspend")?.suspended).toBe(false);

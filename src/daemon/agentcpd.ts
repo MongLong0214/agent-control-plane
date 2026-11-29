@@ -1353,7 +1353,11 @@ export const startLocalMcpListeners = async (
   // Server handlers receive these function-only ports, never the composition root. The
   // transport still needs `cp` to authenticate a socket, but a tool cannot turn that into
   // raw database access or evidence-write authority (#352).
-  const hermesPort = createHermesMcpPort(cp, { onCeoApproved: options.onCeoApproved });
+  const hermesPort = createHermesMcpPort(cp, {
+    onCeoApproved: options.onCeoApproved,
+    // #1462 — an owner message the CEO forwarded rings its CTO as an owner's Buzz mention does.
+    onOwnerMessage: (roleKey, ids) => wakeRoleHolder(cp, roleKey, { kind: "owner message", ids }),
+  });
   const ctoBinding = daemonCtoBindingRuntime(cp);
   const ctoPort = createCtoMcpPort(cp);
   const ceoConversation = options.ceoConversation ?? new CeoConversationPort();
@@ -3936,7 +3940,10 @@ export const startAdoptedCeoToolSocket = (
     buzzBindChallenges?: BuzzBindChallenges;
   } = {},
 ): Promise<CanonicalSelfClaimListener> => {
-  const port = createHermesMcpPort(cp, { onCeoApproved: options.onCeoApproved });
+  const port = createHermesMcpPort(cp, {
+    onCeoApproved: options.onCeoApproved,
+    onOwnerMessage: (roleKey, ids) => wakeRoleHolder(cp, roleKey, { kind: "owner message", ids }),
+  });
   return startAdoptedCeoToolListener(
     daemon,
     stateDir,

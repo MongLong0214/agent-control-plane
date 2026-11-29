@@ -241,7 +241,10 @@ reservation or permission to execute an external write.
 
    Peer calls require the same bound Hermes session and lineage, `cron: false`,
    `delegation_depth: 0`, and a well-formed `peer_grant`, recorded with the attachment.
-   `owner_decision_submit` and `cto_suspend` remain owner-only.
+   `owner_decision_submit`, `cto_suspend` and `owner_message_forward` remain owner-only.
+   `owner_message_forward({ idempotencyKey, projectId })` takes no text: it queues the owner's
+   own Telegram message of the call's in-doubt owner turn for the project's PRIMARY_CTO as an
+   owner message.
 4. The bound BOOTSTRAP_CTO reads `bootstrap_plan_get({ runId })`, which returns
    `{ digest, planBody }`. `digest` is the exact-byte SHA-256, and `planBody`
    decodes to the original bytes. `contract_get` also advertises this digest.

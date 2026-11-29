@@ -416,7 +416,12 @@ export const buzzMessagePayload = (
  * exactly the substitution `buzzMessagePayload` puts inside the signature to refuse.
  */
 export interface OwnerMessagePointer {
-  readonly sourceChannel: "buzz";
+  /**
+   * `telegram` (#1462): the owner's Telegram message of an in-doubt Hermes owner turn, which the CEO
+   * forwarded with `owner_message_forward`. Its nonce was spent at `IngressGuard` and its departure
+   * records stay Buzz-only, so nothing here keys a second row on it but the outbox key.
+   */
+  readonly sourceChannel: "buzz" | "telegram";
   readonly sourceNonce: string;
   readonly sourcePayloadDigest: string;
 }
@@ -444,7 +449,7 @@ export const ownerMessagePointer = (
 export const ownerMessagePointerOf = (payload: unknown): OwnerMessagePointer | null => {
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
   const { sourceChannel, sourceNonce, sourcePayloadDigest } = payload as Record<string, unknown>;
-  if (sourceChannel !== "buzz") return null;
+  if (sourceChannel !== "buzz" && sourceChannel !== "telegram") return null;
   if (typeof sourceNonce !== "string" || sourceNonce.length === 0) return null;
   if (typeof sourcePayloadDigest !== "string" || sourcePayloadDigest.length === 0) return null;
   if (Object.keys(payload as Record<string, unknown>).length !== 3) return null;

@@ -2229,3 +2229,12 @@ describe("#858 the Buzz route writes the canonical ledger too", () => {
     }
   });
 });
+
+describe("#1462 an owner-message pointer", () => {
+  it("reads a Telegram pointer with the same three keys as a Buzz one, and nothing beside them", () => {
+    const telegram = { sourceChannel: "telegram", sourceNonce: "update:41", sourcePayloadDigest: `sha256:${"a".repeat(64)}` };
+    expect(ownerMessagePointerOf(telegram)).toEqual(telegram);
+    expect(ownerMessagePointerOf({ ...telegram, text: "a second copy" })).toBeNull();
+    expect(ownerMessagePointerOf({ ...telegram, sourceChannel: "terminal" })).toBeNull();
+  });
+});
