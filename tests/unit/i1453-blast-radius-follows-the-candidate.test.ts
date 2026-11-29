@@ -153,20 +153,29 @@ describe("#1453 classifier: tests and fixtures are not production", () => {
   });
 });
 
-describe("#1453 classifier: what is not IRREVERSIBLE", () => {
-  it("a table rebuild (DROP then RENAME TO or CREATE TABLE the same name) is WIDE", () => {
+describe("#1453 classifier: a DROP TABLE on a schema path is IRREVERSIBLE whatever else the change does", () => {
+  it("a drop followed by an empty create of the same name: the rows are gone", () => {
+    const result = classify([change({ "db/0003.sql": "DROP TABLE IF EXISTS cache;\nCREATE TABLE IF NOT EXISTS cache (k TEXT);" })]);
+    expect(result).toEqual({ lane: "IRREVERSIBLE", items: [{ kind: "DROP_TABLE", repositoryRole: "primary", path: "db/0003.sql", line: 1, name: "cache" }] });
+  });
+
+  it("a rename or a copy earlier in the change proves nothing about the rows: still IRREVERSIBLE", () => {
     const renamed = classify([change({ "db/0003.sql": "CREATE TABLE runs_new (id TEXT);\nDROP TABLE runs;\nALTER TABLE runs_new RENAME TO runs;" })]);
-    expect(renamed).toEqual({ lane: "WIDE", items: [{ kind: "SCHEMA_CHANGE", repositoryRole: "primary", path: "db/0003.sql" }] });
-    const recreated = classify([change({ "db/0003.sql": "DROP TABLE IF EXISTS cache;\nCREATE TABLE IF NOT EXISTS cache (k TEXT);" })]);
-    expect(recreated.lane).toBe("WIDE");
+    expect(renamed.items).toEqual([{ kind: "DROP_TABLE", repositoryRole: "primary", path: "db/0003.sql", line: 2, name: "runs" }]);
+    const copied = classify([change({ "src/db/migrations.ts": [
+      "    CREATE TABLE runs_new (id TEXT);",
+      "    INSERT INTO runs_new (id) SELECT id FROM runs;",
+      "    DROP TABLE runs;",
+      "    ALTER TABLE runs_new RENAME TO runs;",
+    ].join("\n") })]);
+    expect(copied.lane).toBe("IRREVERSIBLE");
+    expect(copied.items.map((item) => [item.kind, item.name])).toEqual([["DROP_TABLE", "runs"]]);
+    const both = classify([change({ "db/0003.sql": "DROP TABLE runs, users;\nALTER TABLE runs_new RENAME TO runs;" })]);
+    expect(both.items.map((item) => item.name)).toEqual(["runs", "users"]);
   });
+});
 
-  it("a rebuild of one table does not excuse dropping another", () => {
-    const result = classify([change({ "db/0003.sql": "DROP TABLE runs, users;\nALTER TABLE runs_new RENAME TO runs;" })]);
-    expect(result.lane).toBe("IRREVERSIBLE");
-    expect(result.items.map((item) => item.name)).toEqual(["users"]);
-  });
-
+describe("#1453 classifier: what is not IRREVERSIBLE", () => {
   it("DELETE with a WHERE clause, on its line or a later one, is WIDE", () => {
     expect(classify([change({ "db/0004.sql": "DELETE FROM sessions WHERE expired = 1;" })]).lane).toBe("WIDE");
     expect(classify([change({ "db/0004.sql": "DELETE FROM sessions\n  WHERE expired = 1;" })]).lane).toBe("WIDE");

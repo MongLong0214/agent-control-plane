@@ -218,13 +218,8 @@ const NAMES = new RegExp(String.raw`^${SPACE}(?:IF${SPACE}EXISTS${SPACE})?(${IDE
 const TRUNCATED = new RegExp(String.raw`^${SPACE}(?:TABLE${SPACE})?(?:ONLY${SPACE})?(${IDENT})`, "i");
 const TABLE = new RegExp(String.raw`^${SPACE}(?:IF${SPACE}EXISTS${SPACE})?(?:ONLY${SPACE})?(${IDENT})`, "i");
 const DROPPED = new RegExp(String.raw`^${SPACE}(?:COLUMN${SPACE}|CONSTRAINT${SPACE})?(?:IF${SPACE}EXISTS${SPACE})?(${IDENT})`, "i");
-const CREATED = new RegExp(
-  String.raw`\b(?:CREATE${SPACE}(?:TEMP(?:ORARY)?${SPACE})?TABLE${SPACE}(?:IF${SPACE}NOT${SPACE}EXISTS${SPACE})?|RENAME${SPACE}TO${SPACE})(${IDENT})`,
-  "gi",
-);
 
 const unquote = (name: string): string => (/^(?:"[^"]*"|\[[^\]]*\]|`[^`]*`)$/.test(name) ? name.slice(1, -1) : name);
-const sameObject = (name: string): string => unquote(name).toLowerCase();
 const namesIn = (list: string): string[] =>
   [...list.matchAll(new RegExp(IDENT, "g"))].map((match) => unquote(match[0]));
 
@@ -302,19 +297,17 @@ export const classifyBlastRadius = (input: {
   const wide: BlastRadiusItem[] = [];
   for (const repository of input.repositories) {
     const repositoryRole = repository.repositoryRole;
-    const created = new Set<string>();
     const statements: Array<Statement & { path: string; line: number; schema: boolean }> = [];
     for (const [path, blocks] of Object.entries(repository.addedLines)) {
       const schema = isSchemaPath(declared, repositoryRole, path);
       for (const block of blocks) {
         const text = withoutComments(block.text.join("\n"));
-        for (const match of text.matchAll(CREATED)) created.add(sameObject(match[1]!));
         for (const statement of destructiveStatements(text)) statements.push({ ...statement, path, line: block.line + statement.offset, schema });
       }
     }
+    // A DROP TABLE is IRREVERSIBLE on a schema path whatever else the change does: a table created, renamed or filled
+    // under the same name is no evidence that the dropped rows survive.
     for (const statement of statements) {
-      // A table dropped and created again by the same change is rebuilt, not lost.
-      if (statement.kind === "DROP_TABLE" && created.has(sameObject(statement.name))) continue;
       const located = { repositoryRole, path: statement.path, line: statement.line, name: statement.name };
       if (statement.schema) irreversible.push({ kind: statement.kind, ...located });
       else wide.push({ kind: "SQL_OUTSIDE_SCHEMA", ...located });
