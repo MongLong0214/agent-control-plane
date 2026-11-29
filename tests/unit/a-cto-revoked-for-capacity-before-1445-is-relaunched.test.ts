@@ -10,7 +10,7 @@ import { ReasonCode } from "../../src/core/reason-codes.ts";
 import { executeCanonicalSelfClaimOperator } from "../../src/daemon/canonical-self-claim-operator.ts";
 import { Daemon } from "../../src/daemon/daemon.ts";
 import { SCHEMA_VERSION } from "../../src/db/migrations.ts";
-import { Role, roleKeyFor } from "../../src/domain/types.ts";
+import { Role, SessionLifecycle, roleKeyFor } from "../../src/domain/types.ts";
 import {
   type CanonicalAdoptableSession,
   type CanonicalSelfClaimReceipt,
@@ -124,5 +124,48 @@ describe("#1445: a canonical CTO revoked for capacity before #1445 comes back by
     if (!claimed.allowed) return;
     expect(w.harness.cp.bindings.active(w.roleKey)).toMatchObject({ sessionId: claimed.value.sessionId, bindingGeneration: 2 });
     expect(w.harness.cp.sessions.require(claimed.value.sessionId).osPid).toBe(RELAUNCHED);
+  });
+
+  it("with no target locator on the revoked row: the operator state names no runtime, so a relaunch stops nothing and is refused while its claude runs; once stopped, its relaunch claims", async () => {
+    const harness = makeHarness();
+    const { projectId } = await registerFixtureProject(harness);
+    const roleKey = roleKeyFor(Role.PRIMARY_CTO, { projectId });
+    const registry = new CanonicalSessionRegistry(harness.cp.db);
+    const configured: CanonicalAdoptableSession[] = [{ sessionUuid: CTO, projectId, buzzActorId: "buzz:revoked-cto", buzzAddress: ROOM }];
+    for (const entry of registry.effective(configured)) registry.grant({ ...entry, buzzAddress: entry.buzzAddress ?? ROOM }, null);
+    // A PRIMARY_CTO bound with no self-claim target, revoked for capacity by the code before #1445; its claude still runs.
+    const session = harness.cp.sessions.create({ provider: "claude", model: "claude-cli", osPid: RUNNING, osStartedAt: `start-${RUNNING}` });
+    expect(harness.cp.sessions.transition(session.sessionId, SessionLifecycle.READY).allowed).toBe(true);
+    expect(harness.cp.bindings.bind({ role: Role.PRIMARY_CTO, projectId, sessionId: session.sessionId }).allowed).toBe(true);
+    expect(harness.cp.bindings.revoke(roleKey, CONTINUITY_CAPACITY_EXHAUSTED_REVOCATION_REASON).allowed).toBe(true);
+    expect(harness.cp.db.get(`SELECT COUNT(*) AS n FROM actor_target_bindings`)).toEqual({ n: 0 });
+
+    // No runtime is named, so the stop has nothing to signal; the one-CTO check refuses the running claude by pid
+    // ("P1 510: an unbound holder started with --resume=<uuid> refuses the launch" in agentctl-cto-lifecycle.test.ts).
+    const record = (await openCtoState(join(harness.root, "state.sqlite"))).project(projectId);
+    expect(record).toMatchObject({ kind: "canonical", conversation: CTO, generation: null, session: null, lastSession: null });
+
+    // Once that process is stopped by its pid, the relaunched claude of the entitled conversation claims the next generation.
+    const chain = claudeOf(CTO, RELAUNCHED);
+    const claimed = await executeCanonicalSelfClaimOperator({ peerPid: 100, uid: PEER_UID }, { claimedSessionUuid: CTO, projectId, expectedBindingGeneration: 2 }, {
+      db: harness.cp.db, clock: harness.clock, audit: harness.cp.audit, sessions: harness.cp.sessions, bindings: harness.cp.bindings,
+      buzzActorAuthenticator: { isAllowedActor: () => true },
+      resolveBuzzAddress: async (): Promise<Decision<string>> => allow(ReasonCode.OK, ROOM),
+      config: {
+        canonicalSessions: configured, canonicalBuzzChannelId: ROOM, expectedPeerProtocolVersion: PEER_PROTOCOL,
+        expectedPeerIdentity: `uid:${PEER_UID}`, peerProtocolVersion: PEER_PROTOCOL, buzzPurpose: "continuity:PRIMARY_CTO",
+      },
+      claimDeps: {
+        processInspector: { snapshot: (p) => chain.find((entry) => entry.pid === p) ?? null },
+        imageInspector: { resolve: () => ({ imagePath: "/fake/claude", version: "0.0.0-test", sha256: `sha256:${"0".repeat(64)}` }) },
+        transcriptReader: { locate: (u) => ({ path: `/fake/transcripts/${u}.jsonl`, sizeBytes: 42 }) },
+        hostSessionRegistryReader: { read: (p) => hostSessionRegistryAbsent(`/fake/sessions/${p}.json is absent`) },
+        processSignal: (p) => {
+          if (!chain.some((entry) => entry.pid === p)) throw Object.assign(new Error("no such process"), { code: "ESRCH" });
+        },
+      },
+    });
+    expect(claimed.allowed, JSON.stringify(claimed)).toBe(true);
+    expect(harness.cp.bindings.active(roleKey)).toMatchObject({ bindingGeneration: 2 });
   });
 });
