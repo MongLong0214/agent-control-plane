@@ -265,3 +265,14 @@ A pipeline exits with its *last* command's status. A failing sweep piped into `t
 success, and on 2026-08-22 that is exactly how a red gate was read as green — the failure text was
 on screen and looked like a footer. Gates in this repository end with a single `RESULT: PASS` or
 `RESULT: FAIL` line so a truncated read still says which one it was.
+
+## Comments
+
+A comment states what must stay true and why, in the present tense. How the code got there, the
+issue numbers and the review ids go in the commit message or the issue. A comment found false is a
+defect, fixed in the pull request that finds it. Apply this to the comment hunks a change touches;
+do not sweep beyond them.
+
+Three places are never edited for wording: comments inside `CREATE TRIGGER … END` bodies
+(`assertLoadBearingInvariants` compares the stored trigger SQL, comments included, with
+`schema.sql`), the frozen `schema-v*.sql` files, and SQL strings in `src/db/migrations.ts`.
