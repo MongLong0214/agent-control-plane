@@ -1,8 +1,11 @@
 import { afterAll, describe, expect, it, vi } from "vitest";
 
+import type { ControlPlane } from "../../src/app/control-plane.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
 import { TelegramExternalUpdateLane } from "../../src/ingress/telegram-external.ts";
+import { callCtoTool } from "../helpers/cto-tool.ts";
 import { cleanupTempDirs } from "../helpers/fixtures.ts";
+import type { Harness } from "../helpers/harness.ts";
 import {
   CTO, forwardFixture, hermesForwardClient, holderClaim, ownerMessageRows, ownerTelegramTurn, PROJECT, provenance,
 } from "../helpers/owner-message-forward.ts";
@@ -18,6 +21,18 @@ import { envelope } from "../helpers/telegram-external.ts";
 afterAll(cleanupTempDirs);
 
 const TEXT = "rotate the deploy key tonight";
+
+/** What `role_dispatch_pending` answers the role's current holder. */
+const dispatchPending = async (cp: ControlPlane): Promise<Record<string, unknown>> => {
+  const cto = cp.bindings.active(CTO)!;
+  const answer = await callCtoTool({ cp } as Harness, { sessionId: cto.sessionId, incarnation: cto.sessionIncarnation }, "role_dispatch_pending");
+  expect(answer, JSON.stringify(answer)).toMatchObject({ ok: true, value: { messages: [] } });
+  return answer["value"] as Record<string, unknown>;
+};
+
+const delivery = (cp: ControlPlane, messageId: string) =>
+  cp.db.get<{ status: string; attempts: number; sent_at: string | null; acked_at: string | null }>(
+    "SELECT status, attempts, sent_at, acked_at FROM outbox WHERE message_id = ?", [messageId]);
 
 describe("a forward replayed across a daemon restart", () => {
   it("leaves one OWNER_MESSAGE for the source and the CTO, and the CTO is handed it once", async () => {
@@ -43,7 +58,7 @@ describe("a forward replayed across a daemon restart", () => {
 
       // The daemon starts again on the same database.
       cp = fixture.open();
-      const hermes = await hermesForwardClient(cp);
+      let hermes = await hermesForwardClient(cp);
       try {
         // The same key: its outcome is unknown, and it is not run a second time.
         expect(await hermes.call({ idempotencyKey: "forward-41", projectId: PROJECT }, provenance({ turn_request_id: first })))
@@ -82,8 +97,32 @@ describe("a forward replayed across a daemon restart", () => {
         expect(ownerMessageRows(cp).map((r) => r.message_id)).toEqual([row!.message_id]);
         const { claimed, complete } = holderClaim(cp, CTO);
         expect(claimed).toMatchObject({ messageId: row!.message_id, text: TEXT, principal: "owner" });
+
+        // Handed over (SENT): the same source forwarded again leaves the row as it is.
+        const sent = delivery(cp, row!.message_id);
+        expect(sent).toMatchObject({ status: "SENT", attempts: 1, acked_at: null });
+        expect(await hermes.call({ idempotencyKey: "forward-41-while-sent", projectId: PROJECT }, provenance({ turn_request_id: retry })))
+          .toMatchObject({ ok: true });
+        expect(delivery(cp, row!.message_id)).toEqual(sent);
+        expect(await dispatchPending(cp)).toMatchObject({ buzzMessages: { roleKeys: [CTO] } });
+
+        // Acknowledged (ACKED), then the daemon restarts, then the same source is forwarded again: the row
+        // stays ACKED with its one hand-over, the holder is handed nothing, and nothing is pending for it.
         expect(complete(row!.message_id).allowed).toBe(true);
+        const acked = delivery(cp, row!.message_id);
+        expect(acked).toMatchObject({ status: "ACKED", attempts: 1 });
+        await hermes.close();
+        cp.close();
+        cp = fixture.open();
+        hermes = await hermesForwardClient(cp);
+        const afterDelivery = await hermes.call({ idempotencyKey: "forward-41-after-delivery", projectId: PROJECT },
+          provenance({ turn_request_id: retry }));
+        expect(afterDelivery, JSON.stringify(afterDelivery)).toMatchObject({ ok: true });
+        expect(JSON.stringify(afterDelivery)).toContain(row!.message_id);
+        expect(delivery(cp, row!.message_id)).toEqual(acked);
+        expect(ownerMessageRows(cp).map((r) => r.message_id)).toEqual([row!.message_id]);
         expect(holderClaim(cp, CTO).claimed).toBeNull();
+        expect(await dispatchPending(cp)).not.toHaveProperty("buzzMessages");
       } finally {
         await hermes.close();
       }
