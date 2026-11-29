@@ -617,6 +617,21 @@ export class ApprovedRunFinalizer {
         }
       }
 
+      // #1453 — an approval given before blast radius was classified does not finalize: its candidate is refused as
+      // CONFIRM refuses it (EVIDENCE_STALE), so the approval is voided and the run goes back to its CTO
+      // (`refusedBeforeMerge`), or, beside a merge that landed, held for compensation. Asked after any held merge
+      // request is settled, so a reservation proven unmerged is gone first, and before anything is published or merged.
+      // A repository whose merge is proven landed (an APPLIED, verified receipt, as the loop below reads it) is exempt
+      // only for itself: one repository's landed merge never lets another be published or merged unasked.
+      const unmerged = plans.value.filter((plan) => {
+        const receipt = this.mergeReceiptPull(runId, plan.repositoryIdentity);
+        return receipt?.status !== "APPLIED" || receipt.verified !== 1;
+      });
+      if (unmerged.length > 0) {
+        const classified = this.cp.ceo.blastRadiusClassified(runId, candidateDigest);
+        if (!classified.allowed) return this.handleFailure(runId, attemptId, classified);
+      }
+
       const prepared: PlannedRepository[] = [];
       for (const derived of plans.value) {
         const receipt = this.mergeReceiptPull(runId, derived.repositoryIdentity);
