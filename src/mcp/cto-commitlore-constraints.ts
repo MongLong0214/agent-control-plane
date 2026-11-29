@@ -35,11 +35,15 @@ import { type TaskWriteTargets, isNormalRelativePath } from "../run/task-write-t
 
 const NOTES_REF = "refs/notes/commitlore";
 /**
- * The checkout's configuration CommitLore reads (whether its notes are whole, its trust, signature and inject settings),
- * copied into the clone rather than dropping the clone's origin alone: with no remote, CommitLore answers notes "absent"
- * and grades records [claim] where the checkout answers "unfetched" or [directive].
+ * The checkout's configuration CommitLore's answer depends on, copied into the clone rather than dropping the clone's
+ * origin alone: with no remote, CommitLore answers notes "absent" and grades records [claim] where the checkout answers
+ * "unfetched" or [directive]. Values only, never a key that names a program: CommitLore's git verifies each record's
+ * signature (`%G?`) with whatever `gpg.program` or `gpg.<format>.program` the clone names, so those (and the hook
+ * targets `commitlore.bin`, `node` and `root`) stay behind, and git's own default verifier answers in the clone.
  */
-const COMMITLORE_READS = "^(remote\\..+\\.(url|fetch)|commitlore\\..+|gpg\\..+)$";
+const COMMITLORE_READS =
+  "^(remote\\..+\\.(url|fetch)|commitlore\\.(trustedauthor|trustedsigner|requiresigneddirective|injectextensionkeys)" +
+  "|commitlore\\.notesabsence\\..+|gpg\\.(format|mintrustlevel)|gpg\\.ssh\\.(allowedsignersfile|revocationfile))$";
 /** No git run here reads a work tree, so none runs a filter: these keep hooks, fsmonitor and replace refs out of each. */
 const WITHOUT_PROGRAMS = ["--no-replace-objects", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"] as const;
 const LATE = Symbol("late");

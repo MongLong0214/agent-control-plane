@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { accessSync, constants, existsSync, readdirSync, writeFileSync } from "node:fs";
+import { accessSync, constants, existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { afterAll, describe, expect, it } from "vitest";
@@ -332,5 +332,80 @@ describe.skipIf(REAL === null)("#1456: contract_get answers CommitLore's constra
     const constraints = constraintsOf(answer);
     expect(constraints).toMatchObject({ status: "CONSULTED", omitted: 1, paths: [{ path: "src/app.js", outcome: "incomplete" }] });
     expect(constraints["section"]).toBe(await workerSection(run, ["src/app.js"], base));
+  });
+
+  /** A record commit on src/app.js whose placeholder `armor` signature git tries to verify whenever it reads `%G?`. */
+  const signedRecordOnApp = (repo: string, armor: "PGP" | "SSH", trailers: string): void => {
+    writeFileSync(join(repo, "src", "app.js"), `module.exports = () => 1; // ${armor}\n`);
+    gitSync(repo, ["add", "-A"]);
+    const signature = armor === "PGP" ? [" ", " iQEzBAABCAAdFiEEfixture"] : [" U1NIU0lHZml4dHVyZQ=="];
+    const commit = execFileSync("git", ["hash-object", "-t", "commit", "-w", "--stdin"], {
+      cwd: repo,
+      encoding: "utf8",
+      timeout: 20_000,
+      input: [
+        `tree ${gitSync(repo, ["write-tree"])}`,
+        `parent ${gitSync(repo, ["rev-parse", "HEAD"])}`,
+        "author ACP Test <test@example.invalid> 1700000000 +0000",
+        "committer ACP Test <test@example.invalid> 1700000000 +0000",
+        `gpgsig -----BEGIN ${armor} SIGNATURE-----`,
+        ...signature,
+        ` -----END ${armor} SIGNATURE-----`,
+        "",
+        `Sign app() (${armor})`,
+        "",
+        trailers,
+        "",
+      ].join("\n"),
+    }).trim();
+    gitSync(repo, ["update-ref", "refs/heads/dev", commit]);
+    gitSync(repo, ["reset", "-q", "--hard", "dev"]);
+  };
+
+  it("no program a checkout's configuration names reaches the clone or runs while CommitLore grades signed records there; the verdict's own settings do", async () => {
+    const marker = tempDir("acp-1456-program-marker-");
+    const fired = join(marker, "fired.txt");
+    const program = join(marker, "program.sh");
+    writeFileSync(program, `#!/bin/sh\necho "$*" >> "${fired}"\nexit 1\n`, { mode: 0o755 });
+    const allowedSigners = join(marker, "allowed_signers");
+    writeFileSync(allowedSigners, "");
+    const real = realPort();
+    const cloneConfig: string[] = [];
+    const port: CommitLorePort = {
+      ...real,
+      beforeChange: async (checkout, target, request) => {
+        cloneConfig.push(gitSync(checkout, ["config", "--local", "--list"]));
+        return real.beforeChange!(checkout, target, request);
+      },
+    };
+    const run = await standardRun(port, {
+      prepare: (repo) => {
+        signedRecordOnApp(repo, "PGP", `Ruled-out: ${RULED_OUT}\nProvenance: authored\nRecord-Id: r-0123456789ab`);
+        signedRecordOnApp(repo, "SSH", "Limit: app() stays pure for the fixture\nProvenance: authored\nRecord-Id: r-0123456789cd");
+        for (const [key, value] of [
+          ["gpg.program", program],
+          ["gpg.ssh.program", program],
+          ["gpg.x509.program", program],
+          ["commitlore.bin", program],
+          ["gpg.format", "ssh"],
+          ["gpg.ssh.allowedSignersFile", allowedSigners],
+          ["commitlore.trustedSigner", "SHA256:fixture"],
+        ] as const) gitSync(repo, ["config", "--local", key, value]);
+      },
+    });
+
+    const answer = await contractGet(run, { paths: ["src/app.js"] });
+
+    expect(answer.isError, answer.text).toBe(false);
+    const constraints = constraintsOf(answer);
+    expect(constraints).toMatchObject({ status: "CONSULTED", omitted: 0, paths: [{ path: "src/app.js", outcome: "answered" }] });
+    expect(constraints["section"]).toContain(RULED_OUT);
+    expect(constraints["section"]).toContain("app() stays pure for the fixture");
+    expect(existsSync(fired) ? readFileSync(fired, "utf8") : "").toBe("");
+    expect(cloneConfig).toHaveLength(1);
+    expect(cloneConfig[0]).not.toContain(program);
+    expect(cloneConfig[0]).toContain(`gpg.ssh.allowedsignersfile=${allowedSigners}`);
+    expect(cloneConfig[0]).toContain("gpg.format=ssh");
+    expect(cloneConfig[0]).toContain("commitlore.trustedsigner=SHA256:fixture");
   });
 });
