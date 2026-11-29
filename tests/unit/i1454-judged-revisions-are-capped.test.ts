@@ -131,7 +131,18 @@ async function fixture() {
       daemon.lock.release();
     }
   };
-  return { h, run, firstPlan, cto, plan, change, breakIt, scriptBlock, scriptUnavailable, submit, block, revisions, returns, footprint, show,
+  /**
+   * `n` returns recorded before #1454, as a build without it wrote them: distinct candidates, no counts and no
+   * re-plan step on any row. Answers their candidate digests, oldest first.
+   */
+  const seedLegacyReturns = (n: number): string[] => Array.from({ length: n }, (_, i) => {
+    const candidateSnapshotDigest = sha256(`i1454 legacy candidate ${i}`);
+    const recorded = h.cp.audit.record({ kind: "REVISION_RETURNED_TO_CTO", runId: run.runId, roleKey: run.ownerRoleKey, reasonCode: ReasonCode.REVIEW_BLOCK,
+      evidence: { stage: "blind-review", candidateSnapshotDigest, reviewArtifactDigest: null } });
+    expect(recorded.allowed).toBe(true);
+    return candidateSnapshotDigest;
+  });
+  return { h, run, firstPlan, cto, plan, change, breakIt, scriptBlock, scriptUnavailable, submit, block, revisions, returns, footprint, show, seedLegacyReturns,
     close: async () => { for (const c of closers.reverse()) await c.close(); h.cp.close(); startToken.mockRestore(); } };
 }
 type Fixture = Awaited<ReturnType<typeof fixture>>;
@@ -217,6 +228,61 @@ describe("#1454 judged revisions are capped per run", () => {
       expect(f.revisions()).toHaveLength(5);
     } finally { await f.close(); }
   });
+
+  /** A submission refused at the limit: nothing reviewed, verified, frozen, sent or moved, and a refusal row left. */
+  const expectRefusedBeforeFreeze = async (f: Fixture, key: string, judged: number) => {
+    const before = f.footprint();
+    const refusals = () => f.h.cp.audit.forRun(f.run.runId).filter((row) => row.kind === "REVISION_LIMIT_REFUSED").length;
+    const refusedBefore = refusals();
+    expect(await f.submit(key)).toMatchObject({ ok: false, reasonCode: "REVISION_LIMIT_REACHED", message: pipeline.REVISION_LIMIT_REFUSAL,
+      evidence: { planDigestAtLimit: f.h.cp.artifacts.latest(f.run.runId, "PLAN")!.digest, judgedRevisions: judged, judgedRevisionLimit: 3 } });
+    expect(f.footprint()).toEqual(before);
+    expect(refusals()).toBe(refusedBefore + 1);
+  };
+
+  it("a run that reached the limit before this build is refused until its PLAN changes, and keeps its count after", async () => {
+    const f = await fixture();
+    try {
+      const legacy = f.seedLegacyReturns(3);
+      f.change("after-upgrade");
+      f.scriptBlock("after-upgrade");
+      await expectRefusedBeforeFreeze(f, "after-upgrade", 3);
+      await expectRefusedBeforeFreeze(f, "after-upgrade-again", 3);
+      await f.plan("second plan", () => f.change("replanned"));
+      f.scriptBlock("replanned");
+      expect(await f.submit("replanned")).toMatchObject({ ok: true, value: { stage: "REVISION_REQUIRED" } });
+      const c4 = f.h.cp.runs.currentCandidate(f.run.runId)!;
+      expect(f.revisions()).toMatchObject([{ candidateSnapshotDigest: c4, judgedRevisions: 4 }]);
+      expect(f.revisions()[0]).not.toHaveProperty("nextStep");
+      expect(f.returns().map((row) => row.evidence["candidateSnapshotDigest"])).toEqual([...legacy, c4]);
+      // The changed PLAN stays accepted: the next candidate is judged, not refused.
+      await f.block("c5");
+      expect(await f.show()).toMatchObject({ allowed: true, value: { revisions: { judged: 5, limit: 3, budget: 6 } } });
+    } finally { await f.close(); }
+  });
+
+  for (const seeded of [4, 5]) {
+    it(`a run with ${seeded} returns from before this build is refused until it re-plans, then fails at the sixth`, async () => {
+      const f = await fixture();
+      try {
+        const candidates = f.seedLegacyReturns(seeded);
+        f.change("after-upgrade");
+        f.scriptBlock("after-upgrade");
+        await expectRefusedBeforeFreeze(f, "after-upgrade", seeded);
+        await f.plan("second plan", () => f.change("replanned"));
+        for (let n = seeded + 1; n < 6; n += 1) candidates.push(await f.block(`c${n}`));
+        f.change("c6");
+        f.scriptBlock("c6");
+        const answer = await f.submit("c6");
+        candidates.push(f.h.cp.runs.currentCandidate(f.run.runId)!);
+        expect(answer).toMatchObject({ ok: false, reasonCode: "REVISION_BUDGET_EXHAUSTED", evidence: { judgedRevisions: 6, candidateSnapshotDigests: candidates } });
+        expect(f.footprint().run).toMatchObject({ state: "FAILED" });
+        expect(f.revisions().map((p) => p["judgedRevisions"])).toEqual(Array.from({ length: 5 - seeded }, (_, i) => seeded + 1 + i));
+        expect(f.h.cp.outbox.listByRun(f.run.runId).filter((message) => message.kind === "CEO_NOTIFICATION")).toMatchObject([
+          { payload: { failureReasonCode: "REVISION_BUDGET_EXHAUSTED", judgedRevisions: 6 } }]);
+      } finally { await f.close(); }
+    });
+  }
 
   it("a verification FAIL counts, an unjudged review does not, a candidate returned twice counts once; run show reports it", async () => {
     const f = await fixture();

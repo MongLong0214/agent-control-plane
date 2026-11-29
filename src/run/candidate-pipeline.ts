@@ -2035,16 +2035,22 @@ export class CandidatePipeline {
   }
 
   /**
-   * #1454 — what refuses a result_submit after the run's REVISION_LIMIT-th judged return: that return asked for a
-   * re-plan, and the run's latest PLAN is still the one it named. Null once any changed PLAN is stored, and for a run
-   * that cannot re-plan (`canReplan`).
+   * #1454 — what refuses a result_submit once the run has REVISION_LIMIT judged returns or more, counted as the budget
+   * is (legacy rows included): the PLAN it must change from is still the run's latest. That PLAN is the one the
+   * first record of the limit named, the return that reached it (`nextStep: "REPLAN"`) or else the first refusal at
+   * it. A run whose returns were recorded before this build has neither, and the PLAN current at its first
+   * submission since is recorded by that submission's refusal instead. Null once any changed PLAN is stored, and for
+   * a run that cannot re-plan (`canReplan`).
    */
   private replanOwed(run: RunRow): Record<string, unknown> | null {
-    const limit = this.revisionReturns(run.runId).find((row) => row.evidence["nextStep"] === "REPLAN");
-    if (limit === undefined || !this.canReplan(run)) return null;
-    const planDigestAtLimit = limit.evidence["planDigestAtLimit"] ?? null;
-    if ((this.artifacts.latest(run.runId, ArtifactKind.PLAN)?.digest ?? null) !== planDigestAtLimit) return null;
-    return { planDigestAtLimit, judgedRevisions: limit.evidence["judgedRevisions"] ?? null, judgedRevisionLimit: REVISION_LIMIT };
+    const rows = this.audit.forRun(run.runId);
+    const judgedRevisions = returnedCandidates(rows.filter((row) => row.kind === "REVISION_RETURNED_TO_CTO")).length;
+    if (judgedRevisions < REVISION_LIMIT || !this.canReplan(run)) return null;
+    const latestPlan = this.artifacts.latest(run.runId, ArtifactKind.PLAN)?.digest ?? null;
+    const atLimit = rows.find((row) => (row.kind === "REVISION_RETURNED_TO_CTO" && row.evidence["nextStep"] === "REPLAN") || row.kind === REVISION_LIMIT_REFUSED);
+    const planDigestAtLimit = atLimit === undefined ? latestPlan : atLimit.evidence["planDigestAtLimit"] ?? null;
+    if (latestPlan !== planDigestAtLimit) return null;
+    return { planDigestAtLimit, judgedRevisions, judgedRevisionLimit: REVISION_LIMIT };
   }
 
   /**
