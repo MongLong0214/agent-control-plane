@@ -695,6 +695,8 @@ export class Daemon {
   #bootstrapAbandoned = false;
   #bootstrapWaiter: (() => void) | null = null;
   #timerFailures = new Map<string, TimerFailure>();
+  /** #1447 — the resident relaunches a pass started and has not seen settle, by provisioning run. */
+  readonly #residentRelaunches = new Map<string, Promise<void>>();
   /** The last failure message recorded for each role whose dead-holder release threw, until it succeeds. */
   #sweepReleaseFailures = new Map<string, string>();
   // Unset until `main`'s composition root reports Telegram's outcome — `null` renders in
@@ -2503,10 +2505,34 @@ export class Daemon {
       if (decision.allowed) this.cp.residentProjects.complete(confirmation.runId);
     }
     // #1447 — a completed project whose resident died is relaunched; a refusal is recorded on its row, never thrown.
-    for (const runId of this.cp.residentProjects.relaunchable(this.options.residentRelaunchBackoffMs ?? 5 * 60_000)) await this.cp.residentProjects.relaunch(runId);
+    // Each relaunch is started, not awaited: each of its host calls has only its own timeout, so a slow one would hold every
+    // other project's relaunch and the checkout pass below behind it. A row still in flight is not started again.
+    for (const runId of this.cp.residentProjects.relaunchable(this.options.residentRelaunchBackoffMs ?? 5 * 60_000)) {
+      if (this.#residentRelaunches.has(runId)) continue;
+      const relaunch = this.cp.residentProjects.relaunch(runId)
+        // Only a failure to write the row's own record reaches here; it is kept on the audit log, as the pass's was.
+        .catch((error: unknown) => {
+          this.cp.audit.record({
+            kind: "DAEMON_TIMER_FAILED",
+            reasonCode: ReasonCode.DAEMON_TIMER_FAILED,
+            evidence: { timer: "resident_relaunch", runId, lastError: safeErrorMessage(error) },
+          });
+        })
+        .catch(() => undefined)
+        .finally(() => this.#residentRelaunches.delete(runId));
+      this.#residentRelaunches.set(runId, relaunch);
+    }
     // #1227 — a resident project's worker turns run in their own checkout, never the resident's clone:
     // a project activated above, or one registered at its clone by an earlier build, is moved here.
     await this.cp.workerCheckouts.ensureAll();
+  }
+
+  /**
+   * #1447 — resolves once no resident relaunch a pass started is in flight, including one started while it waited.
+   * Never rejects: each relaunch records its own outcome.
+   */
+  async settleResidentRelaunches(): Promise<void> {
+    while (this.#residentRelaunches.size > 0) await Promise.all(this.#residentRelaunches.values());
   }
 
   /**
@@ -4233,6 +4259,9 @@ export class Daemon {
     this.wakeBootstrap("ABANDONED");
     for (const timer of this.#timers) clearInterval(timer);
     this.#timers = [];
+    // #1447 — a resident relaunch still at its host settles, and records its row, before the lock is given back: a
+    // successor's pass would otherwise launch the same resident again while this one's host call is out.
+    await this.settleResidentRelaunches();
     this.uninstallContinuityCoordinator();
     // Only its own: a successor that registered after this daemon keeps its supplier.
     this.cp.doctor.clearSupplementalFindings(this.#doctorSupplier);

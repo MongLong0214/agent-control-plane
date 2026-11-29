@@ -409,11 +409,11 @@ describe('#1447 the daemon relaunches a dead resident CTO',() => {
   const backoff = 5 * 60_000;
   const died = `${DEAD_CANONICAL_BINDING_RECOVERY_REASON_PREFIX}session s process 1 is gone`;
   /** The project's CTO bound, then its binding ended by this daemon with `reason`. */
-  const staffAndEnd = (h:ReturnType<typeof makeHarness>,reason:string) => {
+  const staffAndEnd = (h:ReturnType<typeof makeHarness>,reason:string,projectId = 'resident') => {
     const session = h.cp.sessions.create({provider:'scripted',model:'scripted-cto'});
     h.cp.sessions.transition(session.sessionId,SessionLifecycle.READY,'test');
-    expect(h.cp.bindings.bind({role:Role.PRIMARY_CTO,projectId:'resident',sessionId:session.sessionId}).allowed).toBe(true);
-    expect(h.cp.bindings.revoke(roleKeyFor(Role.PRIMARY_CTO,{projectId:'resident'}),reason).allowed).toBe(true);
+    expect(h.cp.bindings.bind({role:Role.PRIMARY_CTO,projectId,sessionId:session.sessionId}).allowed).toBe(true);
+    expect(h.cp.bindings.revoke(roleKeyFor(Role.PRIMARY_CTO,{projectId}),reason).allowed).toBe(true);
   };
   /** A COMPLETE provisioning row whose CTO died: its binding released by the liveness sweep (#1448). */
   const completed = async ({ctoDied = true,complete = true} = {}) => {
@@ -475,6 +475,8 @@ describe('#1447 the daemon relaunches a dead resident CTO',() => {
       staffAndEnd(h,reason);
       h.clock.advance(backoff);
       await daemon.resumeResidentProjects();
+      // The pass does not wait for a relaunch; its row is written when the relaunch settles, before the clock moves on.
+      await daemon.settleResidentRelaunches();
       expect(relaunches()).toHaveLength(1);
     }
     h.cp.close();
@@ -528,6 +530,7 @@ describe('#1447 the daemon relaunches a dead resident CTO',() => {
     slow(async () => {throw new HostOperationFailure('ensure-resident','host project provisioner refused operation: claude in ensure-resident: non-zero exit with exit code 2\n');});
     h.clock.advance(backoff);
     await expect(daemon.resumeResidentProjects()).resolves.toBeUndefined();
+    await expect(daemon.settleResidentRelaunches()).resolves.toBeUndefined();
     expect(asked.map(x => x.op)).toEqual(['ensure-resident','acknowledge-resident-exit']);
     expect(asked[1]!.packet).toEqual({residentExitReason:reason});
     expect(h.cp.residentProjects.row(runId)?.last_error).toBe('provisioning readback pending or refused: claude in ensure-resident: non-zero exit with exit code 2');
@@ -556,6 +559,82 @@ describe('#1447 the daemon relaunches a dead resident CTO',() => {
     h.clock.advance(backoff - 1);
     await daemon.resumeResidentProjects();
     expect(relaunches()).toEqual([]);
+    h.cp.close();
+  });
+
+  it('a relaunch held at its host holds back neither another project\'s relaunch nor the checkout pass, and is not started twice',async () => {
+    const host = new FakeHost();const invoke = host.invoke.bind(host);
+    const asked:Array<{op:HostOperation;projectId:string}> = [];
+    // The project whose ensure-resident is held until released, or refused; any other call is answered at once.
+    let held:{projectId:string;release?:() => void} | null = null;
+    let refused:string | null = null;
+    host.invoke = async (op,a,packet) => {
+      asked.push({op,projectId:a.projectId});
+      if (op === 'ensure-resident' && a.projectId === refused) throw new HostOperationFailure('ensure-resident','host project provisioner refused operation\n');
+      // Each project's CTO has its own Buzz key, as the registry requires.
+      if (op === 'ensure-buzz') {const observed = await invoke(op,a,packet);observed.buzz!.pubkey = (a.projectId === 'alpha' ? 'c' : 'd').repeat(64);return observed;}
+      if (op === 'ensure-resident' && a.projectId === held?.projectId && !held.release) {
+        const observed = await invoke(op,a,packet);
+        return new Promise<HostObservation>(resolve => {held!.release = () => resolve(observed);});
+      }
+      return invoke(op,a,packet);
+    };
+    const h = makeHarness({residentProvisioner:{home:join(tempDir('resident-relaunch-'),'home'),port:host}});
+    h.cp.residentProjects.attachSubscriber(async () => true);
+    const project = new Map<string,string>();
+    for (const projectId of ['alpha','beta']) {
+      const run = h.cp.runs.create({kind:RunKind.PROJECT_BOOTSTRAP,executionMode:'STANDARD',contract});if (!run.allowed) throw new Error(run.message);
+      h.cp.projects.register({projectId,name:projectId});
+      h.cp.residentProjects.remember({runId:run.value.runId,candidateSnapshotDigest:'candidate',ceoSessionId:'ceo'},projectId,{});
+      await h.cp.residentProjects.ensure({runId:run.value.runId,projectId,repositoryIdentity:`github:acme/${projectId}`,repositoryNodeId:`R_${projectId}`,head:'f'.repeat(40),packet:{bytes:'approved'}});
+      h.cp.residentProjects.complete(run.value.runId);
+      staffAndEnd(h,died,projectId);
+      project.set(run.value.runId,projectId);
+    }
+    const daemon = new Daemon(h.cp,{stateDir:join(h.root,'daemon'),residentRelaunchBackoffMs:backoff});
+    const ensureAll = vi.spyOn(h.cp.workerCheckouts,'ensureAll');
+    const relaunched = (projectId:string) => asked.filter(x => x.op === 'ensure-resident' && x.projectId === projectId).length;
+    const step = (runId:string) => (JSON.parse(h.cp.residentProjects.row(runId)!.steps_json) as Record<string,{state:string}>)['ensure-resident']!.state;
+    h.clock.advance(backoff);
+    // The row the pass reaches first is the one held, so a pass that waited for it would reach nothing after it.
+    const [a,b] = h.cp.residentProjects.relaunchable(backoff) as [string,string];
+    held = {projectId:project.get(a)!};asked.length = 0;
+    const first = daemon.resumeResidentProjects();
+    await vi.waitFor(() => expect(ensureAll).toHaveBeenCalledTimes(1));
+    await first;
+    await vi.waitFor(() => expect(step(b)).toBe('OBSERVED'));
+    expect(relaunched(project.get(b)!)).toBe(1);
+    expect(relaunched(project.get(a)!)).toBe(1);
+    expect(step(a)).toBe('INTENT');
+    expect(held.release).toBeTypeOf('function');
+    // A pass past another whole window, while the held relaunch is still out: it lists that row again and does not start it twice.
+    h.clock.advance(backoff);
+    expect(h.cp.residentProjects.relaunchable(backoff)).toContain(a);
+    asked.length = 0;
+    await daemon.resumeResidentProjects();
+    expect(ensureAll).toHaveBeenCalledTimes(2);
+    expect(relaunched(project.get(a)!)).toBe(0);
+    expect(relaunched(project.get(b)!)).toBe(1);
+    // Released: its outcome is recorded on its row, the same as an unheld relaunch's.
+    held.release!();
+    await daemon.settleResidentRelaunches();
+    expect(step(a)).toBe('OBSERVED');
+    expect(h.cp.residentProjects.row(a)?.last_error).toBeNull();
+    // Refused: recorded on its row, never thrown, and not asked again until its backoff window has passed.
+    refused = project.get(a)!;asked.length = 0;
+    h.clock.advance(backoff);
+    await expect(daemon.resumeResidentProjects()).resolves.toBeUndefined();
+    await daemon.settleResidentRelaunches();
+    expect(relaunched(refused)).toBe(1);
+    expect(h.cp.residentProjects.row(a)?.last_error).toBe('provisioning readback pending or refused');
+    h.clock.advance(backoff - 1);
+    await daemon.resumeResidentProjects();
+    await daemon.settleResidentRelaunches();
+    expect(relaunched(refused)).toBe(1);
+    h.clock.advance(1);
+    await daemon.resumeResidentProjects();
+    await daemon.settleResidentRelaunches();
+    expect(relaunched(refused)).toBe(2);
     h.cp.close();
   });
 });
