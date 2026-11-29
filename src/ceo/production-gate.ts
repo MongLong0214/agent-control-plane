@@ -10,7 +10,7 @@ import {
   enqueueCeoNotice,
   runEndedSince,
 } from "./ceo-incident-notices.ts";
-import { deriveHumanGate } from "./human-gate.ts";
+import { deriveHumanGate } from "../snapshot/blast-radius.ts";
 import { admitOwnerDecisionReason } from "./owner-decision-reason.ts";
 import {
   bootstrapPlanIntentTasks,
@@ -63,6 +63,7 @@ import {
   candidateSnapshotSchema,
   expectedCheckoutHead,
   type CandidateSnapshot,
+  type SnapshotPathHistory,
 } from "../snapshot/candidate-snapshot.ts";
 
 /** PRD §19.1 — what Hermes receives by default. */
@@ -92,6 +93,8 @@ export interface ProductionReadyPacket {
   changedRepositories: Array<{ identity: string; baseHead: string; candidateHead: string; files: number }>;
   ctoRecommendation: string;
   humanGate: { required: boolean; items: string[]; satisfied: boolean };
+  /** #1457 — the frozen snapshot's `pathHistory`, copied as it was frozen; absent when the snapshot has none. */
+  pathHistory?: SnapshotPathHistory;
   createdAt: string;
 }
 
@@ -530,6 +533,7 @@ export class ProductionGate {
       })),
       ctoRecommendation: input.approval.recommendation,
       humanGate,
+      ...(snapshot.value.pathHistory === undefined ? {} : { pathHistory: snapshot.value.pathHistory }),
       createdAt: this.clock.nowIso(),
     };
 
@@ -1147,6 +1151,13 @@ export class ProductionGate {
       if (settled !== undefined && !settled.allowed) return settled as Decision<{ isBootstrap: boolean }>;
     }
 
+    // #1453 — a candidate frozen before blast radius was classified has an unknown lane, not a CONTAINED one: CONFIRM
+    // refuses it until a FINAL_REVISE has it frozen, and classified, again.
+    if (input.decision === "CONFIRM" && !isBootstrap) {
+      const unclassified = this.unclassifiedCandidate(run, input.candidateSnapshotDigest);
+      if (unclassified !== null) return unclassified;
+    }
+
     // The packet records what the owner gate said when it was published, but a later
     // authenticated rejection is authoritative at confirmation time.
     const humanGate = this.humanGateStatus(input.runId);
@@ -1155,6 +1166,31 @@ export class ProductionGate {
         "destructive actions require owner consent", { runId: input.runId, items: humanGate.items });
     }
     return allow(ReasonCode.OK, { isBootstrap });
+  }
+
+  /**
+   * #1453 — whether the candidate's lane is known, as CONFIRM requires: the daemon finalizer asks it again of a run
+   * confirmed before this build, before anything merges.
+   */
+  blastRadiusClassified(runId: string, candidateSnapshotDigest: string): Decision<void> {
+    const run = this.runs.get(runId);
+    if (!run) return deny(ReasonCode.NOT_FOUND, "unknown run", { runId });
+    return this.unclassifiedCandidate(run, candidateSnapshotDigest) ?? allow(ReasonCode.OK, undefined);
+  }
+
+  /**
+   * #1453 — the refusal for a candidate whose lane is unknown: it carries no `blastRadius`, it has repositories or its
+   * run states destructive actions, and no CANDIDATE_FROZEN row of this build names a lane for it. Null otherwise.
+   */
+  private unclassifiedCandidate(run: RunRow, candidateSnapshotDigest: string): Decision<never> | null {
+    const frozen = this.artifacts.latestForSnapshot<CandidateSnapshot>(run.runId, ArtifactKind.CANDIDATE_SNAPSHOT, candidateSnapshotDigest);
+    if (!frozen || frozen.content.blastRadius !== undefined) return null;
+    if (frozen.content.repositories.length === 0 && !run.humanGateRequired) return null;
+    const classified = this.audit.forRun(run.runId).some((row) => row.kind === "CANDIDATE_FROZEN" &&
+      row.evidence["candidateSnapshotDigest"] === candidateSnapshotDigest && typeof row.evidence["blastRadiusLane"] === "string");
+    return classified ? null : deny(ReasonCode.EVIDENCE_STALE,
+      "the candidate was frozen before its blast radius was classified; FINAL_REVISE has it frozen and classified again",
+      { runId: run.runId, candidateSnapshotDigest, refusal: "BLAST_RADIUS_UNCLASSIFIED" });
   }
 
   /**
