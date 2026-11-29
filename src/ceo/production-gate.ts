@@ -1169,6 +1169,16 @@ export class ProductionGate {
   }
 
   /**
+   * #1453 — whether the candidate's lane is known, as CONFIRM requires: the daemon finalizer asks it again of a run
+   * confirmed before this build, before anything merges.
+   */
+  blastRadiusClassified(runId: string, candidateSnapshotDigest: string): Decision<void> {
+    const run = this.runs.get(runId);
+    if (!run) return deny(ReasonCode.NOT_FOUND, "unknown run", { runId });
+    return this.unclassifiedCandidate(run, candidateSnapshotDigest) ?? allow(ReasonCode.OK, undefined);
+  }
+
+  /**
    * #1453 — the refusal for a candidate whose lane is unknown: it carries no `blastRadius`, it has repositories or its
    * run states destructive actions, and no CANDIDATE_FROZEN row of this build names a lane for it. Null otherwise.
    */
