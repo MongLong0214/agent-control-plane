@@ -1041,11 +1041,12 @@ const lockRefusedEnsureBuzz = async (f:ReturnType<typeof fixture>, root:string) 
   h.cp.projects.register({projectId:'test',name:'test'});
   h.cp.residentProjects.attachSubscriber(async () => false);
   h.cp.residentProjects.remember({runId,candidateSnapshotDigest:'candidate',ceoSessionId:'ceo'},'test',{});
-  // Another provisioner, alive (this test process), holds the host lock while ensure-buzz runs.
+  // Another provisioner, alive (this test process), holds this project's host lock while ensure-buzz runs (#1447: its own
+  // project's lock, which it takes before anything else).
   const busy = join(f.home,'busy-provisioner');mkdirSync(busy);
   writeFileSync(join(busy,'owner.json'),JSON.stringify({pid:process.pid,start:readProcessStartToken(process.pid)}));
   const host = h.cp.hostProjectProvisioner!;const invoke = host.invoke.bind(host);
-  const lock = join(root,'host-provisioner.lock');
+  const lock = join(root,'host-provisioner-project.test.lock');
   const refusals:string[] = [];
   vi.spyOn(host,'invoke').mockImplementation(async (operation,allocation,packet) => {
     if (operation !== 'ensure-buzz') return invoke(operation,allocation,packet);

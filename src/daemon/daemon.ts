@@ -697,6 +697,19 @@ export class Daemon {
   #timerFailures = new Map<string, TimerFailure>();
   /** #1447 — the resident relaunches a pass started and has not seen settle, by provisioning run. */
   readonly #residentRelaunches = new Map<string, Promise<void>>();
+  /**
+   * #1447 — set by a stop, or a start that failed, before it waits for anything: no resident work starts from then on, so
+   * nothing reaches the host once the lock is given back. A start opens it again under the lock it took.
+   */
+  #residentWorkClosed = false;
+  /** #1447 — the watchdog pass running now, which a stop waits for: it may be on its way to start a relaunch. */
+  #watchdogPass: Promise<void> | null = null;
+  /**
+   * #1447 — relaunches whose outcome could not be written to their row (the write threw, and so did the audit row about it),
+   * by provisioning run: kept where no write can fail, until a later relaunch of the run records one. While any is here no
+   * start reports itself started and no stop reports itself complete.
+   */
+  readonly #unrecordedRelaunches = new Map<string, string>();
   /** The last failure message recorded for each role whose dead-holder release threw, until it succeeds. */
   #sweepReleaseFailures = new Map<string, string>();
   // Unset until `main`'s composition root reports Telegram's outcome — `null` renders in
@@ -1453,6 +1466,7 @@ export class Daemon {
       }
     }
     this.#startedAt = startedAt;
+    this.#residentWorkClosed = false;
 
     const priorFailures = this.readCrashLoop();
     if (priorFailures.retryNotBefore && Date.parse(priorFailures.retryNotBefore) > Date.parse(startedAt)) {
@@ -1519,6 +1533,7 @@ export class Daemon {
           if (promoted) {
             report = promoted;
           } else {
+            await this.#endResidentWork();
             this.recordStartupFailure(reasonCode, { reconcile: report, stall });
             this.uninstallContinuityCoordinator();
             this.cp.doctor.clearSupplementalFindings(this.#doctorSupplier);
@@ -1527,6 +1542,7 @@ export class Daemon {
             return deny(reasonCode, "startup doctor did not permit dispatch resume", { reconcile: report });
           }
         } else {
+          await this.#endResidentWork();
           this.recordStartupFailure(reasonCode, { reconcile: report, stall });
           this.uninstallContinuityCoordinator();
           this.cp.doctor.clearSupplementalFindings(this.#doctorSupplier);
@@ -1582,6 +1598,11 @@ export class Daemon {
       // through `runPeriodic` for the same backoff/audit treatment the timer gets, rather than a
       // bare `void` that would let a repeatedly-failing sweep fail silently forever.
       void this.runPeriodic("turn_reconcile", () => this.runTurnReconcile());
+      // #1447 — a relaunch the resident pass above started is startup work too: it ran beside the passes after it, and
+      // DAEMON_STARTED is not written until it has settled with its outcome on its row.
+      await this.settleResidentRelaunches();
+      const unrecorded = this.#unrecordedRelaunch();
+      if (unrecorded) throw unrecorded;
       this.#startStall = null;
       this.writeHealth(report);
       this.startTimers();
@@ -1593,6 +1614,8 @@ export class Daemon {
       });
       return allow(ReasonCode.OK, report);
     } catch (err) {
+      // #1447 — resident work ends first, as a stop ends it: a relaunch still at its host settles before the lock goes back.
+      await this.#endResidentWork();
       const evidence = { error: safeErrorMessage(err) };
       this.recordStartupFailure(ReasonCode.DAEMON_STARTUP_FAILED, evidence);
       this.uninstallContinuityCoordinator();
@@ -2488,9 +2511,12 @@ export class Daemon {
 
   /** Recover CEO-approved work after the durable lease and GitHub receipt reconciliations. */
   async resumeResidentProjects(): Promise<void> {
+    // #1447 — a stop (or a failed start) has begun: no resident work starts that the lock might not outlive.
+    if (this.#residentWorkClosed) return;
     // #1251 C-P1 — pending retirements and the retirement intents a daemon exit left open.
     await resumeRetirements(this.cp);
     for (const confirmation of this.cp.residentProjects.pending()) {
+      if (this.#residentWorkClosed) return;
       const run = this.cp.runs.get(confirmation.runId);
       // #1447 — a run the CEO's own CONFIRM completed (or a pass that stopped right after it) left its row PENDING:
       // the run completes only on an activation that was ready, so the row is completed here, for the relaunch below.
@@ -2508,20 +2534,44 @@ export class Daemon {
     // Each relaunch is started, not awaited: each of its host calls has only its own timeout, so a slow one would hold every
     // other project's relaunch and the checkout pass below behind it. A row still in flight is not started again.
     for (const runId of this.cp.residentProjects.relaunchable(this.options.residentRelaunchBackoffMs ?? 5 * 60_000)) {
+      if (this.#residentWorkClosed) return;
       if (this.#residentRelaunches.has(runId)) continue;
       const relaunch = this.cp.residentProjects.relaunch(runId)
-        // Only a failure to write the row's own record reaches here; it is kept on the audit log, as the pass's was.
-        .catch((error: unknown) => {
-          this.cp.audit.record({
-            kind: "DAEMON_TIMER_FAILED",
-            reasonCode: ReasonCode.DAEMON_TIMER_FAILED,
-            evidence: { timer: "resident_relaunch", runId, lastError: safeErrorMessage(error) },
-          });
+        .then((recorded) => {
+          if (recorded && this.#unrecordedRelaunches.delete(runId) && this.#unrecordedRelaunches.size === 0) {
+            this.#timerFailures.delete("resident_relaunch");
+          }
         })
-        .catch(() => undefined)
+        // Only a failure to write the row's own record reaches here. It is kept in memory first, where nothing can fail, so a
+        // full database cannot make it vanish: health, the next start and this daemon's stop all report it until a later
+        // relaunch of the run records an outcome (one that finds its host call's resident records it without a launch).
+        .catch((error: unknown) => {
+          const lastError = safeErrorMessage(error);
+          this.#unrecordedRelaunches.set(runId, lastError);
+          this.#timerFailures.set("resident_relaunch", {
+            consecutiveFailures: (this.#timerFailures.get("resident_relaunch")?.consecutiveFailures ?? 0) + 1,
+            lastError: `run ${runId}: ${lastError}`,
+            retryNotBefore: this.cp.clock.nowIso(),
+          });
+          try {
+            this.cp.audit.record({
+              kind: "DAEMON_TIMER_FAILED",
+              reasonCode: ReasonCode.DAEMON_TIMER_FAILED,
+              evidence: { timer: "resident_relaunch", runId, lastError },
+            });
+          } catch {
+            // The record above stands for it.
+          }
+          try {
+            this.writeHealth(null);
+          } catch {
+            // The record above stands for it.
+          }
+        })
         .finally(() => this.#residentRelaunches.delete(runId));
       this.#residentRelaunches.set(runId, relaunch);
     }
+    if (this.#residentWorkClosed) return;
     // #1227 — a resident project's worker turns run in their own checkout, never the resident's clone:
     // a project activated above, or one registered at its clone by an earlier build, is moved here.
     await this.cp.workerCheckouts.ensureAll();
@@ -2529,10 +2579,30 @@ export class Daemon {
 
   /**
    * #1447 — resolves once no resident relaunch a pass started is in flight, including one started while it waited.
-   * Never rejects: each relaunch records its own outcome.
+   * Never rejects: each relaunch records its own outcome, or `#unrecordedRelaunches` holds why it could not.
    */
   async settleResidentRelaunches(): Promise<void> {
     while (this.#residentRelaunches.size > 0) await Promise.all(this.#residentRelaunches.values());
+  }
+
+  /**
+   * #1447 — how a stop and a failed start both end this daemon's resident work, before either gives the lock back: no
+   * relaunch is started from here on and no watchdog tick, the tick already running finishes, and every relaunch still at
+   * its host settles with its row written. Never rejects.
+   */
+  async #endResidentWork(): Promise<void> {
+    this.#residentWorkClosed = true;
+    for (const timer of this.#timers) clearInterval(timer);
+    this.#timers = [];
+    // Its own failure is the timer's to report (`runPeriodic`); here it only has to have ended.
+    await this.#watchdogPass?.catch(() => undefined);
+    await this.settleResidentRelaunches();
+  }
+
+  /** #1447 — a relaunch whose outcome is on no row is unfinished work: never reported as a start or a stop that completed. */
+  #unrecordedRelaunch(): Error | null {
+    if (this.#unrecordedRelaunches.size === 0) return null;
+    return new Error(`resident relaunch outcome not recorded for provisioning run(s) ${[...this.#unrecordedRelaunches.keys()].join(", ")}: ${[...this.#unrecordedRelaunches.values()][0]}`);
   }
 
   /**
@@ -3447,11 +3517,10 @@ export class Daemon {
     );
     assertDoctorFreshnessOrdering(capacityRefreshMs, this.options.doctorFreshnessMs ?? DEFAULT_DOCTOR_FRESHNESS_MS);
 
-    let watchdogRunning = false;
     const watchdog = setInterval(() => {
-      if (!watchdogRunning) {
-        watchdogRunning = true;
-        void this.runPeriodic("watchdog", async () => {
+      // One pass at a time, and the one running is held where a stop can wait for it (#1447).
+      if (this.#watchdogPass === null) {
+        this.#watchdogPass = this.runPeriodic("watchdog", async () => {
           this.settleDeadSessions();
           await this.observeRepositories();
           const tick = await this.cp.watchdog.tick();
@@ -3464,7 +3533,7 @@ export class Daemon {
           // recovery sweeps, so a routing that cannot be written never costs them their tick.
           this.#agentWaits.routeWatchdogStalls(tick.stalls);
           if (tick.overdue.length > 0 || finalized.length > 0) this.writeHealth(null);
-        }).finally(() => { watchdogRunning = false; });
+        }).finally(() => { this.#watchdogPass = null; });
       }
       // A failing reclaim backs off on its own and does not cost the watchdog its tick.
       void this.runPeriodic("bootstrap_cto_reclaim", () => this.reclaimBootstrapCtos());
@@ -4242,6 +4311,8 @@ export class Daemon {
    * never released ahead of the close. A stop that could not confirm its workers gone keeps the lock either way.
    */
   async stop(options: { leaveLockHeld?: boolean } = {}): Promise<{ complete: boolean }> {
+    // #1447 — first, before anything is awaited: a watchdog tick already running can no longer start a relaunch.
+    this.#residentWorkClosed = true;
     // #512 (ACP-WORKER-03) — before this daemon gives up its authority, every worker turn it owns is
     // aborted and drained. A process that would not be confirmed gone stays recorded as outstanding,
     // durably, so the next start reconciles it and no retry of its task runs first.
@@ -4257,11 +4328,10 @@ export class Daemon {
     }
     const verdictKnown = workers !== null && typeof workers?.gitStopped === "boolean";
     this.wakeBootstrap("ABANDONED");
-    for (const timer of this.#timers) clearInterval(timer);
-    this.#timers = [];
-    // #1447 — a resident relaunch still at its host settles, and records its row, before the lock is given back: a
-    // successor's pass would otherwise launch the same resident again while this one's host call is out.
-    await this.settleResidentRelaunches();
+    // #1447 — the timers stop, the watchdog tick already running ends, and a resident relaunch still at its host settles
+    // and records its row, all before the lock is given back: a successor's pass would otherwise launch the same resident
+    // again while this one's host call is out, or this one's tick would launch one after the successor took the lock.
+    await this.#endResidentWork();
     this.uninstallContinuityCoordinator();
     // Only its own: a successor that registered after this daemon keeps its supplier.
     this.cp.doctor.clearSupplementalFindings(this.#doctorSupplier);
@@ -4299,7 +4369,9 @@ export class Daemon {
     // Whatever failed, the answer about the workers is settled and reported with it: a drain that threw or
     // lost an audit row, and the stop's own row, are failures of the stop, and none of them can make an
     // unconfirmed stop read as complete.
-    const failure = drainFailure ?? (verdictKnown ? workers!.auditError : null) ?? auditFailure;
+    // #1447 — so is a relaunch whose host call returned and whose outcome reached no row: the stop says so, and the next
+    // start finds that row's call unanswered and asks the host what it left before it launches anything.
+    const failure = drainFailure ?? (verdictKnown ? workers!.auditError : null) ?? auditFailure ?? this.#unrecordedRelaunch();
     if (failure !== null && failure !== undefined) throw new StopFailure(failure, !lockRetained);
     if (!lockRetained && options.leaveLockHeld !== true) this.lock.release();
     return { complete: !lockRetained };

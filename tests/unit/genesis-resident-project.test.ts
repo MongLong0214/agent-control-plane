@@ -4,6 +4,8 @@ import { createCtoMcpPort } from "../../src/mcp/cto-server.ts";
 import { readProcessStartToken } from '../../src/core/process-argv.ts';
 import { CanonicalSelfClaim, hostSessionRegistryAbsent } from '../../src/registry/canonical-self-claim.ts';
 import { Daemon } from '../../src/daemon/daemon.ts';
+import { StopFailure } from '../../src/daemon/graceful-stop.ts';
+import { ReasonCode } from '../../src/core/reason-codes.ts';
 import { reviewBootstrapPlan } from '../helpers/bootstrap-plan.ts';
 import { bindCeo, dispatchBootstrapRun, decideThroughHermes } from '../helpers/harness.ts';
 import { afterAll, describe, expect, it, vi } from 'vitest';
@@ -635,6 +637,172 @@ describe('#1447 the daemon relaunches a dead resident CTO',() => {
     await daemon.resumeResidentProjects();
     await daemon.settleResidentRelaunches();
     expect(relaunched(refused)).toBe(2);
+    h.cp.close();
+  });
+
+  /** The host's answer while another provisioner holds a lock this call needs, as `ExecFileHostProjectProvisioner` reads it. */
+  const busy = () => new HostOperationFailure('ensure-resident','host project provisioner refused operation: provisioner busy\n',true);
+  /** A host call held until `release`; `held` resolves once the host has it. */
+  const holdHost = () => {
+    let release!:(value:HostObservation) => void;let reached!:() => void;
+    const held = new Promise<void>(resolve => {reached = resolve;});
+    const answer = new Promise<HostObservation>(resolve => {release = resolve;});
+    return {held,release,call:() => {reached();return answer;}};
+  };
+  /** Whether `promise` is still pending after the event loop has had a moment to settle it. */
+  const pending = async (promise:Promise<unknown>) => {
+    let settled = false;void promise.then(() => {settled = true;},() => {settled = true;});
+    await new Promise(resolve => setTimeout(resolve,100));
+    return !settled;
+  };
+  const resident = (a:{clonePath:string;sessionUuid:string;tmuxName:string}):HostObservation => ({resident:{pid:12345,startedAt:'start',cwd:a.clonePath,sessionUuid:a.sessionUuid,tmuxName:a.tmuxName,tmuxAncestry:true,bridgeSessionId:'rc'}});
+
+  it('a busy host is contention, not a failed relaunch: the row is left as the call found it and the next pass asks again, with no backoff window',async () => {
+    const {h,daemon,runId,relaunches,slow} = await completed();
+    h.clock.advance(backoff);
+    const before = h.cp.residentProjects.row(runId)!;
+    slow(async () => {throw busy();});
+    await daemon.resumeResidentProjects();
+    await daemon.settleResidentRelaunches();
+    expect(relaunches()).toHaveLength(1);
+    expect(h.cp.residentProjects.row(runId)).toEqual(before);
+    // The very next pass, the clock unmoved: asked again, and answered this time.
+    slow(null);
+    await daemon.resumeResidentProjects();
+    await daemon.settleResidentRelaunches();
+    expect(relaunches()).toHaveLength(1);
+    expect((JSON.parse(h.cp.residentProjects.row(runId)!.steps_json) as Record<string,{state:string}>)['ensure-resident']!.state).toBe('OBSERVED');
+    h.cp.close();
+  });
+
+  it('a watchdog tick already running when the daemon stops starts no relaunch, and the stop gives the lock back only after that tick has ended',async () => {
+    const {h,runId,relaunches} = await completed();
+    h.cp.credentials.install({token:'test-token',creatorIdentity:'acme-bot'});
+    const daemon = new Daemon(h.cp,{stateDir:join(h.root,'daemon-r2'),residentRelaunchBackoffMs:backoff,watchdogIntervalMs:20});
+    const started = await daemon.start();
+    if (!started.allowed) throw new Error(`${started.reasonCode}: ${started.message} ${JSON.stringify(started.evidence)}`);
+    // The next watchdog tick stops inside the watchdog's own sweep, before it reaches the relaunch pass.
+    const tick = h.cp.watchdog.tick.bind(h.cp.watchdog);
+    let reached!:() => void;let resume!:() => void;
+    const paused = new Promise<void>(resolve => {reached = resolve;});
+    const gate = new Promise<void>(resolve => {resume = resolve;});
+    vi.spyOn(h.cp.watchdog,'tick').mockImplementationOnce(async () => {reached();await gate;return tick();});
+    await paused;
+    // By the time the tick goes on, the row is past its window: a pass would relaunch it.
+    h.clock.advance(backoff);
+    expect(h.cp.residentProjects.relaunchable(backoff)).toEqual([runId]);
+    relaunches();
+    const stopping = daemon.stop();
+    expect(await pending(stopping)).toBe(true);
+    expect(daemon.lock.held()).toBe(true);
+    resume();
+    await expect(stopping).resolves.toEqual({complete:true});
+    expect(daemon.lock.held()).toBe(false);
+    await new Promise(resolve => setTimeout(resolve,100));
+    expect(relaunches()).toEqual([]);
+    h.cp.close();
+  });
+
+  it('a start whose relaunch is still at its host writes DAEMON_STARTED only once that relaunch has settled on its row',async () => {
+    const {h,runId,slow} = await completed();
+    h.cp.credentials.install({token:'test-token',creatorIdentity:'acme-bot'});
+    const daemon = new Daemon(h.cp,{stateDir:join(h.root,'daemon-r3'),residentRelaunchBackoffMs:backoff});
+    h.clock.advance(backoff);
+    const host = holdHost();slow(host.call);
+    const starting = daemon.start();
+    await host.held;
+    expect(await pending(starting)).toBe(true);
+    expect(h.cp.audit.byKind('DAEMON_STARTED')).toHaveLength(0);
+    host.release({fleet:true,...resident(h.cp.residentProjects.allocation(runId)!)});
+    const started = await starting;
+    expect(started.allowed,JSON.stringify(started)).toBe(true);
+    expect(h.cp.audit.byKind('DAEMON_STARTED')).toHaveLength(1);
+    expect((JSON.parse(h.cp.residentProjects.row(runId)!.steps_json) as Record<string,{state:string}>)['ensure-resident']!.state).toBe('OBSERVED');
+    await daemon.stop();
+    h.cp.close();
+  });
+
+  it('a start that fails while a relaunch is at its host gives the lock back only after that relaunch has settled, and launches nothing after',async () => {
+    const {h,runId,relaunches,slow} = await completed();
+    h.cp.credentials.install({token:'test-token',creatorIdentity:'acme-bot'});
+    const daemon = new Daemon(h.cp,{stateDir:join(h.root,'daemon-r3f'),residentRelaunchBackoffMs:backoff});
+    h.clock.advance(backoff);
+    const host = holdHost();slow(host.call);
+    // The checkout pass after the relaunches fails the start.
+    vi.spyOn(h.cp.workerCheckouts,'ensureAll').mockRejectedValueOnce(new Error('checkout pass failed'));
+    const starting = daemon.start();
+    await host.held;
+    expect(await pending(starting)).toBe(true);
+    expect(daemon.lock.held()).toBe(true);
+    host.release({fleet:true,...resident(h.cp.residentProjects.allocation(runId)!)});
+    const failed = await starting;
+    expect(failed).toMatchObject({allowed:false,reasonCode:ReasonCode.DAEMON_STARTUP_FAILED});
+    expect(daemon.lock.held()).toBe(false);
+    expect((JSON.parse(h.cp.residentProjects.row(runId)!.steps_json) as Record<string,{state:string}>)['ensure-resident']!.state).toBe('OBSERVED');
+    expect(relaunches()).toHaveLength(1);
+    // Past another window, a pass on the failed daemon starts nothing: its resident work ended with its start.
+    h.clock.advance(backoff);
+    await daemon.resumeResidentProjects();
+    expect(relaunches()).toEqual([]);
+    h.cp.close();
+  });
+
+  it('a relaunch whose host call returned but whose row and audit writes both failed is reported, never a complete stop, and the next start asks the host before it launches',async () => {
+    const {h,daemon,runId,asked,slow} = await completed();
+    h.clock.advance(backoff);
+    const host = holdHost();slow(host.call);
+    await daemon.resumeResidentProjects();
+    await host.held;
+    // The disk fills while the host call is out: the row's write, the refusal's write and the audit row about them all fail.
+    const run = h.cp.db.run.bind(h.cp.db);
+    const outage = vi.spyOn(h.cp.db,'run').mockImplementation((sql,params) => {
+      if (sql.includes('UPDATE resident_project_provisioning') || sql.includes('INSERT INTO audit_events')) throw Object.assign(new Error('database or disk is full'),{code:'SQLITE_FULL'});
+      return run(sql,params);
+    });
+    host.release({fleet:true,...resident(h.cp.residentProjects.allocation(runId)!)});
+    await daemon.settleResidentRelaunches();
+    outage.mockRestore();
+    // The row still says only that the host was asked.
+    expect((JSON.parse(h.cp.residentProjects.row(runId)!.steps_json) as Record<string,{state:string}>)['ensure-resident']!.state).toBe('INTENT');
+    // No audit row could be written about it, and health still names it.
+    expect(h.cp.audit.byKind('DAEMON_TIMER_FAILED')).toHaveLength(0);
+    const health = JSON.parse(readFileSync(join(h.root,'daemon','health.json'),'utf8')) as {timerHealth:{status:string;failures:Record<string,{lastError:string}>}};
+    expect(health.timerHealth.status).toBe('DEGRADED');
+    expect(health.timerHealth.failures['resident_relaunch']!.lastError).toContain(`run ${runId}: `);
+    // The stop does not report itself complete.
+    const stopped = await daemon.stop().then(() => null,(error:unknown) => error);
+    expect(stopped).toBeInstanceOf(StopFailure);
+    expect((stopped as StopFailure).complete).toBe(true);
+    expect((stopped as StopFailure).message).toContain(`resident relaunch outcome not recorded for provisioning run(s) ${runId}`);
+    // The next start: the host is asked what that call left, read-only, and its resident is recorded as the outcome. Nothing is launched.
+    h.cp.credentials.install({token:'test-token',creatorIdentity:'acme-bot'});
+    const next = new Daemon(h.cp,{stateDir:join(h.root,'daemon-r4'),residentRelaunchBackoffMs:backoff});
+    h.clock.advance(backoff);
+    asked.length = 0;slow(null);
+    const started = await next.start();
+    expect(started.allowed,JSON.stringify(started)).toBe(true);
+    expect(asked.map(x => x.op)).toEqual(['observe']);
+    expect((JSON.parse(h.cp.residentProjects.row(runId)!.steps_json) as Record<string,{state:string;reconciled?:boolean}>)['ensure-resident']).toMatchObject({state:'OBSERVED',reconciled:true});
+    await expect(next.stop()).resolves.toEqual({complete:true});
+    h.cp.close();
+  });
+
+  it('a relaunch left unanswered whose resident the host cannot show is relaunched, and only then',async () => {
+    const {h,daemon,runId,asked,relaunches} = await completed();
+    // A daemon that stopped while its relaunch was at the host: the row says only that the host was asked.
+    const steps = JSON.parse(h.cp.residentProjects.row(runId)!.steps_json) as Record<string,unknown>;
+    steps['ensure-resident'] = {state:'INTENT',attempts:2};
+    h.cp.db.run(`UPDATE resident_project_provisioning SET steps_json = ?, updated_at = ? WHERE run_id = ?`,[JSON.stringify(steps),h.clock.nowIso(),runId]);
+    const port = h.cp.hostProjectProvisioner!;const invoke = port.invoke.bind(port);
+    port.invoke = async (op,a,packet) => op === 'observe' ? (asked.push({op,packet}),Promise.reject(new HostOperationFailure('observe','host project provisioner refused operation\n'))) : invoke(op,a,packet);
+    await daemon.resumeResidentProjects();
+    expect(asked).toEqual([]);
+    h.clock.advance(backoff);
+    await daemon.resumeResidentProjects();
+    await daemon.settleResidentRelaunches();
+    expect(asked.map(x => x.op)).toEqual(['observe','ensure-resident']);
+    relaunches();
+    expect((JSON.parse(h.cp.residentProjects.row(runId)!.steps_json) as Record<string,{state:string;attempts:number}>)['ensure-resident']).toMatchObject({state:'OBSERVED',attempts:3});
     h.cp.close();
   });
 });

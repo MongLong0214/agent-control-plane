@@ -11,7 +11,7 @@ import { canonicalJson } from '../src/core/digest.ts';
 import { readProcessStartToken } from '../src/core/process-argv.ts';
 import { channelEmittedBy, channelLaunchArgs, confirmChannelStartup, launchFolderTrust, tmuxChannelDriver } from '../src/runtime/cto-channel-launch.ts';
 import { assertNoOtherCtoProcess, ctoRoleScope, unreadableScopeVerdict } from '../src/cto/one-cto-per-project.ts';
-import { formatHostProvisionerReason, hostProvisionerReason, hostReasonKind, hostRefusalText, recordedResidentExitStatus } from '../src/runtime/host-provisioner-reason.ts';
+import { formatHostProvisionerReason, hostProvisionerBusyStatus, hostProvisionerReason, hostReasonKind, hostRefusalText, recordedResidentExitStatus } from '../src/runtime/host-provisioner-reason.ts';
 const home = process.env.HOME;
 const state = process.env.ACP_STATE_DIR;
 class ProvisionerRefusal extends Error {}
@@ -66,9 +66,45 @@ const atomic = (path, body, mode = 0o600) => {
   renameSync(tmp,path);const dirfd = openSync(dirname(path),'r');try {fsyncSync(dirfd);} finally {closeSync(dirfd);}
 };
 const read = p => JSON.parse(readFileSync(p,'utf8'));
-const lock = join(state ?? '/invalid','host-provisioner.lock');
-let locked = false;
+// #1447 — the host's locks. A project operation holds its own project's lock for its whole run, so two operations of
+// one project never overlap and another project's never waits on it, however slow it is (a clone, the relay, a CTO's
+// channel startup). What every project writes — the roster, the fleet manifest, and Claude Code's ~/.claude.json
+// (folder trust and the acp-cto MCP entry) — is written under the shared lock, held for that write alone. The CEO
+// route signer writes none of them and holds a lock of its own.
+const lockFile = name => join(state ?? '/invalid',name);
+const sharedLock = lockFile('host-provisioner.lock');
+// How long a provisioner waits for another one's shared write before it refuses as busy, which its caller asks again about.
+const sharedLockWaitMs = 30_000;
+const heldLocks = [];
 let ownLock = null;
+class ProvisionerBusy extends ProvisionerRefusal {}
+const lstatOrNull = path => {try {return lstatSync(path);} catch {return null;}};
+// Claims `path` for this process; false while a live provisioner holds it. One left by a provisioner that died is taken over.
+const take = path => {
+  for (;;) {
+    try {symlinkSync(ownLock,path);heldLocks.push(path);return true;} catch { /* held, or left by a provisioner that died */ }
+    let owner;
+    // Released between the claim and this read: claimed again.
+    try {owner = read(join(path,'owner.json'));} catch (error) {if (error.code === 'ENOENT' && lstatOrNull(path) === null) continue;throw error;}
+    let dead = false;try {process.kill(owner.pid,0);} catch(e) {dead = e.code === 'ESRCH';}
+    const start = readProcessStartToken(owner.pid);
+    if (!dead && !(start !== null && owner.start !== null && start !== owner.start)) return false;
+    check(lstatSync(path).isSymbolicLink(),'unrecognized provisioner lock');
+    rmSync(path);symlinkSync(ownLock,path);heldLocks.push(path);return true;
+  }
+};
+const release = path => {
+  try {if (readlinkSync(path) === ownLock) rmSync(path,{force:true});} catch { /* already gone */ }
+  if (heldLocks.includes(path)) heldLocks.splice(heldLocks.indexOf(path),1);
+};
+// `write` (synchronous) as the one writer of the shared files: waited for, never skipped.
+const withSharedLock = async write => {
+  for (const until = Date.now() + sharedLockWaitMs; !take(sharedLock);) {
+    if (Date.now() >= until) throw new ProvisionerBusy('provisioner busy');
+    await new Promise(resolve => setTimeout(resolve,50));
+  }
+  try {return write();} finally {release(sharedLock);}
+};
 let ceoSigner = false;
 try {
   const req = JSON.parse(readFileSync(0,'utf8'));
@@ -138,15 +174,9 @@ try {
   ownLock = join(state,`.host-provisioner-${process.pid}-${randomUUID()}`);
   mkdirSync(ownLock,{mode:0o700});
   atomic(join(ownLock,'owner.json'),JSON.stringify({pid:process.pid,start:readProcessStartToken(process.pid)}));
-  try {symlinkSync(ownLock,lock);} catch {
-    const owner = read(join(lock,'owner.json'));
-    let dead = false;try {process.kill(owner.pid,0);} catch(e) {dead = e.code === 'ESRCH';}
-    const start = readProcessStartToken(owner.pid);
-    check(dead || (start !== null && owner.start !== null && start !== owner.start),'provisioner busy');
-    check(lstatSync(lock).isSymbolicLink(),'unrecognized provisioner lock');
-    rmSync(lock);symlinkSync(ownLock,lock);
-  }
-  locked = true;
+  // Every lock this process takes points at the one owner record. A project id is a file name on a case-insensitive
+  // filesystem too, so two ids that differ only in case, which name the same files, take the same lock.
+  if (!take(lockFile(ceoSigner ? 'host-provisioner-ceo-signer.lock' : `host-provisioner-project.${a.projectId.toLowerCase()}.lock`))) throw new ProvisionerBusy('provisioner busy');
   const origin = ceoSigner ? null : `https://github.com/${match[1]}/${repoName}.git`;
   const identityFile = ceoSigner ? null : join(a.clonePath,'.git','acp-repository.json');
   // Git's own HEAD, never the allocation's: a commit merely present proves nothing about what the CTO's
@@ -601,7 +631,7 @@ try {
       for (const [key,role] of [[owner,'owner'],[ceo,'admin']]) buzz(['channels','add-member','--channel',roomId,'--pubkey',key,'--role',role]);
       const members = buzz(['channels','members','--channel',roomId]);
       check(members.length === 3 && [[pk,'owner'],[owner,'owner'],[ceo,'admin']].every(([key,role]) => members.some(m => m.pubkey === key && m.role === role)),'room roster mismatch');
-      ensureRouting(roomId, ceo);
+      await withSharedLock(() => ensureRouting(roomId, ceo));
       // The policy wrapper prefixes the counterpart's mention when it is absent, so the post is stated in that form.
       const nonce = `@${ceoHandle} acp-provision:${a.nonce}`;
       let posts = buzz(['messages','get','--channel',roomId,'--limit','100']);
@@ -610,7 +640,7 @@ try {
       result = {buzz:{pubkey:pk,roomId:roomId,rosterVerified:true,nonceEventId:post.id,nonceReadable:true}}; break;
     }
     case 'ensure-routing': {
-      result = {routing:ensureRouting(a.roomId)}; break;
+      result = {routing:await withSharedLock(() => ensureRouting(a.roomId))}; break;
     }
     case 'acknowledge-resident-exit': {
       const recorded = recordedLaunchExit('ensure-resident');
@@ -625,35 +655,39 @@ try {
       const packet = req.packet ?? (existsSync(residentRequest) ? read(residentRequest).packet : undefined);
       check(packet !== undefined,'no recorded resident request to relaunch');
       const observedCheckout = checkout(checkoutRequirement);
-      run(join(home,'.claude','scripts','claude-trust-dir.sh'),[a.clonePath]);
       const runtimeNode = join(state,'current','dist','bin','node');
       const runtimeCli = join(state,'current','dist','cli','agentctl.js');
       const runtimeUnavailable = 'agentctl runtime unavailable in ensure-resident';
-      try {
-        check(statSync(runtimeNode).isFile() && statSync(runtimeCli).isFile(),runtimeUnavailable);
-        accessSync(runtimeNode,constants.X_OK);
-      } catch {throw new ProvisionerRefusal(runtimeUnavailable);}
-      const escaped = value => value.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
-      const mcpMatches = text => text.includes('acp-cto')
-        && new RegExp(`(?:^|\\s)${escaped(runtimeNode)}\\s+(?:Args:\\s+)?${escaped(runtimeCli)}\\s+attach\\s+resident-cto(?:\\s|$)`).test(text)
-        && new RegExp(`--claimed-session-id\\s+${escaped(a.sessionUuid)}(?:\\s|$)`).test(text)
-        && new RegExp(`--project-id\\s+${escaped(a.projectId)}(?:\\s|$)`).test(text);
-      let currentMcp = ''; try {currentMcp = run('claude',['mcp','get','acp-cto'],{cwd:a.clonePath});} catch {}
-      if (!mcpMatches(currentMcp)) {
-        if (currentMcp) run('claude',['mcp','remove','--scope','local','acp-cto'],{cwd:a.clonePath});
-        run('claude',['mcp','add','--scope','local','acp-cto','--',runtimeNode,runtimeCli,'attach','resident-cto','--claimed-session-id',a.sessionUuid,'--project-id',a.projectId],{cwd:a.clonePath});
-      }
-      check(mcpMatches(run('claude',['mcp','get','acp-cto'],{cwd:a.clonePath})),'MCP readback mismatch');
-      atomic(residentRequest,JSON.stringify({allocation:req.allocation,packet}));
-      atomic(a.bootPacket,JSON.stringify({schema:"acp.resident-boot.v1",projectId:a.projectId,sessionUuid:a.sessionUuid,roomId:a.roomId,identity:{name:a.identityName,pubkey:pub()},attachment:{stateDir:state,socketPath:a.socketPath},approvedPackage:packet},null,2)+'\n');
-      const line = [a.fleetName,a.clonePath,`${a.projectId} CTO`,a.bootPacket,a.sessionUuid].join('\t');
-      const lines = existsSync(fleetFile) ? readFileSync(fleetFile,'utf8').trimEnd().split('\n').filter(Boolean) : [];
-      const existing = lines.find(l => l.split('\t')[0] === a.fleetName);
-      // The same entry naming a conversation the switchover record moved this CTO from is that entry, moved on.
-      const superseded = existing !== undefined && existing.split('\t').slice(0,4).join('\t') === line.split('\t').slice(0,4).join('\t') && switchedFrom.has(existing.split('\t')[4]);
-      check(!existing || existing === line || superseded,'fleet entry conflict');
-      if (!existing) atomic(fleetFile,[...lines,line].join('\n')+'\n');
-      else if (superseded) atomic(fleetFile,lines.map(l => l === existing ? line : l).join('\n')+'\n');
+      // Trust and the MCP entry are written to ~/.claude.json and the fleet entry to the manifest: shared files, so from the
+      // first write to the last this holds the shared lock, and nothing before it writes anything on the host.
+      await withSharedLock(() => {
+        run(join(home,'.claude','scripts','claude-trust-dir.sh'),[a.clonePath]);
+        try {
+          check(statSync(runtimeNode).isFile() && statSync(runtimeCli).isFile(),runtimeUnavailable);
+          accessSync(runtimeNode,constants.X_OK);
+        } catch {throw new ProvisionerRefusal(runtimeUnavailable);}
+        const escaped = value => value.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
+        const mcpMatches = text => text.includes('acp-cto')
+          && new RegExp(`(?:^|\\s)${escaped(runtimeNode)}\\s+(?:Args:\\s+)?${escaped(runtimeCli)}\\s+attach\\s+resident-cto(?:\\s|$)`).test(text)
+          && new RegExp(`--claimed-session-id\\s+${escaped(a.sessionUuid)}(?:\\s|$)`).test(text)
+          && new RegExp(`--project-id\\s+${escaped(a.projectId)}(?:\\s|$)`).test(text);
+        let currentMcp = ''; try {currentMcp = run('claude',['mcp','get','acp-cto'],{cwd:a.clonePath});} catch {}
+        if (!mcpMatches(currentMcp)) {
+          if (currentMcp) run('claude',['mcp','remove','--scope','local','acp-cto'],{cwd:a.clonePath});
+          run('claude',['mcp','add','--scope','local','acp-cto','--',runtimeNode,runtimeCli,'attach','resident-cto','--claimed-session-id',a.sessionUuid,'--project-id',a.projectId],{cwd:a.clonePath});
+        }
+        check(mcpMatches(run('claude',['mcp','get','acp-cto'],{cwd:a.clonePath})),'MCP readback mismatch');
+        atomic(residentRequest,JSON.stringify({allocation:req.allocation,packet}));
+        atomic(a.bootPacket,JSON.stringify({schema:"acp.resident-boot.v1",projectId:a.projectId,sessionUuid:a.sessionUuid,roomId:a.roomId,identity:{name:a.identityName,pubkey:pub()},attachment:{stateDir:state,socketPath:a.socketPath},approvedPackage:packet},null,2)+'\n');
+        const line = [a.fleetName,a.clonePath,`${a.projectId} CTO`,a.bootPacket,a.sessionUuid].join('\t');
+        const lines = existsSync(fleetFile) ? readFileSync(fleetFile,'utf8').trimEnd().split('\n').filter(Boolean) : [];
+        const existing = lines.find(l => l.split('\t')[0] === a.fleetName);
+        // The same entry naming a conversation the switchover record moved this CTO from is that entry, moved on.
+        const superseded = existing !== undefined && existing.split('\t').slice(0,4).join('\t') === line.split('\t').slice(0,4).join('\t') && switchedFrom.has(existing.split('\t')[4]);
+        check(!existing || existing === line || superseded,'fleet entry conflict');
+        if (!existing) atomic(fleetFile,[...lines,line].join('\n')+'\n');
+        else if (superseded) atomic(fleetFile,lines.map(l => l === existing ? line : l).join('\n')+'\n');
+      });
       let alive = false; try { observeResident(); alive = true; } catch { /* A tmux shell alone is never health. */ }
       if (!alive) {
         // Keep surfacing a completed launch's exact exit until its caller acknowledges that the reason is
@@ -723,8 +757,10 @@ try {
       }
       hostChanged = true;
       rmSync(join(dirname(a.bootPacket),`${a.fleetName}.resident.json`),{force:true});
-      if (existsSync(rosterFile)) { const roster = read(rosterFile); const route = roster.channels[a.roomId]; if (route && route.status !== 'retired') { check(route.acp_project_id === a.projectId,'retirement route conflict'); route.status = 'retired'; roster.generation++; atomic(rosterFile,JSON.stringify(roster,null,2)+'\n'); } }
-      if (existsSync(fleetFile)) atomic(fleetFile,readFileSync(fleetFile,'utf8').split('\n').filter(l => {const f=l.split('\t');return f[0] !== a.fleetName && !(f[1] === a.clonePath && f[4] === a.sessionUuid);}).join('\n'));
+      await withSharedLock(() => {
+        if (existsSync(rosterFile)) { const roster = read(rosterFile); const route = roster.channels[a.roomId]; if (route && route.status !== 'retired') { check(route.acp_project_id === a.projectId,'retirement route conflict'); route.status = 'retired'; roster.generation++; atomic(rosterFile,JSON.stringify(roster,null,2)+'\n'); } }
+        if (existsSync(fleetFile)) atomic(fleetFile,readFileSync(fleetFile,'utf8').split('\n').filter(l => {const f=l.split('\t');return f[0] !== a.fleetName && !(f[1] === a.clonePath && f[4] === a.sessionUuid);}).join('\n'));
+      });
       if (resident) {
         process.kill(resident.pid,'SIGTERM');
         for (let i = 0;i < 100 && readProcessStartToken(resident.pid) === resident.startedAt;i++) await new Promise(r => setTimeout(r,100));
@@ -760,6 +796,6 @@ try {
       requiredOrder:error instanceof RetirementOrderRefusal ? error.requiredOrder : [rerun],
     }})+'\n');
   }
-  process.exitCode = error instanceof RecordedExitRefusal ? recordedResidentExitStatus : 1;
+  process.exitCode = error instanceof RecordedExitRefusal ? recordedResidentExitStatus : error instanceof ProvisionerBusy ? hostProvisionerBusyStatus : 1;
 }
-finally {if (locked && readlinkSync(lock) === ownLock) rmSync(lock,{force:true});if (ownLock) rmSync(ownLock,{recursive:true,force:true});}
+finally {for (const path of [...heldLocks]) release(path);if (ownLock) rmSync(ownLock,{recursive:true,force:true});}

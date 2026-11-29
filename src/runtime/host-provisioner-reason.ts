@@ -60,6 +60,12 @@ export const formatHostProvisionerReason = (reason: HostProvisionerReason): stri
  */
 export const recordedResidentExitStatus = 3;
 
+/**
+ * #1447 — the host's exit status when it refused only because another provisioner held a lock this operation needs:
+ * contention, not a failed operation. Its stderr is still the fixed refusal text naming `provisioner busy`.
+ */
+export const hostProvisionerBusyStatus = 4;
+
 /** The host's whole stderr for a refused operation. `detail` is only ever the script's own text. */
 export const hostRefusalText = (detail?: string): string => `host project provisioner refused operation${detail === undefined ? '' : `: ${detail}`}\n`;
 

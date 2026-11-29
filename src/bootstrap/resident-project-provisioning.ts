@@ -23,7 +23,7 @@ import { DEAD_CANONICAL_BINDING_RECOVERY_REASON_PREFIX } from '../daemon/dead-bi
 const ctoDied = (reason:string|null):boolean => reason !== null && (
   [CONTINUITY_RUNTIME_LOST_REVOCATION_REASON,CONTINUITY_RUNTIME_UNAVAILABLE_REVOCATION_REASON,CONTINUITY_CAPACITY_AND_RUNTIME_REVOCATION_REASON].includes(reason) ||
   [DEAD_CANONICAL_BINDING_RECOVERY_REASON_PREFIX,CONTINUITY_FAILOVER_REFUSED_REASON_PREFIX].some(prefix => reason.startsWith(prefix)));
-interface ProvisioningRow {run_id:string; project_id:string; binding_json:string; allocation_json:string; confirmation_json:string; steps_json:string; status:string; last_error:string|null}
+interface ProvisioningRow {run_id:string; project_id:string; binding_json:string; allocation_json:string; confirmation_json:string; steps_json:string; status:string; last_error:string|null; updated_at:string}
 export interface ProvisioningEvidence {runId:string; allocation:ProjectAllocation; observations:HostObservation; claimSessionId:string|null; subscriberReady:boolean; observedAt:string; complete:boolean}
 export class ResidentProjectProvisioning {
   readonly #running = new Set<string>();
@@ -147,14 +147,38 @@ export class ResidentProjectProvisioning {
   /**
    * #1447 — ensure-resident with no packet: the host reuses the one it recorded, and its own guards (a live resident, another CTO
    * process, a pane still settling) never launch a live window twice. A refusal is recorded on the row; a later tick asks again.
+   * Resolves true once this call's outcome is on the row, false when it asked the host nothing; rejects only when the row
+   * could not be written.
    */
-  async relaunch(runId:string):Promise<void> {
+  async relaunch(runId:string):Promise<boolean> {
     const a = this.allocation(runId);
-    if (!a || !this.configured() || this.#running.has(runId)) return;
+    if (!a || !this.configured() || this.#running.has(runId)) return false;
     this.#running.add(runId);
-    try {await this.step('ensure-resident',a);}
-    catch (error) {await this.#refused(runId,a.projectId,error);}
-    finally {this.#running.delete(runId);}
+    const found = this.row(runId)!;
+    const prior = (JSON.parse(found.steps_json) as Record<string,{state?:string;attempts?:number}|undefined>)['ensure-resident'];
+    try {
+      // An earlier relaunch whose host call went out and whose outcome never reached the row (its daemon stopped, or the write
+      // failed): the host is asked, read-only, what it left, before anything is launched. A resident it shows is that relaunch's
+      // outcome and is recorded as it; only a resident it cannot show is relaunched.
+      if (prior?.state === 'INTENT') {
+        const observed = await this.host!.invoke('observe',Object.assign({},a,{checkoutRequirement:'development' as const})).catch((error:unknown) => {
+          if (error instanceof HostOperationFailure && error.busy) throw error;
+          return null;
+        });
+        if (observed?.resident) {this.save(runId,'ensure-resident',{state:'OBSERVED',attempts:prior.attempts ?? 1,observed,reconciled:true});return true;}
+      }
+      await this.step('ensure-resident',a);
+    } catch (error) {
+      // Another provisioner held a lock this call needed: contention, not a failed relaunch, so it costs no backoff window. The
+      // host wrote nothing (the project's lock is taken before anything, the shared lock before ensure-resident's first write),
+      // so the row is put back as this call found it and the next pass asks again.
+      if (error instanceof HostOperationFailure && error.busy) {
+        const steps = JSON.parse(this.row(runId)!.steps_json) as Record<string,unknown>;
+        if (prior === undefined) delete steps['ensure-resident']; else steps['ensure-resident'] = prior;
+        this.db.run(`UPDATE resident_project_provisioning SET steps_json = ?, updated_at = ? WHERE run_id = ?`,[JSON.stringify(steps),found.updated_at,runId]);
+      } else await this.#refused(runId,a.projectId,error);
+    } finally {this.#running.delete(runId);}
+    return true;
   }
   /** A refused or failed provisioning step, recorded on its row; returns the error its caller throws, if it throws. */
   async #refused(runId:string,projectId:string,error:unknown):Promise<Error> {
@@ -211,9 +235,17 @@ export class ResidentProjectProvisioning {
     const current = this.row(a.runId)!;
     if (current.status !== 'PENDING' && current.status !== 'COMPLETE') throw new Error('provisioning has been retired');
     const steps = JSON.parse(current.steps_json) as Record<string,{attempts?:number}>;
-    this.save(a.runId,operation,{state:'INTENT',attempts:(steps[operation]?.attempts ?? 0)+1});
-    const observed = await this.host!.invoke(operation,a,packet);
-    this.save(a.runId,operation,{state:'OBSERVED',attempts:(steps[operation]?.attempts ?? 0)+1,observed});
+    const attempts = (steps[operation]?.attempts ?? 0)+1;
+    this.save(a.runId,operation,{state:'INTENT',attempts});
+    let observed:HostObservation;
+    // #1447 — INTENT stays only on a call whose answer is not on the row (the daemon stopped, or a write failed, while it was
+    // out). A refusal is an answer. A busy host's is left at INTENT here: whether it had written anything depends on the
+    // operation, and only its caller knows that.
+    try {observed = await this.host!.invoke(operation,a,packet);} catch (error) {
+      if (!(error instanceof HostOperationFailure && error.busy)) this.save(a.runId,operation,{state:'REFUSED',attempts});
+      throw error;
+    }
+    this.save(a.runId,operation,{state:'OBSERVED',attempts,observed});
     return observed;
   }
   /** The host allocation a project without a provisioning row retires: its legacy entitlement's, pinned to its PRIMARY_CTO's session row. */
