@@ -9,10 +9,11 @@ import { ExecutionMode, Role, RunState, roleKeyFor } from "../../src/domain/type
 import type * as BlastRadiusModule from "../../src/snapshot/blast-radius.ts";
 import type { CandidateSnapshot } from "../../src/snapshot/candidate-snapshot.ts";
 import type { VerificationReport } from "../../src/verify/verification-engine.ts";
+import type { GitHubClient } from "../../src/github/github-kernel.ts";
 import { FakeGitHub } from "../helpers/fake-github.ts";
-import { cleanupTempDirs, commitAll, writeFiles } from "../helpers/fixtures.ts";
+import { cleanupTempDirs, commitAll, gitSync, makeRepo, writeFiles } from "../helpers/fixtures.ts";
 import {
-  bindCeo, bindWorker, fixtureManifest, makeHarness, registerFixtureProject, reviewerPass, startWorkBranch,
+  type Harness, bindCeo, bindWorker, fixtureManifest, makeHarness, registerFixtureProject, reviewerPass, startWorkBranch,
 } from "../helpers/harness.ts";
 
 /**
@@ -260,9 +261,192 @@ describe("#1453 a candidate frozen before blast radius was classified", () => {
   });
 });
 
+describe("#1453 a legacy candidate in a run that merged one of its repositories", () => {
+  it("the repository not yet merged is refused before it is published or merged again; the merged one keeps its proven merge", async () => {
+    const w = await twoRepositoriesConfirmedByOldBuild();
+    // The old build's daemon, without the lane check, merges and verifies `first`, then dies reading `second`'s pull for
+    // its merge, before reserving it: its attempt is left RUNNING, and `second` holds no merge receipt.
+    vi.spyOn(w.harness.cp.ceo, "blastRadiusClassified").mockReturnValue({ allowed: true, reasonCode: ReasonCode.OK, value: undefined, evidence: {} } as never);
+    void new ApprovedRunFinalizer(w.harness.cp).finalizeApprovedRun(w.runId);
+    await vi.waitFor(() => expect(w.died()).toBe(true), { timeout: 60_000, interval: 50 });
+    vi.restoreAllMocks();
+    expect(w.lastStep()).toBe("MERGE:github:acme/second");
+    expect(w.harness.cp.runs.require(w.runId).state).toBe(RunState.MERGING);
+    expect(w.receipt("github:acme/first")).toMatchObject({ status: "APPLIED", verified: 1 });
+    expect(w.receipt("github:acme/second")).toBeUndefined();
+    expect([w.first.mergeCount, w.second.mergeCount, mergePuts(w.second)]).toEqual([1, 0, 0]);
+    const published = publications(w);
+
+    // This build's daemon takes over the dead attempt once its lease lapses.
+    w.harness.clock.advance(31 * 60_000);
+    const finalized = await new ApprovedRunFinalizer(w.harness.cp).finalizeApprovedRun(w.runId);
+
+    // `second` holds no proven merge, so the unknown lane is asked before it is published or merged: refused.
+    expect(finalized).toMatchObject({ allowed: false, evidence: { failureReasonCode: "EVIDENCE_STALE" } });
+    expect([w.second.mergeCount, mergePuts(w.second)]).toEqual([0, 0]);
+    expect(w.receipt("github:acme/second")).toBeUndefined();
+    expect(publications(w)).toBe(published);
+    // `first`'s merge stays proven, and the run holds it for review as every partially merged refusal does.
+    expect(w.receipt("github:acme/first")).toMatchObject({ status: "APPLIED", verified: 1 });
+    expect(w.first.mergeCount).toBe(1);
+    expect(w.harness.cp.runs.require(w.runId).state).toBe(RunState.BLOCKED_POST_MERGE);
+    const attempt = w.harness.cp.db.get<{ compensation_plan_json: string }>(
+      `SELECT compensation_plan_json FROM finalization_attempts WHERE run_id = ?`, [w.runId]);
+    expect(JSON.parse(attempt!.compensation_plan_json)).toEqual([
+      expect.objectContaining({ repositoryIdentity: "github:acme/first", receiptStatus: "APPLIED", verified: true, requiredAction: "halt and review rollback plan" }),
+    ]);
+  });
+});
+
+/** A fake GitHub whose merged pull moves its base, as GitHub's does. */
+const mergingGitHub = (): FakeGitHub => {
+  const github = new FakeGitHub();
+  const request = github.request.bind(github);
+  github.request = async <T>(method: "GET" | "POST" | "PATCH" | "PUT" | "DELETE", path: string, body?: unknown): Promise<T> => {
+    const response = await request<T>(method, path, body);
+    if (isMergePut(method, path) && response && typeof response === "object") {
+      const merged = response as { merged?: unknown; sha?: unknown };
+      const pull = github.pulls.find((entry) => entry.number === Number(/\/pulls\/(\d+)\/merge$/.exec(path)?.[1]));
+      if (merged.merged === true && typeof merged.sha === "string" && pull) {
+        pull.merge_commit_sha = merged.sha;
+        github.setBranch(pull.base.ref, merged.sha);
+      }
+    }
+    return response;
+  };
+  return github;
+};
+
+/**
+ * Two repositories merged in order, `first` then `second`, with a legacy candidate (frozen by the old build) whose
+ * `first` adds a DROP TABLE to src/db/migrations.ts, confirmed by the old build's CONFIRM. The first read of
+ * `second`'s pull once `first` has merged is never answered: the daemon that sent it is gone (`died`).
+ */
+const twoRepositoriesConfirmedByOldBuild = async () => {
+  const first = mergingGitHub();
+  const second = mergingGitHub();
+  let died = false;
+  const secondRequest = second.request.bind(second);
+  second.request = async <T>(method: "GET" | "POST" | "PATCH" | "PUT" | "DELETE", path: string, body?: unknown): Promise<T> => {
+    if (!died && first.mergeCount === 1 && method === "GET" && /\/repos\/acme\/second\/pulls\/\d+$/.test(path)) {
+      died = true;
+      return new Promise<T>(() => {});
+    }
+    return secondRequest<T>(method, path, body);
+  };
+  const router: GitHubClient = {
+    request: async <T>(method: "GET" | "POST" | "PATCH" | "PUT" | "DELETE", path: string, body?: unknown) =>
+      (path.includes("/repos/acme/second/") ? second : first).request<T>(method, path, body),
+  };
+  const harness = makeHarness({ githubClient: router });
+  harness.cp.credentials.install({ token: "test-token", creatorIdentity: "acp-trusted-app" });
+  const secondPath = makeRepo({ "README.md": "# second\n", "src/app.js": "module.exports = () => 1;\n", "verify.js": "process.exit(0);\n" });
+  const projectId = "two-repository-project";
+  const manifest = fixtureManifest(projectId, {
+    repositories: [
+      { role: "first", remote: "github:acme/first", manifestRoot: "." },
+      { role: "second", remote: "github:acme/second", manifestRoot: "." },
+    ],
+    verificationCommands: [{ ...base.verificationCommands[0]!, repositoryRole: "first" }],
+  });
+  const project = harness.cp.projects.register({ projectId, name: "two", manifest, authorization: harness.cp.manifestAuthorizationForTests(manifest) });
+  if (!project.allowed) throw new Error(project.message);
+  const repositories: Array<{ repositoryId: string; repositoryRole: string }> = [];
+  for (const [role, checkoutPath] of [["first", harness.repoPath], ["second", secondPath]] as const) {
+    const registered = await harness.cp.repositories.register({
+      checkoutPath, projectId, repositoryRole: role, activeManifestDigest: project.value.activeManifestDigest, identity: `github:acme/${role}`,
+    });
+    if (!registered.allowed) throw new Error(registered.message);
+    repositories.push({ repositoryId: registered.value.repositoryId, repositoryRole: role });
+  }
+  bindCeo(harness);
+  const created = harness.cp.runs.create({
+    projectId,
+    executionMode: ExecutionMode.STANDARD,
+    contract: {
+      goal: "refactor users", why: "readability", scope: ["src"], nonGoals: [], acceptance: ["verify.js exits 0"],
+      priority: "NORMAL", humanGate: [], references: [],
+    },
+    repositories: repositories.map((repository, mergeOrder) => ({
+      repositoryId: repository.repositoryId, repositoryRole: repository.repositoryRole, baseBranch: "dev", mergeOrder,
+    })),
+  });
+  if (!created.allowed) throw new Error(created.message);
+  const runId = created.value.runId;
+  const dispatched = await harness.cp.runs.dispatch(runId);
+  if (!dispatched.allowed) throw new Error(dispatched.message);
+  const run = dispatched.value;
+  const tasks = harness.cp.tasks.submit(runId, [{ key: "impl", title: "change users", category: "implementation" }]);
+  if (!tasks.allowed) throw new Error(tasks.message);
+  const impl = harness.cp.tasks.ready(runId)[0]!;
+  const execution = harness.cp.tasks.startExecution({
+    runId, taskId: impl.taskId, ownerBindingGeneration: run.ownerBindingGeneration!,
+    workerSessionId: bindWorker(harness, impl.taskId), provider: "scripted", model: "scripted-worker", repositoryId: repositories[0]!.repositoryId,
+  });
+  if (!execution.allowed) throw new Error(execution.message);
+  const branches = { "github:acme/first": "feature/F1-first", "github:acme/second": "feature/F1-second" } as const;
+  for (const [path, branch, files] of [
+    [harness.repoPath, branches["github:acme/first"], { ...PASSING, ...DROP_USERS }],
+    [secondPath, branches["github:acme/second"], PASSING],
+  ] as const) {
+    gitSync(path, ["checkout", "-q", "-b", branch]);
+    writeFiles(path, files);
+    commitAll(path, `change ${branch}`);
+  }
+  harness.cp.tasks.finishExecution(execution.value.executionId, { status: "SUCCEEDED", resultDigest: "sha256:done" });
+  for (const [identity, branch] of Object.entries(branches)) {
+    const claimed = harness.cp.claims.acquire({
+      runId, ownerSessionId: run.ownerSessionId!, ownerBindingGeneration: run.ownerBindingGeneration!,
+      ownerRoleKey: harness.cp.runs.require(runId).ownerRoleKey!, repositoryIdentity: identity, branch,
+    });
+    if (!claimed.allowed) throw new Error(claimed.message);
+  }
+
+  // The old build froze and reviewed it: no lane in the snapshot or its freeze row.
+  oldBuild.on = true;
+  const record = harness.cp.audit.record.bind(harness.cp.audit);
+  vi.spyOn(harness.cp.audit, "record").mockImplementation((entry: AuditRecord) => {
+    if (entry.kind !== "CANDIDATE_FROZEN") return record(entry);
+    const { blastRadiusLane: _lane, ...evidence } = (entry.evidence ?? {}) as Record<string, unknown>;
+    return record({ ...entry, evidence });
+  });
+  harness.scripted.script({ match: /Candidate review/, text: reviewerPass([
+    "github:acme/first:src/app.js", "github:acme/first:src/db/migrations.ts", "github:acme/second:src/app.js",
+  ]) });
+  const submitted = await harness.cp.pipeline.submitResult({
+    runId, ownerSessionId: run.ownerSessionId!, ownerBindingGeneration: run.ownerBindingGeneration!,
+    resultSummary: "users refactored", recommendation: "merge",
+  });
+  oldBuild.on = false;
+  vi.restoreAllMocks();
+  expect(submitted).toMatchObject({ allowed: true, value: { stage: "COMPLETED_REVIEW" } });
+  const candidate = harness.cp.runs.currentCandidate(runId)!;
+  const frozen = harness.cp.artifacts.latestForSnapshot<CandidateSnapshot>(runId, "CANDIDATE_SNAPSHOT", candidate)!.content;
+  expect(Object.prototype.hasOwnProperty.call(frozen, "blastRadius")).toBe(false);
+  for (const [github, repository] of [[first, frozen.repositories.find((r) => r.identity === "github:acme/first")!],
+    [second, frozen.repositories.find((r) => r.identity === "github:acme/second")!]] as const) {
+    github.setBranch("dev", repository.baseHead);
+    github.setBranch("main", "m".repeat(40));
+    github.setBranch(branches[repository.identity as keyof typeof branches], repository.candidateHead);
+    github.nextMergeSha = repository.candidateHead;
+  }
+  // The old build's CONFIRM: without the lane check.
+  vi.spyOn(harness.cp.ceo as unknown as { unclassifiedCandidate: () => null }, "unclassifiedCandidate").mockReturnValue(null);
+  const confirmed = harness.cp.ceo.submitCeoDecision({
+    runId, decision: "CONFIRM", candidateSnapshotDigest: candidate,
+    ceoSessionId: harness.cp.bindings.active(roleKeyFor(Role.CEO))!.sessionId, rationale: "exact packet accepted",
+  });
+  vi.restoreAllMocks();
+  expect(confirmed).toMatchObject({ allowed: true });
+  const receipt = (identity: string) => harness.cp.db.get<{ status: string; verified: number }>(
+    `SELECT status, verified FROM github_receipts WHERE run_id = ? AND operation = 'merge_execute' AND repository_identity = ?`, [runId, identity]);
+  const lastStep = () => harness.cp.db.get<{ last_step: string }>(`SELECT last_step FROM finalization_attempts WHERE run_id = ?`, [runId])?.last_step;
+  return { harness, runId, first, second, receipt, lastStep, died: () => died };
+};
+
 const isMergePut = (method: string, path: string): boolean => method === "PUT" && /\/pulls\/\d+\/merge$/.test(path);
 const mergePuts = (github: FakeGitHub): number => github.calls.filter((call) => isMergePut(call.method, call.path)).length;
-const publications = (w: Awaited<ReturnType<typeof world>>): number =>
+const publications = (w: { harness: Harness; runId: string }): number =>
   w.harness.cp.db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM github_receipts WHERE run_id = ? AND operation IN ('branch_publish','pr_prepare')`, [w.runId])!.n;
 
 /** A legacy candidate (frozen by the old build) with a DROP TABLE beside other code, confirmed by the old build's CONFIRM. */
