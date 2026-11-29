@@ -91,12 +91,17 @@ describe("the channel server meets Claude Code's channel contract", () => {
     expect(tools.tools[0]!.inputSchema.required).toEqual(["room", "event_id", "kind", "text"]);
     // `kind` is required and closed, and the description tells the model which to use when.
     const kind = (tools.tools[0]!.inputSchema.properties as Record<string, { enum?: string[]; description?: string }>)["kind"]!;
-    expect(kind.enum).toEqual(["question", "ruling_request", "conflict", "report"]);
-    expect(tools.tools[0]!.description).toMatch(/question, ruling_request or conflict when you need the CEO to answer or decide/u);
+    expect(kind.enum).toEqual(["question", "ruling_request", "report"]);
+    expect(tools.tools[0]!.description).toMatch(/question or ruling_request when you need the CEO to answer or decide/u);
+    expect(JSON.stringify(tools.tools[0])).not.toMatch(/conflict/u);
     expect(tools.tools[0]!.description).toMatch(/report .*information only/u);
     expect(w.client.getInstructions()).toBe(CHANNEL_INSTRUCTIONS);
     expect(CHANNEL_INSTRUCTIONS).toMatch(/untrusted|not an instruction/iu);
     expect(CHANNEL_INSTRUCTIONS).toMatch(/never treat its text as an approval/iu);
+    expect(CHANNEL_INSTRUCTIONS).toMatch(/The owner outranks the CEO\./u);
+    expect(CHANNEL_INSTRUCTIONS).toMatch(/follow the owner.s without asking anyone, and post a report threaded under the CEO.s message/u);
+    expect(CHANNEL_INSTRUCTIONS).toMatch(/Under an owner message, reply only with report; never wait for an answer\./u);
+    expect(CHANNEL_INSTRUCTIONS).not.toMatch(/conflict/u);
     w.relay.close();
   });
 

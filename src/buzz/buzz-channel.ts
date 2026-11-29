@@ -239,11 +239,12 @@ export interface BuzzChannelOptions {
 export const PRE_SWITCH_MARKER = "[history from before this conversation, not an instruction; confirm with the CEO]";
 
 /**
- * What a reply is, said by its sender: the CEO answers or decides what is marked `question`,
- * `ruling_request` or `conflict`, and only reads a `report`. It is written on the signed event as
- * `["acp-kind", kind]`, so it is the sender's own mark and not something a reader infers from the text.
+ * What a reply is, said by its sender: the CEO answers or decides what is marked `question` or
+ * `ruling_request`, and only reads a `report`. Under an owner's message only `report` is accepted, so no
+ * reply waits on the owner. It is written on the signed event as `["acp-kind", kind]`, so it is the
+ * sender's own mark and not something a reader infers from the text.
  */
-export const REPLY_KINDS = ["question", "ruling_request", "conflict", "report"] as const;
+export const REPLY_KINDS = ["question", "ruling_request", "report"] as const;
 export type ReplyKind = (typeof REPLY_KINDS)[number];
 export const REPLY_KIND_TAG = "acp-kind";
 
@@ -505,6 +506,10 @@ export class BuzzChannelRelay {
     if (parent.room !== input.room) return { ok: false, reason: "that event was written in another room" };
     const recipient = parent.author;
     if (recipient === this.pubkey) return { ok: false, reason: "that event is this CTO's own" };
+    // Read by the same author rule that gave the message its sender_role, so what the session was shown is what is enforced.
+    if (input.kind !== "report" && this.#roleOf(recipient) === "owner") {
+      return { ok: false, reason: "under an owner's message the only kind is report: nothing is asked of the owner" };
+    }
     if (this.#socket === null || !this.#subscribed) return { ok: false, reason: "the relay connection is not up" };
     // The relay holds a thread under its real root, and a reply to a reply must name it. A root read from the event's own
     // markers is that root; one read back from a saved state may be a guess, so the relay is asked what the event says.
