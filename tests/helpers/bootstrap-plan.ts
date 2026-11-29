@@ -8,7 +8,7 @@ import { digestOf, sha256 } from "../../src/core/digest.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
 import { manifestDigest, type ProjectManifest } from "../../src/contracts/manifest.ts";
 import { Role, roleKeyFor } from "../../src/domain/types.ts";
-import { createCtoMcpPort, createCtoServer } from "../../src/mcp/cto-server.ts";
+import { type CtoMcpSource, createCtoMcpPort, createCtoServer } from "../../src/mcp/cto-server.ts";
 import { bindCeo, fixtureManifest, reviewerPass, type Harness } from "./harness.ts";
 
 /**
@@ -99,17 +99,19 @@ export const bootstrapPlan = (
 
 /**
  * One CTO MCP tool call as the run's owner, through a real MCP client and server pair so the tool's
- * input schema is applied exactly as it is for the bootstrap CTO.
+ * input schema is applied exactly as it is for the bootstrap CTO. `source` is the control plane unless a
+ * witness narrows one of its inputs.
  */
 export const callCtoToolAsOwner = async (
   harness: Harness,
   runId: string,
   name: string,
   args: Record<string, unknown>,
+  source: CtoMcpSource = harness.cp,
 ): Promise<{ isError: boolean; text: string; body: Record<string, unknown> }> => {
   const run = harness.cp.runs.require(runId);
   const session = harness.cp.sessions.require(run.ownerSessionId!);
-  const server = createCtoServer(createCtoMcpPort(harness.cp), () =>
+  const server = createCtoServer(createCtoMcpPort(source), () =>
     allow(ReasonCode.OK, { actor: `cto:${session.sessionId}`, sessionId: session.sessionId, sessionIncarnation: session.incarnation }),
   );
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
