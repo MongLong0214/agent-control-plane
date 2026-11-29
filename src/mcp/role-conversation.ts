@@ -125,6 +125,13 @@ export interface OwnerMessageHandover {
      * event. Informational: it changes no principal, approval or execution authority.
      */
     provenance: OwnerMessageProvenance;
+    /**
+     * Present only when this exact `messageId` was already handed to this holder and never acknowledged
+     * (a lost acknowledgement, a restart before it was recorded): the same input again, not a new one.
+     * `previousHandOverAt` is when it was last handed over and `deliveries` how many times it has been.
+     * A holder that already acted on `messageId` must not act again: it completes the id.
+     */
+    redelivered?: { previousHandOverAt: string | null; deliveries: number };
   } | null;
   unresolved: readonly UnresolvedOwnerMessage[];
   /**

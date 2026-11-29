@@ -191,7 +191,7 @@ export class RoleAttachmentCredentials {
     const previousClose = server.server.onclose;
     server.server.onclose = () => { close(); previousClose?.(); };
     server.registerTool("role_owner_message_claim", {
-      description: "Take a message for this connection's role; `principal` peer carries no owner authority.",
+      description: "Take a message for this connection's role; `principal` peer carries no owner authority. A `redelivered` message is the same `messageId` handed over again before it was completed: not new work.",
       inputSchema: { roleKey: z.string().min(1) },
     }, async ({ roleKey }) => respond(port.claimOwnerMessage(server, roleKey)));
     server.registerTool("role_owner_message_complete", {

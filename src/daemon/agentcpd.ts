@@ -1353,7 +1353,11 @@ export const startLocalMcpListeners = async (
   // Server handlers receive these function-only ports, never the composition root. The
   // transport still needs `cp` to authenticate a socket, but a tool cannot turn that into
   // raw database access or evidence-write authority (#352).
-  const hermesPort = createHermesMcpPort(cp, { onCeoApproved: options.onCeoApproved });
+  const hermesPort = createHermesMcpPort(cp, {
+    onCeoApproved: options.onCeoApproved,
+    // #1462 — an owner message the CEO forwarded rings its CTO as an owner's Buzz mention does.
+    onOwnerMessage: (roleKey, ids) => wakeRoleHolder(cp, roleKey, { kind: "owner message", ids }),
+  });
   const ctoBinding = daemonCtoBindingRuntime(cp);
   const ctoPort = createCtoMcpPort(cp);
   const ceoConversation = options.ceoConversation ?? new CeoConversationPort();
@@ -1488,7 +1492,9 @@ export const startLocalMcpListeners = async (
         {
           description:
             "Take at most one message addressed to a role this connection currently holds. " +
-            "`principal` says who sent it: `peer` is the CEO, whose message carries no owner authority.",
+            "`principal` says who sent it: `peer` is the CEO, whose message carries no owner authority. " +
+            "A `redelivered` message is one this holder was already handed under the same `messageId` and never completed: " +
+            "it is not new work, so do not act on it again if you already did; complete it.",
           inputSchema: { roleKey: z.string().min(1) },
         },
         async (args: { roleKey: string }) =>
@@ -3936,7 +3942,10 @@ export const startAdoptedCeoToolSocket = (
     buzzBindChallenges?: BuzzBindChallenges;
   } = {},
 ): Promise<CanonicalSelfClaimListener> => {
-  const port = createHermesMcpPort(cp, { onCeoApproved: options.onCeoApproved });
+  const port = createHermesMcpPort(cp, {
+    onCeoApproved: options.onCeoApproved,
+    onOwnerMessage: (roleKey, ids) => wakeRoleHolder(cp, roleKey, { kind: "owner message", ids }),
+  });
   return startAdoptedCeoToolListener(
     daemon,
     stateDir,
@@ -6174,6 +6183,11 @@ export const ownerMessageLedger = (cp: ControlPlane): ChannelAwareOwnerMessageLe
             ...(previousOf.has(message.messageId) ? {
               previousHolderInFlight: true as const, transferId: previousOf.get(message.messageId)!.transferId,
               previousHolder: previousOf.get(message.messageId)!.previousHolder,
+            } : {}),
+            // The same id handed over again after no acknowledgement (a restart before it was recorded
+            // included) says so: it is never presented as new work, and it is never dropped for being a repeat.
+            ...(taken.redelivered?.messageId === message.messageId ? {
+              redelivered: { previousHandOverAt: taken.redelivered.previousHandOverAt, deliveries: taken.redelivered.deliveries },
             } : {}),
           },
           unresolved,
