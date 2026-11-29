@@ -510,8 +510,9 @@ describe("round 2 daemon regressions", () => {
         await new Promise<void>((done) => setTimeout(done, 50));
         expect(tick).toHaveBeenCalledTimes(1);
       } finally {
-        await daemon.stop();
+        // #1447 — a stop waits for the watchdog tick already running, so the held tick is let go first.
         release();
+        await daemon.stop();
         await Promise.all(tick.mock.results.map((result) => result.value));
         tick.mockRestore();
         observation.mockRestore();

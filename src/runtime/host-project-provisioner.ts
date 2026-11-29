@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { join } from 'node:path';
 import type { CanonicalCeoBuzzRoute } from '../outbox/ceo-buzz-signer.ts';
 import { ctoRefusalOfStderr } from '../cto/one-cto-per-project.ts';
-import { formatHostProvisionerReason, readHostProvisionerReason, type HostProvisionerReason } from './host-provisioner-reason.ts';
+import { formatHostProvisionerReason, hostProvisionerBusyStatus, readHostProvisionerReason, type HostProvisionerReason } from './host-provisioner-reason.ts';
 
 export const hostOperations = ['ensure-checkout', 'ensure-buzz', 'ensure-routing', 'ensure-resident', 'acknowledge-resident-exit', 'observe', 'verify-retire', 'retire'] as const;
 export type HostOperation = typeof hostOperations[number];
@@ -73,12 +73,18 @@ const retirementRefusalOf = (stderr: string): HostRetirementRefusal | null => {
  */
 export class HostOperationFailure extends Error {
   readonly reason: HostProvisionerReason | null;
-  constructor(readonly operation: HostOperation, stderr: string) {
-    const reason = readHostProvisionerReason(stderr, operation);
+  /**
+   * #1447 — the host exited `hostProvisionerBusyStatus`: another provisioner held a lock this operation needs. That is
+   * contention, which its caller asks again about, never a failure of the operation.
+   */
+  readonly busy: boolean;
+  constructor(readonly operation: HostOperation, stderr: string, busy = false) {
+    const reason = busy ? null : readHostProvisionerReason(stderr, operation);
     // The one-CTO refusal is the host's own line in one strict shape (`ctoRefusalOfStderr`); no other free text crosses.
-    const ctoRefusal = reason ? null : ctoRefusalOfStderr(stderr);
-    super(`host provisioner ${operation} failed${reason ? `: ${formatHostProvisionerReason(reason)}` : ctoRefusal ? `: ${ctoRefusal}` : ''}`);
+    const ctoRefusal = reason || busy ? null : ctoRefusalOfStderr(stderr);
+    super(`host provisioner ${operation} failed${busy ? ': provisioner busy' : reason ? `: ${formatHostProvisionerReason(reason)}` : ctoRefusal ? `: ${ctoRefusal}` : ''}`);
     this.reason = reason;
+    this.busy = busy;
   }
 }
 
@@ -101,7 +107,8 @@ export class ExecFileHostProjectProvisioner implements HostProjectProvisioner {
             } catch { /* An unclassified failure supplies no verification. */ }
             reject(new HostProvisionerError(error.killed || error.code === 'ETIMEDOUT' ? 'LOST' : 'INVALID')); return;
           }
-          reject((operation === 'retire' || operation === 'verify-retire' ? retirementRefusalOf(String(stderr)) : null) ?? new HostOperationFailure(operation, String(stderr))); return;
+          reject((operation === 'retire' || operation === 'verify-retire' ? retirementRefusalOf(String(stderr)) : null) ??
+            new HostOperationFailure(operation, String(stderr), (error as { code?: unknown }).code === hostProvisionerBusyStatus)); return;
         }
         try { resolve(hostObservationSchema.parse(JSON.parse(stdout))); }
         catch { reject('mode' in allocation ? new HostProvisionerError('INVALID') : new Error('invalid host provisioner response')); }
