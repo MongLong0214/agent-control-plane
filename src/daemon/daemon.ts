@@ -1393,8 +1393,15 @@ export class Daemon {
   private async registerProject(params: Record<string, unknown>): Promise<Decision<unknown>> {
     const name = requiredOperatorString(params, "name");
     if (!name.allowed) return name;
-    const checkoutPath = requiredOperatorString(params, "checkoutPath");
-    if (!checkoutPath.allowed) return checkoutPath;
+    // `withoutRepository: true` registers the project alone, for a PROJECT_BOOTSTRAP that adopts the
+    // project's canonical CTO: the bootstrap binds the repository it creates, and refuses a project that
+    // already has another one bound (ADOPTION_PROJECT_HAS_REPOSITORY). Asked for by name, never inferred
+    // from a missing checkoutPath, which stays a refusal.
+    const withoutRepository = params["withoutRepository"];
+    if (withoutRepository !== undefined && withoutRepository !== true) return invalidOperatorParam("withoutRepository", withoutRepository);
+    if (withoutRepository === true && params["checkoutPath"] !== undefined) return invalidOperatorParam("checkoutPath", params["checkoutPath"]);
+    const checkoutPath = withoutRepository === true ? null : requiredOperatorString(params, "checkoutPath");
+    if (checkoutPath !== null && !checkoutPath.allowed) return checkoutPath;
     const projectId = params["projectId"];
     if (projectId !== undefined && projectId !== null && typeof projectId !== "string") {
       return invalidOperatorParam("projectId", projectId);
@@ -1404,6 +1411,7 @@ export class Daemon {
       projectId: (projectId as string | undefined) ?? undefined,
     });
     if (!project.allowed) return project;
+    if (checkoutPath === null) return allow(ReasonCode.OK, { project: project.value, repository: null });
     const repository = await this.cp.repositories.register({
       checkoutPath: checkoutPath.value,
       projectId: project.value.projectId,
