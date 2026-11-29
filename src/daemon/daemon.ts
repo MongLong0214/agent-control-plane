@@ -1,5 +1,6 @@
 import { resumeRetirements, retireProject } from '../registry/project-retirement.ts';
 import { projectCi } from '../registry/project-ci.ts';
+import { drainingRotationFor } from "../registry/canonical-cto-rotation.ts";
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -1959,6 +1960,11 @@ export class Daemon {
         // CEO needs the one-time possession-proven bootstrap path; continuity is allowed
         // to replace an existing authority, not forge generation 1 for an absent one.
         if (!current) continue;
+
+        // #1532 — the holder a pending canonical switchover was prepared from keeps its binding until the
+        // named conversation's claim moves it. It is DRAINING for that whole window, which every check below
+        // reads as a lost runtime, so it is left here as it is: no revocation, failover or coverage hold.
+        if (drainingRotationFor(this.cp.db, current) !== null) continue;
 
         // #246 C1b — a provisioned session holds its authority through a credential only this
         // daemon's memory carries. One this daemon does not hold (a restart dropped it) can run no
