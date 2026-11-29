@@ -1,6 +1,8 @@
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 
 import type { ProjectManifest } from "../../src/contracts/manifest.ts";
+import { acpError } from "../../src/core/errors.ts";
+import { ReasonCode } from "../../src/core/reason-codes.ts";
 import { ApprovedRunFinalizer } from "../../src/daemon/finalizer.ts";
 import type { AuditRecord } from "../../src/db/audit.ts";
 import { ExecutionMode, Role, RunState, roleKeyFor } from "../../src/domain/types.ts";
@@ -197,4 +199,89 @@ describe("#1453 a candidate frozen before blast radius was classified", () => {
     expect(w.harness.cp.runs.require(w.runId).state).toBe(RunState.ACTIVE);
     expect(w.harness.cp.runs.currentCandidate(w.runId)).toBeNull();
   });
+
+  it("a merge receipt that proves no merge landed does not exempt a legacy candidate: a leftover PENDING reservation is refused", async () => {
+    const github = new FakeGitHub();
+    const w = await confirmedByOldBuild(github);
+    const legacy = w.candidate();
+    // A reservation the old build left, of a merge request never sent: PENDING, and nothing landed.
+    w.harness.cp.db.run(`INSERT INTO github_receipts (receipt_id, idempotency_key, operation, run_id, repository_identity, resource_type,
+        resource_identity, preexisting, before_state_digest, after_state_digest, request_digest, response_json, created_at, reread_at,
+        verified, status)
+      VALUES (?, ?, 'merge_execute', ?, 'github:acme/fixture', 'merge', 'acme/fixture#99', 0, 'sha256:before', NULL, 'sha256:req',
+        '{"pending":true}', ?, NULL, 0, 'PENDING')`, [`rcpt_${w.runId}`, `merge_execute:github:acme/fixture:99`, w.runId, w.harness.clock.nowIso()]);
+
+    const finalized = await new ApprovedRunFinalizer(w.harness.cp).finalizeApprovedRun(w.runId);
+
+    // Refused for its unknown lane before anything is published or merged; the run holds a receipt, so it goes the way
+    // every run holding one goes when refused: compensation, for the CEO, with the receipt named.
+    expect(finalized).toMatchObject({
+      allowed: false, reasonCode: "FINALIZATION_COMPENSATION_REQUIRED",
+      evidence: { failureReasonCode: "EVIDENCE_STALE", compensation: [{ receiptStatus: "PENDING", requiredAction: "reconcile pending merge receipt before compensation" }] },
+    });
+    expect(github.mergeCount).toBe(0);
+    expect(mergePuts(github)).toBe(0);
+    expect(publications(w)).toBe(0);
+    expect(w.harness.cp.runs.currentCandidate(w.runId)).toBe(legacy);
+  });
+
+  it("a legacy merge request held unknown and proven unmerged by settlement is refused before it is published or merged again", async () => {
+    const github = new FakeGitHub();
+    let fail = true;
+    const request = github.request.bind(github);
+    github.request = async <T>(method: "GET" | "POST" | "PATCH" | "PUT" | "DELETE", path: string, body?: unknown): Promise<T> => {
+      if (isMergePut(method, path) && fail) {
+        fail = false;
+        github.calls.push({ method, path, body });
+        throw acpError(ReasonCode.PROBE_FAILED, "GitHub App API request failed", { operation: method, status: 502 });
+      }
+      return request<T>(method, path, body);
+    };
+    const w = await confirmedByOldBuild(github);
+    // The old build's finalizer, without the lane check: its merge request is answered 502 and held.
+    vi.spyOn(w.harness.cp.ceo, "blastRadiusClassified").mockReturnValue({ allowed: true, reasonCode: ReasonCode.OK, value: undefined, evidence: {} } as never);
+    await new ApprovedRunFinalizer(w.harness.cp).finalizeApprovedRun(w.runId);
+    vi.restoreAllMocks();
+    expect(w.harness.cp.runs.require(w.runId).state).toBe(RunState.MERGING);
+    expect(w.harness.cp.db.get<{ status: string }>(`SELECT status FROM github_receipts WHERE run_id = ? AND operation = 'merge_execute'`, [w.runId]))
+      .toMatchObject({ status: "PENDING" });
+    const publishedBefore = publications(w);
+    expect(mergePuts(github)).toBe(1);
+
+    // This build's attempt settles the PENDING receipt (the pull reads back unmerged), then must refuse the candidate.
+    w.harness.clock.advance(60_000);
+    const finalized = await new ApprovedRunFinalizer(w.harness.cp).finalizeApprovedRun(w.runId);
+
+    expect(finalized).toMatchObject({ allowed: false, reasonCode: "EVIDENCE_STALE", evidence: { refusal: "BLAST_RADIUS_UNCLASSIFIED" } });
+    expect(mergePuts(github)).toBe(1);
+    expect(github.mergeCount).toBe(0);
+    expect(publications(w)).toBe(publishedBefore);
+    expect(w.harness.cp.db.get(`SELECT 1 FROM github_receipts WHERE run_id = ? AND operation = 'merge_execute'`, [w.runId])).toBeUndefined();
+  });
 });
+
+const isMergePut = (method: string, path: string): boolean => method === "PUT" && /\/pulls\/\d+\/merge$/.test(path);
+const mergePuts = (github: FakeGitHub): number => github.calls.filter((call) => isMergePut(call.method, call.path)).length;
+const publications = (w: Awaited<ReturnType<typeof world>>): number =>
+  w.harness.cp.db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM github_receipts WHERE run_id = ? AND operation IN ('branch_publish','pr_prepare')`, [w.runId])!.n;
+
+/** A legacy candidate (frozen by the old build) with a DROP TABLE beside other code, confirmed by the old build's CONFIRM. */
+const confirmedByOldBuild = async (github: FakeGitHub) => {
+  const w = await world({ ...PASSING, ...DROP_USERS }, { github });
+  const owner = w.harness.cp.runs.require(w.runId);
+  const claimed = w.harness.cp.claims.acquire({
+    runId: w.runId, ownerSessionId: owner.ownerSessionId!, ownerBindingGeneration: owner.ownerBindingGeneration!,
+    ownerRoleKey: owner.ownerRoleKey!, repositoryIdentity: "github:acme/fixture", branch: WORK_BRANCH,
+  });
+  if (!claimed.allowed) throw new Error(claimed.message);
+  expect(await w.submit(true)).toMatchObject({ allowed: true, value: { stage: "COMPLETED_REVIEW" } });
+  const repository = w.frozen().repositories[0]!;
+  github.setBranch("dev", repository.baseHead);
+  github.setBranch("main", "m".repeat(40));
+  github.setBranch(WORK_BRANCH, repository.candidateHead);
+  github.nextMergeSha = repository.candidateHead;
+  vi.spyOn(w.harness.cp.ceo as unknown as { unclassifiedCandidate: () => null }, "unclassifiedCandidate").mockReturnValue(null);
+  expect(w.decide("CONFIRM")).toMatchObject({ allowed: true });
+  vi.restoreAllMocks();
+  return w;
+};

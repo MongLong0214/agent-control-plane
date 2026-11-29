@@ -617,6 +617,17 @@ export class ApprovedRunFinalizer {
         }
       }
 
+      // #1453 — an approval given before blast radius was classified does not finalize: its candidate is refused as
+      // CONFIRM refuses it (EVIDENCE_STALE), so the approval is voided and the run goes back to its CTO
+      // (`refusedBeforeMerge`). Asked after any held merge request is settled, so a reservation proven unmerged is gone
+      // first, and before anything is published or merged. Only a merge proven landed (an APPLIED, verified receipt, as
+      // the loop below reads it) keeps the run on the path of what has landed.
+      if (!this.cp.db.get(`SELECT 1 AS landed FROM github_receipts
+            WHERE run_id = ? AND operation = 'merge_execute' AND status = 'APPLIED' AND verified = 1 LIMIT 1`, [runId])) {
+        const classified = this.cp.ceo.blastRadiusClassified(runId, candidateDigest);
+        if (!classified.allowed) return this.handleFailure(runId, attemptId, classified);
+      }
+
       const prepared: PlannedRepository[] = [];
       for (const derived of plans.value) {
         const receipt = this.mergeReceiptPull(runId, derived.repositoryIdentity);
@@ -1071,13 +1082,6 @@ export class ApprovedRunFinalizer {
     }
     const ceoConfirmation = this.cp.ceo.currentCeoConfirmation(runId, candidateDigest);
     if (!ceoConfirmation.allowed) return ceoConfirmation as Decision<ConfirmedMergePlan[]>;
-    // #1453 — an approval given before blast radius was classified does not finalize: while nothing can have merged,
-    // its candidate is refused as CONFIRM refuses it (EVIDENCE_STALE), so the approval is voided and the run goes back
-    // to its CTO (`refusedBeforeMerge`). A run holding a merge receipt stays on the path of what may have landed.
-    if (!this.cp.db.get(`SELECT 1 AS held FROM github_receipts WHERE run_id = ? AND operation = 'merge_execute' LIMIT 1`, [runId])) {
-      const classified = this.cp.ceo.blastRadiusClassified(runId, candidateDigest);
-      if (!classified.allowed) return classified as Decision<ConfirmedMergePlan[]>;
-    }
     // #246 B2-b — a CONTRACT_CHANGE finalizes only on the grant its CEO CONFIRM issued, asked before any
     // GitHub write: a run that reached CEO_APPROVED any other way, a base another activation moved, or a
     // CEO authority that no longer holds the role merges nothing.
