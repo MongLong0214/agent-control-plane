@@ -12,9 +12,17 @@ import { channelStartupReasonKinds, formatHostProvisionerReason, hostReasonKind 
 import { ReasonCode } from '../core/reason-codes.ts';
 import type { AuditLog } from '../db/audit.ts';
 import type { BootstrapConfirmation } from './repo-factory-bootstrap-run.ts';
-import { CONTINUITY_RUNTIME_LOST_REVOCATION_REASON } from '../continuity/continuity-kernel.ts';
-import { DEAD_CANONICAL_BINDING_RECOVERY_REASON_PREFIX as DIED } from '../daemon/dead-binding-recovery.ts';
+import { CONTINUITY_CAPACITY_AND_RUNTIME_REVOCATION_REASON, CONTINUITY_FAILOVER_REFUSED_REASON_PREFIX, CONTINUITY_RUNTIME_LOST_REVOCATION_REASON, CONTINUITY_RUNTIME_UNAVAILABLE_REVOCATION_REASON } from '../continuity/continuity-kernel.ts';
+import { DEAD_CANONICAL_BINDING_RECOVERY_REASON_PREFIX } from '../daemon/dead-binding-recovery.ts';
 
+/**
+ * #1447 — the revocations this daemon writes only after it saw a CTO's runtime gone: the liveness sweep's dead release
+ * (#1448), continuity's runtime loss (and a coverage revocation that measured one), and the refused failover an earlier
+ * build wrote after a lost runtime. A capacity-only or unclassified coverage revocation, a transfer or a release is not one.
+ */
+const ctoDied = (reason:string|null):boolean => reason !== null && (
+  [CONTINUITY_RUNTIME_LOST_REVOCATION_REASON,CONTINUITY_RUNTIME_UNAVAILABLE_REVOCATION_REASON,CONTINUITY_CAPACITY_AND_RUNTIME_REVOCATION_REASON].includes(reason) ||
+  [DEAD_CANONICAL_BINDING_RECOVERY_REASON_PREFIX,CONTINUITY_FAILOVER_REFUSED_REASON_PREFIX].some(prefix => reason.startsWith(prefix)));
 interface ProvisioningRow {run_id:string; project_id:string; binding_json:string; allocation_json:string; confirmation_json:string; steps_json:string; status:string; last_error:string|null}
 export interface ProvisioningEvidence {runId:string; allocation:ProjectAllocation; observations:HostObservation; claimSessionId:string|null; subscriberReady:boolean; observedAt:string; complete:boolean}
 export class ResidentProjectProvisioning {
@@ -125,16 +133,16 @@ export class ResidentProjectProvisioning {
   }
   /**
    * #1447 — COMPLETE rows not written within `backoffMs` (each relaunch writes its row) whose CTO died: the project's newest
-   * PRIMARY_CTO binding is one this daemon ended for that, by the liveness sweep's dead release (#1448) or continuity's
-   * runtime-lost revocation. A project never staffed, or whose CTO was ended for any other reason, is never launched.
+   * PRIMARY_CTO binding is one this daemon revoked for that (`ctoDied`). A project never staffed, or whose CTO was ended for
+   * any other reason, is never launched.
    */
   relaunchable(backoffMs:number): string[] {
-    return this.db.all<{run_id:string}>(`SELECT r.run_id FROM resident_project_provisioning r JOIN projects p ON p.project_id = r.project_id WHERE r.status = 'COMPLETE'
-      AND r.updated_at <= ? AND p.retired_at IS NULL AND p.suspended = 0 AND NOT EXISTS (SELECT 1 FROM project_retirements x WHERE x.project_id = r.project_id)
-      AND EXISTS (SELECT 1 FROM assignments b WHERE b.project_id = r.project_id AND b.role = 'PRIMARY_CTO' AND b.status = 'REVOKED'
-        AND (b.revoked_reason = ? OR substr(COALESCE(b.revoked_reason, ''), 1, ?) = ?)
-        AND b.binding_generation = (SELECT MAX(x.binding_generation) FROM assignments x WHERE x.project_id = r.project_id AND x.role = 'PRIMARY_CTO')) ORDER BY r.run_id`,
-    [new Date(Date.parse(this.clock.nowIso()) - backoffMs).toISOString(),CONTINUITY_RUNTIME_LOST_REVOCATION_REASON,DIED.length,DIED]).map(row => row.run_id);
+    return this.db.all<{run_id:string;reason:string|null}>(`SELECT r.run_id, b.revoked_reason AS reason FROM resident_project_provisioning r
+      JOIN projects p ON p.project_id = r.project_id JOIN assignments b ON b.project_id = r.project_id AND b.role = 'PRIMARY_CTO' AND b.status = 'REVOKED'
+        AND b.binding_generation = (SELECT MAX(x.binding_generation) FROM assignments x WHERE x.project_id = r.project_id AND x.role = 'PRIMARY_CTO')
+      WHERE r.status = 'COMPLETE' AND r.updated_at <= ? AND p.retired_at IS NULL AND p.suspended = 0
+        AND NOT EXISTS (SELECT 1 FROM project_retirements x WHERE x.project_id = r.project_id) ORDER BY r.run_id`,
+    [new Date(Date.parse(this.clock.nowIso()) - backoffMs).toISOString()]).filter(row => ctoDied(row.reason)).map(row => row.run_id);
   }
   /**
    * #1447 — ensure-resident with no packet: the host reuses the one it recorded, and its own guards (a live resident, another CTO

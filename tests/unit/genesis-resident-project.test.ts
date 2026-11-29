@@ -26,7 +26,7 @@ import { MIGRATIONS } from '../../src/db/migrations.ts';
 import { makeHarness } from '../helpers/harness.ts';
 import { cleanupTempDirs, tempDir } from '../helpers/fixtures.ts';
 import { Role, RunKind, SessionLifecycle, roleKeyFor } from '../../src/domain/types.ts';
-import { CONTINUITY_RUNTIME_LOST_REVOCATION_REASON } from '../../src/continuity/continuity-kernel.ts';
+import { CONTINUITY_CAPACITY_AND_RUNTIME_REVOCATION_REASON, CONTINUITY_CAPACITY_EXHAUSTED_REVOCATION_REASON, CONTINUITY_COVERAGE_REVOCATION_REASON, CONTINUITY_FAILOVER_REFUSED_REASON_PREFIX, CONTINUITY_RUNTIME_LOST_REVOCATION_REASON, CONTINUITY_RUNTIME_UNAVAILABLE_REVOCATION_REASON } from '../../src/continuity/continuity-kernel.ts';
 import { DEAD_CANONICAL_BINDING_RECOVERY_REASON_PREFIX } from '../../src/daemon/dead-binding-recovery.ts';
 
 afterAll(cleanupTempDirs);
@@ -477,6 +477,30 @@ describe('#1447 the daemon relaunches a dead resident CTO',() => {
       await daemon.resumeResidentProjects();
       expect(relaunches()).toHaveLength(1);
     }
+    h.cp.close();
+  });
+
+  /**
+   * The old fleet watcher relaunched every recorded request whose CTO process was gone, whatever ACP held. Each newest
+   * PRIMARY_CTO revocation a live database carries, as an earlier build wrote it: launched only where this daemon
+   * recorded the CTO's runtime as lost.
+   */
+  it.each([
+    ['the liveness sweep released it as dead (#1448)',died,true],
+    ['continuity recorded its runtime lost',CONTINUITY_RUNTIME_LOST_REVOCATION_REASON,true],
+    ['continuity could not staff it and measured its runtime unavailable',CONTINUITY_RUNTIME_UNAVAILABLE_REVOCATION_REASON,true],
+    ['the same, with its quota exhausted too',CONTINUITY_CAPACITY_AND_RUNTIME_REVOCATION_REASON,true],
+    ['an earlier build recorded a refused failover, written only after a lost runtime',`${CONTINUITY_FAILOVER_REFUSED_REASON_PREFIX}CAPACITY_UNKNOWN_NOT_ROUTABLE`,true],
+    ['continuity revoked it for capacity alone, a live CTO it restores itself',CONTINUITY_CAPACITY_EXHAUSTED_REVOCATION_REASON,false],
+    ['an unclassified coverage revocation, which measured no lost runtime',CONTINUITY_COVERAGE_REVOCATION_REASON,false],
+    ['an entitlement transfer moved it to another conversation','canonical entitlement transfer entitlement-transfer-x: moved',false],
+    ['the owner released it','owner 2026-11-17: test-only scaffold, no longer needed',false],
+  ])('a COMPLETE row whose newest CTO binding: %s (%s); launched: %s',async (_case,reason,launched) => {
+    const {h,daemon,relaunches} = await completed({ctoDied:false});
+    staffAndEnd(h,reason);
+    h.clock.advance(10 * backoff);
+    await daemon.resumeResidentProjects();
+    expect(relaunches()).toHaveLength(launched ? 1 : 0);
     h.cp.close();
   });
 
