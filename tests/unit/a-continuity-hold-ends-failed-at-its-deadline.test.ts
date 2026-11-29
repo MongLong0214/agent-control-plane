@@ -135,6 +135,28 @@ describe("#1447 a continuity hold ends FAILED at its deadline", () => {
     expect(harness.cp.runs.require(run.runId).state).toBe(RunState.BLOCKED);
   });
 
+  it("a hold an earlier build escalated is never failed after an upgrade, however long ago its escalation was", async () => {
+    const harness = makeHarness();
+    const run = await heldRun(harness);
+    const waits = waitsOf(harness);
+    const [wait] = waits.waits();
+    // The ladder's markers as a build without FAIL wrote them: no CEO_ESCALATION of theirs names a next step.
+    for (const step of ladder) {
+      harness.clock.advance(HOUR);
+      harness.cp.audit.record({
+        kind: AGENT_WAIT_DEADLINE, runId: run.runId, projectId: run.projectId,
+        evidence: { waitKind: "CONTINUITY_HOLD", step, episode: wait!.episode, startedAt: wait!.since, deadlineMs: HOUR, owner: wait!.owner, action: "NOTIFY", messageId: null },
+      });
+    }
+    // The upgraded daemon's first sweeps, long past the new deadline.
+    harness.clock.advance(10 * HOUR);
+    await waits.sweep(vi.fn());
+    harness.clock.advance(10 * HOUR);
+    expect(await waits.sweep(vi.fn())).toEqual({ taken: [], deferred: [] });
+    expect(harness.cp.runs.require(run.runId)).toMatchObject({ state: RunState.BLOCKED, continuityHoldRoleKey: run.ownerRoleKey });
+    expect(harness.cp.audit.forRun(run.runId).filter((entry) => entry.kind === AGENT_WAIT_DEADLINE).map((entry) => entry.evidence["step"])).toEqual(ladder);
+  });
+
   it("a hold released before its deadline is untouched", async () => {
     const harness = makeHarness();
     const run = await heldRun(harness);

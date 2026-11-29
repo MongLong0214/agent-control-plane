@@ -25,7 +25,9 @@ import { redact } from '../../src/db/audit.ts';
 import { MIGRATIONS } from '../../src/db/migrations.ts';
 import { makeHarness } from '../helpers/harness.ts';
 import { cleanupTempDirs, tempDir } from '../helpers/fixtures.ts';
-import { Role, RunKind, SessionLifecycle } from '../../src/domain/types.ts';
+import { Role, RunKind, SessionLifecycle, roleKeyFor } from '../../src/domain/types.ts';
+import { CONTINUITY_RUNTIME_LOST_REVOCATION_REASON } from '../../src/continuity/continuity-kernel.ts';
+import { DEAD_CANONICAL_BINDING_RECOVERY_REASON_PREFIX } from '../../src/daemon/dead-binding-recovery.ts';
 
 afterAll(cleanupTempDirs);
 // The genesis fixtures, with CI checks that carry real Actions provenance (review V52-R1-02).
@@ -405,8 +407,16 @@ describe('durable resident provisioning and retirement',() => {
 
 describe('#1447 the daemon relaunches a dead resident CTO',() => {
   const backoff = 5 * 60_000;
-  /** A COMPLETE provisioning row whose project has no ACTIVE PRIMARY_CTO, as after its dead binding was released (#1448). */
-  const completed = async () => {
+  const died = `${DEAD_CANONICAL_BINDING_RECOVERY_REASON_PREFIX}session s process 1 is gone`;
+  /** The project's CTO bound, then its binding ended by this daemon with `reason`. */
+  const staffAndEnd = (h:ReturnType<typeof makeHarness>,reason:string) => {
+    const session = h.cp.sessions.create({provider:'scripted',model:'scripted-cto'});
+    h.cp.sessions.transition(session.sessionId,SessionLifecycle.READY,'test');
+    expect(h.cp.bindings.bind({role:Role.PRIMARY_CTO,projectId:'resident',sessionId:session.sessionId}).allowed).toBe(true);
+    expect(h.cp.bindings.revoke(roleKeyFor(Role.PRIMARY_CTO,{projectId:'resident'}),reason).allowed).toBe(true);
+  };
+  /** A COMPLETE provisioning row whose CTO died: its binding released by the liveness sweep (#1448). */
+  const completed = async ({ctoDied = true} = {}) => {
     const host = new FakeHost();const invoke = host.invoke.bind(host);
     const asked:Array<{op:HostOperation;packet:unknown}> = [];
     let ensureResident:(() => Promise<HostObservation>) | null = null;
@@ -418,6 +428,7 @@ describe('#1447 the daemon relaunches a dead resident CTO',() => {
     h.cp.residentProjects.remember({runId:run.value.runId,candidateSnapshotDigest:'candidate',ceoSessionId:'ceo'},'resident',{});
     await h.cp.residentProjects.ensure({runId:run.value.runId,projectId:'resident',repositoryIdentity:'github:acme/fixture',repositoryNodeId:'R_node',head:'f'.repeat(40),packet:{bytes:'approved'}});
     h.cp.residentProjects.complete(run.value.runId);
+    if (ctoDied) staffAndEnd(h,died);
     asked.length = 0;
     const daemon = new Daemon(h.cp,{stateDir:join(h.root,'daemon'),residentRelaunchBackoffMs:backoff});
     const relaunches = () => {const n = asked.filter(x => x.op === 'ensure-resident');asked.length = 0;return n;};
@@ -445,6 +456,27 @@ describe('#1447 the daemon relaunches a dead resident CTO',() => {
     expect(h.cp.bindings.bind({role:Role.PRIMARY_CTO,projectId:'resident',sessionId:session.sessionId}).allowed).toBe(true);
     for (let i = 0; i < 3; i++) {h.clock.advance(backoff);await daemon.resumeResidentProjects();}
     expect(relaunches()).toEqual([]);
+    h.cp.close();
+  });
+
+  it('never launches a legacy project never staffed, or whose CTO was ended on purpose; only one whose CTO this daemon saw die',async () => {
+    const {h,daemon,relaunches} = await completed({ctoDied:false});
+    // A COMPLETE row an earlier build left, with no CTO ever bound.
+    h.clock.advance(10 * backoff);
+    await daemon.resumeResidentProjects();
+    expect(relaunches()).toEqual([]);
+    // Its CTO ended on purpose, not because its process died.
+    staffAndEnd(h,'the operator stopped this CTO');
+    h.clock.advance(10 * backoff);
+    await daemon.resumeResidentProjects();
+    expect(relaunches()).toEqual([]);
+    // Continuity's runtime-lost revocation and the liveness sweep's dead release are this daemon's records of a death.
+    for (const reason of [CONTINUITY_RUNTIME_LOST_REVOCATION_REASON,died]) {
+      staffAndEnd(h,reason);
+      h.clock.advance(backoff);
+      await daemon.resumeResidentProjects();
+      expect(relaunches()).toHaveLength(1);
+    }
     h.cp.close();
   });
 

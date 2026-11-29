@@ -54,7 +54,9 @@ export type AgentWaitKind = (typeof AgentWaitKind)[keyof typeof AgentWaitKind];
  * - CEO_ESCALATION: a CRITICAL_SYSTEM_FAILURE notice to the CEO naming the owner, the recovery action and
  *   the blocker;
  * - FAIL, a continuity hold's alone (#1447): the run, held for a role nothing covered through the whole
- *   ladder, moves to FAILED with the hold cleared, so that this wait too ends without a person (#1189).
+ *   ladder, moves to FAILED with the hold cleared, so that this wait too ends without a person (#1189). Only
+ *   a hold whose CEO_ESCALATION marker names FAIL as its next step takes it: one an earlier build escalated
+ *   was promised that no deadline fails it, and is never failed, rather than given a new deadline from the upgrade.
  *
  * After its CEO_ESCALATION the wait's CRITICAL_SYSTEM_FAILURE reaches a CEO that replaced the one it went to,
  * once (`ceo-incident-notices.ts`). Every other wait stays as it is after the last step: only FAIL moves a run,
@@ -295,7 +297,8 @@ export class AgentOwnedWaits {
     const now = Date.parse(this.ports.clock.nowIso());
     for (const wait of this.waits()) {
       const markers = this.#markers(wait);
-      const step = (wait.kind === AgentWaitKind.CONTINUITY_HOLD ? HOLD_LADDER : LADDER)[markers.length];
+      const failing = wait.kind === AgentWaitKind.CONTINUITY_HOLD && markers[LADDER.length - 1]?.evidence["next"] === AgentWaitStep.FAIL;
+      const step = (failing ? HOLD_LADDER : LADDER)[markers.length];
       // #1189 round 2, item 1 — after its CEO_ESCALATION the wait's CRITICAL_SYSTEM_FAILURE is still its open
       // incident. Stated again on every pass while the wait lasts, it reaches a CEO generation that has not
       // had it, once; the CEO that already has it, ACKed or not, is not told again.
@@ -804,6 +807,7 @@ export class AgentOwnedWaits {
           ...(reassigned === null ? {} : { reassigned }),
           ...(recovery ? { released: false } : {}),
           ...(incidentEpisode === null ? {} : { incidentEpisode }),
+          ...(step === AgentWaitStep.CEO_ESCALATION && wait.kind === AgentWaitKind.CONTINUITY_HOLD ? { next: AgentWaitStep.FAIL } : {}),
         },
       });
       return allow(ReasonCode.OK, messageId);
