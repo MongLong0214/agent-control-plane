@@ -1,0 +1,5 @@
+Limit: while a canonical CTO switchover is pending, its old holder keeps the binding and stays DRAINING until the named conversation claims; only that claim moves the binding
+Limit: a database where an earlier build already revoked the old holder during a pending switchover is not restored by the continuity pass: generation 1 stays REVOKED and the role has no binding until the named conversation's claim, which still completes the switchover at generation 2
+Warn: keep the drainingRotationFor skip ahead of every other check in reconcileContinuity's holder loop: each check below it reads a pending switchover's DRAINING old holder as a lost runtime, which is how the earlier pass had its failover refused and revoked generation 1
+Record-Id: r-1532drainingholder
+Provenance: reconstructed
