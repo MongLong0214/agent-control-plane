@@ -830,6 +830,9 @@ export class CandidatePipeline {
         })),
         ...(attemptId === undefined ? {} : { attemptId }),
         ...(reviewContextOutcome === null ? {} : { reviewContext: reviewContextOutcome }),
+        // #1453 — that this build classified the candidate: a CONTAINED snapshot carries no lane, so only this row tells
+        // it from one frozen before the lane existed (`ProductionGate`, BLAST_RADIUS_UNCLASSIFIED).
+        blastRadiusLane: snapshot.blastRadius?.lane ?? BlastRadiusLane.CONTAINED,
       },
     });
     // The refs of the candidates this one supersedes go now. Best effort: one left behind keeps an
