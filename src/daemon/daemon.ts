@@ -2482,6 +2482,9 @@ export class Daemon {
     await resumeRetirements(this.cp);
     for (const confirmation of this.cp.residentProjects.pending()) {
       const run = this.cp.runs.get(confirmation.runId);
+      // #1447 — a run the CEO's own CONFIRM completed (or a pass that stopped right after it) left its row PENDING:
+      // the run completes only on an activation that was ready, so the row is completed here, for the relaunch below.
+      if (run?.state === RunState.COMPLETED) this.cp.residentProjects.complete(confirmation.runId);
       if (!run || run.state === RunState.COMPLETED || run.state === RunState.CANCELLED) continue;
       // #1231 C-2 — only a CONFIRM that passed the pre-write checks, which reserves the run's application, is carried on.
       // A confirmation an earlier version remembered before such a check refused it is left for a new CONFIRM.

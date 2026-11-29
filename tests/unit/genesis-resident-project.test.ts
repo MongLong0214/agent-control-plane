@@ -25,7 +25,7 @@ import { redact } from '../../src/db/audit.ts';
 import { MIGRATIONS } from '../../src/db/migrations.ts';
 import { makeHarness } from '../helpers/harness.ts';
 import { cleanupTempDirs, tempDir } from '../helpers/fixtures.ts';
-import { Role, RunKind, SessionLifecycle, roleKeyFor } from '../../src/domain/types.ts';
+import { Role, RunKind, RunState, SessionLifecycle, roleKeyFor } from '../../src/domain/types.ts';
 import { CONTINUITY_CAPACITY_AND_RUNTIME_REVOCATION_REASON, CONTINUITY_CAPACITY_EXHAUSTED_REVOCATION_REASON, CONTINUITY_COVERAGE_REVOCATION_REASON, CONTINUITY_FAILOVER_REFUSED_REASON_PREFIX, CONTINUITY_RUNTIME_LOST_REVOCATION_REASON, CONTINUITY_RUNTIME_UNAVAILABLE_REVOCATION_REASON } from '../../src/continuity/continuity-kernel.ts';
 import { DEAD_CANONICAL_BINDING_RECOVERY_REASON_PREFIX } from '../../src/daemon/dead-binding-recovery.ts';
 
@@ -416,7 +416,7 @@ describe('#1447 the daemon relaunches a dead resident CTO',() => {
     expect(h.cp.bindings.revoke(roleKeyFor(Role.PRIMARY_CTO,{projectId:'resident'}),reason).allowed).toBe(true);
   };
   /** A COMPLETE provisioning row whose CTO died: its binding released by the liveness sweep (#1448). */
-  const completed = async ({ctoDied = true} = {}) => {
+  const completed = async ({ctoDied = true,complete = true} = {}) => {
     const host = new FakeHost();const invoke = host.invoke.bind(host);
     const asked:Array<{op:HostOperation;packet:unknown}> = [];
     let ensureResident:(() => Promise<HostObservation>) | null = null;
@@ -427,7 +427,7 @@ describe('#1447 the daemon relaunches a dead resident CTO',() => {
     h.cp.residentProjects.attachSubscriber(async () => true);
     h.cp.residentProjects.remember({runId:run.value.runId,candidateSnapshotDigest:'candidate',ceoSessionId:'ceo'},'resident',{});
     await h.cp.residentProjects.ensure({runId:run.value.runId,projectId:'resident',repositoryIdentity:'github:acme/fixture',repositoryNodeId:'R_node',head:'f'.repeat(40),packet:{bytes:'approved'}});
-    h.cp.residentProjects.complete(run.value.runId);
+    if (complete) h.cp.residentProjects.complete(run.value.runId);
     if (ctoDied) staffAndEnd(h,died);
     asked.length = 0;
     const daemon = new Daemon(h.cp,{stateDir:join(h.root,'daemon'),residentRelaunchBackoffMs:backoff});
@@ -502,6 +502,24 @@ describe('#1447 the daemon relaunches a dead resident CTO',() => {
     await daemon.resumeResidentProjects();
     expect(relaunches()).toHaveLength(launched ? 1 : 0);
     h.cp.close();
+  });
+
+  it('a PENDING row whose run the CEO door completed is completed by the next pass and relaunched when its CTO dies; a cancelled one never is',async () => {
+    for (const end of [RunState.COMPLETED,RunState.CANCELLED]) {
+      // The resident was launched and claimed, then the run ended outside the daemon's pass, which alone completes the row.
+      const {h,daemon,runId,relaunches} = await completed({complete:false});
+      expect(h.cp.runs.transition(runId,RunState.ACTIVE,'dispatched').allowed).toBe(true);
+      expect(h.cp.runs.transition(runId,RunState.READY_FOR_CEO_REVIEW,'reviewed').allowed).toBe(true);
+      expect(h.cp.runs.transition(runId,end,'the CEO decided through its own door',{},
+        end === RunState.COMPLETED ? h.cp.completionAuthoritiesForTests().bootstrapActivation : undefined).allowed).toBe(true);
+      h.clock.advance(10 * backoff);
+      await daemon.resumeResidentProjects();
+      h.clock.advance(backoff);
+      await daemon.resumeResidentProjects();
+      expect(h.cp.residentProjects.row(runId)?.status).toBe(end === RunState.COMPLETED ? 'COMPLETE' : 'PENDING');
+      expect(relaunches()).toHaveLength(end === RunState.COMPLETED ? 1 : 0);
+      h.cp.close();
+    }
   });
 
   it('acknowledges a recorded exit and relaunches on the next tick its backoff allows',async () => {
