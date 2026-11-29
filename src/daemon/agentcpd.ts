@@ -1492,7 +1492,9 @@ export const startLocalMcpListeners = async (
         {
           description:
             "Take at most one message addressed to a role this connection currently holds. " +
-            "`principal` says who sent it: `peer` is the CEO, whose message carries no owner authority.",
+            "`principal` says who sent it: `peer` is the CEO, whose message carries no owner authority. " +
+            "A `redelivered` message is one this holder was already handed under the same `messageId` and never completed: " +
+            "it is not new work, so do not act on it again if you already did; complete it.",
           inputSchema: { roleKey: z.string().min(1) },
         },
         async (args: { roleKey: string }) =>
@@ -6181,6 +6183,11 @@ export const ownerMessageLedger = (cp: ControlPlane): ChannelAwareOwnerMessageLe
             ...(previousOf.has(message.messageId) ? {
               previousHolderInFlight: true as const, transferId: previousOf.get(message.messageId)!.transferId,
               previousHolder: previousOf.get(message.messageId)!.previousHolder,
+            } : {}),
+            // The same id handed over again after no acknowledgement (a restart before it was recorded
+            // included) says so: it is never presented as new work, and it is never dropped for being a repeat.
+            ...(taken.redelivered?.messageId === message.messageId ? {
+              redelivered: { previousHandOverAt: taken.redelivered.previousHandOverAt, deliveries: taken.redelivered.deliveries },
             } : {}),
           },
           unresolved,

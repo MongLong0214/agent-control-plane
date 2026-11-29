@@ -2090,6 +2090,13 @@ export class IngressGuard {
     // would silence its doctor finding; deleting an ambiguous reservation would also discard the
     // only evidence that an accepted send must not be attempted again.
     //
+    // The text of a message still queued for a role is exempt too, whatever its nonce's age. An owner
+    // or peer message row holds only a pointer at this row (#631): this payload is the single copy of
+    // what the sender said. The nonce window is a replay defence, and keeping the row keeps its nonce
+    // spent, which is the safe side; the row expires like any other once its message is ACKED,
+    // REJECTED or EXPIRED. Expiring it earlier made the holder's claim find nothing and burn a message
+    // nobody had read (#1462, a forwarded Telegram message that waited past the TTL).
+    //
     // Terminal reply failures need a person, not a timer. `agentctl doctor system` reads these
     // exact rows and reports the unanswerable or unknown delivery state.
     //
@@ -2141,6 +2148,14 @@ export class IngressGuard {
              WHERE source.source_channel = inbound_messages.channel
                AND source.source_nonce = inbound_messages.nonce
                AND turn.lifecycle_state = 'IN_DOUBT'
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM outbox AS queued
+             WHERE queued.kind IN ('OWNER_MESSAGE', 'PEER_MESSAGE')
+               AND queued.status IN ('PENDING', 'SENT')
+               AND json_valid(queued.payload_json) = 1
+               AND json_extract(queued.payload_json, '$.sourceChannel') = inbound_messages.channel
+               AND json_extract(queued.payload_json, '$.sourceNonce') = inbound_messages.nonce
           )`,
       [channel, new Date(new Date(this.clock.nowIso()).getTime() - ttlMs).toISOString()],
     ));

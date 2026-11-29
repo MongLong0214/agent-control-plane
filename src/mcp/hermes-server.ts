@@ -33,6 +33,8 @@ import { isReasonCode, ReasonCode } from "../core/reason-codes.ts";
 import type { CtoLifecycle } from "../cto/cto-lifecycle.ts";
 import { OWNER_ONLY_REASONS } from "../ceo/owner-decision-reason.ts";
 import type { OwnerAuthorityPort } from "../ceo/owner-authority.ts";
+import type { ProvisionedSessionRuntime } from "../runtime/provisioned-session-runtime.ts";
+import type { SessionRegistry } from "../session/session-registry.ts";
 import type { Db } from "../db/database.ts";
 import type { Doctor } from "../doctor/doctor.ts";
 import type { GitHubKernel } from "../github/github-kernel.ts";
@@ -115,6 +117,9 @@ export interface HermesMcpSource extends McpMutationSource {
   readonly bootstrapProducer: Pick<RepoFactoryBootstrapRunner, "produceAndActivateApproved">;
   /** `owner_message_forward` forwards only a message an allowlisted owner sent (#1462). */
   readonly ownerAuthority: Pick<OwnerAuthorityPort, "isAllowedActor">;
+  /** The forward's target must read the route it is forwarded over: its session, and whether the runtime drives it (#1462). */
+  readonly sessions: Pick<SessionRegistry, "get">;
+  readonly sessionRuntime: Pick<ProvisionedSessionRuntime, "drivesSession">;
 }
 
 /**
@@ -123,10 +128,11 @@ export interface HermesMcpSource extends McpMutationSource {
  * the current CEO binding's own session, and that exact turn is in doubt on that session and generation.
  * A peer's call, a call naming no turn, and any other turn the session has in doubt name none: none is
  * inferred from what else the session is doing. U6 B1's dispatch origin and #1462's forward both read it.
+ * With `current`, the turn must also be the one the CEO's actor holds in doubt last (an override's parent is not it).
  */
 const admittedOwnerTurnSources = (
   source: Pick<HermesMcpSource, "db" | "bindings">, peer: AuthenticatedMcpPeer, turn: HermesAdmittedTurn | undefined,
-  turnRequestId: string | undefined,
+  turnRequestId: string | undefined, current = false,
 ): { turnRequestId: string; sources: { channel: string; nonce: string }[] } | undefined => {
   const ceo = source.bindings.active(roleKeyFor(Role.CEO));
   if (turn?.principal !== "owner" || !turnRequestId || !ceo || !peer.sessionId || ceo.sessionId !== peer.sessionId ||
@@ -138,8 +144,10 @@ const admittedOwnerTurnSources = (
        LEFT JOIN canonical_turn_sources s ON s.turn_request_id = t.turn_request_id
       WHERE t.turn_request_id = ? AND t.lifecycle_state = 'IN_DOUBT' AND t.executor_session_id = ?
         AND t.executor_session_incarnation = ? AND t.binding_generation = ?
+        AND (? = 0 OR t.rowid = (SELECT MAX(c.rowid) FROM canonical_turns c
+              WHERE c.target_actor_id = t.target_actor_id AND c.lifecycle_state = 'IN_DOUBT'))
       ORDER BY s.batch_ordinal`,
-    [turnRequestId, ceo.sessionId, ceo.sessionIncarnation, ceo.bindingGeneration],
+    [turnRequestId, ceo.sessionId, ceo.sessionIncarnation, ceo.bindingGeneration, current ? 1 : 0],
   );
   if (rows.length === 0) return undefined;
   return {
@@ -163,26 +171,85 @@ const admittedDispatchOrigin = (
   return owned && update ? { turnRequestId: owned.turnRequestId, updateId: update } : undefined;
 };
 
+/** What the call's own provenance says about the turn it was made in. Hermes's report, never proof. */
+interface CallerTurnClaim {
+  turnRequestId: string | undefined;
+  platform: string | undefined;
+  chatId: string | undefined;
+}
+
+interface OwnerMessageForwardPlan {
+  turnRequestId: string;
+  cto: { roleKey: string; bindingGeneration: number; sessionId: string };
+  pointers: OwnerMessagePointer[];
+}
+
+const escapeRegExp = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
 /**
- * #1462 — what `owner_message_forward` would queue, read and not written: the project's active
- * PRIMARY_CTO and, for each ingress row of the call's admitted owner turn, the digest of the payload
- * `IngressGuard` admitted. One source that is not an allowlisted owner's Telegram message refuses the
- * whole call. Only Telegram: a Buzz message's departure records are keyed by its event, so the CEO's
- * own answer to that event would withhold the forwarded copy from the CTO for good.
+ * The projects the owner's words can name: every project id and project name on record, and the project of every
+ * active PRIMARY_CTO. An identifier is matched case-insensitively and whole (never inside a longer id or word).
+ */
+const namedProjects = (source: Pick<HermesMcpSource, "db">, texts: readonly string[]): Set<string> => {
+  const identifiers = new Map<string, Set<string>>();
+  const know = (identifier: string | null | undefined, projectId: string): void => {
+    const key = (identifier ?? "").trim().toLowerCase();
+    if (key.length === 0) return;
+    const known = identifiers.get(key) ?? new Set<string>();
+    known.add(projectId);
+    identifiers.set(key, known);
+  };
+  for (const row of source.db.all<{ project_id: string; name: string | null }>("SELECT project_id, name FROM projects")) {
+    know(row.project_id, row.project_id);
+    know(row.name, row.project_id);
+  }
+  const prefix = `${Role.PRIMARY_CTO}:`;
+  for (const row of source.db.all<{ role_key: string }>(
+    "SELECT role_key FROM assignments WHERE role = ? AND status = 'ACTIVE'", [Role.PRIMARY_CTO])) {
+    if (row.role_key.startsWith(prefix)) know(row.role_key.slice(prefix.length), row.role_key.slice(prefix.length));
+  }
+  const named = new Set<string>();
+  for (const [identifier, projectIds] of identifiers) {
+    const whole = new RegExp(`(^|[^A-Za-z0-9_-])${escapeRegExp(identifier)}($|[^A-Za-z0-9_-])`, "i");
+    if (texts.some((text) => whole.test(text))) for (const projectId of projectIds) named.add(projectId);
+  }
+  return named;
+};
+
+/**
+ * #1462 — what `owner_message_forward` would queue, read and not written. Nothing here is granted by the
+ * call's own words (`turn_request_id`, `projectId`, `platform`, `chat_id` are Hermes's report): each is
+ * checked against what ACP itself holds, and a call that cannot be verified forwards nothing.
+ *
+ *  - the turn: the CEO session's one *current* turn in doubt, which ACP claimed from an admitted update
+ *    (`admittedOwnerTurnSources`, `current`); the call must name exactly it, from a Telegram turn, and from
+ *    the chat the admitted update came from when the stored payload records one;
+ *  - each source is an allowlisted owner's Telegram message (only Telegram: a Buzz message's departure
+ *    records are keyed by its event, so the CEO's own answer to that event would withhold the forwarded copy
+ *    from the CTO for good);
+ *  - the destination: the owner's words in that turn name exactly one project, and it is `projectId`. Without
+ *    that the owner approved no destination, and the project the call names is only what Hermes chose;
+ *  - the target reads the route it is forwarded over: a PRIMARY_CTO that takes its mail through the Buzz
+ *    channel alone is not a target, because the channel carries Buzz events and never this message, so the
+ *    row would wait unread behind a success answer.
  */
 const ownerMessageForwardPlan = (
-  source: Pick<HermesMcpSource, "db" | "bindings" | "ownerAuthority">, peer: AuthenticatedMcpPeer,
-  turn: HermesAdmittedTurn | undefined, turnRequestId: string | undefined, projectId: string,
-): Decision<{ cto: { roleKey: string; bindingGeneration: number; sessionId: string }; pointers: OwnerMessagePointer[] }> => {
-  const owned = admittedOwnerTurnSources(source, peer, turn, turnRequestId);
+  source: Pick<HermesMcpSource, "db" | "bindings" | "ownerAuthority" | "sessions" | "sessionRuntime">, peer: AuthenticatedMcpPeer,
+  turn: HermesAdmittedTurn | undefined, claim: CallerTurnClaim, projectId: string,
+): Decision<OwnerMessageForwardPlan> => {
+  const owned = admittedOwnerTurnSources(source, peer, turn, claim.turnRequestId, true);
   if (!owned || owned.sources.length === 0) {
-    return deny(ReasonCode.OWNER_AUTHORITY_NOT_DELEGABLE, "the call names no admitted owner turn in doubt on this CEO session");
+    return deny(ReasonCode.OWNER_AUTHORITY_NOT_DELEGABLE, "the call names no current admitted owner turn in doubt on this CEO session");
+  }
+  const evidence = { turnRequestId: owned.turnRequestId };
+  if (claim.platform !== "telegram") {
+    return deny(ReasonCode.OWNER_AUTHORITY_NOT_DELEGABLE, "the call was not made in a Telegram turn", evidence);
   }
   const pointers: OwnerMessagePointer[] = [];
+  const texts: string[] = [];
   for (const { channel, nonce } of owned.sources) {
     if (channel !== "telegram") {
-      return deny(ReasonCode.OWNER_AUTHORITY_NOT_DELEGABLE, "only the owner's Telegram message is forwarded to a CTO",
-        { turnRequestId: owned.turnRequestId, channel, nonce });
+      return deny(ReasonCode.OWNER_AUTHORITY_NOT_DELEGABLE, "only the owner's Telegram message is forwarded to a CTO", { ...evidence, channel, nonce });
     }
     const row = source.db.get<{ actor: string; payload_json: string | null }>(
       "SELECT actor, payload_json FROM inbound_messages WHERE channel = ? AND nonce = ?", [channel, nonce]);
@@ -193,17 +260,38 @@ const ownerMessageForwardPlan = (
       admitted = null;
     }
     if (!row || typeof admitted !== "object" || admitted === null || Array.isArray(admitted)) {
-      return deny(ReasonCode.NOT_FOUND, "the owner turn's admitted message is not readable", { turnRequestId: owned.turnRequestId, channel, nonce });
+      return deny(ReasonCode.NOT_FOUND, "the owner turn's admitted message is not readable", { ...evidence, channel, nonce });
     }
     if (!source.ownerAuthority.isAllowedActor(channel, row.actor)) {
-      return deny(ReasonCode.INGRESS_ACTOR_NOT_ALLOWLISTED, "the owner turn's message was not sent by an allowlisted owner",
-        { turnRequestId: owned.turnRequestId, channel, nonce });
+      return deny(ReasonCode.INGRESS_ACTOR_NOT_ALLOWLISTED, "the owner turn's message was not sent by an allowlisted owner", { ...evidence, channel, nonce });
     }
+    const { chatId, text } = admitted as { chatId?: unknown; text?: unknown };
+    // An update an earlier build admitted records no chat; every later one does, and the call must come from it.
+    if (typeof chatId === "string" && claim.chatId !== chatId) {
+      return deny(ReasonCode.OWNER_AUTHORITY_NOT_DELEGABLE, "the call was not made in the chat the owner's message came from", { ...evidence, channel, nonce });
+    }
+    if (typeof text !== "string") {
+      return deny(ReasonCode.NOT_FOUND, "the owner turn's admitted message carries no readable text", { ...evidence, channel, nonce });
+    }
+    texts.push(text);
     pointers.push({ sourceChannel: channel, sourceNonce: nonce, sourcePayloadDigest: digestOf(admitted) });
   }
   const cto = source.bindings.active(roleKeyFor(Role.PRIMARY_CTO, { projectId }));
   if (!cto) return deny(ReasonCode.ROLE_PEER_ABSENT, "the project has no PRIMARY_CTO to forward the owner's message to", { projectId });
+  const named = namedProjects(source, texts);
+  if (named.size !== 1 || !named.has(projectId)) {
+    return deny(ReasonCode.OWNER_AUTHORITY_NOT_DELEGABLE,
+      "the owner's message does not name this project, and only it, as where it goes: no destination was approved in this turn",
+      { ...evidence, projectId });
+  }
+  const channelOnly = source.sessions.get(cto.sessionId)?.buzzAddress != null && !source.sessionRuntime.drivesSession(cto.sessionId, cto.role);
+  if (channelOnly) {
+    return deny(ReasonCode.CONVERSATION_TARGET_UNVERIFIED,
+      "the project's PRIMARY_CTO takes its mail over the Buzz channel, which does not carry a forwarded Telegram message",
+      { ...evidence, projectId, roleKey: cto.roleKey });
+  }
   return allow(ReasonCode.OK, {
+    turnRequestId: owned.turnRequestId,
     cto: { roleKey: cto.roleKey, bindingGeneration: cto.bindingGeneration, sessionId: cto.sessionId }, pointers,
   });
 };
@@ -321,26 +409,35 @@ export const createHermesMcpPort = (
         ...(hermesTurn === undefined ? {} : { hermesTurn }), ...(originReply ? { originReply } : {}),
       });
     },
+    /**
+     * The call's authority to forward, before its key is reserved: allowed with the instruction it
+     * would queue (the turn, where it goes, and which admitted messages), which the MCP key's
+     * fingerprint covers, so the same key on another instruction is a conflict and never a replay.
+     */
     ownerMessageForwardAccess: (
-      peer: AuthenticatedMcpPeer, turn: HermesAdmittedTurn | undefined, turnRequestId: string | undefined, projectId: string,
-    ): Decision<void> => {
-      const plan = ownerMessageForwardPlan(source, peer, turn, turnRequestId, projectId);
-      return plan.allowed ? allow(ReasonCode.OK, undefined) : plan as Decision<never>;
+      peer: AuthenticatedMcpPeer, turn: HermesAdmittedTurn | undefined, claim: CallerTurnClaim, projectId: string,
+    ): Decision<Record<string, unknown>> => {
+      const plan = ownerMessageForwardPlan(source, peer, turn, claim, projectId);
+      return plan.allowed
+        ? allow(ReasonCode.OK, {
+          forward: { turnRequestId: plan.value.turnRequestId, roleKey: plan.value.cto.roleKey, sources: plan.value.pointers },
+        })
+        : plan as Decision<never>;
     },
     /**
      * #1462 — one `OWNER_MESSAGE` per admitted owner message of the call's turn, for the project's
      * PRIMARY_CTO, carrying the pointer and nothing else, in one transaction. The outbox key is the
      * source and the role, so forwarding one owner message to one CTO again, under any MCP key,
-     * answers the row it already has. The pointer's ingress row is kept from `IngressGuard.prune` only
-     * while the CEO's turn is in doubt: a row the CTO has not taken by the time that turn settled and
-     * the row's TTL passed is refused at its claim, its source gone.
+     * answers the row it already has, while a separate message with the same words is its own row.
+     * The pointer's ingress row is kept from `IngressGuard.prune` for as long as its row is PENDING
+     * or SENT, however long ago the nonce was spent.
      */
     forwardOwnerMessage: (
-      peer: AuthenticatedMcpPeer, turn: HermesAdmittedTurn | undefined, turnRequestId: string | undefined,
+      peer: AuthenticatedMcpPeer, turn: HermesAdmittedTurn | undefined, claim: CallerTurnClaim,
       input: { projectId: string },
     ): Decision<{ roleKey: string; messageIds: string[] }> => {
       const forwarded = source.db.txDecision((): Decision<{ roleKey: string; messageIds: string[] }> => {
-        const plan = ownerMessageForwardPlan(source, peer, turn, turnRequestId, input.projectId);
+        const plan = ownerMessageForwardPlan(source, peer, turn, claim, input.projectId);
         if (!plan.allowed) return plan as Decision<never>;
         const { cto, pointers } = plan.value;
         const messageIds: string[] = [];
@@ -704,6 +801,24 @@ const admittedTurnRequestIdOf = (extra: unknown): string | undefined => {
 };
 
 /**
+ * What the admitted call's provenance reports about the turn it was made in: the turn, the platform and the chat.
+ * Hermes fills them from its Gateway context. They are compared with ACP's own records and never trusted alone.
+ */
+const admittedTurnClaimOf = (extra: unknown): CallerTurnClaim => {
+  if (!admittedTurnOf(extra)) return { turnRequestId: undefined, platform: undefined, chatId: undefined };
+  const meta = requestMeta(extra);
+  const provenance = typeof meta === "object" && meta !== null ? (meta as Record<string, unknown>)[HERMES_PROVENANCE_META_KEY] : undefined;
+  const field = (name: string): unknown =>
+    typeof provenance === "object" && provenance !== null ? (provenance as Record<string, unknown>)[name] : undefined;
+  const chat = field("chat_id");
+  return {
+    turnRequestId: admittedTurnRequestIdOf(extra),
+    platform: typeof field("platform") === "string" ? field("platform") as string : undefined,
+    chatId: typeof chat === "string" && chat.length > 0 ? chat : typeof chat === "number" && Number.isSafeInteger(chat) ? String(chat) : undefined,
+  };
+};
+
+/**
  * This scope deliberately receives only the port. Every registered handler closes over this
  * parameter, so a future Hermes tool cannot recover its construction-time source (#352).
  */
@@ -761,9 +876,9 @@ const createHermesServerFromPort = (
         }
         if (authority.allowed && toolName === "owner_message_forward") {
           // #1462 — refused before the key is reserved, so a call that forwards nothing writes nothing.
-          const access = port.ownerMessageForwardAccess(peer.value, admittedTurnOf(extra), admittedTurnRequestIdOf(extra),
+          const access = port.ownerMessageForwardAccess(peer.value, admittedTurnOf(extra), admittedTurnClaimOf(extra),
             args.projectId as string);
-          return access.allowed ? authority : access;
+          return access.allowed ? allow(ReasonCode.OK, { ...authority.value, ...access.value }) : access;
         }
         if (authority.allowed && toolName === "review_evidence_attach") {
           const ceo = port.reviewEvidenceAttachAuthority(peer.value, admittedTurnOf(extra));
@@ -1207,7 +1322,7 @@ const createHermesServerFromPort = (
       () => {
         const peer = authenticateMcpPeer(authenticate);
         return peer.allowed
-          ? respond(port.forwardOwnerMessage(peer.value, admittedTurnOf(extra), admittedTurnRequestIdOf(extra), { projectId: args.projectId }))
+          ? respond(port.forwardOwnerMessage(peer.value, admittedTurnOf(extra), admittedTurnClaimOf(extra), { projectId: args.projectId }))
           : respond(peer);
       }),
   );

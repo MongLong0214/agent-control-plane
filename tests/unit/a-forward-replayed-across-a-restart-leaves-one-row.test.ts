@@ -20,7 +20,7 @@ import { envelope } from "../helpers/telegram-external.ts";
  */
 afterAll(cleanupTempDirs);
 
-const TEXT = "rotate the deploy key tonight";
+const TEXT = `${PROJECT}: rotate the deploy key tonight`;
 
 /** What `role_dispatch_pending` answers the role's current holder. */
 const dispatchPending = async (cp: ControlPlane): Promise<Record<string, unknown>> => {

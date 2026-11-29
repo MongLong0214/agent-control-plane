@@ -142,6 +142,12 @@ export interface HolderClaimResult {
    * waiting, and settling the unknown outcome is what releases it.
    */
   hasMore: boolean;
+  /**
+   * Set when `claimed` is a row this holder had already been handed and never acknowledged: the same
+   * message id again, not a new message. `previousHandOverAt` is when it was last handed over, and
+   * `deliveries` how many times it has now been handed over, this one included.
+   */
+  redelivered?: { messageId: string; previousHandOverAt: string | null; deliveries: number };
 }
 
 export interface DeliveryFailure {
@@ -1650,6 +1656,11 @@ export class Outbox {
         unresolved,
         withheld,
         hasMore: admitted.length > 1,
+        // A SENT row is one this holder was handed and never acknowledged: it is handed over again
+        // under its own id rather than dropped, and it says so, so that it cannot be taken for new work.
+        ...(candidate.status === "SENT" && handed ? { redelivered: {
+          messageId: candidate.message_id, previousHandOverAt: candidate.sent_at ?? null, deliveries: handed.attempts,
+        } } : {}),
       };
     });
   }

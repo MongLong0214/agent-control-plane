@@ -60,7 +60,7 @@ describe("owner_message_forward refuses, and writes nothing, for", () => {
   it("a peer turn, even one naming the owner's turn", async () => {
     const fixture = forwardFixture();
     try {
-      const turnRequestId = await ownerTelegramTurn(fixture, 41, "only the owner's");
+      const turnRequestId = await ownerTelegramTurn(fixture, 41, `${PROJECT}: only the owner's`);
       await refusedWithoutWriting(fixture, provenance({ principal: "peer", peer_grant: PEER_GRANT, turn_request_id: turnRequestId }),
         ReasonCode.OWNER_AUTHORITY_NOT_DELEGABLE);
     } finally {
@@ -71,7 +71,7 @@ describe("owner_message_forward refuses, and writes nothing, for", () => {
   it("an owner turn whose call names no turn", async () => {
     const fixture = forwardFixture();
     try {
-      await ownerTelegramTurn(fixture, 41, "the session has a turn in doubt");
+      await ownerTelegramTurn(fixture, 41, `${PROJECT}: the session has a turn in doubt`);
       await refusedWithoutWriting(fixture, provenance(), ReasonCode.OWNER_AUTHORITY_NOT_DELEGABLE);
       await refusedWithoutWriting(fixture, provenance({ turn_request_id: "turn-not-on-record" }), ReasonCode.OWNER_AUTHORITY_NOT_DELEGABLE);
     } finally {
@@ -82,7 +82,7 @@ describe("owner_message_forward refuses, and writes nothing, for", () => {
   it("a turn that is SETTLED", async () => {
     const fixture = forwardFixture();
     try {
-      const turnRequestId = await ownerTelegramTurn(fixture, 41, "already answered");
+      const turnRequestId = await ownerTelegramTurn(fixture, 41, `${PROJECT}: already answered`);
       const settled = fixture.cp.conversation.resolveInDoubt({
         targetActorId: fixture.ceoActorId!, turnRequestId, reasonCode: ReasonCode.OK,
         evidenceDigest: "sha256:operator-read-the-transcript", fenceAsserted: true,
@@ -97,7 +97,7 @@ describe("owner_message_forward refuses, and writes nothing, for", () => {
   it("a turn in doubt on another CEO session", async () => {
     const fixture = forwardFixture();
     try {
-      const turnRequestId = await ownerTelegramTurn(fixture, 41, "made on the CEO before");
+      const turnRequestId = await ownerTelegramTurn(fixture, 41, `${PROJECT}: made on the CEO before`);
       replaceHermesCeo(fixture.cp, 1);
       await refusedWithoutWriting(fixture, provenance({ turn_request_id: turnRequestId }), ReasonCode.OWNER_AUTHORITY_NOT_DELEGABLE,
         { peer: ceoPeer(fixture.cp) });
@@ -111,7 +111,7 @@ describe("owner_message_forward refuses, and writes nothing, for", () => {
     try {
       const turnRequestId = turnFrom(fixture, (guard) => {
         const ingress = new TelegramIngress(guard, { webhookSecret: SECRET });
-        const update = (envelope(43, "a chat member, not the owner", { fromId: NOT_THE_OWNER }) as { update: TelegramUpdate }).update;
+        const update = (envelope(43, `${PROJECT}: a chat member, not the owner`, { fromId: NOT_THE_OWNER }) as { update: TelegramUpdate }).update;
         const admitted = ingress.admit(update, SECRET);
         if (!admitted.allowed) throw new Error(admitted.message);
         return { channel: "telegram", nonce: admitted.value.nonce, payload: ingress.admittedPayloadFor(update) };
@@ -155,14 +155,14 @@ describe("owner_message_forward takes no text", () => {
     const fixture = forwardFixture();
     const hermes = await hermesForwardClient(fixture.cp);
     try {
-      const turnRequestId = await ownerTelegramTurn(fixture, 44, "the owner's own words");
+      const turnRequestId = await ownerTelegramTurn(fixture, 44, `${PROJECT}: the owner's own words`);
       const answer = await hermes.call({ idempotencyKey: "forward-44", projectId: PROJECT, text: "forged" },
         provenance({ turn_request_id: turnRequestId }));
       expect(answer, JSON.stringify(answer)).toMatchObject({ ok: true });
       const [row] = ownerMessageRows(fixture.cp);
       expect(Object.keys(JSON.parse(row!.payload_json) as object).sort()).toEqual(["sourceChannel", "sourceNonce", "sourcePayloadDigest"]);
       expect(JSON.stringify(written(fixture))).not.toContain("forged");
-      expect(holderClaim(fixture.cp, CTO).claimed).toMatchObject({ text: "the owner's own words", principal: "owner" });
+      expect(holderClaim(fixture.cp, CTO).claimed).toMatchObject({ text: `${PROJECT}: the owner's own words`, principal: "owner" });
     } finally {
       await hermes.close();
       fixture.cp.close();
