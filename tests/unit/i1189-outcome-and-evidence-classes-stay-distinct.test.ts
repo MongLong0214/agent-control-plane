@@ -124,8 +124,8 @@ const blockVerdict = (covered: string): string => JSON.stringify({
   verdict: "BLOCK",
   coveredFiles: [covered],
   omittedItems: [],
-  findings: [{ category: "correctness", severity: "BLOCKER", repository: "github:acme/fixture", path: "src/app.js",
-    summary: "synthetic blocker", detail: "synthetic blocker detail" }],
+  findings: [{ category: "correctness", severity: "BLOCKER", repository: "github:acme/fixture", path: "src/app.js", line: 1,
+    summary: "synthetic blocker", detail: "synthetic blocker detail", evidence: "module.exports = () => 2;" }],
 });
 
 describe("#1189 §11: each outcome reaches its recipient as itself, with its own next action", () => {

@@ -90,8 +90,8 @@ async function fixture() {
     writeFiles(h.repoPath, { "src/app.js": `module.exports = () => 3; // ${note}\n` });
     return commitAll(h.repoPath, note);
   };
-  const finding = (note: string) => ({ category: "correctness", severity: "BLOCKER", repository: identity, path: "src/app.js",
-    summary: `finding ${note}`, detail: `detail ${note}` });
+  const finding = (note: string) => ({ category: "correctness", severity: "BLOCKER", repository: identity, path: "src/app.js", line: 1,
+    summary: `finding ${note}`, detail: `detail ${note}`, evidence: `evidence ${note}` });
   const scriptBlock = (note: string) => h.scripted.script({ match: /Candidate review/, text: JSON.stringify({
     verdict: "BLOCK", coveredFiles: [`${identity}:src/app.js`], omittedItems: [], findings: [finding(note)] }) });
   const scriptUnavailable = () => h.scripted.script({ match: /Candidate review/, text: "not a verdict" });

@@ -297,8 +297,8 @@ const startFixture = async (options: FixtureOptions = {}) => {
         coveredFiles: [`${registered.identity}:src/app.js`],
         omittedItems: [],
         findings: [{
-          category: "correctness", severity: "BLOCKER", repository: registered.identity, path: "src/app.js",
-          summary: "fixture block", detail: "fixture block",
+          category: "correctness", severity: "BLOCKER", repository: registered.identity, path: "src/app.js", line: 1,
+          summary: "fixture block", detail: "fixture block", evidence: "module.exports = () => 2;",
         }],
       }),
     });
