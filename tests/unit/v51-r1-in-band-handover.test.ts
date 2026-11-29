@@ -284,3 +284,42 @@ it("a stopped Buzz-route holder's actionable instructions are kept for the next 
     expect(f.send).toHaveBeenCalledWith(SUCCESSOR_ROOM, expect.stringContaining(live), ["actor:next-holder"]);
   } finally { f.h.cp.close(); }
 });
+
+it("#1440: a legacy SENT instruction is settled by its exact holder's read, and no handover redelivers it", async () => {
+  const f = await dispatched();
+  try {
+    // Delivered before reads settled and still awaiting the run_ack this build no longer has.
+    f.h.cp.db.run("UPDATE outbox SET status = 'SENT', sent_at = ? WHERE message_id = ?", [f.h.clock.nowIso(), f.dispatchId]);
+    // The fence: another session, a replaced incarnation and a generation the session does not hold take nothing.
+    const other = f.h.cp.sessions.create({ provider: "claude", model: "claude-cli" });
+    expect(f.h.cp.sessions.transition(other.sessionId, SessionLifecycle.READY, "another runtime").allowed).toBe(true);
+    expect(f.h.cp.outbox.takeInBandFor(other.sessionId, f.h.cp.sessions.require(other.sessionId).incarnation)).toEqual([]);
+    expect(f.h.cp.outbox.takeInBandFor(f.first.sessionId, "a-replaced-incarnation")).toEqual([]);
+    f.h.cp.db.run("UPDATE outbox SET binding_generation = ? WHERE message_id = ?", [f.generation + 1, f.dispatchId]);
+    expect(f.h.cp.outbox.takeInBandFor(f.first.sessionId, f.first.incarnation)).toEqual([]);
+    f.h.cp.db.run("UPDATE outbox SET binding_generation = ? WHERE message_id = ?", [f.generation, f.dispatchId]);
+    expect(row(f, f.dispatchId)?.status).toBe("SENT");
+    // A read the fence turns away writes nothing at all, not even a refusal.
+    expect(f.h.cp.audit.byKind("OUTBOX_ACKED_IN_BAND")).toEqual([]);
+    expect(f.h.cp.audit.byKind("OUTBOX_ACK_REJECTED")).toEqual([]);
+
+    // A SENT handoff package is not the read's to settle: handoff_ack settles it.
+    const handoff = f.h.cp.outbox.enqueue({ idempotencyKey: "handoff:legacy-sent", roleKey: f.roleKey, bindingGeneration: f.generation,
+      targetSessionId: f.first.sessionId, runId: null, kind: MessageKind.HANDOFF_PACKAGE, payload: { handoffId: "legacy-sent" } });
+    if (!handoff.allowed) throw new Error(handoff.message);
+    f.h.cp.db.run("UPDATE outbox SET status = 'SENT', sent_at = ? WHERE message_id = ?", [f.h.clock.nowIso(), handoff.value.messageId]);
+
+    expect(f.h.cp.outbox.takeInBandFor(f.first.sessionId, f.first.incarnation).map((m) => m.messageId)).toEqual([f.dispatchId]);
+    expect(row(f, f.dispatchId)?.status).toBe("ACKED");
+    expect(row(f, handoff.value.messageId)?.status).toBe("SENT");
+    expect(f.h.cp.audit.byKind("OUTBOX_ACKED_IN_BAND").map((entry) => entry.evidence["messageId"])).toEqual([f.dispatchId]);
+    expect(f.h.cp.audit.byKind("OUTBOX_ACK_REJECTED")).toEqual([]);
+
+    // Settled, it is no instruction a handover carries: the successor is handed and sent nothing.
+    const next = takeOver(f, "actor:successor");
+    await f.h.buzzAdapter.deliverPending();
+    expect(row(f, f.dispatchId)).toMatchObject({ status: "ACKED", target_session_id: f.first.sessionId });
+    expect(f.send).not.toHaveBeenCalled();
+    expect(f.h.cp.outbox.takeInBandFor(next.sessionId, next.incarnation)).toEqual([]);
+  } finally { f.h.cp.close(); }
+});

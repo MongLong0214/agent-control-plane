@@ -27,6 +27,18 @@ const fixture = (outcome: "withheld" | "timeout" = "withheld") => {
   return { h, seeded, session, claim, receipt };
 };
 
+it("#1440: a row held SENT with an unknown outcome is handed over by its exact holder's read, once, and settled", () => {
+  const f = fixture();
+  try {
+    expect(f.h.cp.outbox.get(f.claim.messageId)?.status).toBe("SENT");
+    expect(f.h.cp.outbox.takeInBandFor(f.session.sessionId, "a-replaced-incarnation")).toEqual([]);
+    expect(f.h.cp.outbox.get(f.claim.messageId)?.status).toBe("SENT");
+    expect(f.h.cp.outbox.takeInBandFor(f.session.sessionId, f.session.incarnation).map((m) => m.messageId)).toEqual([f.claim.messageId]);
+    expect(f.h.cp.outbox.get(f.claim.messageId)?.status).toBe("ACKED");
+    expect(f.h.cp.outbox.takeInBandFor(f.session.sessionId, f.session.incarnation)).toEqual([]);
+  } finally { f.h.cp.close(); }
+});
+
 it("FCR-17: generic stale ACK refusal discloses the held unknown outcome", () => {
   const f = fixture();
   try {

@@ -491,6 +491,18 @@ export interface InBandDispatch {
   payload: unknown;
 }
 
+/** What `pendingInBandFor` and `takeInBandFor` show of one row. */
+const inBandDispatchOf = (row: RawOutbox): InBandDispatch => ({
+  messageId: row.message_id,
+  bindingGeneration: row.binding_generation,
+  payloadDigest: row.payload_digest,
+  kind: row.kind as MessageKind,
+  runId: row.run_id,
+  createdAt: row.created_at,
+  expiresAt: row.expires_at,
+  payload: readPayload(row.payload_json),
+});
+
 /**
  * An in-band row in the generic sweep's terms: the kind is in band and the target is an adopted
  * canonical runtime. `claimDeliverable` excludes it, and every in-band read below selects it.
@@ -2362,7 +2374,7 @@ export class Outbox {
       const row = this.db.get<RawOutbox>(`SELECT * FROM outbox WHERE message_id = ?`, [messageId]);
       if (!row) return deny(ReasonCode.NOT_FOUND, "unknown message", { messageId });
       if (row.kind !== MessageKind.HANDOFF_PACKAGE) return deny(ReasonCode.INVALID_ARGUMENT, "message is not a handoff package");
-      return this.#acknowledgeInBandInTx(row, sessionId, sessionIncarnation, true);
+      return this.#acknowledgeInBandInTx(row, sessionId, sessionIncarnation, { handoff: true });
     });
   }
 
@@ -2392,8 +2404,14 @@ export class Outbox {
    * presented — the predicate `pendingInBandFor` lists by, so a session can settle exactly what it
    * can see. A holder-claimed kind, a row that is not in band, and a row that is expired, rejected or
    * already settled are refused. Only `PENDING -> ACKED` is written, as a compare-and-set.
+   *
+   * `from: "SENT"` settles a row already delivered over Buzz (`takeInBandFor`'s legacy read): the
+   * holder fence is the same, the route is not asked, and only `SENT -> ACKED` is written.
    */
-  #acknowledgeInBandInTx(row: RawOutbox, sessionId: string, sessionIncarnation: string | null, handoff = false): Decision<void> {
+  #acknowledgeInBandInTx(
+    row: RawOutbox, sessionId: string, sessionIncarnation: string | null,
+    { handoff = false, from = "PENDING" }: { handoff?: boolean; from?: "PENDING" | "SENT" } = {},
+  ): Decision<void> {
     const messageId = row.message_id;
     const refuse = (reasonCode: ReasonCode, message: string): Decision<void> => {
       this.audit.record({
@@ -2412,7 +2430,7 @@ export class Outbox {
         "this message is settled over its holder's own connection, not through the generic ack",
       );
     }
-    if (!this.#isInBand(row)) {
+    if (from === "PENDING" && !this.#isInBand(row)) {
       return refuse(ReasonCode.INVALID_ARGUMENT, "this message is not delivered in band");
     }
     if (row.kind === MessageKind.HANDOFF_PACKAGE && !handoff) {
@@ -2421,7 +2439,7 @@ export class Outbox {
     if (row.status === "EXPIRED") {
       return refuse(ReasonCode.OUTBOX_EXPIRED, `message is ${outboxDeliveryReadback({ status: row.status, failureClass: row.failure_class ?? null }).status} and cannot be acknowledged`);
     }
-    if (row.status !== "PENDING") {
+    if (row.status !== from) {
       return refuse(ReasonCode.OUTBOX_STALE_GENERATION_REJECTED, `message is ${outboxDeliveryReadback({ status: row.status, failureClass: row.failure_class ?? null }).status} and cannot be acknowledged`);
     }
     const holder =
@@ -2444,11 +2462,11 @@ export class Outbox {
     }
     const now = this.clock.nowIso();
     const changed = this.db.run(
-      `UPDATE outbox SET status = 'ACKED', acked_at = ? WHERE message_id = ? AND status = 'PENDING'`,
-      [now, messageId],
+      `UPDATE outbox SET status = 'ACKED', acked_at = ? WHERE message_id = ? AND status = ?`,
+      [now, messageId, from],
     ).changes;
     if (changed !== 1) {
-      return refuse(ReasonCode.OUTBOX_STALE_GENERATION_REJECTED, "message left PENDING before it could be acknowledged");
+      return refuse(ReasonCode.OUTBOX_STALE_GENERATION_REJECTED, `message left ${from} before it could be acknowledged`);
     }
     this.audit.record({
       kind: "OUTBOX_ACKED_IN_BAND",
@@ -2483,16 +2501,7 @@ export class Outbox {
           ORDER BY o.created_at, o.rowid`,
         [sessionId, sessionIncarnation],
       );
-      return rows.filter(row => this.#resumeReviewAdmitted(row)).map((row) => ({
-        messageId: row.message_id,
-        bindingGeneration: row.binding_generation,
-        payloadDigest: row.payload_digest,
-        kind: row.kind as MessageKind,
-        runId: row.run_id,
-        createdAt: row.created_at,
-        expiresAt: row.expires_at,
-        payload: readPayload(row.payload_json),
-      }));
+      return rows.filter(row => this.#resumeReviewAdmitted(row)).map(inBandDispatchOf);
     });
   }
 
@@ -2502,13 +2511,30 @@ export class Outbox {
    * compare-and-set, `exactHolderTarget` fence and `OUTBOX_ACKED_IN_BAND` audit. The read is the
    * receipt: a lost turn after it is run state's to notice (plan recovery, the watchdog's run
    * progress), not the outbox's. A `HANDOFF_PACKAGE` is returned unsettled, for `handoff_ack`.
+   *
+   * An `IN_BAND_KINDS` row already SENT over Buzz to this exact holder is returned and settled too:
+   * it was delivered, and before `run_ack` was removed it waited for one. Left SENT, every handover
+   * would carry and redeliver it (`handoverInstructionRowSql`).
    */
   takeInBandFor(sessionId: string, sessionIncarnation: string): InBandDispatch[] {
-    return this.db.tx(() => this.pendingInBandFor(sessionId, sessionIncarnation).filter((message) => {
-      if (message.kind === MessageKind.HANDOFF_PACKAGE) return true;
-      const row = this.db.get<RawOutbox>(`SELECT * FROM outbox WHERE message_id = ?`, [message.messageId]);
-      return row !== undefined && this.#acknowledgeInBandInTx(row, sessionId, sessionIncarnation).allowed;
-    }));
+    return this.db.tx(() => {
+      const pending = this.pendingInBandFor(sessionId, sessionIncarnation).filter((message) => {
+        if (message.kind === MessageKind.HANDOFF_PACKAGE) return true;
+        const row = this.db.get<RawOutbox>(`SELECT * FROM outbox WHERE message_id = ?`, [message.messageId]);
+        return row !== undefined && this.#acknowledgeInBandInTx(row, sessionId, sessionIncarnation).allowed;
+      });
+      const sent = this.db.all<RawOutbox>(
+        `SELECT o.* FROM outbox o
+          WHERE o.status = 'SENT'
+            AND o.kind IN (${IN_BAND_KIND_SQL})
+            AND o.target_session_id = ?
+            AND ${exactHolderTarget("o")}
+          ORDER BY o.created_at, o.rowid`,
+        [sessionId, sessionIncarnation],
+      ).filter((row) => this.#resumeReviewAdmitted(row)
+        && this.#acknowledgeInBandInTx(row, sessionId, sessionIncarnation, { from: "SENT" }).allowed);
+      return [...pending, ...sent.map(inBandDispatchOf)];
+    });
   }
 
   /**
