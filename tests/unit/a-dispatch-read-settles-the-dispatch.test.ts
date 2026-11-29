@@ -239,6 +239,44 @@ describe("#1440 — role_dispatch_pending settles what it returns", () => {
   });
 });
 
+describe("#1440 (i) — a DRAIN_REQUEST has no run whose state would re-drive it, so the read of a draining CTO does not settle it", () => {
+  it("a lost response is re-presented by the next read and the in-band re-wake, and only the replacement retires it", async () => {
+    const f = await dispatchedToCanonical();
+    try {
+      const wake = vi.fn(async () => allow(ReasonCode.OK, undefined));
+      f.h.cp.outbox.attachInBandWake(wake);
+      const drain = f.h.cp.outbox.enqueue({
+        idempotencyKey: `drain:${f.projectId}:${f.generation}`, roleKey: f.roleKey, bindingGeneration: f.generation,
+        targetSessionId: f.peer.sessionId, runId: null, kind: MessageKind.DRAIN_REQUEST, payload: { projectId: f.projectId, reason: "replacement" },
+      });
+      if (!drain.allowed) throw new Error(drain.message);
+      const drainId = drain.value.messageId;
+      // As `CtoLifecycle.requestReplacement` leaves it: the session drains, and only its handoff_submit ends that.
+      expect(f.h.cp.sessions.transition(f.peer.sessionId, SessionLifecycle.DRAINING, "replacement requested").allowed).toBe(true);
+
+      // The read that hands it over; its response is lost. The row is still the outbox's to present.
+      expect(listed(await callCto(f.h, f.peer, "role_dispatch_pending")).map((m) => m.messageId)).toContain(drainId);
+      expect(outboxStatus(f.h, drainId)).toBe("PENDING");
+      expect(ackedInBand(f.h)).not.toContain(drainId);
+      expect(listed(await callCto(f.h, f.peer, "role_dispatch_pending")).map((m) => m.messageId)).toEqual([drainId]);
+      wake.mockClear();
+      f.h.clock.advance(IN_BAND_REWAKE_MS);
+      await f.h.cp.outbox.wakeInBandPending();
+      expect(wake).toHaveBeenCalledWith(f.roleKey, expect.arrayContaining([drainId]));
+
+      // The replacement it asked for retires it.
+      const successor = f.h.cp.sessions.create({ provider: "claude", model: "claude-cli", buzzAddress: "successor-room" });
+      expect(f.h.cp.sessions.transition(successor.sessionId, SessionLifecycle.READY, "launched").allowed).toBe(true);
+      f.h.cp.db.run("UPDATE sessions SET buzz_actor_id = ? WHERE session_id = ?", ["actor:successor", successor.sessionId]);
+      expect(f.h.cp.bindings.switchTo({ role: Role.PRIMARY_CTO, projectId: f.projectId, sessionId: successor.sessionId,
+        conversation: "REPLACED", reason: "replacement", takeover: true }).allowed).toBe(true);
+      expect(outboxStatus(f.h, drainId)).toBe("REJECTED");
+    } finally {
+      f.h.cp.close();
+    }
+  });
+});
+
 describe("#1440 (e1) — lost turn, BOOTSTRAP_CTO: plan recovery wakes the owner of a dispatch it read", () => {
   it("no recovery while the dispatch is unread; the read settles it, no PLAN follows, and bootstrap_plan_recovery wakes the session", async () => {
     await withBootstrapRuntime(async (f) => {

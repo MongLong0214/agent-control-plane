@@ -14,7 +14,7 @@ import { ReasonCode } from "../core/reason-codes.ts";
 import type { AuditLog } from "../db/audit.ts";
 import type { Db } from "../db/database.ts";
 import { isTerminal } from "../domain/run-state.ts";
-import { FailureClass as FailureClassCode, type FailureClass, type RunState } from "../domain/types.ts";
+import { FailureClass as FailureClassCode, SessionLifecycle, type FailureClass, type RunState } from "../domain/types.ts";
 import { ownerMessagePointerOf } from "../ingress/buzz-message.ts";
 import { IngressGuard } from "../ingress/ingress-guard.ts";
 import {
@@ -348,7 +348,8 @@ export const handOverEligibleSql = (alias: string): string =>
  * Every outward kind that can be addressed to a PRIMARY_CTO's bound session is here, so no message
  * to a canonical CTO depends on that send: `RUN_DISPATCH` (run engine, owner-decision resume),
  * `REVISION_REQUEST` (candidate pipeline, candidate invalidation), `ESCALATION_REPLY` (the CEO's
- * resolution), and `DRAIN_REQUEST` (replacement). All are settled by that read. A `HANDOFF_PACKAGE`
+ * resolution), and `DRAIN_REQUEST` (replacement). All are settled by that read except a drain
+ * request to a draining session, which stays until the replacement supersedes it. A `HANDOFF_PACKAGE`
  * is also in band when addressed to its role's current holder (bootstrap); a switchover's unbound
  * recipient keeps its Buzz route. It is listed by the read and settled only by `handoff_ack`. Left
  * out: `CEO_NOTIFICATION`, addressed to the CEO. Disjoint from `HOLDER_CLAIMED_KINDS`, which never
@@ -2512,14 +2513,24 @@ export class Outbox {
    * receipt: a lost turn after it is run state's to notice (plan recovery, the watchdog's run
    * progress), not the outbox's. A `HANDOFF_PACKAGE` is returned unsettled, for `handoff_ack`.
    *
+   * A `DRAIN_REQUEST` is returned unsettled while the reader is DRAINING: no run's state re-drives it,
+   * and only the outgoing CTO's `handoff_submit` ends the drain, so a lost response would leave the
+   * project draining with its dispatches deferred. It stays PENDING, is re-woken
+   * (`wakeInBandPending`), and the replacement supersedes it (`instructionHandoverOf`). A drain
+   * request to a session that is not draining asks nothing any more and is settled.
+   *
    * An `IN_BAND_KINDS` row already SENT over Buzz to this exact holder is returned and settled too:
    * it was delivered, and before `run_ack` was removed it waited for one. Left SENT, every handover
    * would carry and redeliver it (`handoverInstructionRowSql`).
    */
   takeInBandFor(sessionId: string, sessionIncarnation: string): InBandDispatch[] {
     return this.db.tx(() => {
+      const draining = this.db.get<{ lifecycle: string }>(
+        `SELECT lifecycle FROM sessions WHERE session_id = ?`, [sessionId])?.lifecycle === SessionLifecycle.DRAINING;
+      const settles = (kind: string): boolean =>
+        kind !== MessageKind.HANDOFF_PACKAGE && !(draining && kind === MessageKind.DRAIN_REQUEST);
       const pending = this.pendingInBandFor(sessionId, sessionIncarnation).filter((message) => {
-        if (message.kind === MessageKind.HANDOFF_PACKAGE) return true;
+        if (!settles(message.kind)) return true;
         const row = this.db.get<RawOutbox>(`SELECT * FROM outbox WHERE message_id = ?`, [message.messageId]);
         return row !== undefined && this.#acknowledgeInBandInTx(row, sessionId, sessionIncarnation).allowed;
       });
@@ -2531,7 +2542,7 @@ export class Outbox {
             AND ${exactHolderTarget("o")}
           ORDER BY o.created_at, o.rowid`,
         [sessionId, sessionIncarnation],
-      ).filter((row) => this.#resumeReviewAdmitted(row)
+      ).filter((row) => settles(row.kind) && this.#resumeReviewAdmitted(row)
         && this.#acknowledgeInBandInTx(row, sessionId, sessionIncarnation, { from: "SENT" }).allowed);
       return [...pending, ...sent.map(inBandDispatchOf)];
     });
