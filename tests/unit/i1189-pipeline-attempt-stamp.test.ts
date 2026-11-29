@@ -96,10 +96,10 @@ describe("#1189 the pipeline's attempt stamp", () => {
     expect(new Set([attempt1, attempt2, attempt3, attempt4]).size).toBe(4);
 
     const audit = h.cp.audit.forRun(runId);
-    // Every freeze names the attempt that froze it, and carries nothing else new.
+    // Every freeze names the attempt that froze it, and carries nothing else new but the lane it classified (#1453).
     const freezes = audit.filter((row) => row.kind === "CANDIDATE_FROZEN");
     expect(freezes.map((row) => row.evidence["attemptId"])).toEqual([attempt1, attempt2, attempt3, attempt4]);
-    for (const row of freezes) expect(Object.keys(row.evidence).sort()).toEqual(["attemptId", "candidateSnapshotDigest", "repositories"]);
+    for (const row of freezes) expect(Object.keys(row.evidence).sort()).toEqual(["attemptId", "blastRadiusLane", "candidateSnapshotDigest", "repositories"]);
     // The unavailable review names attempt 3, beside the fields it always had.
     const unavailable = audit.filter((row) => row.kind === "BLIND_REVIEW_UNAVAILABLE");
     expect(unavailable).toHaveLength(1);
@@ -135,6 +135,6 @@ describe("#1189 the pipeline's attempt stamp", () => {
     expect((await h.cp.pipeline.freeze(created.value.runId)).allowed).toBe(true);
     const frozen = h.cp.audit.forRun(created.value.runId).filter((row) => row.kind === "CANDIDATE_FROZEN");
     expect(frozen).toHaveLength(1);
-    expect(Object.keys(frozen[0]!.evidence).sort()).toEqual(["candidateSnapshotDigest", "repositories"]);
+    expect(Object.keys(frozen[0]!.evidence).sort()).toEqual(["blastRadiusLane", "candidateSnapshotDigest", "repositories"]);
   });
 });
