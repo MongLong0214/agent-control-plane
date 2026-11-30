@@ -5,7 +5,7 @@ import { type Decision, allow, deny } from "../core/errors.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
 import { Role, SessionLifecycle, roleKeyFor, type RoleBinding } from "../domain/types.ts";
 import { isContinuityRevocationReason } from "../continuity/continuity-kernel.ts";
-import { probeSessionLiveness } from "../daemon/dead-binding-recovery.ts";
+import { DEAD_CANONICAL_BINDING_RECOVERY_REASON_PREFIX, probeSessionLiveness } from "../daemon/dead-binding-recovery.ts";
 import { runHermesTargetBind, type HermesTargetBindResponse } from "../runtime/hermes-target-bind.ts";
 import {
   headAdvanceTransaction,
@@ -16,6 +16,15 @@ import {
 } from "../session/hermes-target-head.ts";
 
 /** Supplied only by the daemon's authenticated, read-only canonical Gateway endpoint adapter. */
+/**
+ * A revocation ACP wrote only because the runtime died (continuity, or the dead-canonical-binding
+ * sweep) is not a decision to stop the CEO, so the live incumbent may be adopted again. Anything
+ * else (operator revoke, handoff, rotation) is a decision and stays non-adoptable.
+ */
+export const isRuntimeLossRevocationReason = (reason: string | null): boolean =>
+  reason !== null && (isContinuityRevocationReason(reason) ||
+    reason.startsWith(DEAD_CANONICAL_BINDING_RECOVERY_REASON_PREFIX));
+
 export interface GatewayIncumbentProof {
   /** The live head; inside the lineage it may differ from the head the target was born with. */
   session_id: string;
@@ -69,7 +78,7 @@ export const createHermesIncumbentAdoption = (cp: ControlPlane, options: {
       if (row.binding_generation !== automatic.generation) return false;
       if (row.status !== "REVOKED") return false;
       if (row.revoked_reason !== automatic.revokedReason) return false;
-      return isContinuityRevocationReason(row.revoked_reason);
+      return isRuntimeLossRevocationReason(row.revoked_reason);
     };
     let proof: GatewayIncumbentProof | null;
     try { proof = await options.gatewayOrigin(); } catch { return refuse(); }

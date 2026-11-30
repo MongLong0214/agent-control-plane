@@ -213,6 +213,12 @@ describe("Hermes CEO auto-adoption — only a revocation continuity wrote", () =
     expect(s.h.cp.bindings.active("CEO")?.bindingGeneration).toBe(s.revokedGeneration + 1);
   });
 
+  it("adopts again after a liveness-only revocation by the dead-binding sweep (2026-11-30 incident)", async () => {
+    const s = scene({ revokeReason: "dead canonical binding recovery: session ses_x process 123 is gone" });
+    expect(await s.auto().tick("periodic")).toMatchObject({ attempted: true, decision: { allowed: true } });
+    expect(s.h.cp.bindings.active("CEO")?.bindingGeneration).toBe(s.revokedGeneration + 1);
+  });
+
   it("does not attempt after an operator's or owner's revocation, and the operator can still adopt", async () => {
     for (const reason of ["operator stopped the CEO", "owner release"]) {
       const s = scene({ revokeReason: reason });

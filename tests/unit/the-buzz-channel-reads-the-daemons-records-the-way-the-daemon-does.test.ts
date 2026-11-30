@@ -67,6 +67,21 @@ describe("the CEO's key is resolved by the daemon's own rule", () => {
     expect(relay.classify(mention)).toMatchObject({ deliver: true, role: "ceo", room: ROOM });
   });
 
+  it("keeps naming the CEO while its binding is revoked for liveness, delivers its event, and refuses a never-CEO key", () => {
+    const { core } = liveShaped();
+    expect(core.bindings.revoke(roleKeyFor(Role.CEO), "dead canonical binding recovery: session s process 1 is gone").allowed).toBe(true);
+    expect(core.bindings.active(roleKeyFor(Role.CEO))).toBeNull();
+    const relay = new BuzzChannelRelay({
+      relayUrl: "wss://relay.example.test", projectId: "prj_logic", secretKey: cto, rooms: [ROOM],
+      ceoPubkeys: () => ceoPubkeysFromDb(core.db), ownerPubkeys: [], onNotification: async () => undefined,
+    });
+    const tags = [["h", ROOM], ["e", "ab".repeat(32), "", "root"], ["e", "cd".repeat(32), "", "reply"], ["p", ctoPub]];
+    expect(relay.classify(finalizeEvent({ kind: 9, created_at: 1_794_994_481, tags, content: "x" }, ceo)))
+      .toMatchObject({ deliver: true, role: "ceo" });
+    expect(relay.classify(finalizeEvent({ kind: 9, created_at: 1_794_994_481, tags, content: "x" }, generateSecretKey())))
+      .toEqual({ deliver: false, reason: "unbound-actor" });
+  });
+
   it("prefers the live session's own identity when it has one, and hears nobody when no CEO is bound", () => {
     const core = makeCore();
     expect(ceoPubkeysFromDb(core.db)).toEqual([]);

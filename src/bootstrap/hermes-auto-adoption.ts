@@ -2,9 +2,8 @@ import type { ControlPlane } from "../app/control-plane.ts";
 import { type Decision, deny } from "../core/errors.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
 import { Role, roleKeyFor } from "../domain/types.ts";
-import { isContinuityRevocationReason } from "../continuity/continuity-kernel.ts";
 import { probeSessionLiveness, type SessionLiveness } from "../daemon/dead-binding-recovery.ts";
-import type { AutomaticAdoptionIncumbent } from "./hermes-incumbent-adoption.ts";
+import { isRuntimeLossRevocationReason, type AutomaticAdoptionIncumbent } from "./hermes-incumbent-adoption.ts";
 
 /**
  * The daemon re-adopts a restarted Hermes Gateway as the CEO by itself (2026-10-03).
@@ -96,7 +95,7 @@ export const createHermesAutoAdoption = (cp: ControlPlane, options: HermesAutoAd
     );
     if (latest === undefined) return "NO_REVOKED_CEO";
     if (latest.status !== "REVOKED") return "NO_REVOKED_CEO";
-    if (latest.revoked_reason === null || !isContinuityRevocationReason(latest.revoked_reason)) return "REVOKED_BY_DECISION";
+    if (latest.revoked_reason === null || !isRuntimeLossRevocationReason(latest.revoked_reason)) return "REVOKED_BY_DECISION";
     const incumbent = cp.sessions.get(latest.session_id);
     if (incumbent === null) return "INCUMBENT_NOT_DEAD";
     if (incumbent.incarnation !== latest.session_incarnation) return "INCUMBENT_NOT_DEAD";

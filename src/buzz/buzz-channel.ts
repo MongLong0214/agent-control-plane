@@ -786,6 +786,10 @@ export class BuzzChannelRelay {
     if (event === null || !validateEvent(event) || !verifyEvent(event)) return;
     if (event.pubkey === this.pubkey) this.#ownReply(event);
     const verdict = this.classify(event);
+    // A refusal an operator can see: this room's event from a key that is neither owner nor the CEO is otherwise silent.
+    if (!verdict.deliver && verdict.reason === "unbound-actor") {
+      this.#o.onDiagnostic?.(`refused event ${event.id} in this room from ${event.pubkey}: not the owner or the CEO's recorded Buzz identity (unbound-actor)`);
+    }
     if (verdict.deliver && !(await this.#emit(event, verdict, true))) return;
     // A handled event, delivered or not, is behind the cursor; one whose notification failed is not.
     const claimed = Math.min(event.created_at, this.#sched.nowSeconds());

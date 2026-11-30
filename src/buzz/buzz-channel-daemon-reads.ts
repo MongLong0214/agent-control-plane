@@ -166,12 +166,14 @@ export const answeredSinceReader = (stateDir: string, projectId: string, open?: 
  * whose current session was never bound to an identity, while the daemon admitted that CEO's mail by the fallback.
  */
 export const ceoPubkeysFromDb = (db: DaemonReads): readonly string[] => {
+  // Identity is not liveness: the CEO's Buzz key is the one its newest identified CEO assignment's session carries
+  // (`resolveCeoBuzzIdentity`'s own fallback), so a binding revoked because the runtime died does not unname the CEO.
+  // With no active binding the session id is empty and only that record answers; delivery to a CTO needs nothing live.
   const ceo = db.get<{ session_id: string }>(
     "SELECT session_id FROM assignments WHERE role_key = ? AND status = 'ACTIVE' ORDER BY binding_generation DESC LIMIT 1",
     [roleKeyFor(Role.CEO)],
   );
-  if (!ceo) return [];
-  const identity = resolveCeoBuzzIdentity(db, ceo.session_id);
+  const identity = resolveCeoBuzzIdentity(db, ceo?.session_id ?? "");
   return identity !== null && /^[0-9a-f]{64}$/u.test(identity) ? [identity] : [];
 };
 
