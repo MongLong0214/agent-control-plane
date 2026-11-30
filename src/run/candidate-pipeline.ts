@@ -231,9 +231,9 @@ export const UNJUDGED_REVIEW_NEXT_STEPS = {
   RESUBMIT:
     "Next step: once the result_submit of the attempt this notice names (attemptId) has answered, call result_submit again with a new idempotencyKey; that freezes the candidate afresh and runs a fresh review. Resubmit only while unjudgedAttempts is below unjudgedAttemptLimit.",
   ESCALATE:
-    "Next step: this unchanged candidate has had unjudgedAttemptLimit unjudged reviews in a row, so ACP refuses another result_submit of it; do not resubmit it. Open a CEO escalation for this run with escalation_open, then acknowledge this notice.",
+    "Next step: this unchanged candidate has had unjudgedAttemptLimit unjudged reviews in a row, so ACP refuses another result_submit of it; do not resubmit it. Open a CEO escalation for this run with escalation_open.",
   DETERMINISTIC:
-    "Next step: this refusal is deterministic and is not counted as an unjudged attempt, so resubmitting the same candidate with the same attached review evidence changes nothing. Ask for a smaller review evidence bundle (the CTO stages it with review_evidence_stage, the CEO attaches it with review_evidence_attach and replacesSha256) and then call result_submit again with a new idempotencyKey; or open a CEO escalation for this run with escalation_open. Then acknowledge this notice.",
+    "Next step: this refusal is deterministic and is not counted as an unjudged attempt, so resubmitting the same candidate with the same attached review evidence changes nothing. Ask for a smaller review evidence bundle (the CTO stages it with review_evidence_stage, the CEO attaches it with review_evidence_attach and replacesSha256) and then call result_submit again with a new idempotencyKey; or open a CEO escalation for this run with escalation_open.",
 } as const;
 
 /** F1 — the refusal of a result_submit for a candidate already unjudged `UNJUDGED_REVIEW_LIMIT` times in a row. */
@@ -276,7 +276,7 @@ export const STALE_ATTEMPT_NOT_APPLIED =
 /** #1344 C1 — the owner CTO's notice that ACP released an attempt of its run (`noticeAttemptReleased`). */
 export const ATTEMPT_RELEASED_NOTICE = "attempt released, outcome not applied; submit a fresh result";
 const ATTEMPT_RELEASED_RECOVERY =
-  "Change no PLAN, task or code. Submit that run's result once with mcp__acp-cto__result_submit and a new idempotencyKey, then acknowledge this message with mcp__acp-cto__run_ack.";
+  "Change no PLAN, task or code. Submit that run's result once with mcp__acp-cto__result_submit and a new idempotencyKey.";
 
 /**
  * #1344 B — the audit row that binds a result_submit's idempotency key (as a digest) and MCP request fingerprint to the
