@@ -4,7 +4,8 @@ import { join } from "node:path";
 import { Role, roleKeyFor } from "../domain/types.ts";
 import { buzzMessageEventId, ownerMessagePointerOf } from "../ingress/buzz-message.ts";
 import { resolveCeoBuzzIdentity } from "../session/ceo-buzz-identity.ts";
-import type { QueuedBuzzMessage, SignedEvent } from "./buzz-channel.ts";
+import { MessageKind } from "../outbox/envelope.ts";
+import type { PendingInBandRow, QueuedBuzzMessage, SignedEvent } from "./buzz-channel.ts";
 
 /**
  * What a CTO's channel reads from the daemon's own database, read the way the daemon reads it. The channel server holds
@@ -96,6 +97,39 @@ export const ceoPubkeyResolver = (
 /** The queue's pending messages for this project's CTO, read with the database opened for that one read. */
 export const backlogReader = (stateDir: string, projectId: string, open?: DaemonDbOpener): (() => QueuedBuzzMessage[]) =>
   () => readDaemonDb(stateDir, (db) => queuedBuzzBacklog(db, projectId), open) ?? [];
+
+/**
+ * The kinds the daemon hands a CTO in band, read with `role_dispatch_pending` and never sent as Buzz messages: this is
+ * `IN_BAND_KINDS` of the outbox, spelled here so the channel does not load the outbox. A test holds the two equal.
+ */
+export const IN_BAND_WAKE_KINDS: readonly MessageKind[] = [
+  MessageKind.RUN_DISPATCH,
+  MessageKind.REVISION_REQUEST,
+  MessageKind.ESCALATION_REPLY,
+  MessageKind.RESUME_REVIEW,
+  MessageKind.DRAIN_REQUEST,
+];
+
+/** The in-band instructions PENDING for this project's CTO, read with the database opened for that one read. */
+export const inBandPendingReader = (stateDir: string, projectId: string, open?: DaemonDbOpener): (() => PendingInBandRow[]) =>
+  () => readDaemonDb(stateDir, (db) => pendingInBandRows(db, projectId), open) ?? [];
+
+/**
+ * What the CTO would be handed in band at its current binding: the PENDING in-band rows of the role's active generation,
+ * oldest first. It only says that something is waiting; what `role_dispatch_pending` serves (a superseded or ended run's
+ * row is not) is decided there, so a row about to be superseded may be announced and then found to hold nothing.
+ */
+export const pendingInBandRows = (db: DaemonReads, projectId: string): PendingInBandRow[] => {
+  const roleKey = roleKeyFor(Role.PRIMARY_CTO, { projectId });
+  const kinds = IN_BAND_WAKE_KINDS.map((kind) => `'${kind}'`).join(", ");
+  return db.all<{ message_id: string; kind: string }>(
+    `SELECT o.message_id, o.kind FROM outbox o
+      WHERE o.role_key = ? AND o.kind IN (${kinds}) AND o.status = 'PENDING'
+        AND o.binding_generation = (SELECT binding_generation FROM assignments WHERE role_key = ? AND status = 'ACTIVE' ORDER BY binding_generation DESC LIMIT 1)
+      ORDER BY o.created_at, o.rowid`,
+    [roleKey, roleKey],
+  ).map((row) => ({ messageId: row.message_id, kind: row.kind }));
+};
 
 /**
  * When the oldest Buzz message still queued for this project's CTO (PENDING, or SENT and never completed) was admitted, in
