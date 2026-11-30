@@ -2418,7 +2418,7 @@ export class RunEngine {
    * it. Continuity pauses only a dead CTO's ACTIVE runs before it revokes the generation for the lost
    * runtime, so a run BLOCKED for anything else (a CEO decision) keeps that pin with no continuity hold,
    * and the conversation's next self-claim, finding no ACTIVE predecessor, takes nothing over. Resolved
-   * later, the run is ACTIVE under a revoked owner and its successor's run_ack is RUN_OWNER_REVOKED.
+   * later, the run is ACTIVE under a revoked owner and its successor's run tools are RUN_OWNER_REVOKED.
    *
    * Every run of `successor`'s role in a live state (`LIVE_RUN_STATES`) and under no continuity hold
    * (`releaseContinuityHold` hands those over, and would read a repoint here as movement under the hold)

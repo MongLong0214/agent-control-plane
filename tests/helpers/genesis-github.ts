@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { expect } from "vitest";
 import { bytesDigest, type GenesisBundle } from "../../src/bootstrap/genesis-bundle.ts";
 import { currentBootstrapPlan, planForSubmission } from "../../src/bootstrap/bootstrap-plan.ts";
-import type { GenesisPull } from "../../src/bootstrap/github-write-port.ts";
+import type { GenesisPull, ObservedRepository, RepositoryByIdPort, RepositoryIdentity } from "../../src/bootstrap/github-write-port.ts";
 import { manifestDigest, projectManifestSchema } from "../../src/contracts/manifest.ts";
 import { digestOf } from "../../src/core/digest.ts";
 import { git } from "../../src/git/git.ts";
@@ -13,7 +13,7 @@ import {
   mergeBootstrapGenesis,
   observeApprovedWorkflowChecks,
 } from "../../src/github/github-kernel.ts";
-import { FakeGitHub, type Target } from "./fake-github-write-port.ts";
+import { type FakeRepository, FakeGitHub, type Target } from "./fake-github-write-port.ts";
 import { tempDir } from "./fixtures.ts";
 import { fixtureManifest } from "./harness.ts";
 
@@ -87,6 +87,16 @@ export class GenesisGitHub extends FakeGitHub {
   events: string[] = [];
   marker = "";
   fault: GenesisFault | null = null;
+  /** The branch GitHub's initialization makes, and whether its head is given a parent (not GitHub's own commit). */
+  autoInitBranch = "main";
+  autoInitParent = false;
+  /** Every repository this double's create made, found by its ids whatever name points at it later. */
+  readonly created: FakeRepository[] = [];
+  /** GitHub's answer to the create names the node id and no numeric id; later reads still carry it. */
+  createAnswerWithoutId = false;
+  private readonly numericIds = new Map<FakeRepository, number>();
+  /** Repository and `main` reads, the create, the ID-bound reads and writes, and protections, in order, with the identities they carried. */
+  trace: string[] = [];
   private readonly suites = new Map<number, { head: string; path: string }>();
   private readbackArmed = false;
   private nextId = 1;
@@ -101,17 +111,23 @@ export class GenesisGitHub extends FakeGitHub {
   override async createRepository(target: Target, visibility: string, description?: string, autoInit?: boolean) {
     expect(autoInit).toBe(true);
     this.events.push("create-repository");
+    this.trace.push(`create:${visibility}`);
     this.creates++;
     await super.createRepository(target, visibility, description);
     const repo = this.repository(target.owner, target.name)!;
+    this.created.push(repo);
     const seed = tempDir("github-autoinit-");
-    await git(seed, ["init", "-b", "main"]);
-    writeFileSync(join(seed, "README.md"), "# GitHub initialization\n");
-    await git(seed, ["add", "README.md"]);
-    await git(seed, ["-c", "user.name=GitHub", "-c", "user.email=github@local", "commit", "-m", "Initial commit"]);
-    await git(seed, ["push", repo.bare, "HEAD:refs/heads/main"]);
-    repo.defaultBranch = "main";
-    const shaped = (await this.observeRepository(target))!;
+    await git(seed, ["init", "-b", this.autoInitBranch]);
+    const commit = async (message: string) => {
+      writeFileSync(join(seed, "README.md"), `# ${message}\n`);
+      await git(seed, ["add", "README.md"]);
+      await git(seed, ["-c", "user.name=GitHub", "-c", "user.email=github@local", "commit", "-m", message]);
+    };
+    await commit("Initial commit");
+    if (this.autoInitParent) await commit("A commit on top of the initialization");
+    await git(seed, ["push", repo.bare, `HEAD:refs/heads/${this.autoInitBranch}`]);
+    repo.defaultBranch = this.autoInitBranch;
+    const shaped = { ...(await super.observeRepository(target))!, ...(this.createAnswerWithoutId ? {} : { id: this.numericId(repo) }) };
     this.lose("create-repository");
     // The create is answered; the read of its initialized head that follows is what fails.
     if (this.fault === "create-repository-readback") {
@@ -121,16 +137,54 @@ export class GenesisGitHub extends FakeGitHub {
     return shaped;
   }
 
+  override async observeRepository(target: Target) {
+    const observed = await super.observeRepository(target);
+    this.trace.push(observed === null ? "repository:absent" : `repository:${observed.nodeId}:${observed.visibility}`);
+    const repo = this.repository(target.owner, target.name);
+    return observed === null || repo === undefined ? observed : { ...observed, id: this.numericId(repo) };
+  }
+
   override async observeBranch(target: Target, branch: string) {
     if (this.readbackArmed && branch === "main") {
       this.readbackArmed = false;
       throw new Error("HTTP 502 on the initialized-head read");
     }
-    return super.observeBranch(target, branch);
+    const observed = await super.observeBranch(target, branch);
+    if (branch === "main") this.trace.push(`branch:main:${observed?.headSha ?? "absent"}`);
+    return observed;
+  }
+
+  /** A repository read by its ids alone, whatever name now points where. Set to `undefined` for a port that reads nothing by id. */
+  repositoryById: RepositoryByIdPort | undefined = {
+    observe: async (repository) => {
+      const repo = this.byId(repository);
+      this.trace.push(repo === undefined ? `id-read:${repository.nodeId}:absent` : `id-read:${repo.nodeId}:${repo.defaultBranch ?? "none"}`);
+      return repo === undefined ? null : this.shapeOf(repo);
+    },
+  };
+
+  /** GitHub's numeric id of a repository this double holds, minted on first sight. */
+  numericId(repo: FakeRepository): number {
+    let id = this.numericIds.get(repo);
+    if (id === undefined) {
+      id = 1_477_175_000 + this.numericIds.size + 1;
+      this.numericIds.set(repo, id);
+    }
+    return id;
+  }
+
+  /** The repository this double created with both ids, whatever name points at it now. */
+  private byId(repository: RepositoryIdentity): FakeRepository | undefined {
+    return this.created.find((candidate) => candidate.nodeId === repository.nodeId && this.numericId(candidate) === repository.id);
+  }
+
+  private shapeOf(repo: FakeRepository): ObservedRepository {
+    return { nodeId: repo.nodeId, id: this.numericId(repo), fullName: `${repo.owner}/${repo.name}`, visibility: repo.visibility, description: repo.description, defaultBranch: repo.defaultBranch };
   }
 
   override async protectBranch(target: Target, branch: string, desired: Parameters<FakeGitHub["protectBranch"]>[2]) {
     this.events.push("protect-" + branch);
+    this.trace.push("protect:" + branch);
     await super.protectBranch(target, branch, desired);
     this.lose(branch === "main" ? "protect-main" : "protect-dev");
   }

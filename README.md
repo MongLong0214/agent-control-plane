@@ -147,7 +147,7 @@ In another shell, with `ACP_OPERATOR_TOKEN` exported, use `agentctl`. Its common
 The daemon serves two MCP servers on owner-only Unix sockets in its state directory:
 
 - the CEO server on `hermes.mcp.sock`: `run_create`, `run_dispatch`, `run_get`, `run_cancel`, `ceo_decision_submit`, `escalation_resolve`, `owner_decision_submit`, `doctor_run`, and others;
-- the CTO server on `cto.mcp.sock`: `session_attest`, `contract_get`, `plan_submit`, `resource_claim`, `task_worker_provision`, `task_worker_run`, `task_receipt_submit`, `result_submit`, `escalation_open`, `handoff_submit`, `handoff_ack`, `run_ack`, `role_dispatch_pending`, `role_dispatch_ack`, `capacity_get`, `doctor_run`, and others.
+- the CTO server on `cto.mcp.sock`: `session_attest`, `contract_get`, `plan_submit`, `resource_claim`, `task_worker_provision`, `task_worker_run`, `task_receipt_submit`, `result_submit`, `escalation_open`, `handoff_submit`, `handoff_ack`, `role_dispatch_pending`, `capacity_get`, `doctor_run`, and others.
 
 ## Configuration and state
 

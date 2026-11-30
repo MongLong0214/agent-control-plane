@@ -401,7 +401,7 @@ describe("separation: an accepted PLAN is not an approval and writes nothing to 
 });
 
 describe("the prompt: the RUN_DISPATCH planning directive, and the recovery wake's own line", () => {
-  it("every work prompt keeps its instructions and the ack rule, and adds a generic directive with its bound; only a recovery wake's prompt carries the recovery line", async () => {
+  it("every work prompt keeps its instructions, names no ack tool, and adds a generic directive with its bound; only a recovery wake's prompt carries the recovery line", async () => {
     await withBootstrapRuntime(async (f) => {
       const first = await stalled(f, "ignore");
       const second = await stalled(f, "ignore");
@@ -412,7 +412,8 @@ describe("the prompt: the RUN_DISPATCH planning directive, and the recovery wake
       const lines = (prompt: string) => prompt.split("\n");
       for (const prompt of prompts) {
         expect(prompt).toContain("Call mcp__acp-cto__role_dispatch_pending to read the messages addressed to you.");
-        expect(prompt).toContain("acknowledge each one with mcp__acp-cto__run_ack (or mcp__acp-cto__role_dispatch_ack when it names no run).");
+        expect(prompt).toContain("Act on each message as its kind requires, using the acp-cto tools.");
+        expect(prompt).not.toMatch(/run_ack|role_dispatch_ack/);
         expect(prompt).toContain("A HANDOFF_PACKAGE is accepted with mcp__acp-cto__handoff_ack");
         expect(prompt).toContain("When nothing addressed to you remains, reply with a one-line summary of what you did.");
         expect(prompt).toContain(`at most ${PLAN_SUBMISSIONS_PER_TURN} plan_submit calls for that run in this turn`);

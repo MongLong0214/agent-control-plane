@@ -8,7 +8,7 @@ import { CHILD_BUDGET_MS } from "../helpers/bounded-sync-child.ts";
 // Every CTO launch shell starts with one `unset` line. The operator credential reaches agentctl through either
 // ACP_OPERATOR_TOKEN or ACP_OPERATOR_TOKEN_FILE, so a CTO session must inherit neither. Each launcher's own line is run
 // here in a real shell, and the environment it hands to what it execs is read back.
-const LAUNCHERS = ["src/cli/cto-command.ts", "scripts/rotate-canonical-cto.mjs", "scripts/host-project-provisioner.mjs"];
+const LAUNCHERS = ["src/cli/cto-command.ts", "scripts/host-project-provisioner.mjs"];
 
 describe("CTO launch shells unset the operator credential in both its forms", () => {
   it.each(LAUNCHERS)("%s: the child environment carries neither ACP_OPERATOR_TOKEN nor ACP_OPERATOR_TOKEN_FILE", (path) => {

@@ -1769,6 +1769,27 @@ describe("one CTO per project, through the shared check (#1463)", () => {
     });
   }
 
+  /** #1445: no ACTIVE binding; the conversation's newest binding (revoked for capacity before #1445) names `startedAt`. */
+  const revokedForCapacity = (startedAt: string): World => {
+    const { w } = canonical([LOCAL_CLAUDE, "--resume", CONVERSATION, "--permission-mode", "bypassPermissions"], false);
+    w.record.lastSession = { pid: CLAUDE, startedAt, workdir: w.record.repositories[0]!.checkoutPath };
+    return w;
+  };
+
+  it("#1445: an unbound canonical CTO whose newest binding's claude still runs is stopped by that recorded pid and resumed", async () => {
+    const w = revokedForCapacity(`start-${CLAUDE}`);
+    expect(await runCtoCommand(["relaunch", P, "--apply"], w.ports)).toBe(0);
+    expect(w.changes).toContain(`SIGTERM ${CLAUDE}`);
+    expect(launched(w)).toHaveLength(1);
+  });
+
+  it("#1445: that recorded pid alive with another start is never stopped, and nothing launches", async () => {
+    const w = revokedForCapacity("start-of-another-process");
+    expect(await runCtoCommand(["relaunch", P, "--apply"], w.ports)).toBe(1);
+    expect(w.changes.filter((c) => c.startsWith("SIGTERM"))).toEqual([]);
+    expect(launched(w)).toEqual([]);
+  });
+
   it("P1 1096: a process reader that cannot spawn ps stops the relaunch before anything is stopped or launched", async () => {
     const { w } = canonical([LOCAL_CLAUDE, "--resume", CONVERSATION], true);
     w.psFails = true;

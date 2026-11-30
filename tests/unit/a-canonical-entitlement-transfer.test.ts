@@ -184,7 +184,7 @@ describe("cto_entitlement_transfer moves a project's canonical CTO to another ru
     expect(w.harness.cp.bindings.active(w.roleKey)?.sessionId).toBe(claimed.value.sessionId);
     expect(w.db.get(`SELECT status FROM assignments WHERE role_key = ? AND binding_generation = 1`, [w.roleKey])).toEqual({ status: "REVOKED" });
     expect(w.harness.cp.sessions.require(w.oldSessionId).lifecycle).toBe(SessionLifecycle.STOPPED);
-    // The unfinished run and its claim follow, and run_ack's owner fence admits the new generation only.
+    // The unfinished run and its claim follow, and the run tools' owner fence admits the new generation only.
     expect(w.owner()).toEqual({ owner_session_id: claimed.value.sessionId, owner_binding_generation: 2 });
     expect(w.db.all(`SELECT owner_session_id, owner_binding_generation FROM resource_claims WHERE run_id = ?`, [w.runId]))
       .toEqual([{ owner_session_id: claimed.value.sessionId, owner_binding_generation: 2 }]);
