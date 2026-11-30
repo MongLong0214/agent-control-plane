@@ -580,17 +580,6 @@ export const ReasonCode = {
    * hide every occurrence of the second inside the first.
    */
   INGRESS_TURN_OUTCOME_UNKNOWN: "INGRESS_TURN_OUTCOME_UNKNOWN",
-  /**
-   * A fresh message (its own nonce, its own turn id) arrived for a conversation that already has
-   * a claimed turn nobody has recorded an outcome for.
-   *
-   * Distinct from `INGRESS_TURN_OUTCOME_UNKNOWN`: that code is about *this same message* coming
-   * back. This one is about a different message — a resend in the owner's own words, or an
-   * unrelated new one — landing while the conversation's previous turn is still open. The turn id
-   * cannot tell those apart (#641); this code is what a resend gets instead of a second, silently
-   * duplicated CEO turn. The message is parked, not dropped: `/again` claims it anyway.
-   */
-  INGRESS_TURN_UNRESOLVED_CONVERSATION: "INGRESS_TURN_UNRESOLVED_CONVERSATION",
   UNTRUSTED_CONTENT_IS_DATA: "UNTRUSTED_CONTENT_IS_DATA",
   /**
    * Recovery for MCP_REPLAY_UNVERIFIABLE and MCP_MUTATION_OUTCOME_UNKNOWN:
@@ -1041,45 +1030,6 @@ export const ReasonCode = {
    * turn: it stays `IN_DOUBT`.
    */
   CONVERSATION_TURN_RECEIPT_LOOKUP_FAILED: "CONVERSATION_TURN_RECEIPT_LOOKUP_FAILED",
-  // --- disposable acceptance realm ------------------------------------------
-  /**
-   * A path the acceptance realm would use resolves inside production, or outside its own state
-   * directory.
-   *
-   * Both are the same failure seen from two sides: the first means the realm is production, the
-   * second means cleanup could not account for what the realm created.
-   */
-  ACCEPTANCE_REALM_NOT_ISOLATED: "ACCEPTANCE_REALM_NOT_ISOLATED",
-  /** The probe would address the canonical root, which is the one thing the realm exists to avoid. */
-  ACCEPTANCE_PROBE_TARGET_IS_CANONICAL: "ACCEPTANCE_PROBE_TARGET_IS_CANONICAL",
-  /** Production is not the set of facts it was before the run. */
-  ACCEPTANCE_PRODUCTION_CHANGED: "ACCEPTANCE_PRODUCTION_CHANGED",
-  /** The realm left files behind, so "disposable" was not observed. */
-  ACCEPTANCE_REALM_RESIDUE: "ACCEPTANCE_REALM_RESIDUE",
-  /**
-   * A realm path could not be resolved for a reason other than not existing yet.
-   *
-   * A symlink cycle, an unreadable directory, a component that is not a directory. Distinct from
-   * `ACCEPTANCE_REALM_NOT_ISOLATED` on purpose: that one says where the path goes, this one says
-   * nobody can tell. Both refuse, and an operator's next move differs.
-   */
-  ACCEPTANCE_REALM_UNRESOLVABLE: "ACCEPTANCE_REALM_UNRESOLVABLE",
-  /**
-   * The production census could not be taken.
-   *
-   * A failure to look is not an observation that there is nothing there — and recording it as
-   * absence makes two unreadable censuses compare equal, which reports an unchanged production
-   * database that was never read.
-   */
-  ACCEPTANCE_CENSUS_UNOBSERVABLE: "ACCEPTANCE_CENSUS_UNOBSERVABLE",
-  /** The synthetic probe did not produce exactly two matched, durable DIRECT round trips. */
-  ACCEPTANCE_PROBE_INCOMPLETE: "ACCEPTANCE_PROBE_INCOMPLETE",
-  /** A probe side effect may have happened, so another message must not be attempted. */
-  ACCEPTANCE_PROBE_INCONCLUSIVE: "ACCEPTANCE_PROBE_INCONCLUSIVE",
-  /** The requested evidence sentence claims more than this isolated observation proves. */
-  ACCEPTANCE_EVIDENCE_OVERCLAIMED: "ACCEPTANCE_EVIDENCE_OVERCLAIMED",
-  /** Cleanup was asked to signal a process whose pid and start time were not both owned. */
-  ACCEPTANCE_PROCESS_NOT_OWNED: "ACCEPTANCE_PROCESS_NOT_OWNED",
 
   // --- outbox --------------------------------------------------------------
   OUTBOX_STALE_GENERATION_REJECTED: "OUTBOX_STALE_GENERATION_REJECTED",
