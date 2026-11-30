@@ -7,6 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { generateSecretKey, getPublicKey } from 'nostr-tools';
 import Database from 'better-sqlite3';
 import { currentCanonicalCeoBuzzRoute, daemonBuzzSigner } from '../src/outbox/ceo-buzz-signer.ts';
+import { OwnRoleRefused, publishOwnRole } from '../src/buzz/own-role-change.ts';
 import { canonicalJson } from '../src/core/digest.ts';
 import { readProcessStartToken } from '../src/core/process-argv.ts';
 import { channelEmittedBy, channelLaunchArgs, confirmChannelStartup, launchFolderTrust, tmuxChannelDriver } from '../src/runtime/cto-channel-launch.ts';
@@ -180,6 +181,14 @@ try {
     }
     return {path:a.clonePath,origin,head,repositoryNodeId:a.repositoryNodeId};
   };
+  // The relay the Buzz CLI uses: BUZZ_RELAY_URL, else the one the pinned wrapper reads. A key's change to its own role is
+  // published there directly (publishOwnRole), since the CLI leaves out the p tag that names its own signer.
+  const cliRelay = () => {
+    const relayHost = join(home,'.hermes','bridge','relay-host.txt');
+    const url = process.env.BUZZ_RELAY_URL || (existsSync(relayHost) ? `wss://${readFileSync(relayHost,'utf8').trim()}` : '');
+    check(url,'the relay the Buzz CLI uses is not known (no BUZZ_RELAY_URL or relay-host.txt)');
+    return url;
+  };
   const buzzEnv = (keyFile = a.privateKeyFile) => ({...process.env,BUZZ_IDENTITY:a.identityName,BUZZ_PRIVATE_KEY:readFileSync(keyFile,'utf8').trim()});
   const buzz = (args, keyFile) => json('buzz',args,{env:buzzEnv(keyFile)});
   const pub = () => getPublicKey(Buffer.from(readFileSync(a.privateKeyFile,'utf8').trim(),'hex'));
@@ -192,8 +201,10 @@ try {
     return channels.filter(c => c.name === name && holds(c.channel_id ?? c.id));
   };
   const memberOf = (room, keyFile, member) => buzz(['channels','members','--channel',room],keyFile).some(member);
-  // The rooms under `name` that `pk` owns: how ensure-buzz finds the room it created.
-  const ownedRooms = (name, pk, keyFile) => roomsUnder(name,keyFile,room => memberOf(room,keyFile,m => m.pubkey === pk && m.role === 'owner'));
+  // The rooms under `name` that `pk` created: how ensure-buzz finds its room. The key owns that room until it steps
+  // down to member, which it does only after the room's id is recorded, so an unrecorded room is one it owns and a
+  // recorded one is one it is in, in either role.
+  const createdRooms = (name, pk, recorded) => roomsUnder(name,undefined,room => memberOf(room,undefined,m => m.pubkey === pk && (recorded || m.role === 'owner')));
   // Whether room `room` is archived: its id among the archived rooms a search under `name`, its current name, returns.
   const roomArchived = (name, room = a.roomId, keyFile) => {
     const found = buzz(['channels','search','--query',name,'--exact','--include-archived'],keyFile);
@@ -477,14 +488,14 @@ try {
     if (pk === null) refuseWithOrder(`Buzz room ${a.roomId} cannot be archived: no key for ${a.identityName} at ${a.privateKeyFile}`,
       `put the key of room ${a.roomId}'s owner (pubkey ${owner} per the roster) at ${a.privateKeyFile}; retirement archives the room with it and then moves it aside`);
     if (room === null) refuseWithOrder(`Buzz room ${a.roomId} is not visible to ${a.identityName} (${pk})`,
-      `make ${pk} an owner of room ${a.roomId}, or put the key of its owner (pubkey ${owner} per the roster) at ${a.privateKeyFile}`);
+      `have an owner add pubkey ${pk} back to room ${a.roomId} as a member (buzz channels add-member --channel ${a.roomId} --pubkey ${pk} --role member) so retirement can read it, or put the key the roster names for that room (pubkey ${owner}) at ${a.privateKeyFile}`);
     const members = buzz(['channels','members','--channel',a.roomId]);
     check(Array.isArray(members) && members.every(m => object(m) && typeof m.pubkey === 'string' && typeof m.role === 'string'),'invalid Buzz room roster');
     if (roomArchived(room.name)) return {resident,archive,unbound,room:{state:'archived',name:room.name}};
     if (members.some(m => m.pubkey === pk && m.role === 'owner')) return {resident,archive,unbound,room:{state:'archive',name:room.name}};
     const owners = members.filter(m => m.role === 'owner').map(m => m.pubkey);
     refuseWithOrder(`Buzz room ${a.roomId} is owned by ${owners.length ? owners.join(', ') : 'no member visible to this identity'}, and ${a.identityName} (${pk}) is ${members.find(m => m.pubkey === pk)?.role ?? 'not a member'}`,
-      `have an owner archive room ${a.roomId} (buzz channels archive --channel ${a.roomId}), or make ${pk} an owner of it`);
+      `have an owner archive room ${a.roomId} (buzz channels archive --channel ${a.roomId})`);
   };
   // Each launch gets a fresh id: the marker names the launch tmux was last started with, and that launch's
   // launcher records claude's exit status under the same id.
@@ -546,13 +557,18 @@ try {
         check(before.some(m => m.pubkey === route.recipient), 'bound CEO absent from room');
         const changed = !before.some(m => m.pubkey === signer);
         currentCeo(); // Revalidate immediately before the only possible write.
-        if (changed) run('buzz',['channels','add-member','--channel',route.roomId,'--pubkey',signer,'--role','member']);
+        // The daemon's own membership, signed with its own key and published directly (cliRelay). A private room still
+        // refuses a key that is not in it; the relay's refusal is reported as one.
+        if (changed) await publishOwnRole(cliRelay(),process.env.BUZZ_PRIVATE_KEY,route.roomId,'member');
         const after = members();
         const old = before.map(canonicalJson).sort();
         const retained = after.filter(m => m.pubkey !== signer || before.some(b => b.pubkey === signer)).map(canonicalJson).sort();
         check(canonicalJson(old) === canonicalJson(retained) && after.length === before.length + Number(changed) &&
           after.some(m => m.pubkey === signer && (!changed || m.role === 'member')), 'CEO roster readback mismatch');
-        check(canonicalJson(room) === canonicalJson(json('buzz',['channels','get','--channel',route.roomId])), 'CEO room policy changed');
+        // `created_at` is when the relay last signed the room's metadata event, which it does again on any membership change
+        // (measured on the deployed relay image): it is no part of the room's policy, and every other field is compared.
+        const policy = value => {const {created_at:_signed,...rest} = value ?? {};return canonicalJson(rest);};
+        check(policy(room) === policy(json('buzz',['channels','get','--channel',route.roomId])), 'CEO room policy changed');
         currentCeo();
         result = {ceoBuzzSigner:{route,signer,changed,rosterVerified:true}};
         routeDb.close();
@@ -580,27 +596,52 @@ try {
       // The intent predates creation, including when the relay's response is lost.
       const intended = {name:a.roomName ?? a.projectId,pubkey:pk,runId:a.runId};
       if (!existsSync(intentFile)) atomic(intentFile,JSON.stringify(intended));
-      const intent = read(intentFile);
+      let intent = read(intentFile);
       check(intent.name === intended.name && intent.pubkey === pk && intent.runId === a.runId,'room intent conflict');
-      let owned = ownedRooms(intent.name,pk);
+      let owned = createdRooms(intent.name,pk,Boolean(intent.roomId));
       check(owned.length <= 1,'ambiguous owned room');
       if (!owned.length) {
         check(!intent.roomId,'persisted room disappeared');
+        // The room this create makes is one this provisioner gives its roles: recorded before the create, so a lost
+        // answer or a stop after it resumes the same room. A room it finds without that record it never writes.
+        if (intent.roles !== 'pending') {intent = {...intent,roles:'pending'};atomic(intentFile,JSON.stringify(intent));}
         buzz(['channels','create','--name',intent.name,'--type','stream','--visibility','private']);
-        owned = ownedRooms(intent.name,pk);
+        owned = createdRooms(intent.name,pk,false);
       }
       check(owned.length === 1,'room readback missing or ambiguous');
       const room = owned[0]; const roomId = room.channel_id ?? room.id;
       check(/^[a-f0-9-]{36}$/.test(roomId) && (!intent.roomId || intent.roomId === roomId) && room.name === intent.name && room.visibility === 'private' && (room.channel_type ?? room.type) === 'stream','room mismatch');
-      atomic(intentFile,JSON.stringify({...intent,roomId}));
+      intent = {...intent,roomId};atomic(intentFile,JSON.stringify(intent));
       const owner = readFileSync(join(home,'.hermes','bridge','keys','owner.pub'),'utf8').trim();
       const ceo = canonicalCeoKey();
-      const expectedMembers = [[pk,'owner'],[owner,'owner'],[ceo,'admin']];
+      // The owner owns the room, the CEO administers it and this CTO is a member. Buzz makes the key that creates a room
+      // its owner and takes no members at creation, and this key is the only one the provisioner signs with: it grants
+      // the owner and the CEO their roles, then steps down, last, so it is never the room's last owner. Only a role that
+      // differs is written, since a member can grant no role, and a rerun on a finished room writes nothing.
+      // The step down is this key's change to its own role, signed with it and published directly (cliRelay); every
+      // other write is the CLI's.
+      const roles = [[owner,'owner'],[ceo,'admin'],[pk,'member']];
+      const roleOf = (members, key) => members.find(m => m.pubkey === key)?.role;
+      const exactly = (members, expected) => members.length === expected.length && expected.every(([key,role]) => roleOf(members,key) === role);
       const before = buzz(['channels','members','--channel',roomId]);
-      check(before.every(m => expectedMembers.some(([key,role]) => m.pubkey === key && m.role === role)),'existing room membership roles conflict');
-      for (const [key,role] of [[owner,'owner'],[ceo,'admin']]) buzz(['channels','add-member','--channel',roomId,'--pubkey',key,'--role',role]);
-      const members = buzz(['channels','members','--channel',roomId]);
-      check(members.length === 3 && [[pk,'owner'],[owner,'owner'],[ceo,'admin']].every(([key,role]) => members.some(m => m.pubkey === key && m.role === role)),'room roster mismatch');
+      if (intent.roles === 'pending') {
+        // A stop part-way leaves this key the owner with some of the roles granted, or every role in place.
+        check(before.every(m => roles.some(([key,role]) => m.pubkey === key && (m.role === role || (key === pk && m.role === 'owner')))) &&
+          (roleOf(before,pk) === 'owner' || exactly(before,roles)),'existing room membership roles conflict');
+        for (const [key,role] of roles) if (roleOf(before,key) !== role) {
+          if (key !== pk) {buzz(['channels','add-member','--channel',roomId,'--pubkey',key,'--role',role]);continue;}
+          try {await publishOwnRole(cliRelay(),readFileSync(a.privateKeyFile,'utf8'),roomId,role);}
+          catch (error) {throw new ProvisionerRefusal(`${a.identityName}'s own step down to ${role} in room ${roomId} was not taken: ${error.message}`);}
+        }
+        check(exactly(buzz(['channels','members','--channel',roomId]),roles),'room roster mismatch');
+        intent = {...intent,roles:'set'};atomic(intentFile,JSON.stringify(intent));
+      } else {
+        // A room whose roles are set (`set`), or one made before rooms were given them (no record), where this CTO is its
+        // owner beside the owner and the CEO admin: either passes as it is. Nothing here changes a role; a room whose
+        // roles differ is reported and left as it is.
+        const earlier = intent.roles === undefined && exactly(before,[[pk,'owner'],[owner,'owner'],[ceo,'admin']]);
+        check(exactly(before,roles) || earlier,`existing room membership roles conflict: room ${roomId} has ${before.map(m => `${m.pubkey} as ${m.role}`).join(', ') || 'no members'}, not the owner ${owner} as owner, the CEO ${ceo} as admin and ${a.identityName} ${pk} as member; ACP does not change the roles of an existing room`);
+      }
       ensureRouting(roomId, ceo);
       // The policy wrapper prefixes the counterpart's mention when it is absent, so the post is stated in that form.
       const nonce = `@${ceoHandle} acp-provision:${a.nonce}`;
@@ -739,6 +780,7 @@ try {
   if (ceoSigner) {
     let failure = {outcome:'LOST',code:'host_response_unknown',message:error instanceof ProvisionerExecutionFailure ? error.message : 'host provisioning outcome unknown'};
     if (error instanceof ProvisionerRefusal) failure = {outcome:'INVALID',code:'host_verification_failed',message:error.message};
+    else if (error instanceof OwnRoleRefused) failure = {outcome:'REFUSED',code:'relay_error',message:error.message};
     else {
       try {
         const refusal = JSON.parse(String(error.stderr).trim());

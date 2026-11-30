@@ -68,7 +68,7 @@ export const BOOTSTRAP_POST_CONFIRM_LIFECYCLE: readonly BootstrapLifecycleItem[]
       {
         file: "scripts/host-project-provisioner.mjs",
         symbol: "<module>",
-        enforces: ["room.visibility === 'private'", "members.length === 3", "[[pk,'owner'],[owner,'owner'],[ceo,'admin']]", "m.content === nonce && m.pubkey === pk", "check(post?.id,'nonce unreadable')"],
+        enforces: ["room.visibility === 'private'", "members.length === expected.length", "[[owner,'owner'],[ceo,'admin'],[pk,'member']]", "'room roster mismatch'", "m.content === nonce && m.pubkey === pk", "check(post?.id,'nonce unreadable')"],
       },
       {
         file: "src/bootstrap/resident-project-provisioning.ts",
