@@ -128,7 +128,7 @@ for (const change of ["room lost", "room moved", "identity excluded"] as const) 
             const pending = await callMcpToolOverSocket(f.ctoSocket, as, "role_dispatch_pending", {});
             const messages = (pending.value as { messages?: { messageId: string; kind: string }[] })?.messages ?? [];
             for (const message of messages.filter((one) => one.kind === MessageKind.REVISION_REQUEST)) {
-              expect((await callMcpToolOverSocket(f.ctoSocket, as, "role_dispatch_ack", { messageId: message.messageId })).ok).toBe(true);
+              expect(cp.outbox.get(message.messageId)?.status).toBe("ACKED");
             }
             ineligible();
           }

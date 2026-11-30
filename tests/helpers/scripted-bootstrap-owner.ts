@@ -12,9 +12,9 @@ import { callMcpToolOverSocket } from "./mcp-socket.ts";
  * It never provisions a worker or submits a task receipt: a project-less bootstrap's task is settled
  * by the control plane at CEO CONFIRM (CEO 1792120507).
  *
- * - `onDispatch: "ack-only"` acknowledges every row it is sent and plans nothing — the stall observed
- *   live. `"follow-prompt"` plans a RUN_DISPATCH's run first when the prompt says to and it holds no
- *   accepted PLAN for that run, then acknowledges.
+ * - `onDispatch: "ack-only"` reads every row it is sent, which settles it, and plans nothing — the
+ *   stall observed live. `"follow-prompt"` plans a RUN_DISPATCH's run when the prompt says to and it
+ *   holds no accepted PLAN for that run.
  * - `onRecovery: "follow-prompt"` plans the run a plan-recovery wake names when the prompt says to;
  *   `"ignore"` answers such a wake with no tool call at all, as an owner that does not answer would.
  * - `onResult: "follow-prompt"` (the default) submits the result of its latest accepted PLAN for an
@@ -27,7 +27,7 @@ import { callMcpToolOverSocket } from "./mcp-socket.ts";
  *   answers such a wake with no tool call at all.
  * - `onRevision: "follow-prompt"` (the default) answers a REVISION_REQUEST the prompt's revision line
  *   covers by planning the run again from the reason the request carries, applying the verification
- *   limits it names; `"ignore"` acknowledges it and does nothing else.
+ *   limits it names; `"ignore"` reads it and does nothing else.
  */
 export interface ScriptedBootstrapOwner {
   onDispatch: "ack-only" | "follow-prompt";
@@ -41,8 +41,8 @@ export interface ScriptedBootstrapOwner {
   readonly submissions: Array<{ runId: string; ok: boolean; refusal: string | null; supplied: string | null }>;
   /** Every `contract_get` answer the owner read. */
   readonly contracts: Array<Record<string, unknown>>;
-  /** Every in-band row acknowledged, with the acknowledgement's answer. */
-  readonly acknowledged: Array<{ kind: string; messageId: string; ok: unknown }>;
+  /** Every in-band row role_dispatch_pending handed over (and so settled), with its status after the read. */
+  readonly read: Array<{ kind: string; messageId: string; status: string | undefined }>;
   /** Every `result_submit` call: its run, whether it was accepted, and the pipeline stage it answered. */
   readonly results: Array<{ runId: string; ok: boolean; stage: string | null }>;
   /** Every REVISION_REQUEST read: its run and the reason it carried. */
@@ -114,7 +114,7 @@ export const scriptBootstrapOwner = (
     prompts: [],
     submissions: [],
     contracts: [],
-    acknowledged: [],
+    read: [],
     results: [],
     revisions: [],
     hold: () => {
@@ -238,10 +238,7 @@ export const scriptBootstrapOwner = (
         }
         if (resultsInTurn) await submitResult(message.runId);
       }
-      const acked = message.runId
-        ? await call("run_ack", { idempotencyKey: `scripted-ack-${++keys}`, runId: message.runId, messageId: message.messageId })
-        : await call("role_dispatch_ack", { messageId: message.messageId });
-      owner.acknowledged.push({ kind: message.kind, messageId: message.messageId, ok: acked["ok"] });
+      owner.read.push({ kind: message.kind, messageId: message.messageId, status: f.harness.cp.outbox.get(message.messageId)?.status });
     }
   };
   return owner;
