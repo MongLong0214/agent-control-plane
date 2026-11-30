@@ -1,5 +1,3 @@
-import { createCtoMcpPort } from "../../src/mcp/cto-server.ts";
-import { respond } from "../../src/mcp/shared.ts";
 import type { Node } from "typescript";
 import { afterAll, expect, it } from "vitest";
 import { MessageKind } from "../../src/outbox/envelope.ts";
@@ -29,12 +27,15 @@ const fixture = (outcome: "withheld" | "timeout" = "withheld") => {
   return { h, seeded, session, claim, receipt };
 };
 
-it("FCR-17: external role_dispatch_ack refusal must disclose the held unknown outcome", () => {
+it("#1440: a row held SENT with an unknown outcome is handed over by its exact holder's read, once, and settled", () => {
   const f = fixture();
   try {
-    const receipt = respond(createCtoMcpPort(f.h.cp).acknowledgeInBand(f.claim.messageId, f.session.sessionId, f.session.incarnation));
-    const body = JSON.parse(receipt.content[0]!.text);
-    expect(body.evidence).toMatchObject({ status: "OUTCOME_UNKNOWN", delivery: UNKNOWN, delivered: false, completed: false, automaticResendHeld: true });
+    expect(f.h.cp.outbox.get(f.claim.messageId)?.status).toBe("SENT");
+    expect(f.h.cp.outbox.takeInBandFor(f.session.sessionId, "a-replaced-incarnation")).toEqual([]);
+    expect(f.h.cp.outbox.get(f.claim.messageId)?.status).toBe("SENT");
+    expect(f.h.cp.outbox.takeInBandFor(f.session.sessionId, f.session.incarnation).map((m) => m.messageId)).toEqual([f.claim.messageId]);
+    expect(f.h.cp.outbox.get(f.claim.messageId)?.status).toBe("ACKED");
+    expect(f.h.cp.outbox.takeInBandFor(f.session.sessionId, f.session.incarnation)).toEqual([]);
   } finally { f.h.cp.close(); }
 });
 

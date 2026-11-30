@@ -138,9 +138,10 @@ describe("W1: the BOOTSTRAP_PLAN review input carries the PLAN's intent and the 
       const ceoSessionId = h.cp.bindings.active(roleKeyFor(Role.CEO))!.sessionId;
       expect(h.cp.ceo.submitCeoDecision({ runId, decision: "FINAL_REVISE", candidateSnapshotDigest: candidate, ceoSessionId, rationale: "revise" }))
         .toMatchObject({ allowed: true });
-      for (const message of h.cp.outbox.listByRun(runId).filter((m) => m.kind === "REVISION_REQUEST" && m.status !== "ACKED")) {
-        expect((await call("run_ack", { messageId: message.messageId })).body).toMatchObject({ ok: true });
-      }
+      const pending = h.cp.outbox.listByRun(runId).filter((m) => m.kind === "REVISION_REQUEST" && m.status !== "ACKED");
+      const read = ((await callCtoToolAsOwner(h, runId, "role_dispatch_pending", {})).body["value"] as { messages: Array<{ messageId: string }> })
+        .messages.map((m) => m.messageId);
+      for (const message of pending) expect(read).toContain(message.messageId);
       await dispatchBootstrapRun(h.cp, h.clock, runId);
     };
 

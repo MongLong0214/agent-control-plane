@@ -209,17 +209,13 @@ export const createCtoMcpPort = (source: CtoMcpSource) => {
       const session = source.sessions.get(sessionId);
       return Boolean(session && session.incarnation === incarnation);
     },
-    acknowledge: (messageId: string, sessionId: string, bindingGeneration: number, sessionIncarnation: string) =>
-      source.outbox.acknowledge(messageId, sessionId, bindingGeneration, sessionIncarnation),
-    // Read-only: the caller's own in-band rows, fenced by the incarnation its connection presented.
-    pendingInBandDispatch: (sessionId: string, sessionIncarnation: string) =>
-      source.outbox.pendingInBandFor(sessionId, sessionIncarnation),
+    // The caller's own in-band rows, fenced by the incarnation its connection presented, and settled
+    // as they are handed over (a HANDOFF_PACKAGE excepted: handoff_ack settles it).
+    takeInBandDispatch: (sessionId: string, sessionIncarnation: string) =>
+      source.outbox.takeInBandFor(sessionId, sessionIncarnation),
     // Read-only: the roles this session holds Buzz (owner and peer) mail for, which it claims rather than lists.
     pendingHolderMessageRoles: (sessionId: string, sessionIncarnation: string) =>
       source.outbox.pendingHolderMessageRolesFor(sessionId, sessionIncarnation),
-    // The same authority `run_ack` reaches for an in-band row, without a run.
-    acknowledgeInBand: (messageId: string, sessionId: string, sessionIncarnation: string) =>
-      source.outbox.acknowledgeInBand(messageId, sessionId, sessionIncarnation),
     // The connection authenticates as its own current session.
     attestSession: (peer: AttestingPeer) => source.sessionAttestations.attest(peer),
     contractForRun: (runId: string) => {
@@ -635,20 +631,11 @@ const createCtoServerFromPort = (
   };
 
   server.registerTool(
-    "run_ack",
-    { description: "Acknowledge a dispatched run and its fenced envelope.", inputSchema: { ...mutation, ...runIdentity, messageId: z.string() } },
-    async (args) => writeOwned("run_ack", args, (peer, fenced) => {
-      // The run fence passed, so the peer carries an incarnation; an in-band row is then settled by
-      // the same authority `role_dispatch_ack` uses (`Outbox.acknowledge` routes it there).
-      return respond(port.acknowledge(args.messageId, fenced.sessionId, fenced.bindingGeneration, peer.sessionIncarnation ?? ""));
-    }),
-  );
-  server.registerTool(
     "role_dispatch_pending",
     {
       description:
-        "The pending control-plane messages (dispatch, revision, resume review, escalation reply, drain, cancel, bootstrap handoff) addressed in band to this exact session at its active generation. Buzz messages (owner and peer) are not listed here: when one is waiting, `buzzMessages` names the roleKeys, and each is read with role_owner_message_claim (roleKey) and acknowledged with role_owner_message_complete (roleKey, messageId), which also stops it being delivered again. Acknowledge a HANDOFF_PACKAGE with handoff_ack; other messages use role_dispatch_ack (or run_ack, for a row that names a run this session owns). " +
-        "A REVISION_REQUEST whose payload stage is review-unavailable is a notice, never a revision: its review did not judge the product, so change no PLAN, task or code for it, and take only its nextStep (RESUBMIT: one new result_submit once the attempt it names has answered, while unjudgedAttempts is below unjudgedAttemptLimit; ESCALATE: escalation_open for that run, no resubmit; DETERMINISTIC: the review was refused before any reviewer ran and will be refused again, so no unchanged resubmit: ask for smaller review evidence as the notice says, or escalation_open); then acknowledge it.",
+        "The pending control-plane messages (dispatch, revision, resume review, escalation reply, drain, cancel, bootstrap handoff) addressed in band to this exact session at its active generation. Returned messages are settled; act on each by its kind. A HANDOFF_PACKAGE is settled with handoff_ack, and a DRAIN_REQUEST to a draining session stays listed until its replacement. Buzz messages (owner and peer) are not listed here: when one is waiting, `buzzMessages` names the roleKeys, and each is read with role_owner_message_claim (roleKey) and acknowledged with role_owner_message_complete (roleKey, messageId), which also stops it being delivered again. " +
+        "A REVISION_REQUEST whose payload stage is review-unavailable is a notice, never a revision: its review did not judge the product, so change no PLAN, task or code for it, and take only its nextStep (RESUBMIT: one new result_submit once the attempt it names has answered, while unjudgedAttempts is below unjudgedAttemptLimit; ESCALATE: escalation_open for that run, no resubmit; DETERMINISTIC: the review was refused before any reviewer ran and will be refused again, so no unchanged resubmit: ask for smaller review evidence as the notice says, or escalation_open).",
       inputSchema: {},
     },
     async () => read("role_dispatch_pending", (peer) => {
@@ -668,7 +655,7 @@ const createCtoServerFromPort = (
       // Buzz owner and peer messages are claimed by their holder, not listed here, so a wake for one
       // finds this list empty. Named only when there is mail, so the answer keeps its shape otherwise.
       return ok({
-        messages: port.pendingInBandDispatch(peer.sessionId, peer.sessionIncarnation),
+        messages: port.takeInBandDispatch(peer.sessionId, peer.sessionIncarnation),
         ...(roleKeys.length === 0 ? {} : {
           buzzMessages: {
             roleKeys,
@@ -678,28 +665,6 @@ const createCtoServerFromPort = (
           },
         }),
       });
-    }),
-  );
-  server.registerTool(
-    "role_dispatch_ack",
-    {
-      description:
-        "Acknowledge one message role_dispatch_pending listed for this session. Needs no run: a drain request carries none.",
-      inputSchema: { messageId: z.string().min(1) },
-    },
-    // Authenticated exactly as role_dispatch_pending is. No idempotency key, like the role_owner_message
-    // tools: the write is a compare-and-set on PENDING, so a retry is answered by the row's own state.
-    async (args) => guarded(() => {
-      const peer = peerFor("role_dispatch_ack");
-      if (!peer.allowed) return respond(peer);
-      const { sessionId, sessionIncarnation } = peer.value;
-      if (!sessionId || !sessionIncarnation) {
-        return respond(deny(ReasonCode.MCP_PEER_UNAUTHENTICATED, "CTO MCP peer is missing a session incarnation"));
-      }
-      if (!port.sessionIsCurrent(sessionId, sessionIncarnation)) {
-        return respond(deny(ReasonCode.MCP_PEER_UNAUTHENTICATED, "CTO MCP session incarnation is not current", { sessionId }));
-      }
-      return respond(port.acknowledgeInBand(args.messageId, sessionId, sessionIncarnation));
     }),
   );
   server.registerTool(
