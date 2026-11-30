@@ -4,16 +4,20 @@ import { afterAll, describe, expect, it, vi } from "vitest";
 
 import { BuzzAdapter, BuzzCliTransport } from "../../src/buzz/buzz-adapter.ts";
 import { AgentOwnedWaits, DEFAULT_AGENT_WAIT_DEADLINES } from "../../src/ceo/agent-owned-waits.ts";
+import { digestOf, sha256 } from "../../src/core/digest.ts";
 import { allow, deny } from "../../src/core/errors.ts";
+import { readProcessStartToken } from "../../src/core/process-argv.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
 import { ArtifactKind, ExecutionMode, Role, RunState, SessionLifecycle, roleKeyFor } from "../../src/domain/types.ts";
 import { MessageKind } from "../../src/outbox/envelope.ts";
 import type { OutboxMessage } from "../../src/outbox/outbox.ts";
+import { SELF_CLAIM_EXECUTOR_KIND, SELF_CLAIM_PROTOCOL, isAdoptedCanonicalRuntime } from "../../src/registry/canonical-self-claim.ts";
 import { withBootstrapRuntime } from "../helpers/bootstrap-cto-fixture.ts";
 import { drivenPrimary, routeInBandWakes, workTurnsOf } from "../helpers/driven-primary-cto.ts";
 import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
 import { type Harness, bindCeo, driveToReviewedCandidate, makeHarness, registerFixtureProject } from "../helpers/harness.ts";
 import { callMcpToolOverSocket } from "../helpers/mcp-socket.ts";
+import { TestProductionAdapter } from "../helpers/production-adapter.ts";
 
 afterAll(cleanupTempDirs);
 
@@ -573,5 +577,54 @@ describe("overlapping sends, a mixed driven wake and an older-generation pin", (
     expect(cp.runs.require(run.runId).state).toBe(RunState.READY_FOR_CEO_REVIEW);
     expect(cp.audit.forRun(run.runId).filter((entry) => entry.kind === "CEO_DECISION")).toEqual([]);
     expect(runRows(harness, run.runId)).toEqual(rows);
+  });
+});
+
+describe("an adopted canonical PRIMARY_CTO in ERROR", () => {
+  it("the current holder at the run's generation, adopted canonical, in ERROR: FINAL_REVISE is refused OUTBOX_TARGET_NOT_CURRENT and nothing changes", async () => {
+    const harness = makeHarness();
+    const project = await registerFixtureProject(harness);
+    // The PRIMARY_CTO is bound the way the canonical self-claim binds one (`a-canonical-cto-receives-its-dispatch-in-band`).
+    harness.cp.providers.register(new TestProductionAdapter(harness.clock, "claude"));
+    const startToken = readProcessStartToken(process.pid);
+    if (startToken === null) throw new Error("this platform cannot read the test process's own start token");
+    const canonical = harness.cp.sessions.create({ provider: "claude", model: "claude-cli", osPid: process.pid, osStartedAt: startToken });
+    expect(harness.cp.sessions.transition(canonical.sessionId, SessionLifecycle.READY, "canonical self-claim").allowed).toBe(true);
+    const conversation = "55555555-5555-4555-8555-555555555555";
+    const claimed = { executorKind: SELF_CLAIM_EXECUTOR_KIND, targetLocator: conversation, targetLocatorDigest: sha256(conversation) };
+    const bound = harness.cp.bindings.bind({
+      role: Role.PRIMARY_CTO, projectId: project.projectId, sessionId: canonical.sessionId, mode: "PREFERRED",
+      authenticatedTarget: {
+        claimed, protocolVersion: SELF_CLAIM_PROTOCOL,
+        attestationDigest: digestOf({ fixture: "final-revise-canonical-error", sessionId: canonical.sessionId }),
+        verify: () => claimed,
+      },
+    });
+    if (!bound.allowed) throw new Error(bound.message);
+    const driven = await atReview(harness, project);
+    const roleKey = roleKeyFor(Role.PRIMARY_CTO, { projectId: project.projectId });
+    expect(driven).toMatchObject({ ownerSessionId: canonical.sessionId, ownerBindingGeneration: bound.value.bindingGeneration });
+    expect(harness.cp.sessions.transition(canonical.sessionId, SessionLifecycle.ERROR, "the canonical CTO's process was lost").allowed).toBe(true);
+    // Still the role's current holder at the run's generation, adopted canonical: the only thing wrong is the session,
+    // and dispatch has no replacement for it (its own conversation re-claims the role).
+    expect(harness.cp.bindings.active(roleKey)).toMatchObject({ sessionId: canonical.sessionId, bindingGeneration: driven.ownerBindingGeneration });
+    expect(isAdoptedCanonicalRuntime(harness.cp.db, canonical.sessionId, bound.value.assignmentId)).toBe(true);
+    expect(harness.cp.cto.replacesFailedPrimaryCto(project.projectId, canonical.sessionId, driven.ownerBindingGeneration)).toBe(false);
+
+    /** Everything the decision could change: the run row, every table it could write, and the owner's session and binding. */
+    const state = () => ({
+      run: harness.cp.db.get(`SELECT * FROM runs WHERE run_id = ?`, [driven.runId]),
+      tables: Object.fromEntries(["outbox", "audit_events", "run_artifacts", "tasks", "task_executions", "resource_claims",
+        "github_receipts", "sessions", "assignments"].map((table) => [table, count(harness, `SELECT COUNT(*) AS n FROM ${table}`, [])])),
+      session: harness.cp.db.get(`SELECT * FROM sessions WHERE session_id = ?`, [canonical.sessionId]),
+      binding: harness.cp.bindings.active(roleKey),
+    });
+    const before = state();
+
+    expect(finalRevise(harness, driven)).toMatchObject({ allowed: false, reasonCode: ReasonCode.OUTBOX_TARGET_NOT_CURRENT });
+    expect(harness.cp.runs.require(driven.runId).state).toBe(RunState.READY_FOR_CEO_REVIEW);
+    expect(harness.cp.audit.forRun(driven.runId).filter((entry) => entry.kind === "CEO_DECISION")).toEqual([]);
+    expect(state().tables.outbox).toBe(before.tables.outbox);
+    expect(state()).toEqual(before);
   });
 });
