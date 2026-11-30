@@ -90,22 +90,18 @@ export class GenesisGitHub extends FakeGitHub {
   /** The branch GitHub's initialization makes, and whether its head is given a parent (not GitHub's own commit). */
   autoInitBranch = "main";
   autoInitParent = false;
-  /** ID-bound description clears and publishes sent, landed or not. */
-  clears = 0;
-  publishes = 0;
-  /** Every visibility and description change on any repository this double holds, with the node it changed. */
-  visibilityChanges: Array<{ nodeId: string; visibility: string }> = [];
-  descriptionChanges: Array<{ nodeId: string; description: string }> = [];
-  /** Every repository this double's create made, found by node id whatever name points at it later. */
+  /** Branch renames by id sent, landed or not, and the ones that landed, with the repository they changed. */
+  renames = 0;
+  renamed: Array<{ nodeId: string; from: string; to: string }> = [];
+  /** Every repository this double's create made, found by its ids whatever name points at it later. */
   readonly created: FakeRepository[] = [];
   private readonly numericIds = new Map<FakeRepository, number>();
   /**
-   * Where an ID-bound write is lost: `response` after it landed, `request` before, `response-and-readback`
-   * after it, with the read by id that follows failing too. `ignored` (clear only): answered, nothing changed.
+   * Where the rename by id is lost: `response` after it landed, `request` before, `response-and-readback` after it,
+   * with the read by id that follows failing too.
    */
-  clearFault: "response" | "request" | "response-and-readback" | "ignored" | null = null;
-  publishFault: "response" | "request" | "response-and-readback" | null = null;
-  /** Called inside an ID-bound write, before it changes anything: a name re-pointed at the moment of the change. */
+  renameFault: "response" | "request" | "response-and-readback" | null = null;
+  /** Called inside a write by id, before it changes anything: a change at the moment of the request. */
   beforeIdWrite: ((nodeId: string) => Promise<void>) | null = null;
   /** Repository and `main` reads, the create, the ID-bound reads and writes, and protections, in order, with the identities they carried. */
   trace: string[] = [];
@@ -168,11 +164,8 @@ export class GenesisGitHub extends FakeGitHub {
   }
 
   /**
-   * A repository addressed by its ids: each call finds the repository by its node id and numeric id alone,
-   * whatever name now points where. Unlike the production port it publishes, conditionally
-   * (`publishIfUnchanged`), so the steps after a public genesis's publish are verified here, on the double only.
-   * Set to `undefined` for a port with no writes by id (PUBLISH_UNBOUND), or drop `publishIfUnchanged` for the
-   * production port's shape (PUBLISH_STATE_UNENFORCED).
+   * A repository addressed by its ids: each call finds the repository by its node id and numeric id alone, whatever
+   * name now points where. Set to `undefined` for a port that addresses nothing by id.
    */
   repositoryById: RepositoryByIdPort | undefined = {
     observe: async (repository) => {
@@ -182,7 +175,7 @@ export class GenesisGitHub extends FakeGitHub {
         throw new Error("HTTP 502 on the read by id");
       }
       const repo = this.byId(repository);
-      this.trace.push(repo === undefined ? `id-read:${repository.nodeId}:absent` : `id-read:${repo.nodeId}:${repo.visibility}:${repo.description === "" || repo.description === null ? "empty" : "described"}`);
+      this.trace.push(repo === undefined ? `id-read:${repository.nodeId}:absent` : `id-read:${repo.nodeId}:${repo.defaultBranch ?? "none"}`);
       return repo === undefined ? null : this.shapeOf(repo);
     },
     observeBranch: async (repository, branch) => {
@@ -192,29 +185,24 @@ export class GenesisGitHub extends FakeGitHub {
       this.trace.push(`id-branch:${branch}:${sha ?? "absent"}`);
       return sha === null ? null : { name: branch, headSha: sha };
     },
-    clearDescription: async (repository) => {
-      this.trace.push(`clear:${repository.nodeId}`);
-      this.clears++;
-      return this.idWrite(repository, this.clearFault, () => { this.clearFault = null; }, (repo) => {
-        // GitHub reads an emptied description back as null.
-        repo.description = null;
-        this.descriptionChanges.push({ nodeId: repo.nodeId, description: "" });
-      });
-    },
-    // The conditional publish the production port lacks: checked and applied in one step, after any change the
-    // test makes at the moment of the request (`beforeIdWrite`).
-    publishIfUnchanged: async (repository, expected) => {
-      this.trace.push(`publish:${repository.nodeId}`);
-      this.publishes++;
-      return this.idWrite(repository, this.publishFault, () => { this.publishFault = null; }, async (repo) => {
-        const head = await git(repo.bare, ["rev-parse", "--verify", `refs/heads/${expected.defaultBranch}^{commit}`], { allowFailure: true });
-        if (repo.defaultBranch !== expected.defaultBranch || head.exitCode !== 0 || head.stdout.trim() !== expected.head) {
-          this.trace.push(`publish-refused:${repository.nodeId}`);
-          return;
-        }
-        repo.visibility = "public";
-        this.visibilityChanges.push({ nodeId: repo.nodeId, visibility: "public" });
-      });
+    renameBranch: async (repository, from, to) => {
+      this.trace.push(`rename:${repository.nodeId}:${from}->${to}`);
+      this.renames++;
+      await this.beforeIdWrite?.(repository.nodeId);
+      const repo = this.byId(repository);
+      if (repo === undefined) throw new Error(`HTTP 404 no repository ${repository.id}`);
+      const fault = this.renameFault;
+      if (fault !== null) this.renameFault = null;
+      if (fault === "request") throw new Error("connection reset before the rename reached GitHub");
+      const head = (await git(repo.bare, ["rev-parse", `refs/heads/${from}`])).stdout.trim();
+      await git(repo.bare, ["branch", "-m", from, to]);
+      if (repo.defaultBranch === from) repo.defaultBranch = to;
+      this.renamed.push({ nodeId: repo.nodeId, from, to });
+      if (fault !== null) {
+        if (fault === "response-and-readback") this.failIdRead = true;
+        throw new Error("connection reset after the rename reached GitHub");
+      }
+      return { name: to, headSha: head };
     },
   };
 
@@ -235,20 +223,6 @@ export class GenesisGitHub extends FakeGitHub {
 
   private shapeOf(repo: FakeRepository): ObservedRepository {
     return { nodeId: repo.nodeId, id: this.numericId(repo), fullName: `${repo.owner}/${repo.name}`, visibility: repo.visibility, description: repo.description, defaultBranch: repo.defaultBranch };
-  }
-
-  private async idWrite(repository: RepositoryIdentity, fault: string | null, spend: () => void, change: (repo: FakeRepository) => void | Promise<void>): Promise<ObservedRepository> {
-    await this.beforeIdWrite?.(repository.nodeId);
-    const repo = this.byId(repository);
-    if (repo === undefined) throw new Error(`HTTP 404 no repository ${repository.id}`);
-    if (fault !== null) spend();
-    if (fault === "request") throw new Error("connection reset before the write reached GitHub");
-    if (fault !== "ignored") await change(repo);
-    if (fault === "response" || fault === "response-and-readback") {
-      if (fault === "response-and-readback") this.failIdRead = true;
-      throw new Error("connection reset after the write reached GitHub");
-    }
-    return this.shapeOf(repo);
   }
 
   override async protectBranch(target: Target, branch: string, desired: Parameters<FakeGitHub["protectBranch"]>[2]) {

@@ -128,40 +128,29 @@ export interface GenesisResourceUnmet { resource: "label" | "milestone" | "issue
 /** A repository's two immutable GitHub identities, as its create was answered with them. */
 export interface RepositoryIdentity {
   nodeId: string;
-  /** The numeric id: the only one GitHub's REST API addresses a repository by, `repositories/{id}`. */
+  /** The numeric id: the one GitHub's REST API addresses a repository by, `repositories/{id}`. */
   id: number;
 }
 
 /**
- * A repository addressed by its immutable id alone: each call takes no owner/name and must never be built from
- * a request addressed by one, since a name can be re-pointed between any check and a write, and a readback
- * afterwards cannot undo writing to another repository. A public genesis clears its create marker from the
- * description, then makes the repository public: two requests, in that order, each read back through
- * `observe`, never one request checked afterwards. Answers are returned as GitHub gave them; the caller compares
- * both identities.
+ * A repository addressed by its immutable id alone: no call takes an owner/name, so a name re-pointed at another
+ * repository between a check and a request cannot redirect it. Answers are returned as GitHub gave them; the
+ * caller compares both identities.
  *
- * The production port addresses `repositories/{numericId}`. Proven by the owner on GitHub.com with the `gh`
- * user token (2026-11-30, throwaway repositories since deleted): GET and PATCH of that path read, cleared the
- * description of, and published the repository with that id after it was renamed and a decoy was created at
- * its old name; the decoy stayed private. The branch read under that path was not part of that proof. That
- * PATCH publishes whatever state the repository is in when it lands, so the production port does not publish.
+ * The production port addresses `repositories/{numericId}`. The owner proved GET and PATCH of that path on
+ * GitHub.com with the `gh` user token (2026-11-30, on throwaway repositories, after a rename and a decoy at the old
+ * name). The branch read and the branch rename under it were not part of that proof.
  */
 export interface RepositoryByIdPort {
   /** The repository with this id, whatever name points at it now; null when none is. */
   observe(repository: RepositoryIdentity): Promise<ObservedRepository | null>;
   /** A branch of the repository with this id; null when it has none by that name. */
   observeBranch(repository: RepositoryIdentity, branch: string): Promise<ObservedBranch | null>;
-  /** Sets the description empty, and nothing else. GitHub then reads it as null. Returns GitHub's answer. */
-  clearDescription(repository: RepositoryIdentity): Promise<ObservedRepository>;
   /**
-   * Makes the repository public only while its default branch and that branch's head are exactly `expected`,
-   * checked and applied by GitHub as one step; otherwise it changes nothing. Returns GitHub's answer.
-   *
-   * The production port does not have it: a re-read before a publish only sees what already changed, and no
-   * mechanism is proven here that holds the default-branch setting and the branch's head until the change lands
-   * (REST PATCH has no precondition). Without it a public genesis stops PUBLISH_STATE_UNENFORCED before its create.
+   * Renames a branch of the repository with this id, and nothing else; GitHub moves the default branch with it
+   * when it is the default. Returns GitHub's answer for the renamed branch.
    */
-  publishIfUnchanged?(repository: RepositoryIdentity, expected: { defaultBranch: string; head: string }): Promise<ObservedRepository>;
+  renameBranch(repository: RepositoryIdentity, from: string, to: string): Promise<ObservedBranch>;
 }
 
 export interface GitHubWritePort {
@@ -178,10 +167,7 @@ export interface GitHubWritePort {
     description: string,
     autoInit?: boolean,
   ): Promise<ObservedRepository>;
-  /**
-   * Public genesis only: the repository addressed by its immutable id (`RepositoryByIdPort`). A port without
-   * it makes a public genesis stop PUBLISH_UNBOUND before its create, with no GitHub request sent.
-   */
+  /** Public genesis: the repository addressed by its immutable id (`RepositoryByIdPort`). */
   repositoryById?: RepositoryByIdPort;
   observeGenesisPull?(target:GitHubRepositoryTarget, marker:string):Promise<GenesisPull|null>;
   openGenesisPull?(target:GitHubRepositoryTarget, marker:string):Promise<void>;
@@ -609,10 +595,14 @@ export const createGitHubApiWritePort = (options: GitHubApiWritePortOptions): Gi
       observe: (repository) =>
         absentOn404(async () => repositoryFrom(await client.request<RepositoryDocument>("GET", byIdPath(repository)), byIdPath(repository))),
       observeBranch: (repository, branch) =>
-        absentOn404(async () => branchFrom(await client.request<BranchDocument>("GET", `${byIdPath(repository)}/branches/${encodeURIComponent(branch)}`), `${byIdPath(repository)}/branches/${branch}`)),
-      // One field: never the clear and a publish in one request. No `publishIfUnchanged`: see its interface.
-      clearDescription: async (repository) =>
-        repositoryFrom(await client.request<RepositoryDocument>("PATCH", byIdPath(repository), { description: "" }), byIdPath(repository)),
+        absentOn404(async () => {
+          const path = `${byIdPath(repository)}/branches/${encodeURIComponent(branch)}`;
+          return branchFrom(await client.request<BranchDocument>("GET", path), path);
+        }),
+      async renameBranch(repository, from, to) {
+        const path = `${byIdPath(repository)}/branches/${encodeURIComponent(from)}/rename`;
+        return branchFrom(await client.request<BranchDocument>("POST", path, { new_name: to }), path);
+      },
     },
 
     observeBranch: (target, branch) =>

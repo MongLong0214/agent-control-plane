@@ -1393,26 +1393,18 @@ export class RepoFactoryBootstrapRunner {
     return new Proxy(port, {
       get: (target, property) => {
         const value: unknown = Reflect.get(target, property, target);
-        // Public genesis's writes by repository id: each asks the attempt's authority before it starts, as every
-        // write does. Its clear and publish are recorded with the create's own intent, which the producer judges
-        // itself (recorded once, never sent again), so no ledger kind is named and no pending kind refuses it here.
+        // Genesis's write by repository id asks the attempt's authority before it starts, as every write does. It is
+        // recorded with the create's own intent, which the producer judges itself (recorded once, never sent again),
+        // so no ledger kind is named and no pending kind refuses it here.
         if (property === "repositoryById" && typeof value === "object" && value !== null) {
           const byId = value as RepositoryByIdPort;
           const guarded: RepositoryByIdPort = {
             observe: (repository) => byId.observe(repository),
             observeBranch: (repository, branch) => byId.observeBranch(repository, branch),
-            clearDescription: async (repository) => {
+            renameBranch: async (repository, from, to) => {
               beforeWrite(null);
-              return byId.clearDescription(repository);
+              return byId.renameBranch(repository, from, to);
             },
-            ...(byId.publishIfUnchanged === undefined
-              ? {}
-              : {
-                  publishIfUnchanged: async (repository, expected) => {
-                    beforeWrite(null);
-                    return byId.publishIfUnchanged!(repository, expected);
-                  },
-                }),
           };
           return guarded;
         }
@@ -1674,8 +1666,8 @@ export class RepoFactoryBootstrapRunner {
       recordedNodeId,
       createSent: pending !== undefined,
       ledgerPath,
-      // The name resolves to another repository: the one this run's create was answered with is read by the ids
-      // the ledger recorded, never the name, so what it really is — and whether a publish landed — is reported.
+      // The name resolves to another repository: the one this run's create was answered with is read by the ids the
+      // ledger recorded, never the name, so what it really is is reported.
       ...(receipt === undefined ? await readRecordedRepository(this.deps.githubPort, pending) : {}),
     };
     // #1231 — a supersede whose retired predecessor has this same repository name: the predecessor's repository is
