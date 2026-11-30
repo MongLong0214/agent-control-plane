@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+
 import { afterAll, describe, expect, it } from "vitest";
 import { generateSecretKey, getPublicKey } from "nostr-tools/pure";
 
@@ -79,19 +81,25 @@ const channel = (pending: () => readonly PendingInBandRow[], options: { failFirs
     openSocket,
     scheduler: sched,
   });
-  const connect = async (): Promise<void> => {
+  /** The relay accepts the channel (or, with `accept` false, refuses its AUTH). Does not start the reminders: the client's initialize does. */
+  const connect = async (accept = true): Promise<void> => {
     relay.start();
     push(["AUTH", "challenge-1"]);
     await relay.settled();
     const auth = sent.find((f) => f[0] === "AUTH") as [string, { id: string }];
-    push(["OK", auth[1].id, true, ""]);
+    push(["OK", auth[1].id, accept, accept ? "" : "restricted: not allowed"]);
+    await relay.settled();
+  };
+  /** The MCP client has completed its initialize: the entry starts the reminders here. */
+  const initialize = async (): Promise<void> => {
+    relay.startInBandNotices();
     await relay.settled();
   };
   const tick = async (ms = IN_BAND_POLL_MS): Promise<void> => {
     sched.advance(ms);
     await relay.settled();
   };
-  return { relay, notifications, connect, tick };
+  return { relay, notifications, connect, initialize, tick };
 };
 
 const row = (messageId: string, kind = "RESUME_REVIEW"): PendingInBandRow => ({ messageId, kind });
@@ -100,6 +108,7 @@ describe("the channel tells its CTO that an in-band instruction is waiting", () 
   it("sends one notice, from the channel itself, that names no sender and carries no instruction, and points at role_dispatch_pending", async () => {
     const c = channel(() => [row("msg_a55935782bb4499787be6f33")]);
     await c.connect();
+    await c.initialize();
     expect(c.notifications).toHaveLength(1);
     const [notice] = c.notifications;
     expect(notice!.content).toMatch(/role_dispatch_pending/u);
@@ -116,6 +125,7 @@ describe("the channel tells its CTO that an in-band instruction is waiting", () 
     let queue: PendingInBandRow[] = [row("msg_one")];
     const c = channel(() => queue);
     await c.connect();
+    await c.initialize();
     await c.tick();
     await c.tick();
     expect(c.notifications.map((n) => n.meta["message_id"])).toEqual(["msg_one"]);
@@ -126,24 +136,26 @@ describe("the channel tells its CTO that an in-band instruction is waiting", () 
     c.relay.close();
   });
 
-  it("announces a row again only after it left the queue and came back, and never once the channel is closed", async () => {
+  it("does not announce a row again when it leaves the queue and comes back in the same process, and never once the channel is closed", async () => {
     let queue: PendingInBandRow[] = [row("msg_one")];
     const c = channel(() => queue);
     await c.connect();
+    await c.initialize();
     queue = [];
     await c.tick();
     queue = [row("msg_one")];
     await c.tick();
-    expect(c.notifications).toHaveLength(2);
+    expect(c.notifications).toHaveLength(1);
     c.relay.close();
     queue = [row("msg_new")];
     await c.tick(IN_BAND_POLL_MS * 3);
-    expect(c.notifications).toHaveLength(2);
+    expect(c.notifications).toHaveLength(1);
   });
 
   it("tries again at the next poll when the session did not take the notice", async () => {
     const c = channel(() => [row("msg_one")], { failFirstNotice: true });
     await c.connect();
+    await c.initialize();
     expect(c.notifications).toHaveLength(0);
     await c.tick();
     expect(c.notifications.map((n) => n.meta["message_id"])).toEqual(["msg_one"]);
@@ -154,12 +166,65 @@ describe("the channel tells its CTO that an in-band instruction is waiting", () 
     const queue = [row("msg_waiting_since_before_the_deploy")];
     const first = channel(() => queue);
     await first.connect();
+    await first.initialize();
     first.relay.close();
     const restarted = channel(() => queue);
     await restarted.connect();
+    await restarted.initialize();
     expect(first.notifications).toHaveLength(1);
     expect(restarted.notifications.map((n) => n.meta["message_id"])).toEqual(["msg_waiting_since_before_the_deploy"]);
     restarted.relay.close();
+  });
+
+  it("sends nothing before the client's initialize, however long the relay has been up, and the first reminder follows it", async () => {
+    const c = channel(() => [row("msg_one")]);
+    await c.connect();
+    await c.tick(IN_BAND_POLL_MS * 3);
+    expect(c.notifications).toHaveLength(0);
+    await c.initialize();
+    expect(c.notifications.map((n) => n.meta["message_id"])).toEqual(["msg_one"]);
+    c.relay.close();
+  });
+
+  it("the entry starts the reminders in the MCP initialized callback and nowhere else", () => {
+    const entry = readFileSync(new URL("../../src/cli/buzz-channel.ts", import.meta.url), "utf8");
+    expect(entry.match(/startInBandNotices\(\)/gu)).toHaveLength(1);
+    expect(entry).toMatch(/buildChannelMcpServer\([^]*?\(\) => \{\s*\/\/[^\n]*\n\s*relay\.startInBandNotices\(\);/u);
+  });
+
+  it("still reminds when the relay refuses the channel's AUTH, and keeps asking the queue", async () => {
+    let reads = 0;
+    let queue: PendingInBandRow[] = [row("msg_one")];
+    const c = channel(() => {
+      reads += 1;
+      return queue;
+    });
+    await c.connect(false);
+    await c.initialize();
+    expect(c.notifications).toHaveLength(1);
+    queue = [row("msg_one"), row("msg_two")];
+    await c.tick(45_000);
+    expect(reads).toBeGreaterThanOrEqual(4);
+    expect(c.notifications.map((n) => n.meta["message_id"])).toEqual(["msg_one", "msg_two"]);
+    c.relay.close();
+  });
+
+  it("a database that cannot be opened for one poll leaves what was announced alone, so nothing is announced twice", async () => {
+    let openable = true;
+    const open = () => openable
+      ? { reads: { get: <T>() => ({ binding_generation: 1 }) as T, all: <T>() => [{ message_id: "msg_one", kind: "RESUME_REVIEW" }] as T[] }, close: () => undefined }
+      : null;
+    const c = channel(inBandPendingReader("/state", "demo", open));
+    await c.connect();
+    await c.initialize();
+    expect(c.notifications).toHaveLength(1);
+    openable = false;
+    await c.tick();
+    openable = true;
+    await c.tick();
+    await c.tick();
+    expect(c.notifications.map((n) => n.meta["message_id"])).toEqual(["msg_one"]);
+    c.relay.close();
   });
 
   it("a queue that cannot be read costs nothing: no notice, and the next poll asks again", async () => {
@@ -169,6 +234,7 @@ describe("the channel tells its CTO that an in-band instruction is waiting", () 
       return [row("msg_one")];
     });
     await c.connect();
+    await c.initialize();
     expect(c.notifications).toHaveLength(0);
     broken = false;
     await c.tick();
@@ -220,6 +286,23 @@ describe("what the channel reads from the daemon's queue for the wake", () => {
     expect(pendingInBandRows(core.db, "prj_someone_else")).toEqual([]);
   });
 
+  it("reads through the outbox_role index, so another project's pending backlog does not slow the poll", () => {
+    const { core, projectId, enqueue } = seed();
+    enqueue("a", MessageKind.RESUME_REVIEW);
+    let asked: { sql: string; params: unknown[] } | null = null;
+    pendingInBandRows({
+      get: (sql, params) => core.db.get(sql, params),
+      all: (sql, params) => {
+        asked = { sql, params: params ?? [] };
+        return core.db.all(sql, params);
+      },
+    }, projectId);
+    expect(asked).not.toBeNull();
+    const plan = core.db.all<{ detail: string }>(`EXPLAIN QUERY PLAN ${asked!.sql}`, asked!.params).map((step) => step.detail).join("\n");
+    expect(plan).toMatch(/USING (COVERING )?INDEX outbox_role/u);
+    expect(plan).not.toMatch(/outbox_pending/u);
+  });
+
   it("lists exactly the kinds the outbox serves in band", () => {
     expect(new Set<string>(IN_BAND_WAKE_KINDS)).toEqual(new Set<string>(IN_BAND_KINDS));
   });
@@ -229,10 +312,11 @@ describe("what the channel reads from the daemon's queue for the wake", () => {
     let closed = 0;
     const read = inBandPendingReader("/state", "demo", () => {
       opened += 1;
-      return { reads: { get: <T>() => undefined as T | undefined, all: <T>() => [{ message_id: "msg_x", kind: "RUN_DISPATCH" }] as T[] }, close: () => void (closed += 1) };
+      return { reads: { get: <T>() => ({ binding_generation: 1 }) as T, all: <T>() => [{ message_id: "msg_x", kind: "RUN_DISPATCH" }] as T[] }, close: () => void (closed += 1) };
     });
     expect(read()).toEqual([{ messageId: "msg_x", kind: "RUN_DISPATCH" }]);
     expect([opened, closed]).toEqual([1, 1]);
-    expect(inBandPendingReader("/state", "demo", () => null)()).toEqual([]);
+    // A database that cannot be opened is a failed read, not an empty queue.
+    expect(() => inBandPendingReader("/state", "demo", () => null)()).toThrow(/could not be opened/u);
   });
 });

@@ -110,9 +110,16 @@ export const IN_BAND_WAKE_KINDS: readonly MessageKind[] = [
   MessageKind.DRAIN_REQUEST,
 ];
 
-/** The in-band instructions PENDING for this project's CTO, read with the database opened for that one read. */
+/**
+ * The in-band instructions PENDING for this project's CTO, read with the database opened for that one read. A database that
+ * cannot be opened throws: "nothing is pending" is an answer, and this is not one.
+ */
 export const inBandPendingReader = (stateDir: string, projectId: string, open?: DaemonDbOpener): (() => PendingInBandRow[]) =>
-  () => readDaemonDb(stateDir, (db) => pendingInBandRows(db, projectId), open) ?? [];
+  () => {
+    const rows = readDaemonDb(stateDir, (db) => pendingInBandRows(db, projectId), open);
+    if (rows === null) throw new Error("the daemon's database could not be opened");
+    return rows;
+  };
 
 /**
  * What the CTO would be handed in band at its current binding: the PENDING in-band rows of the role's active generation,
@@ -121,14 +128,21 @@ export const inBandPendingReader = (stateDir: string, projectId: string, open?: 
  */
 export const pendingInBandRows = (db: DaemonReads, projectId: string): PendingInBandRow[] => {
   const roleKey = roleKeyFor(Role.PRIMARY_CTO, { projectId });
+  const binding = db.get<{ binding_generation: number }>(
+    "SELECT binding_generation FROM assignments WHERE role_key = ? AND status = 'ACTIVE' ORDER BY binding_generation DESC LIMIT 1",
+    [roleKey],
+  );
+  if (!binding) return [];
   const kinds = IN_BAND_WAKE_KINDS.map((kind) => `'${kind}'`).join(", ");
-  return db.all<{ message_id: string; kind: string }>(
-    `SELECT o.message_id, o.kind FROM outbox o
-      WHERE o.role_key = ? AND o.kind IN (${kinds}) AND o.status = 'PENDING'
-        AND o.binding_generation = (SELECT binding_generation FROM assignments WHERE role_key = ? AND status = 'ACTIVE' ORDER BY binding_generation DESC LIMIT 1)
-      ORDER BY o.created_at, o.rowid`,
-    [roleKey, roleKey],
-  ).map((row) => ({ messageId: row.message_id, kind: row.kind }));
+  // Role, generation and status all by equality, and no ORDER BY: one that `outbox_pending (status, created_at)` could serve
+  // makes the planner scan every project's pending rows instead of using `outbox_role`. The few rows found are put in order here.
+  return db.all<{ message_id: string; kind: string; created_at: string; seq: number }>(
+    `SELECT message_id, kind, created_at, rowid AS seq FROM outbox
+      WHERE role_key = ? AND binding_generation = ? AND status = 'PENDING' AND kind IN (${kinds})`,
+    [roleKey, binding.binding_generation],
+  )
+    .sort((a, b) => (a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : a.seq - b.seq))
+    .map((row) => ({ messageId: row.message_id, kind: row.kind }));
 };
 
 /**

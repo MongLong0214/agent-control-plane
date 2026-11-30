@@ -96,6 +96,8 @@ export const runBuzzChannel = async (argv: readonly string[]): Promise<number> =
   // Claude Code completing the MCP handshake is the moment it has the server and its channel capability. A CTO with nothing
   // queued emits no message, so this receipt, carrying the launch id, is what lets the launcher tell the channel came up.
   const server = buildChannelMcpServer((input) => relay.reply(input), () => {
+    // The in-band reminders start here, not before: the client is listening now, and they need nothing from the relay.
+    relay.startInBandNotices();
     try {
       appendChannelReceipt(args.stateDir, args.projectId, { type: "registered", registeredAt: Math.floor(Date.now() / 1000) }, args.launchId ?? undefined);
     } catch {
