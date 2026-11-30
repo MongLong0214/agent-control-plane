@@ -1106,6 +1106,20 @@ export const applyGitHubOperations = async (
   const recordedById = async (recorded: PendingWrite | GitHubOperationReceipt | undefined | null): Promise<Evidence> =>
     genesisPlan && recorded !== null ? readRecordedRepository(port, recorded) : {};
 
+  /**
+   * Genesis: the create was answered, or is recorded, with a node id and no numeric id, so the repository cannot be read
+   * back by both ids. Stopped before any receipt or further request; the repository is kept as it is.
+   */
+  const createAnswerWithoutId = (id: string, observed: ObservedRepository): Decision<Step> =>
+    stop(
+      ReasonCode.BOOTSTRAP_FACTORY_RESULT_INSUFFICIENT,
+      "CREATE_ANSWER_WITHOUT_REPOSITORY_ID",
+      `GitHub's answer to ${id}'s create of ${observed.fullName} names node ${observed.nodeId} and no numeric repository id; no receipt is made, nothing more is sent, and the repository is kept`,
+      id,
+      { repository: readbackOf(observed), recordedNodeId: pending.get(id)?.respondedNodeId ?? null },
+      false,
+    );
+
   const repositoryStep = async (operation: Extract<GitHubOperation, { resourceType: "repository" }>): Promise<Decision<Step>> => {
     const id = operation.operationId;
     const prior = input.prior.receipts.get(id);
@@ -1263,6 +1277,9 @@ export const applyGitHubOperations = async (
       ...(genesisPlan && created.value.id !== undefined ? { respondedRepositoryId: created.value.id } : {}),
     };
     begin(answered);
+    // Genesis: an answer with no numeric id leaves the repository addressable by name only; no receipt is made on it
+    // and nothing more is sent. The repository is kept, and its node id is in the ledger.
+    if (genesisPlan && created.value.id === undefined) return createAnswerWithoutId(id, created.value);
     const createdJudged = judgeRepository(created.value, id);
     if (!createdJudged.allowed) return createdJudged as Decision<Step>;
     const reread = await remote(id, () => port.observeRepository(target));
@@ -1475,7 +1492,10 @@ export const applyGitHubOperations = async (
     const recordedId = outcome === "resumed"
       ? (input.prior.receipts.get(id)?.resourceType === "repository" ? (input.prior.receipts.get(id) as Extract<GitHubOperationReceipt, { resourceType: "repository" }>).observed.id : undefined)
       : pending.get(id)?.respondedRepositoryId;
-    if (genesis && recordedId !== undefined && observed.value.id !== undefined && observed.value.id !== recordedId) {
+    // Fail closed on every path to the receipt — written, adopted after a lost answer, or resumed: no numeric id
+    // recorded with the create, no genesis receipt.
+    if (genesis && recordedId === undefined) return createAnswerWithoutId(id, observed.value);
+    if (genesis && observed.value.id !== undefined && observed.value.id !== recordedId) {
       return stop(
         ReasonCode.RESOURCE_COLLISION,
         "WRONG_TARGET",
@@ -1486,7 +1506,7 @@ export const applyGitHubOperations = async (
       );
     }
     return allow(ReasonCode.OK, {
-      receipt: { ...receipt, observed: { ...readbackOf(observed.value), defaultBranch: branch, initializedHead, ...(genesis && recordedId !== undefined ? { id: recordedId } : {}) } },
+      receipt: { ...receipt, observed: { ...readbackOf(observed.value), defaultBranch: branch, initializedHead, ...(genesis ? { id: recordedId } : {}) } },
       outcome,
     });
   };

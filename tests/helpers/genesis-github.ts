@@ -92,6 +92,8 @@ export class GenesisGitHub extends FakeGitHub {
   autoInitParent = false;
   /** Every repository this double's create made, found by its ids whatever name points at it later. */
   readonly created: FakeRepository[] = [];
+  /** GitHub's answer to the create names the node id and no numeric id; later reads still carry it. */
+  createAnswerWithoutId = false;
   private readonly numericIds = new Map<FakeRepository, number>();
   /** Repository and `main` reads, the create, the ID-bound reads and writes, and protections, in order, with the identities they carried. */
   trace: string[] = [];
@@ -125,7 +127,7 @@ export class GenesisGitHub extends FakeGitHub {
     if (this.autoInitParent) await commit("A commit on top of the initialization");
     await git(seed, ["push", repo.bare, `HEAD:refs/heads/${this.autoInitBranch}`]);
     repo.defaultBranch = this.autoInitBranch;
-    const shaped = { ...(await super.observeRepository(target))!, id: this.numericId(repo) };
+    const shaped = { ...(await super.observeRepository(target))!, ...(this.createAnswerWithoutId ? {} : { id: this.numericId(repo) }) };
     this.lose("create-repository");
     // The create is answered; the read of its initialized head that follows is what fails.
     if (this.fault === "create-repository-readback") {

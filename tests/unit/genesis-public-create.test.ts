@@ -120,6 +120,29 @@ describe("genesis creates its repository public, with an empty description and t
   });
 });
 
+describe("genesis: a create answered with no numeric repository id", () => {
+  it("makes no receipt, sends nothing more, and keeps the repository, on every drive", async () => {
+    const { port, input, workDir } = genesis((p) => { p.createAnswerWithoutId = true; });
+    for (const drive of [1, 2]) {
+      const decision = await produceRepoFactoryResult(input);
+      expect(decision.allowed, `drive ${drive}`).toBe(false);
+      if (decision.allowed) return;
+      const repo = port.repository("acme", "fixture")!;
+      expect(decision.evidence["refusal"], `drive ${drive}`).toBe("CREATE_ANSWER_WITHOUT_REPOSITORY_ID");
+      expect(decision.evidence["failedOperationId"]).toBe("create-repository");
+      expect(decision.evidence["recordedNodeId"]).toBe(repo.nodeId);
+      const ledger = ledgerOf(workDir);
+      expect(ledger.receipts, `drive ${drive}`).toEqual([]);
+      expect(createIntent(workDir)).toMatchObject({ respondedNodeId: repo.nodeId });
+      expect(createIntent(workDir)?.respondedRepositoryId).toBeUndefined();
+      expect(port.writes.map((write) => `${write.method} ${write.target}`), `drive ${drive}`).toEqual(["createRepository acme/fixture"]);
+      expect(protects(port)).toEqual([]);
+      expect([repo.visibility, repo.description]).toEqual(["public", ""]);
+      expect(port.creates).toBe(1);
+    }
+  });
+});
+
 describe("genesis: GitHub initializes a branch other than main (the case X-brain's PLAN review BLOCKER #1 raised)", () => {
   it("master: stops with no rename and no other write, keeps the repository as it is, and names it by both ids with the branch found", async () => {
     const { port, input } = genesis((p) => { p.autoInitBranch = "master"; });
