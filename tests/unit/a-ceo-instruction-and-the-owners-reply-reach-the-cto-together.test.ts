@@ -4,7 +4,8 @@ import { finalizeEvent } from "nostr-tools/pure";
 import { afterAll, expect, it, vi } from "vitest";
 
 import { BuzzChannelRelay, type ChannelNotification, type ChannelReceipt } from "../../src/buzz/buzz-channel.ts";
-import { ceoPubkeysFromDb, queuedBuzzBacklog } from "../../src/buzz/buzz-channel-daemon-reads.ts";
+import { queuedBuzzBacklog } from "../../src/buzz/buzz-channel-daemon-reads.ts";
+import { readCeoRecord } from "../../src/session/ceo-buzz-identity.ts";
 import { applyChannelReceipts } from "../../src/buzz/buzz-channel-queue.ts";
 import { allow } from "../../src/core/errors.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
@@ -88,7 +89,7 @@ it("drains the CEO's instruction and the owner's contradicting reply in creation
       projectId: PROJECT,
       secretKey: cto.secretKey,
       rooms: [ROOM],
-      ceoPubkeys: () => ceoPubkeysFromDb(cp.db),
+      ceoRecord: () => readCeoRecord(cp.db),
       ownerPubkeys: [owner.pubkey],
       backlog: () => queuedBuzzBacklog(cp.db, PROJECT),
       onNotification: async (n) => void notifications.push(n),
