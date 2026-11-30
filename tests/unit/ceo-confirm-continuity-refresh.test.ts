@@ -105,7 +105,8 @@ describe("a CEO CONFIRM re-evaluates continuity first", () => {
         ceoSessionId: f.harness.cp.bindings.active(roleKeyFor(Role.CEO))!.sessionId,
         rationale: "revise",
       })).structuredContent;
-      expect(revised).toMatchObject({ ok: true, value: { state: RunState.REVISION_REQUIRED } });
+      // Back to its owner, which is work, not a completion.
+      expect(revised).toMatchObject({ ok: true, value: { state: RunState.ACTIVE } });
       expect(evaluate).not.toHaveBeenCalled();
     } finally {
       f.harness.cp.close();
