@@ -303,13 +303,13 @@ describe("a CEO notice whose exact request an official record concluded is settl
     expect((await waits.sweep(vi.fn())).taken).toEqual([expect.objectContaining({ kind: "CEO_REVIEW", step: "RENOTIFY" })]);
     const old = reminders()[0]!;
 
+    // The FINAL_REVISE hands the run back to its owner at once.
     expect(harness.cp.ceo.submitCeoDecision({
       runId: driven.runId, decision: "FINAL_REVISE", candidateSnapshotDigest: driven.candidateSnapshotDigest,
       ceoSessionId: ceoSession(harness), rationale: "add a regression test",
-    }).allowed).toBe(true);
+    })).toMatchObject({ allowed: true, value: { state: RunState.ACTIVE } });
     const revised = harness.cp.audit.forRun(driven.runId).filter((entry) => entry.kind === "CEO_DECISION").at(-1)!;
     // The same candidate is up for review again before any sweep, and its wait is reminded in turn.
-    expect(harness.cp.runs.transition(driven.runId, RunState.ACTIVE, "revision taken up").allowed).toBe(true);
     expect(harness.cp.runs.transition(driven.runId, RunState.READY_FOR_CEO_REVIEW, "the same candidate is up for review again",
       { candidateSnapshotDigest: driven.candidateSnapshotDigest }).allowed).toBe(true);
     harness.clock.advance(HOUR);

@@ -1717,21 +1717,8 @@ export class RunEngine {
         if (failed.allowed) input.onFailed?.();
         return failed;
       }
-      if (!run.ownerSessionId || run.ownerBindingGeneration == null || !run.ownerRoleKey ||
-          !this.assertOwner(runId, run.ownerSessionId, run.ownerBindingGeneration).allowed) {
-        return allow(ReasonCode.OK, this.require(runId));
-      }
-      const resumed = this.transition(runId, RunState.ACTIVE, "approved candidate returned for revision", evidence);
-      if (!resumed.allowed) return resumed;
-      // One request per revision cycle (the REVISION_REQUIRED edge above counted it), as a CEO FINAL_REVISE's is;
-      // a request the outbox refuses undoes the whole return, so the run is never ACTIVE with nobody told.
-      const requested = this.outbox.enqueue({
+      return this.#returnToPinnedOwner(run, "approved candidate returned for revision", evidence, {
         idempotencyKey: `approved-candidate-returned:${runId}:r${revision.value.revisionCount}:${input.candidateSnapshotDigest}`,
-        roleKey: run.ownerRoleKey,
-        bindingGeneration: run.ownerBindingGeneration,
-        targetSessionId: run.ownerSessionId,
-        runId,
-        kind: MessageKind.REVISION_REQUEST,
         payload: {
           runId,
           reasonCode: input.reasonCode,
@@ -1740,10 +1727,73 @@ export class RunEngine {
           action: "fix the refusal and freeze a new candidate; it is verified, reviewed and confirmed again. " +
             "A branch already published at the refused candidate is never moved, so publish the new one on a new branch.",
         },
-      });
-      if (!requested.allowed) return requested as Decision<RunRow>;
-      return allow(ReasonCode.OK, this.require(runId));
+      }) ?? allow(ReasonCode.OK, this.require(runId));
     });
+  }
+
+  /**
+   * A CEO FINAL_REVISE of a STANDARD_WORK candidate at review returns the run to its pinned owner in the
+   * decision's transaction, as `returnApprovedCandidate` does for an approved one: REVISION_REQUIRED → ACTIVE with
+   * one REVISION_REQUEST carrying the CEO's rationale, so the revision the CEO decided is never left waiting for a
+   * second CEO call. It is taken only where run_dispatch, the door it stands in for, would keep that owner: the
+   * owner is the role's current holder, the project is not suspended, its CTO is not being replaced and the run's
+   * manifest pin needs no re-plan. Otherwise nothing is sent and the run waits in REVISION_REQUIRED for run_dispatch.
+   * The return is made here rather than by a dispatch after the decision: dispatch awaits capacity and staffing, so
+   * it cannot share the decision's transaction, and an interruption between the two would leave the run waiting.
+   */
+  returnCeoRevision(runId: string, input: { candidateSnapshotDigest: string; rationale: string }): Decision<RunRow> {
+    return this.db.txDecision(() => {
+      const run = this.require(runId);
+      if (
+        run.kind !== RunKind.STANDARD_WORK || run.state !== RunState.REVISION_REQUIRED || this.#projectSuspended(run) ||
+        (run.projectId !== null && this.#cto?.isDraining(run.projectId)) || !this.nullPinRefusal(run).allowed
+      ) {
+        return allow(ReasonCode.OK, run);
+      }
+      return this.#returnToPinnedOwner(run, "CEO FINAL_REVISE returned to the run's owner", {
+        candidateSnapshotDigest: input.candidateSnapshotDigest,
+      }, {
+        idempotencyKey: `ceo-final-revise:${runId}:r${run.revisionCount}:${input.candidateSnapshotDigest}`,
+        payload: {
+          runId,
+          stage: "ceo-final-revise",
+          decision: "FINAL_REVISE",
+          candidateSnapshotDigest: input.candidateSnapshotDigest,
+          rationale: input.rationale,
+        },
+      }) ?? allow(ReasonCode.OK, run);
+    });
+  }
+
+  /**
+   * REVISION_REQUIRED → ACTIVE and one REVISION_REQUEST to the run's pinned owner, in the caller's transaction, or
+   * null when that owner is not the role's current holder: the run then stays REVISION_REQUIRED for a dispatch and
+   * nothing is sent. The request is keyed per revision cycle; one the outbox refuses undoes the whole return, so
+   * the run is never ACTIVE with nobody told.
+   */
+  #returnToPinnedOwner(
+    run: RunRow,
+    reason: string,
+    evidence: Record<string, unknown>,
+    request: { idempotencyKey: string; payload: Record<string, unknown> },
+  ): Decision<RunRow> | null {
+    if (!run.ownerSessionId || run.ownerBindingGeneration == null || !run.ownerRoleKey ||
+        !this.assertOwner(run.runId, run.ownerSessionId, run.ownerBindingGeneration).allowed) {
+      return null;
+    }
+    const resumed = this.transition(run.runId, RunState.ACTIVE, reason, evidence);
+    if (!resumed.allowed) return resumed;
+    const requested = this.outbox.enqueue({
+      idempotencyKey: request.idempotencyKey,
+      roleKey: run.ownerRoleKey,
+      bindingGeneration: run.ownerBindingGeneration,
+      targetSessionId: run.ownerSessionId,
+      runId: run.runId,
+      kind: MessageKind.REVISION_REQUEST,
+      payload: request.payload,
+    });
+    if (!requested.allowed) return requested as Decision<RunRow>;
+    return allow(ReasonCode.OK, this.require(run.runId));
   }
 
   private invalidateCandidateInTx(

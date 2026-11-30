@@ -438,9 +438,7 @@ describe("review round 1: evidence binds candidate identity, audit text, owner c
       expect(await f.stage("stage-b", `${MARKER} second`)).toMatchObject({ ok: true });
       expect(await f.attach("attach-b", `${MARKER} second`, { replacesSha256: sha256(bundleFor(f.run.runId, f.run.contractDigest, MARKER)) })).toMatchObject({ ok: true });
       expect(f.h.cp.ceo.submitCeoDecision({ runId: f.run.runId, decision: "FINAL_REVISE", candidateSnapshotDigest: underA, ceoSessionId: f.ceo,
-        rationale: "review again with the replaced evidence" })).toMatchObject({ allowed: true });
-      const redispatched = await f.h.cp.runs.dispatch(f.run.runId);
-      if (!redispatched.allowed) throw new Error(redispatched.message);
+        rationale: "review again with the replaced evidence" })).toMatchObject({ allowed: true, value: { state: RunState.ACTIVE } });
       f.h.scripted.script({ match: /Candidate review/, text: pass(f.identity) });
       expect(await f.submit()).toMatchObject({ allowed: true, value: { stage: "COMPLETED_REVIEW" } });
       const underB = f.h.cp.runs.currentCandidate(f.run.runId)!;

@@ -1,0 +1,233 @@
+import { afterAll, describe, expect, it } from "vitest";
+
+import { AgentOwnedWaits, DEFAULT_AGENT_WAIT_DEADLINES } from "../../src/ceo/agent-owned-waits.ts";
+import { ReasonCode } from "../../src/core/reason-codes.ts";
+import { Role, RunState, roleKeyFor } from "../../src/domain/types.ts";
+import { MessageKind } from "../../src/outbox/envelope.ts";
+import type { OutboxMessage } from "../../src/outbox/outbox.ts";
+import { cleanupTempDirs } from "../helpers/fixtures.ts";
+import { type Harness, driveToReviewedCandidate, makeHarness } from "../helpers/harness.ts";
+
+afterAll(cleanupTempDirs);
+
+/**
+ * The CEO's FINAL_REVISE of a STANDARD_WORK candidate at review is the approval of one next step: the run's own
+ * owner revises it. That step is taken in the decision itself, through the one entry point every CEO decision
+ * uses (`ProductionGate.submitCeoDecision`, behind `ceo_decision_submit`), and nothing has to nudge it afterwards:
+ * not a second CEO call (`run_dispatch`), not the REVISION wait's reminders. What is outside that step — another
+ * candidate, a project the owner suspended, the same decision or the old dispatch nudge again — changes nothing.
+ * A cancel after the decision is not among these: the delivery sweep does not skip a row whose run has ended, for
+ * any in-band kind, so a revision queued before a cancel is still delivered.
+ */
+
+const HOUR = 60 * 60 * 1000;
+const RATIONALE = "add a regression test for the boundary";
+
+type Reviewed = Awaited<ReturnType<typeof driveToReviewedCandidate>>;
+
+/** A STANDARD_WORK candidate at CEO review, its packet built, as the CEO receives it. */
+const atReview = async (harness: Harness): Promise<Reviewed> => {
+  const driven = await driveToReviewedCandidate(harness);
+  await harness.cp.continuity.evaluate("test");
+  const packet = harness.cp.ceo.buildPacket({
+    runId: driven.runId,
+    candidateSnapshotDigest: driven.candidateSnapshotDigest,
+    approval: {
+      runId: driven.runId,
+      candidateSnapshotDigest: driven.candidateSnapshotDigest,
+      resultSummary: "done",
+      recommendation: "ship",
+      residualRisk: [],
+      approvedBySessionId: driven.ownerSessionId,
+      approvedByGeneration: driven.ownerBindingGeneration,
+      approvedAt: harness.clock.nowIso(),
+    },
+  });
+  if (!packet.allowed) throw new Error(`${packet.reasonCode}: ${packet.message}`);
+  expect(harness.cp.runs.require(driven.runId).state).toBe(RunState.READY_FOR_CEO_REVIEW);
+  // The owner's room already exists; who it is in that room is what lets the delivery sweep address it. Its first
+  // RUN_DISPATCH is delivered and acknowledged, as a live daemon and CTO did long before the review.
+  harness.cp.db.run(`UPDATE sessions SET buzz_actor_id = 'actor:cto' WHERE session_id = ?`, [driven.ownerSessionId]);
+  await harness.buzzAdapter.deliverPending();
+  const incarnation = harness.cp.sessions.require(driven.ownerSessionId).incarnation;
+  for (const dispatch of harness.cp.outbox.listByRun(driven.runId).filter((message) => message.kind === MessageKind.RUN_DISPATCH)) {
+    expect(harness.cp.outbox.acknowledge(dispatch.messageId, driven.ownerSessionId, driven.ownerBindingGeneration, incarnation).allowed).toBe(true);
+  }
+  return driven;
+};
+
+const finalRevise = (harness: Harness, driven: Reviewed, candidateSnapshotDigest = driven.candidateSnapshotDigest) =>
+  harness.cp.ceo.submitCeoDecision({
+    runId: driven.runId,
+    decision: "FINAL_REVISE",
+    candidateSnapshotDigest,
+    ceoSessionId: harness.cp.bindings.active(roleKeyFor(Role.CEO))!.sessionId,
+    rationale: RATIONALE,
+  });
+
+const count = (harness: Harness, sql: string, params: unknown[]): number =>
+  harness.cp.db.get<{ n: number }>(sql, params)?.n ?? 0;
+
+const revisionRequests = (harness: Harness, runId: string): OutboxMessage[] =>
+  harness.cp.outbox.listByRun(runId).filter((message) => message.kind === MessageKind.REVISION_REQUEST);
+
+/** What the returned step writes in the database: the run's instructions, its moves back to work, and anything run for it. */
+const stepRows = (harness: Harness, runId: string) => ({
+  runs: count(harness, `SELECT COUNT(*) AS n FROM runs`, []),
+  instructions: harness.cp.outbox.listByRun(runId)
+    .filter((message) => message.kind === MessageKind.REVISION_REQUEST || message.kind === MessageKind.RUN_DISPATCH).length,
+  returnedToWork: count(
+    harness,
+    `SELECT COUNT(*) AS n FROM audit_events WHERE kind = 'RUN_TRANSITION' AND run_id = ? AND json_extract(evidence_json, '$.to') = 'ACTIVE'`,
+    [runId],
+  ),
+  executions: count(harness, `SELECT COUNT(*) AS n FROM task_executions WHERE run_id = ?`, [runId]),
+  claims: count(harness, `SELECT COUNT(*) AS n FROM resource_claims WHERE run_id = ?`, [runId]),
+  githubWrites: count(harness, `SELECT COUNT(*) AS n FROM github_receipts WHERE run_id = ?`, [runId]),
+  sessions: count(harness, `SELECT COUNT(*) AS n FROM sessions`, []),
+});
+
+/** Every row the database holds about the run, for a refusal that must write nothing at all. */
+const runRows = (harness: Harness, runId: string) => ({
+  ...stepRows(harness, runId),
+  audit: count(harness, `SELECT COUNT(*) AS n FROM audit_events WHERE run_id = ?`, [runId]),
+  outbox: count(harness, `SELECT COUNT(*) AS n FROM outbox WHERE run_id = ?`, [runId]),
+});
+
+/** The host calls (model runtime invocations) and Buzz sends this process made, from the harness's doubles. */
+const hostEffects = (harness: Harness, ownerSessionId: string) => {
+  const address = harness.cp.sessions.require(ownerSessionId).buzzAddress;
+  return {
+    hostCalls: harness.scripted.invocations.length,
+    sendsToOwner: harness.buzz.sent.filter((sent) => sent.channel === address).length,
+  };
+};
+
+/** The approved step itself: ACTIVE under the same owner, and one revision, carrying the CEO's reason, to that session. */
+const expectReturnedToOwner = (harness: Harness, driven: Reviewed): OutboxMessage => {
+  const before = stepRows(harness, driven.runId);
+  const revised = finalRevise(harness, driven);
+  expect(revised, JSON.stringify(revised).slice(0, 600)).toMatchObject({ allowed: true, value: { state: RunState.ACTIVE } });
+  expect(harness.cp.runs.require(driven.runId)).toMatchObject({
+    state: RunState.ACTIVE,
+    ownerSessionId: driven.ownerSessionId,
+    ownerBindingGeneration: driven.ownerBindingGeneration,
+  });
+  expect(stepRows(harness, driven.runId)).toEqual({ ...before, instructions: before.instructions + 1, returnedToWork: before.returnedToWork + 1 });
+  const requests = revisionRequests(harness, driven.runId);
+  expect(requests).toEqual([expect.objectContaining({
+    status: "PENDING",
+    targetSessionId: driven.ownerSessionId,
+    bindingGeneration: driven.ownerBindingGeneration,
+    payload: expect.objectContaining({
+      runId: driven.runId,
+      decision: "FINAL_REVISE",
+      candidateSnapshotDigest: driven.candidateSnapshotDigest,
+      rationale: RATIONALE,
+    }),
+  })]);
+  return requests[0]!;
+};
+
+const waitsOf = (harness: Harness): AgentOwnedWaits =>
+  new AgentOwnedWaits({
+    db: harness.cp.db,
+    clock: harness.cp.clock,
+    audit: harness.cp.audit,
+    runs: harness.cp.runs,
+    bindings: harness.cp.bindings,
+    outbox: harness.cp.outbox,
+    artifacts: harness.cp.artifacts,
+    gate: harness.cp.ceo,
+  }, { ...DEFAULT_AGENT_WAIT_DEADLINES, revisionMs: HOUR });
+
+describe("a CEO FINAL_REVISE at review returns the run to its own owner in the decision, and nothing outside that step runs", () => {
+  it("resumes after a restart: the same run and the same owner session continue the one revision, delivered exactly once, with no reminder owed", async () => {
+    const first = makeHarness();
+    const driven = await atReview(first);
+    const request = expectReturnedToOwner(first, driven);
+    // The daemon stops before its delivery sweep ran.
+    first.cp.close();
+
+    const second = makeHarness({ root: first.root, repoPath: first.repoPath, clock: first.clock });
+    expect(second.cp.runs.require(driven.runId)).toMatchObject({
+      state: RunState.ACTIVE,
+      ownerSessionId: driven.ownerSessionId,
+      ownerBindingGeneration: driven.ownerBindingGeneration,
+    });
+    const rowsAfterRestart = stepRows(second, driven.runId);
+    expect((await second.buzzAdapter.deliverPending()).delivered.filter((id) => id === request.messageId)).toEqual([request.messageId]);
+    expect((await second.buzzAdapter.deliverPending()).delivered).not.toContain(request.messageId);
+    expect(hostEffects(second, driven.ownerSessionId)).toEqual({ hostCalls: 0, sendsToOwner: 1 });
+    expect(revisionRequests(second, driven.runId)).toEqual([expect.objectContaining({ messageId: request.messageId, status: "SENT" })]);
+    expect(stepRows(second, driven.runId)).toEqual(rowsAfterRestart);
+
+    // Nobody has to be reminded: the run is not waiting on the CEO, so the REVISION wait's ladder never starts.
+    const waits = waitsOf(second);
+    for (let step = 0; step < 3; step += 1) {
+      second.clock.advance(HOUR);
+      expect((await waits.sweep(() => undefined)).taken.filter((taken) => taken.runId === driven.runId)).toEqual([]);
+    }
+    expect(second.cp.runs.require(driven.runId).state).toBe(RunState.ACTIVE);
+  });
+
+  it("wrong scope: a FINAL_REVISE naming a candidate other than the run's current one is refused before anything is written or sent", async () => {
+    const harness = makeHarness();
+    const driven = await atReview(harness);
+    const rows = runRows(harness, driven.runId);
+    const effects = hostEffects(harness, driven.ownerSessionId);
+
+    const stale = finalRevise(harness, driven, `sha256:${"0".repeat(64)}`);
+    expect(stale).toMatchObject({ allowed: false, reasonCode: ReasonCode.EVIDENCE_STALE });
+    expect(harness.cp.runs.require(driven.runId).state).toBe(RunState.READY_FOR_CEO_REVIEW);
+    expect(runRows(harness, driven.runId)).toEqual(rows);
+    await harness.buzzAdapter.deliverPending();
+    expect(hostEffects(harness, driven.ownerSessionId)).toEqual(effects);
+
+    // The decision on the candidate the CEO was shown is the approved step, and it is taken.
+    expectReturnedToOwner(harness, driven);
+  });
+
+  it("withdrawn approval: once the owner suspended the project, the FINAL_REVISE is recorded and the run is neither returned to work nor anyone told", async () => {
+    const control = makeHarness();
+    expectReturnedToOwner(control, await atReview(control));
+
+    const harness = makeHarness();
+    const driven = await atReview(harness);
+    expect(harness.cp.projects.setSuspended(driven.projectId, true, true).allowed).toBe(true);
+    const rows = stepRows(harness, driven.runId);
+    const effects = hostEffects(harness, driven.ownerSessionId);
+
+    expect(finalRevise(harness, driven)).toMatchObject({ allowed: true, value: { state: RunState.REVISION_REQUIRED } });
+    expect(harness.cp.runs.require(driven.runId).state).toBe(RunState.REVISION_REQUIRED);
+    expect(stepRows(harness, driven.runId)).toEqual(rows);
+    await harness.buzzAdapter.deliverPending();
+    expect(hostEffects(harness, driven.ownerSessionId)).toEqual(effects);
+    // The explicit door refuses it for the same reason, so the run waits for the owner, as before.
+    expect(await harness.cp.runs.dispatch(driven.runId)).toMatchObject({ allowed: false, reasonCode: ReasonCode.RUN_QUEUED_AWAITING_CTO });
+    expect(stepRows(harness, driven.runId)).toEqual(rows);
+  });
+
+  it("duplicate: the same FINAL_REVISE again, and the CEO's old run_dispatch nudge, change nothing, before and after a restart", async () => {
+    const first = makeHarness();
+    const driven = await atReview(first);
+    const request = expectReturnedToOwner(first, driven);
+    const rows = runRows(first, driven.runId);
+    const effects = hostEffects(first, driven.ownerSessionId);
+
+    expect(finalRevise(first, driven)).toMatchObject({ allowed: false, reasonCode: ReasonCode.RUN_TRANSITION_ILLEGAL });
+    expect(await first.cp.runs.dispatch(driven.runId)).toMatchObject({ allowed: false, reasonCode: ReasonCode.RUN_TRANSITION_ILLEGAL });
+    expect(runRows(first, driven.runId)).toEqual(rows);
+    expect(hostEffects(first, driven.ownerSessionId)).toEqual(effects);
+    first.cp.close();
+
+    const second = makeHarness({ root: first.root, repoPath: first.repoPath, clock: first.clock });
+    expect(finalRevise(second, driven)).toMatchObject({ allowed: false, reasonCode: ReasonCode.RUN_TRANSITION_ILLEGAL });
+    expect(await second.cp.runs.dispatch(driven.runId)).toMatchObject({ allowed: false, reasonCode: ReasonCode.RUN_TRANSITION_ILLEGAL });
+    expect(runRows(second, driven.runId)).toEqual(rows);
+    await second.buzzAdapter.deliverPending();
+    await second.buzzAdapter.deliverPending();
+    expect(hostEffects(second, driven.ownerSessionId)).toEqual({ hostCalls: 0, sendsToOwner: 1 });
+    expect(revisionRequests(second, driven.runId)).toEqual([expect.objectContaining({ messageId: request.messageId, status: "SENT" })]);
+  });
+});
