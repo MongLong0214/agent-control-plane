@@ -394,13 +394,17 @@ export interface BlastRadiusInput {
  * #1453 — what one repository's candidate changes, as the classifier reads it: its deleted paths (renames not
  * detected), and the added lines, read one path at a time with no context, of each schema path and of each other
  * changed text file whose content at the candidate head holds one of the words a destructive statement starts with.
- * A search git cannot answer reads every other changed path.
+ * A search git cannot answer reads every other changed path. A repository whose candidate changes no path deletes
+ * none either, so git is not asked (#1540): a freeze across many participating repositories reads only those that change.
  */
 const blastRadiusChangeOf = async (
   checkoutPath: string,
   repository: Pick<SnapshotRepository, "repositoryRole" | "baseHead" | "candidateHead" | "touchedPaths">,
   declared: BlastRadiusDeclaration | undefined,
 ): Promise<BlastRadiusRepositoryChange> => {
+  if (repository.touchedPaths.length === 0) {
+    return { repositoryRole: repository.repositoryRole, touchedPaths: repository.touchedPaths, deletedPaths: [], addedLines: {} };
+  }
   const range = `${repository.baseHead}..${repository.candidateHead}`;
   const deleted = await git(checkoutPath, ["diff", "--name-only", "--no-renames", "--diff-filter=D", ...PATCH_WITHOUT_PROGRAMS, range]);
   const deletedPaths = deleted.stdout.split("\n").map((line) => line.trim()).filter(Boolean);

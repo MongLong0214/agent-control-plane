@@ -1470,8 +1470,8 @@ describe("bootstrap_review_resume", () => {
       expect(freezes[0]!.evidence["attemptId"]).not.toEqual(freezes[1]!.evidence["attemptId"]);
       expect(f.h.scripted.invocations.filter(i => /Bootstrap plan review/.test(i.prompt))).toHaveLength(2);
       expect(f.h.cp.runs.require(f.run.runId).state).toBe("READY_FOR_CEO_REVIEW");
-      expect(await f.cto("run_ack", { idempotencyKey: "resume-ack", runId: f.run.runId, messageId: instruction.messageId,
-        bindingGeneration: instruction.bindingGeneration })).toMatchObject({ ok: true });
+      // The CTO's read of the instruction settled it.
+      expect(f.h.cp.outbox.get(instruction.messageId)?.status).toBe("ACKED");
     } finally { await f.close(); }
   });
 
@@ -1656,8 +1656,9 @@ describe("bootstrap_review_resume", () => {
           sessionId: next.sessionId, conversation: "REPLACED", reason: "fixture takeover", takeover: true }).allowed).toBe(true);
         expect(f.h.cp.outbox.claimDeliverable().some(m => m.messageId === message.messageId)).toBe(false);
       } else {
-        expect(await f.cto("run_ack", { idempotencyKey: "void-ack", runId: f.run.runId, messageId: message.messageId }))
-          .toMatchObject({ ok: false, reasonCode: "SNAPSHOT_DIGEST_MISMATCH" });
+        const owner = f.h.cp.runs.require(f.run.runId);
+        expect(f.h.cp.outbox.acknowledge(message.messageId, owner.ownerSessionId!, owner.ownerBindingGeneration!, owner.ownerSessionIncarnation!))
+          .toMatchObject({ allowed: false, reasonCode: "SNAPSHOT_DIGEST_MISMATCH" });
       }
       expect(f.h.cp.outbox.get(message.messageId)?.status).toBe("REJECTED");
       expect(f.h.cp.db.get("SELECT reason_code FROM outbox WHERE message_id = ?", [message.messageId]))
