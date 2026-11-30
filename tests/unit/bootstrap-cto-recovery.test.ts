@@ -55,7 +55,7 @@ const outage = async (f: BootstrapRuntimeFixture) => {
 describe("C1b: a revoked BOOTSTRAP_CTO is recovered on its own session, in the CEO's order", () => {
   it("outage → restore: probe, rotate (epoch+1, gen+1, same actor and session), deliver, attest, then ACTIVE and RUN_DISPATCH — every turn the same conversation in the same workdir", async () => {
     await withBootstrapRuntime(async (f) => {
-      // Each work turn reads what is addressed to it in band and acknowledges it, over the
+      // Each work turn reads what is addressed to it in band, which settles it, over the
       // connection its relay authenticated with the credential the daemon delivered for that turn.
       const handled: Array<{ generation: number; acked: unknown }> = [];
       f.claude.onWorkTurn = async (_request, credential) => {
@@ -66,12 +66,7 @@ describe("C1b: a revoked BOOTSTRAP_CTO is recovered on its own session, in the C
           ?.messages ?? []).filter((message) => message.kind === "RUN_DISPATCH");
         for (const message of messages) {
           const row = f.harness.cp.outbox.get(message.messageId);
-          const acked = await callMcpToolOverSocket(f.ctoSocket, as, "run_ack", {
-            idempotencyKey: `ack-${message.messageId}`,
-            runId: message.runId,
-            messageId: message.messageId,
-          });
-          handled.push({ generation: row?.bindingGeneration ?? -1, acked: acked["ok"] });
+          handled.push({ generation: row?.bindingGeneration ?? -1, acked: row?.status === "ACKED" });
         }
       };
       const { runId, ownerSessionId, roleKey } = await outage(f);
@@ -405,7 +400,6 @@ describe("B5 recovered bootstrap owner gets its pending in-band wake after crede
         expect(messages).toContainEqual(expect.objectContaining({ messageId, bindingGeneration: 2 }));
         processed.push(messageId);
         await processing;
-        expect(await f.cto(ownerSessionId, "run_ack", { runId, messageId })).toMatchObject({ ok: true });
       };
       const before = cp.outbox.listByRun(runId).map(m => m.messageId);
       try {
@@ -416,7 +410,8 @@ describe("B5 recovered bootstrap owner gets its pending in-band wake after crede
           { held: true, ids: [messageId], allowed: true },
         ]);
         expect(order).toEqual(["adopt", "attest", "restore", "claim"]);
-        expect(cp.outbox.get(messageId)).toMatchObject({ status: "PENDING", bindingGeneration: 2, attempts: 0 });
+        // The turn's read settled it while the turn is still running.
+        expect(cp.outbox.get(messageId)).toMatchObject({ status: "ACKED", bindingGeneration: 2, attempts: 0 });
         const scope = { runId, roleKey, targetSessionId: ownerSessionId,
           sessionIncarnation: cp.sessions.require(ownerSessionId).incarnation, bindingGeneration: 2 };
         // Even an explicit second wake cannot process a trigger the runtime already claimed.
@@ -440,7 +435,7 @@ describe("B5 recovered bootstrap owner gets its pending in-band wake after crede
 
   it("rewakes only the recovered run and role, leaving another current owner's pending message alone", async () => {
     await withBootstrapRuntime(async f => {
-      const { runId, ownerSessionId, roleKey, messageId } = await pendingRecovery(f);
+      const { ownerSessionId, roleKey, messageId } = await pendingRecovery(f);
       const other = await f.dispatchBootstrap();
       await f.awaitFinishedTurns(other.ownerSessionId, 1);
       const cp = f.harness.cp;
@@ -449,7 +444,8 @@ describe("B5 recovered bootstrap owner gets its pending in-band wake after crede
       const wake = vi.spyOn(cp.sessionRuntime, "wake");
       f.claude.onWorkTurn = async (_request, credential) => {
         if (credential?.sessionId !== ownerSessionId) return;
-        expect(await f.cto(ownerSessionId, "run_ack", { runId, messageId })).toMatchObject({ ok: true });
+        const read = await f.cto(ownerSessionId, "role_dispatch_pending", {});
+        expect((read.value as { messages: Array<{ messageId: string }> }).messages.map((m) => m.messageId)).toContain(messageId);
       };
       expect(await cp.bootstrapCtos.recover(roleKey)).toMatchObject({ allowed: true });
       await f.awaitFinishedTurns(ownerSessionId, 2);
