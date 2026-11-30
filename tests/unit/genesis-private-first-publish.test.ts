@@ -1,15 +1,18 @@
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import { executablePlanOf } from "../../src/bootstrap/bootstrap-plan.ts";
 import { createGitHubApiWritePort, type ObservedRepository, type RepositoryByIdPort } from "../../src/bootstrap/github-write-port.ts";
+import type { RepoFactoryPlanFixture } from "../../src/bootstrap/repo-factory-producer.ts";
+import { ManualClock } from "../../src/core/clock.ts";
 import { readProcessStartToken } from "../../src/core/process-argv.ts";
 import { Role, RunKind, SessionLifecycle } from "../../src/domain/types.ts";
 import { git } from "../../src/git/git.ts";
 import type { GitHubClient } from "../../src/github/github-kernel.ts";
 import type { HostProjectProvisioner } from "../../src/runtime/host-project-provisioner.ts";
 import { reviewBootstrapPlan } from "../helpers/bootstrap-plan.ts";
+import { InitializingGitHub } from "../helpers/bootstrap-runner.ts";
 import type { FakeRepository, Target } from "../helpers/fake-github-write-port.ts";
 import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
 import { GenesisGitHub, genesisPlanFixture } from "../helpers/genesis-github.ts";
@@ -149,7 +152,7 @@ describe("public genesis: a mismatch on GitHub's initialization keeps the reposi
 });
 
 describe("the production port addresses a repository by its numeric id", () => {
-  it("reads, clears and publishes at repositories/{numericId} only: never repos/{owner}/{name}, one field per write", async () => {
+  it("reads and clears at repositories/{numericId} only, never repos/{owner}/{name}, and has no publish", async () => {
     const calls: Array<{ method: string; path: string; body?: unknown }> = [];
     let description: string | null = "repo-factory:marker";
     let visibility = "private";
@@ -171,12 +174,12 @@ describe("the production port addresses a repository by its numeric id", () => {
     expect(await byId.observe(repository)).toMatchObject({ id: 1477175767, nodeId: "R_kgDOWAvp1w", visibility: "private", description: "repo-factory:marker" });
     expect(await byId.observeBranch(repository, "main")).toEqual({ name: "main", headSha: "a".repeat(40) });
     expect(await byId.clearDescription(repository)).toMatchObject({ id: 1477175767, description: null, visibility: "private" });
-    expect(await byId.publish(repository)).toMatchObject({ id: 1477175767, nodeId: "R_kgDOWAvp1w", visibility: "public" });
+    // A PATCH of visibility lands on whatever state the repository is in by then: the production port sends none.
+    expect(byId.publishIfUnchanged).toBeUndefined();
     expect(calls).toEqual([
       { method: "GET", path: "repositories/1477175767" },
       { method: "GET", path: "repositories/1477175767/branches/main" },
       { method: "PATCH", path: "repositories/1477175767", body: { description: "" } },
-      { method: "PATCH", path: "repositories/1477175767", body: { visibility: "public" } },
     ]);
     expect(calls.some((call) => call.path.startsWith("repos/"))).toBe(false);
   });
@@ -185,7 +188,7 @@ describe("the production port addresses a repository by its numeric id", () => {
     const calls: string[] = [];
     const client: GitHubClient = { request: async (method, path) => { calls.push(`${method} ${path}`); throw new Error("no request is expected"); } };
     const byId = createGitHubApiWritePort({ client }).repositoryById!;
-    await expect(byId.publish({ nodeId: "R_kgDOWAvp1w", id: Number.NaN })).rejects.toThrow("numeric repository id");
+    await expect(byId.clearDescription({ nodeId: "R_kgDOWAvp1w", id: Number.NaN })).rejects.toThrow("numeric repository id");
     expect(calls).toEqual([]);
   });
 
@@ -194,6 +197,45 @@ describe("the production port addresses a repository by its numeric id", () => {
     expect((await produceRepoFactoryResult(input)).allowed).toBe(false);
     const repo = port.repository("acme", "fixture")!;
     expect(createIntent(workDir)).toMatchObject({ respondedNodeId: repo.nodeId, respondedRepositoryId: port.numericId(repo) });
+  });
+});
+
+describe("public genesis on the production port: PUBLISH_STATE_UNENFORCED before the create", () => {
+  it("the production port itself: not one GitHub request, on every drive", async () => {
+    const requests: string[] = [];
+    const client: GitHubClient = {
+      request: async (method, path) => {
+        requests.push(`${method} ${path}`);
+        throw new Error("no GitHub request is expected");
+      },
+    };
+    const { input, workDir } = genesis();
+    const production = { ...input, github: { ...input.github, port: createGitHubApiWritePort({ client }) } };
+    for (const drive of [1, 2]) {
+      const decision = await produceRepoFactoryResult(production);
+      expect(decision.allowed, `drive ${drive}`).toBe(false);
+      if (decision.allowed) return;
+      expect(decision.evidence["refusal"], `drive ${drive}`).toBe("PUBLISH_STATE_UNENFORCED");
+      expect(decision.evidence["stoppedBefore"]).toBe("create-repository");
+      expect(decision.evidence["resumable"]).toBe(false);
+      expect(requests, `drive ${drive}`).toEqual([]);
+    }
+    expect(ledgerFiles(workDir)).toEqual([]);
+  });
+
+  it("the production port's shape on the double (writes by id, no conditional publish): 0 writes and reads, no ledger", async () => {
+    const { port, input, workDir } = genesis((p) => {
+      const { publishIfUnchanged: _unenforced, ...byId } = p.repositoryById!;
+      p.repositoryById = byId;
+    });
+    const decision = await produceRepoFactoryResult(input);
+    expect(decision.allowed).toBe(false);
+    if (decision.allowed) return;
+    expect(decision.evidence["refusal"]).toBe("PUBLISH_STATE_UNENFORCED");
+    expect(port.writes).toEqual([]);
+    expect(port.trace).toEqual([]);
+    expect(port.repository("acme", "fixture")).toBeUndefined();
+    expect(ledgerFiles(workDir)).toEqual([]);
   });
 });
 
@@ -241,14 +283,18 @@ describe("public genesis by id: clear the description, read it back empty, then 
       `repository:${node}:private`, // the create's own reread
       `repository:${node}:private`, // the initialized readback: node id, default branch
       `branch:main:${head}`, // its head, then fetched — the fetched tip the same — and proven parentless
-      `id-read:${node}:private:described`, // by id: still private, the marker in its description
+      // Each readback by id is one consistent read: the repository, main's head, the repository again.
+      `id-read:${node}:private:described`, // still private, the marker in its description
       `id-branch:main:${head}`, // main still at the verified root
+      `id-read:${node}:private:described`,
       `clear:${node}`,
-      `id-read:${node}:private:empty`, // the clear read back by id: empty, still private
+      `id-read:${node}:private:empty`, // the clear read back: empty, still private, main the default
       `id-branch:main:${head}`,
+      `id-read:${node}:private:empty`, // the readback the publish is sent on
       `publish:${node}`,
-      `id-read:${node}:public:empty`, // the publish read back by id
-      `id-branch:main:${head}`, // at the verified root: only now the receipt
+      `id-read:${node}:public:empty`, // the publish read back
+      `id-branch:main:${head}`,
+      `id-read:${node}:public:empty`, // at the verified root: only now the receipt
       `repository:${node}:public`, // protect-main's confirmation of the same node
       "protect:main",
     ]);
@@ -287,9 +333,11 @@ describe("public genesis by id: clear the description, read it back empty, then 
     const decision = await produceRepoFactoryResult(input);
     expect(decision.allowed, decision.allowed ? "" : decision.message + JSON.stringify(decision.evidence)).toBe(true);
     const node = port.repository("acme", "fixture")!.nodeId;
-    expect(port.trace.filter((entry) => /^(id-read|clear|publish):/.test(entry)).slice(0, 4)).toEqual([
+    expect(port.trace.filter((entry) => /^(id-read|clear|publish):/.test(entry)).slice(0, 6)).toEqual([
+      `id-read:${node}:private:empty`,
       `id-read:${node}:private:empty`,
       `clear:${node}`,
+      `id-read:${node}:private:empty`,
       `id-read:${node}:private:empty`,
       `publish:${node}`,
     ]);
@@ -318,6 +366,76 @@ describe("public genesis by id: clear the description, read it back empty, then 
     expect([port.clears, port.publishes]).toEqual([1, 0]);
     expect(port.visibilityChanges).toEqual([]);
     expect(repo.visibility).toBe("private");
+  });
+});
+
+describe("public genesis by id: the default branch changed while main's head is read (on the double)", () => {
+  /** The double changes the default branch to `other` during the nth read of main's head by id. */
+  const changeDuringBranchRead = (n: number) => (p: GenesisGitHub) => {
+    const byId = p.repositoryById as RepositoryByIdPort;
+    let reads = 0;
+    p.repositoryById = {
+      ...byId,
+      observeBranch: async (repository, branch) => {
+        if (++reads === n) {
+          const repo = p.created[0]!;
+          await git(repo.bare, ["branch", "other", "main"]);
+          repo.defaultBranch = "other";
+        }
+        return byId.observeBranch(repository, branch);
+      },
+    };
+  };
+
+  it("in the readback the publish is sent on: refused before the publish, the repository private", async () => {
+    // Reads of main by id: 1 before the clear, 2 after it — the one right before the publish.
+    const { port, input } = genesis(changeDuringBranchRead(2));
+    const decision = await produceRepoFactoryResult(input);
+    expect(decision.allowed).toBe(false);
+    if (decision.allowed) return;
+    expect(decision.evidence["refusal"]).toBe("RESUMED_RESOURCE_DRIFTED");
+    expect(decision.evidence["observedDefaultBranch"]).toBe("other");
+    expect(decision.evidence["published"]).toBe(false);
+    expect([port.clears, port.publishes]).toEqual([1, 0]);
+    expect(port.visibilityChanges).toEqual([]);
+    expect(port.created[0]!.visibility).toBe("private");
+  });
+
+  it("at the moment of the publish: the conditional publish does not apply, nothing is published, and the drift is reported", async () => {
+    let changed = false;
+    const { port, input } = genesis((p) => {
+      p.beforeIdWrite = async () => {
+        if (changed || p.clears === 0 || !p.trace.at(-1)!.startsWith("publish:")) return;
+        changed = true;
+        const repo = p.created[0]!;
+        await git(repo.bare, ["branch", "other", "main"]);
+        repo.defaultBranch = "other";
+      };
+    });
+    const decision = await produceRepoFactoryResult(input);
+    expect(changed, "the default branch changed under the publish").toBe(true);
+    expect(decision.allowed).toBe(false);
+    if (decision.allowed) return;
+    expect(port.trace).toContain(`publish-refused:${port.created[0]!.nodeId}`);
+    expect(port.visibilityChanges).toEqual([]);
+    expect(port.created[0]!.visibility).toBe("private");
+    expect(decision.evidence["refusal"]).toBe("RESUMED_RESOURCE_DRIFTED");
+    expect(decision.evidence["observedDefaultBranch"]).toBe("other");
+    expect(decision.evidence["published"]).toBe(false);
+  });
+
+  it("in the readback after the publish: reported as published and drifted, the visibility never changed back, and no receipt", async () => {
+    const { port, input, workDir } = genesis(changeDuringBranchRead(3));
+    const decision = await produceRepoFactoryResult(input);
+    expect(decision.allowed).toBe(false);
+    if (decision.allowed) return;
+    expect(decision.evidence["refusal"]).toBe("RESUMED_RESOURCE_DRIFTED");
+    expect(decision.evidence["observedDefaultBranch"]).toBe("other");
+    expect(decision.evidence["published"]).toBe(true);
+    expect(decision.message).toContain("not changed back");
+    expect(port.visibilityChanges).toEqual([{ nodeId: port.created[0]!.nodeId, visibility: "public" }]);
+    expect(port.created[0]!.visibility).toBe("public");
+    expect(ledgerOf(workDir).receipts.find((r) => r.operationId === "create-repository")).toBeUndefined();
   });
 });
 
@@ -495,58 +613,141 @@ describe("public genesis: the name re-pointed at another repository", () => {
   });
 });
 
-describe("public genesis through the bootstrap runner: writes by id ask the CONFIRM's authority", () => {
-  const contract = { goal: "bootstrap", why: "owner request", scope: [], nonGoals: [], acceptance: ["developable"], priority: "NORMAL" as const, humanGate: [], references: [] };
+type Produced = Awaited<ReturnType<ReturnType<typeof makeHarness>["cp"]["bootstrapProducer"]["produceAndActivateApproved"]>>;
 
-  it("the CEO replaced before the description clear: neither the clear nor the publish is sent, and the repository stays private", async () => {
-    const root = realpathSync(tempDir("genesis-by-id-authority-"));
-    const home = join(root, "home");
-    mkdirSync(home);
-    const port = new GenesisGitHub(root);
-    const host: HostProjectProvisioner = { async invoke() { throw new Error("host readiness remains pending"); } };
-    const h = makeHarness({ repoFactory: { workRoot: join(root, "factory"), githubPort: port }, residentProvisioner: { home, port: host } });
-    try {
-      h.cp.residentProjects.attachSubscriber(async () => true);
-      const exited = spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], { detached: true, stdio: "ignore" });
-      const writer = { pid: exited.pid!, startToken: readProcessStartToken(exited.pid!)!, startedAt: new Date().toISOString(), processGroup: exited.pid! };
-      const gone = new Promise((resolve) => exited.once("exit", resolve));
-      exited.kill("SIGKILL");
-      await gone;
-      h.cp.bootstrapProducer.attachWriterLock(() => true, () => writer);
-      const run = h.cp.runs.create({ kind: RunKind.PROJECT_BOOTSTRAP, executionMode: "STANDARD", contract });
-      if (!run.allowed) throw new Error(run.message);
-      await dispatchBootstrapRun(h.cp, h.clock, run.value.runId);
-      const f = genesisPlanFixture();
-      const reviewed = await reviewBootstrapPlan(h, run.value.runId, { ...f.artifact.content, requestDigest: h.cp.runs.get(run.value.runId)!.contractDigest });
-      // The first read by id — right before the clear — is where the CEO changes.
-      const byId = port.repositoryById as RepositoryByIdPort;
-      let replaced = false;
-      port.repositoryById = {
+/** A confirmed genesis bootstrap through the composed runner, driven by CONFIRMs the test makes. */
+async function throughRunner(
+  configure: (port: GenesisGitHub, replaceCeo: () => string) => void,
+  verify: (context: { port: GenesisGitHub; drive: (ceoSessionId?: string) => Promise<Produced>; restoreCeo: () => Promise<void>; phase: () => string | undefined }) => Promise<void>,
+): Promise<void> {
+  const contract = { goal: "bootstrap", why: "owner request", scope: [], nonGoals: [], acceptance: ["developable"], priority: "NORMAL" as const, humanGate: [], references: [] };
+  const root = realpathSync(tempDir("genesis-by-id-runner-"));
+  const home = join(root, "home");
+  mkdirSync(home);
+  const port = new GenesisGitHub(root);
+  const host: HostProjectProvisioner = { async invoke() { throw new Error("host readiness remains pending"); } };
+  const h = makeHarness({ repoFactory: { workRoot: join(root, "factory"), githubPort: port }, residentProvisioner: { home, port: host } });
+  try {
+    h.cp.residentProjects.attachSubscriber(async () => true);
+    // The earlier attempt's writer is a process proven gone, as after a crash.
+    const exited = spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], { detached: true, stdio: "ignore" });
+    const writer = { pid: exited.pid!, startToken: readProcessStartToken(exited.pid!)!, startedAt: new Date().toISOString(), processGroup: exited.pid! };
+    const gone = new Promise((resolve) => exited.once("exit", resolve));
+    exited.kill("SIGKILL");
+    await gone;
+    h.cp.bootstrapProducer.attachWriterLock(() => true, () => writer);
+    const run = h.cp.runs.create({ kind: RunKind.PROJECT_BOOTSTRAP, executionMode: "STANDARD", contract });
+    if (!run.allowed) throw new Error(run.message);
+    await dispatchBootstrapRun(h.cp, h.clock, run.value.runId);
+    const f = genesisPlanFixture();
+    const reviewed = await reviewBootstrapPlan(h, run.value.runId, { ...f.artifact.content, requestDigest: h.cp.runs.get(run.value.runId)!.contractDigest });
+    configure(port, () => {
+      const replacement = h.cp.sessions.create({ provider: "scripted", model: "replacement" });
+      h.cp.sessions.transition(replacement.sessionId, SessionLifecycle.READY, "replacement");
+      const bound = h.cp.bindings.switchTo({ role: Role.CEO, sessionId: replacement.sessionId, reason: "the CEO changed during the publication", conversation: "REPLACED" });
+      expect(bound.allowed, JSON.stringify(bound)).toBe(true);
+      return replacement.sessionId;
+    });
+    const drive = async (ceoSessionId = reviewed.ceoSessionId): Promise<Produced> => {
+      if (ceoSessionId !== reviewed.ceoSessionId) await h.cp.continuity.evaluate("the replacement CEO confirms");
+      h.clock.advance(1000);
+      return h.cp.bootstrapProducer.produceAndActivateApproved({ runId: run.value.runId, candidateSnapshotDigest: reviewed.snapshotDigest, ceoSessionId, rationale: "reviewed" });
+    };
+    /** The CEO the CONFIRM was reviewed for holds the role again. */
+    const restoreCeo = async (): Promise<void> => {
+      const bound = h.cp.bindings.switchTo({ role: Role.CEO, sessionId: reviewed.ceoSessionId, reason: "the reviewed CEO holds the role again", conversation: "SURVIVED" });
+      expect(bound.allowed, JSON.stringify(bound)).toBe(true);
+      await h.cp.continuity.evaluate("the reviewed CEO confirms again");
+    };
+    await verify({ port, drive, restoreCeo, phase: () => h.cp.bootstrapApplications.get(run.value.runId)?.phase });
+  } finally {
+    h.cp.close();
+  }
+}
+
+describe("public genesis through the bootstrap runner", () => {
+  it.each([
+    ["clear", (p: GenesisGitHub) => p.clears === 0],
+    ["publish", (p: GenesisGitHub) => p.clears === 1],
+  ] as const)("the CEO replaced right before the %s: it is not sent and not recorded as sent, and an authorized CONFIRM sends it once and publishes", async (which, before) => {
+    let replacement: string | undefined;
+    await throughRunner((p, replaceCeo) => {
+      const byId = p.repositoryById as RepositoryByIdPort;
+      p.repositoryById = {
         ...byId,
         observe: async (repository) => {
-          if (!replaced) {
-            replaced = true;
-            const replacement = h.cp.sessions.create({ provider: "scripted", model: "replacement" });
-            h.cp.sessions.transition(replacement.sessionId, SessionLifecycle.READY, "replacement");
-            const bound = h.cp.bindings.switchTo({ role: Role.CEO, sessionId: replacement.sessionId, reason: "the CEO changed during the publication", conversation: "REPLACED" });
-            expect(bound.allowed, JSON.stringify(bound)).toBe(true);
-          }
+          // The by-id read right before the write is where the CEO changes.
+          if (replacement === undefined && before(p)) replacement = replaceCeo();
           return byId.observe(repository);
         },
       };
-      const refused = await h.cp.bootstrapProducer.produceAndActivateApproved({
-        runId: run.value.runId, candidateSnapshotDigest: reviewed.snapshotDigest, ceoSessionId: reviewed.ceoSessionId, rationale: "reviewed",
-      });
-      expect(replaced, "the CEO was replaced at the read by id").toBe(true);
-      expect(refused.allowed).toBe(false);
-      if (refused.allowed) return;
-      expect(refused.evidence["refusal"]).toBe("CEO_ADMISSION_LOST");
-      expect([port.clears, port.publishes]).toEqual([0, 0]);
-      expect([port.descriptionChanges, port.visibilityChanges]).toEqual([[], []]);
+    }, async ({ port, drive, restoreCeo, phase }) => {
+      const first = await drive();
+      expect(replacement, "the CEO was replaced at the read by id").toBeDefined();
+      expect(first).toMatchObject({ allowed: false, evidence: { refusal: "CEO_ADMISSION_LOST" } });
+      expect([port.clears, port.publishes]).toEqual(which === "clear" ? [0, 0] : [1, 0]);
+      expect(port.visibilityChanges).toEqual([]);
       expect(port.repository("acme", "fixture")!.visibility).toBe("private");
+      await restoreCeo();
+      const second = await drive();
+      expect(JSON.stringify(second)).not.toMatch(/_UNCONFIRMED|CONFLICT/);
+      expect([port.clears, port.publishes]).toEqual([1, 1]);
+      expect(port.repository("acme", "fixture")!.visibility).toBe("public");
       expect(port.creates).toBe(1);
-    } finally {
-      h.cp.close();
-    }
+      expect(phase()).toBe("WRITTEN");
+    });
+  });
+
+  it("a publish that landed with its answer and readback lost, then the name reused: the next CONFIRM reads the original by the ledger's ids and reports it public", async () => {
+    await throughRunner((p) => { p.publishFault = "response-and-readback"; }, async ({ port, drive, phase }) => {
+      const first = await drive();
+      expect(first).toMatchObject({ allowed: false, evidence: { refusal: "REMOTE_REFUSED" } });
+      const { ours, other } = await repoint(port);
+      const before = port.trace.length;
+      const second = await drive();
+      expect(second).toMatchObject({ allowed: false, evidence: { refusal: "BOOTSTRAP_APPLICATION_STRANDED" } });
+      if (second.allowed) return;
+      expect((second.evidence["evidence"] as Record<string, unknown>)["recordedRepository"]).toEqual({
+        nodeId: ours.nodeId, id: port.numericId(ours), fullName: "acme/fixture-moved", visibility: "public", description: null, defaultBranch: "main",
+      });
+      expect(port.trace.slice(before)).toContain(`id-read:${ours.nodeId}:public:empty`);
+      expect([port.clears, port.publishes]).toEqual([1, 1]);
+      expect([other.visibility, other.description]).toEqual(["private", "another repository"]);
+      expect(phase()).toBe("STRANDED");
+    });
+  });
+});
+
+describe("a non-genesis create-only plan is unchanged", () => {
+  it("completes with a port that fetches into a local ref without writing FETCH_HEAD", async () => {
+    const root = tempDir("create-only-no-fetch-head-");
+    const github = new InitializingGitHub(root);
+    vi.spyOn(github, "fetchBranch").mockImplementation(async (target, branch, checkoutPath) => {
+      const repository = github.repository(target.owner, target.name)!;
+      await git(checkoutPath, ["fetch", "-q", "--no-write-fetch-head", repository.bare, `refs/heads/${branch}:refs/remotes/source/${branch}`]);
+    });
+    const ops = [{ operationId: "create-repository:fixture", resourceType: "repository", resourceIdentity: "github:acme/fixture", desiredState: { visibility: "public", autoInit: true } }];
+    const decision = await produceRepoFactoryResult({
+      plan: {
+        runId: "run_create_only_no_fetch_head",
+        bootstrapOperationId: "bootstrap_create_only",
+        requestDigest: "sha256:" + "a".repeat(64),
+        planDigest: "sha256:" + "b".repeat(64),
+        projectManifestDigest: "sha256:" + "c".repeat(64),
+        repositoryRole: "primary",
+        defaultBranch: "main",
+        verificationCommandId: "clean-tree",
+        verificationKind: "CLEAN_TREE",
+        githubOperations: ops,
+      } as unknown as RepoFactoryPlanFixture,
+      workDir: join(root, "workdir"),
+      clock: new ManualClock("2026-10-10T00:00:00.000Z"),
+      github: {
+        port: github,
+        authority: { owner: "acme", visibility: "public", approvedOperations: ops.map(({ operationId, resourceType, resourceIdentity }) => ({ operationId, resourceType, resourceIdentity })) },
+      },
+    } as Parameters<typeof produceRepoFactoryResult>[0]);
+    expect(decision.allowed, JSON.stringify(decision)).toBe(true);
+    expect(github.repository("acme", "fixture")!.visibility).toBe("public");
   });
 });

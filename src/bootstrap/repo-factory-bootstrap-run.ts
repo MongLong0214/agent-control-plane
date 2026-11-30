@@ -43,6 +43,7 @@ import {
   githubLedgerPath,
   preflightGitHubOperations,
   readGitHubLedger,
+  readRecordedRepository,
   toExternalWriteReceipt,
   type GitHubExecutionPlan,
   type GitHubOperation,
@@ -845,7 +846,8 @@ export class RepoFactoryBootstrapRunner {
             // Unrecorded, the intent stays in doubt: nothing is sent either way.
           }
         }
-        throw acpError(holds.reasonCode, holds.message, holds.evidence);
+        // Refused before the request starts: marked so, and a recorded by-id write is taken back rather than held in doubt.
+        throw acpError(holds.reasonCode, holds.message, { ...holds.evidence, requestNotSent: true });
       }
       if (kind === null) return;
       const exemption = [...exemptAtStart.values()].find((intent) => intent.resourceType === kind);
@@ -1403,10 +1405,14 @@ export class RepoFactoryBootstrapRunner {
               beforeWrite(null);
               return byId.clearDescription(repository);
             },
-            publish: async (repository) => {
-              beforeWrite(null);
-              return byId.publish(repository);
-            },
+            ...(byId.publishIfUnchanged === undefined
+              ? {}
+              : {
+                  publishIfUnchanged: async (repository, expected) => {
+                    beforeWrite(null);
+                    return byId.publishIfUnchanged!(repository, expected);
+                  },
+                }),
           };
           return guarded;
         }
@@ -1668,6 +1674,9 @@ export class RepoFactoryBootstrapRunner {
       recordedNodeId,
       createSent: pending !== undefined,
       ledgerPath,
+      // The name resolves to another repository: the one this run's create was answered with is read by the ids
+      // the ledger recorded, never the name, so what it really is — and whether a publish landed — is reported.
+      ...(receipt === undefined ? await readRecordedRepository(this.deps.githubPort, pending) : {}),
     };
     // #1231 — a supersede whose retired predecessor has this same repository name: the predecessor's repository is
     // deleted outside ACP, before the create. While the name still resolves to a repository this run never sent a

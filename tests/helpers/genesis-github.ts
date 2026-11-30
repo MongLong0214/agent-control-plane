@@ -168,9 +168,11 @@ export class GenesisGitHub extends FakeGitHub {
   }
 
   /**
-   * A repository addressed by its node id, which the production port does not have (no ID-bound GitHub.com
-   * write is proven): each call finds the repository by its node id alone, whatever name now points where.
-   * Set to `undefined` to stand for the production port, on which a public genesis stops PUBLISH_UNBOUND.
+   * A repository addressed by its ids: each call finds the repository by its node id and numeric id alone,
+   * whatever name now points where. Unlike the production port it publishes, conditionally
+   * (`publishIfUnchanged`), so the steps after a public genesis's publish are verified here, on the double only.
+   * Set to `undefined` for a port with no writes by id (PUBLISH_UNBOUND), or drop `publishIfUnchanged` for the
+   * production port's shape (PUBLISH_STATE_UNENFORCED).
    */
   repositoryById: RepositoryByIdPort | undefined = {
     observe: async (repository) => {
@@ -199,10 +201,17 @@ export class GenesisGitHub extends FakeGitHub {
         this.descriptionChanges.push({ nodeId: repo.nodeId, description: "" });
       });
     },
-    publish: async (repository) => {
+    // The conditional publish the production port lacks: checked and applied in one step, after any change the
+    // test makes at the moment of the request (`beforeIdWrite`).
+    publishIfUnchanged: async (repository, expected) => {
       this.trace.push(`publish:${repository.nodeId}`);
       this.publishes++;
-      return this.idWrite(repository, this.publishFault, () => { this.publishFault = null; }, (repo) => {
+      return this.idWrite(repository, this.publishFault, () => { this.publishFault = null; }, async (repo) => {
+        const head = await git(repo.bare, ["rev-parse", "--verify", `refs/heads/${expected.defaultBranch}^{commit}`], { allowFailure: true });
+        if (repo.defaultBranch !== expected.defaultBranch || head.exitCode !== 0 || head.stdout.trim() !== expected.head) {
+          this.trace.push(`publish-refused:${repository.nodeId}`);
+          return;
+        }
         repo.visibility = "public";
         this.visibilityChanges.push({ nodeId: repo.nodeId, visibility: "public" });
       });
@@ -228,13 +237,13 @@ export class GenesisGitHub extends FakeGitHub {
     return { nodeId: repo.nodeId, id: this.numericId(repo), fullName: `${repo.owner}/${repo.name}`, visibility: repo.visibility, description: repo.description, defaultBranch: repo.defaultBranch };
   }
 
-  private async idWrite(repository: RepositoryIdentity, fault: string | null, spend: () => void, change: (repo: FakeRepository) => void): Promise<ObservedRepository> {
+  private async idWrite(repository: RepositoryIdentity, fault: string | null, spend: () => void, change: (repo: FakeRepository) => void | Promise<void>): Promise<ObservedRepository> {
     await this.beforeIdWrite?.(repository.nodeId);
     const repo = this.byId(repository);
     if (repo === undefined) throw new Error(`HTTP 404 no repository ${repository.id}`);
     if (fault !== null) spend();
     if (fault === "request") throw new Error("connection reset before the write reached GitHub");
-    if (fault !== "ignored") change(repo);
+    if (fault !== "ignored") await change(repo);
     if (fault === "response" || fault === "response-and-readback") {
       if (fault === "response-and-readback") this.failIdRead = true;
       throw new Error("connection reset after the write reached GitHub");
