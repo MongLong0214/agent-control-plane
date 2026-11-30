@@ -3,7 +3,7 @@ import { join } from "node:path";
 
 import { Role, roleKeyFor } from "../domain/types.ts";
 import { buzzMessageEventId, ownerMessagePointerOf } from "../ingress/buzz-message.ts";
-import { resolveCeoBuzzIdentity } from "../session/ceo-buzz-identity.ts";
+import { readCeoRecord, type CeoRecord, type CeoStanding } from "../session/ceo-buzz-identity.ts";
 import { MessageKind } from "../outbox/envelope.ts";
 import type { PendingInBandRow, QueuedBuzzMessage, SignedEvent } from "./buzz-channel.ts";
 
@@ -68,31 +68,24 @@ export const readDaemonDb = <T>(stateDir: string, read: (db: DaemonReads) => T, 
   }
 };
 
-/** How long the bound CEO's key is remembered, as a value in memory, before the database is asked again. */
-export const CEO_KEY_CACHE_MS = 5_000;
-
 /**
- * The bound CEO's key as of the last time it was asked, at most five seconds old, and empty (nobody is heard) when the
- * database cannot be read. The cache is the key itself; no handle is kept to refresh it.
+ * Who the CEO is and whether it may be delivered to now, read fresh from the daemon's one CEO record for each decision
+ * and never cached: the database is opened for that one read and closed again. `null` when there is no CEO record. An
+ * unreadable database answers a CEO that is not named and not decided (`runtime-lost`, no identity): nothing is
+ * delivered, and what was already held stays held.
  */
-export const ceoPubkeyResolver = (
-  stateDir: string,
-  options: { readonly open?: DaemonDbOpener; readonly now?: () => number } = {},
-): (() => readonly string[]) => {
-  const now = options.now ?? Date.now;
-  let askedAt = Number.NEGATIVE_INFINITY;
-  let cached: readonly string[] = [];
-  return () => {
-    const at = now();
-    if (at - askedAt < CEO_KEY_CACHE_MS) return cached;
-    askedAt = at;
+export const ceoRecordReader = (stateDir: string, open?: DaemonDbOpener): (() => { identity: string | null; standing: CeoStanding; generation: number; sameIdentitySince: number } | null) =>
+  () => {
+    let record: CeoRecord | null;
     try {
-      return (cached = readDaemonDb(stateDir, ceoPubkeysFromDb, options.open) ?? []);
+      const read = readDaemonDb(stateDir, (db) => ({ record: readCeoRecord(db) }), open);
+      if (read === null) return { identity: null, standing: "runtime-lost", generation: 0, sameIdentitySince: 0 };
+      record = read.record;
     } catch {
-      return (cached = []);
+      return { identity: null, standing: "runtime-lost", generation: 0, sameIdentitySince: 0 };
     }
+    return record === null ? null : { identity: record.identity !== null && /^[0-9a-f]{64}$/u.test(record.identity) ? record.identity : null, standing: record.standing, generation: record.generation, sameIdentitySince: record.sameIdentitySince };
   };
-};
 
 /** The queue's pending messages for this project's CTO, read with the database opened for that one read. */
 export const backlogReader = (stateDir: string, projectId: string, open?: DaemonDbOpener): (() => QueuedBuzzMessage[]) =>
@@ -159,21 +152,6 @@ export const answeredSinceReader = (stateDir: string, projectId: string, open?: 
     const ms = oldest ? Date.parse(oldest) : Number.NaN;
     return Number.isFinite(ms) ? Math.max(0, Math.floor(ms / 1000) - 3600) : null;
   }, open) ?? null;
-
-/**
- * The bound CEO's Buzz identity, by the daemon's own rule (`resolveCeoBuzzIdentity`): the live CEO session's identity, and
- * when that session has none, the latest identified CEO binding's. Reading only the live session heard nobody on a CEO
- * whose current session was never bound to an identity, while the daemon admitted that CEO's mail by the fallback.
- */
-export const ceoPubkeysFromDb = (db: DaemonReads): readonly string[] => {
-  const ceo = db.get<{ session_id: string }>(
-    "SELECT session_id FROM assignments WHERE role_key = ? AND status = 'ACTIVE' ORDER BY binding_generation DESC LIMIT 1",
-    [roleKeyFor(Role.CEO)],
-  );
-  if (!ceo) return [];
-  const identity = resolveCeoBuzzIdentity(db, ceo.session_id);
-  return identity !== null && /^[0-9a-f]{64}$/u.test(identity) ? [identity] : [];
-};
 
 interface OutboxRow {
   payload_json: string;

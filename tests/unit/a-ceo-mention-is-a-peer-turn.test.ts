@@ -18,6 +18,7 @@ import { deny } from "../../src/core/errors.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
 import {
   buzzMentionInputFor,
+  buzzPeerRegistry,
   buzzMentionSubscriberRegistry,
   ownerMessageLedger,
   createBuzzMessageIngress,
@@ -540,7 +541,7 @@ describe("#1038 a bound CEO's Buzz mention is a peer turn for the bound PRIMARY_
     }
   });
 
-  it("delivers using the latest previous CEO identity when a new generation has no identity", async () => {
+  it("queues mail under the latest previous CEO identity, held and not trusted, when a new generation has no identity", async () => {
     const fixture = await startPeerFixture();
     try {
       const { harness } = fixture;
@@ -963,7 +964,7 @@ describe("#1044 a queued peer message keeps its identity fence until it is hande
   ): { claimed: { text: string; principal: string; messageId: string } | null; withheld: { messageId: string }[] } =>
     value as never;
 
-  it("withholds a queued peer message from its CTO after the CEO rotates, writing nothing, and lets the holder reject it", async () => {
+  it("settles a queued peer message as discarded once another CEO identity is bound, and the CTO is handed nothing from it", async () => {
     const fixture = await startPeerFixture();
     try {
       const { harness } = fixture;
@@ -972,17 +973,16 @@ describe("#1044 a queued peer message keeps its identity fence until it is hande
       const [peerRow] = fixture.peerRows();
       expect(peerRow?.status).toBe("PENDING");
 
-      // Admitted under CEO generation 1; the hand-over is asked for under generation 2.
+      // Admitted under CEO generation 1; the hand-over is asked for under generation 2, another identity.
       rotateCeo(fixture, { sameKey: false });
       const ledger = ownerMessageLedger(harness.cp);
-      const before = fixture.writes();
       const refused = ledger.claim(fixture.holder());
       expect(refused.allowed).toBe(true);
       const handover = claimOf(refused.allowed ? refused.value : null);
       expect(handover.claimed).toBeNull();
-      expect(handover.withheld.map((row) => row.messageId)).toEqual([peerRow!.message_id]);
-      expect(fixture.writes()).toBe(before);
-      expect(fixture.peerRows()[0]!.status).toBe("PENDING");
+      expect(handover.withheld).toEqual([]);
+      expect(fixture.peerRows()[0]!.status).toBe("REJECTED");
+      expect(harness.cp.db.get("SELECT 1 AS one FROM audit_events WHERE kind = 'BUZZ_PEER_REFUSED' AND evidence_json LIKE ?", [`%${peerRow!.message_id}%`])).toBeDefined();
 
       // It does not stop the queue: the owner's message behind it is handed over.
       await fixture.relayDelivers(fixture.mention(fixture.owner, { text: "뒤에 온 주인의 메시지" }));
@@ -991,12 +991,6 @@ describe("#1044 a queued peer message keeps its identity fence until it is hande
         text: "뒤에 온 주인의 메시지",
         principal: "owner",
       });
-
-      // The holder retires it by id; that is the one write that does, and it settles its turn.
-      expect(ledger.reject(peerRow!.message_id, fixture.holder()).reasonCode).toBe(ReasonCode.OK);
-      expect(fixture.peerRows()[0]!.status).toBe("REJECTED");
-      const claim = JSON.parse(fixture.admitted(peerEvent.id)!.turn_claim_json!) as Record<string, unknown>;
-      expect(claim["noReplyAt"]).toEqual(expect.any(String));
     } finally {
       await fixture.close();
     }
@@ -1263,6 +1257,110 @@ describe("#1038 the subscriber's sink presents what the relay signed", () => {
         event: fixture.mention(fixture.owner),
       });
       expect(ownerInput.peer).toBeUndefined();
+    } finally {
+      await fixture.close();
+    }
+  });
+});
+
+/** What dead-binding recovery records beside its revoke: the structured marker, not the reason's text. */
+const loseCeoRuntime = (fixture: PeerFixture): void => {
+  const { harness } = fixture;
+  const assignment = harness.cp.db.get<{ assignment_id: string; binding_generation: number }>(
+    "SELECT assignment_id, binding_generation FROM assignments WHERE role_key = 'CEO' ORDER BY binding_generation DESC LIMIT 1", [])!;
+  expect(harness.cp.bindings.revoke(roleKeyFor(Role.CEO), "dead canonical binding recovery: process is gone").reasonCode).toBe(ReasonCode.OK);
+  harness.cp.audit.record({
+    kind: "DEAD_BINDING_RECOVERED", reasonCode: ReasonCode.OK, roleKey: roleKeyFor(Role.CEO),
+    evidence: { assignmentId: assignment.assignment_id, releasedGeneration: assignment.binding_generation },
+  });
+  expect(harness.cp.sessions.transition(fixture.ceoSession.sessionId, SessionLifecycle.STOPPED, "gone").reasonCode).toBe(ReasonCode.OK);
+};
+
+describe("the CEO's identity is the one record, not the runtime binding (2026-11-30)", () => {
+  const claimOf = (value: unknown): { claimed: { text: string; messageId: string } | null } => value as never;
+
+  it("keeps CEO mail queued, not refused, while only the runtime is lost, and hands it over once after the same identity is bound again", async () => {
+    const fixture = await startPeerFixture();
+    try {
+      const queuedBefore = fixture.mention(fixture.ceo, { text: "queued before the loss" });
+      await fixture.relayDelivers(queuedBefore);
+      loseCeoRuntime(fixture);
+      expect(buzzPeerRegistry(fixture.harness.cp).currentCeo()).toMatchObject({ channelIdentity: fixture.ceo.pubkey, standing: "runtime-lost" });
+
+      const during = fixture.mention(fixture.ceo, { text: "sent while unbound" });
+      await fixture.relayDelivers(during);
+      expect(fixture.refusedWith(ReasonCode.INGRESS_ACTOR_NOT_ALLOWLISTED)).toBe(0);
+      expect(fixture.peerRows()).toHaveLength(2);
+
+      const ledger = ownerMessageLedger(fixture.harness.cp);
+      const withheld = ledger.claim(fixture.holder());
+      expect(claimOf(withheld.allowed ? withheld.value : null).claimed).toBeNull();
+      expect(fixture.peerRows().map((row) => row.status)).toEqual(["PENDING", "PENDING"]);
+
+      const readopted = readySession(fixture.harness, "ceo-readopted", null);
+      bindCeoSession(fixture.harness, readopted);
+      bindChannelIdentity(fixture.harness, readopted, fixture.ceo.pubkey);
+      const texts: string[] = [];
+      for (let i = 0; i < 3; i += 1) {
+        const taken = ledger.claim(fixture.holder());
+        const claimed = claimOf(taken.allowed ? taken.value : null).claimed;
+        if (claimed === null) break;
+        texts.push(claimed.text);
+        expect(ledger.complete(claimed.messageId, fixture.holder()).reasonCode).toBe(ReasonCode.OK);
+      }
+      expect(texts).toEqual(["queued before the loss", "sent while unbound"]);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  it("refuses CEO mail once an operator ended the binding, though the assignment row still names the key", async () => {
+    const fixture = await startPeerFixture();
+    try {
+      expect(fixture.harness.cp.bindings.revoke(roleKeyFor(Role.CEO), "operator stopped the CEO").reasonCode).toBe(ReasonCode.OK);
+      expect(buzzPeerRegistry(fixture.harness.cp).currentCeo()).toMatchObject({ standing: "decision" });
+      await fixture.relayDelivers(fixture.mention(fixture.ceo, { text: "after the operator stopped it" }));
+      expect(fixture.refusedWith(ReasonCode.INGRESS_ACTOR_NOT_ALLOWLISTED)).toBe(1);
+      expect(fixture.peerRows()).toEqual([]);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  it("names the assignment session's key, not the serving runtime's, after a same-generation runtime move", async () => {
+    const fixture = await startPeerFixture();
+    try {
+      const moved = moveCeoRuntime(fixture);
+      bindChannelIdentity(fixture.harness, moved, fixture.ceoNext.pubkey);
+      expect(buzzPeerRegistry(fixture.harness.cp).currentCeo()?.channelIdentity).toBe(fixture.ceo.pubkey);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  it.each([["a claim while B is bound", true], ["no claim in between", false]])("never hands over mail queued for A after A, then B, then A again (%s)", async (_name, claimWhileB) => {
+    const fixture = await startPeerFixture();
+    try {
+      loseCeoRuntime(fixture);
+      await fixture.relayDelivers(fixture.mention(fixture.ceo, { text: "queued for A while unbound" }));
+      expect(fixture.peerRows()).toHaveLength(1);
+
+      const b = readySession(fixture.harness, "ceo-b", null);
+      bindCeoSession(fixture.harness, b);
+      bindChannelIdentity(fixture.harness, b, fixture.ceoNext.pubkey);
+      const ledger = ownerMessageLedger(fixture.harness.cp);
+      if (claimWhileB) {
+        const whileB = ledger.claim(fixture.holder());
+        expect(claimOf(whileB.allowed ? whileB.value : null).claimed).toBeNull();
+        expect(fixture.peerRows()[0]!.status).toBe("REJECTED");
+      }
+      expect(fixture.harness.cp.bindings.revoke(roleKeyFor(Role.CEO), "CEO rotated back").reasonCode).toBe(ReasonCode.OK);
+      const a = readySession(fixture.harness, "ceo-a-again", null);
+      bindCeoSession(fixture.harness, a);
+      bindChannelIdentity(fixture.harness, a, fixture.ceo.pubkey);
+      const taken = ledger.claim(fixture.holder());
+      expect(claimOf(taken.allowed ? taken.value : null).claimed).toBeNull();
+      expect(fixture.peerRows()[0]!.status).toBe("REJECTED");
     } finally {
       await fixture.close();
     }

@@ -2,8 +2,8 @@ import type { ControlPlane } from "../app/control-plane.ts";
 import { type Decision, deny } from "../core/errors.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
 import { Role, roleKeyFor } from "../domain/types.ts";
-import { isContinuityRevocationReason } from "../continuity/continuity-kernel.ts";
-import { probeSessionLiveness, type SessionLiveness } from "../daemon/dead-binding-recovery.ts";
+import { deadBindingRecoveredSql, probeSessionLiveness, type SessionLiveness } from "../daemon/dead-binding-recovery.ts";
+import { isRuntimeLossRevocationReason } from "../continuity/continuity-kernel.ts";
 import type { AutomaticAdoptionIncumbent } from "./hermes-incumbent-adoption.ts";
 
 /**
@@ -89,14 +89,15 @@ export const createHermesAutoAdoption = (cp: ControlPlane, options: HermesAutoAd
   const revokedDeadGeneration = (): AutomaticAdoptionIncumbent | HermesAutoAdoptionSkip => {
     if (cp.bindings.active(roleKey) !== null) return "CEO_ACTIVE";
     const latest = cp.db.get<{ assignment_id: string; binding_generation: number; session_id: string;
-      session_incarnation: string; status: string; revoked_reason: string | null }>(
-      `SELECT assignment_id, binding_generation, session_id, session_incarnation, status, revoked_reason
+      session_incarnation: string; status: string; revoked_reason: string | null; recovered: number }>(
+      `SELECT assignment_id, binding_generation, session_id, session_incarnation, status, revoked_reason,
+              ${deadBindingRecoveredSql("assignments")} AS recovered
          FROM assignments WHERE role_key = ? ORDER BY binding_generation DESC LIMIT 1`,
       [roleKey],
     );
     if (latest === undefined) return "NO_REVOKED_CEO";
     if (latest.status !== "REVOKED") return "NO_REVOKED_CEO";
-    if (latest.revoked_reason === null || !isContinuityRevocationReason(latest.revoked_reason)) return "REVOKED_BY_DECISION";
+    if (latest.revoked_reason === null || !isRuntimeLossRevocationReason(latest.revoked_reason, latest.recovered === 1)) return "REVOKED_BY_DECISION";
     const incumbent = cp.sessions.get(latest.session_id);
     if (incumbent === null) return "INCUMBENT_NOT_DEAD";
     if (incumbent.incarnation !== latest.session_incarnation) return "INCUMBENT_NOT_DEAD";

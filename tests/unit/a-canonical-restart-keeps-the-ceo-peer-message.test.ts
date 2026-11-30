@@ -511,7 +511,7 @@ describe("a canonical restart keeps the CEO's queued peer message (2026-10-03)",
     } finally { await fixture.close(); }
   });
 
-  it("(e) withholds the carried message once the CEO generation has changed since admission, writing nothing", async () => {
+  it("(e) settles the carried message as discarded once another CEO identity is bound since admission", async () => {
     const fixture = await startFixture();
     try {
       await fixture.ceoSays("교체 전 CEO 의 지시");
@@ -520,14 +520,10 @@ describe("a canonical restart keeps the CEO's queued peer message (2026-10-03)",
       expect(fixture.peerRows()[0]!.reason_code).toBe(ReasonCode.OUTBOX_RETARGETED);
 
       fixture.rotateCeo();
-      const before = fixture.writes();
       const taken = ownerMessageLedger(fixture.harness.cp).claim(fixture.holderOf(successor.sessionId));
-      expect(handedOver(taken.allowed ? taken.value : null)).toMatchObject({
-        claimed: null,
-        withheld: [{ messageId: queued!.message_id }],
-      });
-      expect(fixture.writes()).toBe(before);
-      expect(fixture.peerRows()[0]!.status).toBe("PENDING");
+      expect(handedOver(taken.allowed ? taken.value : null)).toMatchObject({ claimed: null, withheld: [] });
+      expect(queued).toBeDefined();
+      expect(fixture.peerRows()[0]!.status).toBe("REJECTED");
     } finally {
       await fixture.close();
     }

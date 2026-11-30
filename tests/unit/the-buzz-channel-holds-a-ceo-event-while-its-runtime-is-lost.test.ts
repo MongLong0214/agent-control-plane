@@ -1,0 +1,392 @@
+import { afterAll, describe, expect, it } from "vitest";
+import { finalizeEvent, generateSecretKey, getPublicKey } from "nostr-tools/pure";
+
+import {
+  BuzzChannelRelay,
+  IN_BAND_POLL_MS,
+  type ChannelNotification,
+  type ChannelScheduler,
+  type ChannelState,
+  type ChannelStateStore,
+} from "../../src/buzz/buzz-channel.ts";
+import { ceoRecordReader } from "../../src/buzz/buzz-channel-daemon-reads.ts";
+import { readCeoRecord } from "../../src/session/ceo-buzz-identity.ts";
+import type { BuzzRelaySocketFactory, BuzzRelaySocketHandlers } from "../../src/buzz/buzz-mention-subscriber.ts";
+import { ReasonCode } from "../../src/core/reason-codes.ts";
+import { Role, SessionLifecycle, roleKeyFor } from "../../src/domain/types.ts";
+import Database from "better-sqlite3";
+import { join } from "node:path";
+import { cleanupTempDirs, makeCore, tempDir } from "../helpers/fixtures.ts";
+
+afterAll(cleanupTempDirs);
+
+/**
+ * "Who is the CEO" (the newest CEO assignment's Buzz identity) and "may this message be delivered now" (that
+ * assignment's standing) are decided separately, from the one record. A CEO event is delivered while the CEO is bound,
+ * refused when a decision ended the binding, and held, not dropped, while only its runtime is lost (2026-11-30).
+ */
+
+const ROOM = "11111111-1111-4111-8111-111111111111";
+const LOST = "dead canonical binding recovery: session s process 1 is gone";
+/** What the dead-binding recovery records beside the revoke; the reason text alone is not that record. */
+const recordRecovery = (core: Core) => {
+  const a = core.db.get<{ assignment_id: string; binding_generation: number }>("SELECT assignment_id, binding_generation FROM assignments WHERE role_key = 'CEO' ORDER BY binding_generation DESC LIMIT 1");
+  core.audit.record({ kind: "DEAD_BINDING_RECOVERED", reasonCode: ReasonCode.OK, roleKey: ceoRole, evidence: { assignmentId: a!.assignment_id, releasedGeneration: a!.binding_generation } });
+};
+const lose = (core: Core) => { revoke(core, LOST); recordRecovery(core); };
+const cto = generateSecretKey();
+const ctoPub = getPublicKey(cto);
+const ceoKey = generateSecretKey();
+const ceoPub = getPublicKey(ceoKey);
+const mention = (key: Uint8Array, content: string, at = 1_000) =>
+  finalizeEvent({ kind: 9, created_at: at, tags: [["h", ROOM], ["p", ctoPub]], content }, key);
+
+type Core = ReturnType<typeof makeCore>;
+const ceoRole = roleKeyFor(Role.CEO);
+
+const newSession = (core: Core, identity: string | null) => {
+  // A key is held by one live session at a time: the session it replaces is gone.
+  if (identity !== null) {
+    for (const old of core.db.all<{ session_id: string }>("SELECT session_id FROM sessions WHERE buzz_actor_id = ? AND lifecycle IN ('READY','DRAINING')", [identity])) {
+      core.sessions.transition(old.session_id, SessionLifecycle.STOPPED, "replaced");
+    }
+  }
+  const s = core.sessions.create({ provider: "scripted", model: "ceo" });
+  core.sessions.transition(s.sessionId, SessionLifecycle.READY, "test");
+  if (identity !== null) {
+    const bound = core.sessions.bindBuzzActor({ sessionId: s.sessionId, sessionSecret: s.sessionSecret!, buzzActorId: identity }, { isAllowedActor: () => true });
+    if (!bound.allowed) throw new Error(bound.message);
+  }
+  return s;
+};
+const bindCeo = (core: Core, identity: string | null) => {
+  const s = newSession(core, identity);
+  expect(core.bindings.bind({ roleKey: ceoRole, role: Role.CEO, sessionId: s.sessionId }).allowed).toBe(true);
+  return s;
+};
+const revoke = (core: Core, reason: string) => expect(core.bindings.revoke(ceoRole, reason).allowed).toBe(true);
+
+const harness = (core: Core, store?: ChannelStateStore, backlog?: () => { eventId: string; event: ReturnType<typeof mention> }[], failWrites = { n: 0 }) => {
+  let ms = 2_000_000_000;
+  const timers = new Map<number, { at: number; fn: () => void }>();
+  let next = 1;
+  const scheduler: ChannelScheduler & { advance(by: number): void } = {
+    setTimeout: (fn, delay) => { timers.set(next, { at: ms + delay, fn }); return next++; },
+    clearTimeout: (h) => void timers.delete(h as number),
+    nowSeconds: () => Math.floor(ms / 1000),
+    advance(by) {
+      const target = ms + by;
+      for (;;) {
+        const due = [...timers.entries()].filter(([, t]) => t.at <= target).sort((a, b) => a[1].at - b[1].at)[0];
+        if (!due) break;
+        timers.delete(due[0]);
+        ms = Math.max(ms, due[1].at);
+        due[1].fn();
+      }
+      ms = target;
+    },
+  };
+  let handlers!: BuzzRelaySocketHandlers;
+  const sent: unknown[][] = [];
+  const openSocket: BuzzRelaySocketFactory = (_u, h) => { handlers = h; return { send: (f) => void sent.push(JSON.parse(f) as unknown[]), close: () => undefined }; };
+  const notifications: ChannelNotification[] = [];
+  const diagnostics: string[] = [];
+  const relay = new BuzzChannelRelay({
+    relayUrl: "wss://relay.example.test", projectId: "demo", secretKey: cto, rooms: [ROOM],
+    ceoRecord: () => readCeoRecord(core.db), ownerPubkeys: [],
+    pendingInBand: () => [],
+    ...(backlog ? { backlog } : {}),
+    onNotification: async (n) => {
+      if (failWrites.n > 0) { failWrites.n -= 1; throw new Error("transport closed"); }
+      notifications.push(n);
+    },
+    onDiagnostic: (l) => void diagnostics.push(l),
+    openSocket, scheduler, ...(store ? { store } : {}),
+  });
+  const connect = async () => {
+    relay.start();
+    handlers.onFrame(JSON.stringify(["AUTH", "c"]));
+    await relay.settled();
+    const auth = sent.filter((f) => f[0] === "AUTH").at(-1) as [string, { id: string }];
+    handlers.onFrame(JSON.stringify(["OK", auth[1].id, true, ""]));
+    await relay.settled();
+    relay.startInBandNotices();
+    await relay.settled();
+  };
+  const hear = async (event: unknown) => {
+    handlers.onFrame(JSON.stringify(["EVENT", "acp-channel-" + ctoPub.slice(0, 12), event]));
+    await relay.settled();
+  };
+  const poll = async () => { scheduler.advance(IN_BAND_POLL_MS); await relay.settled(); };
+  return { relay, notifications, diagnostics, connect, hear, poll, scheduler };
+};
+
+describe("a CEO event is delivered by the CEO's standing, from the one record", () => {
+  it("delivers while the CEO binding is active", async () => {
+    const core = makeCore();
+    bindCeo(core, ceoPub);
+    const h = harness(core);
+    expect(h.relay.classify(mention(ceoKey, "hi"))).toMatchObject({ deliver: true, role: "ceo" });
+  });
+
+  it("refuses the old key after an operator revoke: the row still existing is not a binding", async () => {
+    const core = makeCore();
+    bindCeo(core, ceoPub);
+    revoke(core, "operator stopped the CEO");
+    const h = harness(core);
+    expect(h.relay.classify(mention(ceoKey, "hi"))).toEqual({ deliver: false, reason: "ceo-revoked" });
+  });
+
+  it("after a key rotation the old key is refused and the new key is delivered", async () => {
+    const core = makeCore();
+    bindCeo(core, ceoPub);
+    revoke(core, "CEO rotated to a new key");
+    const newKey = generateSecretKey();
+    bindCeo(core, getPublicKey(newKey));
+    const h = harness(core);
+    expect(h.relay.classify(mention(ceoKey, "old"))).toEqual({ deliver: false, reason: "unbound-actor" });
+    expect(h.relay.classify(mention(newKey, "new"))).toMatchObject({ deliver: true, role: "ceo" });
+  });
+
+  it("refuses a key that was never the CEO", async () => {
+    const core = makeCore();
+    bindCeo(core, ceoPub);
+    lose(core);
+    const h = harness(core);
+    expect(h.relay.classify(mention(generateSecretKey(), "x"))).toEqual({ deliver: false, reason: "unbound-actor" });
+  });
+});
+
+const run = async (core: Core, store: ChannelStateStore | undefined, backlog?: () => { eventId: string; event: ReturnType<typeof mention> }[], failWrites?: { n: number }) => {
+  const h = harness(core, store, backlog, failWrites);
+  await h.connect();
+  return h;
+};
+
+describe("a CEO event while only the runtime is lost is held, not delivered and not dropped", () => {
+  it("holds it, then delivers it exactly once when the same identity is bound again", async () => {
+    const core = makeCore();
+    bindCeo(core, ceoPub);
+    lose(core);
+    const h = await run(core, undefined);
+    const event = mention(ceoKey, "while unbound");
+    await h.hear(event);
+    expect(h.notifications).toEqual([]);
+    expect(h.diagnostics.join("\n")).toContain("ceo-held");
+    await h.poll();
+    expect(h.notifications).toEqual([]);
+
+    bindCeo(core, ceoPub); // the same incumbent, back, and its new session has recorded the same key
+    await h.poll();
+    expect(h.notifications.map((n) => n.content)).toEqual(["while unbound"]);
+    await h.poll();
+    await h.hear(event);
+    expect(h.notifications).toHaveLength(1);
+  });
+
+  it("keeps it across a channel restart while it is held, and delivers it once after the re-bind", async () => {
+    const core = makeCore();
+    bindCeo(core, ceoPub);
+    lose(core);
+    let saved: ChannelState | null = null;
+    const store: ChannelStateStore = { load: () => saved, save: (s) => void (saved = s) };
+    const one = await run(core, store);
+    await one.hear(mention(ceoKey, "survives restart"));
+    one.relay.close();
+    expect(saved).not.toBeNull();
+    expect((saved as unknown as ChannelState).held).toHaveLength(1);
+
+    bindCeo(core, ceoPub);
+    const two = await run(core, store);
+    await two.poll();
+    expect(two.notifications.map((n) => n.content)).toEqual(["survives restart"]);
+    two.relay.close();
+    const three = await run(core, store);
+    await three.poll();
+    expect(three.notifications).toEqual([]);
+  });
+
+  it("discards it, and says so, when a different identity is bound", async () => {
+    const core = makeCore();
+    bindCeo(core, ceoPub);
+    lose(core);
+    const h = await run(core, undefined);
+    await h.hear(mention(ceoKey, "for the old identity"));
+    bindCeo(core, getPublicKey(generateSecretKey()));
+    await h.poll();
+    expect(h.notifications).toEqual([]);
+    expect(h.diagnostics.join("\n")).toContain("discarding held event");
+  });
+
+  it("discards it when a decision ends the binding that came back", async () => {
+    const core = makeCore();
+    bindCeo(core, ceoPub);
+    lose(core);
+    const h = await run(core, undefined);
+    await h.hear(mention(ceoKey, "held"));
+    bindCeo(core, ceoPub);
+    revoke(core, "operator stopped the CEO");
+    await h.poll();
+    expect(h.notifications).toEqual([]);
+    expect(h.diagnostics.join("\n")).toContain("discarding held event");
+  });
+
+  it("does not treat an operator's revoke as a runtime loss because its reason starts with the recovery text", async () => {
+    const core = makeCore();
+    bindCeo(core, ceoPub);
+    revoke(core, "dead canonical binding recovery: leave the CEO disabled until I approve");
+    expect(readCeoRecord(core.db)?.standing).toBe("decision");
+  });
+
+  it("logs a queued event refused as unbound-actor, as the live path does", async () => {
+    const core = makeCore();
+    bindCeo(core, ceoPub);
+    const event = mention(generateSecretKey(), "queued");
+    const h = harness(core, undefined, () => [{ eventId: event.id, event }]);
+    await h.connect();
+    expect(h.diagnostics.join("\n")).toContain(`refused queued event ${event.id}`);
+    expect(h.notifications).toEqual([]);
+  });
+});
+
+describe("a held event is kept until the session has it, and never delivered twice or for another identity", () => {
+  const memory = () => {
+    let saved: ChannelState | null = null;
+    const store: ChannelStateStore = { load: () => saved, save: (state) => void (saved = state) };
+    return { store, saved: () => saved };
+  };
+
+  it("saves an event held from the backlog on a fresh channel, before any cursor exists", async () => {
+    const core = makeCore();
+    bindCeo(core, ceoPub);
+    lose(core);
+    const m = memory();
+    const event = mention(ceoKey, "from the backlog");
+    const one = await run(core, m.store, () => [{ eventId: event.id, event }]);
+    expect(one.notifications).toEqual([]);
+    one.relay.close();
+    expect((m.saved() as ChannelState | null)?.held).toHaveLength(1);
+    bindCeo(core, ceoPub);
+    const two = await run(core, m.store);
+    await two.poll();
+    expect(two.notifications.map((n) => n.content)).toEqual(["from the backlog"]);
+  });
+
+  it("keeps a held event when the first notification write fails, and delivers it on the next poll", async () => {
+    const core = makeCore();
+    bindCeo(core, ceoPub);
+    lose(core);
+    const m = memory();
+    const failing = { n: 1 };
+    const h = await run(core, m.store, undefined, failing);
+    await h.hear(mention(ceoKey, "needs a retry"));
+    bindCeo(core, ceoPub);
+    await h.poll();
+    expect(h.notifications).toEqual([]);
+    expect((m.saved() as ChannelState).held).toHaveLength(1);
+    await h.poll();
+    expect(h.notifications.map((n) => n.content)).toEqual(["needs a retry"]);
+    expect((m.saved() as ChannelState).held ?? []).toHaveLength(0);
+  });
+
+  it("delivers a held event once when a restart replays it from the daemon's backlog as well", async () => {
+    const core = makeCore();
+    bindCeo(core, ceoPub);
+    lose(core);
+    const m = memory();
+    const event = mention(ceoKey, "both ways");
+    const one = await run(core, m.store);
+    await one.hear(event);
+    // Later traffic moves the cursor on, so the held event is old enough for its dedup entry to be pruned on replay.
+    await one.hear(mention(generateSecretKey(), "later traffic", 1_999_000));
+    one.relay.close();
+    bindCeo(core, ceoPub);
+    const two = await run(core, m.store, () => [{ eventId: event.id, event }]);
+    await two.poll();
+    await two.poll();
+    expect(two.notifications.map((n) => n.content)).toEqual(["both ways"]);
+  });
+
+  it("does not deliver A's held event when B was bound while the channel was stopped and A came back (A, B, A)", async () => {
+    const core = makeCore();
+    const first = bindCeo(core, ceoPub);
+    lose(core);
+    expect(core.sessions.transition(first.sessionId, SessionLifecycle.STOPPED, "gone").allowed).toBe(true);
+    const m = memory();
+    const one = await run(core, m.store);
+    await one.hear(mention(ceoKey, "for A only"));
+    one.relay.close();
+    const second = bindCeo(core, getPublicKey(generateSecretKey()));
+    revoke(core, "CEO rotated back");
+    expect(core.sessions.transition(second.sessionId, SessionLifecycle.STOPPED, "rotated").allowed).toBe(true);
+    bindCeo(core, ceoPub);
+    const two = await run(core, m.store);
+    await two.poll();
+    expect(two.notifications).toEqual([]);
+    expect(two.diagnostics.join("\n")).toContain("discarding held event");
+  });
+});
+
+describe("a replacement that has not recorded its key yet is not the old key", () => {
+  it("keeps A's held event held, and delivers no new A event, while an unidentified B is the active CEO", async () => {
+    const core = makeCore();
+    bindCeo(core, ceoPub);
+    lose(core);
+    const h = await run(core, undefined);
+    await h.hear(mention(ceoKey, "held for A"));
+    bindCeo(core, null);
+    expect(readCeoRecord(core.db)).toMatchObject({ identityRecorded: false, standing: "runtime-lost" });
+    await h.poll();
+    expect(h.notifications).toEqual([]);
+    await h.hear(mention(ceoKey, "a new A event"));
+    expect(h.notifications).toEqual([]);
+  });
+
+  it("after a rotation to an unidentified B the old key is not delivered", async () => {
+    const core = makeCore();
+    bindCeo(core, ceoPub);
+    revoke(core, "CEO rotated");
+    bindCeo(core, null);
+    const h = harness(core);
+    expect(h.relay.classify(mention(ceoKey, "old key"))).toEqual({ deliver: false, reason: "ceo-held" });
+  });
+
+  it("does not deliver A's held event after A, then an unidentified B, then A again", async () => {
+    const core = makeCore();
+    const first = bindCeo(core, ceoPub);
+    lose(core);
+    expect(core.sessions.transition(first.sessionId, SessionLifecycle.STOPPED, "gone").allowed).toBe(true);
+    let saved: ChannelState | null = null;
+    const store: ChannelStateStore = { load: () => saved, save: (state) => void (saved = state) };
+    const one = await run(core, store);
+    await one.hear(mention(ceoKey, "for A only"));
+    one.relay.close();
+    bindCeo(core, null);
+    revoke(core, "CEO rotated back");
+    bindCeo(core, ceoPub);
+    const two = await run(core, store);
+    await two.poll();
+    expect(two.notifications).toEqual([]);
+    expect(two.diagnostics.join("\n")).toContain("discarding held event");
+  });
+});
+
+describe("the CEO record is read fresh for each decision", () => {
+  it("names the new key at once after a rotation, never the old one a cache would remember", () => {
+    const dir = tempDir("acp-ceo-record-");
+    const db = new Database(join(dir, "state.sqlite"));
+    db.exec(`CREATE TABLE assignments (assignment_id TEXT, role_key TEXT, binding_generation INTEGER, session_id TEXT, created_at TEXT, status TEXT, revoked_reason TEXT);
+      CREATE TABLE sessions (session_id TEXT, buzz_actor_id TEXT, lifecycle TEXT);
+      CREATE TABLE audit_events (kind TEXT, evidence_json TEXT);`);
+    const a = ceoPub;
+    const b = getPublicKey(generateSecretKey());
+    db.prepare("INSERT INTO sessions VALUES ('s1', ?, 'READY'), ('s2', ?, 'READY')").run(a, b);
+    db.prepare("INSERT INTO assignments VALUES ('as1', 'CEO', 1, 's1', 't', 'ACTIVE', NULL)").run();
+    const read = ceoRecordReader(dir);
+    expect(read()).toMatchObject({ identity: a, standing: "active" });
+    db.prepare("UPDATE assignments SET status = 'REVOKED', revoked_reason = 'CEO rotated' WHERE assignment_id = 'as1'").run();
+    db.prepare("INSERT INTO assignments VALUES ('as2', 'CEO', 2, 's2', 't', 'ACTIVE', NULL)").run();
+    expect(read()).toMatchObject({ identity: b, standing: "active" });
+    db.close();
+  });
+});

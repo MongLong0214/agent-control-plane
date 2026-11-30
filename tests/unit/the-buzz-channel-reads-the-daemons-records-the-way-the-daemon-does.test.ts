@@ -2,7 +2,8 @@ import { afterAll, describe, expect, it } from "vitest";
 import { finalizeEvent, generateSecretKey, getPublicKey } from "nostr-tools/pure";
 
 import { BuzzChannelRelay } from "../../src/buzz/buzz-channel.ts";
-import { answeredSinceReader, ceoPubkeysFromDb, queuedBuzzBacklog } from "../../src/buzz/buzz-channel-daemon-reads.ts";
+import { answeredSinceReader, queuedBuzzBacklog } from "../../src/buzz/buzz-channel-daemon-reads.ts";
+import { readCeoRecord } from "../../src/session/ceo-buzz-identity.ts";
 import { Role, SessionLifecycle, roleKeyFor } from "../../src/domain/types.ts";
 import { MessageKind } from "../../src/outbox/envelope.ts";
 import { cleanupTempDirs, makeCore, makeRepo, seedRun } from "../helpers/fixtures.ts";
@@ -17,6 +18,10 @@ afterAll(cleanupTempDirs);
  */
 
 const ROOM = "6dcb2a67-b130-4c3c-8280-c32756a1c26a";
+const ceoPubkeysFromDb = (db: Parameters<typeof readCeoRecord>[0]): readonly string[] => {
+  const record = readCeoRecord(db);
+  return record?.identity ? [record.identity] : [];
+};
 const ceo = generateSecretKey();
 const ceoPub = getPublicKey(ceo);
 const cto = generateSecretKey();

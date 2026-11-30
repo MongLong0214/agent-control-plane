@@ -3,7 +3,7 @@ import { join } from "node:path";
 
 import type { Clock } from "../core/clock.ts";
 import { type Decision, allow, deny } from "../core/errors.ts";
-import { ReasonCode } from "../core/reason-codes.ts";
+import { ReasonCode, isReasonCode } from "../core/reason-codes.ts";
 import { isWithin } from "../guard/workspace-probe.ts";
 import {
   type DispatchCapacityTarget,
@@ -183,8 +183,18 @@ export const CONTINUITY_REVOCATION_REASONS: readonly string[] = [
  */
 export const isContinuityRevocationReason = (reason: string | null): boolean =>
   reason !== null && (CONTINUITY_REVOCATION_REASONS.includes(reason) ||
-    reason.startsWith(CONTINUITY_FAILOVER_REFUSED_REASON_PREFIX) ||
-    reason.startsWith(CONTINUITY_RECOVERY_REFUSED_REASON_PREFIX));
+    // The two prefixed reasons carry a reason code and nothing else; free text after the prefix is somebody else's.
+    [CONTINUITY_FAILOVER_REFUSED_REASON_PREFIX, CONTINUITY_RECOVERY_REFUSED_REASON_PREFIX].some((prefix) =>
+      reason.startsWith(prefix) && isReasonCode(reason.slice(prefix.length))));
+
+/**
+ * Whether a revocation ACP wrote only because the runtime died, so it is not a decision to stop the role: one of
+ * continuity's exact reasons, or a release ACP itself recorded as a dead-binding recovery (`recoveryRecorded`, from
+ * `deadBindingRecoveredSql`, never from the reason's text). Anything else (operator revoke, handoff, rotation) is a
+ * decision. Hermes CEO auto-adoption and the Buzz channel's and daemon's delivery rules all ask this one question.
+ */
+export const isRuntimeLossRevocationReason = (reason: string | null, recoveryRecorded: boolean): boolean =>
+  recoveryRecorded || isContinuityRevocationReason(reason);
 
 /**
  * #246 C1b — how a revoked bootstrap CTO gets its authority back: the same session, a rotated

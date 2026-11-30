@@ -9,7 +9,7 @@ import { afterAll, afterEach, describe, expect, it } from "vitest";
 
 import {
   backlogReader,
-  ceoPubkeyResolver,
+  ceoRecordReader,
   readDaemonDb,
   type DaemonDbOpener,
   type DaemonReads,
@@ -86,28 +86,21 @@ describe("a read opens the daemon's database for itself and closes it again", ()
   });
 });
 
-describe("the CEO's key is remembered as a value, not as a handle", () => {
-  it("opens for the first read, answers the next ones within five seconds from memory, and holds nothing between", () => {
+describe("the CEO record is read for each decision, remembered nowhere", () => {
+  it("opens and closes for every read, so a rotation is followed at once and nothing is held between", () => {
     const c = countingOpener();
-    let now = 1_000_000;
-    const ceoKeys = ceoPubkeyResolver("/state", { open: c.opener, now: () => now });
-    expect(ceoKeys()).toEqual([]);
-    expect(c.state).toMatchObject({ opened: 1, closed: 1, open: 0 });
-    now += 4_999;
-    ceoKeys();
-    ceoKeys();
-    expect(c.state.opened).toBe(1);
-    // After the five seconds it asks again, and closes again.
-    now += 2;
-    ceoKeys();
-    expect(c.state).toMatchObject({ opened: 2, closed: 2, open: 0, mostAtOnce: 1 });
+    const ceo = ceoRecordReader("/state", c.opener);
+    expect(ceo()).toBeNull();
+    ceo();
+    ceo();
+    expect(c.state).toMatchObject({ opened: 3, closed: 3, open: 0, mostAtOnce: 1 });
   });
 
-  it("hears nobody, and holds nothing, when a read fails or the database cannot be opened", () => {
+  it("names nobody and decides nothing (runtime-lost), holding nothing, when a read fails or the database cannot be opened", () => {
     const failing: DaemonDbOpener = () => ({ reads: { get: () => { throw new Error("locked"); }, all: () => [] }, close: () => undefined });
-    expect(ceoPubkeyResolver("/state", { open: failing })()).toEqual([]);
+    expect(ceoRecordReader("/state", failing)()).toMatchObject({ identity: null, standing: "runtime-lost" });
     const none = countingOpener({ cannotOpen: true });
-    expect(ceoPubkeyResolver("/state", { open: none.opener })()).toEqual([]);
+    expect(ceoRecordReader("/state", none.opener)()).toMatchObject({ identity: null, standing: "runtime-lost" });
   });
 });
 
@@ -202,14 +195,12 @@ describe("against a real SQLite database in WAL mode, as the daemon keeps it", (
   it.skipIf(!hasLsof)("holds no descriptor between reads however many it makes, the CEO's key and the queue alike", async () => {
     const dir = realpathSync(tempDir("acp-channel-db-"));
     await daemonProcess(join(dir, "state.sqlite"));
-    let now = 0;
-    const ceoKeys = ceoPubkeyResolver(dir, { now: () => now });
+    const ceoKeys = ceoRecordReader(dir);
     const backlog = backlogReader(dir, "demo");
     for (let i = 0; i < 4; i += 1) {
-      now += 6_000;
       // The stand-in daemon has no queue tables, so both queries fail inside SQLite: the CEO's key is then nobody's, and
       // the queue's error goes to its caller (the relay reports it and carries on). Either way nothing stays open.
-      expect(ceoKeys()).toEqual([]);
+      expect(ceoKeys()).toMatchObject({ identity: null, standing: "runtime-lost" });
       expect(() => backlog()).toThrow(/no such table/u);
       expect(held(dir)).toEqual([]);
     }
@@ -367,7 +358,7 @@ describe("no other path of the channel keeps the database", () => {
   it("never keeps what the opener returns: the entry has no handle variable, only readers that open for one read", () => {
     const entry = readFileSync(join(root, "src", "cli", "buzz-channel.ts"), "utf8");
     expect(entry).not.toMatch(/openDaemon|\bdaemon\s*(:|=|\?\?=)/u);
-    expect(entry).toMatch(/ceoPubkeyResolver\(/u);
+    expect(entry).toMatch(/ceoRecordReader\(/u);
     expect(entry).toMatch(/backlogReader\(/u);
     const reads = readFileSync(join(root, readsModule), "utf8");
     // The one call of the opener (counted by the census above) is inside the function that closes what it opened.
