@@ -108,7 +108,7 @@ const registerBareProject = (f: BootstrapRuntimeFixture, projectId: string): voi
   if (!project.allowed) throw new Error(project.message);
 };
 
-/** The work turn the prompt asks for: read what is addressed in band, accept a handoff, acknowledge. */
+/** The work turn the prompt asks for: read what is addressed in band (which settles it), accept a handoff. */
 const actOnWorkTurns = (f: BootstrapRuntimeFixture, sessionId: string): void => {
   let keys = 0;
   f.claude.onWorkTurn = async (_request, credential) => {
@@ -127,9 +127,6 @@ const actOnWorkTurns = (f: BootstrapRuntimeFixture, sessionId: string): void => 
           payloadDigest: row.payloadDigest,
           bindingGeneration: row.bindingGeneration,
         });
-      }
-      if (message.kind !== MessageKind.HANDOFF_PACKAGE) {
-        await callMcpToolOverSocket(f.ctoSocket, as, "role_dispatch_ack", { messageId: message.messageId });
       }
     }
   };
@@ -278,8 +275,8 @@ describe("#246 C4-R1 — a driven PRIMARY_CTO", () => {
       const { bootstrap, binding } = await drivenPrimary(f, "handoff-project");
       const handled: Array<{ kind: string; handoffAck: unknown; dispatchAck: unknown }> = [];
       let keys = 0;
-      // The work turn does what its prompt asks — read what is addressed to it, accept a handoff,
-      // acknowledge each row — and, as a model retrying its own tool calls would, does it twice.
+      // The work turn does what its prompt asks — read what is addressed to it (which settles it) and
+      // accept a handoff — and, as a model retrying its own tool calls would, does it twice.
       f.claude.onWorkTurn = async (_request, credential) => {
         // The run's BOOTSTRAP_CTO shares this double; only the driven PRIMARY_CTO's turns act here.
         if (!credential || credential.sessionId !== binding.sessionId) return;
@@ -299,8 +296,7 @@ describe("#246 C4-R1 — a driven PRIMARY_CTO", () => {
                   bindingGeneration: row.bindingGeneration,
                 }))["ok"]
               : null;
-            const dispatchAck = message.kind === MessageKind.HANDOFF_PACKAGE ? null
-              : (await callMcpToolOverSocket(f.ctoSocket, as, "role_dispatch_ack", { messageId: message.messageId }))["ok"];
+            const dispatchAck = message.kind === MessageKind.HANDOFF_PACKAGE ? null : row.status === "ACKED";
             handled.push({ kind: message.kind, handoffAck, dispatchAck });
           }
         }

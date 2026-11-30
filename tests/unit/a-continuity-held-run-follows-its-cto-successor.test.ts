@@ -236,7 +236,7 @@ describe("a continuity-held run of a dead canonical CTO follows the same convers
       expect(claimed.sessionId).not.toBe(f.sessionId);
       expect(f.owner()).toEqual({ owner_session_id: claimed.sessionId, owner_binding_generation: 2, state: RunState.ACTIVE });
       expect(f.harness.cp.runs.require(f.runId).continuityHoldRoleKey).toBeNull();
-      // run_ack's owner fence (`RunEngine.assertOwner`) now admits the new generation.
+      // The run tools' owner fence (`RunEngine.assertOwner`) now admits the new generation.
       expect(f.harness.cp.runs.assertOwner(f.runId, claimed.sessionId, 2).allowed).toBe(true);
       const recorded = f.handOvers();
       expect(recorded.map((row) => ({ runId: row.run_id, sessionId: row.session_id }))).toEqual([

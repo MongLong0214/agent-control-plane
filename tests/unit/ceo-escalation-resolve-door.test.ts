@@ -299,12 +299,11 @@ describe("escalation_resolve: the CEO's door to a CTO escalation", () => {
         expect(line, prompt).toBeDefined();
         expect(line).toContain("escalationId");
         expect(line).toContain("current owner");
-        expect(line).toContain("mcp__acp-cto__run_ack");
         expect(line).toContain("mcp__acp-cto__plan_submit");
         expect(line).toContain("mcp__acp-cto__result_submit");
         expect(line).toContain("never bypasses");
         expect(line).toContain("CONFIRM");
-        expect(line).toContain("do not acknowledge it");
+        expect(line).not.toContain("acknowledge");
         expect(line).toContain("mcp__acp-cto__escalation_open");
         expect(line).not.toContain(runId);
         expect(line).not.toContain("acp-new");
