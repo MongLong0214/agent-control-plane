@@ -3,7 +3,8 @@ import { type Decision, deny } from "../core/errors.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
 import { Role, roleKeyFor } from "../domain/types.ts";
 import { probeSessionLiveness, type SessionLiveness } from "../daemon/dead-binding-recovery.ts";
-import { isRuntimeLossRevocationReason, type AutomaticAdoptionIncumbent } from "./hermes-incumbent-adoption.ts";
+import { isRuntimeLossRevocationReason } from "../continuity/continuity-kernel.ts";
+import type { AutomaticAdoptionIncumbent } from "./hermes-incumbent-adoption.ts";
 
 /**
  * The daemon re-adopts a restarted Hermes Gateway as the CEO by itself (2026-10-03).

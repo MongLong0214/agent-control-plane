@@ -3,6 +3,7 @@ import { join } from "node:path";
 
 import { Role, roleKeyFor } from "../domain/types.ts";
 import { buzzMessageEventId, ownerMessagePointerOf } from "../ingress/buzz-message.ts";
+import { isRuntimeLossRevocationReason } from "../continuity/continuity-kernel.ts";
 import { resolveCeoBuzzIdentity } from "../session/ceo-buzz-identity.ts";
 import { MessageKind } from "../outbox/envelope.ts";
 import type { PendingInBandRow, QueuedBuzzMessage, SignedEvent } from "./buzz-channel.ts";
@@ -176,6 +177,27 @@ export const ceoPubkeysFromDb = (db: DaemonReads): readonly string[] => {
   const identity = resolveCeoBuzzIdentity(db, ceo?.session_id ?? "");
   return identity !== null && /^[0-9a-f]{64}$/u.test(identity) ? [identity] : [];
 };
+
+/**
+ * Whether the CEO identity above may be delivered to now, from the same newest CEO assignment: `active` (bound),
+ * `runtime-lost` (revoked only because its runtime died: hold, the same incumbent may come back), or `decision`
+ * (revoked by an operator, owner, handoff or rotation, or never bound: refuse).
+ */
+export type CeoStanding = "active" | "runtime-lost" | "decision";
+
+export const ceoStandingFromDb = (db: DaemonReads): CeoStanding => {
+  const newest = db.get<{ status: string; revoked_reason: string | null }>(
+    "SELECT status, revoked_reason FROM assignments WHERE role_key = ? ORDER BY binding_generation DESC LIMIT 1",
+    [roleKeyFor(Role.CEO)],
+  );
+  if (newest === undefined) return "decision";
+  if (newest.status === "ACTIVE") return "active";
+  return newest.status === "REVOKED" && isRuntimeLossRevocationReason(newest.revoked_reason) ? "runtime-lost" : "decision";
+};
+
+/** The standing, read with the database opened for that one read; unreadable is `runtime-lost` (kept, not decided). */
+export const ceoStandingReader = (stateDir: string, open?: DaemonDbOpener): (() => CeoStanding) =>
+  () => readDaemonDb(stateDir, ceoStandingFromDb, open) ?? "runtime-lost";
 
 interface OutboxRow {
   payload_json: string;

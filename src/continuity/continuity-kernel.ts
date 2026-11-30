@@ -17,7 +17,7 @@ import type { Db } from "../db/database.ts";
 import { ensurePrivateDirectory } from "../db/state-preflight.ts";
 import { type FixedRoleRuntime, fixedRuntimes } from "../domain/fixed-role-runtime.ts";
 import { isTerminal } from "../domain/run-state.ts";
-import { probeSessionLiveness } from "../daemon/dead-binding-recovery.ts";
+import { DEAD_CANONICAL_BINDING_RECOVERY_REASON_PREFIX, probeSessionLiveness } from "../daemon/dead-binding-recovery.ts";
 import { ContinuityMode, Role, type RoleBinding, RunState, SessionLifecycle, roleKeyFor } from "../domain/types.ts";
 import type { ProjectRegistry } from "../registry/project-registry.ts";
 import type { ProviderRegistry } from "../runtime/provider.ts";
@@ -185,6 +185,15 @@ export const isContinuityRevocationReason = (reason: string | null): boolean =>
   reason !== null && (CONTINUITY_REVOCATION_REASONS.includes(reason) ||
     reason.startsWith(CONTINUITY_FAILOVER_REFUSED_REASON_PREFIX) ||
     reason.startsWith(CONTINUITY_RECOVERY_REFUSED_REASON_PREFIX));
+
+/**
+ * A revocation ACP wrote only because the runtime died (continuity, or the dead-canonical-binding sweep) is not a
+ * decision to stop the role. Anything else (operator revoke, handoff, rotation) is a decision. The Hermes CEO
+ * auto-adoption and the Buzz channel's delivery rule both ask this, so there is one answer.
+ */
+export const isRuntimeLossRevocationReason = (reason: string | null): boolean =>
+  reason !== null && (isContinuityRevocationReason(reason) ||
+    reason.startsWith(DEAD_CANONICAL_BINDING_RECOVERY_REASON_PREFIX));
 
 /**
  * #246 C1b — how a revoked bootstrap CTO gets its authority back: the same session, a rotated

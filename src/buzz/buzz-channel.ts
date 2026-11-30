@@ -159,6 +159,8 @@ export interface ChannelState {
   readonly cursor: number;
   readonly failed: readonly (readonly [id: string, at: number])[];
   readonly events: readonly ChannelEventEntry[];
+  /** Signed events from the CEO's identity held while its runtime was lost (revoked, not decided); see `held`. Re-verified on load. */
+  readonly held?: readonly unknown[];
 }
 
 export interface ChannelStateStore {
@@ -183,6 +185,8 @@ export type ChannelSkipReason =
   | "own-event"
   | "other-room"
   | "unbound-actor"
+  | "ceo-revoked"
+  | "ceo-held"
   | "other-recipient"
   | "not-addressed"
   | "duplicate";
@@ -215,6 +219,12 @@ export interface BuzzChannelOptions {
   readonly rooms: readonly string[];
   /** The bound CEO actor(s), read when an event arrives so a CEO re-claim is followed. */
   readonly ceoPubkeys: () => readonly string[];
+  /**
+   * May that CEO identity be delivered to now, from the newest CEO assignment: `active` delivers, `runtime-lost` (revoked
+   * only because its runtime died) holds the event in the channel's state until the same identity is bound again, and
+   * `decision` (an operator, owner, handoff or rotation revoked it) refuses. Absent means `active`.
+   */
+  readonly ceoStanding?: () => "active" | "runtime-lost" | "decision";
   readonly ownerPubkeys: readonly string[];
   /** Hands one notification to the session. Resolves once it is written to the transport. */
   readonly onNotification: (notification: ChannelNotification) => Promise<void>;
@@ -385,6 +395,8 @@ export class BuzzChannelRelay {
    * thread it belongs to, and whether it was delivered. Dedupe and parents are both read from this one map.
    */
   readonly #events = new Map<string, KnownEvent>();
+  /** The CEO's events addressed to this CTO that arrived while its runtime was lost: kept, behind the cursor, until the binding returns. */
+  readonly #held = new Map<string, RelayEvent>();
   /** Own replies whose `replied` receipt was written by this process: a replay of one is never reported again, whether or not it is still remembered. */
   readonly #reported = new Set<string>();
   /** The `since` of the subscription that is open now: it can still return anything written at or after it. */
@@ -434,6 +446,10 @@ export class BuzzChannelRelay {
     if (saved !== null) {
       this.#cursor = saved.cursor;
       for (const [id, at] of saved.failed) this.#retry.set(id, at);
+      for (const raw of saved.held ?? []) {
+        const held = plainEventOf(raw);
+        if (held !== null && validateEvent(held) && verifyEvent(held)) this.#held.set(held.id, held);
+      }
       for (const [id, at, author, room, root, delivered] of saved.events) this.#events.set(id, { at, author, room, root, exactRoot: false, delivered });
     }
   }
@@ -487,6 +503,7 @@ export class BuzzChannelRelay {
     if (room === "" || !this.#o.rooms.includes(room)) return { deliver: false, reason: "other-room" };
     const role = this.#roleOf(event.pubkey);
     if (role === null) return { deliver: false, reason: "unbound-actor" };
+    if (role === "ceo" && this.#ceoStanding() === "decision") return { deliver: false, reason: "ceo-revoked" };
     const recipients = tagValues(event, "p");
     const replyTo = replyToOf(event);
     if (recipients.length > 1 || (recipients.length === 1 && recipients[0] !== this.pubkey)) {
@@ -502,7 +519,16 @@ export class BuzzChannelRelay {
     const ownerOpen = role === "owner" && recipients.length === 0 && tagValues(event, "e").length === 0;
     if (!mentionsMe && !inThread && !ownerOpen) return { deliver: false, reason: "not-addressed" };
     if (this.#events.get(event.id)?.delivered === true) return { deliver: false, reason: "duplicate" };
+    if (role === "ceo" && this.#ceoStanding() === "runtime-lost") return { deliver: false, reason: "ceo-held" };
     return { deliver: true, role, room, replyTo };
+  }
+
+  #ceoStanding(): "active" | "runtime-lost" | "decision" {
+    try {
+      return this.#o.ceoStanding?.() ?? "active";
+    } catch {
+      return "runtime-lost";
+    }
   }
 
   /** Who an author is to this channel: a declared owner, the bound CEO, or nobody. The author decides, never the text. */
@@ -789,6 +815,13 @@ export class BuzzChannelRelay {
     // A refusal an operator can see: this room's event from a key that is neither owner nor the CEO is otherwise silent.
     if (!verdict.deliver && verdict.reason === "unbound-actor") {
       this.#o.onDiagnostic?.(`refused event ${event.id} in this room from ${event.pubkey}: not the owner or the CEO's recorded Buzz identity (unbound-actor)`);
+    } else if (!verdict.deliver && verdict.reason === "ceo-revoked") {
+      this.#o.onDiagnostic?.(`refused event ${event.id} from ${event.pubkey}: the CEO binding was revoked by a decision, not a runtime loss (ceo-revoked)`);
+    } else if (!verdict.deliver && verdict.reason === "ceo-held") {
+      if (!this.#held.has(event.id)) {
+        this.#held.set(event.id, event);
+        this.#o.onDiagnostic?.(`holding event ${event.id} from the CEO: its runtime is lost; delivered once the same CEO identity is bound again (ceo-held)`);
+      }
     }
     if (verdict.deliver && !(await this.#emit(event, verdict, true))) return;
     // A handled event, delivered or not, is behind the cursor; one whose notification failed is not.
@@ -931,8 +964,36 @@ export class BuzzChannelRelay {
     const tick = (): void => {
       this.#inBandPoll = this.#sched.setTimeout(tick, IN_BAND_POLL_MS);
       this.#inBandChain = this.#inBandChain.then(() => this.#announceInBand()).catch(() => undefined);
+      // Held CEO events are re-decided on this same poll, in the relay frames' own order so one is never emitted twice at once.
+      this.#chain = this.#chain.then(() => this.#releaseHeld()).catch(() => undefined);
     };
     tick();
+  }
+
+  /**
+   * Re-decides each held CEO event from the daemon's record: delivered once when the same identity is bound again, kept
+   * while the runtime is still lost, discarded (and said so) when the binding is a different identity or was ended by a decision.
+   */
+  async #releaseHeld(): Promise<void> {
+    if (this.#held.size === 0) return;
+    const standing = this.#ceoStanding();
+    if (standing === "runtime-lost") return;
+    const ceoKeys = this.#o.ceoPubkeys();
+    for (const event of [...this.#held.values()]) {
+      if (this.#closed) return;
+      if (standing === "active" && ceoKeys.includes(event.pubkey)) {
+        const verdict = this.classify(event);
+        this.#held.delete(event.id);
+        if (verdict.deliver) {
+          this.#o.onDiagnostic?.(`delivering held event ${event.id}: the same CEO identity is bound again`);
+          await this.#emit(event, verdict, true);
+        }
+      } else {
+        this.#held.delete(event.id);
+        this.#o.onDiagnostic?.(`discarding held event ${event.id}: ${standing === "active" ? "a different CEO identity is bound" : "the CEO binding was ended by a decision"}`);
+      }
+    }
+    this.#persist();
   }
 
   /** One notice for each pending in-band row not yet announced by this process; a notice the session did not take is tried again next time. */
@@ -997,6 +1058,7 @@ export class BuzzChannelRelay {
       cursor: this.#cursor ?? resume,
       failed: [...this.#retry.entries()],
       events: [...this.#events.entries()].map(([id, e]) => [id, e.at, e.author, e.room, e.root, e.delivered] as const),
+      held: [...this.#held.values()],
     });
   }
 
