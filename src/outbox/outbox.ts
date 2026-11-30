@@ -14,7 +14,7 @@ import { ReasonCode } from "../core/reason-codes.ts";
 import type { AuditLog } from "../db/audit.ts";
 import type { Db } from "../db/database.ts";
 import { isTerminal } from "../domain/run-state.ts";
-import { FailureClass as FailureClassCode, type FailureClass, type RunState } from "../domain/types.ts";
+import { FailureClass as FailureClassCode, SessionLifecycle, type FailureClass, type RunState } from "../domain/types.ts";
 import { ownerMessagePointerOf } from "../ingress/buzz-message.ts";
 import { IngressGuard } from "../ingress/ingress-guard.ts";
 import {
@@ -340,19 +340,20 @@ export const handOverEligibleSql = (alias: string): string =>
  * A canonical CTO is an interactive runtime no provider launched (`adoptedCanonicalRuntimeSql`). A
  * Buzz send to its room is signed with the daemon's outbound key, and the room's own sender admits
  * only the room's registered CEO and CTO — so the send is refused, non-retryably, and the row goes
- * REJECTED before the CTO can acknowledge it. These kinds are therefore withheld from
+ * REJECTED before the CTO can read it. These kinds are therefore withheld from
  * `claimDeliverable` when, and only when, the target is such a runtime: the row stays PENDING, the
- * role is woken, and the CTO reads it with `pendingInBandFor` and settles it with `acknowledge`,
- * both over its own authenticated connection.
+ * role is woken, and the CTO's read over its own authenticated connection (`takeInBandFor`) hands
+ * it over and settles it in one transaction.
  *
  * Every outward kind that can be addressed to a PRIMARY_CTO's bound session is here, so no message
  * to a canonical CTO depends on that send: `RUN_DISPATCH` (run engine, owner-decision resume),
  * `REVISION_REQUEST` (candidate pipeline, candidate invalidation), `ESCALATION_REPLY` (the CEO's
- * resolution), and `DRAIN_REQUEST` (replacement). All are settled by `run_ack`,
- * the only generic acknowledgement there is. A `HANDOFF_PACKAGE` is also in band when addressed
- * to its role's current holder (bootstrap); a switchover's unbound recipient keeps its Buzz route.
- * It is settled by `handoff_ack`. Left out: `CEO_NOTIFICATION`,
- * addressed to the CEO. Disjoint from `HOLDER_CLAIMED_KINDS`, which never reach the sweep at all.
+ * resolution), and `DRAIN_REQUEST` (replacement). All are settled by that read except a drain
+ * request to a draining session, which stays until the replacement supersedes it. A `HANDOFF_PACKAGE`
+ * is also in band when addressed to its role's current holder (bootstrap); a switchover's unbound
+ * recipient keeps its Buzz route. It is listed by the read and settled only by `handoff_ack`. Left
+ * out: `CEO_NOTIFICATION`, addressed to the CEO. Disjoint from `HOLDER_CLAIMED_KINDS`, which never
+ * reach the sweep at all.
  */
 export const IN_BAND_KINDS: ReadonlySet<MessageKind> = new Set<MessageKind>([
   MessageKind.RUN_DISPATCH,
@@ -490,6 +491,18 @@ export interface InBandDispatch {
   expiresAt: string;
   payload: unknown;
 }
+
+/** What `pendingInBandFor` and `takeInBandFor` show of one row. */
+const inBandDispatchOf = (row: RawOutbox): InBandDispatch => ({
+  messageId: row.message_id,
+  bindingGeneration: row.binding_generation,
+  payloadDigest: row.payload_digest,
+  kind: row.kind as MessageKind,
+  runId: row.run_id,
+  createdAt: row.created_at,
+  expiresAt: row.expires_at,
+  payload: readPayload(row.payload_json),
+});
 
 /**
  * An in-band row in the generic sweep's terms: the kind is in band and the target is an adopted
@@ -2232,17 +2245,16 @@ export class Outbox {
     const row = this.db.get<RawOutbox>(`SELECT * FROM outbox WHERE message_id = ?`, [messageId]);
     if (!row) return deny(ReasonCode.NOT_FOUND, "unknown message", { messageId });
 
-    // A pending in-band row has one acknowledgement authority, the one `role_dispatch_ack` uses, so
-    // the run-scoped route and the runless one cannot disagree about who may settle it. `run_ack`
-    // has already fenced the caller to a run it owns; the row's own role generation decides the
-    // rest. A holder-claimed kind is never in band, so the refusal below still covers it.
+    // A pending in-band row has one settlement authority, the one `takeInBandFor` settles through,
+    // so this route and the read cannot disagree about who may settle it: the row's own role
+    // generation decides. A holder-claimed kind is never in band, so the refusal below still covers it.
     if (row.status === "PENDING" && this.#isInBand(row)) {
       return this.#acknowledgeInBandInTx(row, fromSessionId, sessionIncarnation ?? null);
     }
 
     // This route is scoped by a *tuple*, not by a message. The `messageId` is whatever the caller
     // supplied, and everything below checks that the caller holds the row's role generation — so a
-    // caller presenting its own perfectly valid `run_ack` tuple plus an arbitrary id could drive a
+    // caller presenting its own perfectly valid session tuple plus an arbitrary id could drive a
     // holder-claimed row straight to `ACKED`: terminal, and past `completeForHolder`, which is the
     // only place an owner-message's ingress claim is settled.
     //
@@ -2357,26 +2369,13 @@ export class Outbox {
     return allow(ReasonCode.OK, undefined);
   }
 
-  /**
-   * Acknowledges one in-band row, runless: the authority is the addressed row and the caller's own
-   * authenticated session, never a run (`role_dispatch_ack`). A `DRAIN_REQUEST` carries no run, and
-   * a canonical CTO that owns none still has to be able to settle it.
-   */
-  acknowledgeInBand(messageId: string, sessionId: string, sessionIncarnation: string): Decision<void> {
-    return this.db.tx(() => {
-      const row = this.db.get<RawOutbox>(`SELECT * FROM outbox WHERE message_id = ?`, [messageId]);
-      if (!row) return deny(ReasonCode.NOT_FOUND, "unknown message", { messageId });
-      return this.#acknowledgeInBandInTx(row, sessionId, sessionIncarnation);
-    });
-  }
-
   /** Called by the handoff service after its package checks, in the same transaction. */
   acknowledgeHandoffInBand(messageId: string, sessionId: string, sessionIncarnation: string): Decision<void> {
     return this.db.tx(() => {
       const row = this.db.get<RawOutbox>(`SELECT * FROM outbox WHERE message_id = ?`, [messageId]);
       if (!row) return deny(ReasonCode.NOT_FOUND, "unknown message", { messageId });
       if (row.kind !== MessageKind.HANDOFF_PACKAGE) return deny(ReasonCode.INVALID_ARGUMENT, "message is not a handoff package");
-      return this.#acknowledgeInBandInTx(row, sessionId, sessionIncarnation, true);
+      return this.#acknowledgeInBandInTx(row, sessionId, sessionIncarnation, { handoff: true });
     });
   }
 
@@ -2399,15 +2398,21 @@ export class Outbox {
   }
 
   /**
-   * The one in-band acknowledgement authority, for `run_ack` and `role_dispatch_ack` alike.
+   * The one in-band settlement authority: `takeInBandFor`'s read, `handoff_ack`, and `acknowledge`.
    *
    * The caller must be the row's exact target and, through `exactHolderTarget` with the row's own
    * role key and generation, that generation's ACTIVE holder at the incarnation its connection
    * presented — the predicate `pendingInBandFor` lists by, so a session can settle exactly what it
    * can see. A holder-claimed kind, a row that is not in band, and a row that is expired, rejected or
    * already settled are refused. Only `PENDING -> ACKED` is written, as a compare-and-set.
+   *
+   * `from: "SENT"` settles a row already delivered over Buzz (`takeInBandFor`'s legacy read): the
+   * holder fence is the same, the route is not asked, and only `SENT -> ACKED` is written.
    */
-  #acknowledgeInBandInTx(row: RawOutbox, sessionId: string, sessionIncarnation: string | null, handoff = false): Decision<void> {
+  #acknowledgeInBandInTx(
+    row: RawOutbox, sessionId: string, sessionIncarnation: string | null,
+    { handoff = false, from = "PENDING" }: { handoff?: boolean; from?: "PENDING" | "SENT" } = {},
+  ): Decision<void> {
     const messageId = row.message_id;
     const refuse = (reasonCode: ReasonCode, message: string): Decision<void> => {
       this.audit.record({
@@ -2426,8 +2431,8 @@ export class Outbox {
         "this message is settled over its holder's own connection, not through the generic ack",
       );
     }
-    if (!this.#isInBand(row)) {
-      return refuse(ReasonCode.INVALID_ARGUMENT, "this message is not delivered in band; acknowledge it with run_ack");
+    if (from === "PENDING" && !this.#isInBand(row)) {
+      return refuse(ReasonCode.INVALID_ARGUMENT, "this message is not delivered in band");
     }
     if (row.kind === MessageKind.HANDOFF_PACKAGE && !handoff) {
       return refuse(ReasonCode.HANDOFF_ACK_REQUIRED, "a handoff package is settled with handoff_ack");
@@ -2435,7 +2440,7 @@ export class Outbox {
     if (row.status === "EXPIRED") {
       return refuse(ReasonCode.OUTBOX_EXPIRED, `message is ${outboxDeliveryReadback({ status: row.status, failureClass: row.failure_class ?? null }).status} and cannot be acknowledged`);
     }
-    if (row.status !== "PENDING") {
+    if (row.status !== from) {
       return refuse(ReasonCode.OUTBOX_STALE_GENERATION_REJECTED, `message is ${outboxDeliveryReadback({ status: row.status, failureClass: row.failure_class ?? null }).status} and cannot be acknowledged`);
     }
     const holder =
@@ -2458,11 +2463,11 @@ export class Outbox {
     }
     const now = this.clock.nowIso();
     const changed = this.db.run(
-      `UPDATE outbox SET status = 'ACKED', acked_at = ? WHERE message_id = ? AND status = 'PENDING'`,
-      [now, messageId],
+      `UPDATE outbox SET status = 'ACKED', acked_at = ? WHERE message_id = ? AND status = ?`,
+      [now, messageId, from],
     ).changes;
     if (changed !== 1) {
-      return refuse(ReasonCode.OUTBOX_STALE_GENERATION_REJECTED, "message left PENDING before it could be acknowledged");
+      return refuse(ReasonCode.OUTBOX_STALE_GENERATION_REJECTED, `message left ${from} before it could be acknowledged`);
     }
     this.audit.record({
       kind: "OUTBOX_ACKED_IN_BAND",
@@ -2497,16 +2502,49 @@ export class Outbox {
           ORDER BY o.created_at, o.rowid`,
         [sessionId, sessionIncarnation],
       );
-      return rows.filter(row => this.#resumeReviewAdmitted(row)).map((row) => ({
-        messageId: row.message_id,
-        bindingGeneration: row.binding_generation,
-        payloadDigest: row.payload_digest,
-        kind: row.kind as MessageKind,
-        runId: row.run_id,
-        createdAt: row.created_at,
-        expiresAt: row.expires_at,
-        payload: readPayload(row.payload_json),
-      }));
+      return rows.filter(row => this.#resumeReviewAdmitted(row)).map(inBandDispatchOf);
+    });
+  }
+
+  /**
+   * `pendingInBandFor`, handed over: in the same transaction every returned in-band row except a
+   * `HANDOFF_PACKAGE` moves PENDING -> ACKED through `#acknowledgeInBandInTx`, with its
+   * compare-and-set, `exactHolderTarget` fence and `OUTBOX_ACKED_IN_BAND` audit. The read is the
+   * receipt: a lost turn after it is run state's to notice (plan recovery, the watchdog's run
+   * progress), not the outbox's. A `HANDOFF_PACKAGE` is returned unsettled, for `handoff_ack`.
+   *
+   * A `DRAIN_REQUEST` is returned unsettled while the reader is DRAINING: no run's state re-drives it,
+   * and only the outgoing CTO's `handoff_submit` ends the drain, so a lost response would leave the
+   * project draining with its dispatches deferred. It stays PENDING, is re-woken
+   * (`wakeInBandPending`), and the replacement supersedes it (`instructionHandoverOf`). A drain
+   * request to a session that is not draining asks nothing any more and is settled.
+   *
+   * An `IN_BAND_KINDS` row already SENT over Buzz to this exact holder is returned and settled too:
+   * it was delivered, and before `run_ack` was removed it waited for one. Left SENT, every handover
+   * would carry and redeliver it (`handoverInstructionRowSql`).
+   */
+  takeInBandFor(sessionId: string, sessionIncarnation: string): InBandDispatch[] {
+    return this.db.tx(() => {
+      const draining = this.db.get<{ lifecycle: string }>(
+        `SELECT lifecycle FROM sessions WHERE session_id = ?`, [sessionId])?.lifecycle === SessionLifecycle.DRAINING;
+      const settles = (kind: string): boolean =>
+        kind !== MessageKind.HANDOFF_PACKAGE && !(draining && kind === MessageKind.DRAIN_REQUEST);
+      const pending = this.pendingInBandFor(sessionId, sessionIncarnation).filter((message) => {
+        if (!settles(message.kind)) return true;
+        const row = this.db.get<RawOutbox>(`SELECT * FROM outbox WHERE message_id = ?`, [message.messageId]);
+        return row !== undefined && this.#acknowledgeInBandInTx(row, sessionId, sessionIncarnation).allowed;
+      });
+      const sent = this.db.all<RawOutbox>(
+        `SELECT o.* FROM outbox o
+          WHERE o.status = 'SENT'
+            AND o.kind IN (${IN_BAND_KIND_SQL})
+            AND o.target_session_id = ?
+            AND ${exactHolderTarget("o")}
+          ORDER BY o.created_at, o.rowid`,
+        [sessionId, sessionIncarnation],
+      ).filter((row) => settles(row.kind) && this.#resumeReviewAdmitted(row)
+        && this.#acknowledgeInBandInTx(row, sessionId, sessionIncarnation, { from: "SENT" }).allowed);
+      return [...pending, ...sent.map(inBandDispatchOf)];
     });
   }
 
