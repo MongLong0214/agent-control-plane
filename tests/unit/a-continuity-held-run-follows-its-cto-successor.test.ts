@@ -63,25 +63,32 @@ afterEach(() => {
   for (const child of stragglers.splice(0)) if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
 });
 
-/** The CTO's claude process as run number `run` of conversation `uuid`. */
+/**
+ * The CTO's claude process as run number `run` of conversation `uuid`. Run 1's claude is a real process, so its pid is
+ * whatever the OS handed out; the two stand-ins above it take pids that are not it, or a pid of 100 or 50 would close the
+ * chain into a cycle (a CI runner's pids wrap, and the claim then fails ANCESTRY_CYCLE before the test begins).
+ */
 const claudeRun = (
   run: number,
   uuid: string,
   claude = { pid: 9 + run, startedAt: `Fri Jan  1 0${run}:00:00 2027` },
-): ProcessSnapshot[] => [
-  {
-    pid: 100, ppid: 50, argv: ["/usr/bin/node", "/opt/acp/mcp-server.js"],
-    command: "/usr/bin/node /opt/acp/mcp-server.js", cwd: CWD, cwdProbeFailure: null, startedAt: "t1",
-  },
-  {
-    pid: 50, ppid: claude.pid, argv: ["/bin/zsh", "-c", "relay"], command: "/bin/zsh -c relay", cwd: CWD,
-    cwdProbeFailure: null, startedAt: "t2",
-  },
-  {
-    pid: claude.pid, ppid: 1, argv: ["/opt/claude/claude", "--resume", uuid],
-    command: `/opt/claude/claude --resume ${uuid}`, cwd: CWD, cwdProbeFailure: null, startedAt: claude.startedAt,
-  },
-];
+): ProcessSnapshot[] => {
+  const [mcpPid, relayPid] = [100, 50, 101, 51].filter((pid) => pid !== claude.pid);
+  return [
+    {
+      pid: mcpPid!, ppid: relayPid!, argv: ["/usr/bin/node", "/opt/acp/mcp-server.js"],
+      command: "/usr/bin/node /opt/acp/mcp-server.js", cwd: CWD, cwdProbeFailure: null, startedAt: "t1",
+    },
+    {
+      pid: relayPid!, ppid: claude.pid, argv: ["/bin/zsh", "-c", "relay"], command: "/bin/zsh -c relay", cwd: CWD,
+      cwdProbeFailure: null, startedAt: "t2",
+    },
+    {
+      pid: claude.pid, ppid: 1, argv: ["/opt/claude/claude", "--resume", uuid],
+      command: `/opt/claude/claude --resume ${uuid}`, cwd: CWD, cwdProbeFailure: null, startedAt: claude.startedAt,
+    },
+  ];
+};
 
 const signalFrom = (chain: readonly ProcessSnapshot[]) => (pid: number): void => {
   if (chain.some((entry) => entry.pid === pid)) return;
@@ -134,7 +141,7 @@ const deadOwnerUnderDaemon = async ({ ownerDies = true }: { ownerDies?: boolean 
         processSignal: signalFrom(chain),
       },
     ).claim({
-      callerPid: 100,
+      callerPid: chain[0]!.pid,
       claimedSessionUuid: who.uuid,
       projectId,
       expectedBindingGeneration: run,
