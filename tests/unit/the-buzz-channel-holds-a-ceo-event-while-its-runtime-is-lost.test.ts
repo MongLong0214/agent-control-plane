@@ -45,6 +45,12 @@ type Core = ReturnType<typeof makeCore>;
 const ceoRole = roleKeyFor(Role.CEO);
 
 const newSession = (core: Core, identity: string | null) => {
+  // A key is held by one live session at a time: the session it replaces is gone.
+  if (identity !== null) {
+    for (const old of core.db.all<{ session_id: string }>("SELECT session_id FROM sessions WHERE buzz_actor_id = ? AND lifecycle IN ('READY','DRAINING')", [identity])) {
+      core.sessions.transition(old.session_id, SessionLifecycle.STOPPED, "replaced");
+    }
+  }
   const s = core.sessions.create({ provider: "scripted", model: "ceo" });
   core.sessions.transition(s.sessionId, SessionLifecycle.READY, "test");
   if (identity !== null) {
@@ -170,7 +176,7 @@ describe("a CEO event while only the runtime is lost is held, not delivered and 
     await h.poll();
     expect(h.notifications).toEqual([]);
 
-    bindCeo(core, null); // the same incumbent, back: a new ACTIVE assignment that names the same identity
+    bindCeo(core, ceoPub); // the same incumbent, back, and its new session has recorded the same key
     await h.poll();
     expect(h.notifications.map((n) => n.content)).toEqual(["while unbound"]);
     await h.poll();
@@ -190,7 +196,7 @@ describe("a CEO event while only the runtime is lost is held, not delivered and 
     expect(saved).not.toBeNull();
     expect((saved as unknown as ChannelState).held).toHaveLength(1);
 
-    bindCeo(core, null);
+    bindCeo(core, ceoPub);
     const two = await run(core, store);
     await two.poll();
     expect(two.notifications.map((n) => n.content)).toEqual(["survives restart"]);
@@ -218,7 +224,7 @@ describe("a CEO event while only the runtime is lost is held, not delivered and 
     lose(core);
     const h = await run(core, undefined);
     await h.hear(mention(ceoKey, "held"));
-    bindCeo(core, null);
+    bindCeo(core, ceoPub);
     revoke(core, "operator stopped the CEO");
     await h.poll();
     expect(h.notifications).toEqual([]);
@@ -260,7 +266,7 @@ describe("a held event is kept until the session has it, and never delivered twi
     expect(one.notifications).toEqual([]);
     one.relay.close();
     expect((m.saved() as ChannelState | null)?.held).toHaveLength(1);
-    bindCeo(core, null);
+    bindCeo(core, ceoPub);
     const two = await run(core, m.store);
     await two.poll();
     expect(two.notifications.map((n) => n.content)).toEqual(["from the backlog"]);
@@ -274,7 +280,7 @@ describe("a held event is kept until the session has it, and never delivered twi
     const failing = { n: 1 };
     const h = await run(core, m.store, undefined, failing);
     await h.hear(mention(ceoKey, "needs a retry"));
-    bindCeo(core, null);
+    bindCeo(core, ceoPub);
     await h.poll();
     expect(h.notifications).toEqual([]);
     expect((m.saved() as ChannelState).held).toHaveLength(1);
@@ -294,7 +300,7 @@ describe("a held event is kept until the session has it, and never delivered twi
     // Later traffic moves the cursor on, so the held event is old enough for its dedup entry to be pruned on replay.
     await one.hear(mention(generateSecretKey(), "later traffic", 1_999_000));
     one.relay.close();
-    bindCeo(core, null);
+    bindCeo(core, ceoPub);
     const two = await run(core, m.store, () => [{ eventId: event.id, event }]);
     await two.poll();
     await two.poll();
@@ -315,6 +321,50 @@ describe("a held event is kept until the session has it, and never delivered twi
     expect(core.sessions.transition(second.sessionId, SessionLifecycle.STOPPED, "rotated").allowed).toBe(true);
     bindCeo(core, ceoPub);
     const two = await run(core, m.store);
+    await two.poll();
+    expect(two.notifications).toEqual([]);
+    expect(two.diagnostics.join("\n")).toContain("discarding held event");
+  });
+});
+
+describe("a replacement that has not recorded its key yet is not the old key", () => {
+  it("keeps A's held event held, and delivers no new A event, while an unidentified B is the active CEO", async () => {
+    const core = makeCore();
+    bindCeo(core, ceoPub);
+    lose(core);
+    const h = await run(core, undefined);
+    await h.hear(mention(ceoKey, "held for A"));
+    bindCeo(core, null);
+    expect(readCeoRecord(core.db)).toMatchObject({ identityRecorded: false, standing: "runtime-lost" });
+    await h.poll();
+    expect(h.notifications).toEqual([]);
+    await h.hear(mention(ceoKey, "a new A event"));
+    expect(h.notifications).toEqual([]);
+  });
+
+  it("after a rotation to an unidentified B the old key is not delivered", async () => {
+    const core = makeCore();
+    bindCeo(core, ceoPub);
+    revoke(core, "CEO rotated");
+    bindCeo(core, null);
+    const h = harness(core);
+    expect(h.relay.classify(mention(ceoKey, "old key"))).toEqual({ deliver: false, reason: "ceo-held" });
+  });
+
+  it("does not deliver A's held event after A, then an unidentified B, then A again", async () => {
+    const core = makeCore();
+    const first = bindCeo(core, ceoPub);
+    lose(core);
+    expect(core.sessions.transition(first.sessionId, SessionLifecycle.STOPPED, "gone").allowed).toBe(true);
+    let saved: ChannelState | null = null;
+    const store: ChannelStateStore = { load: () => saved, save: (state) => void (saved = state) };
+    const one = await run(core, store);
+    await one.hear(mention(ceoKey, "for A only"));
+    one.relay.close();
+    bindCeo(core, null);
+    revoke(core, "CEO rotated back");
+    bindCeo(core, ceoPub);
+    const two = await run(core, store);
     await two.poll();
     expect(two.notifications).toEqual([]);
     expect(two.diagnostics.join("\n")).toContain("discarding held event");

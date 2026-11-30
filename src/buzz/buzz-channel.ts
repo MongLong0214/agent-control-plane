@@ -1011,6 +1011,8 @@ export class BuzzChannelRelay {
     // One read decides every held event of this pass, so the key, the standing and the generation cannot disagree.
     const ceo = this.#ceo();
     if (ceo.standing === "runtime-lost") return;
+    // Bound, but its session has not recorded a Buzz key yet: nobody is named, so nothing is released and nothing is lost.
+    if (ceo.standing === "active" && ceo.keys.length === 0) return;
     for (const { event, generation } of [...this.#held.values()]) {
       if (this.#closed) return;
       const discard = (why: string): void => {

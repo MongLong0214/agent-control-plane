@@ -1,4 +1,4 @@
-import { resolveCeoBuzzIdentity } from "../../src/session/ceo-buzz-identity.ts";
+import { readCeoRecord } from "../../src/session/ceo-buzz-identity.ts";
 import { existsSync, readFileSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { join } from "node:path";
@@ -392,7 +392,8 @@ describe("round 2 daemon regressions", () => {
       expect(finding?.blocking).toBe(false);
       await vi.waitFor(() => expect(harness.cp.sessions.require(old).lifecycle).toBe(SessionLifecycle.ERROR));
       expect(harness.cp.sessions.require(current)).toMatchObject({ lifecycle: SessionLifecycle.READY, buzzActorId: null });
-      expect(resolveCeoBuzzIdentity(harness.cp.db, current)).toBe(actor);
+      // The older key is named only so mail can be held; it is never recorded for, or delivered to, this session.
+      expect(readCeoRecord(harness.cp.db)).toMatchObject({ identity: actor, identityRecorded: false, standing: "runtime-lost" });
       expect((await harness.cp.doctor.run("system")).findings.some(
         (finding) => finding.scope === `session:${old}` && finding.blocking,
       )).toBe(false);

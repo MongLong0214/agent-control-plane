@@ -541,7 +541,7 @@ describe("#1038 a bound CEO's Buzz mention is a peer turn for the bound PRIMARY_
     }
   });
 
-  it("delivers using the latest previous CEO identity when a new generation has no identity", async () => {
+  it("queues mail under the latest previous CEO identity, held and not trusted, when a new generation has no identity", async () => {
     const fixture = await startPeerFixture();
     try {
       const { harness } = fixture;
@@ -1297,7 +1297,9 @@ describe("the CEO's identity is the one record, not the runtime binding (2026-11
       expect(claimOf(withheld.allowed ? withheld.value : null).claimed).toBeNull();
       expect(fixture.peerRows().map((row) => row.status)).toEqual(["PENDING", "PENDING"]);
 
-      bindCeoSession(fixture.harness, readySession(fixture.harness, "ceo-readopted", null));
+      const readopted = readySession(fixture.harness, "ceo-readopted", null);
+      bindCeoSession(fixture.harness, readopted);
+      bindChannelIdentity(fixture.harness, readopted, fixture.ceo.pubkey);
       const texts: string[] = [];
       for (let i = 0; i < 3; i += 1) {
         const taken = ledger.claim(fixture.holder());

@@ -42,7 +42,7 @@ import type { ProviderRegistry } from "../runtime/provider.ts";
 import { drivenModeOf } from "../runtime/provisioned-session-runtime.ts";
 import { defaultCodexHome, inspectReviewerCodexHome, packetReviewerScope } from "../runtime/reviewer-codex-home.ts";
 import type { BindingRegistry } from "../session/binding-registry.ts";
-import { resolveCeoBuzzIdentity } from "../session/ceo-buzz-identity.ts";
+import { readCeoRecord } from "../session/ceo-buzz-identity.ts";
 import type { SessionRegistry } from "../session/session-registry.ts";
 
 const exec = promisify(execFile);
@@ -921,10 +921,10 @@ export class Doctor {
         recommendedAction: "bind the CEO role so production-ready notifications are deliverable",
       });
     } else {
-      // Use the same live identity and binding-history fallback as the Buzz peer rule.
+      // The same record as the Buzz peer rule: the CEO assignment's own session key, with no borrowed one.
       const runtime = this.sessions.get(ceo.sessionId);
       const live = runtime?.lifecycle === SessionLifecycle.READY || runtime?.lifecycle === SessionLifecycle.DRAINING;
-      if (runtime && live && resolveCeoBuzzIdentity(this.db, ceo.sessionId) === null) {
+      if (runtime && live && readCeoRecord(this.db)?.identityRecorded !== true) {
         findings.push({
           code: "CEO_BUZZ_IDENTITY_UNBOUND",
           severity: "WARN",

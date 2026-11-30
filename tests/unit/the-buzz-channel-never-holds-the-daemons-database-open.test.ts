@@ -98,9 +98,9 @@ describe("the CEO record is read for each decision, remembered nowhere", () => {
 
   it("names nobody and decides nothing (runtime-lost), holding nothing, when a read fails or the database cannot be opened", () => {
     const failing: DaemonDbOpener = () => ({ reads: { get: () => { throw new Error("locked"); }, all: () => [] }, close: () => undefined });
-    expect(ceoRecordReader("/state", failing)()).toEqual({ identity: null, standing: "runtime-lost" });
+    expect(ceoRecordReader("/state", failing)()).toMatchObject({ identity: null, standing: "runtime-lost" });
     const none = countingOpener({ cannotOpen: true });
-    expect(ceoRecordReader("/state", none.opener)()).toEqual({ identity: null, standing: "runtime-lost" });
+    expect(ceoRecordReader("/state", none.opener)()).toMatchObject({ identity: null, standing: "runtime-lost" });
   });
 });
 
@@ -200,7 +200,7 @@ describe("against a real SQLite database in WAL mode, as the daemon keeps it", (
     for (let i = 0; i < 4; i += 1) {
       // The stand-in daemon has no queue tables, so both queries fail inside SQLite: the CEO's key is then nobody's, and
       // the queue's error goes to its caller (the relay reports it and carries on). Either way nothing stays open.
-      expect(ceoKeys()).toEqual({ identity: null, standing: "runtime-lost" });
+      expect(ceoKeys()).toMatchObject({ identity: null, standing: "runtime-lost" });
       expect(() => backlog()).toThrow(/no such table/u);
       expect(held(dir)).toEqual([]);
     }
