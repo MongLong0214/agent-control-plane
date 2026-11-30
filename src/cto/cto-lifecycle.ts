@@ -656,6 +656,20 @@ export class CtoLifecycle {
   }
 
   /**
+   * Whether this exact session (at this generation) is the project's current PRIMARY_CTO holder, its session is
+   * ERROR, and dispatch would staff a replacement for it (`#ensurePrimaryCto` → `recoveryTakeover`): only an
+   * interactive holder. A driven one is recovered on itself and a canonical one re-claims the role, so neither is.
+   */
+  replacesFailedPrimaryCto(projectId: string, sessionId: string, bindingGeneration: number): boolean {
+    const roleKey = roleKeyFor(Role.PRIMARY_CTO, { projectId });
+    const current = this.bindings.active(roleKey);
+    return current !== null && current.sessionId === sessionId && current.bindingGeneration === bindingGeneration &&
+      this.sessions.get(sessionId)?.lifecycle === SessionLifecycle.ERROR &&
+      this.#drivenMode(sessionId) === "NONE" && !this.#isAdoptedCanonical(current) &&
+      this.#releasedCanonicalHolder(projectId, roleKey) === null;
+  }
+
+  /**
    * §10.1 — prepare the switchover. Refused while the outgoing CTO still owns active
    * runs; the caller (CTO or CEO) must first continue, cancel or capacity-suspend them.
    */

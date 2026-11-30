@@ -893,6 +893,7 @@ export class ControlPlane {
         cto: {
           ensurePrimaryCto: (projectId, runId) => this.cto.ensurePrimaryCto(projectId, runId),
           isDraining: (projectId) => this.cto.isDraining(projectId),
+          replacesFailedPrimaryCto: (projectId, sessionId, generation) => this.cto.replacesFailedPrimaryCto(projectId, sessionId, generation),
           plannedProvider: (projectId) => this.cto.plannedProvider(projectId),
         },
         bootstrapCto: this.bootstrapCtos,
