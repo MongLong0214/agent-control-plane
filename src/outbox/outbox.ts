@@ -13,7 +13,7 @@ import { CeoNoticeRoute, ceoBuzzGrantSql, recordCeoNoticeReceiptSupport, type Ce
 import { ReasonCode } from "../core/reason-codes.ts";
 import type { AuditLog } from "../db/audit.ts";
 import type { Db } from "../db/database.ts";
-import { isTerminal } from "../domain/run-state.ts";
+import { TERMINAL_RUN_STATES, isTerminal } from "../domain/run-state.ts";
 import { FailureClass as FailureClassCode, type FailureClass, type RunState } from "../domain/types.ts";
 import { ownerMessagePointerOf } from "../ingress/buzz-message.ts";
 import { IngressGuard } from "../ingress/ingress-guard.ts";
@@ -490,6 +490,14 @@ export interface InBandDispatch {
   expiresAt: string;
   payload: unknown;
 }
+
+/**
+ * An instruction (an in-band kind) naming a run that has ended, in any terminal state: neither the in-band read nor
+ * the delivery sweep hands it to a CTO. Its row stays as it is; nothing else reads this.
+ */
+const endedRunInstruction = (outboxAlias: "o" | "outbox"): string =>
+  `(${outboxAlias}.kind IN (${IN_BAND_KIND_SQL}) AND EXISTS (SELECT 1 FROM runs ended
+     WHERE ended.run_id = ${outboxAlias}.run_id AND ended.state IN (${TERMINAL_RUN_STATES.map((state) => `'${state}'`).join(", ")})))`;
 
 /**
  * An in-band row in the generic sweep's terms: the kind is in band and the target is an adopted
@@ -1511,6 +1519,8 @@ export class Outbox {
             -- the CTO reads it in band (pendingInBandFor), for the same reason as the line above:
             -- nothing here may transmit what only its exact target may read.
             AND NOT ${withheldFromSweep("o")}
+            -- Nor is an instruction for a run that has ended: no CTO is handed work its run no longer has.
+            AND NOT ${endedRunInstruction("o")}
             -- An instruction or a CEO notification has no delivery TTL to miss: it is never expired
             -- (expireOverdue) and is delivered whenever its target can be reached.
             AND (o.expires_at > ? OR o.kind IN (${RETAINED_KIND_SQL}))
@@ -2497,6 +2507,7 @@ export class Outbox {
             AND o.target_session_id = ?
             AND ${inBandRow("o")}
             AND ${exactHolderTarget("o")}
+            AND NOT ${endedRunInstruction("o")}
           ORDER BY o.created_at, o.rowid`,
         [sessionId, sessionIncarnation],
       );

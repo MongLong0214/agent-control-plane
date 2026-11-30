@@ -4,15 +4,16 @@ import { afterAll, describe, expect, it, vi } from "vitest";
 
 import { BuzzAdapter, BuzzCliTransport } from "../../src/buzz/buzz-adapter.ts";
 import { AgentOwnedWaits, DEFAULT_AGENT_WAIT_DEADLINES } from "../../src/ceo/agent-owned-waits.ts";
-import { deny } from "../../src/core/errors.ts";
+import { allow, deny } from "../../src/core/errors.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
-import { Role, RunState, SessionLifecycle, roleKeyFor } from "../../src/domain/types.ts";
+import { ArtifactKind, ExecutionMode, Role, RunState, SessionLifecycle, roleKeyFor } from "../../src/domain/types.ts";
 import { MessageKind } from "../../src/outbox/envelope.ts";
 import type { OutboxMessage } from "../../src/outbox/outbox.ts";
 import { withBootstrapRuntime } from "../helpers/bootstrap-cto-fixture.ts";
-import { routeInBandWakes, workTurnsOf } from "../helpers/driven-primary-cto.ts";
+import { drivenPrimary, routeInBandWakes, workTurnsOf } from "../helpers/driven-primary-cto.ts";
 import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
-import { type Harness, driveToReviewedCandidate, makeHarness, registerFixtureProject } from "../helpers/harness.ts";
+import { type Harness, bindCeo, driveToReviewedCandidate, makeHarness, registerFixtureProject } from "../helpers/harness.ts";
+import { callMcpToolOverSocket } from "../helpers/mcp-socket.ts";
 
 afterAll(cleanupTempDirs);
 
@@ -433,5 +434,144 @@ describe("a cancel that commits first stops the revision at the relay and at the
     expectRefusedAndRolledBack(harness, driven, rows);
     expect(harness.cp.sessions.transition(original.sessionId, SessionLifecycle.ERROR, "outgoing runtime lost").allowed).toBe(true);
     expectRefusedAndRolledBack(harness, driven, rows);
+  });
+});
+
+describe("overlapping sends, a mixed driven wake and an older-generation pin", () => {
+  const CONTRACT = {
+    goal: "a second run", why: "the mixed wake", scope: ["src/app.js"], nonGoals: [], acceptance: ["verify.js exits 0"],
+    priority: "NORMAL" as const, humanGate: [], references: [],
+  };
+  /** A run of `projectId` created and dispatched to its CTO. */
+  const dispatchedRun = async (harness: Harness, projectId: string) => {
+    const repositoryId = harness.cp.repositories.byProject(projectId)[0]!.repositoryId;
+    const created = harness.cp.runs.create({ projectId, executionMode: ExecutionMode.STANDARD, contract: CONTRACT,
+      repositories: [{ repositoryId, repositoryRole: "primary", baseBranch: "dev" }] });
+    if (!created.allowed) throw new Error(created.message);
+    const dispatched = await harness.cp.runs.dispatch(created.value.runId);
+    if (!dispatched.allowed) throw new Error(`${dispatched.reasonCode}: ${dispatched.message}`);
+    return dispatched.value;
+  };
+
+  it("two sends of one revision, to the replaced and to the successor's room: a cancel aborts both, and neither posts", async () => {
+    const harness = makeHarness();
+    const driven = await atReview(harness);
+    const request = expectReturnedToOwner(harness, driven);
+    const dir = tempDir("acp-buzz-overlap-");
+    const binary = join(dir, "buzz");
+    const release = join(dir, "release");
+    const marker = (recipient: string, state: string) => join(dir, `${recipient.replace(/[^a-z]/g, "")}-${state}`);
+    // A stand-in for the CLI: it reads the envelope, marks itself ready, and posts only once released.
+    writeFileSync(binary, [
+      `#!${process.execPath}`,
+      'const { writeFileSync, existsSync } = require("node:fs");',
+      'const argv = process.argv; const recipient = argv[argv.indexOf("--mention") + 1];',
+      `const path = (state) => ${JSON.stringify(`${dir}/`)} + recipient.replace(/[^a-z]/g, "") + "-" + state;`,
+      'process.stdin.resume();',
+      'process.stdin.on("end", () => {',
+      '  writeFileSync(path("ready"), "");',
+      "  const wait = setInterval(() => {",
+      `    if (!existsSync(${JSON.stringify(release)})) return;`,
+      "    clearInterval(wait);",
+      '    writeFileSync(path("posted"), "");',
+      '    console.log(JSON.stringify({ accepted: true, event_id: "posted", mention_pubkeys: [recipient] }));',
+      "  }, 10);",
+      "});",
+    ].join("\n"), { mode: 0o700 });
+    const { cp } = harness;
+    const adapter = new BuzzAdapter(cp.db, cp.clock, cp.audit, cp.sessions, cp.bindings, cp.outbox, new BuzzCliTransport(binary));
+    const sweeps: Array<Promise<unknown>> = [];
+    try {
+      sweeps.push(adapter.deliverPending());
+      await vi.waitFor(() => expect(existsSync(marker("actor:cto", "ready"))).toBe(true), { timeout: 20_000 });
+      // The CTO is replaced while the first send is still under way; the revision goes to the successor's room.
+      const owner = cp.sessions.require(driven.ownerSessionId);
+      const next = cp.sessions.create({ provider: owner.provider, model: owner.model, buzzAddress: "successor-room" });
+      expect(cp.sessions.transition(next.sessionId, SessionLifecycle.READY, "the successor is ready").allowed).toBe(true);
+      cp.db.run(`UPDATE sessions SET buzz_actor_id = 'actor:successor' WHERE session_id = ?`, [next.sessionId]);
+      expect(cp.bindings.switchTo({ role: Role.PRIMARY_CTO, projectId: driven.projectId, sessionId: next.sessionId,
+        conversation: "REPLACED", reason: "the CTO is replaced", takeover: true }).allowed).toBe(true);
+      expect(cp.outbox.get(request.messageId)).toMatchObject({ status: "PENDING", targetSessionId: next.sessionId });
+      sweeps.push(adapter.deliverPending());
+      await vi.waitFor(() => expect(existsSync(marker("actor:successor", "ready"))).toBe(true), { timeout: 20_000 });
+
+      expect(cp.runs.cancel(driven.runId, "the CEO cancels the run")).toMatchObject({ allowed: true, value: { state: RunState.CANCELLED } });
+      expect(cp.outbox.get(request.messageId)?.status).toBe("REJECTED");
+    } finally {
+      writeFileSync(release, "");
+      await Promise.allSettled(sweeps);
+    }
+    expect(existsSync(marker("actor:cto", "posted")), "the first child posted a withdrawn revision").toBe(false);
+    expect(existsSync(marker("actor:successor", "posted")), "the second child posted a withdrawn revision").toBe(false);
+  });
+
+  it("a mixed driven wake: the live run's dispatch still runs the turn, and role_dispatch_pending does not hand over the cancelled run's", async () => {
+    await withBootstrapRuntime(async (fixture) => {
+      const h = fixture.harness;
+      const { cp } = h;
+      const { binding } = await drivenPrimary(fixture, "mixed-ended");
+      // Wakes are driven by hand here, so both dispatches are queued before one turn serves them.
+      cp.outbox.attachInBandWake(async () => allow(ReasonCode.OK, undefined));
+      const ended = await dispatchedRun(h, "mixed-ended");
+      const live = await dispatchedRun(h, "mixed-ended");
+      const dispatchOf = (runId: string) => cp.outbox.listByRun(runId).find((message) => message.kind === MessageKind.RUN_DISPATCH)!.messageId;
+      const endedId = dispatchOf(ended.runId);
+      const liveId = dispatchOf(live.runId);
+      cp.sessionRuntime.attach({ delivery: {
+        prepare: async () => {
+          expect(cp.runs.cancel(ended.runId, "the CEO cancels one run").allowed).toBe(true);
+          return fixture.drivenDoor.prepare();
+        },
+        provision: (credential) => fixture.drivenDoor.provision(credential),
+        withdraw: (externalSessionId) => fixture.drivenDoor.withdraw(externalSessionId),
+      } });
+      const handed: string[] = [];
+      fixture.claude.onWorkTurn = async (_request, credential) => {
+        if (credential?.sessionId !== binding.sessionId) return;
+        const pending = await callMcpToolOverSocket(fixture.ctoSocket,
+          { token: credential.token ?? "", sessionId: credential.sessionId, sessionSecret: credential.sessionSecret },
+          "role_dispatch_pending", {});
+        handed.push(...(pending["value"] as { messages: Array<{ messageId: string }> }).messages.map((message) => message.messageId));
+      };
+      const callsBefore = workTurnsOf(fixture, binding.sessionId);
+      expect(cp.sessionRuntime.wake(binding.roleKey, [endedId, liveId].map((id) => ({ id, kind: "in-band dispatch" }))).allowed).toBe(true);
+      await vi.waitFor(() => expect(cp.sessionRuntime.turnInProgress(binding.sessionId)).toBe(false), { timeout: 20_000 });
+      expect(workTurnsOf(fixture, binding.sessionId) - callsBefore).toBe(1);
+      expect(handed).toContain(liveId);
+      expect(handed, "the cancelled run's dispatch was handed to the CTO").not.toContain(endedId);
+    });
+  });
+
+  it("an older-generation pin: after a revoke and a successor at the next generation, FINAL_REVISE is refused and rolls back", async () => {
+    const harness = makeHarness();
+    const { cp } = harness;
+    const { projectId } = await registerFixtureProject(harness);
+    const ceoSessionId = bindCeo(harness);
+    const run = await dispatchedRun(harness, projectId);
+    expect(cp.runs.transition(run.runId, RunState.BLOCKED, "held").allowed).toBe(true);
+    expect(cp.bindings.revoke(run.ownerRoleKey!, "the holder was lost", { allowBlockedRuns: true }).allowed).toBe(true);
+    expect(cp.sessions.transition(run.ownerSessionId!, SessionLifecycle.ERROR, "the holder was lost").allowed).toBe(true);
+    const next = cp.sessions.create({ provider: "scripted", model: "scripted-cto" });
+    expect(cp.sessions.transition(next.sessionId, SessionLifecycle.READY, "the successor is ready").allowed).toBe(true);
+    expect(cp.bindings.bind({ role: Role.PRIMARY_CTO, projectId, sessionId: next.sessionId }))
+      .toMatchObject({ allowed: true, value: { bindingGeneration: run.ownerBindingGeneration! + 1 } });
+    // The run resumes, and reaches review, still pinned to the older generation.
+    expect(cp.runs.transition(run.runId, RunState.ACTIVE, "the held run resumes").allowed).toBe(true);
+    expect(cp.runs.require(run.runId)).toMatchObject({ ownerSessionId: run.ownerSessionId, ownerBindingGeneration: run.ownerBindingGeneration });
+    expect(cp.runs.transition(run.runId, RunState.READY_FOR_CEO_REVIEW, "at review").allowed).toBe(true);
+    const rows = runRows(harness, run.runId);
+    // Stands in for the production-ready packet; the decision under test is the return, not the packet.
+    const latest = cp.artifacts.latestForSnapshot.bind(cp.artifacts);
+    vi.spyOn(cp.artifacts, "latestForSnapshot").mockImplementation((id, kind, digest) =>
+      kind === ArtifactKind.PRODUCTION_READY_PACKET && id === run.runId
+        ? { content: {} } as ReturnType<typeof cp.artifacts.latestForSnapshot>
+        : latest(id, kind, digest));
+
+    expect(cp.ceo.submitCeoDecision({ runId: run.runId, ceoSessionId, decision: "FINAL_REVISE",
+      candidateSnapshotDigest: "sha256:candidate", rationale: RATIONALE }))
+      .toMatchObject({ allowed: false, reasonCode: ReasonCode.OUTBOX_TARGET_NOT_CURRENT });
+    expect(cp.runs.require(run.runId).state).toBe(RunState.READY_FOR_CEO_REVIEW);
+    expect(cp.audit.forRun(run.runId).filter((entry) => entry.kind === "CEO_DECISION")).toEqual([]);
+    expect(runRows(harness, run.runId)).toEqual(rows);
   });
 });

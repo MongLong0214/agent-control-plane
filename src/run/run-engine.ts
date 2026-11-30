@@ -1739,13 +1739,12 @@ export class RunEngine {
    * A CEO FINAL_REVISE of a STANDARD_WORK candidate at review returns the run to its pinned owner in the
    * decision's transaction, as `returnApprovedCandidate` does for an approved one: REVISION_REQUIRED → ACTIVE with
    * one REVISION_REQUEST carrying the CEO's rationale, so the revision the CEO decided is never left waiting for a
-   * second CEO call. It is taken only where run_dispatch, the door it stands in for, would keep that owner: the
-   * owner is the role's current holder, its session has not failed, the project is not suspended, its CTO is not
-   * being replaced and the run's manifest pin needs no re-plan. Otherwise nothing is sent and the run waits in
-   * REVISION_REQUIRED for run_dispatch. A failed (ERROR) session waits so only when it is still the role's current
-   * holder and dispatch replaces that kind of CTO (`CtoProvisioner.replacesFailedPrimaryCto`: an interactive one);
-   * for any other — a pin the role's holder has moved on from, a driven or a canonical CTO — the outbox's refusal is
-   * the decision's, as every other refusal of the return is, and rolls it back.
+   * second CEO call. The run instead waits in REVISION_REQUIRED for run_dispatch, with nothing sent, while its
+   * project is suspended, its CTO is being replaced, its manifest pin needs a re-plan, or its owner is the role's
+   * current holder in a failed (ERROR) session of a kind dispatch replaces (`CtoProvisioner.replacesFailedPrimaryCto`:
+   * an interactive one). An owner that is not the role's current holder at its generation — a stale pin, an older
+   * generation — is refused OUTBOX_TARGET_NOT_CURRENT, as is a driven or canonical CTO's failed session through the
+   * outbox's own check; every refusal of the return is the decision's, and rolls it back.
    * The return is made here rather than by a dispatch after the decision: dispatch awaits capacity and staffing, so
    * it cannot share the decision's transaction, and an interruption between the two would leave the run waiting.
    */
@@ -1771,7 +1770,11 @@ export class RunEngine {
           candidateSnapshotDigest: input.candidateSnapshotDigest,
           rationale: input.rationale,
         },
-      }) ?? allow(ReasonCode.OK, run);
+      }) ?? deny(ReasonCode.OUTBOX_TARGET_NOT_CURRENT, "the run's pinned owner is not its role's current holder", {
+        runId,
+        ownerSessionId: run.ownerSessionId,
+        ownerBindingGeneration: run.ownerBindingGeneration,
+      });
     });
   }
 

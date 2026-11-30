@@ -575,8 +575,12 @@ export const BUZZ_CLI_INVOCATIONS = {
 } as const;
 
 export class BuzzAdapter {
-  /** The sends in flight, by message id: a row withdrawn while its send runs aborts that send. */
-  readonly #inFlightSends = new Map<string, AbortController>();
+  /**
+   * The sends in flight, by message id: a row withdrawn while a send of it runs aborts every such send. One id can
+   * have several at once — a sweep sending to a successor's room while an earlier sweep's send to the replaced room
+   * has not settled — so each keeps its own controller.
+   */
+  readonly #inFlightSends = new Map<string, Set<AbortController>>();
 
   constructor(
     private readonly db: Db,
@@ -588,7 +592,9 @@ export class BuzzAdapter {
     private readonly transport: BuzzTransport,
     private readonly host: HostProjectProvisioner | null = null,
   ) {
-    this.outbox.onWithdrawn((messageId) => this.#inFlightSends.get(messageId)?.abort());
+    this.outbox.onWithdrawn((messageId) => {
+      for (const send of this.#inFlightSends.get(messageId) ?? []) send.abort();
+    });
   }
 
   async #signerReadiness(channel: string): Promise<BuzzSignerReadiness | null> {
@@ -920,7 +926,8 @@ export class BuzzAdapter {
       // From here a withdrawal of this row aborts the send (`Outbox.onWithdrawn`). Only a revision request is ever
       // withdrawn (its run ended), so only its send carries the signal; every other send is made exactly as before.
       const withdrawal = message.kind === MessageKind.REVISION_REQUEST ? new AbortController() : null;
-      if (withdrawal) this.#inFlightSends.set(message.messageId, withdrawal);
+      const sends = this.#inFlightSends.get(message.messageId) ?? new Set<AbortController>();
+      if (withdrawal) this.#inFlightSends.set(message.messageId, sends.add(withdrawal));
       try {
         await (withdrawal
           ? this.transport.send(channel, content, [recipient], { signal: withdrawal.signal })
@@ -949,7 +956,10 @@ export class BuzzAdapter {
         );
         failed.push(message.messageId);
       } finally {
-        this.#inFlightSends.delete(message.messageId);
+        if (withdrawal) {
+          sends.delete(withdrawal);
+          if (sends.size === 0 && this.#inFlightSends.get(message.messageId) === sends) this.#inFlightSends.delete(message.messageId);
+        }
       }
     }
 
