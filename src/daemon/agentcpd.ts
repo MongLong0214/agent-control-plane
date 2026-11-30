@@ -122,6 +122,7 @@ import {
   deliverBuzzMessage,
   ownerMessagePointerOf,
   peerMessageRefusalNoticeOf,
+  peerMailIsFromFormerCeo,
   peerProofIsCurrent,
   selfClaimCarriedTo,
   type BuzzMentionRouter,
@@ -1599,6 +1600,7 @@ export const buzzPeerRegistry = (cp: ControlPlane): BuzzPeerRegistry => ({
       sessionId: ceo.sessionId,
       channelIdentity: ceo.identity,
       standing: ceo.standing,
+      sameIdentitySince: ceo.sameIdentitySince,
       generationStartedAt: ceo.createdAt,
       recoveryBoundary: null,
       channelIdentityReused: false,
@@ -5718,6 +5720,7 @@ export const ownerMessageLedger = (cp: ControlPlane): ChannelAwareOwnerMessageLe
         // The owner messages withheld because the mention they came from no longer stands behind
         // this holder, so the handover can name the reason.
         const mentionGated = new Set<string>();
+        const formerCeoMail = new Set<string>();
         // v58 — the drain: the generation a pending canonical CTO rotation was authorized from finishes what it
         // was already handed (SENT) and is handed nothing new; what stays PENDING is the new holder's to adopt.
         // Not reported as withheld, which would invite the outgoing holder to reject it.
@@ -5737,6 +5740,12 @@ export const ownerMessageLedger = (cp: ControlPlane): ChannelAwareOwnerMessageLe
             }
             if (candidate.kind !== MessageKind.PEER_MESSAGE) return true;
             const source = admittedPeerSource(cp, candidate.payload);
+            // Mail from a CEO identity that is no longer the bound one will never be deliverable, even if that
+            // identity comes back later (A, then B, then A): it is settled now, not left PENDING.
+            if (peerMailIsFromFormerCeo(source, ceo)) {
+              formerCeoMail.add(candidate.messageId);
+              return false;
+            }
             return peerProofIsCurrent(
               source,
               ceo,
@@ -5758,7 +5767,17 @@ export const ownerMessageLedger = (cp: ControlPlane): ChannelAwareOwnerMessageLe
         const previous = inFlightFromPreviousHolder(cp.db, holder);
         const previousOf = new Map(previous.map((row) => [row.messageId, row]));
         const unresolved = [...taken.unresolved.filter((row) => !previousOf.has(row.messageId)), ...previous];
-        const withheld = taken.withheld.filter((row) => !drained.has(row.messageId));
+        for (const messageId of formerCeoMail) {
+          const discarded = cp.outbox.rejectForHolder(messageId, holder);
+          if (!discarded.allowed) throw rollingBackClaim(discarded);
+          cp.audit.record({
+            kind: "BUZZ_PEER_REFUSED",
+            reasonCode: ReasonCode.OUTBOX_DELIVERY_REJECTED,
+            roleKey: holder.roleKey,
+            evidence: { messageId, reason: "the CEO identity that sent it is no longer the bound CEO; discarded" },
+          });
+        }
+        const withheld = taken.withheld.filter((row) => !drained.has(row.messageId) && !formerCeoMail.has(row.messageId));
         // ACP-PEER-SUCCESSION-01, ACP-RESTART-04: the CEO peer messages ACP rejected while they
         // were queued for this role — on a revoke, a takeover, a runtime move or a restart that
         // refused to carry them — that no holder has reported yet, by id, event, signer and reason

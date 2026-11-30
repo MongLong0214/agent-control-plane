@@ -74,17 +74,17 @@ export const readDaemonDb = <T>(stateDir: string, read: (db: DaemonReads) => T, 
  * unreadable database answers a CEO that is not named and not decided (`runtime-lost`, no identity): nothing is
  * delivered, and what was already held stays held.
  */
-export const ceoRecordReader = (stateDir: string, open?: DaemonDbOpener): (() => { identity: string | null; standing: CeoStanding } | null) =>
+export const ceoRecordReader = (stateDir: string, open?: DaemonDbOpener): (() => { identity: string | null; standing: CeoStanding; generation: number; sameIdentitySince: number } | null) =>
   () => {
     let record: CeoRecord | null;
     try {
       const read = readDaemonDb(stateDir, (db) => ({ record: readCeoRecord(db) }), open);
-      if (read === null) return { identity: null, standing: "runtime-lost" };
+      if (read === null) return { identity: null, standing: "runtime-lost", generation: 0, sameIdentitySince: 0 };
       record = read.record;
     } catch {
-      return { identity: null, standing: "runtime-lost" };
+      return { identity: null, standing: "runtime-lost", generation: 0, sameIdentitySince: 0 };
     }
-    return record === null ? null : { identity: record.identity !== null && /^[0-9a-f]{64}$/u.test(record.identity) ? record.identity : null, standing: record.standing };
+    return record === null ? null : { identity: record.identity !== null && /^[0-9a-f]{64}$/u.test(record.identity) ? record.identity : null, standing: record.standing, generation: record.generation, sameIdentitySince: record.sameIdentitySince };
   };
 
 /** The queue's pending messages for this project's CTO, read with the database opened for that one read. */

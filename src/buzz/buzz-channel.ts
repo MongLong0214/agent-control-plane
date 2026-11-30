@@ -226,7 +226,13 @@ export interface BuzzChannelOptions {
    * identity is bound again, `decision` (an operator, owner, handoff or rotation ended it) refuses. When given it is the
    * only source of the CEO's key.
    */
-  readonly ceoRecord?: () => { readonly identity: string | null; readonly standing: "active" | "runtime-lost" | "decision" } | null;
+  readonly ceoRecord?: () => {
+    readonly identity: string | null;
+    readonly standing: "active" | "runtime-lost" | "decision";
+    /** The newest CEO generation, and the first of the unbroken run of it in which no other identity was bound. */
+    readonly generation: number;
+    readonly sameIdentitySince: number;
+  } | null;
   readonly ownerPubkeys: readonly string[];
   /** Hands one notification to the session. Resolves once it is written to the transport. */
   readonly onNotification: (notification: ChannelNotification) => Promise<void>;
@@ -385,6 +391,9 @@ const relayReason = (message: string): string =>
  */
 export const neutralizeChannelText = (text: string): string => text.replace(/<(\/?)channel/giu, "<$1​channel");
 
+type ClassifiableEvent = { pubkey: string; kind: number; tags: readonly (readonly string[])[]; id: string };
+type CeoRead = { keys: readonly string[]; standing: "active" | "runtime-lost" | "decision"; generation: number; since: number };
+
 export class BuzzChannelRelay {
   readonly pubkey: string;
   readonly #o: BuzzChannelOptions;
@@ -398,7 +407,7 @@ export class BuzzChannelRelay {
    */
   readonly #events = new Map<string, KnownEvent>();
   /** The CEO's events addressed to this CTO that arrived while its runtime was lost: kept, behind the cursor, until the binding returns. */
-  readonly #held = new Map<string, RelayEvent>();
+  readonly #held = new Map<string, { readonly event: RelayEvent; readonly generation: number }>();
   /** Own replies whose `replied` receipt was written by this process: a replay of one is never reported again, whether or not it is still remembered. */
   readonly #reported = new Set<string>();
   /** The `since` of the subscription that is open now: it can still return anything written at or after it. */
@@ -449,8 +458,10 @@ export class BuzzChannelRelay {
       this.#cursor = saved.cursor;
       for (const [id, at] of saved.failed) this.#retry.set(id, at);
       for (const raw of saved.held ?? []) {
-        const held = plainEventOf(raw);
-        if (held !== null && validateEvent(held) && verifyEvent(held)) this.#held.set(held.id, held);
+        const entry = isPlainObject(raw) ? raw : null;
+        const held = entry === null ? null : plainEventOf(entry["event"]);
+        const generation = entry?.["generation"];
+        if (held !== null && typeof generation === "number" && validateEvent(held) && verifyEvent(held)) this.#held.set(held.id, { event: held, generation });
       }
       for (const [id, at, author, room, root, delivered] of saved.events) this.#events.set(id, { at, author, room, root, exactRoot: false, delivered });
     }
@@ -492,18 +503,16 @@ export class BuzzChannelRelay {
    * Decides whether one verified event is delivered, and why not when it is not. Pure over this
    * instance's current thread set; it never delivers and never mutates.
    */
-  classify(event: {
-    pubkey: string;
-    kind: number;
-    tags: readonly (readonly string[])[];
-    id: string;
-  }): ChannelVerdict {
+  classify(event: ClassifiableEvent): ChannelVerdict {
+    return this.#classify(event, this.#ceo());
+  }
+
+  #classify(event: ClassifiableEvent, ceo: CeoRead): ChannelVerdict {
     if (event.kind !== BUZZ_MENTION_KIND) return { deliver: false, reason: "not-kind-9" };
     if (event.pubkey === this.pubkey) return { deliver: false, reason: "own-event" };
     const rooms = tagValues(event, "h");
     const room = rooms.length === 1 ? rooms[0]! : "";
     if (room === "" || !this.#o.rooms.includes(room)) return { deliver: false, reason: "other-room" };
-    const ceo = this.#ceo();
     const role = this.#roleOf(event.pubkey, ceo.keys);
     if (role === null) return { deliver: false, reason: "unbound-actor" };
     if (role === "ceo" && ceo.standing === "decision") return { deliver: false, reason: "ceo-revoked" };
@@ -526,16 +535,18 @@ export class BuzzChannelRelay {
     return { deliver: true, role, room, replyTo };
   }
 
-  /** The CEO's key(s) and standing from one read; unreadable is a CEO that is neither named nor decided. */
-  #ceo(): { keys: readonly string[]; standing: "active" | "runtime-lost" | "decision" } {
+  /** The CEO's key(s), standing and generation from one read; unreadable is a CEO that is neither named nor decided. */
+  #ceo(): CeoRead {
     try {
       if (this.#o.ceoRecord !== undefined) {
         const record = this.#o.ceoRecord();
-        return record === null ? { keys: [], standing: "decision" } : { keys: record.identity === null ? [] : [record.identity], standing: record.standing };
+        return record === null
+          ? { keys: [], standing: "decision", generation: 0, since: 0 }
+          : { keys: record.identity === null ? [] : [record.identity], standing: record.standing, generation: record.generation, since: record.sameIdentitySince };
       }
-      return { keys: this.#o.ceoPubkeys?.() ?? [], standing: "active" };
+      return { keys: this.#o.ceoPubkeys?.() ?? [], standing: "active", generation: 0, since: 0 };
     } catch {
-      return { keys: [], standing: "runtime-lost" };
+      return { keys: [], standing: "runtime-lost", generation: 0, since: 0 };
     }
   }
 
@@ -827,7 +838,7 @@ export class BuzzChannelRelay {
       this.#o.onDiagnostic?.(`refused event ${event.id} from ${event.pubkey}: the CEO binding was revoked by a decision, not a runtime loss (ceo-revoked)`);
     } else if (!verdict.deliver && verdict.reason === "ceo-held") {
       if (!this.#held.has(event.id)) {
-        this.#held.set(event.id, event);
+        this.#held.set(event.id, { event, generation: this.#ceo().generation });
         this.#o.onDiagnostic?.(`holding event ${event.id} from the CEO: its runtime is lost; delivered once the same CEO identity is bound again (ceo-held)`);
       }
     }
@@ -947,7 +958,7 @@ export class BuzzChannelRelay {
       return;
     }
     for (const item of queued) {
-      if (this.#events.get(item.eventId)?.delivered === true) continue;
+      if (this.#events.get(item.eventId)?.delivered === true || this.#held.has(item.eventId)) continue;
       const event = plainEventOf(item.event);
       // The queue names the event; the event must be that one, validly signed, and one this channel would hear.
       if (event === null || event.id !== item.eventId || !validateEvent(event) || !verifyEvent(event)) continue;
@@ -965,7 +976,7 @@ export class BuzzChannelRelay {
         if (ceo.standing === "decision") {
           this.#o.onDiagnostic?.(`refused queued event ${event.id} from ${event.pubkey}: the CEO binding was revoked by a decision, not a runtime loss (ceo-revoked)`);
         } else {
-          this.#held.set(event.id, event);
+          this.#held.set(event.id, { event, generation: ceo.generation });
           this.#o.onDiagnostic?.(`holding queued event ${event.id} from the CEO: its runtime is lost; delivered once the same CEO identity is bound again (ceo-held)`);
         }
         continue;
@@ -997,21 +1008,30 @@ export class BuzzChannelRelay {
    */
   async #releaseHeld(): Promise<void> {
     if (this.#held.size === 0) return;
-    const { keys: ceoKeys, standing } = this.#ceo();
-    if (standing === "runtime-lost") return;
-    for (const event of [...this.#held.values()]) {
+    // One read decides every held event of this pass, so the key, the standing and the generation cannot disagree.
+    const ceo = this.#ceo();
+    if (ceo.standing === "runtime-lost") return;
+    for (const { event, generation } of [...this.#held.values()]) {
       if (this.#closed) return;
-      if (standing === "active" && ceoKeys.includes(event.pubkey)) {
-        const verdict = this.classify(event);
+      const discard = (why: string): void => {
         this.#held.delete(event.id);
-        if (verdict.deliver) {
-          this.#o.onDiagnostic?.(`delivering held event ${event.id}: the same CEO identity is bound again`);
-          await this.#emit(event, verdict, true);
-        }
-      } else {
-        this.#held.delete(event.id);
-        this.#o.onDiagnostic?.(`discarding held event ${event.id}: ${standing === "active" ? "a different CEO identity is bound" : "the CEO binding was ended by a decision"}`);
+        this.#o.onDiagnostic?.(`discarding held event ${event.id}: ${why}`);
+      };
+      if (ceo.standing === "decision") { discard("the CEO binding was ended by a decision"); continue; }
+      // The same identity, bound again with no other identity bound since the event was held (A, B, A is not that).
+      if (!ceo.keys.includes(event.pubkey) || ceo.since > generation) {
+        discard("a different CEO identity was bound after it was held");
+        continue;
       }
+      const verdict = this.#classify(event, ceo);
+      if (!verdict.deliver) {
+        if (verdict.reason === "ceo-held") continue;
+        discard(`it is no longer deliverable (${verdict.reason})`);
+        continue;
+      }
+      this.#o.onDiagnostic?.(`delivering held event ${event.id}: the same CEO identity is bound again`);
+      // Forgotten only once the session has it; a failed write keeps it held for the next poll.
+      if (await this.#emit(event, verdict, true)) this.#held.delete(event.id);
     }
     this.#persist();
   }
@@ -1072,10 +1092,11 @@ export class BuzzChannelRelay {
 
   #persist(): void {
     const resume = this.#resumeFrom();
-    if (resume === null) return;
+    // A held event is saved even before any cursor exists, so a restart cannot lose it.
+    if (resume === null && this.#held.size === 0) return;
     this.#prune();
     this.#o.store?.save({
-      cursor: this.#cursor ?? resume,
+      cursor: this.#cursor ?? resume ?? this.#sched.nowSeconds() - FIRST_START_LOOKBACK_SECONDS,
       failed: [...this.#retry.entries()],
       events: [...this.#events.entries()].map(([id, e]) => [id, e.at, e.author, e.room, e.root, e.delivered] as const),
       held: [...this.#held.values()],

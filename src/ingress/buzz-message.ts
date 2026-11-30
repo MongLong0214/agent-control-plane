@@ -111,6 +111,8 @@ export interface BuzzPeerCurrentCeo {
   readonly channelIdentity: string | null;
   /** `active`: bound. `runtime-lost`: revoked only because the runtime died; mail is kept queued. `decision`: refused. */
   readonly standing: "active" | "runtime-lost" | "decision";
+  /** The first CEO generation of the unbroken run, ending at the newest, that is this identity (no other identity bound since). */
+  readonly sameIdentitySince: number;
   readonly generationStartedAt: string;
   /** Retained for receipt compatibility; peer admission has no recovery boundary. */
   readonly recoveryBoundary: string | null;
@@ -204,6 +206,24 @@ export interface PeerProofCto {
 
 const noSuccessor = (): boolean => false;
 
+const proofCeoGeneration = (source: AdmittedPeerSource | undefined): number | null => {
+  const proof = source?.proof;
+  const generation = proof !== null && typeof proof === "object" && !Array.isArray(proof)
+    ? (proof as Record<string, unknown>)["ceoBindingGeneration"] : undefined;
+  return typeof generation === "number" && Number.isSafeInteger(generation) ? generation : null;
+};
+
+/**
+ * Whether a queued peer message came from a CEO identity that is no longer the bound one: another identity is bound now, or
+ * the message was admitted before another identity was bound in between (A, then B, then A again). Never deliverable.
+ */
+export const peerMailIsFromFormerCeo = (source: AdmittedPeerSource | undefined, ceo: BuzzPeerCurrentCeo | null): boolean => {
+  if (!source || !ceo || ceo.standing !== "active" || ceo.channelIdentity === null) return false;
+  if (!sameChannelIdentity(ceo.channelIdentity, source.author)) return true;
+  const generation = proofCeoGeneration(source);
+  return generation !== null && generation < ceo.sameIdentitySince;
+};
+
 /**
  * Recheck the CEO author's identity, the receiving CTO holder and its channel before hand-over.
  * CEO generations and runtime moves do not invalidate a message. Any holder other than the
@@ -227,7 +247,7 @@ export const peerProofIsCurrent = (
   successorOf: (proofCto: PeerProofCto) => boolean = noSuccessor,
 ): boolean => {
   // Handed over only while the CEO is bound; while its runtime is lost the message stays queued, for the same identity's return.
-  if (!source || !ceo || ceo.standing !== "active") return false;
+  if (!source || !ceo || ceo.standing !== "active" || peerMailIsFromFormerCeo(source, ceo)) return false;
   const stored = source.proof;
   if (!stored || typeof stored !== "object" || Array.isArray(stored)) return false;
   const proof = stored as Record<string, unknown>;

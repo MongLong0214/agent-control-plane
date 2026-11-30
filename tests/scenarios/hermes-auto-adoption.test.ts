@@ -226,6 +226,13 @@ describe("Hermes CEO auto-adoption — only a revocation continuity wrote", () =
     expect(s.h.cp.bindings.active("CEO")?.bindingGeneration).toBe(s.revokedGeneration + 1);
   });
 
+  it("does not adopt an operator's revoke whose reason merely starts with a continuity prefix", async () => {
+    for (const reason of ["continuity failover refused: leave the CEO disabled until I approve", "continuity recovery refused: stop"]) {
+      const s = scene({ revokeReason: reason });
+      expect(await s.auto().tick("periodic")).toEqual({ attempted: false, skipped: "REVOKED_BY_DECISION" });
+    }
+  });
+
   it("does not adopt an operator's revoke whose reason merely starts with the recovery text (no recovery was recorded)", async () => {
     const s = scene({ revokeReason: "dead canonical binding recovery: leave the CEO disabled until I approve" });
     expect(await s.auto().tick("periodic")).toEqual({ attempted: false, skipped: "REVOKED_BY_DECISION" });

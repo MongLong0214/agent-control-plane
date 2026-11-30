@@ -56,11 +56,12 @@ const newSession = (core: Core, identity: string | null) => {
 const bindCeo = (core: Core, identity: string | null) => {
   const s = newSession(core, identity);
   expect(core.bindings.bind({ roleKey: ceoRole, role: Role.CEO, sessionId: s.sessionId }).allowed).toBe(true);
+  return s;
 };
 const revoke = (core: Core, reason: string) => expect(core.bindings.revoke(ceoRole, reason).allowed).toBe(true);
 
-const harness = (core: Core, store?: ChannelStateStore, backlog?: () => { eventId: string; event: ReturnType<typeof mention> }[]) => {
-  let ms = 2_000_000;
+const harness = (core: Core, store?: ChannelStateStore, backlog?: () => { eventId: string; event: ReturnType<typeof mention> }[], failWrites = { n: 0 }) => {
+  let ms = 2_000_000_000;
   const timers = new Map<number, { at: number; fn: () => void }>();
   let next = 1;
   const scheduler: ChannelScheduler & { advance(by: number): void } = {
@@ -89,7 +90,10 @@ const harness = (core: Core, store?: ChannelStateStore, backlog?: () => { eventI
     ceoRecord: () => readCeoRecord(core.db), ownerPubkeys: [],
     pendingInBand: () => [],
     ...(backlog ? { backlog } : {}),
-    onNotification: async (n) => void notifications.push(n),
+    onNotification: async (n) => {
+      if (failWrites.n > 0) { failWrites.n -= 1; throw new Error("transport closed"); }
+      notifications.push(n);
+    },
     onDiagnostic: (l) => void diagnostics.push(l),
     openSocket, scheduler, ...(store ? { store } : {}),
   });
@@ -147,8 +151,8 @@ describe("a CEO event is delivered by the CEO's standing, from the one record", 
   });
 });
 
-const run = async (core: Core, store: ChannelStateStore | undefined) => {
-  const h = harness(core, store);
+const run = async (core: Core, store: ChannelStateStore | undefined, backlog?: () => { eventId: string; event: ReturnType<typeof mention> }[], failWrites?: { n: number }) => {
+  const h = harness(core, store, backlog, failWrites);
   await h.connect();
   return h;
 };
@@ -239,6 +243,84 @@ describe("a CEO event while only the runtime is lost is held, not delivered and 
   });
 });
 
+describe("a held event is kept until the session has it, and never delivered twice or for another identity", () => {
+  const memory = () => {
+    let saved: ChannelState | null = null;
+    const store: ChannelStateStore = { load: () => saved, save: (state) => void (saved = state) };
+    return { store, saved: () => saved };
+  };
+
+  it("saves an event held from the backlog on a fresh channel, before any cursor exists", async () => {
+    const core = makeCore();
+    bindCeo(core, ceoPub);
+    lose(core);
+    const m = memory();
+    const event = mention(ceoKey, "from the backlog");
+    const one = await run(core, m.store, () => [{ eventId: event.id, event }]);
+    expect(one.notifications).toEqual([]);
+    one.relay.close();
+    expect((m.saved() as ChannelState | null)?.held).toHaveLength(1);
+    bindCeo(core, null);
+    const two = await run(core, m.store);
+    await two.poll();
+    expect(two.notifications.map((n) => n.content)).toEqual(["from the backlog"]);
+  });
+
+  it("keeps a held event when the first notification write fails, and delivers it on the next poll", async () => {
+    const core = makeCore();
+    bindCeo(core, ceoPub);
+    lose(core);
+    const m = memory();
+    const failing = { n: 1 };
+    const h = await run(core, m.store, undefined, failing);
+    await h.hear(mention(ceoKey, "needs a retry"));
+    bindCeo(core, null);
+    await h.poll();
+    expect(h.notifications).toEqual([]);
+    expect((m.saved() as ChannelState).held).toHaveLength(1);
+    await h.poll();
+    expect(h.notifications.map((n) => n.content)).toEqual(["needs a retry"]);
+    expect((m.saved() as ChannelState).held ?? []).toHaveLength(0);
+  });
+
+  it("delivers a held event once when a restart replays it from the daemon's backlog as well", async () => {
+    const core = makeCore();
+    bindCeo(core, ceoPub);
+    lose(core);
+    const m = memory();
+    const event = mention(ceoKey, "both ways");
+    const one = await run(core, m.store);
+    await one.hear(event);
+    // Later traffic moves the cursor on, so the held event is old enough for its dedup entry to be pruned on replay.
+    await one.hear(mention(generateSecretKey(), "later traffic", 1_999_000));
+    one.relay.close();
+    bindCeo(core, null);
+    const two = await run(core, m.store, () => [{ eventId: event.id, event }]);
+    await two.poll();
+    await two.poll();
+    expect(two.notifications.map((n) => n.content)).toEqual(["both ways"]);
+  });
+
+  it("does not deliver A's held event when B was bound while the channel was stopped and A came back (A, B, A)", async () => {
+    const core = makeCore();
+    const first = bindCeo(core, ceoPub);
+    lose(core);
+    expect(core.sessions.transition(first.sessionId, SessionLifecycle.STOPPED, "gone").allowed).toBe(true);
+    const m = memory();
+    const one = await run(core, m.store);
+    await one.hear(mention(ceoKey, "for A only"));
+    one.relay.close();
+    const second = bindCeo(core, getPublicKey(generateSecretKey()));
+    revoke(core, "CEO rotated back");
+    expect(core.sessions.transition(second.sessionId, SessionLifecycle.STOPPED, "rotated").allowed).toBe(true);
+    bindCeo(core, ceoPub);
+    const two = await run(core, m.store);
+    await two.poll();
+    expect(two.notifications).toEqual([]);
+    expect(two.diagnostics.join("\n")).toContain("discarding held event");
+  });
+});
+
 describe("the CEO record is read fresh for each decision", () => {
   it("names the new key at once after a rotation, never the old one a cache would remember", () => {
     const dir = tempDir("acp-ceo-record-");
@@ -251,10 +333,10 @@ describe("the CEO record is read fresh for each decision", () => {
     db.prepare("INSERT INTO sessions VALUES ('s1', ?, 'READY'), ('s2', ?, 'READY')").run(a, b);
     db.prepare("INSERT INTO assignments VALUES ('as1', 'CEO', 1, 's1', 't', 'ACTIVE', NULL)").run();
     const read = ceoRecordReader(dir);
-    expect(read()).toEqual({ identity: a, standing: "active" });
+    expect(read()).toMatchObject({ identity: a, standing: "active" });
     db.prepare("UPDATE assignments SET status = 'REVOKED', revoked_reason = 'CEO rotated' WHERE assignment_id = 'as1'").run();
     db.prepare("INSERT INTO assignments VALUES ('as2', 'CEO', 2, 's2', 't', 'ACTIVE', NULL)").run();
-    expect(read()).toEqual({ identity: b, standing: "active" });
+    expect(read()).toMatchObject({ identity: b, standing: "active" });
     db.close();
   });
 });

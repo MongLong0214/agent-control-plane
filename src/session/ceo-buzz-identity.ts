@@ -32,24 +32,31 @@ export interface CeoRecord {
   readonly createdAt: string;
   readonly identity: string | null;
   readonly standing: CeoStanding;
+  /** The first generation of the unbroken run, ending at the newest assignment, in which no other identity was bound. */
+  readonly sameIdentitySince: number;
 }
 
 export const readCeoRecord = (db: Pick<Db, "get">): CeoRecord | null => {
   const row = db.get<{ binding_generation: number; session_id: string; created_at: string; status: string;
-    revoked_reason: string | null; recovered: number; identity: string | null }>(
-    `SELECT a.binding_generation, a.session_id, a.created_at, a.status, a.revoked_reason,
-            ${deadBindingRecoveredSql("a")} AS recovered,
-            COALESCE(
-              (SELECT s.buzz_actor_id FROM sessions s WHERE s.session_id = a.session_id AND s.lifecycle IN ('READY','DRAINING')),
-              (SELECT s2.buzz_actor_id FROM assignments a2 JOIN sessions s2 ON s2.session_id = a2.session_id
-                WHERE a2.role_key = a.role_key AND s2.buzz_actor_id IS NOT NULL
-                ORDER BY a2.binding_generation DESC LIMIT 1)) AS identity
-       FROM assignments a WHERE a.role_key = ? ORDER BY a.binding_generation DESC LIMIT 1`,
+    revoked_reason: string | null; recovered: number; identity: string | null; last_other: number }>(
+    `SELECT t.*, (SELECT COALESCE(MAX(a3.binding_generation), 0) FROM assignments a3
+                    JOIN sessions s3 ON s3.session_id = a3.session_id
+                   WHERE a3.role_key = t.role_key AND s3.buzz_actor_id IS NOT NULL
+                     AND (t.identity IS NULL OR s3.buzz_actor_id <> t.identity)) AS last_other
+       FROM (SELECT a.role_key, a.binding_generation, a.session_id, a.created_at, a.status, a.revoked_reason,
+                    ${deadBindingRecoveredSql("a")} AS recovered,
+                    COALESCE(
+                      (SELECT s.buzz_actor_id FROM sessions s WHERE s.session_id = a.session_id AND s.lifecycle IN ('READY','DRAINING')),
+                      (SELECT s2.buzz_actor_id FROM assignments a2 JOIN sessions s2 ON s2.session_id = a2.session_id
+                        WHERE a2.role_key = a.role_key AND s2.buzz_actor_id IS NOT NULL
+                        ORDER BY a2.binding_generation DESC LIMIT 1)) AS identity
+               FROM assignments a WHERE a.role_key = ? ORDER BY a.binding_generation DESC LIMIT 1) t`,
     [roleKeyFor(Role.CEO)],
   );
   if (row === undefined) return null;
   const standing: CeoStanding = row.status === "ACTIVE" ? "active"
     : row.status === "REVOKED" && isRuntimeLossRevocationReason(row.revoked_reason, row.recovered === 1) ? "runtime-lost"
     : "decision";
-  return { generation: row.binding_generation, sessionId: row.session_id, createdAt: row.created_at, identity: row.identity, standing };
+  return { generation: row.binding_generation, sessionId: row.session_id, createdAt: row.created_at, identity: row.identity,
+    standing, sameIdentitySince: row.last_other + 1 };
 };

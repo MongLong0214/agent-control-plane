@@ -964,7 +964,7 @@ describe("#1044 a queued peer message keeps its identity fence until it is hande
   ): { claimed: { text: string; principal: string; messageId: string } | null; withheld: { messageId: string }[] } =>
     value as never;
 
-  it("withholds a queued peer message from its CTO after the CEO rotates, writing nothing, and lets the holder reject it", async () => {
+  it("settles a queued peer message as discarded once another CEO identity is bound, and the CTO is handed nothing from it", async () => {
     const fixture = await startPeerFixture();
     try {
       const { harness } = fixture;
@@ -973,17 +973,16 @@ describe("#1044 a queued peer message keeps its identity fence until it is hande
       const [peerRow] = fixture.peerRows();
       expect(peerRow?.status).toBe("PENDING");
 
-      // Admitted under CEO generation 1; the hand-over is asked for under generation 2.
+      // Admitted under CEO generation 1; the hand-over is asked for under generation 2, another identity.
       rotateCeo(fixture, { sameKey: false });
       const ledger = ownerMessageLedger(harness.cp);
-      const before = fixture.writes();
       const refused = ledger.claim(fixture.holder());
       expect(refused.allowed).toBe(true);
       const handover = claimOf(refused.allowed ? refused.value : null);
       expect(handover.claimed).toBeNull();
-      expect(handover.withheld.map((row) => row.messageId)).toEqual([peerRow!.message_id]);
-      expect(fixture.writes()).toBe(before);
-      expect(fixture.peerRows()[0]!.status).toBe("PENDING");
+      expect(handover.withheld).toEqual([]);
+      expect(fixture.peerRows()[0]!.status).toBe("REJECTED");
+      expect(harness.cp.db.get("SELECT 1 AS one FROM audit_events WHERE kind = 'BUZZ_PEER_REFUSED' AND evidence_json LIKE ?", [`%${peerRow!.message_id}%`])).toBeDefined();
 
       // It does not stop the queue: the owner's message behind it is handed over.
       await fixture.relayDelivers(fixture.mention(fixture.owner, { text: "뒤에 온 주인의 메시지" }));
@@ -992,12 +991,6 @@ describe("#1044 a queued peer message keeps its identity fence until it is hande
         text: "뒤에 온 주인의 메시지",
         principal: "owner",
       });
-
-      // The holder retires it by id; that is the one write that does, and it settles its turn.
-      expect(ledger.reject(peerRow!.message_id, fixture.holder()).reasonCode).toBe(ReasonCode.OK);
-      expect(fixture.peerRows()[0]!.status).toBe("REJECTED");
-      const claim = JSON.parse(fixture.admitted(peerEvent.id)!.turn_claim_json!) as Record<string, unknown>;
-      expect(claim["noReplyAt"]).toEqual(expect.any(String));
     } finally {
       await fixture.close();
     }
@@ -1338,6 +1331,34 @@ describe("the CEO's identity is the one record, not the runtime binding (2026-11
       const moved = moveCeoRuntime(fixture);
       bindChannelIdentity(fixture.harness, moved, fixture.ceoNext.pubkey);
       expect(buzzPeerRegistry(fixture.harness.cp).currentCeo()?.channelIdentity).toBe(fixture.ceo.pubkey);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  it.each([["a claim while B is bound", true], ["no claim in between", false]])("never hands over mail queued for A after A, then B, then A again (%s)", async (_name, claimWhileB) => {
+    const fixture = await startPeerFixture();
+    try {
+      loseCeoRuntime(fixture);
+      await fixture.relayDelivers(fixture.mention(fixture.ceo, { text: "queued for A while unbound" }));
+      expect(fixture.peerRows()).toHaveLength(1);
+
+      const b = readySession(fixture.harness, "ceo-b", null);
+      bindCeoSession(fixture.harness, b);
+      bindChannelIdentity(fixture.harness, b, fixture.ceoNext.pubkey);
+      const ledger = ownerMessageLedger(fixture.harness.cp);
+      if (claimWhileB) {
+        const whileB = ledger.claim(fixture.holder());
+        expect(claimOf(whileB.allowed ? whileB.value : null).claimed).toBeNull();
+        expect(fixture.peerRows()[0]!.status).toBe("REJECTED");
+      }
+      expect(fixture.harness.cp.bindings.revoke(roleKeyFor(Role.CEO), "CEO rotated back").reasonCode).toBe(ReasonCode.OK);
+      const a = readySession(fixture.harness, "ceo-a-again", null);
+      bindCeoSession(fixture.harness, a);
+      bindChannelIdentity(fixture.harness, a, fixture.ceo.pubkey);
+      const taken = ledger.claim(fixture.holder());
+      expect(claimOf(taken.allowed ? taken.value : null).claimed).toBeNull();
+      expect(fixture.peerRows()[0]!.status).toBe("REJECTED");
     } finally {
       await fixture.close();
     }

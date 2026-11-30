@@ -3,7 +3,7 @@ import { join } from "node:path";
 
 import type { Clock } from "../core/clock.ts";
 import { type Decision, allow, deny } from "../core/errors.ts";
-import { ReasonCode } from "../core/reason-codes.ts";
+import { ReasonCode, isReasonCode } from "../core/reason-codes.ts";
 import { isWithin } from "../guard/workspace-probe.ts";
 import {
   type DispatchCapacityTarget,
@@ -183,8 +183,9 @@ export const CONTINUITY_REVOCATION_REASONS: readonly string[] = [
  */
 export const isContinuityRevocationReason = (reason: string | null): boolean =>
   reason !== null && (CONTINUITY_REVOCATION_REASONS.includes(reason) ||
-    reason.startsWith(CONTINUITY_FAILOVER_REFUSED_REASON_PREFIX) ||
-    reason.startsWith(CONTINUITY_RECOVERY_REFUSED_REASON_PREFIX));
+    // The two prefixed reasons carry a reason code and nothing else; free text after the prefix is somebody else's.
+    [CONTINUITY_FAILOVER_REFUSED_REASON_PREFIX, CONTINUITY_RECOVERY_REFUSED_REASON_PREFIX].some((prefix) =>
+      reason.startsWith(prefix) && isReasonCode(reason.slice(prefix.length))));
 
 /**
  * Whether a revocation ACP wrote only because the runtime died, so it is not a decision to stop the role: one of
