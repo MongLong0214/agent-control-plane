@@ -1,8 +1,9 @@
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 
 import { AgentOwnedWaits, DEFAULT_AGENT_WAIT_DEADLINES } from "../../src/ceo/agent-owned-waits.ts";
+import { deny } from "../../src/core/errors.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
-import { Role, RunState, roleKeyFor } from "../../src/domain/types.ts";
+import { Role, RunState, SessionLifecycle, roleKeyFor } from "../../src/domain/types.ts";
 import { MessageKind } from "../../src/outbox/envelope.ts";
 import type { OutboxMessage } from "../../src/outbox/outbox.ts";
 import { cleanupTempDirs } from "../helpers/fixtures.ts";
@@ -229,5 +230,90 @@ describe("a CEO FINAL_REVISE at review returns the run to its own owner in the d
     await second.buzzAdapter.deliverPending();
     expect(hostEffects(second, driven.ownerSessionId)).toEqual({ hostCalls: 0, sendsToOwner: 1 });
     expect(revisionRequests(second, driven.runId)).toEqual([expect.objectContaining({ messageId: request.messageId, status: "SENT" })]);
+  });
+});
+
+describe("a revision not yet sent ends with its run, and a failed CTO session never costs the CEO its decision", () => {
+  /** What the cancelled run's CTO got or started: the request's posts, its turns and its task executions. */
+  const ctoWork = (harness: Harness, runId: string, messageId: string) => ({
+    posts: harness.buzz.sent.filter((sent) => sent.content.includes(messageId)).length,
+    hostCalls: harness.scripted.invocations.length,
+    executions: count(harness, `SELECT COUNT(*) AS n FROM task_executions WHERE run_id = ?`, [runId]),
+  });
+  const outboxRow = (harness: Harness, messageId: string) =>
+    harness.cp.db.get<{ status: string; reason_code: string | null }>(`SELECT status, reason_code FROM outbox WHERE message_id = ?`, [messageId]);
+
+  it("withdrawal while PENDING: a run cancelled before the sweep makes 0 CTO sends and starts 0 CTO work", async () => {
+    const harness = makeHarness();
+    const driven = await atReview(harness);
+    const request = expectReturnedToOwner(harness, driven);
+    const before = ctoWork(harness, driven.runId, request.messageId);
+
+    expect(harness.cp.runs.cancel(driven.runId, "the CEO cancels the run")).toMatchObject({ allowed: true, value: { state: RunState.CANCELLED } });
+    expect(outboxRow(harness, request.messageId)).toEqual({ status: "REJECTED", reason_code: ReasonCode.RUN_ALREADY_TERMINAL });
+    expect(harness.cp.outbox.pendingInBandFor(driven.ownerSessionId, harness.cp.sessions.require(driven.ownerSessionId).incarnation)).toEqual([]);
+    expect((await harness.buzzAdapter.deliverPending()).delivered).not.toContain(request.messageId);
+    expect(ctoWork(harness, driven.runId, request.messageId)).toEqual({ ...before, posts: 0 });
+  });
+
+  it("withdrawal after the claim: a cancel that commits between the sweep's claim and its post makes 0 CTO sends and starts 0 CTO work", async () => {
+    const harness = makeHarness();
+    const driven = await atReview(harness);
+    const request = expectReturnedToOwner(harness, driven);
+    const before = ctoWork(harness, driven.runId, request.messageId);
+    // The sweep claims its batch first and posts each row after; the cancel commits in between.
+    const claim = harness.cp.outbox.claimDeliverable.bind(harness.cp.outbox);
+    const claims = vi.spyOn(harness.cp.outbox, "claimDeliverable").mockImplementationOnce((limit?: number) => {
+      const claimed = claim(limit);
+      expect(claimed.map((message) => message.messageId)).toContain(request.messageId);
+      expect(harness.cp.outbox.get(request.messageId)?.status).toBe("IN_FLIGHT");
+      expect(harness.cp.runs.cancel(driven.runId, "the CEO cancels the run").allowed).toBe(true);
+      return claimed;
+    });
+
+    expect((await harness.buzzAdapter.deliverPending()).delivered).not.toContain(request.messageId);
+    expect(claims).toHaveBeenCalledTimes(1);
+    expect(harness.cp.runs.require(driven.runId).state).toBe(RunState.CANCELLED);
+    expect(outboxRow(harness, request.messageId)).toEqual({ status: "REJECTED", reason_code: ReasonCode.RUN_ALREADY_TERMINAL });
+    expect(ctoWork(harness, driven.runId, request.messageId)).toEqual({ ...before, posts: 0 });
+  });
+
+  it("a pinned CTO session in ERROR: the decision is recorded once at REVISION_REQUIRED, nothing is sent, and run_dispatch staffs the replacement", async () => {
+    const harness = makeHarness();
+    const driven = await atReview(harness);
+    const roleKey = roleKeyFor(Role.PRIMARY_CTO, { projectId: driven.projectId });
+    expect(harness.cp.sessions.transition(driven.ownerSessionId, SessionLifecycle.ERROR, "provider session lost").allowed).toBe(true);
+    expect(harness.cp.bindings.active(roleKey)).toMatchObject({ sessionId: driven.ownerSessionId, bindingGeneration: driven.ownerBindingGeneration });
+    const rows = stepRows(harness, driven.runId);
+    const effects = hostEffects(harness, driven.ownerSessionId);
+
+    expect(finalRevise(harness, driven)).toMatchObject({ allowed: true, value: { state: RunState.REVISION_REQUIRED } });
+    expect(harness.cp.audit.forRun(driven.runId).filter((entry) => entry.kind === "CEO_DECISION")).toEqual([
+      expect.objectContaining({ evidence: expect.objectContaining({ decision: "FINAL_REVISE", rationale: RATIONALE }) }),
+    ]);
+    expect(stepRows(harness, driven.runId)).toEqual(rows);
+    await harness.buzzAdapter.deliverPending();
+    expect(hostEffects(harness, driven.ownerSessionId)).toEqual(effects);
+
+    // The existing door: run_dispatch staffs a replacement CTO and pins it.
+    const dispatched = await harness.cp.runs.dispatch(driven.runId);
+    expect(dispatched, JSON.stringify(dispatched).slice(0, 600)).toMatchObject({ allowed: true, value: { state: RunState.ACTIVE } });
+    if (!dispatched.allowed) return;
+    expect(dispatched.value.ownerSessionId).not.toBe(driven.ownerSessionId);
+    expect(dispatched.value.ownerBindingGeneration).toBeGreaterThan(driven.ownerBindingGeneration);
+  });
+
+  it("any other refusal of the return is the decision's: it fails loudly and rolls the decision back", async () => {
+    const harness = makeHarness();
+    const driven = await atReview(harness);
+    const rows = runRows(harness, driven.runId);
+    const enqueue = harness.cp.outbox.enqueue.bind(harness.cp.outbox);
+    vi.spyOn(harness.cp.outbox, "enqueue").mockImplementation((message) => message.kind === MessageKind.REVISION_REQUEST
+      ? deny(ReasonCode.OUTBOX_PAYLOAD_DIGEST_MISMATCH, "forced refusal", {})
+      : enqueue(message));
+
+    expect(finalRevise(harness, driven)).toMatchObject({ allowed: false, reasonCode: ReasonCode.OUTBOX_PAYLOAD_DIGEST_MISMATCH });
+    expect(harness.cp.runs.require(driven.runId).state).toBe(RunState.READY_FOR_CEO_REVIEW);
+    expect(runRows(harness, driven.runId)).toEqual(rows);
   });
 });

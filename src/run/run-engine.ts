@@ -34,6 +34,7 @@ import {
   type RunRow,
   roleKeyFor,
   Role,
+  SessionLifecycle,
 } from "../domain/types.ts";
 import { MessageKind } from "../outbox/envelope.ts";
 import { STANDARD_REVIEW_EVIDENCE_ATTACHED_SCHEMA, STANDARD_REVIEW_EVIDENCE_CANDIDATE_SCHEMA } from "../review/standard-review-evidence-schemas.ts";
@@ -1356,6 +1357,8 @@ export class RunEngine {
         // An escalation reply a revocation held for this run's owner's renewal is never carried now:
         // an ended run's owner is not renewed. It is rejected here, in the transaction that ends it.
         this.outbox.rejectHeldEscalationReplies(runId, `run ${to}`);
+        // A revision request not yet sent ends with the run, so an ended run is never handed back to its CTO.
+        this.outbox.withdrawUnsentRevisionRequests(runId, to);
         // #512 — and every run's WORKER bindings end with it, in this same transaction; their
         // sessions are stopped after it commits, unless something they ran is still running.
         this.#workerRetirement?.retireRun(runId, to);
@@ -1736,8 +1739,10 @@ export class RunEngine {
    * decision's transaction, as `returnApprovedCandidate` does for an approved one: REVISION_REQUIRED → ACTIVE with
    * one REVISION_REQUEST carrying the CEO's rationale, so the revision the CEO decided is never left waiting for a
    * second CEO call. It is taken only where run_dispatch, the door it stands in for, would keep that owner: the
-   * owner is the role's current holder, the project is not suspended, its CTO is not being replaced and the run's
+   * owner is the role's current holder, its session has not failed (ERROR: the outbox cannot address it, and the
+   * replacement is run_dispatch's), the project is not suspended, its CTO is not being replaced and the run's
    * manifest pin needs no re-plan. Otherwise nothing is sent and the run waits in REVISION_REQUIRED for run_dispatch.
+   * Any other refusal of the return is the decision's, and rolls it back.
    * The return is made here rather than by a dispatch after the decision: dispatch awaits capacity and staffing, so
    * it cannot share the decision's transaction, and an interruption between the two would leave the run waiting.
    */
@@ -1746,7 +1751,9 @@ export class RunEngine {
       const run = this.require(runId);
       if (
         run.kind !== RunKind.STANDARD_WORK || run.state !== RunState.REVISION_REQUIRED || this.#projectSuspended(run) ||
-        (run.projectId !== null && this.#cto?.isDraining(run.projectId)) || !this.nullPinRefusal(run).allowed
+        (run.projectId !== null && this.#cto?.isDraining(run.projectId)) || !this.nullPinRefusal(run).allowed ||
+        this.db.get<{ lifecycle: string }>(`SELECT lifecycle FROM sessions WHERE session_id = ?`, [run.ownerSessionId])?.lifecycle ===
+          SessionLifecycle.ERROR
       ) {
         return allow(ReasonCode.OK, run);
       }

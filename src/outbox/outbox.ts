@@ -3117,6 +3117,21 @@ export class Outbox {
     });
   }
 
+  /**
+   * Supersedes the run's unsent revision requests (RUN_TERMINAL), in the transaction that ends the run. A
+   * REVISION_REQUEST still PENDING, or claimed by a delivery sweep that has not posted it, is REJECTED: the in-band
+   * read lists only PENDING rows, and the sweep's last check before a post asks for its own IN_FLIGHT claim, so
+   * neither hands it to the CTO. A request already SENT is left as it is. Other in-band kinds are not withdrawn here.
+   */
+  withdrawUnsentRevisionRequests(runId: string, runState: RunState): string[] {
+    return this.db.all<RawOutbox>(
+      `SELECT o.* FROM outbox o WHERE o.run_id = ? AND o.kind = ? AND o.status IN ('PENDING','IN_FLIGHT')
+        ORDER BY o.created_at, o.rowid`,
+      [runId, MessageKind.REVISION_REQUEST],
+    ).filter((row) => supersedeInstruction(this.db, this.audit, row, { reason: "RUN_TERMINAL", runState }, null, "RUN_ENDED"))
+      .map((row) => row.message_id);
+  }
+
   /** Replies a revocation held for `runId` (optionally of one role generation) that are neither carried nor settled. */
   #heldEscalationReplies(runId: string, generation?: { roleKey: string; generation: number }): RawOutbox[] {
     return this.db.all<RawOutbox>(
@@ -4011,8 +4026,8 @@ export class Outbox {
  * Stored on its REFUSED carry record and shown to the successor; the schema's CHECK lists the same
  * five.
  */
-/** Which handover asked the in-band instruction policy (ACP-R1-01). */
-type InstructionHandoverPath = "RUNTIME_MOVE" | "TAKEOVER" | "REVOKE" | "ADOPTION" | "SESSION_STOPPED" | "FENCE" | "RECEIPT";
+/** Which handover asked the in-band instruction policy (ACP-R1-01), or RUN_ENDED for a run's own terminal transition. */
+type InstructionHandoverPath = "RUNTIME_MOVE" | "TAKEOVER" | "REVOKE" | "ADOPTION" | "SESSION_STOPPED" | "FENCE" | "RECEIPT" | "RUN_ENDED";
 
 /** Why a handover superseded an in-band instruction rather than carrying it (ACP-R1-01). */
 type InstructionSupersession = "RUN_TERMINAL" | "RUN_MISSING" | "RUN_OWNED_ELSEWHERE" | "ESCALATION_SUPERSEDED" | "ROLE_REPLACED" | "BOOTSTRAP_PLAN_CHANGED";
