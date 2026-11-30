@@ -38,7 +38,7 @@ const review = (verdict: "PASS" | "REVISE", identity: string, severity?: "MAJOR"
   coveredFiles: [`${identity}:src/app.js`],
   omittedItems: [],
   findings: severity === undefined ? [] : [{
-    category: "correctness", severity, repository: identity, path: "src/app.js", summary: "app() is wrong", detail: "app() is wrong",
+    category: "correctness", severity, repository: identity, path: "src/app.js", line: 1, summary: "app() is wrong", detail: "app() is wrong", evidence: "module.exports = () => 2;",
   }],
 });
 

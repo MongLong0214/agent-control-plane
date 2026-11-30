@@ -116,7 +116,7 @@ const blocking = (r: FirstActivation, omitted: string, detail: string): string =
   verdict: "BLOCK",
   coveredFiles: [r.coverage],
   omittedItems: [omitted],
-  findings: [{ category: "evidence", severity: "BLOCKER", repository: r.projectId, path: null, summary: "evidence is missing", detail }],
+  findings: [{ category: "evidence", severity: "BLOCKER", repository: r.projectId, path: null, line: null, summary: "evidence is missing", detail, evidence: "the activation evidence" }],
 });
 
 const contractChangePrompts = (h: Harness): string[] =>
