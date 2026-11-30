@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 
 import { BuzzChannelRelay, type ChannelNotification } from "../buzz/buzz-channel.ts";
 import { buildChannelMcpServer, emitChannelNotification } from "../buzz/buzz-channel-mcp.ts";
-import { answeredSinceReader, backlogReader, ceoPubkeyResolver } from "../buzz/buzz-channel-daemon-reads.ts";
+import { answeredSinceReader, backlogReader, ceoPubkeyResolver, inBandPendingReader } from "../buzz/buzz-channel-daemon-reads.ts";
 import {
   appendChannelReceipt,
   fileChannelStateStore,
@@ -96,6 +96,8 @@ export const runBuzzChannel = async (argv: readonly string[]): Promise<number> =
   // Claude Code completing the MCP handshake is the moment it has the server and its channel capability. A CTO with nothing
   // queued emits no message, so this receipt, carrying the launch id, is what lets the launcher tell the channel came up.
   const server = buildChannelMcpServer((input) => relay.reply(input), () => {
+    // The in-band reminders start here, not before: the client is listening now, and they need nothing from the relay.
+    relay.startInBandNotices();
     try {
       appendChannelReceipt(args.stateDir, args.projectId, { type: "registered", registeredAt: Math.floor(Date.now() / 1000) }, args.launchId ?? undefined);
     } catch {
@@ -122,6 +124,8 @@ export const runBuzzChannel = async (argv: readonly string[]): Promise<number> =
       store: fileChannelStateStore(args.stateDir, args.projectId),
       // What the daemon's queue still holds for this role: delivered once, oldest first, when the relay first accepts the channel.
       backlog: backlogReader(args.stateDir, args.projectId),
+      // In-band instructions never travel as Buzz messages: the channel tells the session one is waiting, and the session pulls it.
+      pendingInBand: inBandPendingReader(args.stateDir, args.projectId),
       // This CTO's own replies are asked for back to the oldest message still queued, so one posted by any path completes it.
       answeredSince: answeredSinceReader(args.stateDir, args.projectId),
       ...(args.historyBefore === null ? {} : { historyBefore: args.historyBefore }),

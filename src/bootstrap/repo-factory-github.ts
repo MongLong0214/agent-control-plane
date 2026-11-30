@@ -471,6 +471,11 @@ export const githubOperationReceiptSchema = z.discriminatedUnion("resourceType",
            */
           defaultBranch: z.string().min(1).optional(),
           initializedHead: z.string().min(1).optional(),
+          /**
+           * Genesis: the numeric id of the create's answer, kept once the receipt replaces the pending create, so the
+           * repository can still be read by its ids after its name is reused. Absent from every other receipt.
+           */
+          id: z.number().int().positive().optional(),
         })
         .strict(),
     })
@@ -515,6 +520,12 @@ export const pendingWriteSchema = z
     marker: z.string().min(1).nullable(),
     /** repository: the node id GitHub's create response named, once one arrived. */
     respondedNodeId: z.string().min(1).nullable(),
+    /**
+     * Genesis — repository: the numeric id the same answer named, recorded with the node id. A read by id addresses
+     * it (`repositories/{id}`). Optional: absent elsewhere.
+     */
+    respondedRepositoryId: z.number().int().positive().optional(),
+
     /** branch: the commit the push sent. */
     pushedHead: z.string().min(1).nullable(),
     /**
@@ -811,6 +822,37 @@ const describeFailure = (error: unknown): Evidence => {
   return typeof status === "number" ? { message, status } : { message };
 };
 
+/** Both ids a genesis create was answered with, from its pending write or, once receipted, its receipt; null when either is missing. */
+const recordedIds = (recorded: PendingWrite | GitHubOperationReceipt | undefined): { nodeId: string; id: number } | null => {
+  if (recorded === undefined) return null;
+  if ("respondedNodeId" in recorded) {
+    return recorded.respondedNodeId === null || recorded.respondedRepositoryId === undefined ? null : { nodeId: recorded.respondedNodeId, id: recorded.respondedRepositoryId };
+  }
+  return recorded.resourceType === "repository" && recorded.observed.id !== undefined ? { nodeId: recorded.observed.nodeId, id: recorded.observed.id } : null;
+};
+
+/**
+ * Genesis: the repository a create was answered with, read by the two ids the ledger recorded with that answer —
+ * never by the name, which may now resolve to another repository — so a refusal reports what that repository
+ * really is. A read only; empty when the port reads nothing by id or the ledger holds no numeric id.
+ */
+export const readRecordedRepository = async (port: GitHubWritePort, recorded: PendingWrite | GitHubOperationReceipt | undefined): Promise<Evidence> => {
+  const byId = port.repositoryById;
+  const ids = recordedIds(recorded);
+  if (byId === undefined || ids === null) return {};
+  try {
+    const read = await byId.observe(ids);
+    return {
+      recordedRepository:
+        read === null
+          ? null
+          : { nodeId: read.nodeId, id: read.id ?? null, fullName: read.fullName, visibility: read.visibility, description: read.description, defaultBranch: read.defaultBranch },
+    };
+  } catch (error) {
+    return { recordedRepository: "unread", recordedRepositoryRead: describeFailure(error) };
+  }
+};
+
 export const applyGitHubOperations = async (
   input: ApplyGitHubOperationsInput,
 ): Promise<Decision<AppliedGitHubOperations>> => {
@@ -912,6 +954,12 @@ export const applyGitHubOperations = async (
     visibility: observed.visibility,
   });
 
+  /**
+   * Genesis: created public, with GitHub's initialization, as the plan says, and with an empty description: the
+   * create's marker is kept in the ledger only, beside both ids of the create's answer, and nothing public names it.
+   */
+  const genesisPlan = isGenesisPlan(execution.operations);
+
   /** The repository GitHub reports must be the planned one, at the approved visibility. */
   const judgeRepository = (observed: ObservedRepository, operationId: string | null): Decision<void> => {
     if (!sameGitHubName(observed.fullName, `${target.owner}/${target.name}`)) {
@@ -973,7 +1021,7 @@ export const applyGitHubOperations = async (
         "RESUMED_RESOURCE_ABSENT",
         `${target.owner}/${target.name} has a verified receipt and is absent from GitHub`,
         operationId,
-        { recordedNodeId: repositoryNodeId },
+        { recordedNodeId: repositoryNodeId, ...(await recordedById(repositoryReceipt)) },
         false,
       );
     }
@@ -983,7 +1031,7 @@ export const applyGitHubOperations = async (
         "WRONG_TARGET",
         `${target.owner}/${target.name} is not the repository this operation created; the name was reused`,
         operationId,
-        { recordedNodeId: repositoryNodeId, observedNodeId: observed.value.nodeId },
+        { recordedNodeId: repositoryNodeId, observedNodeId: observed.value.nodeId, ...(await recordedById(repositoryReceipt)) },
         false,
       );
     }
@@ -1054,6 +1102,24 @@ export const applyGitHubOperations = async (
           false,
         );
 
+  /** Genesis: the name no longer resolves to the created repository; it is read by the ledger's ids instead. */
+  const recordedById = async (recorded: PendingWrite | GitHubOperationReceipt | undefined | null): Promise<Evidence> =>
+    genesisPlan && recorded !== null ? readRecordedRepository(port, recorded) : {};
+
+  /**
+   * Genesis: the create was answered, or is recorded, with a node id and no numeric id, so the repository cannot be read
+   * back by both ids. Stopped before any receipt or further request; the repository is kept as it is.
+   */
+  const createAnswerWithoutId = (id: string, observed: ObservedRepository): Decision<Step> =>
+    stop(
+      ReasonCode.BOOTSTRAP_FACTORY_RESULT_INSUFFICIENT,
+      "CREATE_ANSWER_WITHOUT_REPOSITORY_ID",
+      `GitHub's answer to ${id}'s create of ${observed.fullName} names node ${observed.nodeId} and no numeric repository id; no receipt is made, nothing more is sent, and the repository is kept`,
+      id,
+      { repository: readbackOf(observed), recordedNodeId: pending.get(id)?.respondedNodeId ?? null },
+      false,
+    );
+
   const repositoryStep = async (operation: Extract<GitHubOperation, { resourceType: "repository" }>): Promise<Decision<Step>> => {
     const id = operation.operationId;
     const prior = input.prior.receipts.get(id);
@@ -1070,7 +1136,7 @@ export const applyGitHubOperations = async (
           "RESUMED_RESOURCE_ABSENT",
           `${target.owner}/${target.name} has a verified receipt and is absent from GitHub; it is not recreated under a name that was ours`,
           id,
-          { recordedNodeId: prior.observed.nodeId },
+          { recordedNodeId: prior.observed.nodeId, ...(await recordedById(prior)) },
           false,
         );
       }
@@ -1080,7 +1146,7 @@ export const applyGitHubOperations = async (
           "WRONG_TARGET",
           `${target.owner}/${target.name} exists but is not the repository this operation created; the name was reused`,
           id,
-          { recordedNodeId: prior.observed.nodeId, observedNodeId: observed.value.nodeId },
+          { recordedNodeId: prior.observed.nodeId, observedNodeId: observed.value.nodeId, ...(await recordedById(prior)) },
           false,
         );
       }
@@ -1136,6 +1202,7 @@ export const applyGitHubOperations = async (
             recordedNodeId: pendingWrite.respondedNodeId,
             observedNodeId: observed.value.nodeId,
             observed: readbackOf(observed.value),
+            ...(await recordedById(pendingWrite)),
           },
           false,
         );
@@ -1165,7 +1232,7 @@ export const applyGitHubOperations = async (
         "RESUMED_RESOURCE_ABSENT",
         `GitHub answered this operation's create and ${target.owner}/${target.name} is now absent; it is not created again under a name that was ours`,
         id,
-        { recordedNodeId: pendingWrite?.respondedNodeId ?? null },
+        { recordedNodeId: pendingWrite?.respondedNodeId ?? null, ...(await recordedById(pendingWrite)) },
         false,
       );
     }
@@ -1188,7 +1255,8 @@ export const applyGitHubOperations = async (
     };
     begin(intent);
     // The initialization option is always stated, never left to the port's default (#246 C5).
-    const created = await remote(id, () => port.createRepository(target, execution.visibility, marker, operation.desiredState.autoInit === true));
+    // Genesis: an empty description, so the marker never becomes public; the ledger keeps it (`intent.marker`).
+    const created = await remote(id, () => port.createRepository(target, execution.visibility, genesisPlan ? "" : marker, operation.desiredState.autoInit === true));
     if (!created.allowed) return created as Decision<Step>;
     // Review C5I-R1-03 — an answer that names no valid repository identity is not an answer: the create
     // may still have landed, so it is neither recorded as the create's identity nor accepted, and the
@@ -1203,8 +1271,15 @@ export const applyGitHubOperations = async (
         false,
       );
     }
-    const answered: PendingWrite = { ...intent, respondedNodeId: created.value.nodeId };
+    const answered: PendingWrite = {
+      ...intent,
+      respondedNodeId: created.value.nodeId,
+      ...(genesisPlan && created.value.id !== undefined ? { respondedRepositoryId: created.value.id } : {}),
+    };
     begin(answered);
+    // Genesis: an answer with no numeric id leaves the repository addressable by name only; no receipt is made on it
+    // and nothing more is sent. The repository is kept, and its node id is in the ledger.
+    if (genesisPlan && created.value.id === undefined) return createAnswerWithoutId(id, created.value);
     const createdJudged = judgeRepository(created.value, id);
     if (!createdJudged.allowed) return createdJudged as Decision<Step>;
     const reread = await remote(id, () => port.observeRepository(target));
@@ -1305,7 +1380,7 @@ export const applyGitHubOperations = async (
         "RESUMED_RESOURCE_ABSENT",
         `${target.owner}/${target.name} is absent from GitHub after this operation's create`,
         id,
-        { recordedNodeId: receipt.observed.nodeId },
+        { recordedNodeId: receipt.observed.nodeId, ...(outcome === "resumed" ? {} : await recordedById(pending.get(id))) },
         false,
       );
     }
@@ -1315,7 +1390,7 @@ export const applyGitHubOperations = async (
         "WRONG_TARGET",
         `${target.owner}/${target.name} is not the repository this operation created; the name was reused`,
         id,
-        { recordedNodeId: receipt.observed.nodeId, observedNodeId: observed.value.nodeId },
+        { recordedNodeId: receipt.observed.nodeId, observedNodeId: observed.value.nodeId, ...(outcome === "resumed" ? {} : await recordedById(pending.get(id))) },
         false,
       );
     }
@@ -1328,12 +1403,20 @@ export const applyGitHubOperations = async (
       });
     }
     if (reportedDefault !== branch && !(genesis && reportedDefault === "dev" && receiptedHead)) {
+      // Genesis: GitHub names the branch it initializes after the owner account's default-branch setting, which the
+      // create cannot state. Another name stops the run with no further request: the repository is kept as GitHub
+      // made it — not renamed, not deleted — and the refusal names it by both ids, with the branch found.
+      const kept = genesis
+        ? { repository: { ...readbackOf(observed.value), id: observed.value.id ?? null }, initialBranch: reportedDefault }
+        : {};
       return stop(
         ReasonCode.BOOTSTRAP_CONTRACT_DRIFT,
         "INITIALIZED_BRANCH_MISMATCH",
-        `GitHub initialized ${reportedDefault} as the default branch, and the plan's default branch is ${branch}`,
+        genesis
+          ? `GitHub initialized ${reportedDefault} as the default branch of ${observed.value.fullName} (node ${observed.value.nodeId}, id ${observed.value.id ?? "unknown"}), and genesis needs ${branch}; nothing is renamed or deleted, and the repository is kept as it is`
+          : `GitHub initialized ${reportedDefault} as the default branch, and the plan's default branch is ${branch}`,
         id,
-        { observed: reportedDefault, planned: branch },
+        { observed: reportedDefault, planned: branch, ...kept },
         false,
       );
     }
@@ -1361,6 +1444,23 @@ export const applyGitHubOperations = async (
     // The checkout is fresh on every attempt; the commit GitHub made is brought into it.
     const fetched = await remote(id, () => port.fetchBranch(target, branch, input.checkoutPath));
     if (!fetched.allowed) return fetched as Decision<Step>;
+    // Genesis: what was fetched is the head just read, or the branch moved in between — the checkout is never reset
+    // back to an older head, whose parents would say nothing about the branch GitHub now holds. A resumed receipt's
+    // recorded head is the exception, read back above against the receipt rather than the branch's tip. Other plans
+    // are unchanged: their port may fetch without writing FETCH_HEAD.
+    if (genesis && receiptedHead === null) {
+      const tip = await tryRevParse(input.checkoutPath, "FETCH_HEAD");
+      if (tip !== initializedHead) {
+        return stop(
+          ReasonCode.BOOTSTRAP_CONTRACT_DRIFT,
+          "RESUMED_RESOURCE_DRIFTED",
+          `${branch} moved from ${initializedHead} to ${tip ?? "an unreadable head"} while its initialized head was fetched`,
+          id,
+          { readHead: initializedHead, fetchedHead: tip },
+          false,
+        );
+      }
+    }
     const reset = await git(input.checkoutPath, ["reset", "-q", "--hard", initializedHead], { allowFailure: true });
     if (reset.exitCode !== 0) {
       return localFailure("the initialized commit could not be checked out locally", { stderr: reset.stderr });
@@ -1388,8 +1488,25 @@ export const applyGitHubOperations = async (
         false,
       );
     }
+    // Genesis: the numeric id the create was answered with (pending) or the receipt kept, which GitHub's read must show.
+    const recordedId = outcome === "resumed"
+      ? (input.prior.receipts.get(id)?.resourceType === "repository" ? (input.prior.receipts.get(id) as Extract<GitHubOperationReceipt, { resourceType: "repository" }>).observed.id : undefined)
+      : pending.get(id)?.respondedRepositoryId;
+    // Fail closed on every path to the receipt — written, adopted after a lost answer, or resumed: no numeric id
+    // recorded with the create, no genesis receipt.
+    if (genesis && recordedId === undefined) return createAnswerWithoutId(id, observed.value);
+    if (genesis && observed.value.id !== undefined && observed.value.id !== recordedId) {
+      return stop(
+        ReasonCode.RESOURCE_COLLISION,
+        "WRONG_TARGET",
+        `${target.owner}/${target.name} reads as repository ${observed.value.id}, and this operation's create was answered with ${recordedId}`,
+        id,
+        { recordedNodeId: receipt.observed.nodeId, recordedRepositoryId: recordedId, observedRepositoryId: observed.value.id },
+        false,
+      );
+    }
     return allow(ReasonCode.OK, {
-      receipt: { ...receipt, observed: { ...readbackOf(observed.value), defaultBranch: branch, initializedHead } },
+      receipt: { ...receipt, observed: { ...readbackOf(observed.value), defaultBranch: branch, initializedHead, ...(genesis ? { id: recordedId } : {}) } },
       outcome,
     });
   };
