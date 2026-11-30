@@ -4,6 +4,7 @@ import { once } from "node:events";
 import { chmodSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
+import Database from "better-sqlite3";
 import { finalizeEvent, generateSecretKey, getPublicKey } from "nostr-tools/pure";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 
@@ -27,6 +28,8 @@ import {
   startDaemonBuzzMentionSubscriber,
 } from "../../src/daemon/agentcpd.ts";
 import { executeCanonicalSelfClaimOperator } from "../../src/daemon/canonical-self-claim-operator.ts";
+import { Daemon } from "../../src/daemon/daemon.ts";
+import { SCHEMA_VERSION } from "../../src/db/migrations.ts";
 import { ExecutionMode, Role, SessionLifecycle, roleKeyFor } from "../../src/domain/types.ts";
 import { CeoConversationPort } from "../../src/mcp/ceo-conversation.ts";
 import { MessageKind } from "../../src/outbox/envelope.ts";
@@ -53,7 +56,7 @@ afterEach(async () => {
 });
 
 /**
- * v58 — `agentctl canonical-cto rotate` moves a project's canonical PRIMARY_CTO to a new conversation UUID as the
+ * v58 — `canonicalCto.rotate` (asked by `agentctl cto relaunch --fresh`) moves a project's canonical PRIMARY_CTO to a new conversation UUID as the
  * SAME conversational actor. The owner's rotate records a pending v57 transfer and its rotation; the new
  * conversation's self-claim at exactly the issued generation fences the old holder (binding revoked, session
  * stopped), moves the actor's target to the new UUID, binds the same actor, and carries what the old holder left.
@@ -232,7 +235,7 @@ const world = async () => {
     return { runId: created.value.runId, dispatched: dispatch ? await harness.cp.runs.dispatch(created.value.runId) : null };
   };
 
-  /** The owner's `agentctl canonical-cto rotate`, with the handoff package unless `handoff` is undefined. */
+  /** The owner's `canonicalCto.rotate`, with the handoff package unless `handoff` is undefined. */
   const rotate = (toSessionUuid: string, expectedGeneration: number, handoff: HandoffPackage | undefined = HANDOFF): Decision<CanonicalSwitchoverPrepared> =>
     harness.cp.cto.prepareCanonicalSwitchover({ projectId, toSessionUuid, expectedGeneration, ...(handoff ? { handoff } : {}) }, OWNER);
   const holder = (sessionId: string, generation: number): HolderIdentity => ({
@@ -293,7 +296,7 @@ const expectUnmoved = (w: World, lifecycle: SessionLifecycle = SessionLifecycle.
   expect(w.db.get(`SELECT COUNT(*) AS n FROM handoffs`)).toEqual({ n: 0 });
 };
 
-describe("agentctl canonical-cto rotate: the §10.1 switchover of a canonical CTO to a new conversation, as the same actor", () => {
+describe("canonicalCto.rotate: the §10.1 switchover of a canonical CTO to a new conversation, as the same actor", () => {
   it("normal rotation: the old CTO drains and keeps the role until the new UUID's claim acknowledges; same actor and Buzz identity; history stays", async () => {
     const w = await world();
     const actor = w.actorOf(1)!;
@@ -630,7 +633,9 @@ describe("v58 guards: the binding moves only for its unacknowledged switchover, 
 });
 
 describe("agentctl canonical-cto", () => {
-  it("sends rotate with the handoff package read from its file, and status, over the operator client; refuses a malformed argv", async () => {
+  // #1445 — the owner's switchover is `agentctl cto relaunch --fresh`, which asks `canonicalCto.rotate` itself; the old
+  // `canonical-cto rotate` subcommand (and scripts/rotate-canonical-cto.mjs, which drove it) is gone. `status` stays.
+  it("sends status over the operator client and refuses rotate, sending nothing for it", async () => {
     const sent: Array<{ method: string; params: Record<string, unknown> | undefined }> = [];
     const client = { request: async (method: string, params?: Record<string, unknown>) => { sent.push({ method, params }); return allow(ReasonCode.OK, {}); } };
     const file = join(tempDir("acp-rot-cli-"), "handoff.json");
@@ -640,20 +645,73 @@ describe("agentctl canonical-cto", () => {
     const stderr = process.stderr.write.bind(process.stderr);
     process.stderr.write = (() => true) as typeof process.stderr.write;
     try {
-      expect(await dispatch(client, "canonical-cto", ["rotate", "--project", "p", "--to", NEW, "--expected-generation", "3", "--handoff", file], false)).toBe(0);
-      expect(await dispatch(client, "canonical-cto", ["rotate", "--project", "p", "--to", OLD, "--expected-generation", "3"], false)).toBe(0);
+      expect(await dispatch(client, "canonical-cto", ["rotate", "--project", "p", "--to", NEW, "--expected-generation", "3", "--handoff", file], false)).not.toBe(0);
       expect(await dispatch(client, "canonical-cto", ["status", "--project", "p"], false)).toBe(0);
-      expect(await dispatch(client, "canonical-cto", ["rotate", "--project", "p", "--to", NEW], false)).not.toBe(0);
-      expect(await dispatch(client, "canonical-cto", ["rotate", "--project", "p", "--to", NEW, "--expected-generation", "0"], false)).not.toBe(0);
     } finally {
       process.stdout.write = write;
       process.stderr.write = stderr;
     }
-    expect(sent).toEqual([
-      { method: "canonicalCto.rotate", params: { projectId: "p", toSessionUuid: NEW, expectedGeneration: 3, handoff: HANDOFF } },
-      { method: "canonicalCto.rotate", params: { projectId: "p", toSessionUuid: OLD, expectedGeneration: 3 } },
-      { method: "canonicalCto.status", params: { projectId: "p" } },
-    ]);
+    expect(sent).toEqual([{ method: "canonicalCto.status", params: { projectId: "p" } }]);
   });
 });
 
+/**
+ * #1445 PR A — the rotation's CLI and launcher script are gone and the v61 schema is untouched: a v61 database
+ * starts, and the daemon's restart recovery runs, with no rotation record, with a pending one and with an
+ * acknowledged one, and the project's canonical CTO bindings are kept as they were.
+ */
+describe("#1445: a v61 database starts and recovers with and without rotation records, keeping its canonical bindings", () => {
+  const bindings = (w: World) => w.db.all<Record<string, unknown>>(`SELECT * FROM assignments WHERE role_key = ? ORDER BY binding_generation`, [w.roleKey]);
+  const rotations = (w: World) => w.db.all(`SELECT * FROM canonical_cto_rotations ORDER BY transfer_id`);
+  /** Starts the daemon on the world's database, runs its restart sequence (§34.5 `reconcile`) again, and stops it. */
+  const startAndRecover = async (w: World): Promise<void> => {
+    const onDisk = new Database(join(w.harness.root, "state.sqlite"), { readonly: true, fileMustExist: true });
+    try {
+      expect(onDisk.pragma("user_version", { simple: true })).toBe(61);
+    } finally {
+      onDisk.close();
+    }
+    expect(SCHEMA_VERSION).toBe(61);
+    // The trusted gate's credential, which the start's doctor requires; nothing here is about it.
+    w.harness.cp.credentials.install({ token: "test-token", creatorIdentity: "acme-bot" });
+    const daemon = new Daemon(w.harness.cp, { stateDir: join(w.harness.root, "daemon") });
+    const up = await daemon.start();
+    expect(up.allowed, JSON.stringify(up)).toBe(true);
+    try {
+      await daemon.reconcile();
+    } finally {
+      await daemon.stop();
+    }
+  };
+
+  it("with no rotation record", async () => {
+    const w = await world();
+    expect(rotations(w)).toEqual([]);
+    const before = bindings(w);
+    await startAndRecover(w);
+    expect(bindings(w)).toEqual(before);
+    expect(w.harness.cp.bindings.active(w.roleKey)).toMatchObject({ sessionId: w.oldSessionId, bindingGeneration: 1 });
+  });
+
+  it("with a pending rotation record, after which the named conversation still claims the next generation", async () => {
+    const w = await world();
+    const prepared = pending(w.rotate(NEW, 1));
+    const before = { bindings: bindings(w), rotations: rotations(w) };
+    expect(before.rotations).toHaveLength(1);
+    await startAndRecover(w);
+    expect({ bindings: bindings(w), rotations: rotations(w) }).toEqual(before);
+    expect(w.harness.cp.bindings.active(w.roleKey)).toMatchObject({ sessionId: w.oldSessionId, bindingGeneration: 1 });
+    const incoming = claimed(await w.claimAs(NEW, prepared.toGeneration, w.newPid));
+    expect(w.harness.cp.bindings.active(w.roleKey)).toMatchObject({ sessionId: incoming.sessionId, bindingGeneration: 2 });
+  });
+
+  it("with an acknowledged rotation record", async () => {
+    const w = await world();
+    const prepared = pending(w.rotate(NEW, 1));
+    const incoming = claimed(await w.claimAs(NEW, prepared.toGeneration, w.newPid));
+    const before = { bindings: bindings(w), rotations: rotations(w) };
+    await startAndRecover(w);
+    expect({ bindings: bindings(w), rotations: rotations(w) }).toEqual(before);
+    expect(w.harness.cp.bindings.active(w.roleKey)).toMatchObject({ sessionId: incoming.sessionId, bindingGeneration: 2 });
+  });
+});

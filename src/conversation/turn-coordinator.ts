@@ -426,36 +426,10 @@ const MATERIALIZING_AUTHORITIES = new Set([
  * message that was accepted with no hold protecting the conversation, or a hold naming a message
  * nobody admitted — two states that cannot be told apart afterwards.
  *
- * It cannot admit anything today, and that is deliberate rather than unfinished: a turn requires
- * a target binding and an attestation, and only an authenticated preflight bind produces those
- * (#638). The activation embargo is therefore a property of the schema this reads, not a rule
- * somebody follows.
- *
- * **What this covers today, stated plainly rather than left to be inferred from the test suite.**
- * Two production paths now call `claim()`: the Telegram router's `materializeTurn`
- * (`telegram-polling.ts`) and the Buzz mention path's (`agentcpd.ts`). That is a correction — this
- * paragraph said for months that `grep -rn "\.claim(" ` outside `tests/` finds nothing, and it kept
- * saying it after the callers landed. A statement about what calls a function is exactly the kind
- * that goes stale silently, because the thing that makes it false is a change somewhere else.
- *
- * What has *not* changed is the row count: `canonical_turns` holds zero rows in the running
- * deployment, and now for a different reason than "nothing calls this". Both writers sit behind
- * doors that are shut — ACP has no Telegram registration, so its long-poll listener has never
- * started, and the Buzz mention subscriber refuses while the canonical role is unbound. So the
- * distinction this paragraph exists to keep is still live and has moved one step: the contract is
- * reachable in code and unreached in production, rather than unreachable in code. Whoever reads a
- * green suite here should still not conclude the running system exercises it.
- *
- * The read/write half a daemon operator can already reach — `contradictions()`,
- * `unresolvedAcrossActors()`, `resolveInDoubt()`, `adjudicate()` — operates correctly on whatever
- * rows this class holds, and holds none yet.
- *
- * The currency check this file leans on hardest — the exact `assignments` row an attestation was
- * made under, that row's own generation, its own actor, and a live `READY` session whose own
- * `incarnation` column agrees with the actor's copy of it — answers the same way. Every layer of
- * it, including the two write-time triggers added alongside it, exists for an attestation nothing
- * writes yet (`#638`). Tested and correct is not the same claim as reachable, and this file does
- * not get to keep the first word only by going quiet about the second.
+ * A turn is claimed only for a target binding whose attestation is current: the actor is not
+ * retired, and its current session is `READY` and is the session and incarnation the attestation
+ * names. Only an authenticated bind (`BindingRegistry.bind`) writes an attestation, and the
+ * `canonical_turns` foreign key to `actor_target_attestations` holds every turn to one.
  */
 export class ConversationTurnCoordinator {
   /** Never persisted, never exported. See `TurnPermit.issuance`. */
@@ -755,17 +729,10 @@ export class ConversationTurnCoordinator {
    * which is the stall the design exists to remove; ordering belongs where the message is
    * durable, not in a caller's stack frame.
    *
-   * **Two production paths call this method, and it has still never run in production.** The
-   * Telegram router's `materializeTurn` and the Buzz mention path's both reach it; `IngressGuard`
-   * remains a separate lifecycle writing `inbound_messages.turn_claim_json`, which this class
-   * never reads or writes. `canonical_turns` holds zero rows in the running deployment because
-   * both callers sit behind doors that are shut, not because nothing calls them — ACP has no
-   * Telegram registration, and the Buzz mention subscriber refuses while the canonical role is
-   * unbound. A review (#691) named the older state precisely; this paragraph said it for months
-   * after it stopped being true, which is what a statement about callers does when the thing that
-   * falsifies it lives in another file. See `reconcileUnresolved`'s docstring, fact 1 of 2, for
-   * what that means for the sweep — and fact 2, which is independent and does not resolve when
-   * this does.
+   * This is the only writer of `canonical_turns` rows. Three ingress paths call it: the Hermes
+   * lane (`telegram-external.ts`), the Telegram router's `materializeTurn` (`telegram-polling.ts`)
+   * and the Buzz mention path (`agentcpd.ts`). `IngressGuard` keeps a separate lifecycle in
+   * `inbound_messages.turn_claim_json`, which this class never reads or writes.
    *
    * A later message that arrives once this method has already produced an `IN_DOUBT` turn is
    * refused twice over, and both refusals are the intended answer, not a gap (#693). It is not a
@@ -1695,26 +1662,14 @@ export class ConversationTurnCoordinator {
    * second review found that difference used to be invisible, which made a port that fails on
    * every call indistinguishable from one with nothing to report.
    *
-   * **What this does and does not do in the deployed system, stated as two separate facts rather
-   * than one, because a third review (#691) found the first draft's disclosure let the second one
-   * read as a footnote of the first. They are independent, and resolving #1 does not resolve #2:**
-   *
-   * 1. **Nothing to sweep yet.** This method observes `canonical_turns`, which holds zero rows in
-   *    the running deployment. `claim()` does now have production callers — the Telegram router's
-   *    and the Buzz mention path's `materializeTurn` — so the reason has changed and this sentence
-   *    with it: the table is empty because both writers sit behind doors that are shut, not because
-   *    nothing calls them. Until one opens, this sweep runs and asks over an empty set, which is
-   *    the same operational fact it always was and no longer the same claim about the code.
-   * 2. **`COMPLETED` settles with its owner reply, and the reply is not yet delivered.** Contract
-   *    6 requires a matched receipt to move `TURN_COMPLETED` and insert one reply-outbox item in
-   *    the same transaction. Until #1036 nothing wired to `canonical_turns` could perform the
-   *    second half, so `#settleFromReceipt` refused every `COMPLETED` outright. The owner-reply
-   *    lane (`owner-reply-outbox.ts`) is that half now: the settlement and the item addressed to
-   *    the turn's own ingress conversation commit together or not at all, and a turn whose reply
-   *    cannot be addressed stays `IN_DOUBT`. The item carries the receipt's reply text when the
-   *    port supplies it, and `owner-reply-consumer.ts` delivers it, woken through
-   *    `onOwnerReplyEnqueued` once the settlement has committed. `ABORTED` carries no reply
-   *    obligation and settles exactly as it did before.
+   * The turns it sweeps are the ones `claim()` wrote for the Hermes lane (`telegram-external.ts`),
+   * the Telegram router (`telegram-polling.ts`) and the Buzz mention path (`agentcpd.ts`). A
+   * matched `COMPLETED` receipt settles the turn and writes its owner-reply item
+   * (`owner-reply-outbox.ts`), addressed to the turn's own ingress conversation, in one
+   * transaction; a turn whose reply cannot be addressed stays `IN_DOUBT`. The item carries the
+   * receipt's reply text when the port supplies it. `owner-reply-consumer.ts` delivers a Buzz item,
+   * woken through `onOwnerReplyEnqueued` once the settlement has committed; a Telegram item is
+   * recorded `DELIVERED` on Hermes's own delivery evidence. `ABORTED` owes no reply.
    */
   async reconcileUnresolved(
     /**

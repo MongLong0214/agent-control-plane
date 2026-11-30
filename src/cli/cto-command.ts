@@ -129,6 +129,11 @@ export interface CtoRecord {
   generation: number | null;
   /** The pid, start and working directory ACP recorded for the active binding's session. */
   session: { pid: number | null; startedAt: string | null; workdir: string | null } | null;
+  /**
+   * #1445 — a canonical CTO with no ACTIVE binding: the same, for the newest binding of its conversation. One revoked
+   * for capacity before #1445 is never restored, and its claude still runs; a relaunch may stop it only by this record.
+   */
+  lastSession?: { pid: number | null; startedAt: string | null; workdir: string | null } | null;
   room: string | null;
   actorId: string | null;
   /** A resident's provisioning: its status and its allocation (with the room the daemon bound). */
@@ -216,7 +221,8 @@ const allocationString = (record: CtoRecord, field: string): string | null => {
 const cloneOf = (record: CtoRecord): string | null =>
   allocationString(record, "clonePath") ?? record.repositories.find((r) => !r.checkoutPath.includes("/.acp-worker-checkouts/"))?.checkoutPath ?? null;
 
-const cwdOf = (record: CtoRecord | null): string | null => (record ? record.session?.workdir ?? cloneOf(record) : null);
+const cwdOf = (record: CtoRecord | null): string | null =>
+  (record ? record.session?.workdir ?? record.lastSession?.workdir ?? cloneOf(record) : null);
 
 /** The role's scope by the shared rule: the database's, plus the bound conversation and folder this run knows. */
 const roleScopeOf = (ports: CtoPorts, projectId: string): CtoRoleScope => {
@@ -260,15 +266,19 @@ const livenessOf = async (ports: CtoPorts, pid: number): Promise<Liveness> => {
 
 const stopTargetOf = async (ports: CtoPorts, record: CtoRecord | null, role: RoleProcesses): Promise<StopTarget | null | { refused: string }> => {
   // An ACTIVE binding: its recorded os_pid is the only thing a stop may signal, and nothing ever stands in for it.
-  if (record?.generation !== null && record?.generation !== undefined) {
-    const pid = record.session?.pid ?? null;
+  // #1445 — a canonical CTO with none is held to the same rule through its conversation's newest binding.
+  const holder = record?.generation !== null && record?.generation !== undefined
+    ? record.session
+    : record?.kind === "canonical" && record.lastSession ? record.lastSession : undefined;
+  if (holder !== undefined) {
+    const pid = holder?.pid ?? null;
     if (!pid) return null;
     const live = await livenessOf(ports, pid);
     if (live.state === "gone") return null;
     if (live.state === "unavailable") {
       return { refused: `the bound session's os_pid ${pid} is not provably gone and its start cannot be read, so its identity cannot be confirmed; nothing was stopped or launched` };
     }
-    const recorded = record.session!.startedAt;
+    const recorded = holder!.startedAt;
     const row = role.snapshot.rows.find((one) => one.pid === pid);
     if (recorded !== null && (recorded === live.token || (row !== undefined && row.startedAt === recorded))) {
       return { pid, startToken: live.token, tmux: role.matches.find((one) => one.pid === pid)?.tmuxSession ?? null };
@@ -345,7 +355,7 @@ const idleStep = (ports: CtoPorts, projectId: string): CtoStep => ({
     const uuid = record?.conversation ?? null;
     const role = await roleProcesses(ports, projectId);
     if (!record || role.matches.length === 0) return ok({ running: false });
-    const cwd = record.session?.workdir ?? cloneOf(record);
+    const cwd = cwdOf(record);
     const mtime = cwd ? ports.files.mtimeMs(transcriptOf(ports, cwd, uuid!)) : null;
     if (mtime === null) return refused(`conversation ${uuid} is running and its transcript cannot be found, so whether it is mid-turn is unknown`);
     const quiet = Math.floor((ports.now() - mtime) / 1000);
@@ -1550,19 +1560,31 @@ export const openCtoState = async (databasePath: string): Promise<CtoStateReader
       allocation = typeof parsed["sessionUuid"] === "string" ? { ...parsed, ...(bound ? { roomId: bound } : {}) } : null;
     }
     const locator = binding?.locator && UUID.test(binding.locator) ? binding.locator : null;
+    // #1445 — with no ACTIVE binding, the newest binding's runtime, when its target is the conversation named below.
+    const newest = binding ? undefined : get<{ locator: string | null; pid: number | null; startedAt: string | null; workdir: string | null }>(
+      `SELECT tb.target_locator AS locator, s.os_pid AS pid, s.os_process_started_at AS startedAt, s.workdir AS workdir
+         FROM assignments a JOIN conversational_actors c ON c.actor_id = a.actor_id
+         LEFT JOIN sessions s ON s.session_id = c.current_session_id
+         LEFT JOIN actor_target_bindings tb ON tb.target_actor_id = a.actor_id
+        WHERE a.project_id = ? AND a.role = 'PRIMARY_CTO' ORDER BY a.binding_generation DESC LIMIT 1`, id);
     const room = claimed?.room ?? entitlement?.room ?? (typeof allocation?.["roomId"] === "string" ? allocation["roomId"] as string : null);
     const last = room ? get<{ at: number | null }>(
       `SELECT MAX(json_extract(e.payload_json, '$.created_at')) AS at FROM buzz_events e, json_each(json_extract(e.payload_json, '$.tags')) t
         WHERE json_extract(t.value, '$[0]') = 'h' AND json_extract(t.value, '$[1]') = ?`, room) : undefined;
+    const conversation = locator ?? claimed?.sessionUuid ?? entitlement?.sessionUuid ??
+      (typeof allocation?.["sessionUuid"] === "string" ? allocation["sessionUuid"] as string : null);
     return {
       projectId: id,
       name: p.name,
       retiredAt: p.retired_at,
       kind: provisioning ? "resident" : entitlement ? "canonical" : "none",
       repositories,
-      conversation: locator ?? claimed?.sessionUuid ?? entitlement?.sessionUuid ?? (typeof allocation?.["sessionUuid"] === "string" ? allocation["sessionUuid"] as string : null),
+      conversation,
       generation: binding?.generation ?? null,
       session: binding ? { pid: binding.pid, startedAt: binding.startedAt, workdir: binding.workdir } : null,
+      lastSession: newest && conversation !== null && newest.locator === conversation
+        ? { pid: newest.pid, startedAt: newest.startedAt, workdir: newest.workdir }
+        : null,
       room,
       actorId: claimed?.actorId ?? entitlement?.actorId ?? null,
       resident: provisioning ? { status: provisioning.status, allocation } : null,

@@ -125,7 +125,7 @@ describe("frozen candidate packet evidence", () => {
     try {
       harness.scripted.script({ match: /Candidate review/, text: JSON.stringify({ verdict: "REVISE",
         coveredFiles: ["github:acme/fixture:src/app.js"], omittedItems: [], findings: [{ category: "correctness", severity: "MAJOR",
-          repository: "github:acme/fixture", path: "src/app.js", summary: "prior-verdict-marker", detail: "synthetic" }] }) });
+          repository: "github:acme/fixture", path: "src/app.js", line: 1, summary: "prior-verdict-marker", detail: "synthetic", evidence: "synthetic evidence" }] }) });
       const outcome = await submit();
       expect(outcome, JSON.stringify(outcome)).toMatchObject({ allowed: true, value: { stage: "REVISION_REQUIRED" } });
       const first = harness.cp.artifacts.latest<ReviewPacket>(run.runId, ArtifactKind.BLIND_REVIEW)!;

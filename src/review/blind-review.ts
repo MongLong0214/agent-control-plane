@@ -181,8 +181,14 @@ export interface ReviewFinding {
   severity: "INFO" | "MINOR" | "MAJOR" | "BLOCKER";
   repository: string;
   path: string | null;
+  /**
+   * #1455 — the line of `path` the finding is on (from 1), or null; and a verbatim excerpt of the diff, or a failing
+   * test's name, that shows the defect. Every finding the parser accepts has both; a packet stored before #1455 has neither.
+   */
+  line?: number | null;
   summary: string;
   detail: string;
+  evidence?: string;
   /**
    * Present only on a packet stored before #1254 G-4, when ACP replaced credential-shaped text in this
    * finding with `[redacted]` before storing it. Findings are now stored as the reviewer wrote them,
@@ -573,7 +579,9 @@ const candidateCoverageTargets = (
 /**
  * The one verdict shape: the response schema a runtime may enforce, the schema every reviewer prompt
  * states, and the keys and values `parseVerdict` accepts. Every finding key is required because the
- * parser requires each of them, `path` included (null when the finding names no file).
+ * parser requires each of them, `path` included (null when the finding names no file), and `line` (null when it
+ * names no one line). #1455 — `line` and `evidence` let code map a finding to the task that wrote its path; a finding
+ * without evidence refuses the verdict, and severity is never rewritten for it.
  */
 const VERDICT_SCHEMA = {
   type: "object",
@@ -588,7 +596,7 @@ const VERDICT_SCHEMA = {
       items: {
         type: "object",
         additionalProperties: false,
-        required: ["category", "severity", "repository", "path", "summary", "detail"],
+        required: ["category", "severity", "repository", "path", "line", "summary", "detail", "evidence"],
         properties: {
           category: {
             type: "string",
@@ -601,8 +609,10 @@ const VERDICT_SCHEMA = {
           severity: { type: "string", enum: ["INFO", "MINOR", "MAJOR", "BLOCKER"] },
           repository: { type: "string" },
           path: { type: ["string", "null"] },
+          line: { type: ["integer", "null"] },
           summary: { type: "string" },
           detail: { type: "string" },
+          evidence: { type: "string", description: "a verbatim excerpt of the diff, or the name of a failing test, that shows the defect" },
         },
       },
     },
@@ -2458,8 +2468,10 @@ export class BlindReviewGate {
               severity: "MINOR",
               repository: "<repository-identity>",
               path: "<path or null>",
+              line: 1,
               summary: "one line",
               detail: "<finding detail>",
+              evidence: "<verbatim diff excerpt, or failing test name>",
             },
           ],
         },
@@ -3624,8 +3636,10 @@ const isReviewFinding = (value: unknown): value is ReviewFinding => {
     typeof value["severity"] === "string" && REVIEW_SEVERITIES.has(value["severity"] as ReviewFinding["severity"]) &&
     typeof value["repository"] === "string" &&
     (typeof value["path"] === "string" || value["path"] === null) &&
+    (value["line"] === null || (Number.isInteger(value["line"]) && (value["line"] as number) >= 1)) &&
     typeof value["summary"] === "string" &&
-    typeof value["detail"] === "string"
+    typeof value["detail"] === "string" &&
+    typeof value["evidence"] === "string" && value["evidence"].trim().length > 0
   );
 };
 

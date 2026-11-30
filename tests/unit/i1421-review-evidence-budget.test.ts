@@ -274,7 +274,7 @@ describe("#1421 (2)(3) an over-budget review is visible, counts, and is no unjud
       expect(await f.submit("first")).toMatchObject({ ok: true, value: { stage: "REVIEW_UNAVAILABLE" } });
       // A verdict on method findings alone that carries the marker and the counts in every text it writes.
       f.h.scripted.script({ match: /Candidate review/, text: JSON.stringify({ verdict: "REVISE", coveredFiles: [], omittedItems: [],
-        findings: [{ category: "method", severity: "MAJOR", repository: f.identity, path: "src/app.js", summary: forged, detail: forged }] }) });
+        findings: [{ category: "method", severity: "MAJOR", repository: f.identity, path: "src/app.js", line: 1, summary: forged, detail: forged, evidence: forged }] }) });
       expect(await f.submit("second")).toMatchObject({ ok: true, value: { stage: "REVIEW_UNAVAILABLE" } });
       expect((await f.notices()).map((p) => [p["notice"], p["unjudgedAttempts"], p["nextStep"]])).toEqual([
         ["REVIEW_UNAVAILABLE", 1, "RESUBMIT"], ["METHOD_FINDINGS_ONLY", 2, "ESCALATE"]]);
