@@ -43,6 +43,7 @@ import {
   githubLedgerPath,
   preflightGitHubOperations,
   readGitHubLedger,
+  readRecordedRepository,
   toExternalWriteReceipt,
   type GitHubExecutionPlan,
   type GitHubOperation,
@@ -1649,6 +1650,10 @@ export class RepoFactoryBootstrapRunner {
       recordedNodeId,
       createSent: pending !== undefined,
       ledgerPath,
+      // The name resolves to another repository: the one this run's create was answered with is read by the ids the
+      // ledger recorded — in the pending create, or in its receipt once there is one — never the name, so what it
+      // really is is reported.
+      ...(await readRecordedRepository(this.deps.githubPort, receipt ?? pending)),
     };
     // #1231 — a supersede whose retired predecessor has this same repository name: the predecessor's repository is
     // deleted outside ACP, before the create. While the name still resolves to a repository this run never sent a

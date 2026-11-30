@@ -252,6 +252,20 @@ export const tasksBuildingOn = (db: Db, runId: string, taskId: string, later: Re
       return base.has(taskId) && ![...later].some((member) => base.has(member));
     });
 
+/**
+ * #1455 — the tasks the run's latest REVISION_RETURNED_TO_CTO row kept (`keepTaskIds`); none when that row has no keep
+ * list: a verification return, a run other than STANDARD_WORK, or a row written before #1455. A PLAN's
+ * `supersedesTaskIds` never cancels one of them: a kept task has an execution (SUPERSEDED_TASK_HAS_EXECUTION).
+ */
+const keptByLatestReturn = (db: Db, runId: string): ReadonlySet<string> => {
+  const row = db.get<{ evidence_json: string }>(
+    `SELECT evidence_json FROM audit_events WHERE kind = 'REVISION_RETURNED_TO_CTO' AND run_id = ? ORDER BY event_id DESC LIMIT 1`,
+    [runId],
+  );
+  const kept = row ? (JSON.parse(row.evidence_json) as { keepTaskIds?: unknown }).keepTaskIds : undefined;
+  return new Set(Array.isArray(kept) ? kept.filter((taskId): taskId is string => typeof taskId === "string") : []);
+};
+
 /** CEO msg_8f666e55 — the receipt binding of a SUCCEEDED task and its correction (`supersessionBinding`), or why there is none. */
 export type SupersessionReader = (runId: string, originalTaskId: string, correctionTaskId: string) => Decision<SupersessionBinding>;
 
@@ -1410,6 +1424,8 @@ export class TaskGraph {
             .filter((e) => e.taskId === originalTaskId)
             .map((e) => ({ executionId: e.executionId, status: e.status, failureClass: e.failureClass })),
           ...(supersedes === undefined ? {} : { supersedes }),
+          // #1455 — correcting a task the latest return kept is an override of that return: recorded, not refused.
+          ...(keptByLatestReturn(this.db, runId).has(originalTaskId) ? { supersededKeepTasks: [originalTaskId] } : {}),
         },
       });
       if (!recorded.allowed) return fail(recorded.reasonCode, recorded.message, recorded.evidence);

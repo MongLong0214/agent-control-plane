@@ -52,13 +52,18 @@ it("rejects a receipt that does not establish roster verification", async () => 
   await expect(port.invoke("ensure-buzz", allocation)).rejects.toMatchObject({ outcome: "INVALID" });
 });
 
-it.each(["hex", "nsec"] as const)("ACP1199-02: host signer branch accepts %s without changing its sending credential", encoding => {
+it.each([["hex", "created_at"], ["nsec", "created_at"], ["hex", "description"]] as const)("ACP1199-02: host signer branch accepts %s without changing its sending credential (a moved %s on the room readback)", async (encoding, moved) => {
   const key = "1".repeat(64); const signer = getPublicKey(Buffer.from(key, "hex"));
   const credential = encoding === "hex" ? key : nsecEncode(Buffer.from(key, "hex"));
   const request = { ...allocation, signer, route: { ...allocation.route, recipient: "c".repeat(64) } };
   const members = [{ pubkey: request.route.recipient, role: "admin" }];
-  const room = { channel_id: request.route.roomId, visibility: "private", policy: "preserved" };
-  const run = vi.fn((_binary: string, args: string[]) => { members.push({ pubkey: args[args.indexOf("--pubkey") + 1]!, role: "member" }); });
+  const room = { channel_id: request.route.roomId, visibility: "private", policy: "preserved", created_at: 1, description: null as string | null };
+  // The relay signs the room's metadata event again on a membership change, so its created_at moves; any other field is the room's policy.
+  let reads = 0;
+  const readRoom = () => (reads++ === 0 ? room : { ...room, ...(moved === "created_at" ? { created_at: 2 } : { description: "changed" }) });
+  const run = vi.fn();
+  // The daemon's own membership goes to the relay as its own signed event, not through the CLI, which drops the p tag naming its own signer.
+  const publishOwnRole = vi.fn(async (_relay: string, _credential: string, _room: string, role: string) => { members.push({ pubkey: signer, role }); return "e".repeat(64); });
   const environment = { BUZZ_PRIVATE_KEY: credential };
   // Execute only the source branch with every host effect replaced. No script process,
   // real environment, filesystem state, DB or relay is available inside this VM.
@@ -66,15 +71,18 @@ it.each(["hex", "nsec"] as const)("ACP1199-02: host signer branch accepts %s wit
   const start = source.indexOf("case 'ensure-buzz': {");
   const end = source.indexOf("      if (!existsSync(a.privateKeyFile))", start);
   const branch = source.slice(start, end);
-  const result = runInNewContext(`let result; switch ('ensure-buzz') { ${branch} } } result;`, {
+  const branchRun = runInNewContext(`(async () => { let result; switch ('ensure-buzz') { ${branch} } } return result; })()`, {
     a: request, ceoSigner: true, process: { env: environment }, Buffer, getPublicKey,
-    daemonBuzzSigner: Reflect.get(SignerRoute, "daemonBuzzSigner"), canonicalJson,
-    currentCeo: () => request.route, routeDb: { close: vi.fn() }, run,
+    // An object the branch builds belongs to the VM's realm; canonicalJson takes this realm's plain objects.
+    daemonBuzzSigner: Reflect.get(SignerRoute, "daemonBuzzSigner"), canonicalJson: (value: unknown) => canonicalJson(JSON.parse(JSON.stringify(value)) as Parameters<typeof canonicalJson>[0]),
+    currentCeo: () => request.route, routeDb: { close: vi.fn() }, run, publishOwnRole, cliRelay: () => "wss://relay.invalid",
     check: (ok: boolean, message: string) => { if (!ok) throw new Error(message); },
-    json: (_binary: string, args: string[]) => args[1] === "members" ? members.map(m => ({ ...m })) : room,
-  }, { timeout: 1000 });
-  expect(result).toEqual({ ceoBuzzSigner: { route: request.route, signer, changed: true, rosterVerified: true } });
-  expect(run).toHaveBeenCalledExactlyOnceWith("buzz", ["channels", "add-member", "--channel", room.channel_id, "--pubkey", signer, "--role", "member"]);
+    json: (_binary: string, args: string[]) => args[1] === "members" ? members.map(m => ({ ...m })) : readRoom(),
+  }, { timeout: 1000 }) as Promise<unknown>;
+  if (moved === "description") return void await expect(branchRun).rejects.toThrow("CEO room policy changed");
+  expect(await branchRun).toEqual({ ceoBuzzSigner: { route: request.route, signer, changed: true, rosterVerified: true } });
+  expect(publishOwnRole).toHaveBeenCalledExactlyOnceWith("wss://relay.invalid", credential, room.channel_id, "member");
+  expect(run).not.toHaveBeenCalled();
   expect(environment.BUZZ_PRIVATE_KEY).toBe(credential);
 });
 

@@ -44,6 +44,8 @@ export interface LocalWebSocketRelay {
    * A `REQ` past it is ended with `CLOSED` and `restricted: too many subscriptions`, as a relay does.
    */
   maxSubscriptionsPerConnection: number | null;
+  /** How the relay answers an `EVENT` a client publishes, with its `OK`; `null` (the default) answers nothing. */
+  onEvent: ((event: BuzzMentionEvent, connection: LocalRelayConnection) => { readonly ok: boolean; readonly message: string }) | null;
   /**
    * Stores an event and pushes it to every matching subscription on an answering connection.
    * `push: false` stores it only: a request finds it, and no open subscription is told.
@@ -163,6 +165,10 @@ export const startLocalWebSocketRelay = async (): Promise<LocalWebSocketRelay> =
       connection.subscriptions.set(id, filters);
       for (const event of answer(filters)) say(connection, ["EVENT", id, event]);
       say(connection, ["EOSE", id]);
+    } else if (message[0] === "EVENT" && relay.onEvent !== null) {
+      const event = message[1] as BuzzMentionEvent;
+      const { ok, message: said } = relay.onEvent(event, connection);
+      say(connection, ["OK", event.id, ok, said]);
     } else if (message[0] === "CLOSE") {
       connection.closes.push(message[1] as string);
       connection.subscriptions.delete(message[1] as string);
@@ -224,6 +230,7 @@ export const startLocalWebSocketRelay = async (): Promise<LocalWebSocketRelay> =
     connections,
     silentForNewConnections: false,
     maxSubscriptionsPerConnection: null,
+    onEvent: null,
     publish: (event, options) => {
       stored.push(event);
       if (options?.push === false) return;

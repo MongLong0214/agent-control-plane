@@ -35,7 +35,8 @@ import { contractChangeRevertFactsOf, firstActivationFactsOf } from "../registry
 import type { ProjectRegistry } from "../registry/project-registry.ts";
 import type { RepositoryRegistry } from "../registry/repository-registry.ts";
 import { residentBaseClone } from "../registry/resident-repositories.ts";
-import type { BlindReviewGate, BlindReviewInvoker, ReviewPacket, ReviewProgressStep } from "../review/blind-review.ts";
+import type { BlindReviewGate, BlindReviewInvoker, ReviewFinding, ReviewPacket, ReviewProgressStep } from "../review/blind-review.ts";
+import { type FindingUnit, type FindingUnits, mapFindingsToUnits } from "../review/finding-units.ts";
 import { captureContractChangeReviewContext, readCanonicalCtoIdentity, storeContractChangeReviewContext } from "../review/contract-change-review-context.ts";
 import type { BindingRegistry } from "../session/binding-registry.ts";
 import { type BlastRadiusDeclaration, BlastRadiusLane, deriveHumanGate, pathsOutsideContract } from "../snapshot/blast-radius.ts";
@@ -77,7 +78,7 @@ import {
   unaccountedTaskCaptures,
 } from "./candidate-integration.ts";
 import type { RunEngine, TaskContract } from "./run-engine.ts";
-import type { TaskGraph } from "./task-graph.ts";
+import { type TaskGraph, tasksBuildingOn } from "./task-graph.ts";
 import { type PredecessorBase, type StartsFrom, recordedTargetForBranch, recordedWriteTarget } from "./task-write-target.ts";
 import type { ManagedWriteGuard } from "../guard/managed-write-guard.ts";
 
@@ -156,9 +157,13 @@ const MAX_RETURNED_OUTSIDE_PATHS = 50;
 /** #1453 — the audit row a freeze writes when its candidate's lane raised the run's mode. */
 const EXECUTION_MODE_RAISED = "EXECUTION_MODE_RAISED";
 
+/** #1455 — a STANDARD_WORK review's findings as units, each with the tasks that build on its task (`tasksBuildingOn`). */
+type ReturnedUnits = Omit<FindingUnits, "units"> & { units: Array<FindingUnit & { dependents: string[] }> };
+
 const revisionAuditEvidence = (
   delivered: Record<string, unknown>,
   review: { digest: string; content: ReviewPacket } | null,
+  units: ReturnedUnits | null,
 ): Evidence => {
   const candidateSnapshotDigest = boundedScalar(delivered["candidateSnapshotDigest"]) ?? null;
   if (delivered["stage"] === "verification") {
@@ -206,6 +211,8 @@ const revisionAuditEvidence = (
     omittedItems: packet.omittedItems.length,
     ...(planDigest === undefined ? {} : { planDigest: boundedScalar(planDigest) ?? null }),
     ...(packet.bootstrapPlanIntentDigest === undefined ? {} : { bootstrapPlanIntentDigest: boundedScalar(packet.bootstrapPlanIntentDigest) ?? null }),
+    // #1455 — which tasks the return names and keeps, as ids, and how many findings it could not place.
+    ...(units === null ? {} : { unitTaskIds: units.units.map((unit) => unit.taskId), keepTaskIds: units.keep, unmappedFindings: units.unmapped.length }),
   } as Evidence;
 };
 
@@ -2002,6 +2009,11 @@ export class CandidatePipeline {
     const replan = !spent && counted.length === REVISION_LIMIT && counted.length > earlier.length && this.canReplan(run)
       ? { nextStep: "REPLAN", planDigestAtLimit: this.artifacts.latest(runId, ArtifactKind.PLAN)?.digest ?? null }
       : null;
+    const review = evidence["stage"] === "blind-review" ? this.storedReview(runId, candidate) : null;
+    // #1455 — a STANDARD_WORK review returns the tasks its findings are on, not the batch.
+    const units = review !== null && run.kind === RunKind.STANDARD_WORK
+      ? this.findingUnits(runId, Array.isArray(review.content.findings) ? review.content.findings : [])
+      : null;
 
     if (binding && !spent) {
       const enqueued = this.outbox.enqueue({
@@ -2011,20 +2023,19 @@ export class CandidatePipeline {
         targetSessionId: binding.sessionId,
         runId,
         kind: MessageKind.REVISION_REQUEST,
-        payload: { runId, reasonCode, ...evidence, ...counts, ...(replan === null ? {} : { ...replan, priorReturns: this.priorReturns(runId, prior) }) },
+        payload: { runId, reasonCode, ...evidence, ...(units ?? {}), ...counts, ...(replan === null ? {} : { ...replan, priorReturns: this.priorReturns(runId, prior) }) },
       });
       if (!enqueued.allowed) return enqueued as Decision<never>;
     }
 
     // The delivery above carries `evidence` whole; the row keeps a fixed field list (revisionAuditEvidence), and of the
     // re-plan only the PLAN digest: the audit refuses the findings' free text.
-    const review = evidence["stage"] === "blind-review" ? this.storedReview(runId, candidate) : null;
     this.audit.record({
       kind: "REVISION_RETURNED_TO_CTO",
       runId,
       roleKey: binding?.roleKey ?? null,
       reasonCode: reasonCode as never,
-      evidence: { ...revisionAuditEvidence(evidence, review), ...counts, ...(replan ?? {}) },
+      evidence: { ...revisionAuditEvidence(evidence, review, units), ...counts, ...(replan ?? {}) },
     });
 
     // §31.3 — revision count is run-scope telemetry. The FSM keeps a blind-review
@@ -2237,6 +2248,22 @@ export class CandidatePipeline {
   private storedReview(runId: string, candidateSnapshotDigest: string): { digest: string; content: ReviewPacket } | null {
     const stored = this.artifacts.latestForSnapshot<ReviewPacket>(runId, ArtifactKind.BLIND_REVIEW, candidateSnapshotDigest);
     return stored !== null && stored.producedBy === EVIDENCE_PRODUCERS.BLIND_REVIEW ? stored : null;
+  }
+
+  /**
+   * #1455 — `findings` mapped to the run's task results as the freeze reads them (SUCCEEDED commits less what a
+   * registered correction supersedes), rather than from the frozen snapshot's `integration.tasks`, which a candidate
+   * that is its checkout's HEAD does not carry; each by its latest recorded write target; each unit names the tasks that build
+   * on it, which make a correction of it refuse CORRECTION_ORIGINAL_HAS_DEPENDENTS. Null when the corrections cannot
+   * be read as a supersession now: the return then carries no units, as before #1455.
+   */
+  private findingUnits(runId: string, findings: readonly ReviewFinding[]): ReturnedUnits | null {
+    const commits = succeededTaskCommits(this.db, runId);
+    const superseding = supersessionOf(this.db, runId, commits);
+    if (!superseding.allowed) return null;
+    const results = commits.map((commit) => commit.taskId).filter((taskId) => !superseding.value.superseded.has(taskId));
+    const mapped = mapFindingsToUnits(findings, results.map((taskId) => ({ taskId, writeTarget: recordedWriteTarget(this.db, runId, taskId) })));
+    return { ...mapped, units: mapped.units.map((unit) => ({ ...unit, dependents: tasksBuildingOn(this.db, runId, unit.taskId, new Set(), results) })) };
   }
 
   /**
