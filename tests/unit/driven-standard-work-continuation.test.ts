@@ -164,10 +164,10 @@ interface RecordTask {
  *   `"follow-prompt"`, it carries the run if the prompt's directive is for that run: the
  *   STANDARD_WORK directive for a STANDARD_WORK run, or the generic one d848191b had for any run with
  *   no bootstrapPlanGuide. `"plan-only"` carries nothing (the stall observed live on run_ab77268b);
- *   `"plan-no-ack"` leaves the RUN_DISPATCH unacknowledged as well.
+ *   `"plan-no-ack"` is `"plan-only"`, after which the test puts the RUN_DISPATCH back to PENDING.
  * - `onContinuation: "follow-prompt"` carries the run a continuation wake names when the prompt
  *   carries that wake's line; `"ignore"` answers such a wake with no tool call at all.
- * - Every row it read is acknowledged with `run_ack` last.
+ * - Every row it read is settled by that read (`role_dispatch_pending`).
  */
 const scriptStandardOwner = (
   f: BootstrapRuntimeFixture,
@@ -360,12 +360,6 @@ const scriptStandardOwner = (
           if (!guided && options.onDispatch === "follow-prompt" && directiveFor(kind)) await carry(runId);
         }
       }
-      if (message.runId && options.onDispatch === "plan-no-ack") continue;
-      if (message.runId) {
-        await call("run_ack", message.runId, null, { idempotencyKey: `std-owner-${++keys}`, runId: message.runId, messageId: message.messageId });
-      } else {
-        await callMcpToolOverSocket(f.ctoSocket, as, "role_dispatch_ack", { messageId: message.messageId });
-      }
     }
   };
   return owner;
@@ -437,8 +431,13 @@ const dispatchedStandard = async (
   // The RUN_DISPATCH's in-band wake ran the owner's turn: waited for by its state, however long it takes.
   await f.awaitFinishedTurns(binding.sessionId, turnsBefore + 1);
   await vi.waitFor(() => expect(cp.sessionRuntime.turnInProgress(binding.sessionId)).toBe(false), { timeout: 10_000, interval: 25 });
+  const read = cp.outbox.listByRun(runId).find((row) => row.kind === MessageKind.RUN_DISPATCH)!;
+  // The turn's read settled its RUN_DISPATCH (#1440).
+  expect(read.status).toBe("ACKED");
+  // "plan-no-ack": a RUN_DISPATCH not yet handed over beside an accepted PLAN. The read is the receipt, so
+  // that state is restored here rather than reached through the stand-in.
+  if (options.onDispatch === "plan-no-ack") cp.db.run(`UPDATE outbox SET status = 'PENDING', acked_at = NULL WHERE message_id = ?`, [read.messageId]);
   const dispatch = cp.outbox.listByRun(runId).find((row) => row.kind === MessageKind.RUN_DISPATCH)!;
-  expect(dispatch.status).toBe(options.onDispatch === "plan-no-ack" ? "PENDING" : "ACKED");
   return { owner, runId, bootstrapRunId: bootstrap.runId, sessionId: binding.sessionId, roleKey: binding.roleKey, dispatch };
 };
 
@@ -449,7 +448,7 @@ const stalledAfterPlan = async (f: BootstrapRuntimeFixture, projectId: string, o
   expect(tasks.map((task) => task.state)).toEqual([TaskState.READY]);
   const taskId = tasks[0]!.taskId;
   expect(f.harness.cp.bindings.history(roleKeyFor(Role.WORKER, { taskId }))).toEqual([]);
-  expect(run.owner.calls.map((call) => call.tool)).toEqual(["contract_get", "plan_submit", "run_ack"]);
+  expect(run.owner.calls.map((call) => call.tool)).toEqual(["contract_get", "plan_submit"]);
   return { ...run, taskId };
 };
 
@@ -543,7 +542,7 @@ const toolsOf = (calls: StandardOwner["calls"]) =>
     .filter(([tool], index, all) => !(tool === "task_execution_get" && all[index - 1]?.[0] === "task_execution_get"));
 
 describe("witness 1 — the driven work prompt carries a STANDARD_WORK run past its PLAN", () => {
-  it("a STANDARD_WORK RUN_DISPATCH's turn staffs, claims, runs and reads its READY task, then submits the result, before run_ack", async () => {
+  it("a STANDARD_WORK RUN_DISPATCH's turn staffs, claims, runs and reads its READY task, then submits the result", async () => {
     await withBootstrapRuntime(async (f) => {
       const standIn = standInWorkerRuntime(f);
       const { owner, runId } = await dispatchedStandard(f, "std-dispatch", { onDispatch: "follow-prompt", onContinuation: "ignore" });
@@ -559,7 +558,6 @@ describe("witness 1 — the driven work prompt carries a STANDARD_WORK run past 
         ["task_worker_run", true],
         ["task_execution_get", true],
         ["result_submit", true],
-        ["run_ack", true],
       ]);
       // The calls reached the control plane as the owner, for this task, with the provider the prompt named.
       expect(standIn.provision).toHaveBeenCalledTimes(1);
@@ -576,7 +574,7 @@ describe("witness 1 — the driven work prompt carries a STANDARD_WORK run past 
       const { owner } = await dispatchedStandard(f, "std-prompt", { onDispatch: "plan-only", onContinuation: "ignore" });
       const directive = owner.prompts.at(-1)!.split("\n").find((line) => line.startsWith(STANDARD_DIRECTIVE))!;
       expect(directive).toContain("a missing bootstrapPlanGuide is no reason to stop");
-      expect(directive).toContain("before you acknowledge its RUN_DISPATCH");
+      expect(directive).not.toContain("acknowledge");
       // Updated for CEO 07b5b0df (R1-01, R2-01): the directive is for STANDARD_WORK runs, takes every
       // task whatever its state, reads an existing execution by its id first and until it settles, and
       // gives a first execution only to a READY task with none. Each clause the stand-in acts on is here,
@@ -738,7 +736,7 @@ describe("witness 2 — a run stopped after its PLAN is woken once for the same 
       await f.awaitFinishedTurns(sessionId, turns + 1);
       await vi.waitFor(() => expect(f.harness.cp.sessionRuntime.turnInProgress(sessionId)).toBe(false), { timeout: 10_000, interval: 25 });
       // Updated for CEO e64aa10b (R1-01): the woken turn reads the run's record first.
-      expect(owner.calls.slice(3).map((call) => [call.tool, call.ok])).toEqual([
+      expect(owner.calls.slice(2).map((call) => [call.tool, call.ok])).toEqual([
         ["contract_get", true],
         ["task_worker_provision", true],
         ["resource_claim", true],
@@ -776,7 +774,7 @@ describe("CEO msg_2b439e5a — a task a later PLAN superseded is never a continu
       expect(f.daemon.wakeStandardWorkContinuation().woken).toEqual([expect.objectContaining({ runId, taskId: live.taskId })]);
       await f.awaitFinishedTurns(sessionId, turns + 1);
       await idle(f, sessionId);
-      expect(owner.calls.slice(3).map((call) => [call.tool, call.taskId, call.ok])).toEqual([
+      expect(owner.calls.slice(2).map((call) => [call.tool, call.taskId, call.ok])).toEqual([
         ["contract_get", null, true],
         ["task_worker_provision", live.taskId, true],
         ["resource_claim", live.taskId, true],
@@ -1335,7 +1333,7 @@ describe("R1-01 (b), CEO e64aa10b — re-entry goes by the run's record, and a p
       );
       // The woken turn read the record, reused the worker, claimed the declared target and started the
       // first execution; the double runs no worker process, so it ended FAILED, which is escalated.
-      expect(toolsOf(owner.calls.slice(3))).toEqual([
+      expect(toolsOf(owner.calls.slice(2))).toEqual([
         ["contract_get", true],
         ["resource_claim", true],
         ["task_worker_run", true],
@@ -1369,7 +1367,7 @@ describe("R1-01 (b), CEO e64aa10b — re-entry goes by the run's record, and a p
       if (!closed.allowed) throw new Error(closed.message);
       await f.awaitFinishedTurns(sessionId, turns + 1);
       await idle(f, sessionId);
-      expect(toolsOf(owner.calls.slice(3))).toEqual([
+      expect(toolsOf(owner.calls.slice(2))).toEqual([
         ["contract_get", true],
         ["task_execution_get", true],
         ["result_submit", true],
@@ -1437,7 +1435,6 @@ describe("R1-01 (c), CEO e64aa10b — the real claim and runner take the write t
         ["task_worker_run", true],
         ["task_execution_get", true],
         ["escalation_open", true],
-        ["run_ack", true],
       ]);
       expect(real.provision).toHaveBeenCalledTimes(1);
       const executions = cp.tasks.executions(runId);
@@ -1453,7 +1450,7 @@ describe("R1-01 (c), CEO e64aa10b — the real claim and runner take the write t
       checkoutOn(f, WORK_BRANCH);
       const { owner, runId } = await dispatchedStandard(f, "std-wrong", { onDispatch: "follow-prompt", onContinuation: "ignore" }, "task/elsewhere");
       expect(toolsOf(owner.calls.filter((call) => call.runId === runId)).map(([tool]) => tool)).toEqual([
-        "contract_get", "plan_submit", "contract_get", "task_worker_provision", "resource_claim", "task_worker_run", "escalation_open", "run_ack",
+        "contract_get", "plan_submit", "contract_get", "task_worker_provision", "resource_claim", "task_worker_run", "escalation_open",
       ]);
       expect(owner.calls.find((call) => call.tool === "task_worker_run")).toMatchObject({ ok: false, reasonCode: ReasonCode.WRITE_TARGET_RESOURCE_MISMATCH });
       expect(cp.tasks.executions(runId)).toEqual([]);
@@ -1486,16 +1483,16 @@ describe("review r1 probe 3, kept as written", () => {
   });
 });
 
-/** c65e73b2's dispatch prompt, with only CEO bbc884ee's outcome-aware PLAN recovery amendment. */
+/** c65e73b2's dispatch prompt, with only CEO bbc884ee's outcome-aware PLAN recovery amendment and #1440's removal of every ack rule. */
 const C65E73B2_DISPATCH_PROMPT_TAIL: readonly string[] = [
   "The control plane woke you for: in-band dispatch.",
   "Your only interface is the acp-cto tools. Call mcp__acp-cto__role_dispatch_pending to read the messages addressed to you.",
-  "Act on each message as its kind requires, using the acp-cto tools, and acknowledge each one with mcp__acp-cto__run_ack (or mcp__acp-cto__role_dispatch_ack when it names no run).",
-  "A RUN_DISPATCH for a run you own and have not yet submitted a PLAN for means: read mcp__acp-cto__contract_get for that run; write a PLAN that satisfies its contract, following the bootstrapPlanGuide it returns when there is one; submit the PLAN with mcp__acp-cto__plan_submit; use the same key for an identical retry. For MCP_REPLAY_UNVERIFIABLE or MCP_MUTATION_OUTCOME_UNKNOWN, recover a completed effect from durable state only when the durable effect matches THIS request (for PLAN, read contract_get and its tasks; the stored PLAN digest equals the digest of the PLAN this request would submit, and the tasks match this request); a mismatching or unprovable durable effect is not completion and is not proof of non-execution; allow a new request only with proof of non-execution; keep an uncertain outcome refused, with no automatic new key; an unclear refusal never authorizes resubmitting under a new key. Elapsed time, a missing response or an ordinary thrown error is not proof of non-execution. Only after proving non-execution, correct a refused PLAN from its evidence and submit the new request with a new key, at most 4 plan_submit calls for that run in this turn; then acknowledge the RUN_DISPATCH with mcp__acp-cto__run_ack.",
-  "For a run whose contract_get returned a bootstrapPlanGuide, once its PLAN is accepted and the run is ACTIVE, unless that PLAN's result was already submitted, and before you acknowledge its RUN_DISPATCH: submit the result of its current PLAN with mcp__acp-cto__result_submit, its resultSummary and recommendation taken from that PLAN and a new idempotencyKey; result_submit runs the blind review itself and answers when it is done. Do not provision a worker or submit a task receipt for that run: its task is settled by the control plane at CEO CONFIRM.",
-  "A REVISION_REQUEST for a run whose contract_get returned a bootstrapPlanGuide carries why its PLAN was sent back (the CEO's rationale, or the blind review's findings): for that run, read mcp__acp-cto__contract_get for that run; write a PLAN that satisfies its contract, following the bootstrapPlanGuide it returns when there is one; submit the PLAN with mcp__acp-cto__plan_submit; use the same key for an identical retry. For MCP_REPLAY_UNVERIFIABLE or MCP_MUTATION_OUTCOME_UNKNOWN, recover a completed effect from durable state only when the durable effect matches THIS request (for PLAN, read contract_get and its tasks; the stored PLAN digest equals the digest of the PLAN this request would submit, and the tasks match this request); a mismatching or unprovable durable effect is not completion and is not proof of non-execution; allow a new request only with proof of non-execution; keep an uncertain outcome refused, with no automatic new key; an unclear refusal never authorizes resubmitting under a new key. Elapsed time, a missing response or an ordinary thrown error is not proof of non-execution. Only after proving non-execution, correct a refused PLAN from its evidence and submit the new request with a new key, at most 4 plan_submit calls for that run in this turn, writing the new PLAN so that it addresses that reason; then acknowledge the REVISION_REQUEST with mcp__acp-cto__run_ack. If the run is ACTIVE, submit the new PLAN's result first, as above; a run the CEO sent back is ACTIVE again with its next RUN_DISPATCH.",
-  "An ESCALATION_REPLY is the CEO's resolution of the escalation it names (its escalationId) for a run you are the current owner of: act on it only when it is addressed to you as that run's current owner and names that run's escalation, and then only for that run. Carry out its resolution, for example by planning that run again or submitting its result again as the lines above direct, then acknowledge the ESCALATION_REPLY with mcp__acp-cto__run_ack. The resolution never bypasses T3, the blind review or the CEO's CONFIRM: a new PLAN still goes through mcp__acp-cto__plan_submit and a result through mcp__acp-cto__result_submit, each with its normal gates. If carrying out the resolution fails or is refused, do not acknowledge it: report the refusal or failure for that run with mcp__acp-cto__escalation_open instead.",
-  "A HANDOFF_PACKAGE is accepted with mcp__acp-cto__handoff_ack for its handoffId before it is acknowledged.",
+  "Act on each message as its kind requires, using the acp-cto tools.",
+  "A RUN_DISPATCH for a run you own and have not yet submitted a PLAN for means: read mcp__acp-cto__contract_get for that run; write a PLAN that satisfies its contract, following the bootstrapPlanGuide it returns when there is one; submit the PLAN with mcp__acp-cto__plan_submit; use the same key for an identical retry. For MCP_REPLAY_UNVERIFIABLE or MCP_MUTATION_OUTCOME_UNKNOWN, recover a completed effect from durable state only when the durable effect matches THIS request (for PLAN, read contract_get and its tasks; the stored PLAN digest equals the digest of the PLAN this request would submit, and the tasks match this request); a mismatching or unprovable durable effect is not completion and is not proof of non-execution; allow a new request only with proof of non-execution; keep an uncertain outcome refused, with no automatic new key; an unclear refusal never authorizes resubmitting under a new key. Elapsed time, a missing response or an ordinary thrown error is not proof of non-execution. Only after proving non-execution, correct a refused PLAN from its evidence and submit the new request with a new key, at most 4 plan_submit calls for that run in this turn.",
+  "For a run whose contract_get returned a bootstrapPlanGuide, once its PLAN is accepted and the run is ACTIVE, unless that PLAN's result was already submitted: submit the result of its current PLAN with mcp__acp-cto__result_submit, its resultSummary and recommendation taken from that PLAN and a new idempotencyKey; result_submit runs the blind review itself and answers when it is done. Do not provision a worker or submit a task receipt for that run: its task is settled by the control plane at CEO CONFIRM.",
+  "A REVISION_REQUEST for a run whose contract_get returned a bootstrapPlanGuide carries why its PLAN was sent back (the CEO's rationale, or the blind review's findings): for that run, read mcp__acp-cto__contract_get for that run; write a PLAN that satisfies its contract, following the bootstrapPlanGuide it returns when there is one; submit the PLAN with mcp__acp-cto__plan_submit; use the same key for an identical retry. For MCP_REPLAY_UNVERIFIABLE or MCP_MUTATION_OUTCOME_UNKNOWN, recover a completed effect from durable state only when the durable effect matches THIS request (for PLAN, read contract_get and its tasks; the stored PLAN digest equals the digest of the PLAN this request would submit, and the tasks match this request); a mismatching or unprovable durable effect is not completion and is not proof of non-execution; allow a new request only with proof of non-execution; keep an uncertain outcome refused, with no automatic new key; an unclear refusal never authorizes resubmitting under a new key. Elapsed time, a missing response or an ordinary thrown error is not proof of non-execution. Only after proving non-execution, correct a refused PLAN from its evidence and submit the new request with a new key, at most 4 plan_submit calls for that run in this turn, writing the new PLAN so that it addresses that reason. If the run is ACTIVE, submit the new PLAN's result first, as above; a run the CEO sent back is ACTIVE again with its next RUN_DISPATCH.",
+  "An ESCALATION_REPLY is the CEO's resolution of the escalation it names (its escalationId) for a run you are the current owner of: act on it only when it is addressed to you as that run's current owner and names that run's escalation, and then only for that run. Carry out its resolution, for example by planning that run again or submitting its result again as the lines above direct. The resolution never bypasses T3, the blind review or the CEO's CONFIRM: a new PLAN still goes through mcp__acp-cto__plan_submit and a result through mcp__acp-cto__result_submit, each with its normal gates. If carrying out the resolution fails or is refused, report the refusal or failure for that run with mcp__acp-cto__escalation_open.",
+  "A HANDOFF_PACKAGE is accepted with mcp__acp-cto__handoff_ack for its handoffId.",
   "When nothing addressed to you remains, reply with a one-line summary of what you did.",
 ];
 
@@ -1569,7 +1566,7 @@ describe("R1-01, CEO 07b5b0df — re-entry takes every task by its execution's s
       }
       await f.awaitFinishedTurns(sessionId, turns + 1);
       await idle(f, sessionId);
-      expect(toolsOf(owner.calls.slice(3)).map(([tool]) => tool)).toEqual(tools);
+      expect(toolsOf(owner.calls.slice(2)).map(([tool]) => tool)).toEqual(tools);
       // The behaviour rests on the prompt's own words: each clause it follows is there, word for word.
       const directive = owner.prompts.at(-1)!.split("\n").find((line) => line.startsWith(STANDARD_DIRECTIVE)) ?? "";
       for (const clause of clauses) expect(directive).toContain(clause);
@@ -1598,7 +1595,7 @@ describe("R1-01, CEO 07b5b0df — re-entry takes every task by its execution's s
       await f.awaitFinishedTurns(sessionId, turns + 1);
       await idle(f, sessionId);
       // The double launches no worker process, so the first execution ends FAILED, and is escalated.
-      expect(toolsOf(owner.calls.slice(3)).map(([tool]) => tool)).toEqual(tools);
+      expect(toolsOf(owner.calls.slice(2)).map(([tool]) => tool)).toEqual(tools);
       const directive = owner.prompts.at(-1)!.split("\n").find((line) => line.startsWith(STANDARD_DIRECTIVE)) ?? "";
       for (const clause of [CLAUSE.everyTask, CLAUSE.firstExecution, worker ? CLAUSE.reuseWorker : CLAUSE.provision, CLAUSE.claim, CLAUSE.run, CLAUSE.readReturned]) {
         expect(directive).toContain(clause);
@@ -1619,11 +1616,10 @@ describe("R2-01, CEO 07b5b0df — bootstrap and CONTRACT_CHANGE keep c65e73b2 di
         f, "cc-regress", { onDispatch: "follow-prompt", onContinuation: "ignore" }, WORK_BRANCH, RunKind.CONTRACT_CHANGE,
       );
       expect(cp.runs.require(runId).kind).toBe(RunKind.CONTRACT_CHANGE);
-      // What c65e73b2's prompt says, and nothing more: plan, acknowledge. No record read, no worker.
+      // What c65e73b2's prompt says, and nothing more: plan. No record read, no worker.
       expect(owner.calls.filter((call) => call.runId === runId).map((call) => [call.tool, call.ok])).toEqual([
         ["contract_get", true],
         ["plan_submit", true],
-        ["run_ack", true],
       ]);
       // The CONTRACT_CHANGE run's RUN_DISPATCH turn: c65e73b2's prompt, byte for byte.
       expect((await f.cto(sessionId, "contract_get", { runId }))["value"]).not.toHaveProperty("bootstrapPlanDigest");

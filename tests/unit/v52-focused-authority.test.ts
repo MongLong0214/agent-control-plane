@@ -201,17 +201,18 @@ it('FV52-03: the holder receives its bootstrap handoff in band, past TTL, with o
     expect(h.cp.outbox.get(queued.value.messageId)).toMatchObject({status:'PENDING',attempts:0});
     const listed = await callCtoTool(h,{sessionId:session.sessionId,incarnation:session.incarnation},'role_dispatch_pending');
     expect(listed).toMatchObject({ok:true,value:{messages:[expect.objectContaining({messageId:queued.value.messageId,kind:'HANDOFF_PACKAGE'})]}});
-    expect(await callCtoTool(h,{sessionId:session.sessionId,incarnation:session.incarnation},'role_dispatch_ack',{messageId:queued.value.messageId})).toMatchObject({ok:false,reasonCode:'HANDOFF_ACK_REQUIRED'});
+    expect(h.cp.outbox.acknowledge(queued.value.messageId,session.sessionId,binding.bindingGeneration,session.incarnation)).toMatchObject({allowed:false,reasonCode:'HANDOFF_ACK_REQUIRED'});
     expect(h.cp.outbox.get(queued.value.messageId)?.status).toBe('PENDING');
     expect(await callCtoTool(h,{sessionId:other.session.sessionId,incarnation:other.session.incarnation},'role_dispatch_pending')).toMatchObject({ok:true,value:{messages:[]}});
     expect(await callCtoTool(h,{sessionId:session.sessionId,incarnation:'stale'},'role_dispatch_pending')).toMatchObject({ok:false});
-    expect(h.cp.outbox.acknowledgeInBand(queued.value.messageId,other.session.sessionId,other.session.incarnation).allowed).toBe(false);
-    expect(h.cp.outbox.acknowledgeInBand(queued.value.messageId,session.sessionId,'stale').allowed).toBe(false);
+    expect(h.cp.outbox.takeInBandFor(other.session.sessionId,other.session.incarnation)).toEqual([]);
+    expect(h.cp.outbox.takeInBandFor(session.sessionId,'stale')).toEqual([]);
+    expect(h.cp.outbox.get(queued.value.messageId)?.status).toBe('PENDING');
     expect(h.cp.db.all('SELECT * FROM outbox_sent_destinations WHERE message_id = ?',[queued.value.messageId])).toEqual([]);
     // A revoked holder keeps its authenticated identity but can no longer read or settle the row.
     expect(h.cp.bindings.revoke(binding.roleKey,'fixture revoke').allowed).toBe(true);
     expect(await callCtoTool(h,{sessionId:session.sessionId,incarnation:session.incarnation},'role_dispatch_pending')).toMatchObject({ok:true,value:{messages:[]}});
-    expect(h.cp.outbox.acknowledgeInBand(queued.value.messageId,session.sessionId,session.incarnation).allowed).toBe(false);
+    expect(h.cp.outbox.takeInBandFor(session.sessionId,session.incarnation)).toEqual([]);
   } finally {h.cp.close();}
 });
 
@@ -269,7 +270,7 @@ it('FV52-03: a switchover recipient holding another project keeps its existing B
       targetSessionId:incoming.session.sessionId,kind:MessageKind.HANDOFF_PACKAGE,payload:{handoffId:'switch'}});
     if (!queued.allowed) throw new Error(queued.message);
     expect(h.cp.outbox.pendingInBandFor(incoming.session.sessionId,incoming.session.incarnation)).toEqual([]);
-    expect(h.cp.outbox.acknowledgeInBand(queued.value.messageId,incoming.session.sessionId,incoming.session.incarnation).allowed).toBe(false);
+    expect(h.cp.outbox.takeInBandFor(incoming.session.sessionId,incoming.session.incarnation)).toEqual([]);
     expect(wake).not.toHaveBeenCalled();
     await h.buzzAdapter.deliverPending();
     expect(send).toHaveBeenCalledOnce();

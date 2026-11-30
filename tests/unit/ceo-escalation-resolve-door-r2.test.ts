@@ -410,17 +410,14 @@ describe("ESC-03: the official restart renewal carries a held reply once", () =>
 
       expect(f.claude.credentials.get(ownerSessionId)!.sessionSecret).not.toBe(generationOne.sessionSecret);
       const asGenerationOne = { token: BOOTSTRAP_FIXTURE_TOKEN, sessionId: ownerSessionId, sessionSecret: generationOne.sessionSecret };
-      for (const tool of ["role_dispatch_pending", "run_ack"]) {
-        const refused = await callMcpToolOverSocket(f.ctoSocket, asGenerationOne, tool, { idempotencyKey: `r2-g1-${tool}`, runId, messageId: reply.messageId });
-        expect(refused, tool).toMatchObject({ ok: false, reasonCode: ReasonCode.SESSION_SECRET_INVALID });
-      }
+      const refused = await callMcpToolOverSocket(f.ctoSocket, asGenerationOne, "role_dispatch_pending", {});
+      expect(refused).toMatchObject({ ok: false, reasonCode: ReasonCode.SESSION_SECRET_INVALID });
       expect(f.harness.cp.outbox.get(reply.messageId)!.status).toBe("PENDING");
 
-      // Generation 2 is handed it exactly once, and settles it once.
+      // Generation 2 is handed it exactly once, and that read settles it.
       const pending = await f.cto(ownerSessionId, "role_dispatch_pending", {});
       const listed = (pending["value"] as { messages: Array<{ messageId: string }> }).messages.filter((m) => m.messageId === reply.messageId);
       expect(listed).toHaveLength(1);
-      expect(await f.cto(ownerSessionId, "run_ack", { runId, messageId: reply.messageId })).toMatchObject({ ok: true });
       expect(f.harness.cp.outbox.get(reply.messageId)!.status).toBe("ACKED");
       const after = await f.cto(ownerSessionId, "role_dispatch_pending", {});
       expect((after["value"] as { messages: Array<{ messageId: string }> }).messages.map((m) => m.messageId)).not.toContain(reply.messageId);

@@ -183,7 +183,8 @@ describe("F1 a PASS carrying a BLOCKER finding goes back to the owning CTO as a 
       const first = await f.submit("submit-blocker");
       const [message] = await f.delivered();
       expect(message).toBeDefined();
-      expect(await f.cto("role_dispatch_ack", { messageId: message!.messageId })).toMatchObject({ ok: true });
+      // The read settled it.
+      expect(f.h.cp.outbox.get(message!.messageId)?.status).toBe("ACKED");
       expect(await f.submit("submit-blocker")).toEqual(first);
       expect(f.revisionRows()).toHaveLength(1);
       expect(await f.delivered()).toEqual([]);
@@ -269,7 +270,8 @@ describe("F1 an unjudged-review notice changes nothing product-side and its reco
       expect({ ...afterSubmit, run: { ...afterSubmit.run, current_candidate_digest: null } })
         .toEqual({ ...before, run: { ...before.run, current_candidate_digest: null } });
       expect(afterSubmit.run).toMatchObject({ state: "ACTIVE", revision_count: 0 });
-      expect(await f.cto("role_dispatch_ack", { messageId: notice!.messageId })).toMatchObject({ ok: true });
+      // The read settled it, and settling a notice moves nothing a revision would.
+      expect(f.h.cp.outbox.get(notice!.messageId)?.status).toBe("ACKED");
       expect(f.productState()).toEqual(afterSubmit);
       expect(await f.delivered()).toEqual([]);
     } finally { await f.close(); }
