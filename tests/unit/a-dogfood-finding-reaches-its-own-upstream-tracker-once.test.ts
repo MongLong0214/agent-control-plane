@@ -170,8 +170,10 @@ const CROSS_METHOD_FINDING = {
   severity: "MAJOR",
   repository: "github:acme/fixture",
   path: null,
+  line: null,
   summary: "The method asks for a review record CommitLore rejects",
   detail: "The method asks for a Ruled-out line without an alternative, which the CommitLore verifier refuses.",
+  evidence: "the frontier-simplify method",
 };
 const CROSS_SIDE = { signature: "capture.rejects-review-record", expected: "CommitLore accepts the record the method asks for.", productRevision: "1.7.5" };
 
@@ -231,8 +233,10 @@ describe("a dogfood finding reaches its own upstream tracker once, and is read b
         severity: "MINOR",
         repository: "github:acme/fixture",
         path: null,
+        line: null,
         summary: "State when a review round may stop",
         detail: "Reviewers repeat rounds on a change with no new finding because the method names no stop rule.",
+        evidence: "the frontier-simplify method",
       }],
     });
     const [record] = store.list().records;
@@ -335,8 +339,10 @@ describe("a dogfood finding reaches its own upstream tracker once, and is read b
         severity: "MAJOR",
         repository: "github:acme/fixture",
         path: null,
+        line: null,
         summary: "The method asks for a review record CommitLore rejects",
         detail: "The method asks for a Ruled-out line without an alternative, which the CommitLore verifier refuses.",
+        evidence: "the frontier-simplify method",
       }],
     });
     const review = harness.cp.artifacts.latestForSnapshot(reviewed.runId, "BLIND_REVIEW", reviewed.candidateSnapshotDigest)!;
@@ -499,7 +505,8 @@ describe("a dogfood finding reaches its own upstream tracker once, and is read b
   it("two method findings with one summary and different details are two records, and the second detail reaches the tracker", async () => {
     const { harness, tracker, store, reporter } = setup();
     const method = (detail: string) => ({
-      category: "method", severity: "MINOR", repository: "github:acme/fixture", path: null, summary: "State when a review round may stop", detail,
+      category: "method", severity: "MINOR", repository: "github:acme/fixture", path: null, line: null, summary: "State when a review round may stop", detail,
+      evidence: "the frontier-simplify method",
     });
     await driveToReviewedCandidate(harness, {
       reviewerFindings: [

@@ -135,8 +135,8 @@ async function fixture(kind: "private" | "plain") {
     close: async () => { for (const c of closers.reverse()) await c.close(); h.cp.close(); startToken.mockRestore(); } };
 }
 
-const blocker = (identity: string) => ({ category: "correctness", severity: "BLOCKER", repository: identity, path: "src/app.js",
-  summary: `blocks: ${MARKER}`, detail: `blocker detail ${MARKER}` });
+const blocker = (identity: string) => ({ category: "correctness", severity: "BLOCKER", repository: identity, path: "src/app.js", line: 1,
+  summary: `blocks: ${MARKER}`, detail: `blocker detail ${MARKER}`, evidence: "module.exports = () => 2;" });
 
 describe("F1 a PASS carrying a BLOCKER finding goes back to the owning CTO as a BLOCK does", () => {
   for (const kind of ["private", "plain"] as const) {

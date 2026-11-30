@@ -557,8 +557,10 @@ export const reviewerRevise = (coveredFiles: string[], summary: string): string 
         severity: "MAJOR",
         repository: "github:acme/fixture",
         path: "src/app.js",
+        line: 1,
         summary,
         detail: summary,
+        evidence: summary,
       },
     ],
   });

@@ -1063,7 +1063,7 @@ describe("#1223: a repository path is read per segment at every path-typed evide
       commitAll(harness.repoPath, "add a java file");
       harness.scripted.script({ match: /Candidate review/, text: JSON.stringify({ verdict: "PASS",
         coveredFiles: [`${identity}:${JAVA_PATH}`], omittedItems: [], findings: [{ category: "correctness", severity: "MINOR",
-          repository: identity, path: JAVA_PATH, summary: "fine", detail: "nothing to fix" }] }) });
+          repository: identity, path: JAVA_PATH, line: 1, summary: "fine", detail: "nothing to fix", evidence: "class ObjectArrayIterator {}" }] }) });
       const outcome = await harness.cp.pipeline.submitResult({ runId: run.runId, ownerSessionId: run.ownerSessionId!,
         ownerBindingGeneration: run.ownerBindingGeneration!, resultSummary: "java", recommendation: "merge" });
       expect(outcome, JSON.stringify(outcome)).toMatchObject({ allowed: true, value: { stage: "COMPLETED_REVIEW" } });

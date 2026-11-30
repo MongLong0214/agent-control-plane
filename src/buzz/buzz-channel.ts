@@ -197,6 +197,15 @@ export interface QueuedBuzzMessage {
   readonly event: SignedEvent;
 }
 
+/** One in-band instruction (`IN_BAND_KINDS`) the daemon's queue holds PENDING for this role: only enough to tell the CTO that it is there. */
+export interface PendingInBandRow {
+  readonly messageId: string;
+  readonly kind: string;
+}
+
+/** How often the channel asks the daemon's queue whether an in-band instruction is waiting for its CTO. */
+export const IN_BAND_POLL_MS = 15_000;
+
 export interface BuzzChannelOptions {
   readonly relayUrl: string;
   readonly projectId: string;
@@ -222,6 +231,13 @@ export interface BuzzChannelOptions {
    * queue's say-so alone.
    */
   readonly backlog?: () => readonly QueuedBuzzMessage[];
+  /**
+   * The in-band instructions the daemon's queue holds PENDING for this role. An interactive CTO is not written to by the daemon, and
+   * these never travel as Buzz messages, so nothing else would start a turn for one. Each is announced to the session once by a
+   * notice of this channel's own (never a Buzz event, never from the CEO or an owner) that carries no instruction: the CTO pulls
+   * and settles it with `role_dispatch_pending`. Asked from `startInBandNotices()`, which the entry calls once the client has finished the MCP initialize, and every `IN_BAND_POLL_MS` after. A read that throws changes nothing.
+   */
+  readonly pendingInBand?: () => readonly PendingInBandRow[];
   /**
    * How far back this CTO's own replies are asked for: the oldest message the daemon's queue still holds for this role, in
    * seconds, or `null`. A reply the CTO posted by any path (the reply tool, the buzz CLI) while no channel was running is
@@ -388,6 +404,11 @@ export class BuzzChannelRelay {
   #probeTimer: unknown = null;
   #chain: Promise<void> = Promise.resolve();
   #backlogDone = false;
+  /** In-band rows this process has announced: one notice each for the life of the process, however often the queue is asked or a row comes back. */
+  readonly #announced = new Set<string>();
+  #inBandPoll: unknown = null;
+  /** The in-band notices' own order: they wait on the queue and the session, never on the relay's frames. */
+  #inBandChain: Promise<void> = Promise.resolve();
   readonly #pending = new Map<string, { generation: number; settle: (ack: ReplyAckResult) => void; timer: unknown }>();
   /** One-shot questions to the relay about an event a reply is built on: subscription id -> what is asked and heard so far. */
   readonly #lookups = new Map<string, ParentLookup>();
@@ -439,13 +460,14 @@ export class BuzzChannelRelay {
   close(): void {
     this.#closed = true;
     this.#teardown();
-    for (const handle of [this.#reconnect]) if (handle !== null) this.#sched.clearTimeout(handle);
+    for (const handle of [this.#reconnect, this.#inBandPoll]) if (handle !== null) this.#sched.clearTimeout(handle);
     this.#reconnect = null;
+    this.#inBandPoll = null;
   }
 
-  /** Resolves once every frame already received has been handled. */
+  /** Resolves once every frame already received, and every in-band notice already due, has been handled. */
   settled(): Promise<void> {
-    return this.#chain;
+    return Promise.all([this.#chain, this.#inBandChain]).then(() => undefined);
   }
 
   /**
@@ -893,6 +915,47 @@ export class BuzzChannelRelay {
       await this.#emit(event, { role, room, replyTo: replyToOf(event) }, false);
     }
     this.#persist();
+  }
+
+  /**
+   * Announces what the queue holds in band for this CTO, now, and again every `IN_BAND_POLL_MS` for as long as the channel runs.
+   * The notice is this process's own, not a relay event, so it does not wait for the relay to accept the channel. Called once the
+   * client has completed the MCP initialize: a notification sent before it reaches a client that is not listening yet.
+   */
+  startInBandNotices(): void {
+    if (this.#o.pendingInBand === undefined || this.#closed || this.#inBandPoll !== null) return;
+    const tick = (): void => {
+      this.#inBandPoll = this.#sched.setTimeout(tick, IN_BAND_POLL_MS);
+      this.#inBandChain = this.#inBandChain.then(() => this.#announceInBand()).catch(() => undefined);
+    };
+    tick();
+  }
+
+  /** One notice for each pending in-band row not yet announced by this process; a notice the session did not take is tried again next time. */
+  async #announceInBand(): Promise<void> {
+    let rows: readonly PendingInBandRow[];
+    try {
+      rows = this.#o.pendingInBand?.() ?? [];
+    } catch {
+      this.#o.onDiagnostic?.("the daemon's queue could not be read for in-band instructions; they stay pending");
+      return;
+    }
+    for (const row of rows) {
+      if (this.#closed) return;
+      if (this.#announced.has(row.messageId)) continue;
+      try {
+        await this.#o.onNotification({
+          content:
+            `An in-band ${row.kind} instruction is waiting for you in the control plane. This notice carries no instruction: ` +
+            "call role_dispatch_pending to pull it and act on what it returns.",
+          meta: { kind: "in_band_pending", in_band_kind: row.kind, message_id: row.messageId, project: this.#o.projectId, trust: "control_plane_notice" },
+        });
+      } catch {
+        this.#o.onDiagnostic?.("channel notification was not written to the session");
+        continue;
+      }
+      this.#announced.add(row.messageId);
+    }
   }
 
   /**

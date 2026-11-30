@@ -91,7 +91,9 @@ const verdict = (
       category: "correctness",
       repository: "github:acme/fixture",
       path: "src/app.js",
+      line: 1,
       detail: finding.summary,
+      evidence: "module.exports = () => 2;",
       ...finding,
     })),
   });
@@ -347,8 +349,8 @@ describe("#1189 §3: a new reviewer judges only the candidate", () => {
 });
 
 describe("#1271: a method finding judges the review method, never the candidate", () => {
-  const method = { category: "method", severity: "BLOCKER", repository: "github:acme/fixture", path: null,
-    summary: "The method names no rule for when a review round may stop", detail: "Nothing in the method ends a round." };
+  const method = { category: "method", severity: "BLOCKER", repository: "github:acme/fixture", path: null, line: null,
+    summary: "The method names no rule for when a review round may stop", detail: "Nothing in the method ends a round.", evidence: "the frontier-simplify method" };
   const answer = (value: "REVISE" | "BLOCK", covered: string[], findings: Array<Record<string, unknown>>): string =>
     JSON.stringify({ verdict: value, coveredFiles: covered, omittedItems: [], findings });
   const dogfoodRows = (harness: Harness) => harness.cp.audit.byKind("UPSTREAM_DOGFOOD_FINDING");

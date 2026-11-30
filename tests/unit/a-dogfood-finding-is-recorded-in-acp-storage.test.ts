@@ -99,8 +99,10 @@ describe("a dogfood finding is recorded in ACP storage by its production produce
         severity: "MINOR",
         repository: "github:acme/fixture",
         path: null,
+        line: null,
         summary: "The method names no rule for when a review round may stop",
         detail: "Three rounds re-raised findings already answered because nothing in the method ends a round.",
+        evidence: "the frontier-simplify method",
       }],
     });
     const review = harness.cp.artifacts.latestForSnapshot(reviewed.runId, "BLIND_REVIEW", reviewed.candidateSnapshotDigest)!;
@@ -134,8 +136,10 @@ describe("a dogfood finding is recorded in ACP storage by its production produce
         severity: "BLOCKER",
         repository: "github:acme/fixture",
         path: null,
+        line: null,
         summary: "The method names no rule for when a review round may stop",
         detail: "Nothing in the method ends a round, so a reviewer can hold any candidate indefinitely.",
+        evidence: "the frontier-simplify method",
       }],
     });
     await expect(approveReviewedCandidateForFinalization(harness, reviewed, { bypassCeoConfirmation: true })).resolves.toBeUndefined();
