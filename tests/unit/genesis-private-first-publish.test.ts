@@ -1,25 +1,32 @@
-import { readdirSync, readFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { executablePlanOf } from "../../src/bootstrap/bootstrap-plan.ts";
-import { createGitHubApiWritePort, type ObservedRepository } from "../../src/bootstrap/github-write-port.ts";
+import { createGitHubApiWritePort, type ObservedRepository, type RepositoryByIdPort } from "../../src/bootstrap/github-write-port.ts";
+import { readProcessStartToken } from "../../src/core/process-argv.ts";
+import { Role, RunKind, SessionLifecycle } from "../../src/domain/types.ts";
 import { git } from "../../src/git/git.ts";
 import type { GitHubClient } from "../../src/github/github-kernel.ts";
+import type { HostProjectProvisioner } from "../../src/runtime/host-project-provisioner.ts";
+import { reviewBootstrapPlan } from "../helpers/bootstrap-plan.ts";
 import type { FakeRepository, Target } from "../helpers/fake-github-write-port.ts";
 import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
 import { GenesisGitHub, genesisPlanFixture } from "../helpers/genesis-github.ts";
+import { dispatchBootstrapRun, makeHarness } from "../helpers/harness.ts";
 import { produceRepoFactoryResult } from "../helpers/repo-factory-produce.ts";
 
 afterAll(cleanupTempDirs);
 
 /**
- * A public genesis creates its repository private with GitHub's initialization and confirms from the
- * readback that it is the node the create named, on `main`, at a parentless head. Then, by that node id
- * only, two separate requests in order: the create marker cleared from the description and read back empty
- * by the id, then the visibility made public and read back by the id. The production port addresses no
- * repository by id (no such GitHub.com write is proven), so production stops PUBLISH_UNBOUND before either,
- * the repository private. Any mismatch keeps it private; a write whose answer is lost is recovered by
- * reading the same id back, and is never sent again.
+ * A public genesis creates its repository private with GitHub's initialization and confirms from the readback
+ * that it is the node the create named, on `main`, at a parentless head. Then, by that repository's ids only
+ * (`repositories/{numericId}` on GitHub), two separate requests in order: the create marker cleared from the
+ * description and read back empty, then the visibility made public and read back — every readback by id showing
+ * both ids, `main` as the default branch and `main` at the verified root. Any mismatch keeps it unpublished; a
+ * write whose answer is lost is recovered by reading the same id back, and is never sent again. A port with no
+ * writes by id stops PUBLISH_UNBOUND before the create. The ID-bound cases run on the double: they verify the
+ * later steps there, not on GitHub.
  */
 function genesis(configure: (port: GenesisGitHub) => void = () => {}) {
   const f = genesisPlanFixture();
@@ -43,14 +50,20 @@ function genesis(configure: (port: GenesisGitHub) => void = () => {}) {
   return { port, input, workDir };
 }
 
-/** The production port's shape: nothing addresses a repository by its id. */
+/** A port with no writes by id. */
 const unbound = (port: GenesisGitHub): void => {
   port.repositoryById = undefined;
 };
 
 type Ledger = {
   receipts: Array<{ operationId: string; observed: Record<string, unknown> }>;
-  pending: Array<{ operationId: string; respondedNodeId: string | null; descriptionClearRequested?: { nodeId: string }; publishRequested?: { nodeId: string } }>;
+  pending: Array<{
+    operationId: string;
+    respondedNodeId: string | null;
+    respondedRepositoryId?: number;
+    descriptionClearRequested?: { nodeId: string };
+    publishRequested?: { nodeId: string };
+  }>;
 };
 
 const ledgerOf = (workDir: string): Ledger => {
@@ -64,6 +77,15 @@ const createIntent = (workDir: string) => ledgerOf(workDir).pending.find((p) => 
 const rootCommit = async (repo: FakeRepository): Promise<string> =>
   (await git(repo.bare, ["rev-list", "--max-parents=0", "refs/heads/main"])).stdout.trim();
 
+/** Someone else's commit on `main`, on top of its head; returns it. */
+const commitOnMain = async (repo: FakeRepository): Promise<string> => {
+  const head = (await git(repo.bare, ["rev-parse", "refs/heads/main"])).stdout.trim();
+  const tree = (await git(repo.bare, ["rev-parse", `${head}^{tree}`])).stdout.trim();
+  const child = (await git(repo.bare, ["-c", "user.name=Someone", "-c", "user.email=someone@local", "commit-tree", tree, "-p", head, "-m", "a commit on main"])).stdout.trim();
+  await git(repo.bare, ["update-ref", "refs/heads/main", child, head]);
+  return child;
+};
+
 /** acme/fixture re-pointed: the repository this operation created is renamed away, and another takes the name. */
 const repoint = async (port: GenesisGitHub): Promise<{ ours: FakeRepository; other: FakeRepository }> => {
   const ours = port.repository("acme", "fixture")!;
@@ -74,12 +96,19 @@ const repoint = async (port: GenesisGitHub): Promise<{ ours: FakeRepository; oth
 };
 
 const protects = (port: GenesisGitHub): string[] => port.trace.filter((entry) => entry.startsWith("protect:"));
+const ledgerFiles = (workDir: string): string[] => (existsSync(join(workDir, "github-ledger")) ? readdirSync(join(workDir, "github-ledger")) : []);
+
+/** Reads by id fail after the create: the run stops with the create's answer in the ledger. */
+const unreadableById = (port: GenesisGitHub): void => {
+  const byId = port.repositoryById!;
+  port.repositoryById = { ...byId, observe: async () => { throw new Error("HTTP 502 on the read by id"); } };
+};
 
 describe("public genesis: a mismatch on GitHub's initialization keeps the repository private", () => {
   it.each([
     ["a non-main initial branch", (port: GenesisGitHub) => { port.autoInitBranch = "master"; }, "INITIALIZED_BRANCH_MISMATCH"],
     ["an initial main head with a parent", (port: GenesisGitHub) => { port.autoInitParent = true; }, "INITIALIZED_HEAD_HAS_PARENT"],
-  ] as const)("%s: created private, never cleared or published even by an ID-bound port, the run stops with the repository's evidence", async (_case, configure, refusal) => {
+  ] as const)("%s: created private, never cleared or published, the run stops with the repository's evidence", async (_case, configure, refusal) => {
     const { port, input } = genesis(configure);
     for (const drive of [1, 2]) {
       const decision = await produceRepoFactoryResult(input);
@@ -97,64 +126,105 @@ describe("public genesis: a mismatch on GitHub's initialization keeps the reposi
     expect(port.trace.filter((entry) => entry.startsWith("create:"))).toEqual(["create:private"]);
     expect(protects(port)).toEqual([]);
   });
+
+  it("main moved to a child commit between the head's read and its fetch: refused, never reset back to the old root, never published", async () => {
+    let moved: string | null = null;
+    const { port, input } = genesis((p) => {
+      const fetch = p.fetchBranch.bind(p);
+      p.fetchBranch = async (at, branch, checkout) => {
+        if (branch === "main" && moved === null) moved = await commitOnMain(p.repository("acme", "fixture")!);
+        await fetch(at, branch, checkout);
+      };
+    });
+    const decision = await produceRepoFactoryResult(input);
+    expect(decision.allowed).toBe(false);
+    if (decision.allowed) return;
+    const repo = port.repository("acme", "fixture")!;
+    expect(decision.evidence["refusal"]).toBe("RESUMED_RESOURCE_DRIFTED");
+    expect(decision.evidence["readHead"]).toBe(await rootCommit(repo));
+    expect(decision.evidence["fetchedHead"]).toBe(moved);
+    expect([port.clears, port.publishes]).toEqual([0, 0]);
+    expect(repo.visibility).toBe("private");
+  });
 });
 
-describe("public genesis on the production port: verified private, then PUBLISH_UNBOUND before any write", () => {
-  it("the production GitHub port addresses no repository by id, and has no visibility or description write", () => {
-    const client: GitHubClient = { request: async () => { throw new Error("no request is expected"); } };
-    const port = createGitHubApiWritePort({ client });
-    expect(port.repositoryById).toBeUndefined();
-    expect(Object.keys(port).filter((key) => /publish|visibility|description|byid/i.test(key))).toEqual([]);
+describe("the production port addresses a repository by its numeric id", () => {
+  it("reads, clears and publishes at repositories/{numericId} only: never repos/{owner}/{name}, one field per write", async () => {
+    const calls: Array<{ method: string; path: string; body?: unknown }> = [];
+    let description: string | null = "repo-factory:marker";
+    let visibility = "private";
+    const client: GitHubClient = {
+      async request<T>(method: "GET" | "POST" | "PATCH" | "PUT" | "DELETE", path: string, body?: unknown): Promise<T> {
+        calls.push(body === undefined ? { method, path } : { method, path, body });
+        if (path === "repositories/1477175767/branches/main") return { name: "main", commit: { sha: "a".repeat(40) } } as T;
+        if (path !== "repositories/1477175767") throw new Error(`unexpected ${method} ${path}`);
+        if (method === "PATCH") {
+          const patch = body as { description?: string; visibility?: string };
+          if (patch.description !== undefined) description = patch.description === "" ? null : patch.description;
+          if (patch.visibility !== undefined) visibility = patch.visibility;
+        }
+        return { id: 1477175767, node_id: "R_kgDOWAvp1w", full_name: "acme/fixture", visibility, description, default_branch: "main" } as T;
+      },
+    };
+    const byId = createGitHubApiWritePort({ client }).repositoryById!;
+    const repository = { nodeId: "R_kgDOWAvp1w", id: 1477175767 };
+    expect(await byId.observe(repository)).toMatchObject({ id: 1477175767, nodeId: "R_kgDOWAvp1w", visibility: "private", description: "repo-factory:marker" });
+    expect(await byId.observeBranch(repository, "main")).toEqual({ name: "main", headSha: "a".repeat(40) });
+    expect(await byId.clearDescription(repository)).toMatchObject({ id: 1477175767, description: null, visibility: "private" });
+    expect(await byId.publish(repository)).toMatchObject({ id: 1477175767, nodeId: "R_kgDOWAvp1w", visibility: "public" });
+    expect(calls).toEqual([
+      { method: "GET", path: "repositories/1477175767" },
+      { method: "GET", path: "repositories/1477175767/branches/main" },
+      { method: "PATCH", path: "repositories/1477175767", body: { description: "" } },
+      { method: "PATCH", path: "repositories/1477175767", body: { visibility: "public" } },
+    ]);
+    expect(calls.some((call) => call.path.startsWith("repos/"))).toBe(false);
   });
 
-  it("creates private, confirms node, main and its parentless head, clears and publishes nothing, and stops private with that evidence on every drive", async () => {
+  it("refuses to address a repository with no numeric id rather than fall back to its name", async () => {
+    const calls: string[] = [];
+    const client: GitHubClient = { request: async (method, path) => { calls.push(`${method} ${path}`); throw new Error("no request is expected"); } };
+    const byId = createGitHubApiWritePort({ client }).repositoryById!;
+    await expect(byId.publish({ nodeId: "R_kgDOWAvp1w", id: Number.NaN })).rejects.toThrow("numeric repository id");
+    expect(calls).toEqual([]);
+  });
+
+  it("the create's answer carries the numeric id, and a public genesis records it with the node id", async () => {
+    const { port, input, workDir } = genesis(unreadableById);
+    expect((await produceRepoFactoryResult(input)).allowed).toBe(false);
+    const repo = port.repository("acme", "fixture")!;
+    expect(createIntent(workDir)).toMatchObject({ respondedNodeId: repo.nodeId, respondedRepositoryId: port.numericId(repo) });
+  });
+});
+
+describe("public genesis on a port with no writes by id: PUBLISH_UNBOUND before the create", () => {
+  it("0 GitHub writes and reads, no ledger, on every drive", async () => {
     const { port, input, workDir } = genesis(unbound);
     for (const drive of [1, 2]) {
       const decision = await produceRepoFactoryResult(input);
       expect(decision.allowed, `drive ${drive}`).toBe(false);
       if (decision.allowed) return;
-      const repo = port.repository("acme", "fixture")!;
-      const head = await rootCommit(repo);
       expect(decision.evidence["refusal"], `drive ${drive}`).toBe("PUBLISH_UNBOUND");
-      expect(decision.evidence["stoppedBefore"]).toBe("clear-description");
-      expect(decision.evidence["failedOperationId"]).toBe("create-repository");
+      expect(decision.evidence["stoppedBefore"]).toBe("create-repository");
+      expect(decision.evidence["visibility"]).toBe("public");
       expect(decision.evidence["resumable"]).toBe(false);
-      expect(decision.evidence["repository"]).toEqual({ nodeId: repo.nodeId, fullName: "acme/fixture", visibility: "private" });
-      expect(decision.evidence["defaultBranch"]).toBe("main");
-      expect(decision.evidence["initializedHead"]).toBe(head);
-      expect([port.clears, port.publishes], `drive ${drive}`).toEqual([0, 0]);
-      expect([port.descriptionChanges, port.visibilityChanges]).toEqual([[], []]);
-      expect(repo.visibility).toBe("private");
-      // The create's marker stays where the create put it: clearing it would be a write by name.
-      expect(repo.description).toMatch(/^repo-factory:/);
-      expect(port.creates).toBe(1);
-      expect(port.writes.map((write) => `${write.method} ${write.target}`)).toEqual(["createRepository acme/fixture"]);
-      // The node id is in the ledger: the create's answer, recorded before anything after it.
-      expect(createIntent(workDir)?.respondedNodeId).toBe(repo.nodeId);
+      expect(port.writes, `drive ${drive}`).toEqual([]);
+      expect(port.creates).toBe(0);
+      expect(port.trace, `drive ${drive}`).toEqual([]);
+      expect(port.repository("acme", "fixture")).toBeUndefined();
     }
-    const node = port.repository("acme", "fixture")!.nodeId;
-    const head = await rootCommit(port.repository("acme", "fixture")!);
-    // Drive 1, then drive 2 adopting the create by the node id it was answered with: no write on drive 2.
-    expect(port.trace).toEqual([
-      "repository:absent",
-      "create:private",
-      `repository:${node}:private`,
-      `repository:${node}:private`,
-      `branch:main:${head}`,
-      `repository:${node}:private`,
-      `repository:${node}:private`,
-      `branch:main:${head}`,
-    ]);
+    expect(ledgerFiles(workDir)).toEqual([]);
   });
 });
 
-describe("public genesis with an ID-bound port: clear the description, read it back empty, then publish, read it back, then protect", () => {
-  it("sends the clear and the publish as two requests to the created node id, in that order, each read back by that id", async () => {
-    const atWrite: Array<{ write: string; respondedNodeId: string | null; description: string | null; visibility: string }> = [];
+describe("public genesis by id: clear the description, read it back empty, then publish, read it back, then protect (on the double)", () => {
+  it("sends the clear and the publish as two requests to the created ids, in that order, each read back by id at main's verified root", async () => {
+    const atWrite: Array<{ write: string; respondedNodeId: string | null; respondedRepositoryId?: number; description: string | null; visibility: string }> = [];
     const { port, input, workDir } = genesis((p) => {
       p.beforeIdWrite = async () => {
         const repo = p.created[0]!;
-        atWrite.push({ write: p.trace.at(-1)!, respondedNodeId: createIntent(workDir)?.respondedNodeId ?? null, description: repo.description, visibility: repo.visibility });
+        const intent = createIntent(workDir);
+        atWrite.push({ write: p.trace.at(-1)!, respondedNodeId: intent?.respondedNodeId ?? null, respondedRepositoryId: intent?.respondedRepositoryId, description: repo.description, visibility: repo.visibility });
       };
     });
     const decision = await produceRepoFactoryResult(input);
@@ -170,44 +240,99 @@ describe("public genesis with an ID-bound port: clear the description, read it b
       "create:private",
       `repository:${node}:private`, // the create's own reread
       `repository:${node}:private`, // the initialized readback: node id, default branch
-      `branch:main:${head}`, // its head, then fetched and proven parentless
-      `id-read:${node}:private:described`, // by the id: still private, the marker in its description
+      `branch:main:${head}`, // its head, then fetched — the fetched tip the same — and proven parentless
+      `id-read:${node}:private:described`, // by id: still private, the marker in its description
+      `id-branch:main:${head}`, // main still at the verified root
       `clear:${node}`,
-      `id-read:${node}:private:empty`, // the clear read back by the id: empty, still private
+      `id-read:${node}:private:empty`, // the clear read back by id: empty, still private
+      `id-branch:main:${head}`,
       `publish:${node}`,
-      `id-read:${node}:public:empty`, // the publish read back by the id
+      `id-read:${node}:public:empty`, // the publish read back by id
+      `id-branch:main:${head}`, // at the verified root: only now the receipt
       `repository:${node}:public`, // protect-main's confirmation of the same node
       "protect:main",
     ]);
-    // At the moment of each write: the node id already in the ledger; the clear while private and described,
-    // the publish only once the description was empty.
+    // At the moment of each write: both ids already in the ledger; the clear while private and described, the
+    // publish only once the description read empty.
+    const ids = { respondedNodeId: node, respondedRepositoryId: port.numericId(repo) };
     expect(atWrite).toEqual([
-      { write: `clear:${node}`, respondedNodeId: node, description: expect.stringMatching(/^repo-factory:/), visibility: "private" },
-      { write: `publish:${node}`, respondedNodeId: node, description: "", visibility: "private" },
+      { write: `clear:${node}`, ...ids, description: expect.stringMatching(/^repo-factory:/), visibility: "private" },
+      { write: `publish:${node}`, ...ids, description: null, visibility: "private" },
     ]);
     expect([port.clears, port.publishes]).toEqual([1, 1]);
     expect(port.descriptionChanges).toEqual([{ nodeId: node, description: "" }]);
     expect(port.visibilityChanges).toEqual([{ nodeId: node, visibility: "public" }]);
     expect(repo.visibility).toBe("public");
-    expect(repo.description).toBe("");
+    expect(repo.description).toBeNull();
     expect(port.merges).toBe(1);
     const receipt = ledgerOf(workDir).receipts.find((r) => r.operationId === "create-repository")!;
     expect(receipt.observed).toEqual({ nodeId: node, fullName: "acme/fixture", visibility: "public", defaultBranch: "main", initializedHead: head });
   });
+
+  it("an already-empty description is still cleared by its own request before the publish", async () => {
+    const { port, input } = genesis((p) => {
+      const byId = p.repositoryById!;
+      let emptied = false;
+      p.repositoryById = {
+        ...byId,
+        observe: async (repository) => {
+          if (!emptied) {
+            emptied = true;
+            p.created[0]!.description = null;
+          }
+          return byId.observe(repository);
+        },
+      };
+    });
+    const decision = await produceRepoFactoryResult(input);
+    expect(decision.allowed, decision.allowed ? "" : decision.message + JSON.stringify(decision.evidence)).toBe(true);
+    const node = port.repository("acme", "fixture")!.nodeId;
+    expect(port.trace.filter((entry) => /^(id-read|clear|publish):/.test(entry)).slice(0, 4)).toEqual([
+      `id-read:${node}:private:empty`,
+      `clear:${node}`,
+      `id-read:${node}:private:empty`,
+      `publish:${node}`,
+    ]);
+    expect([port.clears, port.publishes]).toEqual([1, 1]);
+  });
+
+  it.each([
+    ["its default branch changed", async (repo: FakeRepository) => { repo.defaultBranch = "trunk"; }, "observedDefaultBranch", "trunk"],
+    ["main moved to a child commit", async (repo: FakeRepository) => { await commitOnMain(repo); }, "observedHead", null],
+  ] as const)("during the description clear %s: the readback by id refuses, and nothing is published", async (_case, change, field, value) => {
+    let changed = false;
+    const { port, input } = genesis((p) => {
+      p.beforeIdWrite = async () => {
+        if (changed) return;
+        changed = true;
+        await change(p.created[0]!);
+      };
+    });
+    const decision = await produceRepoFactoryResult(input);
+    expect(decision.allowed).toBe(false);
+    if (decision.allowed) return;
+    const repo = port.created[0]!;
+    expect(decision.evidence["refusal"]).toBe("RESUMED_RESOURCE_DRIFTED");
+    expect(decision.evidence[field]).toBe(value ?? (await git(repo.bare, ["rev-parse", "refs/heads/main"])).stdout.trim());
+    expect(decision.evidence["initializedHead"]).toBe(await rootCommit(repo));
+    expect([port.clears, port.publishes]).toEqual([1, 0]);
+    expect(port.visibilityChanges).toEqual([]);
+    expect(repo.visibility).toBe("private");
+  });
 });
 
-describe("public genesis with an ID-bound port: the description clear", () => {
-  it("landed, answer lost: the readback by the id shows it empty, it is not sent again, and genesis continues", async () => {
+describe("public genesis by id: the description clear (on the double)", () => {
+  it("landed, answer lost: the readback by id shows it empty, it is not sent again, and genesis continues", async () => {
     const { port, input } = genesis((p) => { p.clearFault = "response"; });
     const decision = await produceRepoFactoryResult(input);
     expect(decision.allowed, decision.allowed ? "" : decision.message + JSON.stringify(decision.evidence)).toBe(true);
     expect(port.clearFault, "the injected failure fired").toBeNull();
     expect([port.clears, port.publishes]).toEqual([1, 1]);
-    expect(port.repository("acme", "fixture")!.description).toBe("");
+    expect(port.repository("acme", "fixture")!.description).toBeNull();
     expect(port.merges).toBe(1);
   });
 
-  it("landed, answer and readback lost: the next drive reads it empty by the id from the ledger's recorded clear and sends no second clear", async () => {
+  it("landed, answer and readback lost: the next drive reads it empty by id from the ledger's recorded clear and sends no second clear", async () => {
     const { port, input, workDir } = genesis((p) => { p.clearFault = "response-and-readback"; });
     const first = await produceRepoFactoryResult(input);
     expect(first.allowed).toBe(false);
@@ -223,7 +348,7 @@ describe("public genesis with an ID-bound port: the description clear", () => {
     expect(port.creates).toBe(1);
   });
 
-  it("unknown (the description still reads by the id): stops in doubt, recorded, no drive clears again and nothing is published", async () => {
+  it("unknown (the description still reads by id): stops in doubt, recorded, no drive clears again and nothing is published", async () => {
     const { port, input, workDir } = genesis((p) => { p.clearFault = "request"; });
     for (const drive of [1, 2]) {
       const decision = await produceRepoFactoryResult(input);
@@ -240,7 +365,7 @@ describe("public genesis with an ID-bound port: the description clear", () => {
     expect(protects(port)).toEqual([]);
   });
 
-  it("answered, and the readback by the id is not empty: nothing is published", async () => {
+  it("answered, and the readback by id is not empty: nothing is published", async () => {
     const { port, input } = genesis((p) => { p.clearFault = "ignored"; });
     const decision = await produceRepoFactoryResult(input);
     expect(decision.allowed).toBe(false);
@@ -253,8 +378,8 @@ describe("public genesis with an ID-bound port: the description clear", () => {
   });
 });
 
-describe("public genesis with an ID-bound port: a publish whose answer is lost", () => {
-  it("landed, answer lost: the readback by the id shows it public and genesis continues with one publish", async () => {
+describe("public genesis by id: a publish whose answer is lost (on the double)", () => {
+  it("landed, answer lost: the readback by id shows it public and genesis continues with one publish", async () => {
     const { port, input } = genesis((p) => { p.publishFault = "response"; });
     const decision = await produceRepoFactoryResult(input);
     expect(decision.allowed, decision.allowed ? "" : decision.message + JSON.stringify(decision.evidence)).toBe(true);
@@ -280,7 +405,7 @@ describe("public genesis with an ID-bound port: a publish whose answer is lost",
     expect(port.creates).toBe(1);
   });
 
-  it("unknown (the repository still reads private by the id): stops in doubt, recorded, and no drive sends the publish again", async () => {
+  it("unknown (the repository still reads private by id): stops in doubt, recorded, and no drive sends the publish again", async () => {
     const { port, input, workDir } = genesis((p) => { p.publishFault = "request"; });
     for (const drive of [1, 2]) {
       const decision = await produceRepoFactoryResult(input);
@@ -295,6 +420,28 @@ describe("public genesis with an ID-bound port: a publish whose answer is lost",
     expect(createIntent(workDir)?.publishRequested).toMatchObject({ nodeId: port.repository("acme", "fixture")!.nodeId });
     expect(port.visibilityChanges).toEqual([]);
     expect(protects(port)).toEqual([]);
+  });
+
+  it.each([
+    ["landed", "response-and-readback", "public"],
+    ["not landed", "request", "private"],
+  ] as const)("%s, then the name reused: the next drive resolves it by the ledger's ids, not the name, and writes nothing", async (_case, fault, visibility) => {
+    const { port, input } = genesis((p) => { p.publishFault = fault; });
+    expect((await produceRepoFactoryResult(input)).allowed).toBe(false);
+    const { ours, other } = await repoint(port);
+    const before = port.trace.length;
+    const decision = await produceRepoFactoryResult(input);
+    expect(decision.allowed).toBe(false);
+    if (decision.allowed) return;
+    expect(decision.evidence["refusal"]).toBe("WRONG_TARGET");
+    expect(decision.evidence["observedNodeId"]).toBe(other.nodeId);
+    expect(decision.evidence["recordedRepository"]).toEqual({
+      nodeId: ours.nodeId, id: port.numericId(ours), fullName: "acme/fixture-moved", visibility, description: null, defaultBranch: "main",
+    });
+    expect(decision.evidence["publishRequested"]).toMatchObject({ nodeId: ours.nodeId });
+    expect(port.trace.slice(before)).toContain(`id-read:${ours.nodeId}:${visibility}:empty`);
+    expect([port.clears, port.publishes]).toEqual([1, 1]);
+    expect([other.visibility, other.description]).toEqual(["private", "another repository"]);
   });
 });
 
@@ -324,7 +471,7 @@ describe("public genesis: the name re-pointed at another repository", () => {
     expect(protects(port)).toEqual([]);
   });
 
-  it("at the moment of the clear: the write lands on the confirmed node id only, the repository now at the name is never changed, nothing is published, the run stops WRONG_TARGET", async () => {
+  it("at the moment of the clear: the write lands on the confirmed ids only, the repository now at the name is never changed, nothing is published, the run stops WRONG_TARGET", async () => {
     let swapped: { ours: FakeRepository; other: FakeRepository } | null = null;
     const { port, input } = genesis((p) => {
       p.beforeIdWrite = async () => {
@@ -335,15 +482,71 @@ describe("public genesis: the name re-pointed at another repository", () => {
     expect(decision.allowed).toBe(false);
     if (decision.allowed || swapped === null) throw new Error("the name was not re-pointed");
     const { ours, other } = swapped as { ours: FakeRepository; other: FakeRepository };
-    // The exact target at the moment of change: the node id the readback confirmed, and only that node.
+    // The exact target at the moment of change: the ids the readback confirmed, and only that repository.
     expect(port.trace.filter((entry) => entry.startsWith("clear:") || entry.startsWith("publish:"))).toEqual([`clear:${ours.nodeId}`]);
     expect(port.descriptionChanges).toEqual([{ nodeId: ours.nodeId, description: "" }]);
     expect(port.visibilityChanges).toEqual([]);
     expect([other.visibility, other.description]).toEqual(["private", "another repository"]);
     expect(ours.visibility).toBe("private");
-    // The readback by the id finds the confirmed node no longer at acme/fixture.
+    // The readback by id finds the confirmed repository no longer at acme/fixture.
     expect(decision.evidence["refusal"]).toBe("WRONG_TARGET");
     expect(decision.evidence["observed"]).toMatchObject({ nodeId: ours.nodeId, fullName: "acme/fixture-moved" });
     expect(protects(port)).toEqual([]);
+  });
+});
+
+describe("public genesis through the bootstrap runner: writes by id ask the CONFIRM's authority", () => {
+  const contract = { goal: "bootstrap", why: "owner request", scope: [], nonGoals: [], acceptance: ["developable"], priority: "NORMAL" as const, humanGate: [], references: [] };
+
+  it("the CEO replaced before the description clear: neither the clear nor the publish is sent, and the repository stays private", async () => {
+    const root = realpathSync(tempDir("genesis-by-id-authority-"));
+    const home = join(root, "home");
+    mkdirSync(home);
+    const port = new GenesisGitHub(root);
+    const host: HostProjectProvisioner = { async invoke() { throw new Error("host readiness remains pending"); } };
+    const h = makeHarness({ repoFactory: { workRoot: join(root, "factory"), githubPort: port }, residentProvisioner: { home, port: host } });
+    try {
+      h.cp.residentProjects.attachSubscriber(async () => true);
+      const exited = spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], { detached: true, stdio: "ignore" });
+      const writer = { pid: exited.pid!, startToken: readProcessStartToken(exited.pid!)!, startedAt: new Date().toISOString(), processGroup: exited.pid! };
+      const gone = new Promise((resolve) => exited.once("exit", resolve));
+      exited.kill("SIGKILL");
+      await gone;
+      h.cp.bootstrapProducer.attachWriterLock(() => true, () => writer);
+      const run = h.cp.runs.create({ kind: RunKind.PROJECT_BOOTSTRAP, executionMode: "STANDARD", contract });
+      if (!run.allowed) throw new Error(run.message);
+      await dispatchBootstrapRun(h.cp, h.clock, run.value.runId);
+      const f = genesisPlanFixture();
+      const reviewed = await reviewBootstrapPlan(h, run.value.runId, { ...f.artifact.content, requestDigest: h.cp.runs.get(run.value.runId)!.contractDigest });
+      // The first read by id — right before the clear — is where the CEO changes.
+      const byId = port.repositoryById as RepositoryByIdPort;
+      let replaced = false;
+      port.repositoryById = {
+        ...byId,
+        observe: async (repository) => {
+          if (!replaced) {
+            replaced = true;
+            const replacement = h.cp.sessions.create({ provider: "scripted", model: "replacement" });
+            h.cp.sessions.transition(replacement.sessionId, SessionLifecycle.READY, "replacement");
+            const bound = h.cp.bindings.switchTo({ role: Role.CEO, sessionId: replacement.sessionId, reason: "the CEO changed during the publication", conversation: "REPLACED" });
+            expect(bound.allowed, JSON.stringify(bound)).toBe(true);
+          }
+          return byId.observe(repository);
+        },
+      };
+      const refused = await h.cp.bootstrapProducer.produceAndActivateApproved({
+        runId: run.value.runId, candidateSnapshotDigest: reviewed.snapshotDigest, ceoSessionId: reviewed.ceoSessionId, rationale: "reviewed",
+      });
+      expect(replaced, "the CEO was replaced at the read by id").toBe(true);
+      expect(refused.allowed).toBe(false);
+      if (refused.allowed) return;
+      expect(refused.evidence["refusal"]).toBe("CEO_ADMISSION_LOST");
+      expect([port.clears, port.publishes]).toEqual([0, 0]);
+      expect([port.descriptionChanges, port.visibilityChanges]).toEqual([[], []]);
+      expect(port.repository("acme", "fixture")!.visibility).toBe("private");
+      expect(port.creates).toBe(1);
+    } finally {
+      h.cp.close();
+    }
   });
 });

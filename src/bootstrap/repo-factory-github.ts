@@ -26,6 +26,7 @@ import {
   parseGitHubIdentity,
   REQUEST_OUTCOME_UNKNOWN,
   requestOutcomeUnknown,
+  type RepositoryIdentity,
   sameGitHubName,
   type BranchProtectionState,
   type GenesisResourceUnmet,
@@ -515,6 +516,11 @@ export const pendingWriteSchema = z
     marker: z.string().min(1).nullable(),
     /** repository: the node id GitHub's create response named, once one arrived. */
     respondedNodeId: z.string().min(1).nullable(),
+    /**
+     * Public genesis — repository: the numeric id the same answer named, recorded with the node id. Writes by id
+     * address it (`repositories/{id}`), and every readback by id must show both. Optional: absent elsewhere.
+     */
+    respondedRepositoryId: z.number().int().positive().optional(),
     /** branch: the commit the push sent. */
     pushedHead: z.string().min(1).nullable(),
     /**
@@ -1081,6 +1087,35 @@ export const applyGitHubOperations = async (
           false,
         );
 
+  /** Public genesis: both ids the create was answered with, as the ledger recorded them; null when either is missing. */
+  const identityOf = (intent: PendingWrite | undefined): RepositoryIdentity | null =>
+    intent?.respondedNodeId == null || intent.respondedRepositoryId === undefined ? null : { nodeId: intent.respondedNodeId, id: intent.respondedRepositoryId };
+
+  /** Both identities, as an answer by id must show them. */
+  const sameIdentity = (observed: ObservedRepository, identity: RepositoryIdentity): boolean => observed.nodeId === identity.nodeId && observed.id === identity.id;
+
+  /**
+   * Public genesis: the name no longer resolves to the node id this operation's create was answered with. What
+   * this operation left uncertain on that repository — a clear or a publish it sent — is resolved by reading the
+   * recorded node id, never the name, and the refusal carries what GitHub shows there. Nothing is written.
+   */
+  const recordedById = async (intent: PendingWrite | undefined): Promise<Evidence> => {
+    const byId = port.repositoryById;
+    const identity = identityOf(intent);
+    if (!privateFirst || byId === undefined || identity === null) return {};
+    const recorded = { descriptionClearRequested: intent?.descriptionClearRequested ?? null, publishRequested: intent?.publishRequested ?? null };
+    try {
+      const read = await byId.observe(identity);
+      return {
+        ...recorded,
+        recordedRepository:
+          read === null ? null : { ...readbackOf(read), id: read.id ?? null, description: read.description, defaultBranch: read.defaultBranch },
+      };
+    } catch (error) {
+      return { ...recorded, recordedRepository: "unread", recordedRepositoryRead: describeFailure(error) };
+    }
+  };
+
   const repositoryStep = async (operation: Extract<GitHubOperation, { resourceType: "repository" }>): Promise<Decision<Step>> => {
     const id = operation.operationId;
     const prior = input.prior.receipts.get(id);
@@ -1163,6 +1198,7 @@ export const applyGitHubOperations = async (
             recordedNodeId: pendingWrite.respondedNodeId,
             observedNodeId: observed.value.nodeId,
             observed: readbackOf(observed.value),
+            ...(await recordedById(pendingWrite)),
           },
           false,
         );
@@ -1192,7 +1228,7 @@ export const applyGitHubOperations = async (
         "RESUMED_RESOURCE_ABSENT",
         `GitHub answered this operation's create and ${target.owner}/${target.name} is now absent; it is not created again under a name that was ours`,
         id,
-        { recordedNodeId: pendingWrite?.respondedNodeId ?? null },
+        { recordedNodeId: pendingWrite?.respondedNodeId ?? null, ...(await recordedById(pendingWrite)) },
         false,
       );
     }
@@ -1230,7 +1266,11 @@ export const applyGitHubOperations = async (
         false,
       );
     }
-    const answered: PendingWrite = { ...intent, respondedNodeId: created.value.nodeId };
+    const answered: PendingWrite = {
+      ...intent,
+      respondedNodeId: created.value.nodeId,
+      ...(privateFirst && created.value.id !== undefined ? { respondedRepositoryId: created.value.id } : {}),
+    };
     begin(answered);
     const createdJudged = judgeRepository(created.value, id, unpublishedVisibilities(answered));
     if (!createdJudged.allowed) return createdJudged as Decision<Step>;
@@ -1277,12 +1317,25 @@ export const applyGitHubOperations = async (
   };
 
   /**
+   * Public genesis on a port that addresses no repository by its id (production): publishing would need a write
+   * by name, so the run stops here, never a success, the repository private if it exists at all.
+   */
+  const publishUnbound = (id: string, evidence: Evidence): Decision<Step> =>
+    stop(
+      ReasonCode.BOOTSTRAP_APPLICATION_NOT_AVAILABLE,
+      "PUBLISH_UNBOUND",
+      `a public genesis is published only by writes bound to its repository's id, and this GitHub port has none, so nothing is ${evidence["stoppedBefore"] === "create-repository" ? "created" : "cleared or published"}`,
+      id,
+      evidence,
+      false,
+    );
+
+  /**
    * Public genesis — the repository this operation created private, read back at the node id its create was
    * answered with (in the ledger since that answer), on `main`, at a parentless head, is published by that id
    * in two requests, in order: the create marker cleared from its description, read back empty by the id; then
-   * its visibility made public, read back public by the id. With no port that addresses a repository by its id
-   * (production) neither is sent: the step stops PUBLISH_UNBOUND, the repository private, with what was
-   * verified. Each request is recorded with the pending create before it is sent and never sent again; a lost
+   * its visibility made public, read back public by the id. A port that addresses no repository by its id
+   * (production) never gets here: the step stops PUBLISH_UNBOUND before the create. Each request is recorded with the pending create before it is sent and never sent again; a lost
    * answer is recovered by reading the same id back, and a readback that does not show it done stops in doubt,
    * unpublished. Nothing is deleted or created again.
    */
@@ -1304,38 +1357,78 @@ export const applyGitHubOperations = async (
       );
     }
     const byId = port.repositoryById;
-    if (byId === undefined) {
+    // Refused before the create (`initializedRepositoryStep`); kept so the id-bound calls below never go without one.
+    if (byId === undefined) return publishUnbound(id, { repository: readbackOf(unpublished), ...verified, stoppedBefore: "clear-description" }) as Decision<ObservedRepository>;
+    // Both ids, as the ledger recorded them with the create's answer: a create answered with no numeric id
+    // cannot be addressed by id, and is not addressed by name instead.
+    const identity = identityOf(intentNow());
+    if (identity === null) {
+      return publishUnbound(id, { repository: readbackOf(unpublished), ...verified, stoppedBefore: "clear-description", recordedRepositoryId: null }) as Decision<ObservedRepository>;
+    }
+    if (unpublished.id !== undefined && unpublished.id !== identity.id) {
       return stop(
-        ReasonCode.BOOTSTRAP_APPLICATION_NOT_AVAILABLE,
-        "PUBLISH_UNBOUND",
-        `${target.owner}/${target.name} (${nodeId}) is verified private on ${verified.defaultBranch} at the parentless ${verified.initializedHead}; this GitHub port cannot write to a repository by its id, so its description is not cleared, it is not published, and it stays private`,
+        ReasonCode.RESOURCE_COLLISION,
+        "WRONG_TARGET",
+        `${target.owner}/${target.name} reads as repository ${unpublished.id}, and this operation's create was answered with ${identity.id}`,
         id,
-        { repository: readbackOf(unpublished), ...verified, stoppedBefore: "clear-description" },
+        { recordedNodeId: identity.nodeId, recordedRepositoryId: identity.id, observedNodeId: nodeId, observedRepositoryId: unpublished.id },
         false,
       );
     }
     const inDoubt = (refusal: string, message: string, more: Evidence): Decision<ObservedRepository> =>
       stop(ReasonCode.BOOTSTRAP_APPLICATION_IN_PROGRESS, refusal, message, id, { indeterminate: true, repositoryNodeId: nodeId, ...more }, false);
-    /** By the id, never the name: the repository is the planned one, at a visibility it may show now. */
+    /**
+     * By the id, never the name: the repository is the planned one, at a visibility it may show now, its default
+     * branch still the verified one, and that branch still at the verified root — before each write and after it.
+     */
     const readById = async (when: string): Promise<Decision<ObservedRepository>> => {
-      const read = await remote(id, () => byId.observe(nodeId));
+      const read = await remote(id, () => byId.observe(identity));
       if (!read.allowed) return read;
       if (read.value === null) {
-        return stop(ReasonCode.BOOTSTRAP_CONTRACT_DRIFT, "RESUMED_RESOURCE_ABSENT", `no repository is at ${nodeId} ${when}`, id, { recordedNodeId: nodeId }, false);
+        return stop(ReasonCode.BOOTSTRAP_CONTRACT_DRIFT, "RESUMED_RESOURCE_ABSENT", `no repository is at ${identity.id} (${nodeId}) ${when}`, id, { recordedNodeId: nodeId, recordedRepositoryId: identity.id }, false);
       }
-      if (read.value.nodeId !== nodeId) {
-        return stop(ReasonCode.RESOURCE_COLLISION, "WRONG_TARGET", `GitHub answered a read of ${nodeId} for ${read.value.nodeId}`, id, { recordedNodeId: nodeId, observedNodeId: read.value.nodeId }, false);
+      if (!sameIdentity(read.value, identity)) {
+        return stop(
+          ReasonCode.RESOURCE_COLLISION,
+          "WRONG_TARGET",
+          `GitHub answered a read of ${identity.id} (${nodeId}) for ${read.value.id ?? "no numeric id"} (${read.value.nodeId})`,
+          id,
+          { recordedNodeId: nodeId, recordedRepositoryId: identity.id, observedNodeId: read.value.nodeId, observedRepositoryId: read.value.id ?? null },
+          false,
+        );
       }
       const judged = judgeRepository(read.value, id, unpublishedVisibilities(intentNow()));
       if (!judged.allowed) return judged as Decision<ObservedRepository>;
+      const repository = read.value;
+      const drifted = (message: string, more: Evidence): Decision<ObservedRepository> =>
+        stop(ReasonCode.BOOTSTRAP_CONTRACT_DRIFT, "RESUMED_RESOURCE_DRIFTED", message, id, { repository: readbackOf(repository), ...verified, ...more }, false);
+      if (read.value.defaultBranch !== verified.defaultBranch) {
+        return drifted(`${nodeId}'s default branch is ${read.value.defaultBranch ?? "unset"} ${when}, and the verified one is ${verified.defaultBranch}`, { observedDefaultBranch: read.value.defaultBranch });
+      }
+      const head = await remote(id, () => byId.observeBranch(identity, verified.defaultBranch));
+      if (!head.allowed) return head as Decision<ObservedRepository>;
+      if (head.value !== null) {
+        const named = sameBranch(head.value.name, verified.defaultBranch, id);
+        if (!named.allowed) return named as Decision<ObservedRepository>;
+      }
+      if (head.value?.headSha !== verified.initializedHead) {
+        return drifted(`${nodeId}'s ${verified.defaultBranch} is not at the verified root ${verified.initializedHead} ${when}`, { observedHead: head.value?.headSha ?? null });
+      }
       return allow(ReasonCode.OK, read.value);
     };
     /** One request, sent once: its answer is kept only to be compared; what counts is the readback. */
     const send = async (request: () => Promise<ObservedRepository>): Promise<Decision<Evidence>> => {
       try {
         const answered = await request();
-        if (answered.nodeId === nodeId) return allow(ReasonCode.OK, {});
-        return stop(ReasonCode.RESOURCE_COLLISION, "WRONG_TARGET", `GitHub answered a write to ${nodeId} for ${answered.nodeId}`, id, { recordedNodeId: nodeId, observedNodeId: answered.nodeId }, false);
+        if (sameIdentity(answered, identity)) return allow(ReasonCode.OK, {});
+        return stop(
+          ReasonCode.RESOURCE_COLLISION,
+          "WRONG_TARGET",
+          `GitHub answered a write to ${identity.id} (${nodeId}) for ${answered.id ?? "no numeric id"} (${answered.nodeId})`,
+          id,
+          { recordedNodeId: nodeId, recordedRepositoryId: identity.id, observedNodeId: answered.nodeId, observedRepositoryId: answered.id ?? null },
+          false,
+        );
       } catch (error) {
         return allow(ReasonCode.OK, { remote: describeFailure(error) });
       }
@@ -1344,16 +1437,19 @@ export const applyGitHubOperations = async (
 
     let current = await readById("before its description is cleared");
     if (!current.allowed) return current;
-    if (described(current.value)) {
-      const recorded = intentNow()?.descriptionClearRequested;
-      if (recorded !== undefined || intentNow()?.publishRequested !== undefined) {
+    // The clear is its own request, sent once even when the description already reads empty; one the ledger
+    // records is never sent again, and is done only when the readback by the id shows it empty.
+    const recordedClear = intentNow()?.descriptionClearRequested;
+    if (recordedClear !== undefined || intentNow()?.publishRequested !== undefined) {
+      if (described(current.value)) {
         return inDoubt("DESCRIPTION_CLEAR_UNCONFIRMED", `${nodeId} still has a description after a clear this operation sent; it is not sent again, and the repository is not published`, {
-          descriptionClearRequested: recorded ?? null,
+          descriptionClearRequested: recordedClear ?? null,
         });
       }
+    } else {
       const requested = { nodeId, requestedAt: clock.nowIso() };
       begin({ ...intentNow()!, descriptionClearRequested: requested });
-      const cleared = await send(() => byId.clearDescription(nodeId));
+      const cleared = await send(() => byId.clearDescription(identity));
       if (!cleared.allowed) return cleared as Decision<ObservedRepository>;
       current = await readById("after its description was cleared");
       if (!current.allowed) return current;
@@ -1374,7 +1470,7 @@ export const applyGitHubOperations = async (
     }
     const requested = { nodeId, requestedAt: clock.nowIso() };
     begin({ ...intentNow()!, publishRequested: requested });
-    const published = await send(() => byId.publish(nodeId));
+    const published = await send(() => byId.publish(identity));
     if (!published.allowed) return published as Decision<ObservedRepository>;
     const after = await readById("after its publish");
     if (!after.allowed) return after;
@@ -1410,6 +1506,11 @@ export const applyGitHubOperations = async (
     const id = operation.operationId;
     const genesis = isGenesisPlan(execution.operations);
     const branch = genesis ? "main" : input.defaultBranch;
+    // Public genesis: a port that cannot write by id could never publish what it created, so with no receipt
+    // nothing is created or read — the refusal comes before the first GitHub request.
+    if (privateFirst && !input.prior.receipts.has(id) && port.repositoryById === undefined) {
+      return publishUnbound(id, { stoppedBefore: "create-repository", visibility: execution.visibility });
+    }
     const created = await repositoryStep(operation);
     if (!created.allowed) return created;
     const { receipt, outcome } = created.value;
@@ -1443,7 +1544,7 @@ export const applyGitHubOperations = async (
         "RESUMED_RESOURCE_ABSENT",
         `${target.owner}/${target.name} is absent from GitHub after this operation's create`,
         id,
-        { recordedNodeId: receipt.observed.nodeId },
+        { recordedNodeId: receipt.observed.nodeId, ...(outcome === "resumed" ? {} : await recordedById(pending.get(id))) },
         false,
       );
     }
@@ -1453,7 +1554,7 @@ export const applyGitHubOperations = async (
         "WRONG_TARGET",
         `${target.owner}/${target.name} is not the repository this operation created; the name was reused`,
         id,
-        { recordedNodeId: receipt.observed.nodeId, observedNodeId: observed.value.nodeId },
+        { recordedNodeId: receipt.observed.nodeId, observedNodeId: observed.value.nodeId, ...(outcome === "resumed" ? {} : await recordedById(pending.get(id))) },
         false,
       );
     }
@@ -1503,6 +1604,22 @@ export const applyGitHubOperations = async (
     // The checkout is fresh on every attempt; the commit GitHub made is brought into it.
     const fetched = await remote(id, () => port.fetchBranch(target, branch, input.checkoutPath));
     if (!fetched.allowed) return fetched as Decision<Step>;
+    // What was fetched is the head just read, or the branch moved in between: the checkout is never reset back
+    // to an older head, whose parents would say nothing about the branch GitHub now holds. A resumed receipt's
+    // recorded head is the exception, read back above against the receipt rather than the branch's tip.
+    if (receiptedHead === null) {
+      const tip = await tryRevParse(input.checkoutPath, "FETCH_HEAD");
+      if (tip !== initializedHead) {
+        return stop(
+          ReasonCode.BOOTSTRAP_CONTRACT_DRIFT,
+          "RESUMED_RESOURCE_DRIFTED",
+          `${branch} moved from ${initializedHead} to ${tip ?? "an unreadable head"} while its initialized head was fetched`,
+          id,
+          { readHead: initializedHead, fetchedHead: tip, ...keptUnpublished },
+          false,
+        );
+      }
+    }
     const reset = await git(input.checkoutPath, ["reset", "-q", "--hard", initializedHead], { allowFailure: true });
     if (reset.exitCode !== 0) {
       return localFailure("the initialized commit could not be checked out locally", { stderr: reset.stderr });
@@ -1534,6 +1651,7 @@ export const applyGitHubOperations = async (
     if (unpublished !== undefined) {
       const published = await publishById(id, observed.value, { defaultBranch: branch, initializedHead });
       if (!published.allowed) return published as Decision<Step>;
+      // `publishById` read the same id back public, on the verified branch at the verified root: only now the receipt.
       final = published.value;
     }
     return allow(ReasonCode.OK, {

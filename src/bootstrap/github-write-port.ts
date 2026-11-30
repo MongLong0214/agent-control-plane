@@ -48,6 +48,8 @@ export interface GitHubRepositoryTarget {
 /** What GitHub reports for a repository. `visibility` is GitHub's word, not the plan's. */
 export interface ObservedRepository {
   nodeId: string;
+  /** GitHub's numeric repository id, when its answer carried one: what `repositories/{id}` addresses. */
+  id?: number;
   fullName: string;
   visibility: string;
   /** Carries the create marker that lets a retry recognise its own create (RF1043-02). */
@@ -123,25 +125,35 @@ export interface WorkResources { repositoryNodeId: string; milestones: WorkMiles
  */
 export interface GenesisResourceUnmet { resource: "label" | "milestone" | "issue"; key: string; problem: "absent" | "differs" | "milestone" }
 
+/** A repository's two immutable GitHub identities, as its create was answered with them. */
+export interface RepositoryIdentity {
+  nodeId: string;
+  /** The numeric id: the only one GitHub's REST API addresses a repository by, `repositories/{id}`. */
+  id: number;
+}
+
 /**
- * A repository addressed by its immutable node id alone: each call takes no owner/name and must never be
- * built from a request addressed by one, since a name can be re-pointed between any check and a write,
- * and a readback afterwards cannot undo writing to another repository. A public genesis clears its create
- * marker from the description, then makes the repository public: two requests, in that order, each read
- * back through `observe`, never one request checked afterwards.
+ * A repository addressed by its immutable id alone: each call takes no owner/name and must never be built from
+ * a request addressed by one, since a name can be re-pointed between any check and a write, and a readback
+ * afterwards cannot undo writing to another repository. A public genesis clears its create marker from the
+ * description, then makes the repository public: two requests, in that order, each read back through
+ * `observe`, never one request checked afterwards. Answers are returned as GitHub gave them; the caller compares
+ * both identities.
  *
- * The production port does not provide it: no ID-bound repository write is proven on GitHub.com for the
- * `gh` user token. REST updates a repository by owner/name; GraphQL's UpdateRepositoryInput has no
- * visibility; a numeric-id route (`/repositories/{id}`) is documented for reads only, and this port
- * records no numeric id.
+ * The production port addresses `repositories/{numericId}`. Proven by the owner on GitHub.com with the `gh`
+ * user token (2026-11-30, throwaway repositories since deleted): GET and PATCH of that path read, cleared the
+ * description of, and published the repository with that id after it was renamed and a decoy was created at
+ * its old name; the decoy stayed private. The branch read under that path was not part of that proof.
  */
 export interface RepositoryByIdPort {
-  /** The repository at this node id, whatever name points at it now; null when none is. */
-  observe(repositoryNodeId: string): Promise<ObservedRepository | null>;
-  /** Sets the description empty, and nothing else. Returns GitHub's answer. */
-  clearDescription(repositoryNodeId: string): Promise<ObservedRepository>;
+  /** The repository with this id, whatever name points at it now; null when none is. */
+  observe(repository: RepositoryIdentity): Promise<ObservedRepository | null>;
+  /** A branch of the repository with this id; null when it has none by that name. */
+  observeBranch(repository: RepositoryIdentity, branch: string): Promise<ObservedBranch | null>;
+  /** Sets the description empty, and nothing else. GitHub then reads it as null. Returns GitHub's answer. */
+  clearDescription(repository: RepositoryIdentity): Promise<ObservedRepository>;
   /** Sets the visibility public, and nothing else. Returns GitHub's answer. */
-  publish(repositoryNodeId: string): Promise<ObservedRepository>;
+  publish(repository: RepositoryIdentity): Promise<ObservedRepository>;
 }
 
 export interface GitHubWritePort {
@@ -159,9 +171,8 @@ export interface GitHubWritePort {
     autoInit?: boolean,
   ): Promise<ObservedRepository>;
   /**
-   * Public genesis only: the repository addressed by its immutable node id (`RepositoryByIdPort`). The
-   * production port does not provide it, so a public genesis stops PUBLISH_UNBOUND before its first write
-   * after the create, with the repository private.
+   * Public genesis only: the repository addressed by its immutable id (`RepositoryByIdPort`). A port without
+   * it makes a public genesis stop PUBLISH_UNBOUND before its create, with no GitHub request sent.
    */
   repositoryById?: RepositoryByIdPort;
   observeGenesisPull?(target:GitHubRepositoryTarget, marker:string):Promise<GenesisPull|null>;
@@ -305,6 +316,7 @@ const absentOn404 = async <T>(read: () => Promise<T>): Promise<T | null> => {
 };
 
 interface RepositoryDocument {
+  id?: unknown;
   node_id?: unknown;
   full_name?: unknown;
   visibility?: unknown;
@@ -357,7 +369,8 @@ const repositoryFrom = (document: RepositoryDocument, path: string): ObservedRep
     allow_squash_merge: flag(document.allow_squash_merge),
     allow_rebase_merge: flag(document.allow_rebase_merge),
   };
-  return { nodeId, fullName, visibility, description, defaultBranch, mergeMethods };
+  const id = typeof document.id === "number" && Number.isSafeInteger(document.id) && document.id > 0 ? document.id : undefined;
+  return { nodeId, ...(id === undefined ? {} : { id }), fullName, visibility, description, defaultBranch, mergeMethods };
 };
 
 interface ProtectionDocument {
@@ -426,6 +439,38 @@ const remoteUrl = (target: GitHubRepositoryTarget): string =>
   `https://${GITHUB_HOST}/${target.owner}/${target.name}.git`;
 
 const repoPath = (target: GitHubRepositoryTarget): string => `repos/${target.owner}/${target.name}`;
+
+/** The numeric id alone, never a name: `repositories/{id}`. */
+const byIdPath = (repository: RepositoryIdentity): string => {
+  if (!Number.isSafeInteger(repository.id) || repository.id <= 0) {
+    throw acpError(ReasonCode.INVALID_ARGUMENT, "a repository is addressed by id only with GitHub's numeric repository id", { nodeId: repository.nodeId });
+  }
+  return `repositories/${repository.id}`;
+};
+
+interface BranchDocument {
+  name?: unknown;
+  commit?: { sha?: unknown } | null;
+}
+
+/** A branch answer: its full head and the name it says it describes, never filled in from the request. */
+const branchFrom = (document: BranchDocument, path: string): ObservedBranch => {
+  const sha = document.commit?.sha;
+  if (typeof sha !== "string") {
+    throw acpError(ReasonCode.INTERNAL_ERROR, "GitHub's branch answer carries no head", { path });
+  }
+  // Review C5I-R1-03 — the head is an identity the producer records and compares; an empty or
+  // partial one is no head.
+  if (!COMMIT_ID.test(sha)) {
+    throw acpError(ReasonCode.INTERNAL_ERROR, "GitHub's branch answer carries no full commit id", { path });
+  }
+  // Not filled in from the request (RF1043-04): an answer that does not say which branch it
+  // describes is not a readback of the branch that was asked about.
+  if (typeof document.name !== "string") {
+    throw acpError(ReasonCode.INTERNAL_ERROR, "GitHub's branch answer names no branch", { path });
+  }
+  return { name: document.name, headSha: sha };
+};
 
 const LIST_PAGE = 100;
 const LIST_PAGE_BOUND = 100;
@@ -544,34 +589,20 @@ export const createGitHubApiWritePort = (options: GitHubApiWritePortOptions): Gi
       return repositoryFrom(created, path);
     },
 
+    repositoryById: {
+      observe: (repository) =>
+        absentOn404(async () => repositoryFrom(await client.request<RepositoryDocument>("GET", byIdPath(repository)), byIdPath(repository))),
+      observeBranch: (repository, branch) =>
+        absentOn404(async () => branchFrom(await client.request<BranchDocument>("GET", `${byIdPath(repository)}/branches/${encodeURIComponent(branch)}`), `${byIdPath(repository)}/branches/${branch}`)),
+      // Two requests, each one field: never the clear and the publish in one.
+      clearDescription: async (repository) =>
+        repositoryFrom(await client.request<RepositoryDocument>("PATCH", byIdPath(repository), { description: "" }), byIdPath(repository)),
+      publish: async (repository) =>
+        repositoryFrom(await client.request<RepositoryDocument>("PATCH", byIdPath(repository), { visibility: "public" }), byIdPath(repository)),
+    },
+
     observeBranch: (target, branch) =>
-      absentOn404(async () => {
-        const document = await client.request<{ name?: unknown; commit?: { sha?: unknown } | null }>(
-          "GET",
-          branchPath(target, branch),
-        );
-        const sha = document.commit?.sha;
-        if (typeof sha !== "string") {
-          throw acpError(ReasonCode.INTERNAL_ERROR, "GitHub's branch answer carries no head", {
-            path: branchPath(target, branch),
-          });
-        }
-        // Review C5I-R1-03 — the head is an identity the producer records and compares; an empty or
-        // partial one is no head.
-        if (!COMMIT_ID.test(sha)) {
-          throw acpError(ReasonCode.INTERNAL_ERROR, "GitHub's branch answer carries no full commit id", {
-            path: branchPath(target, branch),
-          });
-        }
-        // Not filled in from the request (RF1043-04): an answer that does not say which branch it
-        // describes is not a readback of the branch that was asked about.
-        if (typeof document.name !== "string") {
-          throw acpError(ReasonCode.INTERNAL_ERROR, "GitHub's branch answer names no branch", {
-            path: branchPath(target, branch),
-          });
-        }
-        return { name: document.name, headSha: sha };
-      }),
+      absentOn404(async () => branchFrom(await client.request<BranchDocument>("GET", branchPath(target, branch)), branchPath(target, branch))),
 
     async pushBranch(target, branch, checkoutPath, commitSha) {
       await gitOrThrow(

@@ -38,7 +38,7 @@ import type {
   BootstrapApplications,
 } from "./bootstrap-applications.ts";
 import { currentBootstrapPlan, executablePlanOf, factsTargetOf, handoffFactsAre, observedRepositoryFacts, type PlannedBootstrapOutputs, plannedBootstrapOutputs } from "./bootstrap-plan.ts";
-import { type GitHubWritePort, type ObservedRepository, parseGitHubIdentity } from "./github-write-port.ts";
+import { type GitHubWritePort, type ObservedRepository, parseGitHubIdentity, type RepositoryByIdPort } from "./github-write-port.ts";
 import {
   githubLedgerPath,
   preflightGitHubOperations,
@@ -1383,7 +1383,7 @@ export class RepoFactoryBootstrapRunner {
    */
   private guardedPort(
     pendingAtStart: ReadonlyMap<string, PendingWrite>,
-    beforeWrite: (kind: PendingWrite["resourceType"]) => void,
+    beforeWrite: (kind: PendingWrite["resourceType"] | null) => void,
     onWithheld: (evidence: Evidence) => void,
   ): GitHubWritePort {
     const port = this.deps.githubPort;
@@ -1391,6 +1391,25 @@ export class RepoFactoryBootstrapRunner {
     return new Proxy(port, {
       get: (target, property) => {
         const value: unknown = Reflect.get(target, property, target);
+        // Public genesis's writes by repository id: each asks the attempt's authority before it starts, as every
+        // write does. Its clear and publish are recorded with the create's own intent, which the producer judges
+        // itself (recorded once, never sent again), so no ledger kind is named and no pending kind refuses it here.
+        if (property === "repositoryById" && typeof value === "object" && value !== null) {
+          const byId = value as RepositoryByIdPort;
+          const guarded: RepositoryByIdPort = {
+            observe: (repository) => byId.observe(repository),
+            observeBranch: (repository, branch) => byId.observeBranch(repository, branch),
+            clearDescription: async (repository) => {
+              beforeWrite(null);
+              return byId.clearDescription(repository);
+            },
+            publish: async (repository) => {
+              beforeWrite(null);
+              return byId.publish(repository);
+            },
+          };
+          return guarded;
+        }
         if (typeof value !== "function") return value;
         const kind = typeof property === "string" && Object.hasOwn(WRITE_REQUEST_KIND, property)
           ? WRITE_REQUEST_KIND[property as keyof typeof WRITE_REQUEST_KIND]

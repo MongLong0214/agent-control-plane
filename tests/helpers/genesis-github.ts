@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { expect } from "vitest";
 import { bytesDigest, type GenesisBundle } from "../../src/bootstrap/genesis-bundle.ts";
 import { currentBootstrapPlan, planForSubmission } from "../../src/bootstrap/bootstrap-plan.ts";
-import type { GenesisPull, ObservedRepository, RepositoryByIdPort } from "../../src/bootstrap/github-write-port.ts";
+import type { GenesisPull, ObservedRepository, RepositoryByIdPort, RepositoryIdentity } from "../../src/bootstrap/github-write-port.ts";
 import { manifestDigest, projectManifestSchema } from "../../src/contracts/manifest.ts";
 import { digestOf } from "../../src/core/digest.ts";
 import { git } from "../../src/git/git.ts";
@@ -98,6 +98,7 @@ export class GenesisGitHub extends FakeGitHub {
   descriptionChanges: Array<{ nodeId: string; description: string }> = [];
   /** Every repository this double's create made, found by node id whatever name points at it later. */
   readonly created: FakeRepository[] = [];
+  private readonly numericIds = new Map<FakeRepository, number>();
   /**
    * Where an ID-bound write is lost: `response` after it landed, `request` before, `response-and-readback`
    * after it, with the read by id that follows failing too. `ignored` (clear only): answered, nothing changed.
@@ -139,7 +140,7 @@ export class GenesisGitHub extends FakeGitHub {
     if (this.autoInitParent) await commit("A commit on top of the initialization");
     await git(seed, ["push", repo.bare, `HEAD:refs/heads/${this.autoInitBranch}`]);
     repo.defaultBranch = this.autoInitBranch;
-    const shaped = (await super.observeRepository(target))!;
+    const shaped = { ...(await super.observeRepository(target))!, id: this.numericId(repo) };
     this.lose("create-repository");
     // The create is answered; the read of its initialized head that follows is what fails.
     if (this.fault === "create-repository-readback") {
@@ -152,7 +153,8 @@ export class GenesisGitHub extends FakeGitHub {
   override async observeRepository(target: Target) {
     const observed = await super.observeRepository(target);
     this.trace.push(observed === null ? "repository:absent" : `repository:${observed.nodeId}:${observed.visibility}`);
-    return observed;
+    const repo = this.repository(target.owner, target.name);
+    return observed === null || repo === undefined ? observed : { ...observed, id: this.numericId(repo) };
   }
 
   override async observeBranch(target: Target, branch: string) {
@@ -171,42 +173,65 @@ export class GenesisGitHub extends FakeGitHub {
    * Set to `undefined` to stand for the production port, on which a public genesis stops PUBLISH_UNBOUND.
    */
   repositoryById: RepositoryByIdPort | undefined = {
-    observe: async (nodeId) => {
+    observe: async (repository) => {
       if (this.failIdRead) {
         this.failIdRead = false;
         this.trace.push("id-read:unanswered");
         throw new Error("HTTP 502 on the read by id");
       }
-      const repo = this.created.find((candidate) => candidate.nodeId === nodeId);
-      this.trace.push(repo === undefined ? `id-read:${nodeId}:absent` : `id-read:${nodeId}:${repo.visibility}:${repo.description === "" ? "empty" : "described"}`);
+      const repo = this.byId(repository);
+      this.trace.push(repo === undefined ? `id-read:${repository.nodeId}:absent` : `id-read:${repo.nodeId}:${repo.visibility}:${repo.description === "" || repo.description === null ? "empty" : "described"}`);
       return repo === undefined ? null : this.shapeOf(repo);
     },
-    clearDescription: async (nodeId) => {
-      this.trace.push(`clear:${nodeId}`);
+    observeBranch: async (repository, branch) => {
+      const repo = this.byId(repository);
+      const head = repo === undefined ? null : await git(repo.bare, ["rev-parse", "--verify", `refs/heads/${branch}^{commit}`], { allowFailure: true });
+      const sha = head !== null && head.exitCode === 0 ? head.stdout.trim() : null;
+      this.trace.push(`id-branch:${branch}:${sha ?? "absent"}`);
+      return sha === null ? null : { name: branch, headSha: sha };
+    },
+    clearDescription: async (repository) => {
+      this.trace.push(`clear:${repository.nodeId}`);
       this.clears++;
-      return this.idWrite(nodeId, this.clearFault, () => { this.clearFault = null; }, (repo) => {
-        repo.description = "";
+      return this.idWrite(repository, this.clearFault, () => { this.clearFault = null; }, (repo) => {
+        // GitHub reads an emptied description back as null.
+        repo.description = null;
         this.descriptionChanges.push({ nodeId: repo.nodeId, description: "" });
       });
     },
-    publish: async (nodeId) => {
-      this.trace.push(`publish:${nodeId}`);
+    publish: async (repository) => {
+      this.trace.push(`publish:${repository.nodeId}`);
       this.publishes++;
-      return this.idWrite(nodeId, this.publishFault, () => { this.publishFault = null; }, (repo) => {
+      return this.idWrite(repository, this.publishFault, () => { this.publishFault = null; }, (repo) => {
         repo.visibility = "public";
         this.visibilityChanges.push({ nodeId: repo.nodeId, visibility: "public" });
       });
     },
   };
 
-  private shapeOf(repo: FakeRepository): ObservedRepository {
-    return { nodeId: repo.nodeId, fullName: `${repo.owner}/${repo.name}`, visibility: repo.visibility, description: repo.description, defaultBranch: repo.defaultBranch };
+  /** GitHub's numeric id of a repository this double holds, minted on first sight. */
+  numericId(repo: FakeRepository): number {
+    let id = this.numericIds.get(repo);
+    if (id === undefined) {
+      id = 1_477_175_000 + this.numericIds.size + 1;
+      this.numericIds.set(repo, id);
+    }
+    return id;
   }
 
-  private async idWrite(nodeId: string, fault: string | null, spend: () => void, change: (repo: FakeRepository) => void): Promise<ObservedRepository> {
-    await this.beforeIdWrite?.(nodeId);
-    const repo = this.created.find((candidate) => candidate.nodeId === nodeId);
-    if (repo === undefined) throw new Error(`HTTP 404 no repository ${nodeId}`);
+  /** The repository this double created with both ids, whatever name points at it now. */
+  private byId(repository: RepositoryIdentity): FakeRepository | undefined {
+    return this.created.find((candidate) => candidate.nodeId === repository.nodeId && this.numericId(candidate) === repository.id);
+  }
+
+  private shapeOf(repo: FakeRepository): ObservedRepository {
+    return { nodeId: repo.nodeId, id: this.numericId(repo), fullName: `${repo.owner}/${repo.name}`, visibility: repo.visibility, description: repo.description, defaultBranch: repo.defaultBranch };
+  }
+
+  private async idWrite(repository: RepositoryIdentity, fault: string | null, spend: () => void, change: (repo: FakeRepository) => void): Promise<ObservedRepository> {
+    await this.beforeIdWrite?.(repository.nodeId);
+    const repo = this.byId(repository);
+    if (repo === undefined) throw new Error(`HTTP 404 no repository ${repository.id}`);
     if (fault !== null) spend();
     if (fault === "request") throw new Error("connection reset before the write reached GitHub");
     if (fault !== "ignored") change(repo);
