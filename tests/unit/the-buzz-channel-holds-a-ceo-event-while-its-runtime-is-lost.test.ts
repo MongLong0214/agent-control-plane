@@ -375,17 +375,19 @@ describe("the CEO record is read fresh for each decision", () => {
   it("names the new key at once after a rotation, never the old one a cache would remember", () => {
     const dir = tempDir("acp-ceo-record-");
     const db = new Database(join(dir, "state.sqlite"));
-    db.exec(`CREATE TABLE assignments (assignment_id TEXT, role_key TEXT, binding_generation INTEGER, session_id TEXT, created_at TEXT, status TEXT, revoked_reason TEXT);
-      CREATE TABLE sessions (session_id TEXT, buzz_actor_id TEXT, lifecycle TEXT);
+    db.exec(`CREATE TABLE assignments (assignment_id TEXT, role_key TEXT, binding_generation INTEGER, session_id TEXT, created_at TEXT, status TEXT, revoked_reason TEXT, actor_id TEXT);
+      CREATE TABLE sessions (session_id TEXT, buzz_actor_id TEXT, buzz_address TEXT, lifecycle TEXT);
+      CREATE TABLE actor_target_bindings (target_binding_id TEXT, target_actor_id TEXT);
+      CREATE TABLE actor_target_attestations (target_binding_id TEXT, assignment_id TEXT, binding_generation INTEGER, target_bind_receipt_json TEXT);
       CREATE TABLE audit_events (kind TEXT, evidence_json TEXT);`);
     const a = ceoPub;
     const b = getPublicKey(generateSecretKey());
-    db.prepare("INSERT INTO sessions VALUES ('s1', ?, 'READY'), ('s2', ?, 'READY')").run(a, b);
-    db.prepare("INSERT INTO assignments VALUES ('as1', 'CEO', 1, 's1', 't', 'ACTIVE', NULL)").run();
+    db.prepare("INSERT INTO sessions VALUES ('s1', ?, NULL, 'READY'), ('s2', ?, NULL, 'READY')").run(a, b);
+    db.prepare("INSERT INTO assignments VALUES ('as1', 'CEO', 1, 's1', 't', 'ACTIVE', NULL, 'actor:1')").run();
     const read = ceoRecordReader(dir);
     expect(read()).toMatchObject({ identity: a, standing: "active" });
     db.prepare("UPDATE assignments SET status = 'REVOKED', revoked_reason = 'CEO rotated' WHERE assignment_id = 'as1'").run();
-    db.prepare("INSERT INTO assignments VALUES ('as2', 'CEO', 2, 's2', 't', 'ACTIVE', NULL)").run();
+    db.prepare("INSERT INTO assignments VALUES ('as2', 'CEO', 2, 's2', 't', 'ACTIVE', NULL, 'actor:2')").run();
     expect(read()).toMatchObject({ identity: b, standing: "active" });
     db.close();
   });

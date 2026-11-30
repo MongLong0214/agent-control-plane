@@ -16,6 +16,7 @@ import type { Db } from "../db/database.ts";
 import { TERMINAL_RUN_STATES, isTerminal } from "../domain/run-state.ts";
 import { FailureClass as FailureClassCode, SessionLifecycle, type FailureClass, type RunState } from "../domain/types.ts";
 import { ownerMessagePointerOf } from "../ingress/buzz-message.ts";
+import { ceoNotificationBuzzDestination, inheritedCeoBuzzHolder } from "../session/ceo-buzz-identity.ts";
 import { IngressGuard } from "../ingress/ingress-guard.ts";
 import {
   type PeerMessageCarryAuthority,
@@ -572,11 +573,28 @@ export const hermesCanonicalRuntimeSql = (sessionExpr: string): string => `EXIST
  */
 const ceoCanonicalRouteSql = (alias: "o" | "outbox", canonicalAttached: boolean): string =>
   canonicalAttached ? `(${hermesCanonicalRuntimeSql(`${alias}.target_session_id`)} AND NOT ${ceoBuzzGrantSql(alias)})` : "0";
-const ceoBuzzSessionSql = (alias: "o" | "outbox"): string =>
-  `EXISTS (SELECT 1 FROM sessions ceo_s WHERE ceo_s.session_id = ${alias}.target_session_id
-             AND COALESCE(ceo_s.buzz_address, '') <> '' AND COALESCE(ceo_s.buzz_actor_id, '') <> '')`;
-const ceoBuzzRouteSql = (alias: "o" | "outbox", canonicalAttached: boolean): string =>
-  `(NOT ${ceoCanonicalRouteSql(alias, canonicalAttached)} AND ${ceoBuzzSessionSql(alias)}
+/**
+ * The CEO's Buzz route: its session's own room and key, or the session that holds an inherited key of the same CEO
+ * (`inheritedCeoBuzzHolder`, computed by the caller in the same transaction and inlined as a quoted literal).
+ */
+const ceoBuzzSessionSql = (alias: "o" | "outbox", inheritedHolder: string | null): string =>
+  `(EXISTS (SELECT 1 FROM sessions ceo_s WHERE ceo_s.session_id = ${alias}.target_session_id
+             AND COALESCE(ceo_s.buzz_address, '') <> '' AND COALESCE(ceo_s.buzz_actor_id, '') <> '')${
+    inheritedHolder === null ? "" : ` OR ${alias}.target_session_id = '${inheritedHolder.replaceAll("'", "''")}'`})`;
+/**
+ * Backlog: a CEO notification recorded withheld because the CEO was a Hermes runtime with its canonical transport
+ * detached and no Buzz route (CEO_NOTIFICATION_ROUTE_UNAVAILABLE, reason CANONICAL_TRANSPORT_NOT_ATTACHED, any target)
+ * was queued while the CEO was unreachable. The Buzz sweep never posts it on its own; it stays PENDING with its body and
+ * history for the CEO's triage. A notice withheld for another reason (a non-Hermes CEO with no Buzz route, a canonical
+ * refusal handed to Buzz) still resumes when its route returns, as ACP-R1-03 and ACP-R2-01 have it.
+ */
+const ceoBacklogSql = (alias: "o" | "outbox"): string =>
+  `EXISTS (SELECT 1 FROM audit_events ceo_backlog WHERE ceo_backlog.kind = 'CEO_NOTIFICATION_ROUTE_UNAVAILABLE'
+             AND json_extract(ceo_backlog.evidence_json, '$.messageId') = ${alias}.message_id
+             AND json_extract(ceo_backlog.evidence_json, '$.reason') = 'CANONICAL_TRANSPORT_NOT_ATTACHED')`;
+const ceoBuzzRouteSql = (alias: "o" | "outbox", canonicalAttached: boolean, inheritedHolder: string | null): string =>
+  `(NOT ${ceoCanonicalRouteSql(alias, canonicalAttached)} AND ${ceoBuzzSessionSql(alias, inheritedHolder)}
+    AND NOT ${ceoBacklogSql(alias)}
     AND (${ceoBuzzGrantSql(alias)} OR NOT EXISTS (
       SELECT 1 FROM audit_events ceo_history
        WHERE ceo_history.kind IN ('CEO_NOTIFICATION_CANONICAL_ATTEMPT', 'CEO_NOTIFICATION_DELIVERY_FAILED',
@@ -1247,12 +1265,13 @@ export class Outbox {
    */
   #recordUnroutableCeoNotifications(): void {
     const attached = this.#ceoDelivery !== null;
+    const inherited = inheritedCeoBuzzHolder(this.db)?.sessionId ?? null;
     const rows = this.db.all<{ message_id: string; target_session_id: string; role_key: string; run_id: string | null; hermes: number }>(
       `SELECT o.message_id, o.target_session_id, o.role_key, o.run_id,
               ${hermesCanonicalRuntimeSql("o.target_session_id")} AS hermes
          FROM outbox o
         WHERE o.kind = 'CEO_NOTIFICATION' AND o.status = 'PENDING' AND ${liveDeliveryTarget("o")}
-          AND NOT ${ceoCanonicalRouteSql("o", attached)} AND NOT ${ceoBuzzSessionSql("o")}
+          AND NOT ${ceoCanonicalRouteSql("o", attached)} AND NOT ${ceoBuzzSessionSql("o", inherited)}
           AND NOT EXISTS (SELECT 1 FROM audit_events e WHERE e.kind = 'CEO_NOTIFICATION_LEGACY_OUTCOME_UNKNOWN'
                             AND json_extract(e.evidence_json, '$.messageId') = o.message_id)
           AND NOT EXISTS (SELECT 1 FROM audit_events e WHERE e.kind = 'CEO_NOTIFICATION_ROUTE_UNAVAILABLE'
@@ -1511,6 +1530,7 @@ export class Outbox {
       this.#readdressCeoNotifications();
       this.#recordUnroutableCeoNotifications();
       const canonicalCeo = this.#ceoDelivery !== null;
+      const inheritedCeo = inheritedCeoBuzzHolder(this.db)?.sessionId ?? null;
 
       const rows = this.db.all<RawOutbox>(
         `SELECT o.* FROM outbox o
@@ -1524,7 +1544,7 @@ export class Outbox {
             -- A CEO notification is this sweep's only when its route is Buzz (ACP-R1-03): an
             -- adopted Hermes CEO's goes through the canonical transport, and one with no route is
             -- withheld PENDING rather than handed to a send that would reject it.
-            AND (o.kind <> 'CEO_NOTIFICATION' OR ${ceoBuzzRouteSql("o", canonicalCeo)})
+            AND (o.kind <> 'CEO_NOTIFICATION' OR ${ceoBuzzRouteSql("o", canonicalCeo, inheritedCeo)})
             -- So is an in-band row: a role-level kind addressed to an adopted canonical CTO. A
             -- Buzz send to it would be signed with the daemon's key, which the room's sender
             -- refuses — the row would go REJECTED before the CTO could acknowledge it — and the
@@ -1561,7 +1581,7 @@ export class Outbox {
           `UPDATE outbox SET status = 'IN_FLIGHT', claim_token = ?, claimed_at = ?
             WHERE message_id = ? AND status = 'PENDING'
               AND NOT ${withheldFromSweep("outbox")}
-              AND (kind <> 'CEO_NOTIFICATION' OR ${ceoBuzzRouteSql("outbox", canonicalCeo)})
+              AND (kind <> 'CEO_NOTIFICATION' OR ${ceoBuzzRouteSql("outbox", canonicalCeo, inheritedCeo)})
               AND ${liveDeliveryTarget("outbox")}`,
           [token, now, row.message_id],
         );
@@ -1943,7 +1963,8 @@ export class Outbox {
   /** Read-only candidates; a roster response must still match the target when it returns. */
   pendingCeoBuzzSignerRoutes(): OutboxMessage[] {
     return this.db.all<RawOutbox>(`SELECT o.* FROM outbox o WHERE o.kind = 'CEO_NOTIFICATION'
-      AND o.status = 'PENDING' AND ${liveDeliveryTarget("o")} AND ${ceoBuzzRouteSql("o", this.#ceoDelivery !== null)}
+      AND o.status = 'PENDING' AND ${liveDeliveryTarget("o")}
+      AND ${ceoBuzzRouteSql("o", this.#ceoDelivery !== null, inheritedCeoBuzzHolder(this.db)?.sessionId ?? null)}
       AND (o.reason_code IN ('BUZZ_SIGNER_NOT_REGISTERED','BUZZ_SIGNER_MEMBERSHIP_UNVERIFIED','BUZZ_LOCAL_SEND_POLICY_REFUSED','BUZZ_SEND_POLICY_BINDING_UNVERIFIED') OR o.failure_class = 'contract')
       ORDER BY o.created_at, o.rowid`).filter(row => (row.reason_code === ReasonCode.BUZZ_SIGNER_NOT_REGISTERED || row.reason_code === ReasonCode.BUZZ_SIGNER_MEMBERSHIP_UNVERIFIED || row.reason_code === ReasonCode.BUZZ_LOCAL_SEND_POLICY_REFUSED || row.reason_code === ReasonCode.BUZZ_SEND_POLICY_BINDING_UNVERIFIED ||
         isBuzzSignerRefusal(row.last_error ?? "")) && ceoBuzzHistoryIsPrePost(this.db, row)).map(hydrate);
@@ -1954,12 +1975,14 @@ export class Outbox {
    */
   resumeCeoBuzzSigner(message: OutboxMessage, destination: SentDestination, registered: boolean, policyBinding?: BuzzPolicyBinding, policyCheck?: BuzzPolicyReadiness): boolean {
     return this.db.tx(() => {
-      const row = this.db.get<RawOutbox>(`SELECT o.* FROM outbox o JOIN sessions s ON s.session_id = o.target_session_id
+      const row = this.db.get<RawOutbox>(`SELECT o.* FROM outbox o
         WHERE o.message_id = ? AND o.status = 'PENDING' AND o.target_session_id = ? AND o.binding_generation = ?
-          AND o.payload_digest = ? AND s.buzz_address = ? AND s.buzz_actor_id = ? AND ${liveDeliveryTarget("o")}
+          AND o.payload_digest = ? AND ${liveDeliveryTarget("o")}
           AND (o.reason_code IN ('BUZZ_SIGNER_NOT_REGISTERED','BUZZ_SIGNER_MEMBERSHIP_UNVERIFIED','BUZZ_LOCAL_SEND_POLICY_REFUSED','BUZZ_SEND_POLICY_BINDING_UNVERIFIED') OR o.failure_class = 'contract')`,
-      [message.messageId, message.targetSessionId, message.bindingGeneration, message.payloadDigest, destination.room, destination.recipient]);
-      if (!row || !ceoBuzzHistoryIsPrePost(this.db, row)) return false;
+      [message.messageId, message.targetSessionId, message.bindingGeneration, message.payloadDigest]);
+      const current = ceoNotificationBuzzDestination(this.db, message.targetSessionId);
+      if (!row || current?.room !== destination.room || current.recipient !== destination.recipient ||
+        !ceoBuzzHistoryIsPrePost(this.db, row)) return false;
       if (row.failure_class === "contract") {
         if (!isBuzzSignerRefusal(row.last_error ?? "")) return false;
         this.#recordSignerNotReady(hydrate(row), destination, null, "LEGACY_SEND_REFUSAL", row.attempts);
