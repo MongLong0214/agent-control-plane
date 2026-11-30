@@ -109,6 +109,8 @@ export interface BuzzPeerCurrentCeo {
   readonly sessionId: string;
   /** Live runtime identity, or the latest non-null identity from a CEO binding's session. */
   readonly channelIdentity: string | null;
+  /** `active`: bound. `runtime-lost`: revoked only because the runtime died; mail is kept queued. `decision`: refused. */
+  readonly standing: "active" | "runtime-lost" | "decision";
   readonly generationStartedAt: string;
   /** Retained for receipt compatibility; peer admission has no recovery boundary. */
   readonly recoveryBoundary: string | null;
@@ -224,7 +226,8 @@ export const peerProofIsCurrent = (
    */
   successorOf: (proofCto: PeerProofCto) => boolean = noSuccessor,
 ): boolean => {
-  if (!source || !ceo) return false;
+  // Handed over only while the CEO is bound; while its runtime is lost the message stays queued, for the same identity's return.
+  if (!source || !ceo || ceo.standing !== "active") return false;
   const stored = source.proof;
   if (!stored || typeof stored !== "object" || Array.isArray(stored)) return false;
   const proof = stored as Record<string, unknown>;
@@ -627,6 +630,7 @@ export class BuzzMessageIngress {
       !peers ||
       !ceo ||
       ceo.channelIdentity === null ||
+      ceo.standing === "decision" ||
       !sameChannelIdentity(ceo.channelIdentity, input.actor.trim())
     ) {
       return deny(

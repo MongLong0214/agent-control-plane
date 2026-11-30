@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 
 import { BuzzChannelRelay, type ChannelNotification } from "../buzz/buzz-channel.ts";
 import { buildChannelMcpServer, emitChannelNotification } from "../buzz/buzz-channel-mcp.ts";
-import { answeredSinceReader, backlogReader, ceoPubkeyResolver, ceoStandingReader, inBandPendingReader } from "../buzz/buzz-channel-daemon-reads.ts";
+import { answeredSinceReader, backlogReader, ceoRecordReader, inBandPendingReader } from "../buzz/buzz-channel-daemon-reads.ts";
 import {
   appendChannelReceipt,
   fileChannelStateStore,
@@ -31,7 +31,7 @@ import { loadBuzzSubscriberKey, readBuzzSubscriberConfig } from "../buzz/buzz-me
 
 const USAGE =
   "usage: buzz-channel --project-id <id> --key-file <absolute path> --room <room id> [--room <room id>] " +
-  "--state-dir <dir> [--relay-url <wss url>] [--ceo-pubkey <hex>] [--key-encoding hex|nsec] [--launch-id <id>] [--history-before <unix seconds>]";
+  "--state-dir <dir> [--relay-url <wss url>] [--key-encoding hex|nsec] [--launch-id <id>] [--history-before <unix seconds>]";
 
 interface Args {
   projectId: string;
@@ -40,7 +40,6 @@ interface Args {
   rooms: string[];
   stateDir: string;
   relayUrl: string | null;
-  ceoPubkeys: string[];
   /** The launch that started this server, written into every receipt so the launcher can tell its own. */
   launchId: string | null;
   /** A fresh conversation's switch time: a message signed before it is shown as history. */
@@ -48,7 +47,7 @@ interface Args {
 }
 
 export const parseBuzzChannelArgs = (argv: readonly string[]): Args => {
-  const out: Args = { projectId: "", keyFile: "", keyEncoding: "hex", rooms: [], stateDir: "", relayUrl: null, ceoPubkeys: [], launchId: null, historyBefore: null };
+  const out: Args = { projectId: "", keyFile: "", keyEncoding: "hex", rooms: [], stateDir: "", relayUrl: null, launchId: null, historyBefore: null };
   for (let i = 0; i < argv.length; i += 2) {
     const flag = argv[i];
     const value = argv[i + 1];
@@ -61,7 +60,6 @@ export const parseBuzzChannelArgs = (argv: readonly string[]): Args => {
     } else if (flag === "--room") out.rooms.push(value);
     else if (flag === "--state-dir") out.stateDir = value;
     else if (flag === "--relay-url") out.relayUrl = value;
-    else if (flag === "--ceo-pubkey") out.ceoPubkeys.push(value);
     else if (flag === "--launch-id") {
       if (!/^[A-Za-z0-9][A-Za-z0-9-]{3,63}$/u.test(value)) throw new Error("--launch-id must be 4 to 64 letters, digits or dashes");
       out.launchId = value;
@@ -75,7 +73,6 @@ export const parseBuzzChannelArgs = (argv: readonly string[]): Args => {
   if (!isAbsolute(out.keyFile) || normalize(out.keyFile) !== out.keyFile) throw new Error("--key-file must be an absolute normalized path");
   if (out.rooms.length === 0) throw new Error("--room is required");
   if (!isAbsolute(out.stateDir)) throw new Error("--state-dir must be an absolute path");
-  for (const pubkey of out.ceoPubkeys) if (!/^[0-9a-f]{64}$/u.test(pubkey)) throw new Error("--ceo-pubkey must be 64 hex characters");
   return out;
 };
 
@@ -110,18 +107,16 @@ export const runBuzzChannel = async (argv: readonly string[]): Promise<number> =
     if (!relayUrl?.startsWith("wss://")) throw new Error("no wss relay url: pass --relay-url or configure the daemon's relay");
     const key = loadBuzzSubscriberKey({ privateKeyFile: args.keyFile, encoding: args.keyEncoding, rooms: args.rooms }, "channel identity");
     trimChannelReceipts(args.stateDir, args.projectId);
-    // The bound CEO is read from the daemon's database when a message arrives, not copied at launch, so a CEO re-claim is
-    // followed, and by the daemon's own rule. The database is opened for each read and closed again: this process holds
-    // nothing of the daemon's between reads, so a deploy that stops the daemon finds no holder.
-    const ceoPubkeys = args.ceoPubkeys.length > 0 ? (): readonly string[] => args.ceoPubkeys : ceoPubkeyResolver(args.stateDir);
+    // Who the CEO is, and whether it may be delivered to now, are read from the daemon's one CEO record when an event is
+    // decided, never cached or pinned: a rotation or a re-claim is followed at once. The database is opened for each read and
+    // closed again, so this process holds nothing of the daemon's between reads and a deploy finds no holder.
+    const ceoRecord = ceoRecordReader(args.stateDir);
     relay = new BuzzChannelRelay({
       relayUrl,
       projectId: args.projectId,
       secretKey: key.secretKey,
       rooms: args.rooms,
-      ceoPubkeys,
-      // Whether that identity may be delivered to now (bound), held (runtime lost) or refused (a decision), from the same record.
-      ...(args.ceoPubkeys.length > 0 ? {} : { ceoStanding: ceoStandingReader(args.stateDir) }),
+      ceoRecord,
       ownerPubkeys: readBuzzOwnerPubkeys(args.stateDir),
       store: fileChannelStateStore(args.stateDir, args.projectId),
       // What the daemon's queue still holds for this role: delivered once, oldest first, when the relay first accepts the channel.

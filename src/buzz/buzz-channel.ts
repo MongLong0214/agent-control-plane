@@ -15,7 +15,7 @@ import {
  *
  * One instance is one CTO identity in its project's room(s): it holds that CTO's own key, an
  * authenticated relay subscription, and nothing else. It never holds the CEO's key and cannot be
- * given one: `signer` is whatever key the instance was built with, `ceoPubkeys` only ever names who
+ * given one: `signer` is whatever key the instance was built with, the CEO's key only ever names who
  * may be heard, and construction refuses a key whose public half is a heard actor.
  *
  * What it delivers is deliberately narrower than what the daemon's mention subscriber admits. The
@@ -217,14 +217,16 @@ export interface BuzzChannelOptions {
   readonly secretKey: Uint8Array;
   /** The project's room(s). Both subscription and reply are scoped to exactly these. */
   readonly rooms: readonly string[];
-  /** The bound CEO actor(s), read when an event arrives so a CEO re-claim is followed. */
-  readonly ceoPubkeys: () => readonly string[];
+  /** Fixed CEO key(s), for a harness that has no daemon database. The daemon's record, `ceoRecord`, is what production reads. */
+  readonly ceoPubkeys?: () => readonly string[];
   /**
-   * May that CEO identity be delivered to now, from the newest CEO assignment: `active` delivers, `runtime-lost` (revoked
-   * only because its runtime died) holds the event in the channel's state until the same identity is bound again, and
-   * `decision` (an operator, owner, handoff or rotation revoked it) refuses. Absent means `active`.
+   * The daemon's one CEO record, read fresh each time an event is decided and never cached: who the CEO is (`identity`) and
+   * whether it may be delivered to now (`standing`), from the same read so a rotation cannot fall between them. `active`
+   * delivers, `runtime-lost` (revoked only because its runtime died) holds the event in the channel's state until the same
+   * identity is bound again, `decision` (an operator, owner, handoff or rotation ended it) refuses. When given it is the
+   * only source of the CEO's key.
    */
-  readonly ceoStanding?: () => "active" | "runtime-lost" | "decision";
+  readonly ceoRecord?: () => { readonly identity: string | null; readonly standing: "active" | "runtime-lost" | "decision" } | null;
   readonly ownerPubkeys: readonly string[];
   /** Hands one notification to the session. Resolves once it is written to the transport. */
   readonly onNotification: (notification: ChannelNotification) => Promise<void>;
@@ -436,7 +438,7 @@ export class BuzzChannelRelay {
     for (const room of options.rooms) {
       if (!ROOM_SHAPE.test(room)) throw new Error("a Buzz channel room is not a room id");
     }
-    const heard = new Set([...options.ownerPubkeys, ...options.ceoPubkeys()]);
+    const heard = new Set([...options.ownerPubkeys, ...this.#ceo().keys]);
     if (heard.has(this.pubkey)) {
       // The refusal that makes "a reply cannot be signed with the CEO key" structural: a process
       // started with a key that belongs to the heard side is the wrong process, not a configuration.
@@ -501,9 +503,10 @@ export class BuzzChannelRelay {
     const rooms = tagValues(event, "h");
     const room = rooms.length === 1 ? rooms[0]! : "";
     if (room === "" || !this.#o.rooms.includes(room)) return { deliver: false, reason: "other-room" };
-    const role = this.#roleOf(event.pubkey);
+    const ceo = this.#ceo();
+    const role = this.#roleOf(event.pubkey, ceo.keys);
     if (role === null) return { deliver: false, reason: "unbound-actor" };
-    if (role === "ceo" && this.#ceoStanding() === "decision") return { deliver: false, reason: "ceo-revoked" };
+    if (role === "ceo" && ceo.standing === "decision") return { deliver: false, reason: "ceo-revoked" };
     const recipients = tagValues(event, "p");
     const replyTo = replyToOf(event);
     if (recipients.length > 1 || (recipients.length === 1 && recipients[0] !== this.pubkey)) {
@@ -519,21 +522,26 @@ export class BuzzChannelRelay {
     const ownerOpen = role === "owner" && recipients.length === 0 && tagValues(event, "e").length === 0;
     if (!mentionsMe && !inThread && !ownerOpen) return { deliver: false, reason: "not-addressed" };
     if (this.#events.get(event.id)?.delivered === true) return { deliver: false, reason: "duplicate" };
-    if (role === "ceo" && this.#ceoStanding() === "runtime-lost") return { deliver: false, reason: "ceo-held" };
+    if (role === "ceo" && ceo.standing === "runtime-lost") return { deliver: false, reason: "ceo-held" };
     return { deliver: true, role, room, replyTo };
   }
 
-  #ceoStanding(): "active" | "runtime-lost" | "decision" {
+  /** The CEO's key(s) and standing from one read; unreadable is a CEO that is neither named nor decided. */
+  #ceo(): { keys: readonly string[]; standing: "active" | "runtime-lost" | "decision" } {
     try {
-      return this.#o.ceoStanding?.() ?? "active";
+      if (this.#o.ceoRecord !== undefined) {
+        const record = this.#o.ceoRecord();
+        return record === null ? { keys: [], standing: "decision" } : { keys: record.identity === null ? [] : [record.identity], standing: record.standing };
+      }
+      return { keys: this.#o.ceoPubkeys?.() ?? [], standing: "active" };
     } catch {
-      return "runtime-lost";
+      return { keys: [], standing: "runtime-lost" };
     }
   }
 
   /** Who an author is to this channel: a declared owner, the bound CEO, or nobody. The author decides, never the text. */
-  #roleOf(pubkey: string): ChannelSenderRole | null {
-    return this.#o.ownerPubkeys.includes(pubkey) ? "owner" : this.#o.ceoPubkeys().includes(pubkey) ? "ceo" : null;
+  #roleOf(pubkey: string, ceoKeys: readonly string[] = this.#ceo().keys): ChannelSenderRole | null {
+    return this.#o.ownerPubkeys.includes(pubkey) ? "owner" : ceoKeys.includes(pubkey) ? "ceo" : null;
   }
 
   /** Signs with this CTO's key, threads under `eventId` in `room`, and waits for the relay's verdict. */
@@ -675,7 +683,7 @@ export class BuzzChannelRelay {
     const since = resume === null
       ? this.#sched.nowSeconds() - FIRST_START_LOOKBACK_SECONDS
       : Math.max(0, resume - RESUME_OVERLAP_SECONDS);
-    const authors = [...new Set([...this.#o.ownerPubkeys, ...this.#o.ceoPubkeys()])];
+    const authors = [...new Set([...this.#o.ownerPubkeys, ...this.#ceo().keys])];
     const filters: Record<string, unknown>[] = [
       { kinds: [BUZZ_MENTION_KIND], "#p": [this.pubkey], "#h": [...this.#o.rooms], since },
     ];
@@ -947,8 +955,21 @@ export class BuzzChannelRelay {
       const rooms = tagValues(event, "h");
       const room = rooms.length === 1 ? rooms[0]! : "";
       if (room === "" || !this.#o.rooms.includes(room)) continue;
-      const role = this.#roleOf(event.pubkey);
-      if (role === null) continue;
+      const ceo = this.#ceo();
+      const role = this.#roleOf(event.pubkey, ceo.keys);
+      if (role === null) {
+        this.#o.onDiagnostic?.(`refused queued event ${event.id} in this room from ${event.pubkey}: not the owner or the CEO's recorded Buzz identity (unbound-actor)`);
+        continue;
+      }
+      if (role === "ceo" && ceo.standing !== "active") {
+        if (ceo.standing === "decision") {
+          this.#o.onDiagnostic?.(`refused queued event ${event.id} from ${event.pubkey}: the CEO binding was revoked by a decision, not a runtime loss (ceo-revoked)`);
+        } else {
+          this.#held.set(event.id, event);
+          this.#o.onDiagnostic?.(`holding queued event ${event.id} from the CEO: its runtime is lost; delivered once the same CEO identity is bound again (ceo-held)`);
+        }
+        continue;
+      }
       await this.#emit(event, { role, room, replyTo: replyToOf(event) }, false);
     }
     this.#persist();
@@ -976,9 +997,8 @@ export class BuzzChannelRelay {
    */
   async #releaseHeld(): Promise<void> {
     if (this.#held.size === 0) return;
-    const standing = this.#ceoStanding();
+    const { keys: ceoKeys, standing } = this.#ceo();
     if (standing === "runtime-lost") return;
-    const ceoKeys = this.#o.ceoPubkeys();
     for (const event of [...this.#held.values()]) {
       if (this.#closed) return;
       if (standing === "active" && ceoKeys.includes(event.pubkey)) {

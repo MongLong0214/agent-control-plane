@@ -1,3 +1,4 @@
+import { ReasonCode } from "../../src/core/reason-codes.ts";
 import { symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -114,7 +115,7 @@ const bindCeo = (h: Harness, sessionId: string) => {
  * `revoke` is false — revoked with `revokeReason` (by default a continuity reason). Its process is
  * dead unless `incumbentAlive`, in which case the incumbent row records this live test process.
  */
-const scene = (options: { revoke?: boolean; revokeReason?: string; incumbentAlive?: boolean } = {}): Scene => {
+const scene = (options: { revoke?: boolean; revokeReason?: string; incumbentAlive?: boolean; recoveryRecorded?: boolean } = {}): Scene => {
   const h = makeHarness();
   harnesses.push(h);
   const home = tempDir("acp-auto-adopt-");
@@ -129,6 +130,12 @@ const scene = (options: { revoke?: boolean; revokeReason?: string; incumbentAliv
   const actorId = h.cp.db.get<{ actor_id: string }>("SELECT actor_id FROM assignments WHERE role_key = 'CEO'")!.actor_id;
   if (options.revoke !== false) {
     expect(h.cp.bindings.revoke("CEO", options.revokeReason ?? FAILOVER_REFUSED).allowed).toBe(true);
+    // What dead-binding recovery writes beside its revoke, in the same transaction: the structured marker.
+    if (options.recoveryRecorded === true) {
+      h.cp.audit.record({ kind: "DEAD_BINDING_RECOVERED", reasonCode: ReasonCode.OK, roleKey: "CEO",
+        evidence: { assignmentId: h.cp.db.get<{ assignment_id: string }>("SELECT assignment_id FROM assignments WHERE role_key = 'CEO'")!.assignment_id,
+          releasedGeneration: bound.value.bindingGeneration } });
+    }
   }
   const token = readProcessStartToken(process.pid);
   expect(token).not.toBeNull();
@@ -214,9 +221,15 @@ describe("Hermes CEO auto-adoption — only a revocation continuity wrote", () =
   });
 
   it("adopts again after a liveness-only revocation by the dead-binding sweep (2026-11-30 incident)", async () => {
-    const s = scene({ revokeReason: "dead canonical binding recovery: session ses_x process 123 is gone" });
+    const s = scene({ revokeReason: "dead canonical binding recovery: session ses_x process 123 is gone", recoveryRecorded: true });
     expect(await s.auto().tick("periodic")).toMatchObject({ attempted: true, decision: { allowed: true } });
     expect(s.h.cp.bindings.active("CEO")?.bindingGeneration).toBe(s.revokedGeneration + 1);
+  });
+
+  it("does not adopt an operator's revoke whose reason merely starts with the recovery text (no recovery was recorded)", async () => {
+    const s = scene({ revokeReason: "dead canonical binding recovery: leave the CEO disabled until I approve" });
+    expect(await s.auto().tick("periodic")).toEqual({ attempted: false, skipped: "REVOKED_BY_DECISION" });
+    expect(s.h.cp.bindings.active("CEO")).toBeNull();
   });
 
   it("does not attempt after an operator's or owner's revocation, and the operator can still adopt", async () => {

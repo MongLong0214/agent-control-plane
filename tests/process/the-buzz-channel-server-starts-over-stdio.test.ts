@@ -45,7 +45,7 @@ describe("the channel server over stdio", () => {
     const client = new Client({ name: "claude-code-stand-in", version: "0" }, { capabilities: {} });
     const transport = new StdioClientTransport({
       command: process.execPath,
-      args: args(f, ["--ceo-pubkey", getPublicKey(generateSecretKey())]),
+      args: args(f, []),
       env: { PATH: process.env["PATH"] ?? "", HOME: process.env["HOME"] ?? "" },
       stderr: "pipe",
     });
@@ -66,7 +66,7 @@ describe("the channel server over stdio", () => {
     const client = new Client({ name: "claude-code-stand-in", version: "0" }, { capabilities: {} });
     const transport = new StdioClientTransport({
       command: process.execPath,
-      args: args(f, ["--ceo-pubkey", getPublicKey(generateSecretKey()), "--launch-id", "launch-0001"]),
+      args: args(f, ["--launch-id", "launch-0001"]),
       env: { PATH: process.env["PATH"] ?? "", HOME: process.env["HOME"] ?? "" },
       stderr: "pipe",
     });
@@ -99,7 +99,7 @@ describe("the channel server over stdio", () => {
     const client = new Client({ name: "claude-code-stand-in", version: "0" }, { capabilities: {} });
     const transport = new StdioClientTransport({
       command: process.execPath,
-      args: [...SOURCE_NODE, linked, ...args(f, ["--ceo-pubkey", getPublicKey(generateSecretKey())]).slice(SOURCE_NODE.length + 1)],
+      args: [...SOURCE_NODE, linked, ...args(f, []).slice(SOURCE_NODE.length + 1)],
       env: { PATH: process.env["PATH"] ?? "", HOME: process.env["HOME"] ?? "" },
       stderr: "pipe",
     });
@@ -120,12 +120,11 @@ describe("the channel server over stdio", () => {
     expect(offenders).toEqual([]);
   });
 
-  it("refuses to start with a key that is also the CEO's, and says only a closed reason", () => {
+  it("has no way to pin the CEO's key: the daemon's record is the only source, so --ceo-pubkey is an unknown argument", () => {
     const f = files();
     const run = spawnSync(process.execPath, args(f, ["--ceo-pubkey", f.pubkey]), { encoding: "utf8", timeout: 20_000 });
-    expect(run.status).toBe(3);
-    expect(run.stderr).toMatch(/not this CTO's own/u);
-    expect(run.stderr).not.toContain(Buffer.from(f.secret).toString("hex"));
+    expect(run.status).toBe(2);
+    expect(run.stderr).toMatch(/unknown argument --ceo-pubkey/u);
   });
 
   it("refuses a missing room, a relative key path, and a key readable by others", () => {
@@ -135,7 +134,7 @@ describe("the channel server over stdio", () => {
     const relative = spawnSync(process.execPath, [...SOURCE_NODE, ENTRY, "--project-id", "demo", "--key-file", "cto.priv", "--room", ROOM, "--state-dir", f.state], { encoding: "utf8", timeout: 20_000 });
     expect(relative.status).toBe(2);
     chmodSync(f.keyFile, 0o644);
-    const open = spawnSync(process.execPath, args(f, ["--ceo-pubkey", getPublicKey(generateSecretKey())]), { encoding: "utf8", timeout: 20_000 });
+    const open = spawnSync(process.execPath, args(f, []), { encoding: "utf8", timeout: 20_000 });
     expect(open.status).toBe(3);
     expect(open.stderr).toMatch(/readable beyond its owner/u);
   });

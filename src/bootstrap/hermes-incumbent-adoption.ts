@@ -5,7 +5,7 @@ import { type Decision, allow, deny } from "../core/errors.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
 import { Role, SessionLifecycle, roleKeyFor, type RoleBinding } from "../domain/types.ts";
 import { isRuntimeLossRevocationReason } from "../continuity/continuity-kernel.ts";
-import { probeSessionLiveness } from "../daemon/dead-binding-recovery.ts";
+import { deadBindingRecoveredSql, probeSessionLiveness } from "../daemon/dead-binding-recovery.ts";
 import { runHermesTargetBind, type HermesTargetBindResponse } from "../runtime/hermes-target-bind.ts";
 import {
   headAdvanceTransaction,
@@ -63,13 +63,13 @@ export const createHermesIncumbentAdoption = (cp: ControlPlane, options: {
     const automatic = request.automatic;
     /** For an automatic adoption, the newest CEO generation must still be the eligible one, as it was. */
     const stillEligible = (row: { assignment_id: string; binding_generation: number; status: string;
-      revoked_reason: string | null }): boolean => {
+      revoked_reason: string | null; recovered: number }): boolean => {
       if (automatic === undefined) return true;
       if (row.assignment_id !== automatic.assignmentId) return false;
       if (row.binding_generation !== automatic.generation) return false;
       if (row.status !== "REVOKED") return false;
       if (row.revoked_reason !== automatic.revokedReason) return false;
-      return isRuntimeLossRevocationReason(row.revoked_reason);
+      return isRuntimeLossRevocationReason(row.revoked_reason, row.recovered === 1);
     };
     let proof: GatewayIncumbentProof | null;
     try { proof = await options.gatewayOrigin(); } catch { return refuse(); }
@@ -82,8 +82,9 @@ export const createHermesIncumbentAdoption = (cp: ControlPlane, options: {
     if (!startedAt || readProcessStartToken(proof.process_pid) !== proof.process_started_at) return refuse();
     if (cp.bindings.active("CEO")) return refuse();
     const newestCeo = () => cp.db.get<{ assignment_id: string; actor_id: string; binding_generation: number;
-      session_id: string; session_incarnation: string; status: string; revoked_reason: string | null }>(
-      `SELECT assignment_id, actor_id, binding_generation, session_id, session_incarnation, status, revoked_reason
+      session_id: string; session_incarnation: string; status: string; revoked_reason: string | null; recovered: number }>(
+      `SELECT assignment_id, actor_id, binding_generation, session_id, session_incarnation, status, revoked_reason,
+              ${deadBindingRecoveredSql("assignments")} AS recovered
          FROM assignments WHERE role_key = 'CEO' ORDER BY binding_generation DESC LIMIT 1`,
     );
     const previous = newestCeo();

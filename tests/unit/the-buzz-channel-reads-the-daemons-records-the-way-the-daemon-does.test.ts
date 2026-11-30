@@ -2,7 +2,8 @@ import { afterAll, describe, expect, it } from "vitest";
 import { finalizeEvent, generateSecretKey, getPublicKey } from "nostr-tools/pure";
 
 import { BuzzChannelRelay } from "../../src/buzz/buzz-channel.ts";
-import { answeredSinceReader, ceoPubkeysFromDb, queuedBuzzBacklog } from "../../src/buzz/buzz-channel-daemon-reads.ts";
+import { answeredSinceReader, queuedBuzzBacklog } from "../../src/buzz/buzz-channel-daemon-reads.ts";
+import { readCeoRecord } from "../../src/session/ceo-buzz-identity.ts";
 import { Role, SessionLifecycle, roleKeyFor } from "../../src/domain/types.ts";
 import { MessageKind } from "../../src/outbox/envelope.ts";
 import { cleanupTempDirs, makeCore, makeRepo, seedRun } from "../helpers/fixtures.ts";
@@ -17,6 +18,10 @@ afterAll(cleanupTempDirs);
  */
 
 const ROOM = "6dcb2a67-b130-4c3c-8280-c32756a1c26a";
+const ceoPubkeysFromDb = (db: Parameters<typeof readCeoRecord>[0]): readonly string[] => {
+  const record = readCeoRecord(db);
+  return record?.identity ? [record.identity] : [];
+};
 const ceo = generateSecretKey();
 const ceoPub = getPublicKey(ceo);
 const cto = generateSecretKey();
@@ -65,21 +70,6 @@ describe("the CEO's key is resolved by the daemon's own rule", () => {
     });
     const mention = finalizeEvent({ kind: 9, created_at: 1_794_994_481, tags: [["h", ROOM], ["e", "ab".repeat(32), "", "root"], ["e", "cd".repeat(32), "", "reply"], ["p", ctoPub]], content: "@cto-lpm HOLD" }, ceo);
     expect(relay.classify(mention)).toMatchObject({ deliver: true, role: "ceo", room: ROOM });
-  });
-
-  it("keeps naming the CEO while its binding is revoked for liveness, delivers its event, and refuses a never-CEO key", () => {
-    const { core } = liveShaped();
-    expect(core.bindings.revoke(roleKeyFor(Role.CEO), "dead canonical binding recovery: session s process 1 is gone").allowed).toBe(true);
-    expect(core.bindings.active(roleKeyFor(Role.CEO))).toBeNull();
-    const relay = new BuzzChannelRelay({
-      relayUrl: "wss://relay.example.test", projectId: "prj_logic", secretKey: cto, rooms: [ROOM],
-      ceoPubkeys: () => ceoPubkeysFromDb(core.db), ownerPubkeys: [], onNotification: async () => undefined,
-    });
-    const tags = [["h", ROOM], ["e", "ab".repeat(32), "", "root"], ["e", "cd".repeat(32), "", "reply"], ["p", ctoPub]];
-    expect(relay.classify(finalizeEvent({ kind: 9, created_at: 1_794_994_481, tags, content: "x" }, ceo)))
-      .toMatchObject({ deliver: true, role: "ceo" });
-    expect(relay.classify(finalizeEvent({ kind: 9, created_at: 1_794_994_481, tags, content: "x" }, generateSecretKey())))
-      .toEqual({ deliver: false, reason: "unbound-actor" });
   });
 
   it("prefers the live session's own identity when it has one, and hears nobody when no CEO is bound", () => {

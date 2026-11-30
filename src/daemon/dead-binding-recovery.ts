@@ -230,6 +230,14 @@ export interface DeadBindingRecoveryReceipt {
  * fact a reader of `assignments.revoked_reason` has that the generation was released as proven gone
  * (`RunEngine`'s continuity-hold hand-over reads it).
  */
+/**
+ * SQL that is true when ACP itself recorded this assignment's release as a dead-binding recovery: the
+ * `DEAD_BINDING_RECOVERED` row the recovery writes in the same transaction as the revoke. The reason text is
+ * free text any revoker can write; this record is not, so it alone says a revocation was a runtime loss.
+ */
+export const deadBindingRecoveredSql = (assignmentAlias: string): string =>
+  `EXISTS (SELECT 1 FROM audit_events WHERE kind = 'DEAD_BINDING_RECOVERED' AND json_extract(evidence_json, '$.assignmentId') = ${assignmentAlias}.assignment_id)`;
+
 export const DEAD_CANONICAL_BINDING_RECOVERY_REASON_PREFIX = "dead canonical binding recovery: ";
 
 /** The actor the daemon's dead-session sweep writes into the `DEAD_BINDING_RECOVERED` record. */

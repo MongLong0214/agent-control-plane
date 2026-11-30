@@ -18,6 +18,7 @@ import { deny } from "../../src/core/errors.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
 import {
   buzzMentionInputFor,
+  buzzPeerRegistry,
   buzzMentionSubscriberRegistry,
   ownerMessageLedger,
   createBuzzMessageIngress,
@@ -1263,6 +1264,80 @@ describe("#1038 the subscriber's sink presents what the relay signed", () => {
         event: fixture.mention(fixture.owner),
       });
       expect(ownerInput.peer).toBeUndefined();
+    } finally {
+      await fixture.close();
+    }
+  });
+});
+
+/** What dead-binding recovery records beside its revoke: the structured marker, not the reason's text. */
+const loseCeoRuntime = (fixture: PeerFixture): void => {
+  const { harness } = fixture;
+  const assignment = harness.cp.db.get<{ assignment_id: string; binding_generation: number }>(
+    "SELECT assignment_id, binding_generation FROM assignments WHERE role_key = 'CEO' ORDER BY binding_generation DESC LIMIT 1", [])!;
+  expect(harness.cp.bindings.revoke(roleKeyFor(Role.CEO), "dead canonical binding recovery: process is gone").reasonCode).toBe(ReasonCode.OK);
+  harness.cp.audit.record({
+    kind: "DEAD_BINDING_RECOVERED", reasonCode: ReasonCode.OK, roleKey: roleKeyFor(Role.CEO),
+    evidence: { assignmentId: assignment.assignment_id, releasedGeneration: assignment.binding_generation },
+  });
+  expect(harness.cp.sessions.transition(fixture.ceoSession.sessionId, SessionLifecycle.STOPPED, "gone").reasonCode).toBe(ReasonCode.OK);
+};
+
+describe("the CEO's identity is the one record, not the runtime binding (2026-11-30)", () => {
+  const claimOf = (value: unknown): { claimed: { text: string; messageId: string } | null } => value as never;
+
+  it("keeps CEO mail queued, not refused, while only the runtime is lost, and hands it over once after the same identity is bound again", async () => {
+    const fixture = await startPeerFixture();
+    try {
+      const queuedBefore = fixture.mention(fixture.ceo, { text: "queued before the loss" });
+      await fixture.relayDelivers(queuedBefore);
+      loseCeoRuntime(fixture);
+      expect(buzzPeerRegistry(fixture.harness.cp).currentCeo()).toMatchObject({ channelIdentity: fixture.ceo.pubkey, standing: "runtime-lost" });
+
+      const during = fixture.mention(fixture.ceo, { text: "sent while unbound" });
+      await fixture.relayDelivers(during);
+      expect(fixture.refusedWith(ReasonCode.INGRESS_ACTOR_NOT_ALLOWLISTED)).toBe(0);
+      expect(fixture.peerRows()).toHaveLength(2);
+
+      const ledger = ownerMessageLedger(fixture.harness.cp);
+      const withheld = ledger.claim(fixture.holder());
+      expect(claimOf(withheld.allowed ? withheld.value : null).claimed).toBeNull();
+      expect(fixture.peerRows().map((row) => row.status)).toEqual(["PENDING", "PENDING"]);
+
+      bindCeoSession(fixture.harness, readySession(fixture.harness, "ceo-readopted", null));
+      const texts: string[] = [];
+      for (let i = 0; i < 3; i += 1) {
+        const taken = ledger.claim(fixture.holder());
+        const claimed = claimOf(taken.allowed ? taken.value : null).claimed;
+        if (claimed === null) break;
+        texts.push(claimed.text);
+        expect(ledger.complete(claimed.messageId, fixture.holder()).reasonCode).toBe(ReasonCode.OK);
+      }
+      expect(texts).toEqual(["queued before the loss", "sent while unbound"]);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  it("refuses CEO mail once an operator ended the binding, though the assignment row still names the key", async () => {
+    const fixture = await startPeerFixture();
+    try {
+      expect(fixture.harness.cp.bindings.revoke(roleKeyFor(Role.CEO), "operator stopped the CEO").reasonCode).toBe(ReasonCode.OK);
+      expect(buzzPeerRegistry(fixture.harness.cp).currentCeo()).toMatchObject({ standing: "decision" });
+      await fixture.relayDelivers(fixture.mention(fixture.ceo, { text: "after the operator stopped it" }));
+      expect(fixture.refusedWith(ReasonCode.INGRESS_ACTOR_NOT_ALLOWLISTED)).toBe(1);
+      expect(fixture.peerRows()).toEqual([]);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  it("names the assignment session's key, not the serving runtime's, after a same-generation runtime move", async () => {
+    const fixture = await startPeerFixture();
+    try {
+      const moved = moveCeoRuntime(fixture);
+      bindChannelIdentity(fixture.harness, moved, fixture.ceoNext.pubkey);
+      expect(buzzPeerRegistry(fixture.harness.cp).currentCeo()?.channelIdentity).toBe(fixture.ceo.pubkey);
     } finally {
       await fixture.close();
     }
