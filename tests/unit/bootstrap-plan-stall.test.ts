@@ -58,7 +58,7 @@ describe("the ack-only stall: a driven bootstrap owner that acknowledges its RUN
       const { runId, ownerSessionId } = await f.dispatchBootstrap();
       // The attestation, then the RUN_DISPATCH's work turn, which only acknowledged.
       await f.awaitFinishedTurns(ownerSessionId, 1);
-      expect(owner.acknowledged).toEqual([expect.objectContaining({ kind: MessageKind.RUN_DISPATCH, ok: true })]);
+      expect(owner.read).toEqual([expect.objectContaining({ kind: MessageKind.RUN_DISPATCH, status: "ACKED" })]);
       expect(runDispatches(f, runId)).toEqual([{ generation: 1, status: "ACKED" }]);
       expect(planOf(f, runId)).toBeNull();
       // Nothing addressed to it is pending, so the outbox's own re-wake has nothing to wake it for.
@@ -109,10 +109,10 @@ describe("the ack-only stall: a driven bootstrap owner that acknowledges its RUN
       const { runId, ownerSessionId } = await f.dispatchBootstrap();
       // That turn now also submits the result, which runs the review: waited for, however long it takes under load.
       await f.awaitFinishedTurns(ownerSessionId, 1);
-      // The RUN_DISPATCH's own turn carries the directive, and the ack rule is still there.
+      // The RUN_DISPATCH's own turn carries the directive, and no ack rule: the read settled it.
       const prompt = owner.prompts[0]!;
       expect(prompt).toContain(RUN_DISPATCH_DIRECTIVE);
-      expect(prompt).toContain("then acknowledge the RUN_DISPATCH with mcp__acp-cto__run_ack");
+      expect(prompt).not.toContain("run_ack");
       expect(prompt).toContain("Act on each message as its kind requires");
       expect(planOf(f, runId)).not.toBeNull();
       expect(runDispatches(f, runId)).toEqual([{ generation: 1, status: "ACKED" }]);
