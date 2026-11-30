@@ -1,4 +1,4 @@
-import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { mkdirSync, readFileSync, rmSync, writeFileSync, realpathSync, statSync, symlinkSync, chmodSync, existsSync, readdirSync, renameSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -16,6 +16,7 @@ import { ExecutionMode, Role, RunKind, SessionLifecycle } from '../../src/domain
 import { digestOf, sha256 } from '../../src/core/digest.ts';
 import Database from 'better-sqlite3';
 import { cleanupTempDirs, tempDir } from '../helpers/fixtures.ts';
+import { startLocalWebSocketRelay, type LocalWebSocketRelay } from '../helpers/local-websocket-relay.ts';
 
 // Only the tables and columns currentCanonicalCeoBuzzRoute reads, with one current canonical CEO.
 const writeCeoDatabase = (path:string, recipient:string) => {
@@ -40,6 +41,32 @@ const setCeoRecipient = (path:string, recipient:string|null) => {
 };
 
 afterAll(cleanupTempDirs);
+// The relay a CTO's own role change is published to (the provisioner sends it there, not through the CLI fake): it
+// changes the room's roster in that fixture's fake.json as the deployed relay does, by the same rules as the fake's add-member.
+const fakeHomes:{home:string;pubFile:string}[] = [];
+let relay:LocalWebSocketRelay;
+beforeAll(async () => {
+  relay = await startLocalWebSocketRelay();
+  relay.onEvent = event => {
+    const owner = fakeHomes.find(({pubFile}) => existsSync(pubFile) && readFileSync(pubFile,'utf8').trim() === event.pubkey);
+    if (!owner || event.kind !== 9000) return {ok:false,message:'restricted: not a channel member'};
+    const file = join(owner.home,'fake.json');
+    const s = JSON.parse(readFileSync(file,'utf8')) as {room?:{channel_id:string}|null;members:{pubkey:string;role:string}[];failRoleWrite?:string;roleWrites?:unknown[]};
+    const tag = (name:string) => event.tags.find(t => t[0] === name)?.[1];
+    const [room,pubkey,role] = [tag('h'),tag('p'),tag('role')];
+    if (!pubkey) return {ok:false,message:'invalid: missing p tag'};
+    if (!s.room || room !== s.room.channel_id || !role) return {ok:false,message:'restricted: not a channel member'};
+    const elevated = (r:string) => r === 'owner' || r === 'admin', actor = s.members.find(m => m.pubkey === event.pubkey), target = s.members.find(m => m.pubkey === pubkey);
+    if ((elevated(role) || (target && target.role !== role)) && !(actor && elevated(actor.role))) return {ok:false,message:'only owners/admins may change an active member\'s role'};
+    if (target && target.role === 'owner' && role !== 'owner' && s.members.filter(m => m.role === 'owner').length <= 1) return {ok:false,message:'cannot demote the last owner'};
+    if (s.failRoleWrite === role) {delete s.failRoleWrite;writeFileSync(file,JSON.stringify(s));return {ok:false,message:'the fake relay stops once'};}
+    s.roleWrites = [...(s.roleWrites ?? []),{by:event.pubkey,pubkey,role}];
+    s.members = [...s.members.filter(m => m.pubkey !== pubkey),{pubkey,role}];
+    writeFileSync(file,JSON.stringify(s));
+    return {ok:true,message:''};
+  };
+});
+afterAll(async () => relay?.close());
 // What the resident's terminal shows: a registered session (the default), Claude Code's development-channels warning,
 // and screens the launcher is not allowed to press anything on.
 const RULE = '─'.repeat(100);
@@ -105,9 +132,9 @@ else if(cmd === 'buzz') {
  else if(args[0] === 'channels' && args[1] === 'add-member') {
   // As the relay authorizes it: only an owner or admin grants an elevated role or changes a member's role, and the last owner is never demoted.
   const pubkey=value('--pubkey'),role=value('--role'),elevated=r => r === 'owner' || r === 'admin',actor=s.members.find(m=>m.pubkey===pk),target=s.members.find(m=>m.pubkey===pubkey);
-  // With selfTagDropped, as the deployed relay answers the Buzz CLI: the CLI leaves out a p tag naming its own signer, so a
-  // change to the signer's own membership is refused. Without it, as in every test here that does not set it, it is accepted.
-  if(s.selfTagDropped && pubkey === pk) {process.stderr.write('{"error":"relay_error","message":"relay error 400: invalid: missing p tag","retryable":false}');process.exit(2);}
+  // As the deployed relay answers the Buzz CLI: the CLI leaves out a p tag naming its own signer, so a change to the
+  // signer's own membership is refused; the provisioner publishes that one to the relay itself.
+  if(pubkey === pk) {process.stderr.write('{"error":"relay_error","message":"relay error 400: invalid: missing p tag","retryable":false}');process.exit(2);}
   if((elevated(role) || (target && target.role !== role)) && !(actor && elevated(actor.role))) process.exit(7);
   if(target && target.role === 'owner' && role !== 'owner' && s.members.filter(m=>m.role === 'owner').length <= 1) process.exit(8);
   if(s.failRoleWrite === role) {delete s.failRoleWrite;save();process.exit(1);}
@@ -129,7 +156,8 @@ save();
   for (const cmd of ['git','gh','docker','buzz','claude','tmux','ps','lsof']) writeFileSync(join(['buzz','claude'].includes(cmd) ? resolvedBin : bin,cmd),fake,{mode:0o700});
   writeFileSync(join(home,'allocation.json'),JSON.stringify(a));
   const script = fileURLToPath(new URL('../../dist/host/host-project-provisioner.mjs',import.meta.url));
-  const env = {...process.env,HOME:home,ACP_STATE_DIR:state,ACP_HOST_DATABASE_PATH:database,PATH:bin+':/usr/bin:/bin:/usr/sbin',ACP_BUZZ_BINARY:join(resolvedBin,'buzz'),ACP_CLAUDE_BINARY:join(resolvedBin,'claude'),ACP_RESOLVED_BUZZ_BINARY:join(home,'wrong-buzz'),ACP_RESOLVED_CLAUDE_BINARY:join(home,'wrong-claude'),CLAUDE_CONFIG_DIR:join(home,'.claude'),ACP_BUZZ_ADMISSION_COMMAND:JSON.stringify(['docker','exec','buzz-prod-relay-1','buzz-admin','add-member']),TEST_CLAUDE_PID:String(process.pid)};
+  fakeHomes.push({home,pubFile:a.privateKeyFile.replace('.priv','.pub')});
+  const env = {...process.env,BUZZ_RELAY_URL:relay.url,HOME:home,ACP_STATE_DIR:state,ACP_HOST_DATABASE_PATH:database,PATH:bin+':/usr/bin:/bin:/usr/sbin',ACP_BUZZ_BINARY:join(resolvedBin,'buzz'),ACP_CLAUDE_BINARY:join(resolvedBin,'claude'),ACP_RESOLVED_BUZZ_BINARY:join(home,'wrong-buzz'),ACP_RESOLVED_CLAUDE_BINARY:join(home,'wrong-claude'),CLAUDE_CONFIG_DIR:join(home,'.claude'),ACP_BUZZ_ADMISSION_COMMAND:JSON.stringify(['docker','exec','buzz-prod-relay-1','buzz-admin','add-member']),TEST_CLAUDE_PID:String(process.pid)};
   const invoke = async (operation:string, overrides:NodeJS.ProcessEnv = {}) => {
     const child = execFile(process.execPath,[script],{env:{...env,...overrides},timeout:30_000,maxBuffer:1_000_000});
     child.stdin!.end(JSON.stringify({version:1,operation,allocation:a,packet:{productIntent:'bytes'}}));
@@ -285,63 +313,47 @@ const expectedRoster = (pk:string) => sortedRoster([{pubkey:roomOwner,role:'owne
 const roomIntent = (f:ReturnType<typeof fixture>) => JSON.parse(readFileSync(join(f.state,'buzz-room-test.json'),'utf8')) as Record<string,unknown>;
 const ctoKey = (f:ReturnType<typeof fixture>) => readFileSync(f.a.privateKeyFile.replace('.priv','.pub'),'utf8').trim();
 const routed = (f:ReturnType<typeof fixture>) => existsSync(join(f.home,'.hermes','bridge','required-mentions.json'));
-/** The fake as the deployed relay answers the Buzz CLI: this CTO's own step down is refused. */
-const asDeployed = (f:ReturnType<typeof fixture>, state:Record<string,unknown> = {}) => existsSync(join(f.home,'fake.json'))
-  ? patchFake(f,{selfTagDropped:true,...state}) : writeFileSync(join(f.home,'fake.json'),JSON.stringify({members:[],posts:[],creates:0,launches:0,selfTagDropped:true,...state}));
-/** The CEO demotes this CTO with its own admin role: the one step this CTO's key cannot take there. */
-const ceoDemotesCto = (f:ReturnType<typeof fixture>) => {
-  const pk = ctoKey(f), state = fakeState(f);
-  patchFake(f,{members:(state.members as Roster).map(m => m.pubkey === pk ? {...m,role:'member'} : m),roleWrites:[...(state.roleWrites as unknown[] ?? []),{by:roomCeo,pubkey:pk,role:'member'}]});
-};
-/** A room finished as it can be there: ensure-buzz stops at this CTO's step down, the CEO demotes it, the next run completes. */
-const finishedRoom = async (f:ReturnType<typeof fixture>) => {
-  asDeployed(f);
-  await expect(f.invoke('ensure-buzz')).rejects.toThrow('buzz in ensure-buzz: non-zero exit with exit code 2');
-  ceoDemotesCto(f);
-  return f.invoke('ensure-buzz');
-};
 
-it('a new room stays pending, unannounced and unrouted, with this CTO its owner while its step down is refused; once demoted it finishes, and a rerun writes nothing',async () => {
+it('a provisioned room ends with exactly the owner as owner, the CEO as admin and this CTO as member, and a rerun writes no role',async () => {
   const f = fixture();
-  asDeployed(f);
-  await expect(f.invoke('ensure-buzz')).rejects.toThrow('buzz in ensure-buzz: non-zero exit with exit code 2');
+  const result = await f.invoke('ensure-buzz');
   const pk = ctoKey(f);
-  expect(sortedRoster(fakeState(f).members as Roster)).toEqual(sortedRoster([{pubkey:roomOwner,role:'owner'},{pubkey:roomCeo,role:'admin'},{pubkey:pk,role:'owner'}]));
-  // Buzz makes the creating key the room's owner; that key, and no other, grants the owner and the CEO their roles.
-  const granted = [{by:pk,pubkey:roomOwner,role:'owner'},{by:pk,pubkey:roomCeo,role:'admin'}];
-  expect(fakeState(f).roleWrites).toEqual(granted);
+  expect(result.buzz).toMatchObject({pubkey:pk,rosterVerified:true});
+  expect(sortedRoster(fakeState(f).members as Roster)).toEqual(expectedRoster(pk));
+  expect(roomIntent(f)).toMatchObject({roomId:'ffffffff-ffff-4fff-8fff-ffffffffffff',roles:'set'});
+  // Buzz makes the creating key the room's owner. That key grants the owner and the CEO their roles through the CLI, then
+  // steps down last, by its own signed event to the relay (the CLI fake refuses a key's change to its own membership).
+  const writes = [{by:pk,pubkey:roomOwner,role:'owner'},{by:pk,pubkey:roomCeo,role:'admin'},{by:pk,pubkey:pk,role:'member'}];
+  expect(fakeState(f).roleWrites).toEqual(writes);
+  expect(routed(f)).toBe(true);expect(fakeState(f).posts).toHaveLength(1);
+  await f.invoke('ensure-buzz');
+  expect(fakeState(f)).toMatchObject({creates:1,roleWrites:writes});
+  expect(fakeState(f).posts).toHaveLength(1);
+  expect(sortedRoster(fakeState(f).members as Roster)).toEqual(expectedRoster(pk));
+});
+
+it.each(['owner','admin','member'])('an ensure-buzz stopped before the %s role was written announces nothing, and its rerun finishes the same room',async role => {
+  const f = fixture();
+  writeFileSync(join(f.home,'fake.json'),JSON.stringify({members:[],posts:[],creates:0,launches:0,failRoleWrite:role}));
+  // The step down is the relay's to refuse: its refusal is reported as the room's own step not taken.
+  await expect(f.invoke('ensure-buzz')).rejects.toThrow(role === 'member' ? "cto-test's own step down to member in room ffffffff-ffff-4fff-8fff-ffffffffffff was not taken: the relay refused the role change: the fake relay stops once" : 'buzz in ensure-buzz: non-zero exit with exit code 1');
+  // Not ready: no route to the room and no connection notice in it until its roles are confirmed.
   expect(roomIntent(f)).toMatchObject({roomId:'ffffffff-ffff-4fff-8fff-ffffffffffff',roles:'pending'});
   expect(routed(f)).toBe(false);expect(fakeState(f).posts).toEqual([]);
-  // A rerun resumes the same room and stops at the same step, granting nothing twice.
-  await expect(f.invoke('ensure-buzz')).rejects.toThrow('exit code 2');
-  expect(fakeState(f)).toMatchObject({creates:1,roleWrites:granted,posts:[]});
-  ceoDemotesCto(f);
-  const writes = fakeState(f).roleWrites;
-  expect((await f.invoke('ensure-buzz')).buzz).toMatchObject({pubkey:pk,roomId:'ffffffff-ffff-4fff-8fff-ffffffffffff',rosterVerified:true});
+  const result = await f.invoke('ensure-buzz');
+  const pk = ctoKey(f);
+  expect(result.buzz).toMatchObject({pubkey:pk,roomId:'ffffffff-ffff-4fff-8fff-ffffffffffff',rosterVerified:true});
+  expect(fakeState(f)).toMatchObject({creates:1});expect(roomIntent(f)).toMatchObject({roles:'set'});
   expect(sortedRoster(fakeState(f).members as Roster)).toEqual(expectedRoster(pk));
-  expect(roomIntent(f)).toMatchObject({roles:'set'});expect(routed(f)).toBe(true);
-  expect(fakeState(f)).toMatchObject({creates:1,roleWrites:writes});expect(fakeState(f).posts).toHaveLength(1);
+  expect(fakeState(f).roleWrites).toEqual([{by:pk,pubkey:roomOwner,role:'owner'},{by:pk,pubkey:roomCeo,role:'admin'},{by:pk,pubkey:pk,role:'member'}]);
+  const writes = fakeState(f).roleWrites;
   await f.invoke('ensure-buzz');
   expect(fakeState(f)).toMatchObject({creates:1,roleWrites:writes});expect(fakeState(f).posts).toHaveLength(1);
 });
 
-it.each(['owner','admin'])('an ensure-buzz that stopped before granting the %s role announces nothing, and its rerun resumes the same room',async role => {
-  const f = fixture();
-  asDeployed(f,{failRoleWrite:role});
-  await expect(f.invoke('ensure-buzz')).rejects.toThrow();
-  expect(roomIntent(f)).toMatchObject({roomId:'ffffffff-ffff-4fff-8fff-ffffffffffff',roles:'pending'});
-  expect(routed(f)).toBe(false);expect(fakeState(f).posts).toEqual([]);
-  await expect(f.invoke('ensure-buzz')).rejects.toThrow('exit code 2');
-  const pk = ctoKey(f);
-  expect(fakeState(f)).toMatchObject({creates:1,roleWrites:[{by:pk,pubkey:roomOwner,role:'owner'},{by:pk,pubkey:roomCeo,role:'admin'}]});
-  ceoDemotesCto(f);
-  expect((await f.invoke('ensure-buzz')).buzz).toMatchObject({roomId:'ffffffff-ffff-4fff-8fff-ffffffffffff',rosterVerified:true});
-  expect(roomIntent(f)).toMatchObject({roles:'set'});expect(fakeState(f).posts).toHaveLength(1);
-});
-
 it.each(['foreign-member','ceo-demoted','owner-removed','room-gone'] as const)('ensure-buzz reports a finished room whose roles changed by hand (%s) and writes nothing',async change => {
   const f = fixture();
-  await finishedRoom(f);
+  await f.invoke('ensure-buzz');
   const writes = fakeState(f).roleWrites, members = fakeState(f).members as Roster;
   if (change === 'foreign-member') patchFake(f,{members:[...members,{pubkey:'e'.repeat(64),role:'member'}]});
   if (change === 'ceo-demoted') patchFake(f,{members:members.map(m => m.pubkey === roomCeo ? {...m,role:'member'} : m)});
@@ -357,7 +369,7 @@ it.each(['foreign-member','ceo-demoted','owner-removed','room-gone'] as const)('
 
 it.each(['cto-owner','cto-member','ceo-missing'] as const)('a room made before rooms were given their roles is never written: %s',async shape => {
   const f = fixture();
-  await finishedRoom(f);
+  await f.invoke('ensure-buzz');
   const pk = ctoKey(f);
   // As an earlier provisioner left it: an intent with no roles record, and this CTO the room's owner.
   const {roles:_roles,...earlier} = roomIntent(f);
@@ -1067,7 +1079,7 @@ it.each(['member','no-key'] as const)('#1230 C-4: retire refuses, moving nothing
 it('a room this CTO is a member of is archived by an owner, not by retirement: retire stops before changing anything, and completes once the room is archived',async () => {
   const f = fixture();
   await f.invoke('ensure-checkout');
-  const roomId = ((await finishedRoom(f)).buzz as {roomId:string}).roomId;
+  const roomId = ((await f.invoke('ensure-buzz')).buzz as {roomId:string}).roomId;
   f.a.roomId = roomId;saveAllocation(f);await f.invoke('ensure-routing');
   const pk = ctoKey(f);
   const rosterFile = join(f.home,'.hermes','bridge','required-mentions.json');
@@ -1130,7 +1142,7 @@ it('#1230 C-4: a retired local route alone does not prove the external room was 
  */
 const daemonHost = (f:ReturnType<typeof fixture>) => {
   const wrapper = join(f.home,'host-wrapper.cjs');
-  const env = Object.fromEntries((['HOME','PATH','ACP_HOST_DATABASE_PATH','ACP_BUZZ_BINARY','ACP_CLAUDE_BINARY','ACP_RESOLVED_BUZZ_BINARY','ACP_RESOLVED_CLAUDE_BINARY','CLAUDE_CONFIG_DIR','ACP_BUZZ_ADMISSION_COMMAND','TEST_CLAUDE_PID'] as const).map(key => [key,f.env[key]]));
+  const env = Object.fromEntries((['HOME','PATH','BUZZ_RELAY_URL','ACP_HOST_DATABASE_PATH','ACP_BUZZ_BINARY','ACP_CLAUDE_BINARY','ACP_RESOLVED_BUZZ_BINARY','ACP_RESOLVED_CLAUDE_BINARY','CLAUDE_CONFIG_DIR','ACP_BUZZ_ADMISSION_COMMAND','TEST_CLAUDE_PID'] as const).map(key => [key,f.env[key]]));
   writeFileSync(wrapper,`const {spawnSync} = require('node:child_process'), fs = require('node:fs');
 const input = fs.readFileSync(0,'utf8');
 fs.writeFileSync(${JSON.stringify(join(f.home,'allocation.json'))},JSON.stringify(JSON.parse(input).allocation));

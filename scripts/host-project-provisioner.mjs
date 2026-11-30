@@ -7,6 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { generateSecretKey, getPublicKey } from 'nostr-tools';
 import Database from 'better-sqlite3';
 import { currentCanonicalCeoBuzzRoute, daemonBuzzSigner } from '../src/outbox/ceo-buzz-signer.ts';
+import { OwnRoleRefused, publishOwnRole } from '../src/buzz/own-role-change.ts';
 import { canonicalJson } from '../src/core/digest.ts';
 import { readProcessStartToken } from '../src/core/process-argv.ts';
 import { channelEmittedBy, channelLaunchArgs, confirmChannelStartup, launchFolderTrust, tmuxChannelDriver } from '../src/runtime/cto-channel-launch.ts';
@@ -179,6 +180,14 @@ try {
       check(contains,'clone checkout does not build on the approved genesis head');
     }
     return {path:a.clonePath,origin,head,repositoryNodeId:a.repositoryNodeId};
+  };
+  // The relay the Buzz CLI uses: BUZZ_RELAY_URL, else the one the pinned wrapper reads. A key's change to its own role is
+  // published there directly (publishOwnRole), since the CLI leaves out the p tag that names its own signer.
+  const cliRelay = () => {
+    const relayHost = join(home,'.hermes','bridge','relay-host.txt');
+    const url = process.env.BUZZ_RELAY_URL || (existsSync(relayHost) ? `wss://${readFileSync(relayHost,'utf8').trim()}` : '');
+    check(url,'the relay the Buzz CLI uses is not known (no BUZZ_RELAY_URL or relay-host.txt)');
+    return url;
   };
   const buzzEnv = (keyFile = a.privateKeyFile) => ({...process.env,BUZZ_IDENTITY:a.identityName,BUZZ_PRIVATE_KEY:readFileSync(keyFile,'utf8').trim()});
   const buzz = (args, keyFile) => json('buzz',args,{env:buzzEnv(keyFile)});
@@ -548,13 +557,18 @@ try {
         check(before.some(m => m.pubkey === route.recipient), 'bound CEO absent from room');
         const changed = !before.some(m => m.pubkey === signer);
         currentCeo(); // Revalidate immediately before the only possible write.
-        if (changed) run('buzz',['channels','add-member','--channel',route.roomId,'--pubkey',signer,'--role','member']);
+        // The daemon's own membership, signed with its own key and published directly (cliRelay). A private room still
+        // refuses a key that is not in it; the relay's refusal is reported as one.
+        if (changed) await publishOwnRole(cliRelay(),process.env.BUZZ_PRIVATE_KEY,route.roomId,'member');
         const after = members();
         const old = before.map(canonicalJson).sort();
         const retained = after.filter(m => m.pubkey !== signer || before.some(b => b.pubkey === signer)).map(canonicalJson).sort();
         check(canonicalJson(old) === canonicalJson(retained) && after.length === before.length + Number(changed) &&
           after.some(m => m.pubkey === signer && (!changed || m.role === 'member')), 'CEO roster readback mismatch');
-        check(canonicalJson(room) === canonicalJson(json('buzz',['channels','get','--channel',route.roomId])), 'CEO room policy changed');
+        // `created_at` is when the relay last signed the room's metadata event, which it does again on any membership change
+        // (measured on the deployed relay image): it is no part of the room's policy, and every other field is compared.
+        const policy = value => {const {created_at:_signed,...rest} = value ?? {};return canonicalJson(rest);};
+        check(policy(room) === policy(json('buzz',['channels','get','--channel',route.roomId])), 'CEO room policy changed');
         currentCeo();
         result = {ceoBuzzSigner:{route,signer,changed,rosterVerified:true}};
         routeDb.close();
@@ -604,9 +618,8 @@ try {
       // its owner and takes no members at creation, and this key is the only one the provisioner signs with: it grants
       // the owner and the CEO their roles, then steps down, last, so it is never the room's last owner. Only a role that
       // differs is written, since a member can grant no role, and a rerun on a finished room writes nothing.
-      // The step down is refused today: the Buzz CLI leaves out a p tag that names its own signer, and the relay refuses
-      // a role change without one (measured on the deployed relay image). The room then stays pending, unannounced and
-      // unrouted, with this CTO its owner, until an owner or the CEO demotes it; the next run finds the roles and finishes.
+      // The step down is this key's change to its own role, signed with it and published directly (cliRelay); every
+      // other write is the CLI's.
       const roles = [[owner,'owner'],[ceo,'admin'],[pk,'member']];
       const roleOf = (members, key) => members.find(m => m.pubkey === key)?.role;
       const exactly = (members, expected) => members.length === expected.length && expected.every(([key,role]) => roleOf(members,key) === role);
@@ -615,7 +628,11 @@ try {
         // A stop part-way leaves this key the owner with some of the roles granted, or every role in place.
         check(before.every(m => roles.some(([key,role]) => m.pubkey === key && (m.role === role || (key === pk && m.role === 'owner')))) &&
           (roleOf(before,pk) === 'owner' || exactly(before,roles)),'existing room membership roles conflict');
-        for (const [key,role] of roles) if (roleOf(before,key) !== role) buzz(['channels','add-member','--channel',roomId,'--pubkey',key,'--role',role]);
+        for (const [key,role] of roles) if (roleOf(before,key) !== role) {
+          if (key !== pk) {buzz(['channels','add-member','--channel',roomId,'--pubkey',key,'--role',role]);continue;}
+          try {await publishOwnRole(cliRelay(),readFileSync(a.privateKeyFile,'utf8'),roomId,role);}
+          catch (error) {throw new ProvisionerRefusal(`${a.identityName}'s own step down to ${role} in room ${roomId} was not taken: ${error.message}`);}
+        }
         check(exactly(buzz(['channels','members','--channel',roomId]),roles),'room roster mismatch');
         intent = {...intent,roles:'set'};atomic(intentFile,JSON.stringify(intent));
       } else {
@@ -763,6 +780,7 @@ try {
   if (ceoSigner) {
     let failure = {outcome:'LOST',code:'host_response_unknown',message:error instanceof ProvisionerExecutionFailure ? error.message : 'host provisioning outcome unknown'};
     if (error instanceof ProvisionerRefusal) failure = {outcome:'INVALID',code:'host_verification_failed',message:error.message};
+    else if (error instanceof OwnRoleRefused) failure = {outcome:'REFUSED',code:'relay_error',message:error.message};
     else {
       try {
         const refusal = JSON.parse(String(error.stderr).trim());

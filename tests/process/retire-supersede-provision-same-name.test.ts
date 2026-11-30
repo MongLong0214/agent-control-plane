@@ -18,6 +18,7 @@ import { reviewBootstrapPlan } from '../helpers/bootstrap-plan.ts';
 import { GenesisGitHub, genesisPlanFixture } from '../helpers/genesis-github.ts';
 import { decideThroughHermes, dispatchBootstrapRun, makeHarness, type Harness } from '../helpers/harness.ts';
 import { cleanupTempDirs, tempDir } from '../helpers/fixtures.ts';
+import { startLocalWebSocketRelay } from '../helpers/local-websocket-relay.ts';
 
 afterAll(cleanupTempDirs);
 
@@ -184,13 +185,23 @@ it('#1230: retire, then a bootstrap that supersedes the retired project, provisi
   const fake = () => JSON.parse(readFileSync(join(home,'fake.json'),'utf8')) as {rooms:FakeRoom[]};
   const roster = () => JSON.parse(readFileSync(join(home,'.hermes','bridge','required-mentions.json'),'utf8')) as {channels:Record<string,{status:string;acp_project_id:string;peer:{pubkey:string}}>};
   const keyOf = (file:string) => getPublicKey(Buffer.from(readFileSync(file,'utf8').trim(),'hex'));
+  // Where a CTO's own step down goes (the provisioner publishes it to the relay; the Buzz CLI cannot send it): an owner of the room may change its own role.
+  const relay = await startLocalWebSocketRelay();
+  relay.onEvent = event => {
+    const state = fake();const tag = (name:string) => event.tags.find(t => t[0] === name)?.[1];
+    const room = state.rooms.find(r => r.channel_id === tag('h'));const [pubkey,role] = [tag('p'),tag('role')];
+    if (!room || !pubkey || !role || !room.members.some(m => m.pubkey === event.pubkey && m.role === 'owner')) return {ok:false,message:'restricted: not a channel member'};
+    room.members = room.members.filter(m => m.pubkey !== pubkey).concat([{pubkey,role}]);
+    writeFileSync(join(home,'fake.json'),JSON.stringify(state));
+    return {ok:true,message:''};
+  };
 
   const port = new GenesisGitHub(root);
   // The packaged host script, run from source by the daemon's own protocol class; only its environment names the doubles.
   const script = fileURLToPath(new URL('../../scripts/host-project-provisioner.mjs',import.meta.url));
   const real = new ExecFileHostProjectProvisioner(script,home,root,60_000,ceoDatabase);
   const hostEnv = (a:ProjectAllocation):Record<string,string> => ({
-    PATH:`${bin}:/usr/bin:/bin:/usr/sbin`,ACP_BUZZ_BINARY:join(pinned,'buzz'),ACP_CLAUDE_BINARY:join(pinned,'claude'),ACP_RESOLVED_BUZZ_BINARY:'',ACP_RESOLVED_CLAUDE_BINARY:'',
+    PATH:`${bin}:/usr/bin:/bin:/usr/sbin`,BUZZ_RELAY_URL:relay.url,ACP_BUZZ_BINARY:join(pinned,'buzz'),ACP_CLAUDE_BINARY:join(pinned,'claude'),ACP_RESOLVED_BUZZ_BINARY:'',ACP_RESOLVED_CLAUDE_BINARY:'',
     CLAUDE_CONFIG_DIR:join(home,'.claude'),ACP_BUZZ_ADMISSION_COMMAND:JSON.stringify(['docker','exec','buzz-prod-relay-1','buzz-admin','add-member']),
     TEST_REAL_GIT:execFileSync('/bin/sh',['-c','command -v git'],{encoding:'utf8',timeout:10_000}).trim(),
     // The old project's CTO is a stand-in process retirement must stop; the new one is this process.
@@ -302,5 +313,5 @@ it('#1230: retire, then a bootstrap that supersedes the retired project, provisi
     expect(existsSync(oldA.privateKeyFile)).toBe(false);
     expect(h.cp.residentProjects.confirmedRoom(oldRoom)).toBe(false);
     expect(h.cp.residentProjects.confirmedRoom(newRoom)).toBe(true);
-  } finally {old.stop();h.cp.close();}
+  } finally {old.stop();h.cp.close();await relay.close();}
 },180_000);
