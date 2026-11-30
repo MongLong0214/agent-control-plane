@@ -133,24 +133,13 @@ export interface RepositoryIdentity {
 }
 
 /**
- * A repository addressed by its immutable id alone: no call takes an owner/name, so a name re-pointed at another
- * repository between a check and a request cannot redirect it. Answers are returned as GitHub gave them; the
- * caller compares both identities.
- *
- * The production port addresses `repositories/{numericId}`. The owner proved GET and PATCH of that path on
- * GitHub.com with the `gh` user token (2026-11-30, on throwaway repositories, after a rename and a decoy at the old
- * name). The branch read and the branch rename under it were not part of that proof.
+ * A repository read by its immutable id alone, never by owner/name, so a name re-pointed at another repository cannot
+ * redirect the read. It writes nothing. The production port reads `repositories/{numericId}`, which the owner proved
+ * on GitHub.com with the `gh` user token (2026-11-30).
  */
 export interface RepositoryByIdPort {
   /** The repository with this id, whatever name points at it now; null when none is. */
   observe(repository: RepositoryIdentity): Promise<ObservedRepository | null>;
-  /** A branch of the repository with this id; null when it has none by that name. */
-  observeBranch(repository: RepositoryIdentity, branch: string): Promise<ObservedBranch | null>;
-  /**
-   * Renames a branch of the repository with this id, and nothing else; GitHub moves the default branch with it
-   * when it is the default. Returns GitHub's answer for the renamed branch.
-   */
-  renameBranch(repository: RepositoryIdentity, from: string, to: string): Promise<ObservedBranch>;
 }
 
 export interface GitHubWritePort {
@@ -167,7 +156,7 @@ export interface GitHubWritePort {
     description: string,
     autoInit?: boolean,
   ): Promise<ObservedRepository>;
-  /** Public genesis: the repository addressed by its immutable id (`RepositoryByIdPort`). */
+  /** Genesis: the repository read by its immutable id (`RepositoryByIdPort`). */
   repositoryById?: RepositoryByIdPort;
   observeGenesisPull?(target:GitHubRepositoryTarget, marker:string):Promise<GenesisPull|null>;
   openGenesisPull?(target:GitHubRepositoryTarget, marker:string):Promise<void>;
@@ -272,14 +261,6 @@ export const requestOutcomeUnknown = (error: unknown): boolean => {
   const outcome = (error.evidence as { requestOutcome?: unknown } | undefined)?.requestOutcome;
   return outcome === REQUEST_OUTCOME_UNKNOWN;
 };
-
-/**
- * Whether a failure is a write refused before its request started — the bootstrap attempt's authority check
- * (`requestNotSent: true` in its evidence) — so nothing reached GitHub. Read from structured evidence only, as
- * `requestOutcomeUnknown` is.
- */
-export const requestNotSent = (error: unknown): boolean =>
-  isAcpError(error) && (error.evidence as { requestNotSent?: unknown } | undefined)?.requestNotSent === true;
 
 /**
  * A planned genesis label that GitHub holds under the same name with another color or description,
@@ -594,15 +575,6 @@ export const createGitHubApiWritePort = (options: GitHubApiWritePortOptions): Gi
     repositoryById: {
       observe: (repository) =>
         absentOn404(async () => repositoryFrom(await client.request<RepositoryDocument>("GET", byIdPath(repository)), byIdPath(repository))),
-      observeBranch: (repository, branch) =>
-        absentOn404(async () => {
-          const path = `${byIdPath(repository)}/branches/${encodeURIComponent(branch)}`;
-          return branchFrom(await client.request<BranchDocument>("GET", path), path);
-        }),
-      async renameBranch(repository, from, to) {
-        const path = `${byIdPath(repository)}/branches/${encodeURIComponent(from)}/rename`;
-        return branchFrom(await client.request<BranchDocument>("POST", path, { new_name: to }), path);
-      },
     },
 
     observeBranch: (target, branch) =>

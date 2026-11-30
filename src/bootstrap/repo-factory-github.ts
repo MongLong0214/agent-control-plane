@@ -25,9 +25,7 @@ import {
   NEW_REPOSITORY_MERGE_METHODS,
   parseGitHubIdentity,
   REQUEST_OUTCOME_UNKNOWN,
-  requestNotSent,
   requestOutcomeUnknown,
-  type RepositoryIdentity,
   sameGitHubName,
   type BranchProtectionState,
   type GenesisResourceUnmet,
@@ -473,6 +471,11 @@ export const githubOperationReceiptSchema = z.discriminatedUnion("resourceType",
            */
           defaultBranch: z.string().min(1).optional(),
           initializedHead: z.string().min(1).optional(),
+          /**
+           * Genesis: the numeric id of the create's answer, kept once the receipt replaces the pending create, so the
+           * repository can still be read by its ids after its name is reused. Absent from every other receipt.
+           */
+          id: z.number().int().positive().optional(),
         })
         .strict(),
     })
@@ -518,15 +521,11 @@ export const pendingWriteSchema = z
     /** repository: the node id GitHub's create response named, once one arrived. */
     respondedNodeId: z.string().min(1).nullable(),
     /**
-     * Genesis — repository: the numeric id the same answer named, recorded with the node id. Reads and writes by id
-     * address it (`repositories/{id}`), and every answer by id must show both. Optional: absent elsewhere.
+     * Genesis — repository: the numeric id the same answer named, recorded with the node id. A read by id addresses
+     * it (`repositories/{id}`). Optional: absent elsewhere.
      */
     respondedRepositoryId: z.number().int().positive().optional(),
-    /**
-     * Genesis — repository: the rename by id of the branch GitHub initialized to `main`, recorded before it is sent.
-     * Once recorded it is never sent again; a readback by id that does not show it done stops in doubt.
-     */
-    initialBranchRenameRequested: z.object({ from: z.string().min(1), nodeId: z.string().min(1), requestedAt: z.string().min(1) }).strict().optional(),
+
     /** branch: the commit the push sent. */
     pushedHead: z.string().min(1).nullable(),
     /**
@@ -823,26 +822,34 @@ const describeFailure = (error: unknown): Evidence => {
   return typeof status === "number" ? { message, status } : { message };
 };
 
+/** Both ids a genesis create was answered with, from its pending write or, once receipted, its receipt; null when either is missing. */
+const recordedIds = (recorded: PendingWrite | GitHubOperationReceipt | undefined): { nodeId: string; id: number } | null => {
+  if (recorded === undefined) return null;
+  if ("respondedNodeId" in recorded) {
+    return recorded.respondedNodeId === null || recorded.respondedRepositoryId === undefined ? null : { nodeId: recorded.respondedNodeId, id: recorded.respondedRepositoryId };
+  }
+  return recorded.resourceType === "repository" && recorded.observed.id !== undefined ? { nodeId: recorded.observed.nodeId, id: recorded.observed.id } : null;
+};
+
 /**
  * Genesis: the repository a create was answered with, read by the two ids the ledger recorded with that answer —
  * never by the name, which may now resolve to another repository — so a refusal reports what that repository
  * really is. A read only; empty when the port reads nothing by id or the ledger holds no numeric id.
  */
-export const readRecordedRepository = async (port: GitHubWritePort, intent: PendingWrite | undefined): Promise<Evidence> => {
+export const readRecordedRepository = async (port: GitHubWritePort, recorded: PendingWrite | GitHubOperationReceipt | undefined): Promise<Evidence> => {
   const byId = port.repositoryById;
-  if (byId === undefined || intent === undefined || intent.respondedNodeId === null || intent.respondedRepositoryId === undefined) return {};
-  const recorded = { initialBranchRenameRequested: intent.initialBranchRenameRequested ?? null };
+  const ids = recordedIds(recorded);
+  if (byId === undefined || ids === null) return {};
   try {
-    const read = await byId.observe({ nodeId: intent.respondedNodeId, id: intent.respondedRepositoryId });
+    const read = await byId.observe(ids);
     return {
-      ...recorded,
       recordedRepository:
         read === null
           ? null
           : { nodeId: read.nodeId, id: read.id ?? null, fullName: read.fullName, visibility: read.visibility, description: read.description, defaultBranch: read.defaultBranch },
     };
   } catch (error) {
-    return { ...recorded, recordedRepository: "unread", recordedRepositoryRead: describeFailure(error) };
+    return { recordedRepository: "unread", recordedRepositoryRead: describeFailure(error) };
   }
 };
 
@@ -1014,7 +1021,7 @@ export const applyGitHubOperations = async (
         "RESUMED_RESOURCE_ABSENT",
         `${target.owner}/${target.name} has a verified receipt and is absent from GitHub`,
         operationId,
-        { recordedNodeId: repositoryNodeId },
+        { recordedNodeId: repositoryNodeId, ...(await recordedById(repositoryReceipt)) },
         false,
       );
     }
@@ -1024,7 +1031,7 @@ export const applyGitHubOperations = async (
         "WRONG_TARGET",
         `${target.owner}/${target.name} is not the repository this operation created; the name was reused`,
         operationId,
-        { recordedNodeId: repositoryNodeId, observedNodeId: observed.value.nodeId },
+        { recordedNodeId: repositoryNodeId, observedNodeId: observed.value.nodeId, ...(await recordedById(repositoryReceipt)) },
         false,
       );
     }
@@ -1095,15 +1102,9 @@ export const applyGitHubOperations = async (
           false,
         );
 
-  /** Genesis: both ids the create was answered with, as the ledger recorded them; null when either is missing. */
-  const identityOf = (intent: PendingWrite | undefined): RepositoryIdentity | null =>
-    intent?.respondedNodeId == null || intent.respondedRepositoryId === undefined ? null : { nodeId: intent.respondedNodeId, id: intent.respondedRepositoryId };
-
-  /** Both identities, as an answer by id must show them. */
-  const sameIdentity = (observed: ObservedRepository, identity: RepositoryIdentity): boolean => observed.nodeId === identity.nodeId && observed.id === identity.id;
-
   /** Genesis: the name no longer resolves to the created repository; it is read by the ledger's ids instead. */
-  const recordedById = async (intent: PendingWrite | undefined): Promise<Evidence> => (genesisPlan ? readRecordedRepository(port, intent) : {});
+  const recordedById = async (recorded: PendingWrite | GitHubOperationReceipt | undefined | null): Promise<Evidence> =>
+    genesisPlan && recorded !== null ? readRecordedRepository(port, recorded) : {};
 
   const repositoryStep = async (operation: Extract<GitHubOperation, { resourceType: "repository" }>): Promise<Decision<Step>> => {
     const id = operation.operationId;
@@ -1121,7 +1122,7 @@ export const applyGitHubOperations = async (
           "RESUMED_RESOURCE_ABSENT",
           `${target.owner}/${target.name} has a verified receipt and is absent from GitHub; it is not recreated under a name that was ours`,
           id,
-          { recordedNodeId: prior.observed.nodeId },
+          { recordedNodeId: prior.observed.nodeId, ...(await recordedById(prior)) },
           false,
         );
       }
@@ -1131,7 +1132,7 @@ export const applyGitHubOperations = async (
           "WRONG_TARGET",
           `${target.owner}/${target.name} exists but is not the repository this operation created; the name was reused`,
           id,
-          { recordedNodeId: prior.observed.nodeId, observedNodeId: observed.value.nodeId },
+          { recordedNodeId: prior.observed.nodeId, observedNodeId: observed.value.nodeId, ...(await recordedById(prior)) },
           false,
         );
       }
@@ -1307,80 +1308,6 @@ export const applyGitHubOperations = async (
   };
 
   /**
-   * Genesis: GitHub initialized the repository's default branch as `initialBranch`, not `main` — its name follows the
-   * owner account's default-branch setting, which the create cannot state. The repository this operation created
-   * (both ids the ledger recorded) is read by id; `initialBranch` must be at a parentless root, fetched as read; then
-   * the branch is renamed to `main` by the id — one request, recorded before it is sent and never sent again, and
-   * taken back only when the attempt's authority refused it unsent — and read back by the id: default `main`, `main`
-   * at the same root. Any other state is drift: the run stops and nothing is deleted. Null where the port or the
-   * ledger cannot address the repository by id: the mismatch then refuses as before.
-   */
-  const initializeMain = async (id: string, observed: ObservedRepository, initialBranch: string): Promise<Decision<ObservedRepository> | null> => {
-    const byId = port.repositoryById;
-    const identity = identityOf(pending.get(id));
-    if (byId === undefined || identity === null) return null;
-    const evidence = { initialBranch, recordedNodeId: identity.nodeId, recordedRepositoryId: identity.id };
-    const drift = (refusal: string, message: string, more: Evidence): Decision<ObservedRepository> =>
-      stop(ReasonCode.BOOTSTRAP_CONTRACT_DRIFT, refusal, message, id, { ...evidence, ...more }, false);
-    if (observed.id !== identity.id) {
-      return stop(ReasonCode.RESOURCE_COLLISION, "WRONG_TARGET", `${target.owner}/${target.name} reads as repository ${observed.id ?? "with no numeric id"}, and this operation's create was answered with ${identity.id}`, id, { ...evidence, observedRepositoryId: observed.id ?? null }, false);
-    }
-    const head = await remote(id, () => byId.observeBranch(identity, initialBranch));
-    if (!head.allowed) return head as Decision<ObservedRepository>;
-    if (head.value === null) return drift("INITIALIZED_HEAD_UNOBSERVED", `${initialBranch} is absent from the repository GitHub initialized it in`, {});
-    const named = sameBranch(head.value.name, initialBranch, id);
-    if (!named.allowed) return named as Decision<ObservedRepository>;
-    const root = head.value.headSha;
-    // The root GitHub made, by its parents: fetched as read, never reset to anything older.
-    const fetched = await remote(id, () => port.fetchBranch(target, initialBranch, input.checkoutPath));
-    if (!fetched.allowed) return fetched as Decision<ObservedRepository>;
-    const tip = await tryRevParse(input.checkoutPath, "FETCH_HEAD");
-    if (tip !== root) return drift("RESUMED_RESOURCE_DRIFTED", `${initialBranch} moved from ${root} to ${tip ?? "an unreadable head"} while it was fetched`, { readHead: root, fetchedHead: tip });
-    const listed = await git(input.checkoutPath, ["--no-replace-objects", "rev-list", "--max-count=1", "--parents", root], { allowFailure: true });
-    if (listed.exitCode !== 0) {
-      return stop(ReasonCode.BOOTSTRAP_FACTORY_RESULT_INSUFFICIENT, "LOCAL_CHECKOUT_FAILED", "the initialized commit's parents could not be read", id, { stderr: listed.stderr }, true);
-    }
-    const parents = listed.stdout.trim().split(/\s+/).slice(1);
-    if (parents.length > 0) {
-      return drift("INITIALIZED_HEAD_HAS_PARENT", `${initialBranch}'s head has a parent, so it is not the commit GitHub's initialization made`, { head: root, parents });
-    }
-    const recorded = pending.get(id)?.initialBranchRenameRequested;
-    let failure: Evidence = {};
-    if (recorded === undefined) {
-      const requested = { from: initialBranch, nodeId: identity.nodeId, requestedAt: clock.nowIso() };
-      begin({ ...pending.get(id)!, initialBranchRenameRequested: requested });
-      try {
-        const renamed = await byId.renameBranch(identity, initialBranch, "main");
-        if (renamed.name !== "main" || renamed.headSha !== root) failure = { answered: renamed };
-      } catch (error) {
-        if (requestNotSent(error)) {
-          // Refused by the attempt's authority before it started: not sent, so not recorded as sent.
-          const withdrawn: PendingWrite = { ...pending.get(id)! };
-          delete withdrawn.initialBranchRenameRequested;
-          begin(withdrawn);
-          return stop(ReasonCode.BOOTSTRAP_APPLICATION_IN_PROGRESS, "REQUEST_WITHHELD", `the rename of ${initialBranch} to main was refused before it was sent; it is not recorded as sent, and a CONFIRM that holds authority sends it`, id, { ...evidence, refused: describeFailure(error) }, true);
-        }
-        failure = { remote: describeFailure(error) };
-      }
-    }
-    // The answer, or its absence, certifies nothing: the same repository is read back by its id.
-    const read = await remote(id, () => byId.observe(identity));
-    if (!read.allowed) return read as Decision<ObservedRepository>;
-    if (read.value === null || !sameIdentity(read.value, identity)) {
-      return stop(ReasonCode.RESOURCE_COLLISION, "WRONG_TARGET", `the repository read back by ${identity.id} is not the one this operation created`, id, { ...evidence, observed: read.value === null ? null : { ...readbackOf(read.value), id: read.value.id ?? null } }, false);
-    }
-    const judged = judgeRepository(read.value, id);
-    if (!judged.allowed) return judged as Decision<ObservedRepository>;
-    const main = await remote(id, () => byId.observeBranch(identity, "main"));
-    if (!main.allowed) return main as Decision<ObservedRepository>;
-    if (read.value.defaultBranch === "main" && main.value?.name === "main" && main.value.headSha === root) return allow(ReasonCode.OK, read.value);
-    if (read.value.defaultBranch === initialBranch && main.value === null) {
-      return stop(ReasonCode.BOOTSTRAP_APPLICATION_IN_PROGRESS, "INITIAL_BRANCH_RENAME_UNCONFIRMED", `${initialBranch} is still the default after a rename to main this operation sent; it is not sent again`, id, { ...evidence, indeterminate: true, initialBranchRenameRequested: pending.get(id)?.initialBranchRenameRequested ?? null, ...failure }, false);
-    }
-    return drift("RESUMED_RESOURCE_DRIFTED", `after the rename of ${initialBranch}, the default branch is ${read.value.defaultBranch ?? "unset"} and main is at ${main.value?.headSha ?? "nothing"}, not the root ${root}`, { observedDefaultBranch: read.value.defaultBranch, observedMain: main.value?.headSha ?? null, root, ...failure });
-  };
-
-  /**
    * #246 C5 — a create-only create's step: the create judged exactly as `repositoryStep` judges any
    * create (written, adopted only by the node id its own response named, or resumed from its receipt
    * by node id), then its initialized default branch and head read back and added to the receipt.
@@ -1459,21 +1386,22 @@ export const applyGitHubOperations = async (
       });
     }
     if (reportedDefault !== branch && !(genesis && reportedDefault === "dev" && receiptedHead)) {
-      // Genesis: GitHub names the branch it initializes after the owner account's default-branch setting, which need
-      // not be `main`. The repository this create made, at that branch's parentless root, gets the branch renamed to
-      // `main` by its id; anything else is drift and stops.
-      const initialized = genesis && receiptedHead === null ? await initializeMain(id, observed.value, reportedDefault) : null;
-      if (initialized === null) {
-        return stop(
-          ReasonCode.BOOTSTRAP_CONTRACT_DRIFT,
-          "INITIALIZED_BRANCH_MISMATCH",
-          `GitHub initialized ${reportedDefault} as the default branch, and the plan's default branch is ${branch}`,
-          id,
-          { observed: reportedDefault, planned: branch },
-          false,
-        );
-      }
-      if (!initialized.allowed) return initialized as Decision<Step>;
+      // Genesis: GitHub names the branch it initializes after the owner account's default-branch setting, which the
+      // create cannot state. Another name stops the run with no further request: the repository is kept as GitHub
+      // made it — not renamed, not deleted — and the refusal names it by both ids, with the branch found.
+      const kept = genesis
+        ? { repository: { ...readbackOf(observed.value), id: observed.value.id ?? null }, initialBranch: reportedDefault }
+        : {};
+      return stop(
+        ReasonCode.BOOTSTRAP_CONTRACT_DRIFT,
+        "INITIALIZED_BRANCH_MISMATCH",
+        genesis
+          ? `GitHub initialized ${reportedDefault} as the default branch of ${observed.value.fullName} (node ${observed.value.nodeId}, id ${observed.value.id ?? "unknown"}), and genesis needs ${branch}; nothing is renamed or deleted, and the repository is kept as it is`
+          : `GitHub initialized ${reportedDefault} as the default branch, and the plan's default branch is ${branch}`,
+        id,
+        { observed: reportedDefault, planned: branch, ...kept },
+        false,
+      );
     }
     const head = await remote(id, () => port.observeBranch(target, branch));
     if (!head.allowed) return head as Decision<Step>;
@@ -1543,8 +1471,22 @@ export const applyGitHubOperations = async (
         false,
       );
     }
+    // Genesis: the numeric id the create was answered with (pending) or the receipt kept, which GitHub's read must show.
+    const recordedId = outcome === "resumed"
+      ? (input.prior.receipts.get(id)?.resourceType === "repository" ? (input.prior.receipts.get(id) as Extract<GitHubOperationReceipt, { resourceType: "repository" }>).observed.id : undefined)
+      : pending.get(id)?.respondedRepositoryId;
+    if (genesis && recordedId !== undefined && observed.value.id !== undefined && observed.value.id !== recordedId) {
+      return stop(
+        ReasonCode.RESOURCE_COLLISION,
+        "WRONG_TARGET",
+        `${target.owner}/${target.name} reads as repository ${observed.value.id}, and this operation's create was answered with ${recordedId}`,
+        id,
+        { recordedNodeId: receipt.observed.nodeId, recordedRepositoryId: recordedId, observedRepositoryId: observed.value.id },
+        false,
+      );
+    }
     return allow(ReasonCode.OK, {
-      receipt: { ...receipt, observed: { ...readbackOf(observed.value), defaultBranch: branch, initializedHead } },
+      receipt: { ...receipt, observed: { ...readbackOf(observed.value), defaultBranch: branch, initializedHead, ...(genesis && recordedId !== undefined ? { id: recordedId } : {}) } },
       outcome,
     });
   };

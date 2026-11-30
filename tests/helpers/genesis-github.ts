@@ -90,22 +90,11 @@ export class GenesisGitHub extends FakeGitHub {
   /** The branch GitHub's initialization makes, and whether its head is given a parent (not GitHub's own commit). */
   autoInitBranch = "main";
   autoInitParent = false;
-  /** Branch renames by id sent, landed or not, and the ones that landed, with the repository they changed. */
-  renames = 0;
-  renamed: Array<{ nodeId: string; from: string; to: string }> = [];
   /** Every repository this double's create made, found by its ids whatever name points at it later. */
   readonly created: FakeRepository[] = [];
   private readonly numericIds = new Map<FakeRepository, number>();
-  /**
-   * Where the rename by id is lost: `response` after it landed, `request` before, `response-and-readback` after it,
-   * with the read by id that follows failing too.
-   */
-  renameFault: "response" | "request" | "response-and-readback" | null = null;
-  /** Called inside a write by id, before it changes anything: a change at the moment of the request. */
-  beforeIdWrite: ((nodeId: string) => Promise<void>) | null = null;
   /** Repository and `main` reads, the create, the ID-bound reads and writes, and protections, in order, with the identities they carried. */
   trace: string[] = [];
-  private failIdRead = false;
   private readonly suites = new Map<number, { head: string; path: string }>();
   private readbackArmed = false;
   private nextId = 1;
@@ -163,46 +152,12 @@ export class GenesisGitHub extends FakeGitHub {
     return observed;
   }
 
-  /**
-   * A repository addressed by its ids: each call finds the repository by its node id and numeric id alone, whatever
-   * name now points where. Set to `undefined` for a port that addresses nothing by id.
-   */
+  /** A repository read by its ids alone, whatever name now points where. Set to `undefined` for a port that reads nothing by id. */
   repositoryById: RepositoryByIdPort | undefined = {
     observe: async (repository) => {
-      if (this.failIdRead) {
-        this.failIdRead = false;
-        this.trace.push("id-read:unanswered");
-        throw new Error("HTTP 502 on the read by id");
-      }
       const repo = this.byId(repository);
       this.trace.push(repo === undefined ? `id-read:${repository.nodeId}:absent` : `id-read:${repo.nodeId}:${repo.defaultBranch ?? "none"}`);
       return repo === undefined ? null : this.shapeOf(repo);
-    },
-    observeBranch: async (repository, branch) => {
-      const repo = this.byId(repository);
-      const head = repo === undefined ? null : await git(repo.bare, ["rev-parse", "--verify", `refs/heads/${branch}^{commit}`], { allowFailure: true });
-      const sha = head !== null && head.exitCode === 0 ? head.stdout.trim() : null;
-      this.trace.push(`id-branch:${branch}:${sha ?? "absent"}`);
-      return sha === null ? null : { name: branch, headSha: sha };
-    },
-    renameBranch: async (repository, from, to) => {
-      this.trace.push(`rename:${repository.nodeId}:${from}->${to}`);
-      this.renames++;
-      await this.beforeIdWrite?.(repository.nodeId);
-      const repo = this.byId(repository);
-      if (repo === undefined) throw new Error(`HTTP 404 no repository ${repository.id}`);
-      const fault = this.renameFault;
-      if (fault !== null) this.renameFault = null;
-      if (fault === "request") throw new Error("connection reset before the rename reached GitHub");
-      const head = (await git(repo.bare, ["rev-parse", `refs/heads/${from}`])).stdout.trim();
-      await git(repo.bare, ["branch", "-m", from, to]);
-      if (repo.defaultBranch === from) repo.defaultBranch = to;
-      this.renamed.push({ nodeId: repo.nodeId, from, to });
-      if (fault !== null) {
-        if (fault === "response-and-readback") this.failIdRead = true;
-        throw new Error("connection reset after the rename reached GitHub");
-      }
-      return { name: to, headSha: head };
     },
   };
 

@@ -3,7 +3,7 @@ import { mkdirSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { executablePlanOf } from "../../src/bootstrap/bootstrap-plan.ts";
-import { createGitHubApiWritePort, type RepositoryByIdPort } from "../../src/bootstrap/github-write-port.ts";
+import { createGitHubApiWritePort } from "../../src/bootstrap/github-write-port.ts";
 import type { RepoFactoryPlanFixture } from "../../src/bootstrap/repo-factory-producer.ts";
 import { ManualClock } from "../../src/core/clock.ts";
 import { readProcessStartToken } from "../../src/core/process-argv.ts";
@@ -25,8 +25,9 @@ afterAll(cleanupTempDirs);
  * A genesis repository is created public with GitHub's initialization, as the plan says, and with an empty
  * description: the create's marker stays in the local ledger, beside the node id and numeric id the create was
  * answered with. GitHub names the branch it initializes after the owner account's default-branch setting; when that
- * is not `main`, the repository this create made, at that branch's parentless root, has it renamed to `main` by its
- * id and read back by id. Anything else is drift: the run stops, and nothing is deleted.
+ * is not `main`, the run stops with no further request, naming the repository by both ids and the branch found, and
+ * the repository is kept as it is. X-brain's run_f4dda52a never reached GitHub: its PLAN review (BLOCKER #1) refused
+ * it for leaving this case unhandled.
  */
 function genesis(configure: (port: GenesisGitHub) => void = () => {}) {
   const f = genesisPlanFixture();
@@ -57,7 +58,6 @@ type Ledger = {
     marker: string | null;
     respondedNodeId: string | null;
     respondedRepositoryId?: number;
-    initialBranchRenameRequested?: { from: string; nodeId: string };
   }>;
 };
 
@@ -111,56 +111,46 @@ describe("genesis creates its repository public, with an empty description and t
     expect(second.allowed, second.allowed ? "" : second.message + JSON.stringify(second.evidence)).toBe(true);
     expect(port.creates).toBe(1);
     expect(repo.description).toBe("");
+    // The receipt keeps both ids and the exact root GitHub made, as read, fetched and proven parentless.
+    const receipt = ledgerOf(workDir).receipts.find((r) => r.operationId === "create-repository")!;
+    expect(receipt.observed).toEqual({ nodeId: repo.nodeId, id: port.numericId(repo), fullName: "acme/fixture", visibility: "public", defaultBranch: "main", initializedHead: await rootOf(repo) });
     // Nothing public carries the create's marker: the description is empty and the genesis PR names its own.
     expect(JSON.stringify(port.pull)).not.toContain(intent.marker!);
     expect(port.marker).not.toContain(intent.marker!);
   });
 });
 
-describe("genesis: GitHub initializes a branch other than main (X-brain's review BLOCKER)", () => {
-  it("the initialized branch is renamed to main by the repository's id, read back by id, and genesis completes", async () => {
-    const { port, input, workDir } = genesis((p) => { p.autoInitBranch = "master"; });
-    const decision = await produceRepoFactoryResult(input);
-    expect(decision.allowed, decision.allowed ? "" : decision.message + JSON.stringify(decision.evidence)).toBe(true);
-    const repo = port.repository("acme", "fixture")!;
-    const node = repo.nodeId;
-    const root = await rootOf(repo);
-    expect(port.renamed).toEqual([{ nodeId: node, from: "master", to: "main" }]);
-    expect(port.renames).toBe(1);
-    const protectAt = port.trace.indexOf("protect:main");
-    expect(port.trace.slice(0, protectAt + 1)).toEqual([
-      "repository:absent",
-      "create:public",
-      `repository:${node}:public`, // the create's own reread
-      `repository:${node}:public`, // the initialized readback: default master
-      `id-branch:master:${root}`, // by id: master's head, then fetched as read and proven parentless
-      `rename:${node}:master->main`,
-      `id-read:${node}:main`, // by id: the default is main
-      `id-branch:main:${root}`, // and main is the same root
-      `branch:main:${root}`,
-      `repository:${node}:public`, // protect-main's confirmation of the same node
-      "protect:main",
-    ]);
-    expect(await branchesOf(repo)).not.toContain("master");
-    expect(port.merges).toBe(1);
-    const receipt = ledgerOf(workDir).receipts.find((r) => r.operationId === "create-repository")!;
-    expect(receipt.observed).toEqual({ nodeId: node, fullName: "acme/fixture", visibility: "public", defaultBranch: "main", initializedHead: root });
-  });
-
-  it.each([
-    ["master", "a commit on top of GitHub's root"],
-    ["main", "a commit on top of GitHub's root"],
-  ] as const)("an initialized %s with %s is drift: the run stops, nothing is renamed, and the repository is kept", async (branch, _case) => {
-    const { port, input } = genesis((p) => { p.autoInitBranch = branch; p.autoInitParent = true; });
+describe("genesis: GitHub initializes a branch other than main (the case X-brain's PLAN review BLOCKER #1 raised)", () => {
+  it("master: stops with no rename and no other write, keeps the repository as it is, and names it by both ids with the branch found", async () => {
+    const { port, input } = genesis((p) => { p.autoInitBranch = "master"; });
     for (const drive of [1, 2]) {
       const decision = await produceRepoFactoryResult(input);
       expect(decision.allowed, `drive ${drive}`).toBe(false);
       if (decision.allowed) return;
-      expect(decision.evidence["refusal"], `drive ${drive}`).toBe("INITIALIZED_HEAD_HAS_PARENT");
-      expect(port.renames).toBe(0);
-      expect(port.repository("acme", "fixture")).toBeDefined();
+      const repo = port.repository("acme", "fixture")!;
+      expect(decision.evidence["refusal"], `drive ${drive}`).toBe("INITIALIZED_BRANCH_MISMATCH");
+      expect(decision.evidence["initialBranch"]).toBe("master");
+      expect(decision.evidence["repository"]).toEqual({ nodeId: repo.nodeId, id: port.numericId(repo), fullName: "acme/fixture", visibility: "public" });
+      expect(decision.message).toContain(repo.nodeId);
+      expect(decision.message).toContain(String(port.numericId(repo)));
+      expect(decision.message).toContain("master");
+      // The create is the only write; the repository stays as GitHub made it.
+      expect(port.writes.map((write) => `${write.method} ${write.target}`), `drive ${drive}`).toEqual(["createRepository acme/fixture"]);
+      expect(port.trace.some((entry) => /^(rename|protect):/.test(entry))).toBe(false);
+      expect(await branchesOf(repo)).toEqual(["master"]);
+      expect([repo.defaultBranch, repo.visibility, repo.description]).toEqual(["master", "public", ""]);
       expect(port.creates).toBe(1);
     }
+  });
+
+  it("main with a commit on top of GitHub's root is drift: the run stops and the repository is kept", async () => {
+    const { port, input } = genesis((p) => { p.autoInitParent = true; });
+    const decision = await produceRepoFactoryResult(input);
+    expect(decision.allowed).toBe(false);
+    if (decision.allowed) return;
+    expect(decision.evidence["refusal"]).toBe("INITIALIZED_HEAD_HAS_PARENT");
+    expect(port.writes.map((write) => write.method)).toEqual(["createRepository"]);
+    expect(port.repository("acme", "fixture")).toBeDefined();
     expect(protects(port)).toEqual([]);
   });
 
@@ -181,61 +171,29 @@ describe("genesis: GitHub initializes a branch other than main (X-brain's review
     expect(decision.evidence["fetchedHead"]).toBe(moved);
     expect(protects(port)).toEqual([]);
   });
-
-  it("landed, answer lost: the readback by id shows main, it is not sent again, and genesis completes", async () => {
-    const { port, input } = genesis((p) => { p.autoInitBranch = "master"; p.renameFault = "response"; });
-    const decision = await produceRepoFactoryResult(input);
-    expect(decision.allowed, decision.allowed ? "" : decision.message + JSON.stringify(decision.evidence)).toBe(true);
-    expect(port.renameFault, "the injected failure fired").toBeNull();
-    expect(port.renames).toBe(1);
-    expect(port.merges).toBe(1);
-  });
-
-  it("landed, answer and readback lost: the next drive finds main the default and sends no second rename", async () => {
-    const { port, input, workDir } = genesis((p) => { p.autoInitBranch = "master"; p.renameFault = "response-and-readback"; });
-    expect((await produceRepoFactoryResult(input)).allowed).toBe(false);
-    expect(createIntent(workDir)?.initialBranchRenameRequested).toMatchObject({ from: "master", nodeId: port.repository("acme", "fixture")!.nodeId });
-    const second = await produceRepoFactoryResult(input);
-    expect(second.allowed, second.allowed ? "" : second.message + JSON.stringify(second.evidence)).toBe(true);
-    expect(port.renames).toBe(1);
-    expect(port.creates).toBe(1);
-  });
-
-  it("unknown (master still the default by id): stops in doubt, recorded, and no drive renames again", async () => {
-    const { port, input, workDir } = genesis((p) => { p.autoInitBranch = "master"; p.renameFault = "request"; });
-    for (const drive of [1, 2]) {
-      const decision = await produceRepoFactoryResult(input);
-      expect(decision.allowed, `drive ${drive}`).toBe(false);
-      if (decision.allowed) return;
-      expect(decision.evidence["refusal"], `drive ${drive}`).toBe("INITIAL_BRANCH_RENAME_UNCONFIRMED");
-      expect(decision.evidence["indeterminate"]).toBe(true);
-      expect(port.renames, `drive ${drive}`).toBe(1);
-    }
-    expect(createIntent(workDir)?.initialBranchRenameRequested).toMatchObject({ from: "master" });
-    expect(port.repository("acme", "fixture")!.defaultBranch).toBe("master");
-    expect(protects(port)).toEqual([]);
-  });
-
-  it("the default branch moved to another branch at the moment of the rename: drift, the run stops, and nothing is deleted", async () => {
-    const { port, input } = genesis((p) => {
-      p.autoInitBranch = "master";
-      p.beforeIdWrite = async () => {
-        const repo = p.created[0]!;
-        await git(repo.bare, ["branch", "other", "master"]);
-        repo.defaultBranch = "other";
-      };
-    });
-    const decision = await produceRepoFactoryResult(input);
-    expect(decision.allowed).toBe(false);
-    if (decision.allowed) return;
-    expect(decision.evidence["refusal"]).toBe("RESUMED_RESOURCE_DRIFTED");
-    expect(decision.evidence["observedDefaultBranch"]).toBe("other");
-    expect(port.repository("acme", "fixture")).toBeDefined();
-    expect(protects(port)).toEqual([]);
-  });
 });
 
 describe("genesis: the name reused after the create is resolved by the ledger's ids", () => {
+  it("after the create's receipt: the next drive reads the created repository by the ids the receipt kept, and writes nothing", async () => {
+    const { port, input, workDir } = genesis((p) => { p.fault = "protect-main"; });
+    expect((await produceRepoFactoryResult(input)).allowed).toBe(false);
+    expect(port.fault, "the injected failure fired").toBeNull();
+    const receipt = ledgerOf(workDir).receipts.find((r) => r.operationId === "create-repository")!;
+    const { ours, other } = await repoint(port);
+    expect(receipt.observed["id"]).toBe(port.numericId(ours));
+    const writes = port.writes.length;
+    const decision = await produceRepoFactoryResult(input);
+    expect(decision.allowed).toBe(false);
+    if (decision.allowed) return;
+    expect(decision.evidence["refusal"]).toBe("WRONG_TARGET");
+    expect(decision.evidence["observedNodeId"]).toBe(other.nodeId);
+    expect(decision.evidence["recordedRepository"]).toEqual({
+      nodeId: ours.nodeId, id: port.numericId(ours), fullName: "acme/fixture-moved", visibility: "public", description: "", defaultBranch: "main",
+    });
+    expect(port.trace).toContain(`id-read:${ours.nodeId}:main`);
+    expect(port.writes.length).toBe(writes);
+  });
+
   it("the next drive reads the created repository by its ids, reports it, and writes nothing", async () => {
     const { port, input } = genesis((p) => { p.fault = "create-repository-readback"; });
     expect((await produceRepoFactoryResult(input)).allowed).toBe(false);
@@ -255,36 +213,26 @@ describe("genesis: the name reused after the create is resolved by the ledger's 
 });
 
 describe("the production port addresses a repository by its numeric id", () => {
-  it("reads and renames at repositories/{numericId} only, never repos/{owner}/{name}", async () => {
-    const calls: Array<{ method: string; path: string; body?: unknown }> = [];
-    const head = "a".repeat(40);
+  it("reads at repositories/{numericId} only, never repos/{owner}/{name}, and writes nothing by id", async () => {
+    const calls: Array<{ method: string; path: string }> = [];
     const client: GitHubClient = {
-      async request<T>(method: "GET" | "POST" | "PATCH" | "PUT" | "DELETE", path: string, body?: unknown): Promise<T> {
-        calls.push(body === undefined ? { method, path } : { method, path, body });
+      async request<T>(method: "GET" | "POST" | "PATCH" | "PUT" | "DELETE", path: string): Promise<T> {
+        calls.push({ method, path });
         if (path === "repositories/1477175767") return { id: 1477175767, node_id: "R_kgDOWAvp1w", full_name: "acme/fixture", visibility: "public", description: null, default_branch: "main" } as T;
-        if (path === "repositories/1477175767/branches/main") return { name: "main", commit: { sha: head } } as T;
-        if (path === "repositories/1477175767/branches/master/rename") return { name: "main", commit: { sha: head } } as T;
         throw new Error(`unexpected ${method} ${path}`);
       },
     };
     const byId = createGitHubApiWritePort({ client }).repositoryById!;
-    const repository = { nodeId: "R_kgDOWAvp1w", id: 1477175767 };
-    expect(await byId.observe(repository)).toMatchObject({ id: 1477175767, nodeId: "R_kgDOWAvp1w", defaultBranch: "main" });
-    expect(await byId.observeBranch(repository, "main")).toEqual({ name: "main", headSha: head });
-    expect(await byId.renameBranch(repository, "master", "main")).toEqual({ name: "main", headSha: head });
-    expect(calls).toEqual([
-      { method: "GET", path: "repositories/1477175767" },
-      { method: "GET", path: "repositories/1477175767/branches/main" },
-      { method: "POST", path: "repositories/1477175767/branches/master/rename", body: { new_name: "main" } },
-    ]);
-    expect(calls.some((call) => call.path.startsWith("repos/"))).toBe(false);
+    expect(Object.keys(byId)).toEqual(["observe"]);
+    expect(await byId.observe({ nodeId: "R_kgDOWAvp1w", id: 1477175767 })).toMatchObject({ id: 1477175767, nodeId: "R_kgDOWAvp1w", defaultBranch: "main" });
+    expect(calls).toEqual([{ method: "GET", path: "repositories/1477175767" }]);
   });
 
   it("refuses to address a repository with no numeric id rather than fall back to its name", async () => {
     const calls: string[] = [];
     const client: GitHubClient = { request: async (method, path) => { calls.push(`${method} ${path}`); throw new Error("no request is expected"); } };
     const byId = createGitHubApiWritePort({ client }).repositoryById!;
-    await expect(byId.renameBranch({ nodeId: "R_kgDOWAvp1w", id: Number.NaN }, "master", "main")).rejects.toThrow("numeric repository id");
+    await expect(byId.observe({ nodeId: "R_kgDOWAvp1w", id: Number.NaN })).rejects.toThrow("numeric repository id");
     expect(calls).toEqual([]);
   });
 
@@ -349,33 +297,32 @@ async function throughRunner(
 }
 
 describe("genesis through the bootstrap runner", () => {
-  it("the CEO replaced right before the rename by id: it is not sent and not recorded as sent, and an authorized CONFIRM renames once and completes", async () => {
-    let replaced = false;
-    await throughRunner((p, replaceCeo) => {
-      p.autoInitBranch = "master";
-      const byId = p.repositoryById as RepositoryByIdPort;
-      p.repositoryById = {
-        ...byId,
-        observeBranch: async (repository, branch) => {
-          // The by-id read of master right before the rename is where the CEO changes.
-          if (!replaced && branch === "master") {
-            replaced = true;
-            replaceCeo();
-          }
-          return byId.observeBranch(repository, branch);
-        },
+  it("the name reused after the create's receipt: the next CONFIRM reads the created repository by the ids the receipt kept", async () => {
+    let failed = false;
+    await throughRunner((p) => {
+      // Interrupted at the first protection read: the create is receipted and nothing after it was sent.
+      const observe = p.observeBranchProtection.bind(p);
+      p.observeBranchProtection = async (at, branch) => {
+        if (!failed) {
+          failed = true;
+          throw new Error("HTTP 502 on the protection read");
+        }
+        return observe(at, branch);
       };
-    }, async ({ port, drive, restoreCeo, phase }) => {
-      const first = await drive();
-      expect(replaced, "the CEO was replaced at the read by id").toBe(true);
-      expect(first).toMatchObject({ allowed: false, evidence: { refusal: "CEO_ADMISSION_LOST" } });
-      expect(port.renames).toBe(0);
-      await restoreCeo();
+    }, async ({ port, drive, phase }) => {
+      expect((await drive()).allowed).toBe(false);
+      expect(failed, "the injected failure fired").toBe(true);
+      const { ours, other } = await repoint(port);
+      const before = port.trace.length;
       const second = await drive();
-      expect(JSON.stringify(second)).not.toMatch(/_UNCONFIRMED|CONFLICT/);
-      expect(port.renamed).toEqual([{ nodeId: port.created[0]!.nodeId, from: "master", to: "main" }]);
-      expect(port.creates).toBe(1);
-      expect(phase()).toBe("WRITTEN");
+      expect(second).toMatchObject({ allowed: false, evidence: { refusal: "BOOTSTRAP_APPLICATION_STRANDED" } });
+      if (second.allowed) return;
+      expect((second.evidence["evidence"] as Record<string, unknown>)["recordedRepository"]).toEqual({
+        nodeId: ours.nodeId, id: port.numericId(ours), fullName: "acme/fixture-moved", visibility: "public", description: "", defaultBranch: "main",
+      });
+      expect(port.trace.slice(before)).toContain(`id-read:${ours.nodeId}:main`);
+      expect(other.description).toBe("another repository");
+      expect(phase()).toBe("STRANDED");
     });
   });
 

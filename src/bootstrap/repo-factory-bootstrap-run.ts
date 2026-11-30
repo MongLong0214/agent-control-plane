@@ -38,7 +38,7 @@ import type {
   BootstrapApplications,
 } from "./bootstrap-applications.ts";
 import { currentBootstrapPlan, executablePlanOf, factsTargetOf, handoffFactsAre, observedRepositoryFacts, type PlannedBootstrapOutputs, plannedBootstrapOutputs } from "./bootstrap-plan.ts";
-import { type GitHubWritePort, type ObservedRepository, parseGitHubIdentity, type RepositoryByIdPort } from "./github-write-port.ts";
+import { type GitHubWritePort, type ObservedRepository, parseGitHubIdentity } from "./github-write-port.ts";
 import {
   githubLedgerPath,
   preflightGitHubOperations,
@@ -846,8 +846,7 @@ export class RepoFactoryBootstrapRunner {
             // Unrecorded, the intent stays in doubt: nothing is sent either way.
           }
         }
-        // Refused before the request starts: marked so, and a recorded by-id write is taken back rather than held in doubt.
-        throw acpError(holds.reasonCode, holds.message, { ...holds.evidence, requestNotSent: true });
+        throw acpError(holds.reasonCode, holds.message, holds.evidence);
       }
       if (kind === null) return;
       const exemption = [...exemptAtStart.values()].find((intent) => intent.resourceType === kind);
@@ -1385,7 +1384,7 @@ export class RepoFactoryBootstrapRunner {
    */
   private guardedPort(
     pendingAtStart: ReadonlyMap<string, PendingWrite>,
-    beforeWrite: (kind: PendingWrite["resourceType"] | null) => void,
+    beforeWrite: (kind: PendingWrite["resourceType"]) => void,
     onWithheld: (evidence: Evidence) => void,
   ): GitHubWritePort {
     const port = this.deps.githubPort;
@@ -1393,21 +1392,6 @@ export class RepoFactoryBootstrapRunner {
     return new Proxy(port, {
       get: (target, property) => {
         const value: unknown = Reflect.get(target, property, target);
-        // Genesis's write by repository id asks the attempt's authority before it starts, as every write does. It is
-        // recorded with the create's own intent, which the producer judges itself (recorded once, never sent again),
-        // so no ledger kind is named and no pending kind refuses it here.
-        if (property === "repositoryById" && typeof value === "object" && value !== null) {
-          const byId = value as RepositoryByIdPort;
-          const guarded: RepositoryByIdPort = {
-            observe: (repository) => byId.observe(repository),
-            observeBranch: (repository, branch) => byId.observeBranch(repository, branch),
-            renameBranch: async (repository, from, to) => {
-              beforeWrite(null);
-              return byId.renameBranch(repository, from, to);
-            },
-          };
-          return guarded;
-        }
         if (typeof value !== "function") return value;
         const kind = typeof property === "string" && Object.hasOwn(WRITE_REQUEST_KIND, property)
           ? WRITE_REQUEST_KIND[property as keyof typeof WRITE_REQUEST_KIND]
@@ -1667,8 +1651,9 @@ export class RepoFactoryBootstrapRunner {
       createSent: pending !== undefined,
       ledgerPath,
       // The name resolves to another repository: the one this run's create was answered with is read by the ids the
-      // ledger recorded, never the name, so what it really is is reported.
-      ...(receipt === undefined ? await readRecordedRepository(this.deps.githubPort, pending) : {}),
+      // ledger recorded — in the pending create, or in its receipt once there is one — never the name, so what it
+      // really is is reported.
+      ...(await readRecordedRepository(this.deps.githubPort, receipt ?? pending)),
     };
     // #1231 — a supersede whose retired predecessor has this same repository name: the predecessor's repository is
     // deleted outside ACP, before the create. While the name still resolves to a repository this run never sent a
