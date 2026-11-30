@@ -176,8 +176,16 @@ setInterval(() => {}, 1000);
       enforcement: { processLimit: "supervised-budget", childContainmentEnforced: true },
     });
     expect(outcome.stderr).toContain(`${PROCESS_LIMIT_EXCEEDED}:`);
-    expect(outcome.stderr).toContain(`the supervised budget of ${CANDIDATE_PROCESS_BUDGET}`);
-    expect(recordedPids(worktree).length).toBeGreaterThan(CANDIDATE_PROCESS_BUDGET);
+    // The supervisor's own count proves the budget was exceeded. pids.txt cannot: a probe exists
+    // from its fork, but its pid is written only after spawn() returns, and the supervisor stops
+    // the candidate at the poll that sees one too many -- so the last probe may go unrecorded.
+    const exceeded = new RegExp(
+      `${PROCESS_LIMIT_EXCEEDED}: (\\d+) live descendants exceeded the supervised budget of ${CANDIDATE_PROCESS_BUDGET};`,
+    ).exec(outcome.stderr);
+    expect(exceeded, described(outcome)).not.toBeNull();
+    expect(Number(exceeded?.[1])).toBeGreaterThan(CANDIDATE_PROCESS_BUDGET);
+    // At most that last probe is unrecorded, so the survivor check covers at least a budget's worth.
+    expect(recordedPids(worktree).length).toBeGreaterThanOrEqual(CANDIDATE_PROCESS_BUDGET);
     expect(await survivorsAfterOutcome(worktree)).toEqual([]);
   });
 
