@@ -236,7 +236,10 @@ it('#1230: retire, then a bootstrap that supersedes the retired project, provisi
     expect(oldEvidence.claimSessionId).toBe(h.cp.bindings.activePrimaryCto('old')?.sessionId);
     expect(fake().rooms.map(r => ({id:r.channel_id,archived:r.archived}))).toEqual([{id:oldRoom,archived:false}]);
 
-    // 2. Retire, as agentctl project retire does: the host stops the CTO, archives its room and moves its identity aside.
+    // 2. Retire, as agentctl project retire does. The CTO is a member of its room and cannot archive it, so the owner
+    // archives it first; the host then stops the CTO and moves its identity aside.
+    expect(fake().rooms.find(r => r.channel_id === oldRoom)?.members).toContainEqual({pubkey:oldPub,role:'member'});
+    const archived = fake();archived.rooms.find(r => r.channel_id === oldRoom)!.archived = true;writeFileSync(join(home,'fake.json'),JSON.stringify(archived));
     expect(await retireProject(h.cp,'old','superseded by resident-test')).toMatchObject({allowed:true});
     expect(await old.exit).toBe('SIGTERM');
     expect(fake().rooms.find(r => r.channel_id === oldRoom)?.archived).toBe(true);
@@ -273,11 +276,11 @@ it('#1230: retire, then a bootstrap that supersedes the retired project, provisi
     expect(rooms.filter(r => !r.archived).map(r => r.channel_id)).toEqual([newRoom]);
     expect(rooms.filter(r => r.archived).map(r => r.channel_id)).toEqual([oldRoom]);
     expect(newRoom).not.toBe(oldRoom);
-    // The new CTO has a new key: it owns the new room and is no member of the old one, and the old key is in neither.
+    // The new CTO has a new key: it is a member of the new room and no member of the old one, and the old key is in neither.
     expect(readFileSync(newA.privateKeyFile,'utf8')).not.toBe(oldKey);
     expect(newPub).not.toBe(oldPub);
     const members = (id:string) => rooms.find(r => r.channel_id === id)!.members;
-    expect(members(newRoom)).toContainEqual({pubkey:newPub,role:'owner'});
+    expect(members(newRoom)).toContainEqual({pubkey:newPub,role:'member'});
     expect(members(newRoom).map(m => m.pubkey)).not.toContain(oldPub);
     expect(members(oldRoom).map(m => m.pubkey)).not.toContain(newPub);
 

@@ -102,7 +102,15 @@ else if(cmd === 'buzz') {
  else if(args[0] === 'channels' && args[1] === 'get') {const id=value('--channel');if((s.unreadableRooms||[]).includes(id)) {out(null);} else {const room=[s.room,...archived,...others.map(o => o.room)].find(r => r && r.channel_id === id);if(!room) process.exit(5);out({channel_id:room.channel_id,name:room.name,description:null,created_at:0,pubkey:pk});}}
  else if(args[0] === 'channels' && args[1] === 'archive') {if(!process.env.BUZZ_PRIVATE_KEY || process.env.BUZZ_IDENTITY !== a.identityName || !s.room || s.room.channel_id !== value('--channel') || !s.members.some(m => m.pubkey === pk && m.role === 'owner')) process.exit(6);s.archivedRooms=[...archived,{...s.room,archived:true}];s.room=null;s.members=[];out({event_id:'a'.repeat(64),accepted:true,message:''});}
  else if(args[0] === 'channels' && args[1] === 'create') {if(args.includes('--id') || !process.env.BUZZ_PRIVATE_KEY || process.env.BUZZ_IDENTITY !== a.identityName) process.exit(3);const intent=JSON.parse(fs.readFileSync(path.join(process.env.ACP_STATE_DIR,'buzz-room-test.json'),'utf8'));if(intent.name!==value('--name') || intent.pubkey!==pk) process.exit(4);if(s.refuseCreate) {s.refuseCreate=false;save();process.exit(1);}if(s.keepRooms && s.room) s.otherRooms=[...others,{room:s.room,members:s.members}];s.creates++;s.room={channel_id:s.creates === 1 ? 'ffffffff-ffff-4fff-8fff-ffffffffffff' : '99999999-9999-4999-8999-999999999999',name:value('--name'),channel_type:value('--type'),visibility:value('--visibility')};s.members=[{pubkey:pk,role:'owner'}];save();if(s.loseCreate) {s.loseCreate=false;save();process.exit(1);}out(s.room);}
- else if(args[0] === 'channels' && args[1] === 'add-member') {const pubkey=value('--pubkey');s.members=s.members.filter(m=>m.pubkey!==pubkey);s.members.push({pubkey,role:value('--role')});out({});}
+ else if(args[0] === 'channels' && args[1] === 'add-member') {
+  // As the relay authorizes it: only an owner or admin grants an elevated role or changes a member's role, and the last owner is never demoted.
+  const pubkey=value('--pubkey'),role=value('--role'),elevated=r => r === 'owner' || r === 'admin',actor=s.members.find(m=>m.pubkey===pk),target=s.members.find(m=>m.pubkey===pubkey);
+  if((elevated(role) || (target && target.role !== role)) && !(actor && elevated(actor.role))) process.exit(7);
+  if(target && target.role === 'owner' && role !== 'owner' && s.members.filter(m=>m.role === 'owner').length <= 1) process.exit(8);
+  if(s.failRoleWrite === role) {delete s.failRoleWrite;save();process.exit(1);}
+  s.roleWrites=(s.roleWrites||[]).concat([{by:pk,pubkey,role}]);
+  s.members=s.members.filter(m=>m.pubkey!==pubkey);s.members.push({pubkey,role});out({});
+ }
  else if(args[0] === 'channels' && args[1] === 'members') out(other ? other.members : s.members);
  else if(args[0] === 'messages' && args[1] === 'send') {
   const rosterFile=path.join(root,'.hermes','bridge','required-mentions.json');
@@ -263,6 +271,51 @@ it('takes the room CEO from the current canonical CEO binding, for both the room
   const roomId = (result.buzz as {roomId:string}).roomId;
   expect(JSON.parse(readFileSync(join(home,'fake.json'),'utf8')).members).toContainEqual({pubkey:ceo,role:'admin'});
   expect(JSON.parse(readFileSync(join(home,'.hermes','bridge','required-mentions.json'),'utf8')).channels[roomId].ceo).toEqual({pubkey:ceo,handle:'ceo'});
+});
+
+type Roster = Array<{pubkey:string;role:string}>;
+const sortedRoster = (members:Roster) => [...members].sort((x,y) => x.pubkey.localeCompare(y.pubkey));
+// The fixture's owner (owner.pub) and its current canonical CEO.
+const roomOwner = 'c'.repeat(64), roomCeo = 'd'.repeat(64);
+const expectedRoster = (pk:string) => sortedRoster([{pubkey:roomOwner,role:'owner'},{pubkey:roomCeo,role:'admin'},{pubkey:pk,role:'member'}]);
+
+it('a provisioned room ends with exactly the owner as owner, the CEO as admin and this CTO as member, and a rerun writes no role',async () => {
+  const f = fixture();
+  const result = await f.invoke('ensure-buzz');
+  const pk = readFileSync(f.a.privateKeyFile.replace('.priv','.pub'),'utf8').trim();
+  expect(result.buzz).toMatchObject({pubkey:pk,rosterVerified:true});
+  expect(sortedRoster(fakeState(f).members as Roster)).toEqual(expectedRoster(pk));
+  // Buzz makes the creating key the room's owner. That key grants the owner and the CEO their roles and steps down last,
+  // once the owner holds the room; it is the only key that writes a role.
+  const writes = [{by:pk,pubkey:roomOwner,role:'owner'},{by:pk,pubkey:roomCeo,role:'admin'},{by:pk,pubkey:pk,role:'member'}];
+  expect(fakeState(f).roleWrites).toEqual(writes);
+  await f.invoke('ensure-buzz');
+  expect(fakeState(f)).toMatchObject({creates:1,roleWrites:writes});
+  expect(sortedRoster(fakeState(f).members as Roster)).toEqual(expectedRoster(pk));
+});
+
+it.each(['owner','admin','member'])('an ensure-buzz that stopped before writing the %s role finishes the same room on its rerun',async role => {
+  const f = fixture();
+  writeFileSync(join(f.home,'fake.json'),JSON.stringify({members:[],posts:[],creates:0,launches:0,failRoleWrite:role}));
+  await expect(f.invoke('ensure-buzz')).rejects.toThrow();
+  const roomId = (JSON.parse(readFileSync(join(f.state,'buzz-room-test.json'),'utf8')) as {roomId:string}).roomId;
+  expect(roomId).toBe('ffffffff-ffff-4fff-8fff-ffffffffffff');
+  const result = await f.invoke('ensure-buzz');
+  const pk = readFileSync(f.a.privateKeyFile.replace('.priv','.pub'),'utf8').trim();
+  expect(result.buzz).toMatchObject({pubkey:pk,roomId,rosterVerified:true});
+  expect(fakeState(f)).toMatchObject({creates:1});
+  expect(sortedRoster(fakeState(f).members as Roster)).toEqual(expectedRoster(pk));
+  expect((fakeState(f).roleWrites as Roster).filter(w => w.pubkey === pk)).toEqual([{by:pk,pubkey:pk,role:'member'}]);
+});
+
+it.each(['foreign-member','room-gone'] as const)('ensure-buzz still refuses a finished room that changed (%s), writing no role',async change => {
+  const f = fixture();
+  await f.invoke('ensure-buzz');
+  const writes = fakeState(f).roleWrites;
+  if (change === 'foreign-member') patchFake(f,{members:[...fakeState(f).members as Roster,{pubkey:'e'.repeat(64),role:'member'}]});
+  else patchFake(f,{room:null,members:[]});
+  await expect(f.invoke('ensure-buzz')).rejects.toThrow(change === 'foreign-member' ? 'existing room membership roles conflict' : 'persisted room disappeared');
+  expect(fakeState(f)).toMatchObject({creates:1,roleWrites:writes});
 });
 
 it('bumps an existing v2 generation once while preserving other rooms and ignoring known_profiles',async () => {
@@ -603,6 +656,7 @@ it.each(['normal','lost-response-after-create','ambiguity'])('runs packaged host
   expect(readFileSync(join(state,'resident-test.sh'),'utf8')).toContain('--resume');
   const recovered = JSON.parse(readFileSync(join(home,'fake.json'),'utf8'));expect(recovered.launches).toBe(2);recovered.launched=false;recovered.pane=false;writeFileSync(join(home,'fake.json'),JSON.stringify(recovered));
   writeFileSync(join(a.clonePath,'dirty.txt'),'owner edits');
+  ownedByItsCto({home,a});
   expect(await invoke('retire')).toMatchObject({retired:true,retirementArchivePath:join(home,'projects','.retired','fixture-test')});
   expect(readFileSync(join(home,'projects','.retired','fixture-test','dirty.txt'),'utf8')).toBe('owner edits');
   expect(JSON.parse(readFileSync(join(home,'.hermes','bridge','required-mentions.json'),'utf8')).channels[a.roomId].status).toBe('retired');
@@ -698,6 +752,13 @@ const saveArchivedRoomReceipt = (f:ReturnType<typeof fixture>) => writeFileSync(
 );
 const fakeState = (f:ReturnType<typeof fixture>) => JSON.parse(readFileSync(join(f.home,'fake.json'),'utf8')) as Record<string,unknown>;
 const patchFake = (f:ReturnType<typeof fixture>, patch:Record<string,unknown>) => writeFileSync(join(f.home,'fake.json'),JSON.stringify({...fakeState(f),...patch}));
+/** The room as every room was provisioned before its roles were set at creation: this CTO's key still owns it, so
+ * retirement archives it with that key. A room provisioned now has this CTO as a member, and an owner archives it. */
+const ownedByItsCto = ({home,a}:{home:string;a:ProjectAllocation}) => {
+  const pk = readFileSync(a.privateKeyFile.replace('.priv','.pub'),'utf8').trim();
+  const fake = JSON.parse(readFileSync(join(home,'fake.json'),'utf8')) as {members:Roster};
+  writeFileSync(join(home,'fake.json'),JSON.stringify({...fake,members:fake.members.map(m => m.pubkey === pk ? {...m,role:'owner'} : m)}));
+};
 /** A process this test starts and owns, standing in for a CTO incarnation; only its exact PID is ever signalled. */
 const standInCto = async (args:string[] = []) => {
   const child:ChildProcess = spawn(process.execPath,['-e','setInterval(() => {}, 1000)','--',...args],{stdio:'ignore'});
@@ -761,6 +822,7 @@ it('#1230: retire archives the room and moves the key and room intent aside; a s
   const first = await f.invoke('ensure-buzz');const oldRoom = (first.buzz as {roomId:string}).roomId;
   f.a.roomId = oldRoom;saveAllocation(f);await f.invoke('ensure-routing');
   const oldKey = readFileSync(f.a.privateKeyFile,'utf8');const oldIntent = readFileSync(join(f.state,'buzz-room-test.json'),'utf8');
+  ownedByItsCto(f);
   const retired = await f.invoke('retire');
   expect(retired).toMatchObject({retired:true,buzzRoom:'archived'});
   expect(JSON.parse(readFileSync(join(f.state,'retired-buzz-room-test.json'),'utf8'))).toEqual({
@@ -947,6 +1009,21 @@ it.each(['member','no-key'] as const)('#1230 C-4: retire refuses, moving nothing
     if (problem === 'member') expect(outcome.retirementOutcome.reason).toContain(`owned by ${'c'.repeat(64)}`);
     expect(snapshot()).toEqual(before);
   }
+});
+
+it('a room this CTO is a member of is archived by an owner, not by retirement: retire refuses as before, and completes once the room is archived',async () => {
+  const f = fixture();
+  await f.invoke('ensure-checkout');
+  const roomId = ((await f.invoke('ensure-buzz')).buzz as {roomId:string}).roomId;
+  f.a.roomId = roomId;saveAllocation(f);await f.invoke('ensure-routing');
+  const pk = readFileSync(f.a.privateKeyFile.replace('.priv','.pub'),'utf8').trim();
+  const failure = await f.invoke('retire').then(result => `unexpected success ${JSON.stringify(result)}`,(error:unknown) => String(error));
+  expect(JSON.parse(failure.trim().split('\n').at(-1)!)).toMatchObject({retirementOutcome:{hostChanged:false,
+    requiredOrder:[`have an owner archive room ${roomId} (buzz channels archive --channel ${roomId}), or make ${pk} an owner of it`,'run agentctl project retire test again']}});
+  // The owner archives the room with their own key, as the fake's archive leaves it.
+  const room = fakeState(f).room as Record<string,unknown>;
+  patchFake(f,{room:null,members:[],archivedRooms:[{...room,archived:true}]});
+  expect(await f.invoke('retire')).toMatchObject({retired:true,buzzRoom:'archived'});
 });
 
 it('#1230 C-4: a retired local route alone does not prove the external room was archived',async () => {
@@ -1307,6 +1384,7 @@ it.each(['owner','member'] as const)('#1251 C7: a room this run created before a
     // Once an owner archives it, retirement archives the replacement room and leaves no room of this run active.
     const kept = (fakeState(f).otherRooms as {room:Record<string,unknown>}[])[0]!.room;
     patchFake(f,{otherRooms:[],archivedRooms:[{...kept,archived:true}]});
+    ownedByItsCto(f);
     const retired = await retireProject(h.cp,'test','operator retirement');
     expect(retired,JSON.stringify(retired)).toMatchObject({allowed:true});
     expect(h.cp.residentProjects.row(runId)?.status).toBe('RETIRED');
@@ -1344,6 +1422,7 @@ const replaced = async (first:'recorded'|'lost') => {
   const snapshot = () => ({fake:fakeState(f),clone:existsSync(f.a.clonePath),moved:readdirSync(retiredDir,{recursive:true}).sort(),
     files:[f.a.privateKeyFile,pubFile,join(f.state,'buzz-room-test.json'),join(f.state,'buzz-key-test.json'),join(f.state,'retired-buzz-room-test.json'),rosterFile].map(file => existsSync(file) ? readFileSync(file,'utf8') : null)});
   const kept = (fakeState(f).otherRooms as {room:Record<string,unknown>}[])[0]!.room;
+  ownedByItsCto(f);
   return {f,firstPk,earlier,replacement,rosterFile,snapshot,kept};
 };
 

@@ -192,8 +192,10 @@ try {
     return channels.filter(c => c.name === name && holds(c.channel_id ?? c.id));
   };
   const memberOf = (room, keyFile, member) => buzz(['channels','members','--channel',room],keyFile).some(member);
-  // The rooms under `name` that `pk` owns: how ensure-buzz finds the room it created.
-  const ownedRooms = (name, pk, keyFile) => roomsUnder(name,keyFile,room => memberOf(room,keyFile,m => m.pubkey === pk && m.role === 'owner'));
+  // The rooms under `name` that `pk` created: how ensure-buzz finds its room. The key owns that room until it steps
+  // down to member, which it does only after the room's id is recorded, so an unrecorded room is one it owns and a
+  // recorded one is one it is in, in either role.
+  const createdRooms = (name, pk, recorded) => roomsUnder(name,undefined,room => memberOf(room,undefined,m => m.pubkey === pk && (recorded || m.role === 'owner')));
   // Whether room `room` is archived: its id among the archived rooms a search under `name`, its current name, returns.
   const roomArchived = (name, room = a.roomId, keyFile) => {
     const found = buzz(['channels','search','--query',name,'--exact','--include-archived'],keyFile);
@@ -582,12 +584,12 @@ try {
       if (!existsSync(intentFile)) atomic(intentFile,JSON.stringify(intended));
       const intent = read(intentFile);
       check(intent.name === intended.name && intent.pubkey === pk && intent.runId === a.runId,'room intent conflict');
-      let owned = ownedRooms(intent.name,pk);
+      let owned = createdRooms(intent.name,pk,Boolean(intent.roomId));
       check(owned.length <= 1,'ambiguous owned room');
       if (!owned.length) {
         check(!intent.roomId,'persisted room disappeared');
         buzz(['channels','create','--name',intent.name,'--type','stream','--visibility','private']);
-        owned = ownedRooms(intent.name,pk);
+        owned = createdRooms(intent.name,pk,false);
       }
       check(owned.length === 1,'room readback missing or ambiguous');
       const room = owned[0]; const roomId = room.channel_id ?? room.id;
@@ -595,12 +597,17 @@ try {
       atomic(intentFile,JSON.stringify({...intent,roomId}));
       const owner = readFileSync(join(home,'.hermes','bridge','keys','owner.pub'),'utf8').trim();
       const ceo = canonicalCeoKey();
-      const expectedMembers = [[pk,'owner'],[owner,'owner'],[ceo,'admin']];
+      // The owner owns the room, the CEO administers it and this CTO is a member. Buzz makes the key that creates a room
+      // its owner and takes no members at creation, and this key is the only one the provisioner signs with: it grants
+      // the owner and the CEO their roles, then steps down, last, so it is never the room's last owner. Only a role that
+      // differs is written, since a member can grant no role, and a rerun on a finished room writes nothing.
+      const roles = [[owner,'owner'],[ceo,'admin'],[pk,'member']];
+      const roleOf = (members, key) => members.find(m => m.pubkey === key)?.role;
       const before = buzz(['channels','members','--channel',roomId]);
-      check(before.every(m => expectedMembers.some(([key,role]) => m.pubkey === key && m.role === role)),'existing room membership roles conflict');
-      for (const [key,role] of [[owner,'owner'],[ceo,'admin']]) buzz(['channels','add-member','--channel',roomId,'--pubkey',key,'--role',role]);
+      check(before.every(m => roles.some(([key,role]) => m.pubkey === key && (m.role === role || (key === pk && m.role === 'owner')))),'existing room membership roles conflict');
+      for (const [key,role] of roles) if (roleOf(before,key) !== role) buzz(['channels','add-member','--channel',roomId,'--pubkey',key,'--role',role]);
       const members = buzz(['channels','members','--channel',roomId]);
-      check(members.length === 3 && [[pk,'owner'],[owner,'owner'],[ceo,'admin']].every(([key,role]) => members.some(m => m.pubkey === key && m.role === role)),'room roster mismatch');
+      check(members.length === 3 && roles.every(([key,role]) => roleOf(members,key) === role),'room roster mismatch');
       ensureRouting(roomId, ceo);
       // The policy wrapper prefixes the counterpart's mention when it is absent, so the post is stated in that form.
       const nonce = `@${ceoHandle} acp-provision:${a.nonce}`;
