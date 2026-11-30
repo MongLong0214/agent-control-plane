@@ -10,7 +10,7 @@ import {
 import { ReasonCode } from "../../src/core/reason-codes.ts";
 import { Daemon } from "../../src/daemon/daemon.ts";
 import { OWNERLESS_STALL_ROUTED, type WatchdogTick } from "../../src/doctor/watchdog.ts";
-import { ExecutionMode, Role, type RunRow, RunState, roleKeyFor } from "../../src/domain/types.ts";
+import { ExecutionMode, Role, type RunRow, RunState, SessionLifecycle, roleKeyFor } from "../../src/domain/types.ts";
 import { MessageKind } from "../../src/outbox/envelope.ts";
 import type { OutboxMessage } from "../../src/outbox/outbox.ts";
 import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
@@ -191,8 +191,9 @@ describe("#1189 B1 — OWNER_DECISION_REQUIRED names an owner-only reason and th
     expect(harness.cp.runs.require(driven.runId).state).toBe(RunState.READY_FOR_CEO_REVIEW);
     expect(ceoDecisions(harness, driven.runId)).toEqual([]);
 
+    // The CEO's own path: the FINAL_REVISE sends the run straight back to its owner.
     const revised = harness.cp.ceo.submitCeoDecision({ ...base, decision: "FINAL_REVISE", rationale: "the candidate needs a test" });
-    expect(revised).toMatchObject({ allowed: true, value: { state: RunState.REVISION_REQUIRED } });
+    expect(revised).toMatchObject({ allowed: true, value: { state: RunState.ACTIVE } });
   });
 
   it("accepts an owner-only reason on a run with no human gate, and records the reason and the blocked action", async () => {
@@ -332,7 +333,7 @@ describe("#1189 B4/B6/B7/B10 — an agent-owned wait's deadline re-notifies, rea
     expect(critical()).toHaveLength(2);
   });
 
-  it("a pending review, then the FINAL_REVISE not dispatched again, each take the ladder as their own wait and stay where they are", async () => {
+  it("a pending review, then a FINAL_REVISE whose return waits for run_dispatch, each take the ladder as their own wait and stay where they are", async () => {
     const harness = makeHarness();
     const driven = await atReview(harness);
     const waits = waitsOf(harness, { ceoReviewMs: HOUR, revisionMs: HOUR });
@@ -345,11 +346,13 @@ describe("#1189 B4/B6/B7/B10 — an agent-owned wait's deadline re-notifies, rea
       notification: "READY_FOR_CEO_REVIEW", candidateSnapshotDigest: driven.candidateSnapshotDigest, waitKind: "CEO_REVIEW",
     });
 
+    // The run's CTO is being replaced, so the FINAL_REVISE cannot hand the run back yet: it waits for run_dispatch.
+    expect(harness.cp.sessions.transition(driven.ownerSessionId, SessionLifecycle.DRAINING, "replacement requested").allowed).toBe(true);
     const revised = harness.cp.ceo.submitCeoDecision({
       runId: driven.runId, decision: "FINAL_REVISE", candidateSnapshotDigest: driven.candidateSnapshotDigest,
       ceoSessionId: ceoSession(harness), rationale: "add a regression test",
     });
-    expect(revised.allowed).toBe(true);
+    expect(revised).toMatchObject({ allowed: true, value: { state: RunState.REVISION_REQUIRED } });
     // A new wait: its ladder starts at its own transition, not at the review's.
     expect((await waits.sweep(recover)).taken).toEqual([]);
     for (const step of ["RENOTIFY", "REASSIGN", "CEO_ESCALATION"]) {
