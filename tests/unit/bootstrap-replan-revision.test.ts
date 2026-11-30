@@ -42,6 +42,11 @@ const fixture = async () => {
   return { h, runId, call };
 };
 
+/** The owner's in-band read, which settles what it returns: the ids it returned. */
+const readInBand = async (h: ReturnType<typeof makeHarness>, runId: string): Promise<string[]> =>
+  ((await callCtoToolAsOwner(h, runId, "role_dispatch_pending", {})).body["value"] as { messages: Array<{ messageId: string }> })
+    .messages.map((m) => m.messageId);
+
 const revisionRequests = (h: ReturnType<typeof makeHarness>, runId: string) =>
   h.cp.outbox.listByRun(runId).filter((message) => message.kind === "REVISION_REQUEST");
 
@@ -170,7 +175,7 @@ describe("BOOT-03: each revision cycle is its own delivery", () => {
       const first = h.cp.ceo.submitCeoDecision({ runId, decision: "FINAL_REVISE", candidateSnapshotDigest: firstCandidate, ceoSessionId, rationale: "First revision reason" });
       expect(first).toMatchObject({ allowed: true });
       const firstMessage = revisionRequests(h, runId)[0]!;
-      expect((await call("run_ack", { messageId: firstMessage.messageId })).body).toMatchObject({ ok: true });
+      expect(await readInBand(h, runId)).toContain(firstMessage.messageId);
       await dispatchBootstrapRun(h.cp, h.clock, runId);
       expect((await call("plan_submit", { plan, tasks: [{ key: "create-again", title: "create repository", category: "implementation" }] })).body)
         .toMatchObject({ ok: true });
@@ -198,9 +203,9 @@ describe("BOOT-03: each revision cycle is its own delivery", () => {
       h.scripted.script({ match: /Bootstrap plan review/, text: reviewerRevise(bootstrapCoverageKeys(h, runId), reason) });
       const submitted = await call("result_submit", { resultSummary: "PLAN prepared", recommendation: "create repository" });
       expect(submitted.body, submitted.text).toMatchObject({ ok: true, value: { stage: "REVISION_REQUIRED" } });
-      for (const message of revisionRequests(h, runId).filter((m) => m.status !== "ACKED")) {
-        expect((await call("run_ack", { messageId: message.messageId })).body).toMatchObject({ ok: true });
-      }
+      const unread = revisionRequests(h, runId).filter((m) => m.status !== "ACKED").map((m) => m.messageId);
+      expect(unread).toHaveLength(1);
+      expect(await readInBand(h, runId)).toEqual(expect.arrayContaining(unread));
     }
     expect(revisionRequests(h, runId)).toHaveLength(2);
   });

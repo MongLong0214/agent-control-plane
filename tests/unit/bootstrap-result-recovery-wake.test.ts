@@ -289,7 +289,7 @@ describe("the prompt: the bootstrap result directive and the result recovery wak
         expect(revisionLine(prompt)).toContain("mcp__acp-cto__plan_submit");
         expect(prompt).not.toContain("task_worker_provision");
         expect(prompt).not.toContain("task_receipt_submit");
-        expect(prompt).toContain("acknowledge each one with mcp__acp-cto__run_ack");
+        expect(prompt).not.toMatch(/run_ack|role_dispatch_ack/);
       }
       expect(new Set(prompts.map(directive)).size).toBe(1);
       expect(new Set(prompts.map(revisionLine)).size).toBe(1);

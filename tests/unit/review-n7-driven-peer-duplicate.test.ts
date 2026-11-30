@@ -119,7 +119,7 @@ for (const variant of ["claimed-peer"] as readonly Variant[]) {
             const pending = await callMcpToolOverSocket(f.ctoSocket, as, "role_dispatch_pending", {});
             const messages = (pending.value as { messages?: { messageId: string; kind: string }[] })?.messages ?? [];
             for (const message of messages.filter((one) => one.kind === MessageKind.REVISION_REQUEST)) {
-              expect((await callMcpToolOverSocket(f.ctoSocket, as, "role_dispatch_ack", { messageId: message.messageId })).ok).toBe(true);
+              expect(cp.outbox.get(message.messageId)?.status).toBe("ACKED");
             }
             if (variant === "wrong-event-row") {
               cp.sessions.setBuzzAddress(binding.sessionId, OTHER_ROOM); subscriber.rejudge();

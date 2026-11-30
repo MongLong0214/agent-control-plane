@@ -239,15 +239,6 @@ describe("an adopted canonical CTO receives its dispatch in band", () => {
   it("(b) role_dispatch_pending lists the row for the exact session only, at its active generation", async () => {
     const f = await dispatchedToCanonical(woken);
     try {
-      const listed = await callCtoTool(f.h, { sessionId: f.sessionId, incarnation: f.incarnation }, "role_dispatch_pending", {});
-      expect(listed).toMatchObject({ ok: true });
-      const messages = (listed.value as { messages: Array<Record<string, unknown>> }).messages;
-      expect(messages).toHaveLength(1);
-      expect(messages[0]).toMatchObject({ messageId: f.messageId, kind: MessageKind.RUN_DISPATCH, runId: f.runId });
-      expect(messages[0]?.payload).toMatchObject({ runId: f.runId, goal: CONTRACT.goal });
-      expect(messages[0]).toMatchObject({ bindingGeneration: f.generation, payloadDigest: f.h.cp.outbox.get(f.messageId)!.payloadDigest });
-      expect(Object.keys(messages[0] ?? {}).sort()).toEqual(["bindingGeneration", "createdAt", "expiresAt", "kind", "messageId", "payload", "payloadDigest", "runId"]);
-
       // Another live session sees nothing; a stale incarnation is refused before any read.
       const other = f.h.cp.sessions.create({ provider: "claude", model: "claude-cli" });
       expect(f.h.cp.sessions.transition(other.sessionId, SessionLifecycle.READY, "another runtime").allowed).toBe(true);
@@ -267,12 +258,21 @@ describe("an adopted canonical CTO receives its dispatch in band", () => {
       expect(f.h.cp.outbox.pendingInBandFor(f.sessionId, f.incarnation)).toEqual([]);
       f.h.cp.db.run(`UPDATE outbox SET binding_generation = ? WHERE message_id = ?`, [f.generation, f.messageId]);
       expect(f.h.cp.outbox.pendingInBandFor(f.sessionId, f.incarnation)).toHaveLength(1);
+
+      const listed = await callCtoTool(f.h, { sessionId: f.sessionId, incarnation: f.incarnation }, "role_dispatch_pending", {});
+      expect(listed).toMatchObject({ ok: true });
+      const messages = (listed.value as { messages: Array<Record<string, unknown>> }).messages;
+      expect(messages).toHaveLength(1);
+      expect(messages[0]).toMatchObject({ messageId: f.messageId, kind: MessageKind.RUN_DISPATCH, runId: f.runId });
+      expect(messages[0]?.payload).toMatchObject({ runId: f.runId, goal: CONTRACT.goal });
+      expect(messages[0]).toMatchObject({ bindingGeneration: f.generation, payloadDigest: f.h.cp.outbox.get(f.messageId)!.payloadDigest });
+      expect(Object.keys(messages[0] ?? {}).sort()).toEqual(["bindingGeneration", "createdAt", "expiresAt", "kind", "messageId", "payload", "payloadDigest", "runId"]);
     } finally {
       f.h.cp.close();
     }
   });
 
-  it("(c) run_ack moves the row PENDING -> ACKED for the exact session, after the delivery tick, and refuses others", async () => {
+  it("(c) the exact session's read moves the row PENDING -> ACKED, after the delivery tick; nothing else settles it", async () => {
     const f = await dispatchedToCanonical(woken);
     try {
       // The live sequence: the delivery tick runs before the CTO acknowledges.
@@ -284,26 +284,20 @@ describe("an adopted canonical CTO receives its dispatch in band", () => {
         .toMatchObject({ allowed: false, reasonCode: ReasonCode.OUTBOX_STALE_GENERATION_REJECTED });
       expect(f.h.cp.outbox.acknowledge(f.messageId, f.sessionId, f.generation, "an-old-incarnation"))
         .toMatchObject({ allowed: false, reasonCode: ReasonCode.OUTBOX_STALE_GENERATION_REJECTED });
-      const otherAck = await callCtoTool(
+      // `other` is a real, currently authenticated session -- just not this row's holder: its read
+      // returns nothing and settles nothing.
+      const otherRead = await callCtoTool(
         f.h,
         { sessionId: other.sessionId, incarnation: f.h.cp.sessions.require(other.sessionId).incarnation },
-        "run_ack",
-        { idempotencyKey: "ack-other", runId: f.runId, messageId: f.messageId },
+        "role_dispatch_pending",
+        {},
       );
-      // `other` is a real, currently authenticated session -- just not this run's owner (S9, CEO
-      // 2026-10-26), so the owner fence names that cause as RUN_OWNER_REVOKED, not an authentication
-      // failure.
-      expect(otherAck).toMatchObject({ ok: false, reasonCode: ReasonCode.RUN_OWNER_REVOKED });
+      expect(otherRead).toMatchObject({ ok: true, value: { messages: [] } });
       expect(outboxRow(f.h, f.messageId)?.status).toBe("PENDING");
       expect(f.h.cp.audit.byKind("OUTBOX_ACKED_IN_BAND")).toHaveLength(0);
 
-      const acked = await callCtoTool(
-        f.h,
-        { sessionId: f.sessionId, incarnation: f.incarnation },
-        "run_ack",
-        { idempotencyKey: "ack-exact", runId: f.runId, messageId: f.messageId },
-      );
-      expect(acked).toMatchObject({ ok: true, reasonCode: ReasonCode.OK });
+      const read = await callCtoTool(f.h, { sessionId: f.sessionId, incarnation: f.incarnation }, "role_dispatch_pending", {});
+      expect(read).toMatchObject({ ok: true, value: { messages: [expect.objectContaining({ messageId: f.messageId })] } });
       expect(outboxRow(f.h, f.messageId)?.status).toBe("ACKED");
       const audited = f.h.cp.audit.byKind("OUTBOX_ACKED_IN_BAND");
       expect(audited).toHaveLength(1);
@@ -386,7 +380,7 @@ describe("an adopted canonical CTO receives its dispatch in band", () => {
         if (!queued.allowed) throw new Error(queued.message);
       },
     ],
-  ] as const)("(f) %s from %s is withheld from Buzz, woken for, listed and acknowledged in band", async (kind, _from, produce) => {
+  ] as const)("(f) %s from %s is withheld from Buzz, woken for, and settled by the in-band read", async (kind, _from, produce) => {
     const f = await dispatchedToCanonical(woken);
     try {
       const wakesBefore = f.wake.mock.calls.length;
@@ -404,8 +398,6 @@ describe("an adopted canonical CTO receives its dispatch in band", () => {
       const messages = ((listed.value ?? { messages: [] }) as { messages: Array<{ messageId: string; kind: string }> }).messages;
       expect(messages.map((m) => [m.messageId, m.kind])).toContainEqual([messageId, kind]);
 
-      const acked = await callCtoTool(f.h, peer, "run_ack", { idempotencyKey: `ack-${kind}`, runId: f.runId, messageId });
-      expect(acked).toMatchObject({ ok: true, reasonCode: ReasonCode.OK });
       expect(outboxRow(f.h, messageId)?.status).toBe("ACKED");
       expect(f.h.cp.audit.byKind("OUTBOX_ACKED_IN_BAND").map((row) => (row.evidence as { messageId?: string }).messageId))
         .toContain(messageId);
@@ -414,7 +406,7 @@ describe("an adopted canonical CTO receives its dispatch in band", () => {
     }
   });
 
-  it("(g) a canonical CTO that owns no run settles a drain request with role_dispatch_ack, and only its own", async () => {
+  it("(g) a canonical CTO that owns no run settles a drain request by reading it, and only its own", async () => {
     const { h, send, projectId, session, bound } = await boundCanonical();
     try {
       const sessionId = session.sessionId;
@@ -444,41 +436,35 @@ describe("an adopted canonical CTO receives its dispatch in band", () => {
 
       await h.buzzAdapter.deliverPending();
       expect(send).not.toHaveBeenCalled();
-      const listed = await callCtoTool(h, peer, "role_dispatch_pending", {});
-      expect(listed).toMatchObject({ ok: true, value: { messages: [{ messageId, kind: MessageKind.DRAIN_REQUEST, runId: null }] } });
 
-      // Another live session, the role's generation moved on, and an old incarnation: all refused.
+      // Another live session, the role's generation moved on, and an old incarnation: none is handed it.
       const other = h.cp.sessions.create({ provider: "claude", model: "claude-cli" });
       expect(h.cp.sessions.transition(other.sessionId, SessionLifecycle.READY, "another runtime").allowed).toBe(true);
       const otherPeer = { sessionId: other.sessionId, incarnation: h.cp.sessions.require(other.sessionId).incarnation };
-      expect(await callCtoTool(h, otherPeer, "role_dispatch_ack", { messageId }))
-        .toMatchObject({ ok: false, reasonCode: ReasonCode.OUTBOX_STALE_GENERATION_REJECTED });
+      expect(await callCtoTool(h, otherPeer, "role_dispatch_pending", {})).toMatchObject({ ok: true, value: { messages: [] } });
       h.cp.db.run(`UPDATE outbox SET binding_generation = ? WHERE message_id = ?`, [bound.bindingGeneration + 1, messageId]);
-      expect(await callCtoTool(h, peer, "role_dispatch_ack", { messageId }))
-        .toMatchObject({ ok: false, reasonCode: ReasonCode.OUTBOX_STALE_GENERATION_REJECTED });
+      expect(await callCtoTool(h, peer, "role_dispatch_pending", {})).toMatchObject({ ok: true, value: { messages: [] } });
       h.cp.db.run(`UPDATE outbox SET binding_generation = ? WHERE message_id = ?`, [bound.bindingGeneration, messageId]);
-      expect(await callCtoTool(h, { sessionId, incarnation: "an-old-incarnation" }, "role_dispatch_ack", { messageId }))
+      expect(await callCtoTool(h, { sessionId, incarnation: "an-old-incarnation" }, "role_dispatch_pending", {}))
         .toMatchObject({ ok: false, reasonCode: ReasonCode.MCP_PEER_UNAUTHENTICATED });
-      expect(h.cp.outbox.acknowledgeInBand(messageId, sessionId, "an-old-incarnation"))
-        .toMatchObject({ allowed: false, reasonCode: ReasonCode.OUTBOX_STALE_GENERATION_REJECTED });
+      expect(h.cp.outbox.takeInBandFor(sessionId, "an-old-incarnation")).toEqual([]);
       expect(outboxRow(h, messageId)?.status).toBe("PENDING");
       expect(h.cp.audit.byKind("OUTBOX_ACKED_IN_BAND")).toHaveLength(0);
 
-      expect(await callCtoTool(h, peer, "role_dispatch_ack", { messageId })).toMatchObject({ ok: true, reasonCode: ReasonCode.OK });
+      const listed = await callCtoTool(h, peer, "role_dispatch_pending", {});
+      expect(listed).toMatchObject({ ok: true, value: { messages: [{ messageId, kind: MessageKind.DRAIN_REQUEST, runId: null }] } });
       expect(outboxRow(h, messageId)?.status).toBe("ACKED");
       const audited = h.cp.audit.byKind("OUTBOX_ACKED_IN_BAND");
       expect(audited).toHaveLength(1);
       expect(audited[0]).toMatchObject({ sessionId, runId: null, evidence: { messageId, kind: MessageKind.DRAIN_REQUEST } });
-      // Settled once: a second acknowledgement is refused, and nothing is listed.
-      expect(await callCtoTool(h, peer, "role_dispatch_ack", { messageId }))
-        .toMatchObject({ ok: false, reasonCode: ReasonCode.OUTBOX_STALE_GENERATION_REJECTED });
+      // Settled once: nothing is listed again.
       expect(await callCtoTool(h, peer, "role_dispatch_pending", {})).toMatchObject({ ok: true, value: { messages: [] } });
     } finally {
       h.cp.close();
     }
   });
 
-  it("(g) role_dispatch_ack refuses a holder-claimed row and a row that is not in band", async () => {
+  it("(g) the in-band read neither lists nor settles a holder-claimed row or a row that is not in band", async () => {
     const f = await dispatchedToCanonical(woken);
     try {
       const peer = { sessionId: f.sessionId, incarnation: f.incarnation };
@@ -492,9 +478,6 @@ describe("an adopted canonical CTO receives its dispatch in band", () => {
         payload: { channel: "buzz", nonce: "in-band-ack-control" },
       });
       if (!owner.allowed) throw new Error(owner.message);
-      expect(await callCtoTool(f.h, peer, "role_dispatch_ack", { messageId: owner.value.messageId }))
-        .toMatchObject({ ok: false, reasonCode: ReasonCode.INVALID_ARGUMENT });
-      expect(outboxRow(f.h, owner.value.messageId)?.status).toBe("PENDING");
       // A CEO notification is outward but not in band: it stays Buzz's to deliver.
       const ceo = bindCeo(f.h);
       const notified = f.h.cp.ceo.notify(NotificationKind.TRUE_ESCALATION, f.runId, { question: "q" });
@@ -504,9 +487,14 @@ describe("an adopted canonical CTO receives its dispatch in band", () => {
         [ceo],
       );
       if (!notice) throw new Error("no CEO notification was enqueued");
-      expect(await callCtoTool(f.h, peer, "role_dispatch_ack", { messageId: notice.message_id }))
-        .toMatchObject({ ok: false, reasonCode: ReasonCode.INVALID_ARGUMENT });
-      expect(f.h.cp.audit.byKind("OUTBOX_ACKED_IN_BAND")).toHaveLength(0);
+      const noticeBefore = outboxRow(f.h, notice.message_id)?.status;
+      const read = await callCtoTool(f.h, peer, "role_dispatch_pending", {});
+      const ids = (read.value as { messages: Array<{ messageId: string }> }).messages.map((m) => m.messageId);
+      expect(ids).toEqual([f.messageId]);
+      expect(outboxRow(f.h, owner.value.messageId)?.status).toBe("PENDING");
+      expect(outboxRow(f.h, notice.message_id)?.status).toBe(noticeBefore);
+      expect(f.h.cp.audit.byKind("OUTBOX_ACKED_IN_BAND").map((row) => (row.evidence as { messageId?: string }).messageId))
+        .toEqual([f.messageId]);
     } finally {
       f.h.cp.close();
     }
@@ -554,7 +542,7 @@ describe("an adopted canonical CTO receives its dispatch in band", () => {
     }
   });
 
-  it("(e) a holder-claimed kind addressed to the canonical CTO is still refused by run_ack and never listed", async () => {
+  it("(e) a holder-claimed kind addressed to the canonical CTO is still refused by the generic ACK and never listed", async () => {
     const f = await dispatchedToCanonical(woken);
     try {
       const wakesBefore = f.wake.mock.calls.length;
@@ -571,13 +559,8 @@ describe("an adopted canonical CTO receives its dispatch in band", () => {
       // A holder-claimed row is not in band: enqueueing it wakes nothing through this path.
       expect(f.wake.mock.calls.length).toBe(wakesBefore);
 
-      const acked = await callCtoTool(
-        f.h,
-        { sessionId: f.sessionId, incarnation: f.incarnation },
-        "run_ack",
-        { idempotencyKey: "ack-owner-message", runId: f.runId, messageId: queued.value.messageId },
-      );
-      expect(acked).toMatchObject({ ok: false, reasonCode: ReasonCode.INVALID_ARGUMENT });
+      expect(f.h.cp.outbox.acknowledge(queued.value.messageId, f.sessionId, f.generation, f.incarnation))
+        .toMatchObject({ allowed: false, reasonCode: ReasonCode.INVALID_ARGUMENT });
       expect(outboxRow(f.h, queued.value.messageId)?.status).toBe("PENDING");
       expect(f.h.cp.outbox.pendingInBandFor(f.sessionId, f.incarnation).map((m) => m.messageId))
         .not.toContain(queued.value.messageId);
@@ -588,7 +571,7 @@ describe("an adopted canonical CTO receives its dispatch in band", () => {
 });
 
 
-it("retains an undelivered actionable in-band instruction past its delivery TTL until authenticated ACK", async () => {
+it("retains an undelivered actionable in-band instruction past its delivery TTL until its authenticated read", async () => {
   const f = await dispatchedToCanonical(() => async () => deny(ReasonCode.ROLE_PEER_FAILED, "transport down"));
   try {
     f.h.clock.advance(31 * 60_000);
@@ -597,8 +580,8 @@ it("retains an undelivered actionable in-band instruction past its delivery TTL 
     expect(f.h.cp.outbox.pendingInBandFor(f.sessionId, f.incarnation).map((r) => r.messageId)).toContain(f.messageId);
     await f.h.cp.outbox.wakeInBandPending();
     expect(f.wake).toHaveBeenCalledTimes(2);
-    expect(f.h.cp.outbox.acknowledgeInBand(f.messageId, f.sessionId, "wrong-incarnation").allowed).toBe(false);
-    expect(f.h.cp.outbox.acknowledgeInBand(f.messageId, f.sessionId, f.incarnation).allowed).toBe(true);
+    expect(f.h.cp.outbox.takeInBandFor(f.sessionId, "wrong-incarnation")).toEqual([]);
+    expect(f.h.cp.outbox.takeInBandFor(f.sessionId, f.incarnation).map((r) => r.messageId)).toEqual([f.messageId]);
     expect(outboxRow(f.h, f.messageId)?.status).toBe("ACKED");
   } finally { f.h.cp.close(); }
 });
@@ -611,6 +594,7 @@ it("keeps an actionable in-band instruction when its runtime becomes temporarily
     f.h.clock.advance(31 * 60_000);
     f.h.cp.outbox.expireOverdue();
     expect(outboxRow(f.h, f.messageId)?.status).toBe("PENDING");
-    expect(f.h.cp.outbox.acknowledgeInBand(f.messageId, f.sessionId, f.incarnation).allowed).toBe(false);
+    expect(f.h.cp.outbox.takeInBandFor(f.sessionId, f.incarnation)).toEqual([]);
+    expect(outboxRow(f.h, f.messageId)?.status).toBe("PENDING");
   } finally { f.h.cp.close(); }
 });

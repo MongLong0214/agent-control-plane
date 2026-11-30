@@ -43,12 +43,12 @@ const world = (canonical = true) => {
   return {h,cp,session,projectId,runId:run.value.runId,handoffId,message,peer,receipt,state,ack,open};
 };
 
-it('FV52-04 / CEO B: MCP read then handoff ACK settles both records; generic ACK refuses; same-session re-ACK is idempotent',async () => {
+it('FV52-04 / CEO B: MCP read then handoff ACK settles both records; the read alone settles nothing; same-session re-ACK is idempotent',async () => {
   const w = world();
   try {
     expect(await callCtoTool(w.h,w.peer,'role_dispatch_pending')).toMatchObject({ok:true,value:{messages:[expect.objectContaining(w.receipt)]}});
     const before = w.state();
-    expect(await callCtoTool(w.h,w.peer,'role_dispatch_ack',{messageId:w.message.messageId})).toMatchObject({ok:false,reasonCode:'HANDOFF_ACK_REQUIRED'});
+    expect(await callCtoTool(w.h,w.peer,'role_dispatch_pending')).toMatchObject({ok:true,value:{messages:[expect.objectContaining(w.receipt)]}});
     expect(w.state()).toEqual(before);
     expect(await w.ack()).toMatchObject({ok:true});
     expect(w.state()).toMatchObject({handoff:{status:'ACKED'},outbox:{status:'ACKED'}});

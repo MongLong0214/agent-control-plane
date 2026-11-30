@@ -89,11 +89,6 @@ const scriptOwners = (f: BootstrapRuntimeFixture): Map<string, string[]> => {
         });
         if (submitted["ok"] === true) planned.add(message.runId);
       }
-      if (message.runId) {
-        await call("run_ack", { idempotencyKey: `hold-${++keys}`, runId: message.runId, messageId: message.messageId });
-      } else {
-        await call("role_dispatch_ack", { messageId: message.messageId });
-      }
     }
   };
   return prompts;
@@ -599,7 +594,7 @@ describe("#1162 r1 — the hold's baseline is the authentic pause, and every wri
  * #1162 r2 (CEO 3b9d8289) — movement under the hold is told from record order precisely, under a frozen
  * clock as well:
  *
- * - R2-01: a refusal or a diagnostic recorded for the run (a repeated run_ack's OUTBOX_ACK_REJECTED) is
+ * - R2-01: a refusal or a diagnostic recorded for the run (a repeated ACK's OUTBOX_ACK_REJECTED) is
  *   not movement; only a run-mutating audit kind after the pause is;
  * - the pause records a digest of the run's tasks, executions, artifacts and candidate attempts, and the
  *   release compares it: an unchanged run is released though every row shares the pause's millisecond, and
@@ -611,7 +606,7 @@ describe("#1162 r1 — the hold's baseline is the authentic pause, and every wri
  * its probe is kept here as an expected failure, never as a pass.
  */
 describe("#1162 r2 — refusals are not movement, and rows are compared by digest, not by clock", () => {
-  it("R2-01 port: a repeated run_ack rejected over the CTO socket is not movement: the unchanged run is released", async () => {
+  it("R2-01 port: a repeated ACK of the run's settled dispatch, refused, is not movement: the unchanged run is released", async () => {
     await withBootstrapRuntime(async (f) => {
       const cp = f.harness.cp;
       const project = await ownedProject(f, scriptOwners(f), "duplicate-ack");
@@ -624,8 +619,8 @@ describe("#1162 r2 — refusals are not movement, and rows are compared by diges
       };
       const dispatch = before.outbox.find((row) => row.kind === MessageKind.RUN_DISPATCH)!;
       expect(dispatch.status).toBe("ACKED");
-      const retried = await f.cto(project.sessionId, "run_ack", { runId: subject, messageId: dispatch.messageId });
-      expect(retried["ok"]).toBe(false);
+      const retried = cp.outbox.acknowledge(dispatch.messageId, project.sessionId, dispatch.bindingGeneration, cp.sessions.require(project.sessionId).incarnation);
+      expect(retried.allowed).toBe(false);
       expect(cp.audit.forRun(subject).at(-1)!.kind).toBe("OUTBOX_ACK_REJECTED");
       expect({
         run: cp.runs.require(subject), tasks: cp.tasks.list(subject),

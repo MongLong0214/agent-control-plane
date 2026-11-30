@@ -102,7 +102,7 @@ export const workTurnsOf = (f: BootstrapRuntimeFixture, sessionId: string): numb
     turn.handle.externalSessionId === external && turn.relay !== null && !/session_attest/.test(turn.prompt)).length;
 };
 
-/** The work turn the prompt asks for: read what is addressed in band, accept a handoff, acknowledge. */
+/** The work turn the prompt asks for: read what is addressed in band (which settles it), accept a handoff. */
 export const actOnWorkTurns = (f: BootstrapRuntimeFixture, sessionId: string): void => {
   let keys = 0;
   f.claude.onWorkTurn = async (_request, credential) => {
@@ -122,7 +122,6 @@ export const actOnWorkTurns = (f: BootstrapRuntimeFixture, sessionId: string): v
           bindingGeneration: row.bindingGeneration,
         });
       }
-      await callMcpToolOverSocket(f.ctoSocket, as, "role_dispatch_ack", { messageId: message.messageId });
     }
   };
 };
