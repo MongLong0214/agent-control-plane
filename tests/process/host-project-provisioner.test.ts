@@ -105,6 +105,9 @@ else if(cmd === 'buzz') {
  else if(args[0] === 'channels' && args[1] === 'add-member') {
   // As the relay authorizes it: only an owner or admin grants an elevated role or changes a member's role, and the last owner is never demoted.
   const pubkey=value('--pubkey'),role=value('--role'),elevated=r => r === 'owner' || r === 'admin',actor=s.members.find(m=>m.pubkey===pk),target=s.members.find(m=>m.pubkey===pubkey);
+  // With selfTagDropped, as the deployed relay answers the Buzz CLI: the CLI leaves out a p tag naming its own signer, so a
+  // change to the signer's own membership is refused. Without it, as in every test here that does not set it, it is accepted.
+  if(s.selfTagDropped && pubkey === pk) {process.stderr.write('{"error":"relay_error","message":"relay error 400: invalid: missing p tag","retryable":false}');process.exit(2);}
   if((elevated(role) || (target && target.role !== role)) && !(actor && elevated(actor.role))) process.exit(7);
   if(target && target.role === 'owner' && role !== 'owner' && s.members.filter(m=>m.role === 'owner').length <= 1) process.exit(8);
   if(s.failRoleWrite === role) {delete s.failRoleWrite;save();process.exit(1);}
@@ -279,43 +282,93 @@ const sortedRoster = (members:Roster) => [...members].sort((x,y) => x.pubkey.loc
 const roomOwner = 'c'.repeat(64), roomCeo = 'd'.repeat(64);
 const expectedRoster = (pk:string) => sortedRoster([{pubkey:roomOwner,role:'owner'},{pubkey:roomCeo,role:'admin'},{pubkey:pk,role:'member'}]);
 
-it('a provisioned room ends with exactly the owner as owner, the CEO as admin and this CTO as member, and a rerun writes no role',async () => {
-  const f = fixture();
-  const result = await f.invoke('ensure-buzz');
-  const pk = readFileSync(f.a.privateKeyFile.replace('.priv','.pub'),'utf8').trim();
-  expect(result.buzz).toMatchObject({pubkey:pk,rosterVerified:true});
-  expect(sortedRoster(fakeState(f).members as Roster)).toEqual(expectedRoster(pk));
-  // Buzz makes the creating key the room's owner. That key grants the owner and the CEO their roles and steps down last,
-  // once the owner holds the room; it is the only key that writes a role.
-  const writes = [{by:pk,pubkey:roomOwner,role:'owner'},{by:pk,pubkey:roomCeo,role:'admin'},{by:pk,pubkey:pk,role:'member'}];
-  expect(fakeState(f).roleWrites).toEqual(writes);
-  await f.invoke('ensure-buzz');
-  expect(fakeState(f)).toMatchObject({creates:1,roleWrites:writes});
-  expect(sortedRoster(fakeState(f).members as Roster)).toEqual(expectedRoster(pk));
-});
+const roomIntent = (f:ReturnType<typeof fixture>) => JSON.parse(readFileSync(join(f.state,'buzz-room-test.json'),'utf8')) as Record<string,unknown>;
+const ctoKey = (f:ReturnType<typeof fixture>) => readFileSync(f.a.privateKeyFile.replace('.priv','.pub'),'utf8').trim();
+const routed = (f:ReturnType<typeof fixture>) => existsSync(join(f.home,'.hermes','bridge','required-mentions.json'));
+/** The fake as the deployed relay answers the Buzz CLI: this CTO's own step down is refused. */
+const asDeployed = (f:ReturnType<typeof fixture>, state:Record<string,unknown> = {}) => existsSync(join(f.home,'fake.json'))
+  ? patchFake(f,{selfTagDropped:true,...state}) : writeFileSync(join(f.home,'fake.json'),JSON.stringify({members:[],posts:[],creates:0,launches:0,selfTagDropped:true,...state}));
+/** The CEO demotes this CTO with its own admin role: the one step this CTO's key cannot take there. */
+const ceoDemotesCto = (f:ReturnType<typeof fixture>) => {
+  const pk = ctoKey(f), state = fakeState(f);
+  patchFake(f,{members:(state.members as Roster).map(m => m.pubkey === pk ? {...m,role:'member'} : m),roleWrites:[...(state.roleWrites as unknown[] ?? []),{by:roomCeo,pubkey:pk,role:'member'}]});
+};
+/** A room finished as it can be there: ensure-buzz stops at this CTO's step down, the CEO demotes it, the next run completes. */
+const finishedRoom = async (f:ReturnType<typeof fixture>) => {
+  asDeployed(f);
+  await expect(f.invoke('ensure-buzz')).rejects.toThrow('buzz in ensure-buzz: non-zero exit with exit code 2');
+  ceoDemotesCto(f);
+  return f.invoke('ensure-buzz');
+};
 
-it.each(['owner','admin','member'])('an ensure-buzz that stopped before writing the %s role finishes the same room on its rerun',async role => {
+it('a new room stays pending, unannounced and unrouted, with this CTO its owner while its step down is refused; once demoted it finishes, and a rerun writes nothing',async () => {
   const f = fixture();
-  writeFileSync(join(f.home,'fake.json'),JSON.stringify({members:[],posts:[],creates:0,launches:0,failRoleWrite:role}));
-  await expect(f.invoke('ensure-buzz')).rejects.toThrow();
-  const roomId = (JSON.parse(readFileSync(join(f.state,'buzz-room-test.json'),'utf8')) as {roomId:string}).roomId;
-  expect(roomId).toBe('ffffffff-ffff-4fff-8fff-ffffffffffff');
-  const result = await f.invoke('ensure-buzz');
-  const pk = readFileSync(f.a.privateKeyFile.replace('.priv','.pub'),'utf8').trim();
-  expect(result.buzz).toMatchObject({pubkey:pk,roomId,rosterVerified:true});
-  expect(fakeState(f)).toMatchObject({creates:1});
-  expect(sortedRoster(fakeState(f).members as Roster)).toEqual(expectedRoster(pk));
-  expect((fakeState(f).roleWrites as Roster).filter(w => w.pubkey === pk)).toEqual([{by:pk,pubkey:pk,role:'member'}]);
-});
-
-it.each(['foreign-member','room-gone'] as const)('ensure-buzz still refuses a finished room that changed (%s), writing no role',async change => {
-  const f = fixture();
-  await f.invoke('ensure-buzz');
+  asDeployed(f);
+  await expect(f.invoke('ensure-buzz')).rejects.toThrow('buzz in ensure-buzz: non-zero exit with exit code 2');
+  const pk = ctoKey(f);
+  expect(sortedRoster(fakeState(f).members as Roster)).toEqual(sortedRoster([{pubkey:roomOwner,role:'owner'},{pubkey:roomCeo,role:'admin'},{pubkey:pk,role:'owner'}]));
+  // Buzz makes the creating key the room's owner; that key, and no other, grants the owner and the CEO their roles.
+  const granted = [{by:pk,pubkey:roomOwner,role:'owner'},{by:pk,pubkey:roomCeo,role:'admin'}];
+  expect(fakeState(f).roleWrites).toEqual(granted);
+  expect(roomIntent(f)).toMatchObject({roomId:'ffffffff-ffff-4fff-8fff-ffffffffffff',roles:'pending'});
+  expect(routed(f)).toBe(false);expect(fakeState(f).posts).toEqual([]);
+  // A rerun resumes the same room and stops at the same step, granting nothing twice.
+  await expect(f.invoke('ensure-buzz')).rejects.toThrow('exit code 2');
+  expect(fakeState(f)).toMatchObject({creates:1,roleWrites:granted,posts:[]});
+  ceoDemotesCto(f);
   const writes = fakeState(f).roleWrites;
-  if (change === 'foreign-member') patchFake(f,{members:[...fakeState(f).members as Roster,{pubkey:'e'.repeat(64),role:'member'}]});
-  else patchFake(f,{room:null,members:[]});
-  await expect(f.invoke('ensure-buzz')).rejects.toThrow(change === 'foreign-member' ? 'existing room membership roles conflict' : 'persisted room disappeared');
+  expect((await f.invoke('ensure-buzz')).buzz).toMatchObject({pubkey:pk,roomId:'ffffffff-ffff-4fff-8fff-ffffffffffff',rosterVerified:true});
+  expect(sortedRoster(fakeState(f).members as Roster)).toEqual(expectedRoster(pk));
+  expect(roomIntent(f)).toMatchObject({roles:'set'});expect(routed(f)).toBe(true);
+  expect(fakeState(f)).toMatchObject({creates:1,roleWrites:writes});expect(fakeState(f).posts).toHaveLength(1);
+  await f.invoke('ensure-buzz');
+  expect(fakeState(f)).toMatchObject({creates:1,roleWrites:writes});expect(fakeState(f).posts).toHaveLength(1);
+});
+
+it.each(['owner','admin'])('an ensure-buzz that stopped before granting the %s role announces nothing, and its rerun resumes the same room',async role => {
+  const f = fixture();
+  asDeployed(f,{failRoleWrite:role});
+  await expect(f.invoke('ensure-buzz')).rejects.toThrow();
+  expect(roomIntent(f)).toMatchObject({roomId:'ffffffff-ffff-4fff-8fff-ffffffffffff',roles:'pending'});
+  expect(routed(f)).toBe(false);expect(fakeState(f).posts).toEqual([]);
+  await expect(f.invoke('ensure-buzz')).rejects.toThrow('exit code 2');
+  const pk = ctoKey(f);
+  expect(fakeState(f)).toMatchObject({creates:1,roleWrites:[{by:pk,pubkey:roomOwner,role:'owner'},{by:pk,pubkey:roomCeo,role:'admin'}]});
+  ceoDemotesCto(f);
+  expect((await f.invoke('ensure-buzz')).buzz).toMatchObject({roomId:'ffffffff-ffff-4fff-8fff-ffffffffffff',rosterVerified:true});
+  expect(roomIntent(f)).toMatchObject({roles:'set'});expect(fakeState(f).posts).toHaveLength(1);
+});
+
+it.each(['foreign-member','ceo-demoted','owner-removed','room-gone'] as const)('ensure-buzz reports a finished room whose roles changed by hand (%s) and writes nothing',async change => {
+  const f = fixture();
+  await finishedRoom(f);
+  const writes = fakeState(f).roleWrites, members = fakeState(f).members as Roster;
+  if (change === 'foreign-member') patchFake(f,{members:[...members,{pubkey:'e'.repeat(64),role:'member'}]});
+  if (change === 'ceo-demoted') patchFake(f,{members:members.map(m => m.pubkey === roomCeo ? {...m,role:'member'} : m)});
+  if (change === 'owner-removed') patchFake(f,{members:members.filter(m => m.pubkey !== roomOwner)});
+  if (change === 'room-gone') patchFake(f,{room:null,members:[]});
+  const before = fakeState(f);
+  const refusal = change === 'room-gone' ? 'persisted room disappeared' :
+    `existing room membership roles conflict: room ffffffff-ffff-4fff-8fff-ffffffffffff has ${(before.members as Roster).map(m => `${m.pubkey} as ${m.role}`).join(', ')}, not the owner`;
+  await expect(f.invoke('ensure-buzz')).rejects.toThrow(refusal);
+  expect(fakeState(f)).toEqual(before);
   expect(fakeState(f)).toMatchObject({creates:1,roleWrites:writes});
+});
+
+it.each(['cto-owner','cto-member','ceo-missing'] as const)('a room made before rooms were given their roles is never written: %s',async shape => {
+  const f = fixture();
+  await finishedRoom(f);
+  const pk = ctoKey(f);
+  // As an earlier provisioner left it: an intent with no roles record, and this CTO the room's owner.
+  const {roles:_roles,...earlier} = roomIntent(f);
+  writeFileSync(join(f.state,'buzz-room-test.json'),JSON.stringify(earlier));
+  const members = {'cto-owner':[{pubkey:pk,role:'owner'},{pubkey:roomOwner,role:'owner'},{pubkey:roomCeo,role:'admin'}],
+    'cto-member':expectedRoster(pk),'ceo-missing':[{pubkey:pk,role:'owner'},{pubkey:roomOwner,role:'owner'}]}[shape];
+  patchFake(f,{members,roleWrites:[]});
+  if (shape === 'ceo-missing') await expect(f.invoke('ensure-buzz')).rejects.toThrow(`existing room membership roles conflict: room ffffffff-ffff-4fff-8fff-ffffffffffff has ${pk} as owner, ${roomOwner} as owner, not the owner`);
+  else expect((await f.invoke('ensure-buzz')).buzz).toMatchObject({pubkey:pk,roomId:'ffffffff-ffff-4fff-8fff-ffffffffffff',rosterVerified:true});
+  expect(fakeState(f)).toMatchObject({creates:1,roleWrites:[],members});
+  expect(roomIntent(f)).toEqual(earlier);
 });
 
 it('bumps an existing v2 generation once while preserving other rooms and ignoring known_profiles',async () => {
@@ -628,7 +681,7 @@ it.each(['normal','lost-response-after-create','ambiguity'])('runs packaged host
     expect(retryIntent).toMatchObject({name:'test',runId:a.runId});
   }
   const buzz=await invoke('ensure-buzz');a.roomId=(buzz.buzz as {roomId:string}).roomId;expect(a.roomId).toBe('ffffffff-ffff-4fff-8fff-ffffffffffff');writeFileSync(join(home,'allocation.json'),JSON.stringify(a));
-  if(retryKey && retryIntent) {expect(readFileSync(a.privateKeyFile,'utf8')).toBe(retryKey);expect(JSON.parse(readFileSync(join(state,'buzz-room-test.json'),'utf8'))).toMatchObject(retryIntent);}
+  if(retryKey && retryIntent) {expect(readFileSync(a.privateKeyFile,'utf8')).toBe(retryKey);expect(retryIntent.roles).toBe('pending');expect(JSON.parse(readFileSync(join(state,'buzz-room-test.json'),'utf8'))).toMatchObject({...retryIntent,roles:'set'});}
   expect(readdirSync(state).filter(name=>name.startsWith('buzz-room-'))).toEqual(['buzz-room-test.json']);
   if(recovery === 'ambiguity') {
     const saved=JSON.parse(readFileSync(join(home,'fake.json'),'utf8'));saved.ambiguous=true;writeFileSync(join(home,'fake.json'),JSON.stringify(saved));
@@ -998,7 +1051,7 @@ it.each(['member','no-key'] as const)('#1230 C-4: retire refuses, moving nothing
   });
   const before = snapshot();
   const order = problem === 'member'
-    ? [`have an owner archive room ${roomId} (buzz channels archive --channel ${roomId}), or make ${pk} an owner of it`,'run agentctl project retire test again']
+    ? [`have an owner archive room ${roomId} (buzz channels archive --channel ${roomId})`,'run agentctl project retire test again']
     : [`put the key of room ${roomId}'s owner (pubkey ${pk} per the roster) at ${f.a.privateKeyFile}; retirement archives the room with it and then moves it aside`,'run agentctl project retire test again'];
   for (const operation of ['retire','verify-retire']) {
     const failure = await f.invoke(operation).then(result => `unexpected success ${JSON.stringify(result)}`,(error:unknown) => String(error));
@@ -1011,15 +1064,24 @@ it.each(['member','no-key'] as const)('#1230 C-4: retire refuses, moving nothing
   }
 });
 
-it('a room this CTO is a member of is archived by an owner, not by retirement: retire refuses as before, and completes once the room is archived',async () => {
+it('a room this CTO is a member of is archived by an owner, not by retirement: retire stops before changing anything, and completes once the room is archived',async () => {
   const f = fixture();
   await f.invoke('ensure-checkout');
-  const roomId = ((await f.invoke('ensure-buzz')).buzz as {roomId:string}).roomId;
+  const roomId = ((await finishedRoom(f)).buzz as {roomId:string}).roomId;
   f.a.roomId = roomId;saveAllocation(f);await f.invoke('ensure-routing');
-  const pk = readFileSync(f.a.privateKeyFile.replace('.priv','.pub'),'utf8').trim();
-  const failure = await f.invoke('retire').then(result => `unexpected success ${JSON.stringify(result)}`,(error:unknown) => String(error));
-  expect(JSON.parse(failure.trim().split('\n').at(-1)!)).toMatchObject({retirementOutcome:{hostChanged:false,
-    requiredOrder:[`have an owner archive room ${roomId} (buzz channels archive --channel ${roomId}), or make ${pk} an owner of it`,'run agentctl project retire test again']}});
+  const pk = ctoKey(f);
+  const rosterFile = join(f.home,'.hermes','bridge','required-mentions.json');
+  const snapshot = () => ({fake:fakeState(f),roster:readFileSync(rosterFile,'utf8'),key:readFileSync(f.a.privateKeyFile,'utf8'),intent:roomIntent(f),
+    clone:existsSync(f.a.clonePath),identities:existsSync(join(f.state,'retired-buzz-identities')),receipt:existsSync(join(f.state,'retired-buzz-room-test.json'))});
+  const before = snapshot();
+  for (const operation of ['verify-retire','retire']) {
+    const failure = await f.invoke(operation).then(result => `unexpected success ${JSON.stringify(result)}`,(error:unknown) => String(error));
+    expect(failure).not.toContain('unexpected success');
+    expect(JSON.parse(failure.trim().split('\n').at(-1)!)).toEqual({retirementOutcome:{hostChanged:false,
+      reason:`Buzz room ${roomId} is owned by ${roomOwner}, and cto-test (${pk}) is member`,
+      requiredOrder:[`have an owner archive room ${roomId} (buzz channels archive --channel ${roomId})`,'run agentctl project retire test again']}});
+    expect(snapshot()).toEqual(before);
+  }
   // The owner archives the room with their own key, as the fake's archive leaves it.
   const room = fakeState(f).room as Record<string,unknown>;
   patchFake(f,{room:null,members:[],archivedRooms:[{...room,archived:true}]});
@@ -1329,7 +1391,7 @@ it.each(['in place','moved aside'] as const)('#1251 C8: a room of this run whose
     for (const file of [f.a.privateKeyFile,...identity]) renameSync(join(dir,basename(file)),file);
   }
   // With this run's key at the path, retirement finds the room and, not owning it, names the owner archive step.
-  const host = await refusesUnchanged(f,[`have an owner archive room ${room} (buzz channels archive --channel ${room}), or make ${ownPk} an owner of it`],snapshot);
+  const host = await refusesUnchanged(f,[`have an owner archive room ${room} (buzz channels archive --channel ${room})`],snapshot);
   // Once an owner archives it, no active room of this run is left and retirement completes.
   patchFake(f,{room:null,members:[],archivedRooms:[{...(fakeState(f).room as Record<string,unknown>),archived:true}]});
   expect(await host.invoke('retire',f.a)).toMatchObject({retired:true});
@@ -1381,10 +1443,12 @@ it.each(['owner','member'] as const)('#1251 C7: a room this run created before a
     renameSync(join(f.home,'lost.priv'),join(dir,'cto-test.priv'));
     if (role === 'member') patchFake(f,{otherRooms:(fakeState(f).otherRooms as {room:unknown}[]).map(o => ({...o,members:[{pubkey:'c'.repeat(64),role:'owner'},{pubkey:firstPk,role:'member'}]}))});
     await refuses([`have an owner archive room ${first} (buzz channels archive --channel ${first})`]);
-    // Once an owner archives it, retirement archives the replacement room and leaves no room of this run active.
+    // Once an owner archives it, the replacement room is left: this CTO is a member of it, so retirement stops again,
+    // before changing anything, until an owner archives that one too; then no room of this run is active.
     const kept = (fakeState(f).otherRooms as {room:Record<string,unknown>}[])[0]!.room;
     patchFake(f,{otherRooms:[],archivedRooms:[{...kept,archived:true}]});
-    ownedByItsCto(f);
+    await refuses([`have an owner archive room ${replacement} (buzz channels archive --channel ${replacement})`]);
+    patchFake(f,{room:null,members:[],archivedRooms:[...fakeState(f).archivedRooms as unknown[],{...fakeState(f).room as Record<string,unknown>,archived:true}]});
     const retired = await retireProject(h.cp,'test','operator retirement');
     expect(retired,JSON.stringify(retired)).toMatchObject({allowed:true});
     expect(h.cp.residentProjects.row(runId)?.status).toBe('RETIRED');
