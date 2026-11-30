@@ -316,8 +316,8 @@ describe("derived outputs of a review that read private evidence", () => {
       if (!claimed.allowed) throw new Error(claimed.message);
       const quoted = `the handoff says ${MARKER}`;
       f.h.scripted.script({ match: /Candidate review/, text: pass(f.identity, { findings: [
-        { category: "correctness", severity: "MINOR", repository: f.identity, path: "src/app.js", summary: quoted, detail: quoted },
-        { category: "method", severity: "MAJOR", repository: f.identity, path: null, summary: quoted, detail: quoted },
+        { category: "correctness", severity: "MINOR", repository: f.identity, path: "src/app.js", line: 1, summary: quoted, detail: quoted, evidence: quoted },
+        { category: "method", severity: "MAJOR", repository: f.identity, path: null, line: null, summary: quoted, detail: quoted, evidence: quoted },
       ] }) });
       const outcome = await f.submit();
       expect(outcome, JSON.stringify(outcome)).toMatchObject({ allowed: true, value: { stage: "COMPLETED_REVIEW" } });
@@ -407,8 +407,8 @@ describe("review round 1: evidence binds candidate identity, audit text, owner c
       expect(await f.attach("attach-a", MARKER)).toMatchObject({ ok: true });
       const echoed = `see ${MARKER}`;
       f.h.scripted.script({ match: /Candidate review/, text: pass(f.identity, { omittedItems: [echoed], findings: [
-        { category: "correctness", severity: "MAJOR", repository: f.identity, path: "src/app.js", summary: echoed, detail: echoed },
-        { category: "method", severity: "MAJOR", repository: f.identity, path: null, summary: echoed, detail: echoed },
+        { category: "correctness", severity: "MAJOR", repository: f.identity, path: "src/app.js", line: 1, summary: echoed, detail: echoed, evidence: echoed },
+        { category: "method", severity: "MAJOR", repository: f.identity, path: null, line: null, summary: echoed, detail: echoed, evidence: echoed },
       ] }) });
       const outcome = await f.submit();
       expect(outcome.allowed).toBe(true);
@@ -438,9 +438,7 @@ describe("review round 1: evidence binds candidate identity, audit text, owner c
       expect(await f.stage("stage-b", `${MARKER} second`)).toMatchObject({ ok: true });
       expect(await f.attach("attach-b", `${MARKER} second`, { replacesSha256: sha256(bundleFor(f.run.runId, f.run.contractDigest, MARKER)) })).toMatchObject({ ok: true });
       expect(f.h.cp.ceo.submitCeoDecision({ runId: f.run.runId, decision: "FINAL_REVISE", candidateSnapshotDigest: underA, ceoSessionId: f.ceo,
-        rationale: "review again with the replaced evidence" })).toMatchObject({ allowed: true });
-      const redispatched = await f.h.cp.runs.dispatch(f.run.runId);
-      if (!redispatched.allowed) throw new Error(redispatched.message);
+        rationale: "review again with the replaced evidence" })).toMatchObject({ allowed: true, value: { state: RunState.ACTIVE } });
       f.h.scripted.script({ match: /Candidate review/, text: pass(f.identity) });
       expect(await f.submit()).toMatchObject({ allowed: true, value: { stage: "COMPLETED_REVIEW" } });
       const underB = f.h.cp.runs.currentCandidate(f.run.runId)!;
@@ -534,8 +532,8 @@ describe("review round 2: the shared credential filter and no reviewer text in a
       const echoed = `see ${MARKER}`;
       f.h.scripted.script({ match: /Candidate review/, text: JSON.stringify({ verdict: "REVISE",
         coveredFiles: [`${f.identity}:src/app.js`, `${f.identity}:docs/${MARKER}.md`], omittedItems: [echoed], findings: [
-          { category: "correctness", severity: "MAJOR", repository: `${f.identity} ${MARKER}`, path: `src/${MARKER}.js`, summary: echoed, detail: echoed },
-          { category: "method", severity: "MAJOR", repository: f.identity, path: null, summary: echoed, detail: echoed },
+          { category: "correctness", severity: "MAJOR", repository: `${f.identity} ${MARKER}`, path: `src/${MARKER}.js`, line: 1, summary: echoed, detail: echoed, evidence: echoed },
+          { category: "method", severity: "MAJOR", repository: f.identity, path: null, line: null, summary: echoed, detail: echoed, evidence: echoed },
         ] }) });
       // Two unjudged reviews in a row refuse the same unchanged candidate (F1), so the REVISE is given a candidate of its own.
       writeFiles(f.h.repoPath, { "src/app.js": "module.exports = () => 2; // r7\n" });
@@ -570,7 +568,7 @@ describe("review round 3: answers kept by provenance, and every string and key o
       expect(await f.stage("stage-a", MARKER)).toMatchObject({ ok: true });
       expect(await f.attach("attach-a", MARKER)).toMatchObject({ ok: true });
       f.h.scripted.script({ match: /Candidate review/, text: pass(f.identity, { findings: [
-        { category: "correctness", severity: "BLOCKER", repository: f.identity, path: "src/app.js", summary: `blocks: ${MARKER}`, detail: MARKER }] }) });
+        { category: "correctness", severity: "BLOCKER", repository: f.identity, path: "src/app.js", line: 1, summary: `blocks: ${MARKER}`, detail: MARKER, evidence: MARKER }] }) });
       const answer = await submitVia(f, "submit-blocker");
       expect(answer).toMatchObject({ ok: false, reasonCode: "REVIEW_BLOCK", evidence: { privateReviewEvidence: true, outcome: "NOT_COMPLETED", reasonCode: "REVIEW_BLOCK" } });
       expect(JSON.stringify(answer)).not.toContain(MARKER);
@@ -644,8 +642,8 @@ describe("review round 3: answers kept by provenance, and every string and key o
       expect(await f.attach("attach-a", MARKER)).toMatchObject({ ok: true });
       // A PASS whose BLOCKER finding the production gate refuses: the blockers path, then every other string.
       const template = { verdict: "PASS", coveredFiles: [`${f.identity}:src/app.js`, `${f.identity}:docs/notes.md`], omittedItems: [] as string[], findings: [
-        { category: "correctness", severity: "BLOCKER", repository: f.identity, path: "src/app.js", summary: "blocks", detail: "blocks detail" },
-        { category: "method", severity: "MINOR", repository: f.identity, path: "docs/notes.md", summary: "method", detail: "method detail" }] };
+        { category: "correctness", severity: "BLOCKER", repository: f.identity, path: "src/app.js", line: 1, summary: "blocks", detail: "blocks detail", evidence: "blocks detail" },
+        { category: "method", severity: "MINOR", repository: f.identity, path: "docs/notes.md", line: 1, summary: "method", detail: "method detail", evidence: "method detail" }] };
       const answers: Args[] = [];
       // Two unjudged reviews in a row refuse the same unchanged candidate (F1): a submit that would follow two such
       // reviews of the current candidate is given a candidate of its own first, so every answer is still reviewed.
@@ -710,7 +708,7 @@ describe("review round 3: answers kept by provenance, and every string and key o
     const plain = await fixture();
     try {
       plain.h.scripted.script({ match: /Candidate review/, text: JSON.stringify({ verdict: "REVISE", coveredFiles: [`${plain.identity}:src/app.js`], omittedItems: [],
-        findings: [{ category: "correctness", severity: "MAJOR", repository: plain.identity, path: "src/app.js", summary: "plain finding", detail: "plain detail" }] }) });
+        findings: [{ category: "correctness", severity: "MAJOR", repository: plain.identity, path: "src/app.js", line: 1, summary: "plain finding", detail: "plain detail", evidence: "plain detail" }] }) });
       const answer = await submitVia(plain, "plain-revise");
       expect(answer).toMatchObject({ ok: true, value: { stage: "REVISION_REQUIRED", review: { findings: [{ summary: "plain finding" }] } } });
       expect(JSON.stringify(answer)).not.toContain("privateReviewEvidence");
@@ -726,7 +724,7 @@ describe("review round 3: answers kept by provenance, and every string and key o
       expect(await submitVia(f, "unknown")).toMatchObject({ ok: false, reasonCode: "MCP_MUTATION_OUTCOME_UNKNOWN" });
 
       f.h.scripted.script({ match: /Candidate review/, text: JSON.stringify({ verdict: "REVISE", coveredFiles: [`${f.identity}:src/app.js`], omittedItems: [],
-        findings: [{ category: "correctness", severity: "MAJOR", repository: f.identity, path: "src/app.js", summary: MARKER, detail: MARKER }] }) });
+        findings: [{ category: "correctness", severity: "MAJOR", repository: f.identity, path: "src/app.js", line: 1, summary: MARKER, detail: MARKER, evidence: MARKER }] }) });
       expect(await submitVia(f, "failure")).toMatchObject({ ok: true, value: { outcome: "NOT_COMPLETED", stage: "REVISION_REQUIRED", reasonCode: "REVIEW_REVISE",
         review: { verdict: "REVISE", findings: 1, findingsBySeverity: { MAJOR: 1 } } } });
 

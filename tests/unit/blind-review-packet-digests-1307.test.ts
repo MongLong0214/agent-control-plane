@@ -86,7 +86,7 @@ const prepare = async () => {
 type Prepared = Awaited<ReturnType<typeof prepare>>;
 
 const finding = (detail: string, category = "correctness") => ({ category, severity: "MINOR", repository: "github:acme/fixture",
-  path: "src/app.js", summary: "nonblocking observation", detail });
+  path: "src/app.js", line: 1, summary: "nonblocking observation", detail, evidence: "module.exports = () => 2;" });
 
 /** One review of the prepared candidate; the reviewer answers PASS with `details` as MINOR findings of `category`. */
 const review = async (setup: Prepared, details: readonly string[] = [], category = "correctness") => {

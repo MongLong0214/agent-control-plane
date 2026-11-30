@@ -164,7 +164,7 @@ it("re-reviews the same candidate after an accepted 55,000-character MINOR findi
     const finding = { category: "correctness", severity: "MINOR", repository: setup.identity,
       // Long but not credential-shaped: one unbroken 55,000-character run is the long-base64 shape,
       // which ACP redacts before storing (the next test).
-      path: "src/app.js", summary: "nonblocking observation", detail: "x ".repeat(27_500) };
+      path: "src/app.js", line: 1, summary: "nonblocking observation", detail: "x ".repeat(27_500), evidence: "module.exports = () => 2;" };
     const first = await directReview(setup, JSON.stringify({ verdict: "PASS",
       coveredFiles: [`${setup.identity}:src/app.js`], omittedItems: [], findings: [finding] }));
     expect(first).toMatchObject({ allowed: true, value: { verdict: "PASS", findings: [finding] } });
@@ -188,8 +188,8 @@ it("#1254 G-4: a finding's credential-shaped text refuses the review at storage;
     const run = "Ab9+/Zq7".repeat(10);
     const digest = `sha256:${"0123456789abcdef".repeat(4)}`;
     const token = `ghp_${"A1b2C3d4".repeat(5)}`;
-    const finding = { category: "correctness", severity: "MINOR", repository: setup.identity, path: "src/app.js",
-      summary: "nonblocking observation", detail: `the log printed ${token} next to ${run}; see ${digest}` };
+    const finding = { category: "correctness", severity: "MINOR", repository: setup.identity, path: "src/app.js", line: 1,
+      summary: "nonblocking observation", detail: `the log printed ${token} next to ${run}; see ${digest}`, evidence: "module.exports = () => 2;" };
     const plain = { ...finding, summary: "second observation", detail: "nothing secret here" };
     const reviewed = await directReview(setup, JSON.stringify({ verdict: "PASS",
       coveredFiles: [`${setup.identity}:src/app.js`], omittedItems: [], findings: [finding, plain] }));
@@ -1074,8 +1074,10 @@ describe("round-2 blind-review regressions", () => {
         severity: "MAJOR",
         repository: setup.identity,
         path: "src/app.js",
+        line: 1,
         summary: "chunk found a material defect",
         detail: "the reviewer that saw this range blocked the candidate",
+        evidence: "module.exports = () => 2;",
       }],
     });
     setup.harness.scripted.script(

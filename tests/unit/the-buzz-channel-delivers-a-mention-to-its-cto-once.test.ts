@@ -671,7 +671,7 @@ describe("a reply says what it is: its kind is a tag the sender wrote", () => {
   };
   const published = (connection: FakeConnection) => connection.sent.filter((f) => f[0] === "EVENT") as [string, { id: string; tags: string[][] }][];
 
-  it.each(["question", "ruling_request", "conflict", "report"] as const)("posts kind %s as an acp-kind tag on the signed event, and nothing else is added", async (kind) => {
+  it.each(["question", "ruling_request", "report"] as const)("posts kind %s as an acp-kind tag on the signed event, and nothing else is added", async (kind) => {
     const { h, connection, event } = await asked();
     const pending = h.relay.reply({ room: ROOM, eventId: event.id, kind, text: "body" });
     const [sent] = published(connection);
@@ -683,7 +683,7 @@ describe("a reply says what it is: its kind is a tag the sender wrote", () => {
     expect(h.receipts.at(-1)).toMatchObject({ type: "replied", event: { tags: expect.arrayContaining([["acp-kind", kind]]) } });
   });
 
-  it.each([["an unknown word", "urgent"], ["the wrong case", "Question"], ["an empty string", ""], ["a padded value", " report"], ["a number", 7], ["null", null], ["a list", ["report"]]])(
+  it.each([["conflict, which an earlier build offered,", "conflict"], ["an unknown word", "urgent"], ["the wrong case", "Question"], ["an empty string", ""], ["a padded value", " report"], ["a number", 7], ["null", null], ["a list", ["report"]]])(
     "refuses %s as a kind, and signs and sends nothing",
     async (_name, kind) => {
       const { h, connection, event } = await asked();

@@ -800,6 +800,16 @@ export class ProductionGate {
           runId: input.runId,
           text: input.decision,
         });
+        // A STANDARD_WORK run's FINAL_REVISE is the revision itself: the run goes back to its owner now, after the
+        // decision is recorded and in its transaction, or waits for run_dispatch (`RunEngine.returnCeoRevision`).
+        if (input.decision === "FINAL_REVISE") {
+          const returned = this.runs.returnCeoRevision(input.runId, {
+            candidateSnapshotDigest: input.candidateSnapshotDigest,
+            rationale: input.rationale,
+          });
+          if (!returned.allowed) throw acpError(returned.reasonCode, returned.message, returned.evidence);
+          return allow(ReasonCode.OK, { state: returned.value.state });
+        }
         return allow(ReasonCode.OK, { state: target });
       });
     } catch (error) {
@@ -982,7 +992,8 @@ export class ProductionGate {
    * CEO 1792120860 (5) — a FINAL_REVISE of a project-less bootstrap sends the run's owner a
    * REVISION_REQUEST carrying the CEO's rationale, as a review verdict's revision does
    * (`CandidatePipeline.returnToCto`). The run stays REVISION_REQUIRED until the CEO dispatches it
-   * again; the owner plans anew from the reason meanwhile. Any other run is unchanged.
+   * again; the owner plans anew from the reason meanwhile. A STANDARD_WORK run is returned by
+   * `RunEngine.returnCeoRevision`; any other run is unchanged.
    */
   private returnBootstrapForRevision(input: CeoDecisionInput): Decision<unknown> {
     const run = this.runs.get(input.runId);

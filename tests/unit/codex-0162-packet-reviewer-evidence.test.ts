@@ -73,7 +73,7 @@ const standardRevise = (coveredFiles: string[], repository: string, path: string
   verdict: "REVISE",
   coveredFiles,
   omittedItems: [],
-  findings: [{ category: "correctness", severity: "MAJOR", repository, path, summary: "synthetic finding", detail: "synthetic detail" }],
+  findings: [{ category: "correctness", severity: "MAJOR", repository, path, line: null, summary: "synthetic finding", detail: "synthetic detail", evidence: "synthetic evidence" }],
 });
 
 /** The finding shape the packet reviewer is told to answer in: the gate's one verdict schema, rendered. */
@@ -256,7 +256,7 @@ describe("a codex-cli 0.162 packet review through the real candidate gate", () =
         verdict: "REVISE",
         provider: "gpt",
         effort: "xhigh",
-        findings: [{ category: "correctness", severity: "MAJOR", repository: "github:acme/fixture", path: "src/app.js", summary: "synthetic finding", detail: "synthetic detail" }],
+        findings: [{ category: "correctness", severity: "MAJOR", repository: "github:acme/fixture", path: "src/app.js", line: null, summary: "synthetic finding", detail: "synthetic detail", evidence: "synthetic evidence" }],
       });
       expect(prohibitedDurableField(stored!.content)).toBeNull();
       expect(JSON.stringify(stored!.content)).not.toMatch(/reasoning_/);

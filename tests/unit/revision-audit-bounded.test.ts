@@ -63,8 +63,10 @@ describe("W3: the REVISION_RETURNED_TO_CTO row of a REVISE verdict keeps bounded
           severity: i === 2 ? "BLOCKER" : "MAJOR",
           repository: "github:acme/fixture",
           path: null,
+          line: null,
           summary: text,
           detail: `${text} Required change: state it.`,
+          evidence: "the PLAN's planned outputs",
         })),
       }),
     });

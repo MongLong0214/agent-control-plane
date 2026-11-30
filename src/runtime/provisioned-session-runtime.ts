@@ -11,6 +11,7 @@ import { probeSessionLiveness } from "../daemon/dead-binding-recovery.ts";
 import type { AuditLog } from "../db/audit.ts";
 import type { Db } from "../db/database.ts";
 import { fixedRuntimes } from "../domain/fixed-role-runtime.ts";
+import { isTerminal } from "../domain/run-state.ts";
 import { Role, type RoleBinding, RunKind, SessionLifecycle } from "../domain/types.ts";
 import { HOLDER_CLAIMED_KINDS, MessageKind } from "../outbox/envelope.ts";
 import type { Outbox } from "../outbox/outbox.ts";
@@ -579,13 +580,17 @@ export class ProvisionedSessionRuntime {
     // (a running one that claimed a coalesced mention's message), so this turn drops them and they
     // are marked handled whether or not it runs for the others.
     const servedBefore = new Set<string>();
+    // The envelopes no longer deliverable at the final check: settled since the wake (a revision withdrawn when its run
+    // ended included), or naming a run that has ended. This turn does not serve them; they are released.
+    const envelopesGone = new Set<string>();
     try {
       // A refused turn is not a completed one: its triggers are released, never marked handled.
       // The prompt is written after the final check, so a gated trigger dropped there without a
       // `served` answer (a plan recovery whose run moved on) is not named in it. A mention's trigger
       // keeps its place in the prompt whatever its gate answered, as it always has.
       const prompt = () => {
-        const admitted = triggers.filter((trigger) => trigger.served !== undefined || !notAdmitted.has(trigger.id));
+        const admitted = triggers.filter((trigger) =>
+          !envelopesGone.has(trigger.id) && (trigger.served !== undefined || !notAdmitted.has(trigger.id)));
         const ownerMail = this.ports.outbox.hasHolderMessagesFor({ roleKey: binding.roleKey,
           bindingGeneration: binding.bindingGeneration, targetSessionId: binding.sessionId,
           sessionIncarnation: binding.sessionIncarnation });
@@ -601,12 +606,23 @@ export class ProvisionedSessionRuntime {
         admissible: () => {
           notAdmitted.clear();
           servedBefore.clear();
+          envelopesGone.clear();
           for (const trigger of triggers) {
             if (trigger.served?.() === true) servedBefore.add(trigger.id);
+            else if (this.#envelopeGone(trigger.id) !== null) envelopesGone.add(trigger.id);
             else if (trigger.stillAdmissible !== undefined && !trigger.stillAdmissible()) notAdmitted.add(trigger.id);
           }
-          if (triggers.some((trigger) => !notAdmitted.has(trigger.id) && !servedBefore.has(trigger.id))) {
+          if (triggers.some((trigger) => !notAdmitted.has(trigger.id) && !servedBefore.has(trigger.id) && !envelopesGone.has(trigger.id))) {
             return allow(ReasonCode.OK, undefined);
+          }
+          if (envelopesGone.size > 0 && notAdmitted.size === 0) {
+            const ended = [...envelopesGone].some((id) => this.#envelopeGone(id) === "RUN_ENDED");
+            return deny(ended ? ReasonCode.RUN_ALREADY_TERMINAL : ReasonCode.SESSION_TURN_DUPLICATE,
+              "the message that woke this turn was settled or its run ended before its provider call", {
+              sessionId: binding.sessionId,
+              purpose: "work",
+              triggers: [...envelopesGone],
+            });
           }
           return notAdmitted.size > 0
             ? deny(ReasonCode.ROLE_PEER_STALE, "the mention that woke this turn no longer stands behind its holder", {
@@ -693,6 +709,18 @@ export class ProvisionedSessionRuntime {
     const envelope = this.ports.outbox.get(triggerId);
     return envelope !== null && envelope.status !== "PENDING" &&
       !(HOLDER_CLAIMED_KINDS.has(envelope.kind) && envelope.status === "SENT");
+  }
+
+  /**
+   * At a turn's final check: why the envelope a trigger names is no longer deliverable — SETTLED since the wake,
+   * or RUN_ENDED (it names a run that has ended) — or null while it still is, or when the trigger names no row.
+   */
+  #envelopeGone(triggerId: string): "SETTLED" | "RUN_ENDED" | null {
+    const envelope = this.ports.outbox.get(triggerId);
+    if (envelope === null) return null;
+    if (this.#settled(triggerId)) return "SETTLED";
+    const run = envelope.runId === null ? undefined : this.ports.runs.get(envelope.runId);
+    return run && isTerminal(run.state) ? "RUN_ENDED" : null;
   }
 
   /**

@@ -530,7 +530,8 @@ describe("#1189 §2.B: the verdict shape and the reviewer's means are unchanged"
           items: {
             type: "object",
             additionalProperties: false,
-            required: ["category", "severity", "repository", "path", "summary", "detail"],
+            // #1455 added `line` and `evidence`, so code can map a finding to the task that wrote its path.
+            required: ["category", "severity", "repository", "path", "line", "summary", "detail", "evidence"],
             properties: {
               // #1271 added `method`: a finding about the frontier-simplify method itself, recorded upstream.
               category: {
@@ -541,8 +542,10 @@ describe("#1189 §2.B: the verdict shape and the reviewer's means are unchanged"
               severity: { type: "string", enum: ["INFO", "MINOR", "MAJOR", "BLOCKER"] },
               repository: { type: "string" },
               path: { type: ["string", "null"] },
+              line: { type: ["integer", "null"] },
               summary: { type: "string" },
               detail: { type: "string" },
+              evidence: { type: "string", description: "a verbatim excerpt of the diff, or the name of a failing test, that shows the defect" },
             },
           },
         },

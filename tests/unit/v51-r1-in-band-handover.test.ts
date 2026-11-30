@@ -179,7 +179,9 @@ it("a takeover hands an undelivered REVISION_REQUEST to the successor with its o
     // The successor is reached on its own route.
     const delivered = await f.h.buzzAdapter.deliverPending();
     expect(delivered.delivered).toContain(revision.value.messageId);
-    expect(f.send).toHaveBeenCalledWith(SUCCESSOR_ROOM, expect.stringContaining(revision.value.messageId), ["actor:successor"]);
+    // A revision's send carries the abort its withdrawal would use.
+    expect(f.send).toHaveBeenCalledWith(SUCCESSOR_ROOM, expect.stringContaining(revision.value.messageId), ["actor:successor"],
+      { signal: expect.any(AbortSignal) });
   } finally { f.h.cp.close(); }
 });
 
@@ -281,7 +283,8 @@ it("a stopped Buzz-route holder's actionable instructions are kept for the next 
     expect(row(f, live)).toMatchObject({ status: "PENDING", binding_generation: next.generation, target_session_id: next.sessionId });
     const delivered = await f.h.buzzAdapter.deliverPending();
     expect(delivered.delivered).toContain(live);
-    expect(f.send).toHaveBeenCalledWith(SUCCESSOR_ROOM, expect.stringContaining(live), ["actor:next-holder"]);
+    expect(f.send).toHaveBeenCalledWith(SUCCESSOR_ROOM, expect.stringContaining(live), ["actor:next-holder"],
+      { signal: expect.any(AbortSignal) });
   } finally { f.h.cp.close(); }
 });
 

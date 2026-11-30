@@ -13,7 +13,7 @@ import { CeoNoticeRoute, ceoBuzzGrantSql, recordCeoNoticeReceiptSupport, type Ce
 import { ReasonCode } from "../core/reason-codes.ts";
 import type { AuditLog } from "../db/audit.ts";
 import type { Db } from "../db/database.ts";
-import { isTerminal } from "../domain/run-state.ts";
+import { TERMINAL_RUN_STATES, isTerminal } from "../domain/run-state.ts";
 import { FailureClass as FailureClassCode, SessionLifecycle, type FailureClass, type RunState } from "../domain/types.ts";
 import { ownerMessagePointerOf } from "../ingress/buzz-message.ts";
 import { IngressGuard } from "../ingress/ingress-guard.ts";
@@ -503,6 +503,14 @@ const inBandDispatchOf = (row: RawOutbox): InBandDispatch => ({
   expiresAt: row.expires_at,
   payload: readPayload(row.payload_json),
 });
+
+/**
+ * An instruction (an in-band kind) naming a run that has ended, in any terminal state: neither the in-band read nor
+ * the delivery sweep hands it to a CTO. Its row stays as it is; nothing else reads this.
+ */
+const endedRunInstruction = (outboxAlias: "o" | "outbox"): string =>
+  `(${outboxAlias}.kind IN (${IN_BAND_KIND_SQL}) AND EXISTS (SELECT 1 FROM runs ended
+     WHERE ended.run_id = ${outboxAlias}.run_id AND ended.state IN (${TERMINAL_RUN_STATES.map((state) => `'${state}'`).join(", ")})))`;
 
 /**
  * An in-band row in the generic sweep's terms: the kind is in band and the target is an adopted
@@ -1014,6 +1022,9 @@ const readdressCeoNotifications = (db: Pick<Db, "run">, generation: number, sess
  * message or vice versa.
  */
 export class Outbox {
+  /** Who is told of committed withdrawals (`withdrawUnsentRevisionRequests`): the delivery sweeps holding sends. */
+  readonly #withdrawalListeners = new Set<(messageId: string) => void>();
+
   /**
    * The ingress no-reply transition, as a caller rather than as a second definition of it.
    *
@@ -1521,6 +1532,8 @@ export class Outbox {
             -- the CTO reads it in band (pendingInBandFor), for the same reason as the line above:
             -- nothing here may transmit what only its exact target may read.
             AND NOT ${withheldFromSweep("o")}
+            -- Nor is an instruction for a run that has ended: no CTO is handed work its run no longer has.
+            AND NOT ${endedRunInstruction("o")}
             -- An instruction or a CEO notification has no delivery TTL to miss: it is never expired
             -- (expireOverdue) and is delivered whenever its target can be reached.
             AND (o.expires_at > ? OR o.kind IN (${RETAINED_KIND_SQL}))
@@ -2499,6 +2512,7 @@ export class Outbox {
             AND o.target_session_id = ?
             AND ${inBandRow("o")}
             AND ${exactHolderTarget("o")}
+            AND NOT ${endedRunInstruction("o")}
           ORDER BY o.created_at, o.rowid`,
         [sessionId, sessionIncarnation],
       );
@@ -2540,6 +2554,7 @@ export class Outbox {
             AND o.kind IN (${IN_BAND_KIND_SQL})
             AND o.target_session_id = ?
             AND ${exactHolderTarget("o")}
+            AND NOT ${endedRunInstruction("o")}
           ORDER BY o.created_at, o.rowid`,
         [sessionId, sessionIncarnation],
       ).filter((row) => settles(row.kind) && this.#resumeReviewAdmitted(row)
@@ -3153,6 +3168,34 @@ export class Outbox {
       this.#rejectHeldEscalationReply(row, now, reason);
       return row.message_id;
     });
+  }
+
+  /**
+   * Supersedes the run's unsent revision requests (RUN_TERMINAL), in the transaction that ends the run. A
+   * REVISION_REQUEST still PENDING, or claimed by a delivery sweep that has not posted it, is REJECTED: the in-band
+   * read lists only PENDING rows, and the sweep's last check before a post asks for its own IN_FLIGHT claim, so
+   * neither hands it to the CTO. A request already SENT is left as it is. Other in-band kinds are not withdrawn here.
+   * Once the withdrawal commits, a send of the row already under way is aborted (`onWithdrawn`): one that has not
+   * posted posts nothing, and a post the relay already accepted is not recalled.
+   */
+  withdrawUnsentRevisionRequests(runId: string, runState: RunState): string[] {
+    const withdrawn = this.db.all<RawOutbox>(
+      `SELECT o.* FROM outbox o WHERE o.run_id = ? AND o.kind = ? AND o.status IN ('PENDING','IN_FLIGHT')
+        ORDER BY o.created_at, o.rowid`,
+      [runId, MessageKind.REVISION_REQUEST],
+    ).filter((row) => supersedeInstruction(this.db, this.audit, row, { reason: "RUN_TERMINAL", runState }, null, "RUN_ENDED"))
+      .map((row) => row.message_id);
+    if (withdrawn.length > 0) {
+      this.db.afterCommit(() => {
+        for (const messageId of withdrawn) for (const listener of this.#withdrawalListeners) listener(messageId);
+      });
+    }
+    return withdrawn;
+  }
+
+  /** Told the id of every row a committed withdrawal ended, so a send of it still under way is aborted. */
+  onWithdrawn(listener: (messageId: string) => void): void {
+    this.#withdrawalListeners.add(listener);
   }
 
   /** Replies a revocation held for `runId` (optionally of one role generation) that are neither carried nor settled. */
@@ -4049,8 +4092,8 @@ export class Outbox {
  * Stored on its REFUSED carry record and shown to the successor; the schema's CHECK lists the same
  * five.
  */
-/** Which handover asked the in-band instruction policy (ACP-R1-01). */
-type InstructionHandoverPath = "RUNTIME_MOVE" | "TAKEOVER" | "REVOKE" | "ADOPTION" | "SESSION_STOPPED" | "FENCE" | "RECEIPT";
+/** Which handover asked the in-band instruction policy (ACP-R1-01), or RUN_ENDED for a run's own terminal transition. */
+type InstructionHandoverPath = "RUNTIME_MOVE" | "TAKEOVER" | "REVOKE" | "ADOPTION" | "SESSION_STOPPED" | "FENCE" | "RECEIPT" | "RUN_ENDED";
 
 /** Why a handover superseded an in-band instruction rather than carrying it (ACP-R1-01). */
 type InstructionSupersession = "RUN_TERMINAL" | "RUN_MISSING" | "RUN_OWNED_ELSEWHERE" | "ESCALATION_SUPERSEDED" | "ROLE_REPLACED" | "BOOTSTRAP_PLAN_CHANGED";

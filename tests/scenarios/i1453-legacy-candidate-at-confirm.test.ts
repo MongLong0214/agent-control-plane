@@ -147,10 +147,8 @@ describe("#1453 a candidate frozen before blast radius was classified", () => {
     expect(w.report()).toMatchObject({ expectedInputs: 1, status: "PASS" });
     expect(w.decide("CONFIRM")).toMatchObject({ allowed: false, evidence: { refusal: "BLAST_RADIUS_UNCLASSIFIED" } });
 
-    expect(w.decide("FINAL_REVISE")).toMatchObject({ allowed: true });
-    expect(w.harness.cp.runs.require(w.runId).state).toBe(RunState.REVISION_REQUIRED);
-    // A FINAL_REVISE waits for the CEO's dispatch, as every one does (Hermes `run_dispatch`).
-    expect(await w.harness.cp.runs.dispatch(w.runId)).toMatchObject({ allowed: true });
+    // The FINAL_REVISE hands the run straight back to its owner: no run_dispatch is needed.
+    expect(w.decide("FINAL_REVISE")).toMatchObject({ allowed: true, value: { state: RunState.ACTIVE } });
     expect(w.harness.cp.runs.require(w.runId).state).toBe(RunState.ACTIVE);
 
     // The CTO resubmits the same change; this build freezes it again and classifies it.
