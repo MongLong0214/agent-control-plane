@@ -1001,6 +1001,9 @@ const readdressCeoNotifications = (db: Pick<Db, "run">, generation: number, sess
  * message or vice versa.
  */
 export class Outbox {
+  /** Who is told of committed withdrawals (`withdrawUnsentRevisionRequests`): the delivery sweeps holding sends. */
+  readonly #withdrawalListeners = new Set<(messageId: string) => void>();
+
   /**
    * The ingress no-reply transition, as a caller rather than as a second definition of it.
    *
@@ -3122,14 +3125,27 @@ export class Outbox {
    * REVISION_REQUEST still PENDING, or claimed by a delivery sweep that has not posted it, is REJECTED: the in-band
    * read lists only PENDING rows, and the sweep's last check before a post asks for its own IN_FLIGHT claim, so
    * neither hands it to the CTO. A request already SENT is left as it is. Other in-band kinds are not withdrawn here.
+   * Once the withdrawal commits, a send of the row already under way is aborted (`onWithdrawn`): one that has not
+   * posted posts nothing, and a post the relay already accepted is not recalled.
    */
   withdrawUnsentRevisionRequests(runId: string, runState: RunState): string[] {
-    return this.db.all<RawOutbox>(
+    const withdrawn = this.db.all<RawOutbox>(
       `SELECT o.* FROM outbox o WHERE o.run_id = ? AND o.kind = ? AND o.status IN ('PENDING','IN_FLIGHT')
         ORDER BY o.created_at, o.rowid`,
       [runId, MessageKind.REVISION_REQUEST],
     ).filter((row) => supersedeInstruction(this.db, this.audit, row, { reason: "RUN_TERMINAL", runState }, null, "RUN_ENDED"))
       .map((row) => row.message_id);
+    if (withdrawn.length > 0) {
+      this.db.afterCommit(() => {
+        for (const messageId of withdrawn) for (const listener of this.#withdrawalListeners) listener(messageId);
+      });
+    }
+    return withdrawn;
+  }
+
+  /** Told the id of every row a committed withdrawal ended, so a send of it still under way is aborted. */
+  onWithdrawn(listener: (messageId: string) => void): void {
+    this.#withdrawalListeners.add(listener);
   }
 
   /** Replies a revocation held for `runId` (optionally of one role generation) that are neither carried nor settled. */

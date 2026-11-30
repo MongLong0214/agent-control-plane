@@ -1,13 +1,18 @@
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { afterAll, describe, expect, it, vi } from "vitest";
 
+import { BuzzAdapter, BuzzCliTransport } from "../../src/buzz/buzz-adapter.ts";
 import { AgentOwnedWaits, DEFAULT_AGENT_WAIT_DEADLINES } from "../../src/ceo/agent-owned-waits.ts";
 import { deny } from "../../src/core/errors.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
 import { Role, RunState, SessionLifecycle, roleKeyFor } from "../../src/domain/types.ts";
 import { MessageKind } from "../../src/outbox/envelope.ts";
 import type { OutboxMessage } from "../../src/outbox/outbox.ts";
-import { cleanupTempDirs } from "../helpers/fixtures.ts";
-import { type Harness, driveToReviewedCandidate, makeHarness } from "../helpers/harness.ts";
+import { withBootstrapRuntime } from "../helpers/bootstrap-cto-fixture.ts";
+import { routeInBandWakes, workTurnsOf } from "../helpers/driven-primary-cto.ts";
+import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
+import { type Harness, driveToReviewedCandidate, makeHarness, registerFixtureProject } from "../helpers/harness.ts";
 
 afterAll(cleanupTempDirs);
 
@@ -16,9 +21,8 @@ afterAll(cleanupTempDirs);
  * owner revises it. That step is taken in the decision itself, through the one entry point every CEO decision
  * uses (`ProductionGate.submitCeoDecision`, behind `ceo_decision_submit`), and nothing has to nudge it afterwards:
  * not a second CEO call (`run_dispatch`), not the REVISION wait's reminders. What is outside that step — another
- * candidate, a project the owner suspended, the same decision or the old dispatch nudge again — changes nothing.
- * A cancel after the decision is not among these: the delivery sweep does not skip a row whose run has ended, for
- * any in-band kind, so a revision queued before a cancel is still delivered.
+ * candidate, a project the owner suspended, the same decision or the old dispatch nudge again — changes nothing,
+ * and a cancel that commits before the revision reaches the CTO stops it: no relay post, no provider call.
  */
 
 const HOUR = 60 * 60 * 1000;
@@ -27,8 +31,8 @@ const RATIONALE = "add a regression test for the boundary";
 type Reviewed = Awaited<ReturnType<typeof driveToReviewedCandidate>>;
 
 /** A STANDARD_WORK candidate at CEO review, its packet built, as the CEO receives it. */
-const atReview = async (harness: Harness): Promise<Reviewed> => {
-  const driven = await driveToReviewedCandidate(harness);
+const atReview = async (harness: Harness, registeredProject?: Awaited<ReturnType<typeof registerFixtureProject>>): Promise<Reviewed> => {
+  const driven = await driveToReviewedCandidate(harness, registeredProject ? { registeredProject } : {});
   await harness.cp.continuity.evaluate("test");
   const packet = harness.cp.ceo.buildPacket({
     runId: driven.runId,
@@ -315,5 +319,119 @@ describe("a revision not yet sent ends with its run, and a failed CTO session ne
     expect(finalRevise(harness, driven)).toMatchObject({ allowed: false, reasonCode: ReasonCode.OUTBOX_PAYLOAD_DIGEST_MISMATCH });
     expect(harness.cp.runs.require(driven.runId).state).toBe(RunState.READY_FOR_CEO_REVIEW);
     expect(runRows(harness, driven.runId)).toEqual(rows);
+  });
+});
+
+describe("a cancel that commits first stops the revision at the relay and at the provider; a failed CTO's decision stays refused unless dispatch replaces it", () => {
+  /** The decision and everything it would write are absent: refused, rolled back, the run still at review. */
+  const expectRefusedAndRolledBack = (harness: Harness, driven: Reviewed, rows: ReturnType<typeof runRows>): void => {
+    expect(finalRevise(harness, driven)).toMatchObject({ allowed: false, reasonCode: ReasonCode.OUTBOX_TARGET_NOT_CURRENT });
+    expect(harness.cp.runs.require(driven.runId).state).toBe(RunState.READY_FOR_CEO_REVIEW);
+    expect(harness.cp.audit.forRun(driven.runId).filter((entry) => entry.kind === "CEO_DECISION")).toEqual([]);
+    expect(runRows(harness, driven.runId)).toEqual(rows);
+  };
+
+  it("relay: a Buzz CLI child that has read the revision and not yet posted posts nothing once the cancel commits", async () => {
+    const harness = makeHarness();
+    const driven = await atReview(harness);
+    const request = expectReturnedToOwner(harness, driven);
+    const dir = tempDir("acp-buzz-child-");
+    const binary = join(dir, "buzz");
+    const ready = join(dir, "ready");
+    const proceed = join(dir, "proceed");
+    const posted = join(dir, "posted");
+    // A stand-in for the CLI: it reads the whole envelope, waits to be released, and only then posts.
+    writeFileSync(binary, [
+      `#!${process.execPath}`,
+      'const { writeFileSync, existsSync } = require("node:fs");',
+      'let body = ""; process.stdin.setEncoding("utf8");',
+      'process.stdin.on("data", (chunk) => { body += chunk; });',
+      'process.stdin.on("end", () => {',
+      `  writeFileSync(${JSON.stringify(ready)}, body);`,
+      "  const wait = setInterval(() => {",
+      `    if (!existsSync(${JSON.stringify(proceed)})) return;`,
+      "    clearInterval(wait);",
+      `    writeFileSync(${JSON.stringify(posted)}, body);`,
+      '    console.log(JSON.stringify({ accepted: true, event_id: "relay-accepted", mention_pubkeys: ["actor:cto"] }));',
+      "  }, 10);",
+      "});",
+    ].join("\n"), { mode: 0o700 });
+    const { cp } = harness;
+    const adapter = new BuzzAdapter(cp.db, cp.clock, cp.audit, cp.sessions, cp.bindings, cp.outbox, new BuzzCliTransport(binary));
+    const sweeping = adapter.deliverPending();
+    try {
+      await vi.waitFor(() => expect(existsSync(ready)).toBe(true), { timeout: 20_000 });
+      expect(readFileSync(ready, "utf8")).toContain(request.messageId);
+      expect(cp.outbox.get(request.messageId)?.status).toBe("IN_FLIGHT");
+      expect(cp.runs.cancel(driven.runId, "the CEO cancels the run")).toMatchObject({ allowed: true, value: { state: RunState.CANCELLED } });
+    } finally {
+      writeFileSync(proceed, "");
+    }
+    expect((await sweeping).delivered).not.toContain(request.messageId);
+    expect(existsSync(posted), "the child posted a withdrawn revision").toBe(false);
+    expect(cp.outbox.get(request.messageId)?.status).toBe("REJECTED");
+    expect(cp.db.get(`SELECT outcome FROM outbox_sent_destinations WHERE message_id = ? AND outcome = 'ACCEPTED'`, [request.messageId])).toBeUndefined();
+  });
+
+  it("provider: a driven CTO's wake whose run is cancelled during its credential preparation makes no provider call", async () => {
+    await withBootstrapRuntime(async (fixture) => {
+      const h = fixture.harness;
+      h.cp.providers.registerForRole(fixture.claude, Role.PRIMARY_CTO);
+      const project = await registerFixtureProject(h, "driven-revision");
+      const bootstrap = await fixture.dispatchBootstrap();
+      const drivenBinding = await h.cp.cto.ensureDrivenPrimaryCto(project.projectId, bootstrap.runId);
+      if (!drivenBinding.allowed) throw new Error(drivenBinding.message);
+      const driven = await atReview(h, project);
+      expect(driven.ownerSessionId).toBe(drivenBinding.value.sessionId);
+      routeInBandWakes(fixture);
+      const callsBefore = workTurnsOf(fixture, driven.ownerSessionId);
+      const cancelledAt: string[] = [];
+      h.cp.sessionRuntime.attach({ delivery: {
+        prepare: async () => {
+          expect(h.cp.runs.cancel(driven.runId, "the CEO cancels the run")).toMatchObject({ allowed: true, value: { state: RunState.CANCELLED } });
+          cancelledAt.push(h.cp.runs.require(driven.runId).state);
+          return fixture.drivenDoor.prepare();
+        },
+        provision: (credential) => fixture.drivenDoor.provision(credential),
+        withdraw: (externalSessionId) => fixture.drivenDoor.withdraw(externalSessionId),
+      } });
+      const request = expectReturnedToOwner(h, driven);
+      await vi.waitFor(() => expect(h.cp.sessionRuntime.turnInProgress(driven.ownerSessionId)).toBe(false), { timeout: 20_000 });
+      expect(cancelledAt).toEqual([RunState.CANCELLED]);
+      expect(h.cp.outbox.get(request.messageId)?.status).toBe("REJECTED");
+      expect(workTurnsOf(fixture, driven.ownerSessionId) - callsBefore, "provider calls after the cancel committed").toBe(0);
+    });
+  });
+
+  it("driven CTO in ERROR: dispatch has no replacement for it, so the FINAL_REVISE stays refused and rolls back", async () => {
+    await withBootstrapRuntime(async (fixture) => {
+      const h = fixture.harness;
+      h.cp.providers.registerForRole(fixture.claude, Role.PRIMARY_CTO);
+      const project = await registerFixtureProject(h, "driven-error");
+      const bootstrap = await fixture.dispatchBootstrap();
+      const drivenBinding = await h.cp.cto.ensureDrivenPrimaryCto(project.projectId, bootstrap.runId);
+      if (!drivenBinding.allowed) throw new Error(drivenBinding.message);
+      const driven = await atReview(h, project);
+      expect(driven.ownerSessionId).toBe(drivenBinding.value.sessionId);
+      expect(h.cp.sessions.transition(driven.ownerSessionId, SessionLifecycle.ERROR, "provider session lost").allowed).toBe(true);
+      expectRefusedAndRolledBack(h, driven, runRows(h, driven.runId));
+    });
+  });
+
+  it("stale pin: once the conversation moved to a new READY session at the same generation, an ERROR on the old one keeps the refusal", async () => {
+    const harness = makeHarness();
+    const driven = await atReview(harness);
+    const original = harness.cp.sessions.require(driven.ownerSessionId);
+    const incoming = harness.cp.sessions.create({ provider: original.provider, model: original.model });
+    expect(harness.cp.sessions.transition(incoming.sessionId, SessionLifecycle.READY, "same conversation").allowed).toBe(true);
+    const moved = harness.cp.bindings.switchTo({ role: Role.PRIMARY_CTO, projectId: driven.projectId, sessionId: incoming.sessionId,
+      conversation: "SURVIVED", reason: "the same conversation moved to a new runtime" });
+    expect(moved).toMatchObject({ allowed: true, value: { sessionId: incoming.sessionId, bindingGeneration: driven.ownerBindingGeneration } });
+    expect(harness.cp.runs.require(driven.runId).ownerSessionId).toBe(original.sessionId);
+    const rows = runRows(harness, driven.runId);
+
+    expectRefusedAndRolledBack(harness, driven, rows);
+    expect(harness.cp.sessions.transition(original.sessionId, SessionLifecycle.ERROR, "outgoing runtime lost").allowed).toBe(true);
+    expectRefusedAndRolledBack(harness, driven, rows);
   });
 });

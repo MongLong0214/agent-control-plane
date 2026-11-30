@@ -34,7 +34,6 @@ import {
   type RunRow,
   roleKeyFor,
   Role,
-  SessionLifecycle,
 } from "../domain/types.ts";
 import { MessageKind } from "../outbox/envelope.ts";
 import { STANDARD_REVIEW_EVIDENCE_ATTACHED_SCHEMA, STANDARD_REVIEW_EVIDENCE_CANDIDATE_SCHEMA } from "../review/standard-review-evidence-schemas.ts";
@@ -187,6 +186,8 @@ export const dispatchOriginOf = (audit: Pick<AuditLog, "forRun">, runId: string)
 export interface CtoProvisioner {
   ensurePrimaryCto(projectId: string, runId: string): Promise<Decision<RoleBinding>>;
   isDraining(projectId: string): boolean;
+  /** Whether that session is the current holder, ERROR, and one dispatch replaces; absent answers no. */
+  replacesFailedPrimaryCto?(projectId: string, sessionId: string, bindingGeneration: number): boolean;
   /**
    * The provider this project's primary CTO will actually be constituted on — the session
    * already bound to the role, or the preference dispatch is about to spawn. Required, not
@@ -1739,10 +1740,12 @@ export class RunEngine {
    * decision's transaction, as `returnApprovedCandidate` does for an approved one: REVISION_REQUIRED → ACTIVE with
    * one REVISION_REQUEST carrying the CEO's rationale, so the revision the CEO decided is never left waiting for a
    * second CEO call. It is taken only where run_dispatch, the door it stands in for, would keep that owner: the
-   * owner is the role's current holder, its session has not failed (ERROR: the outbox cannot address it, and the
-   * replacement is run_dispatch's), the project is not suspended, its CTO is not being replaced and the run's
-   * manifest pin needs no re-plan. Otherwise nothing is sent and the run waits in REVISION_REQUIRED for run_dispatch.
-   * Any other refusal of the return is the decision's, and rolls it back.
+   * owner is the role's current holder, its session has not failed, the project is not suspended, its CTO is not
+   * being replaced and the run's manifest pin needs no re-plan. Otherwise nothing is sent and the run waits in
+   * REVISION_REQUIRED for run_dispatch. A failed (ERROR) session waits so only when it is still the role's current
+   * holder and dispatch replaces that kind of CTO (`CtoProvisioner.replacesFailedPrimaryCto`: an interactive one);
+   * for any other — a pin the role's holder has moved on from, a driven or a canonical CTO — the outbox's refusal is
+   * the decision's, as every other refusal of the return is, and rolls it back.
    * The return is made here rather than by a dispatch after the decision: dispatch awaits capacity and staffing, so
    * it cannot share the decision's transaction, and an interruption between the two would leave the run waiting.
    */
@@ -1752,8 +1755,8 @@ export class RunEngine {
       if (
         run.kind !== RunKind.STANDARD_WORK || run.state !== RunState.REVISION_REQUIRED || this.#projectSuspended(run) ||
         (run.projectId !== null && this.#cto?.isDraining(run.projectId)) || !this.nullPinRefusal(run).allowed ||
-        this.db.get<{ lifecycle: string }>(`SELECT lifecycle FROM sessions WHERE session_id = ?`, [run.ownerSessionId])?.lifecycle ===
-          SessionLifecycle.ERROR
+        (run.projectId !== null && run.ownerSessionId !== null && run.ownerBindingGeneration !== null &&
+          this.#cto?.replacesFailedPrimaryCto?.(run.projectId, run.ownerSessionId, run.ownerBindingGeneration) === true)
       ) {
         return allow(ReasonCode.OK, run);
       }

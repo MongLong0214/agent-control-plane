@@ -58,6 +58,8 @@ export interface BuzzTransport {
     channel: string,
     content: string,
     recipients: readonly string[],
+    /** Aborted when the row this send carries is withdrawn: a send not yet posted then posts nothing. */
+    options?: { signal?: AbortSignal },
   ): Promise<BuzzSendReceipt>;
   /**
    * Whether this transport can actually be used. Given a purpose it must answer for that
@@ -356,6 +358,7 @@ export class BuzzCliTransport implements BuzzTransport {
     channel: string,
     content: string,
     recipients: readonly string[],
+    options: { signal?: AbortSignal } = {},
   ): Promise<BuzzSendReceipt> {
     const named = normaliseRecipients(recipients);
     // Before the spawn, not after it. A send that addresses nobody has nothing to gain from
@@ -368,14 +371,19 @@ export class BuzzCliTransport implements BuzzTransport {
         { channel },
       );
     }
+    if (options.signal?.aborted) throw new Error("buzz send withdrawn before the CLI started");
 
     const stdout = await new Promise<string>((resolve, reject) => {
       const child = spawn(
         this.binary,
         BUZZ_CLI_INVOCATIONS.messagesSend(channel, named),
         // stdout was `ignore` here, which is where the relay's answer about who it notified
-        // was being thrown away.
-        { stdio: ["pipe", "pipe", "pipe"], env: this.#environment() },
+        // was being thrown away. A withdrawal while the child runs kills it: one that has not
+        // posted yet posts nothing, and one the relay already accepted is not recalled.
+        {
+          stdio: ["pipe", "pipe", "pipe"], env: this.#environment(),
+          ...(options.signal ? { signal: options.signal, killSignal: "SIGKILL" as const } : {}),
+        },
       );
       let settled = false;
       let stderr = "";
@@ -496,8 +504,9 @@ export class InMemoryBuzzTransport implements BuzzTransport {
     channel: string,
     content: string,
     recipients: readonly string[],
+    options: { signal?: AbortSignal } = {},
   ): Promise<BuzzSendReceipt> {
-    // The same two refusals as the real transport, in the same order. A fake that accepts
+    // The same refusals as the real transport, in the same order. A fake that accepts
     // what production rejects makes every scenario test a statement about the fake.
     const named = normaliseRecipients(recipients);
     if (named.length === 0) {
@@ -507,6 +516,7 @@ export class InMemoryBuzzTransport implements BuzzTransport {
         { channel },
       );
     }
+    if (options.signal?.aborted) throw new Error("buzz send withdrawn before the CLI started");
     if (!this.#available) throw new Error("buzz transport unavailable");
     const receipt: BuzzSendReceipt = {
       eventId: `event:${(this.#nextEventId += 1)}`,
@@ -565,6 +575,9 @@ export const BUZZ_CLI_INVOCATIONS = {
 } as const;
 
 export class BuzzAdapter {
+  /** The sends in flight, by message id: a row withdrawn while its send runs aborts that send. */
+  readonly #inFlightSends = new Map<string, AbortController>();
+
   constructor(
     private readonly db: Db,
     private readonly clock: Clock,
@@ -574,7 +587,9 @@ export class BuzzAdapter {
     private readonly outbox: Outbox,
     private readonly transport: BuzzTransport,
     private readonly host: HostProjectProvisioner | null = null,
-  ) {}
+  ) {
+    this.outbox.onWithdrawn((messageId) => this.#inFlightSends.get(messageId)?.abort());
+  }
 
   async #signerReadiness(channel: string): Promise<BuzzSignerReadiness | null> {
     try { return await this.transport.signerReadiness?.(channel) ?? null; }
@@ -902,8 +917,14 @@ export class BuzzAdapter {
           { failureClass: "contract", retryable: false, error: "target changed before Buzz post", destination, routeAbsent: true });
         continue;
       }
+      // From here a withdrawal of this row aborts the send (`Outbox.onWithdrawn`). Only a revision request is ever
+      // withdrawn (its run ended), so only its send carries the signal; every other send is made exactly as before.
+      const withdrawal = message.kind === MessageKind.REVISION_REQUEST ? new AbortController() : null;
+      if (withdrawal) this.#inFlightSends.set(message.messageId, withdrawal);
       try {
-        await this.transport.send(channel, content, [recipient]);
+        await (withdrawal
+          ? this.transport.send(channel, content, [recipient], { signal: withdrawal.signal })
+          : this.transport.send(channel, content, [recipient]));
         // Where it landed is recorded first, whatever happens to the claim next.
         this.outbox.recordAcceptedSend(message.messageId, destination);
         // Completing the delivery is a compare-and-set on the claim: if the claim was
@@ -927,6 +948,8 @@ export class BuzzAdapter {
               ? { signerNotRegistered: { signer: readiness?.signer ?? null, source: "SEND_REFUSAL" as const, policyBinding, reasonCode: ReasonCode.BUZZ_LOCAL_SEND_POLICY_REFUSED } } : {}) },
         );
         failed.push(message.messageId);
+      } finally {
+        this.#inFlightSends.delete(message.messageId);
       }
     }
 
