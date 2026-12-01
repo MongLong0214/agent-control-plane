@@ -492,6 +492,11 @@ export const ReasonCode = {
   REVIEW_REVISE: "REVIEW_REVISE",
   REVIEW_BLOCK: "REVIEW_BLOCK",
   REVIEW_OMITTED_ITEMS_PRESENT: "REVIEW_OMITTED_ITEMS_PRESENT",
+  /**
+   * A review that named no defect and could not judge the candidate for missing evidence. It is not a judged return:
+   * the CTO gets every missing item and one supplement round; a second one in a row stops the run with a CEO escalation.
+   */
+  REVIEW_EVIDENCE_INSUFFICIENT: "REVIEW_EVIDENCE_INSUFFICIENT",
   REVIEW_MANUAL_INVOCATION_DENIED: "REVIEW_MANUAL_INVOCATION_DENIED",
   /**
    * F1 — a result_submit refused before any verification or review: the same unchanged candidate already went

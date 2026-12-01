@@ -211,9 +211,9 @@ describe("#1421 (1) stage and attach hold a bundle against the review's own sizi
       expect(await f.stage("stage-big", body)).toMatchObject({ ok: true });
       expect(await f.attach("attach-big", body)).toMatchObject({ ok: true });
       f.pass();
-      // The review ran: one reviewer call, one prompt that fits, and a verdict (REVISE here: the scripted PASS claims one file, and the
-      // official output streams that took the diff's place are coverage the reviewer must also claim), not an unavailable review.
-      expect(await f.submit("review")).toMatchObject({ ok: true, value: { stage: "REVISION_REQUIRED", reasonCode: "REVIEW_REVISE" } });
+      // The review ran: one reviewer call, one prompt that fits, and a verdict (an evidence gap here: the scripted PASS claims one file,
+      // and the official output streams that took the diff's place are coverage the reviewer must also claim), not an unavailable review.
+      expect(await f.submit("review")).toMatchObject({ ok: true, value: { stage: "REVISION_REQUIRED", reasonCode: "REVIEW_EVIDENCE_INSUFFICIENT" } });
       expect(f.reviewerCalls()).toBe(1);
       const call = f.h.scripted.invocations.find((invocation) => invocation.prompt.includes("Candidate review"))!;
       expect(call.prompt.length).toBeGreaterThan(90_000);

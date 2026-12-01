@@ -1776,7 +1776,8 @@ describe("private bootstrap review originals and serving runtime", () => {
       const prompt = f.h.scripted.invocations.find(i => /Bootstrap plan review/.test(i.prompt))!.prompt;
       expect(prompt).toContain("## Observed serving daemon (ACP record)");
       expect(prompt).toContain("No ACP startup observation for this process");
-      expect(prompt).toContain("## Individual gate execution records");
+      expect(prompt).toContain("## Attached original records");
+      expect(prompt).not.toContain("MISSING: original gate execution records");
       expect(prompt).toContain("Code guarantees are not individual gate execution results");
     } finally { await f.close(); }
   });

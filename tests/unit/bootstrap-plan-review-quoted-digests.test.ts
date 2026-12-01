@@ -84,8 +84,8 @@ describe("run_f4dda52a: a BOOTSTRAP_PLAN review quoting a digest of the PLAN it 
       for (const digest of Object.values(quoted)) expect(digest).toMatch(/^sha256:[0-9a-f]{64}$/);
       const omitted = Object.entries(quoted).map(([name, digest]) => `could not read the original behind ${name} ${digest}`);
       const result = await review(f, omitted);
-      // A REVISE verdict is the review's decision, stored: not a storage refusal.
-      expect(result.reasonCode, JSON.stringify(result.evidence).slice(0, 400)).toBe(ReasonCode.REVIEW_REVISE);
+      // A REVISE on missing evidence alone is the review's decision, stored as an evidence gap: not a storage refusal.
+      expect(result.reasonCode, JSON.stringify(result.evidence).slice(0, 400)).toBe(ReasonCode.REVIEW_EVIDENCE_INSUFFICIENT);
       expect(f.h.cp.artifacts.list<ReviewPacket>(f.runId, "BLIND_REVIEW")).toHaveLength(2);
       const stored = f.h.cp.artifacts.list<ReviewPacket>(f.runId, "BLIND_REVIEW").at(-1)!.content;
       expect(stored.verdict).toBe("REVISE");
@@ -133,7 +133,7 @@ describe("run_f4dda52a: a BOOTSTRAP_PLAN review quoting a digest of the PLAN it 
     try {
       const file = f.current.outputs.genesis!.files[0]!.sha256;
       const genesis = genesisDigest(f.current.outputs.genesis!);
-      expect(await review(f, [`could not read ${file}`]).then((result) => result.reasonCode)).toBe(ReasonCode.REVIEW_REVISE);
+      expect(await review(f, [`could not read ${file}`]).then((result) => result.reasonCode)).toBe(ReasonCode.REVIEW_EVIDENCE_INSUFFICIENT);
       await expectRefused(f, `could not read ${file.slice(7)}`, "long_base64_run", "hex64", file.slice(7), true);
       await expectRefused(f, `could not read ${genesis.slice(7)}`, "long_base64_run", "hex64", genesis.slice(7), true);
     } finally {
