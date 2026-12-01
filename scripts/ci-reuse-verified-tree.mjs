@@ -30,7 +30,7 @@
  *      this repository, and whose base branch is the branch pushed;
  *   4. the newest run of this workflow on that head is a `pull_request` run in this repository from
  *      a head in this repository — never a fork, whose workflow could write its own record — and it
- *      is completed/success, and in its latest attempt every job is completed/success, with exactly
+ *      is completed/success, and the latest execution of every job is completed/success, with exactly
  *      one `verify`, exactly one `verify (gates)` and shard jobs `verify (shard i/N)`, i in 1..N;
  *   5. that run holds exactly one unexpired record artifact per job that executed code —
  *      `ci-executed-gates` and `ci-executed-shard-i` — each written by `--record` from that job's own
@@ -86,7 +86,7 @@ const refuse = (reason) => {
 };
 
 /**
- * Every job of the attempt succeeded, and the attempt holds the verdict, the gates and a full shard
+ * Every latest job execution succeeded, and the run holds the verdict, the gates and a full shard
  * set. Returns `{ shards: N }`, or `{ wrong: reason }`.
  */
 export const jobsProveTheSuite = (jobs, { runId, headSha }) => {
@@ -203,9 +203,18 @@ export const decideReuse = async (context, api, download) => {
     }
 
     const attempt = newest.run_attempt;
-    const listed = await api(`/repos/${repository}/actions/runs/${newest.id}/attempts/${attempt}/jobs?per_page=100`);
-    const jobs = listed?.jobs;
-    if (!Array.isArray(jobs) || listed?.total_count !== jobs.length) refuse(`the jobs of run ${newest.id} attempt ${attempt} did not come back whole`);
+    // Failed-only reruns do not execute successful jobs again. Read all attempts and keep
+    // each job's newest execution; an older success can never hide its newer failure.
+    const listed = await api(`/repos/${repository}/actions/runs/${newest.id}/jobs?filter=all&per_page=100`);
+    if (!Array.isArray(listed?.jobs) || listed.total_count !== listed.jobs.length) refuse(`the jobs of run ${newest.id} did not come back whole`);
+    const latest = new Map();
+    for (const job of listed.jobs) {
+      if (!Number.isInteger(job.run_attempt) || job.run_attempt < 1 || job.run_attempt > attempt) refuse(`job ${job.name} has an invalid run attempt`);
+      const previous = latest.get(job.name);
+      if (previous?.run_attempt === job.run_attempt) refuse(`job ${job.name} appears twice in attempt ${job.run_attempt}`);
+      if (!previous || previous.run_attempt < job.run_attempt) latest.set(job.name, job);
+    }
+    const jobs = [...latest.values()];
     const suite = jobsProveTheSuite(jobs, { runId: newest.id, headSha: head });
     if (suite.wrong) refuse(`run ${newest.id} attempt ${attempt}: ${suite.wrong}`);
 

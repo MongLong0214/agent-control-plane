@@ -79,7 +79,7 @@ const prRun = (over: Record<string, unknown> = {}) => ({
 });
 
 const jobs = (runId: number, head: string, names = JOBS, over: Record<string, Record<string, unknown>> = {}) => {
-  const list = names.map((name) => ({ name, run_id: runId, head_sha: head, status: "completed", conclusion: "success", ...over[name] }));
+  const list = names.map((name) => ({ name, run_id: runId, run_attempt: 1, head_sha: head, status: "completed", conclusion: "success", ...over[name] }));
   return { total_count: list.length, jobs: list };
 };
 
@@ -145,7 +145,7 @@ const world = (patch: (world: World) => void = () => {}) => {
     [`/repos/${REPO}/commits/${HEAD}`, { commit: { tree: { sha: TREE } } }],
     [`/repos/${REPO}/compare/${PARENT}...${HEAD}`, { status: "ahead", behind_by: 0 }],
     [`/repos/${REPO}/contents/${PATH}?ref=${HEAD}`, { sha: BLOB }],
-    [`/repos/${REPO}/actions/runs/${PR_RUN}/attempts/1/jobs?per_page=100`, jobs(PR_RUN, HEAD)],
+    [`/repos/${REPO}/actions/runs/${PR_RUN}/jobs?filter=all&per_page=100`, jobs(PR_RUN, HEAD)],
     [`/repos/${REPO}/actions/runs/${PR_RUN}/artifacts?per_page=100`, artifacts(PR_RUN, HEAD)],
   ]);
   const records = new Map<string, unknown>(RECORDS.map((job) => [`${PR_RUN}/ci-executed-${job}`, record(job)]));
@@ -193,6 +193,22 @@ const setRecord = (job: string, over: Record<string, unknown>) => ({ records }: 
 };
 
 describe("the reuse decision", () => {
+  it("reuses a failed-only rerun with earlier successful shards, but never an older pass over a newer failure", async () => {
+    for (const conclusion of ["success", "failure", "cancelled"]) {
+      const { decision } = await decide({}, ({ routes }) => {
+        routes.set(`/repos/${REPO}/actions/workflows/${WORKFLOW_ID}/runs?event=pull_request&head_sha=${HEAD}&per_page=100`,
+          { workflow_runs: [prRun({ run_attempt: 2 })] });
+        const earlier = jobs(PR_RUN, HEAD, JOBS, { "verify (shard 3/3)": { conclusion: "failure" } }).jobs;
+        const retried = jobs(PR_RUN, HEAD, ["verify (shard 3/3)", "verify"], {
+          "verify (shard 3/3)": { run_attempt: 2, conclusion }, verify: { run_attempt: 2 },
+        }).jobs;
+        routes.set(`/repos/${REPO}/actions/runs/${PR_RUN}/jobs?filter=all&per_page=100`,
+          { total_count: earlier.length + retried.length, jobs: [...retried, ...earlier] });
+      });
+      expect(decision.reuse, decision.reason).toBe(conclusion === "success");
+    }
+  });
+
   it("reuses the run on the push's Merged-Head whose every job recorded what the push lands", async () => {
     const { decision } = await decide();
     expect(decision.reuse, decision.reason).toBe(true);
@@ -237,7 +253,7 @@ describe("the reuse decision", () => {
       routes.set(`/repos/${REPO}/commits/${SIBLING}`, { commit: { tree: { sha: TREE } } });
       routes.set(`/repos/${REPO}/compare/${PARENT}...${SIBLING}`, { status: "ahead", behind_by: 0 });
       routes.set(`/repos/${REPO}/contents/${PATH}?ref=${SIBLING}`, { sha: BLOB });
-      routes.set(`/repos/${REPO}/actions/runs/${SIBLING_RUN}/attempts/1/jobs?per_page=100`, jobs(SIBLING_RUN, SIBLING));
+      routes.set(`/repos/${REPO}/actions/runs/${SIBLING_RUN}/jobs?filter=all&per_page=100`, jobs(SIBLING_RUN, SIBLING));
       routes.set(`/repos/${REPO}/actions/runs/${SIBLING_RUN}/artifacts?per_page=100`, artifacts(SIBLING_RUN, SIBLING));
       for (const job of RECORDS) records.set(`${SIBLING_RUN}/ci-executed-${job}`, record(job, { mergedHead: SIBLING }));
     });
@@ -467,13 +483,13 @@ describe("the reuse decision", () => {
     ];
     for (const [what, listed] of broken) {
       const { decision } = await decide({}, ({ routes }) => {
-        routes.set(`/repos/${REPO}/actions/runs/${PR_RUN}/attempts/1/jobs?per_page=100`, listed);
+        routes.set(`/repos/${REPO}/actions/runs/${PR_RUN}/jobs?filter=all&per_page=100`, listed);
       });
       expect(decision.reuse, what).toBe(false);
     }
     const truncated = jobs(PR_RUN, HEAD);
     const { decision } = await decide({}, ({ routes }) => {
-      routes.set(`/repos/${REPO}/actions/runs/${PR_RUN}/attempts/1/jobs?per_page=100`, { ...truncated, total_count: truncated.total_count + 1 });
+      routes.set(`/repos/${REPO}/actions/runs/${PR_RUN}/jobs?filter=all&per_page=100`, { ...truncated, total_count: truncated.total_count + 1 });
     });
     expect(decision.reuse, "a job list that did not come back whole").toBe(false);
   });
