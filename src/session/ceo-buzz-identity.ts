@@ -1,4 +1,4 @@
-import { isRuntimeLossRevocationReason } from "../continuity/continuity-kernel.ts";
+import { isRuntimeLossRevocationReason } from "../continuity/revocation-reasons.ts";
 import { deadBindingRecoveredSql } from "../daemon/dead-binding-recovery.ts";
 import type { Db } from "../db/database.ts";
 import { Role, roleKeyFor } from "../domain/types.ts";
@@ -8,48 +8,156 @@ export type CeoStanding = "active" | "runtime-lost" | "decision";
 
 /**
  * The one record that says who the CEO is and whether it may be delivered to: the newest CEO assignment, whatever its
- * status, with the Buzz key its own session recorded (none until it records one: an older assignment's key is never
- * borrowed, so no key is accepted for a CEO that has not said which it is) and its standing. One statement, so a rotation cannot commit between the identity and the standing. The daemon's
- * ingress and every CTO channel read this and nothing else, so they cannot name different keys.
+ * status, with its Buzz key and its standing. One statement, so a rotation cannot commit between the identity and the
+ * standing. The daemon's ingress, its CEO notification route and every CTO channel read this and nothing else, so they
+ * cannot name different keys.
+ *
+ * The key is the one the CEO's current runtime recorded (the assignment's actor's current session: a surviving move
+ * changes it, not the assignment). When that runtime recorded none, it is the newest key recorded on any runtime the same
+ * conversational actor ran a CEO generation on: an assignment's session, or one a surviving move put it on
+ * (BINDING_RUNTIME_MOVED). So a key recorded later always wins and is never shadowed by an older one, and no further proof
+ * is asked of it (owner ruling 2026-12-01, a one-person local deployment). A key only another actor recorded is named
+ * only so mail from it can be held (`runtime-lost`), as before. An ACTIVE binding is otherwise `active`; a binding revoked
+ * by a decision is `decision` (no CEO), and one revoked only because its runtime was lost is `runtime-lost`.
  */
 export interface CeoRecord {
   readonly generation: number;
   readonly sessionId: string;
+  /** The session the newest assignment's actor runs in now: the assignment's own unless its runtime moved. */
+  readonly runtimeSessionId: string;
   readonly createdAt: string;
   /**
-   * The key to name this CEO by. It is the assignment's own session's recorded key; while that session has recorded none
-   * yet it is the latest key a CEO assignment did record, named only so mail from it can be held (`standing` is then
-   * `runtime-lost`, never `active`) and is never delivered on that key's say-so.
+   * The key to name this CEO by: the current runtime's recorded key, else the newest one a runtime of the same actor
+   * recorded, else the newest one any CEO runtime recorded, named only to hold mail from it (`runtime-lost`).
    */
   readonly identity: string | null;
-  /** Whether the newest assignment's own session recorded a Buzz key. */
+  /** Whether the current runtime recorded a Buzz key of its own. */
   readonly identityRecorded: boolean;
+  /** Where a same-actor identity the current runtime did not record was recorded, and its room; null otherwise. */
+  readonly inheritedFrom: { readonly generation: number; readonly sessionId: string; readonly room: string | null } | null;
   readonly standing: CeoStanding;
   /** The first generation of the unbroken run, ending at the newest assignment, in which no other identity was bound. */
   readonly sameIdentitySince: number;
 }
 
+interface CeoGenerationRow {
+  generation: number;
+  sessionId: string;
+  createdAt: string;
+  status: string;
+  reason: string | null;
+  recovered: number;
+  actorId: string;
+  key: string | null;
+  room: string | null;
+  bound: number | null;
+  runtime: string;
+  runtimeKey: string | null;
+}
+
+/**
+ * A runtime a CEO generation ran on: the assignment's own session, then each one a surviving move put it on, with the
+ * SESSION_BUZZ_ACTOR_BOUND event that first recorded its key (`bound`; null for a key recorded without one).
+ */
+interface CeoRuntime {
+  generation: number;
+  order: number;
+  sessionId: string;
+  key: string | null;
+  room: string | null;
+  bound: number | null;
+}
+
+/** The first SESSION_BUZZ_ACTOR_BOUND event of a session: when its key was recorded. Re-presenting it is not a new one. */
+const keyBoundSql = (sessionExpr: string): string =>
+  `(SELECT MIN(kb.event_id) FROM audit_events kb WHERE kb.kind = 'SESSION_BUZZ_ACTOR_BOUND' AND kb.session_id = ${sessionExpr})`;
+
+/** Registration order: when the key was recorded, then the generation and move order for a key recorded without a record. */
+const byRegistration = (x: CeoRuntime, y: CeoRuntime): number =>
+  (x.bound ?? 0) - (y.bound ?? 0) || x.generation - y.generation || x.order - y.order;
+
+const present = (value: string | null): value is string => value !== null && value.length > 0;
+
 export const readCeoRecord = (db: Pick<Db, "get">): CeoRecord | null => {
-  const row = db.get<{ binding_generation: number; session_id: string; created_at: string; status: string;
-    revoked_reason: string | null; recovered: number; identity: string | null; held_identity: string | null; last_other: number }>(
-    `SELECT t.*, (SELECT COALESCE(MAX(a3.binding_generation), 0) FROM assignments a3
-                    LEFT JOIN sessions s3 ON s3.session_id = a3.session_id
-                   WHERE a3.role_key = t.role_key
-                     AND (t.identity IS NULL OR s3.buzz_actor_id IS NULL OR s3.buzz_actor_id <> t.identity)) AS last_other
-       FROM (SELECT a.role_key, a.binding_generation, a.session_id, a.created_at, a.status, a.revoked_reason,
-                    ${deadBindingRecoveredSql("a")} AS recovered,
-                    (SELECT s.buzz_actor_id FROM sessions s WHERE s.session_id = a.session_id) AS identity,
-                    (SELECT s2.buzz_actor_id FROM assignments a2 JOIN sessions s2 ON s2.session_id = a2.session_id
-                      WHERE a2.role_key = a.role_key AND s2.buzz_actor_id IS NOT NULL
-                      ORDER BY a2.binding_generation DESC LIMIT 1) AS held_identity
-               FROM assignments a WHERE a.role_key = ? ORDER BY a.binding_generation DESC LIMIT 1) t`,
-    [roleKeyFor(Role.CEO)],
+  const role = roleKeyFor(Role.CEO);
+  const read = db.get<{ rows: string; moves: string }>(
+    `SELECT (SELECT json_group_array(json_object(
+              'generation', a.binding_generation, 'sessionId', a.session_id, 'createdAt', a.created_at,
+              'status', a.status, 'reason', a.revoked_reason, 'recovered', ${deadBindingRecoveredSql("a")},
+              'actorId', a.actor_id, 'key', s.buzz_actor_id, 'room', s.buzz_address, 'bound', ${keyBoundSql("a.session_id")},
+              'runtime', COALESCE(c.current_session_id, a.session_id), 'runtimeKey', rs.buzz_actor_id))
+       FROM assignments a LEFT JOIN sessions s ON s.session_id = a.session_id
+       LEFT JOIN conversational_actors c ON c.actor_id = a.actor_id
+       LEFT JOIN sessions rs ON rs.session_id = COALESCE(c.current_session_id, a.session_id)
+      WHERE a.role_key = ?) AS rows,
+            (SELECT json_group_array(json_object(
+              'generation', json_extract(e.evidence_json, '$.generation'), 'order', e.event_id,
+              'sessionId', e.session_id, 'key', ms.buzz_actor_id, 'room', ms.buzz_address, 'bound', ${keyBoundSql("e.session_id")}))
+       FROM audit_events e LEFT JOIN sessions ms ON ms.session_id = e.session_id
+      WHERE e.kind = 'BINDING_RUNTIME_MOVED' AND e.role_key = ?) AS moves`,
+    [role, role],
   );
-  if (row === undefined) return null;
-  const recorded = row.identity !== null;
-  const standing: CeoStanding = row.status === "ACTIVE" ? (recorded || row.held_identity === null ? "active" : "runtime-lost")
-    : row.status === "REVOKED" && isRuntimeLossRevocationReason(row.revoked_reason, row.recovered === 1) ? "runtime-lost"
+  const rows = (JSON.parse(read?.rows ?? "[]") as CeoGenerationRow[]).sort((x, y) => x.generation - y.generation);
+  const newest = rows.at(-1);
+  if (newest === undefined) return null;
+  // Ordered by when each key was recorded, so the newest registration wins wherever the runtime sits in the history.
+  const runtimes: CeoRuntime[] = [
+    ...rows.map((row) => ({ generation: row.generation, order: 0, sessionId: row.sessionId, key: row.key, room: row.room, bound: row.bound })),
+    ...(JSON.parse(read?.moves ?? "[]") as CeoRuntime[]),
+  ].sort(byRegistration);
+  // Only the newest assignment's runtime is current; an older one's actor pointer has moved on since.
+  const recorded = present(newest.runtimeKey);
+  const actorOf = new Map(rows.map((row) => [row.generation, row.actorId]));
+  const newestKey = (sameActor: boolean): CeoRuntime | null => [...runtimes].reverse().find((runtime) =>
+    present(runtime.key) && (!sameActor || actorOf.get(runtime.generation) === newest.actorId)) ?? null;
+  const keyed = recorded ? null : newestKey(true);
+  const held = recorded || keyed !== null ? null : newestKey(false);
+  const identity = recorded ? newest.runtimeKey : (keyed ?? held)?.key ?? null;
+  const standing: CeoStanding = newest.status === "ACTIVE" ? (held === null ? "active" : "runtime-lost")
+    : newest.status === "REVOKED" && isRuntimeLossRevocationReason(newest.reason, newest.recovered === 1) ? "runtime-lost"
     : "decision";
-  return { generation: row.binding_generation, sessionId: row.session_id, createdAt: row.created_at,
-    identity: row.identity ?? row.held_identity, identityRecorded: recorded, standing, sameIdentitySince: row.last_other + 1 };
+  // A generation's key is the newest one its runtimes recorded; one that recorded none after the identity was recorded
+  // named it too. Another identity, or a generation with none before it, ends the run of the same identity.
+  const since = recorded ? newest.generation : keyed?.generation ?? Number.POSITIVE_INFINITY;
+  const keyOf = (row: CeoGenerationRow): string | null => row === newest && recorded ? newest.runtimeKey
+    : [...runtimes].reverse().find((runtime) => runtime.generation === row.generation && present(runtime.key))?.key ?? null;
+  const other = (row: CeoGenerationRow): boolean => {
+    const key = keyOf(row);
+    return present(key) ? key !== identity : row.generation < since;
+  };
+  const lastOther = rows.filter(other).at(-1)?.generation ?? 0;
+  const room = keyed === null ? null : present(keyed.room) ? keyed.room
+    : [...runtimes].reverse().find((runtime) => runtime.key === identity && present(runtime.room))?.room ?? null;
+  return {
+    generation: newest.generation, sessionId: newest.sessionId, runtimeSessionId: newest.runtime, createdAt: newest.createdAt,
+    identity, identityRecorded: recorded,
+    inheritedFrom: keyed === null ? null : { generation: keyed.generation, sessionId: keyed.sessionId, room },
+    standing, sameIdentitySince: lastOther + 1,
+  };
+};
+
+/**
+ * Where a CEO notification addressed to `sessionId` goes on Buzz: that session's own recorded room and key, or, for the
+ * current runtime of the newest CEO assignment with none of its own, the inherited key in the room it was bound in.
+ */
+export const ceoNotificationBuzzDestination = (
+  db: Pick<Db, "get">,
+  sessionId: string,
+): { readonly room: string; readonly recipient: string } | null => {
+  const own = db.get<{ buzz_address: string | null; buzz_actor_id: string | null }>(
+    "SELECT buzz_address, buzz_actor_id FROM sessions WHERE session_id = ?", [sessionId]);
+  if (own === undefined) return null;
+  if (present(own.buzz_actor_id)) return present(own.buzz_address) ? { room: own.buzz_address, recipient: own.buzz_actor_id } : null;
+  const inherited = inheritedCeoBuzzHolder(db);
+  return inherited?.sessionId === sessionId ? { room: inherited.room, recipient: inherited.recipient } : null;
+};
+
+/** The current CEO runtime when it inherits a key and has none of its own, with that key and its room. */
+export const inheritedCeoBuzzHolder = (
+  db: Pick<Db, "get">,
+): { readonly sessionId: string; readonly room: string; readonly recipient: string } | null => {
+  const record = readCeoRecord(db);
+  const room = record?.inheritedFrom?.room ?? null;
+  if (record?.standing !== "active" || room === null || record.identity === null) return null;
+  return { sessionId: record.runtimeSessionId, room, recipient: record.identity };
 };

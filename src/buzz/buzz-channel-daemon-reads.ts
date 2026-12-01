@@ -171,12 +171,13 @@ export const queuedBuzzBacklog = (db: DaemonReads, projectId: string): QueuedBuz
     [roleKey],
   );
   if (!binding) return [];
-  const rows = db.all<OutboxRow>(
-    `SELECT payload_json FROM outbox
-      WHERE role_key = ? AND kind IN ('PEER_MESSAGE','OWNER_MESSAGE') AND status = 'PENDING' AND binding_generation = ?
-      ORDER BY created_at, rowid`,
+  // The channel asks this on every poll, so it is read like `pendingInBandRows`: by equality and with no ORDER BY, through
+  // `outbox_role`, never through `outbox_pending` and every project's pending rows. The few rows found are put in order here.
+  const rows = db.all<OutboxRow & { created_at: string; seq: number }>(
+    `SELECT payload_json, created_at, rowid AS seq FROM outbox
+      WHERE role_key = ? AND kind IN ('PEER_MESSAGE','OWNER_MESSAGE') AND status = 'PENDING' AND binding_generation = ?`,
     [roleKey, binding.binding_generation],
-  );
+  ).sort((a, b) => (a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : a.seq - b.seq));
   const floors = new Map<string, number>();
   const floorOf = (room: string): number => {
     const known = floors.get(room);
