@@ -341,6 +341,13 @@ export class Db {
   /** The connection's observed SQLite temporary-storage policy. */
   readonly temporaryStorage: "DEFAULT" | "FILE" | "MEMORY";
   /**
+   * Whether this database's full `integrity_check` has passed: at this open, or, for an open that took only
+   * `quick_check` (the daemon start's), once `markIntegrityVerified` records the full check that followed it. Until
+   * then an index may be corrupt where quick_check does not look, so a read that a unique index decides is taken from
+   * the table itself (`Outbox.byIdempotencyKey`).
+   */
+  #integrityVerified = true;
+  /**
    * The approval this open spent, or null when it did not migrate. Read by the composition
    * root so a migration that happened lands in the audit trail with the name of whoever
    * approved it, rather than only in the schema ledger (#738).
@@ -551,8 +558,21 @@ export class Db {
         return this.#raw.pragma(source, options);
       },
     });
-    if (persistent) assertIntegrity(this.#raw, this.file, this.options.integrityCheck ?? "integrity_check");
+    if (persistent) {
+      const pragma = this.options.integrityCheck ?? "integrity_check";
+      assertIntegrity(this.#raw, this.file, pragma);
+      this.#integrityVerified = pragma === "integrity_check";
+    }
     this.applySchema(filename);
+  }
+
+  get integrityVerified(): boolean {
+    return this.#integrityVerified;
+  }
+
+  /** The full `integrity_check` this open deferred has passed on this database (`Daemon`'s background check). */
+  markIntegrityVerified(): void {
+    this.#integrityVerified = true;
   }
 
   /**

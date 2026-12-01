@@ -10,6 +10,7 @@ import { digestOf } from "../core/digest.ts";
 import { type Decision, allow, deny, fail } from "../core/errors.ts";
 import { newRunId } from "../core/ids.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
+import { type WorkHold, type WorkReadiness, workHoldEvidence, workHoldReason } from "../core/work-readiness.ts";
 import { deriveHumanGate } from "../snapshot/blast-radius.ts";
 import type { AuditLog } from "../db/audit.ts";
 import type { ArtifactStore } from "../db/artifacts.ts";
@@ -495,6 +496,7 @@ export class RunEngine {
   #capacity: CapacityGate | null = null;
   #continuity: ContinuityGate | null = null;
   #ceoReview: CeoReviewGate | null = null;
+  #workReadiness: WorkReadiness | null = null;
   readonly #baseline: BaselineRecorder;
 
   constructor(
@@ -526,6 +528,7 @@ export class RunEngine {
     capacity?: CapacityGate;
     continuity?: ContinuityGate;
     ceoReview?: CeoReviewGate;
+    workReadiness?: WorkReadiness;
   }): void {
     if (ports.cto) this.#cto = ports.cto;
     if (ports.bootstrapCto) this.#bootstrapCto = ports.bootstrapCto;
@@ -535,6 +538,26 @@ export class RunEngine {
     if (ports.capacity) this.#capacity = ports.capacity;
     if (ports.continuity) this.#continuity = ports.continuity;
     if (ports.ceoReview) this.#ceoReview = ports.ceoReview;
+    if (ports.workReadiness) this.#workReadiness = ports.workReadiness;
+  }
+
+  /**
+   * The first repository of `runId`, by identity, that may not take work yet (`WorkReadiness`), with why; null when
+   * every one may. A run that joins no repository is held only while the database's full integrity is unverified.
+   */
+  workHold(runId: string): { repositoryIdentity: string | null; hold: WorkHold } | null {
+    if (!this.#workReadiness) return null;
+    const unverified = this.#workReadiness.hold(null);
+    if (unverified) return { repositoryIdentity: null, hold: unverified };
+    for (const { identity } of this.db.all<{ identity: string }>(
+      `SELECT r.identity FROM run_repositories rr JOIN repositories r ON r.repository_id = rr.repository_id
+        WHERE rr.run_id = ? ORDER BY r.identity`,
+      [runId],
+    )) {
+      const hold = this.#workReadiness.hold(identity);
+      if (hold) return { repositoryIdentity: identity, hold };
+    }
+    return null;
   }
 
   create(input: CreateRunInput): Decision<RunRow> {
@@ -704,6 +727,21 @@ export class RunEngine {
       // #512 — asked before anything is provisioned, and again in the dispatch transaction.
       const repin = this.nullPinRefusal(run);
       if (!repin.allowed) return repin as Decision<RunRow>;
+    }
+
+    // A run on a repository a serving daemon has not checked yet, or found failing, does not start: it stays QUEUED,
+    // nothing is provisioned, and the daemon dispatches it once the repository passes (`Daemon`'s held-work pass).
+    const held = this.workHold(runId);
+    if (held) {
+      const evidence = { runId, repositoryIdentity: held.repositoryIdentity, ...workHoldEvidence(held.hold) };
+      this.audit.record({
+        kind: "RUN_DISPATCH_DEFERRED",
+        runId,
+        projectId: run.projectId,
+        reasonCode: ReasonCode.WORK_NOT_READY,
+        evidence: { ...evidence, ...hermesTurnEvidence(options.hermesTurn) },
+      });
+      return deny(ReasonCode.WORK_NOT_READY, `${workHoldReason(held.hold)}; the run remains queued`, evidence);
     }
 
     let binding: RoleBinding | null = null;

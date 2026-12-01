@@ -1109,6 +1109,7 @@ describe("daemon (CP-S58, CP-S59)", () => {
     if (!started.allowed) return;
 
     // The already-dispatched run is not re-dispatched, and its message is not duplicated.
+    expect((await daemon.startupChecksSettled()).resumedRuns).not.toContain(run.runId);
     const dispatchesAfter = harness.cp.outbox
       .listByRun(run.runId)
       .filter((m) => m.kind === "RUN_DISPATCH");
@@ -1138,14 +1139,15 @@ describe("daemon (CP-S58, CP-S59)", () => {
     const primaryCto = await harness.cp.cto.ensurePrimaryCto(projectId, "daemon-queued-run");
     if (!primaryCto.allowed) throw new Error(primaryCto.message);
 
+    // A start resumes its queued runs once its deferred checks have released the work (`startupChecksSettled`).
     const daemon = new Daemon(harness.cp, { stateDir });
-    const started = await daemon.start();
-    expect(started.allowed && started.value.resumedRuns).toContain(created.value.runId);
+    expect((await daemon.start()).allowed).toBe(true);
+    expect((await daemon.startupChecksSettled()).resumedRuns).toContain(created.value.runId);
     await daemon.stop();
 
     const again = new Daemon(harness.cp, { stateDir });
-    const restarted = await again.start();
-    expect(restarted.allowed && restarted.value.resumedRuns).not.toContain(created.value.runId);
+    expect((await again.start()).allowed).toBe(true);
+    expect((await again.startupChecksSettled()).resumedRuns).not.toContain(created.value.runId);
     expect(
       harness.cp.outbox.listByRun(created.value.runId).filter((m) => m.kind === "RUN_DISPATCH"),
     ).toHaveLength(1);

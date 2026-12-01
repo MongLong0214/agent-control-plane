@@ -48,7 +48,7 @@ export interface ClassifiedStartFinding {
   scope: string;
   cause: StartStallCause;
   repairOwner: StartStallRepairOwner;
-  /** Why it is that cause: SECURITY, CREDENTIAL, OWNER_GATED, DEAD_SESSION, RUN_DECISION, RECEIPT, PROBE, PROCESS, COVERAGE, UNCLASSIFIED. */
+  /** Why it is that cause: SECURITY, CREDENTIAL, OWNER_GATED, DEAD_SESSION, RUN_DECISION, RECEIPT, INTEGRITY, PROBE, PROCESS, COVERAGE, UNCLASSIFIED. */
   basis: string;
   recoveryAction: string;
 }
@@ -100,6 +100,12 @@ const START_FINDING_CLASSES: Readonly<Record<string, StartFindingClass>> = {
   // No tool that settles such a receipt is confirmed, so the text names none: the fact and the open decision only.
   WORKER_IDENTITY_MISSING: permanent("CEO", "RECEIPT", "nothing is requested of anyone: an open execution receipt names no worker, so what ran is unknown and this start stays refused; how that receipt is settled is an open decision"),
   WORKER_IDENTITY_UNVERIFIABLE: permanent("CEO", "RECEIPT", "nothing is requested of anyone: an open execution receipt names no known worker, so what ran is unknown and this start stays refused; how that receipt is settled is an open decision"),
+  // Recorded by a serving daemon's full integrity_check, which its quick_check open deferred (`Daemon`): every mutation
+  // stays held while it fails.
+  DATABASE_INTEGRITY_FAILED: {
+    ...permanent("CEO", "INTEGRITY", "nothing is requested of anyone: the database's full integrity check failed, so this start stays refused; how the database is restored is an open decision"),
+    servingAction: "nothing is requested of anyone: the database's full integrity check failed after the doors opened; the daemon serves reads, every mutation stays held, and restoring it is an open decision",
+  },
   // A receipt whose recorded process is still alive: the restart reconcile abandons it once that process is gone.
   DEAD_WORKER_WITH_OPEN_RECEIPT: transient("PROCESS", "the next start abandons the receipt once its process is gone; check the task's effects before it runs again"),
   REPOSITORY_PROBE_FAILED: transient("PROBE", "the next start probes the checkout again; if it keeps failing, restore the checkout"),
@@ -235,11 +241,18 @@ const routeRevised = (finding: ClassifiedStartFinding): boolean =>
  * A finding whose route was revised (`REVISED_ROUTE`) carries its revision, so the revised statement is a new
  * episode and reaches the CEO once; every other finding's stall keeps the id an earlier build gave it.
  */
-const stallIdOf = (db: Db, findings: readonly ClassifiedStartFinding[], cause: StartStallCause, crashLoop: boolean): string => {
+const stallIdOf = (
+  db: Db,
+  findings: readonly ClassifiedStartFinding[],
+  cause: StartStallCause,
+  crashLoop: boolean,
+  episode?: string,
+): string => {
   const lastStart = db.get<{ eventId: number | null }>(
     `SELECT MAX(event_id) AS eventId FROM audit_events WHERE kind = 'DAEMON_STARTED'`,
   )?.eventId ?? null;
-  if (crashLoop) return digestOf({ since: lastStart, cause, crashLoop: true });
+  // A serving daemon's crash loop is one episode of its probing doctors (`episode`), which ends when one finds none.
+  if (crashLoop) return digestOf({ since: lastStart, cause, crashLoop: true, ...(episode === undefined ? {} : { episode }) });
   return digestOf({
     since: lastStart,
     cause,
@@ -330,6 +343,7 @@ export const describeStartStall = (
   blockingFindings: readonly BlockingFinding[],
   phase: StartStall["phase"],
   crashLoop: boolean,
+  episode?: string,
 ): StartStall => {
   const { db } = ports;
   const findings = blockingFindings
@@ -339,7 +353,7 @@ export const describeStartStall = (
   const crashLooping = cause === "TRANSIENT" && crashLoop;
   const runs = blockedRunsOf(db);
   const blockedRuns = runs.slice(0, MAX_REPORTED_RUNS);
-  const stallId = stallIdOf(db, findings, cause, crashLooping);
+  const stallId = stallIdOf(db, findings, cause, crashLooping, episode);
   withdrawObsoleteRouteNotices(ports);
   const routing = cause === "TRANSIENT" && !crashLooping
     ? { status: "NOT_ROUTED_TRANSIENT" as const }

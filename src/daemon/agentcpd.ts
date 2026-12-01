@@ -6294,6 +6294,9 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
     laneSecret: process.env["ACP_TELEGRAM_EXTERNAL_SECRET"],
     databasePath: config.databasePath,
   });
+  // A turn of the event loop first, so a stop that landed with the lock is dispatched (and leaves, exit 0) before the
+  // gate judges: the gate reads only files, and its promises settle without the loop turning.
+  await new Promise<void>((resolveYield) => setImmediate(resolveYield));
   const refusedBeforeOpening = await refuseStartBeforeOpening(config, undefined, { route: refusalNoticeRoute });
   if (refusedBeforeOpening !== null) {
     // Given back before the backoff is waited out: a daemon that refuses does not hold the lock while it sleeps.

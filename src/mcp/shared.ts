@@ -251,6 +251,14 @@ export const idempotentMcpMutation = async (
   if (idempotencyKey.trim().length === 0) {
     return respond(deny(ReasonCode.INVALID_ARGUMENT, "MCP mutation requires an idempotency key"));
   }
+  // Nothing is reserved or run while the database's full integrity check has not passed (`Db.integrityVerified`): the
+  // replay record is found through an index quick_check does not compare, and a corrupt one would run a retry twice.
+  if (!source.db.integrityVerified) {
+    return respond(deny(
+      ReasonCode.WORK_NOT_READY,
+      "the database's full integrity check has not passed since the daemon opened it; the mutation waits until it does",
+    ));
+  }
 
   const authority = request.authority();
   if (!authority.allowed) return respond(authority);

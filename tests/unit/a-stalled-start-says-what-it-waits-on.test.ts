@@ -8,7 +8,7 @@ import { NotificationKind } from "../../src/ceo/production-gate.ts";
 import { digestOf } from "../../src/core/digest.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
 import { startConfiguredCeoNotificationRoute, startStallNoticeRoute } from "../../src/daemon/agentcpd.ts";
-import { Daemon } from "../../src/daemon/daemon.ts";
+import { Daemon, OPERATOR_METHOD } from "../../src/daemon/daemon.ts";
 import { classifyStartFinding, describeStartStall } from "../../src/daemon/start-stall.ts";
 import type { Finding } from "../../src/doctor/doctor.ts";
 import { TERMINAL_RUN_STATES } from "../../src/domain/run-state.ts";
@@ -894,31 +894,75 @@ describe("#1189 D1: a stall on transient findings only", () => {
     return h;
   };
 
-  it("on a checkout probe, is recorded as transient by every start, which serves, never becomes a crash loop, and is told to no one", async () => {
+  /** A system doctor run through the operator door: a probing doctor of the serving daemon, as `doctor_refresh` is. */
+  const operatorDoctorRun = async (daemon: Daemon): Promise<void> => {
+    const ran = await daemon.handleOperatorRequest(
+      { requestId: `req-doctor-${Math.random()}`, method: OPERATOR_METHOD.DOCTOR_RUN, params: { scope: "system" } },
+      { channel: "cli", peerId: "cli:fixture-operator", actor: "fixture-operator", incarnation: "incarnation-1" },
+    );
+    expect(ran.allowed).toBe(true);
+    await daemon.heldWorkSettled();
+  };
+
+  it("on a checkout probe that persists across a serving daemon's checks, is told to the CEO exactly once, at the crash-loop threshold", async () => {
+    const h = await transientlyStalled();
+    const stateDir = tempDir("acp-1189-transient-");
+    const daemon = new Daemon(h.cp, { stateDir, crashLoopThreshold: 3 });
+    try {
+      const sent: Array<readonly string[]> = [];
+      expect((await daemon.start({ stallNotice: { deliver: async (messageIds) => { sent.push(messageIds); } } })).allowed).toBe(true);
+      await daemon.startupChecksSettled();
+      // The first probing doctor records the serving stall as TRANSIENT, told to no one: the failure may clear.
+      const first = health(stateDir)["startStall"] as { findings: Array<{ code: string; cause: string }> };
+      expect(first).toMatchObject({ phase: "SERVING", cause: "TRANSIENT", crashLoop: false, routing: { status: "NOT_ROUTED_TRANSIENT" } });
+      expect(first.findings.map((f) => f.code)).toContain("REPOSITORY_PROBE_FAILED");
+      expect(first.findings.every((f) => f.cause === "TRANSIENT")).toBe(true);
+      await operatorDoctorRun(daemon);
+      expect(stallNotices(h)).toHaveLength(0);
+
+      // The third probing doctor that finds it is the threshold: the crash loop the refused starts used to be.
+      await operatorDoctorRun(daemon);
+      const told = health(stateDir)["startStall"] as Record<string, unknown>;
+      expect(told).toMatchObject({ phase: "SERVING", cause: "TRANSIENT", crashLoop: true, routing: { status: "ROUTED" } });
+      const [notice, ...others] = stallNotices(h);
+      expect(others).toEqual([]);
+      expect(notice!.payload).toMatchObject({
+        source: "DAEMON_START_STALL", phase: "SERVING", cause: "TRANSIENT", crashLoop: true, stallId: told["stallId"],
+      });
+      expect(sent).toEqual([[notice!.message_id]]);
+
+      // Later checks that still find it add nothing: one notice per episode.
+      await operatorDoctorRun(daemon);
+      await operatorDoctorRun(daemon);
+      expect(stallNotices(h)).toHaveLength(1);
+      expect(sent).toHaveLength(1);
+    } finally {
+      await daemon.stop();
+      h.cp.close();
+    }
+  });
+
+  it("on a checkout probe that persists across restarts, is told once at the threshold, counted from the doctors' records", async () => {
     const h = await transientlyStalled();
     try {
-      const stateDir = tempDir("acp-1189-transient-");
-      const sent: Array<readonly string[]> = [];
+      const stateDir = tempDir("acp-1189-transient-restarts-");
       for (const start of [1, 2, 3]) {
         h.clock.advance(10 * 60_000);
         const daemon = new Daemon(h.cp, { stateDir, crashLoopThreshold: 3 });
         try {
-          const started = await daemon.start({ stallNotice: { deliver: async (messageIds) => { sent.push(messageIds); } } });
-          expect(started.allowed, `start ${start}`).toBe(true);
+          expect((await daemon.start()).allowed, `start ${start}`).toBe(true);
           await daemon.startupChecksSettled();
-          const stall = health(stateDir)["startStall"] as { findings: Array<{ code: string; cause: string }> };
-          expect(stall, `start ${start}`).toMatchObject({
-            phase: "SERVING", cause: "TRANSIENT", crashLoop: false, routing: { status: "NOT_ROUTED_TRANSIENT" },
+          expect(health(stateDir)["startStall"], `start ${start}`).toMatchObject({
+            phase: "SERVING", cause: "TRANSIENT", crashLoop: start === 3,
           });
-          expect(stall.findings.map((f) => f.code)).toContain("REPOSITORY_PROBE_FAILED");
-          expect(stall.findings.every((f) => f.cause === "TRANSIENT")).toBe(true);
         } finally {
           await daemon.stop();
         }
       }
+      // No start was refused: the starts never counted a crash loop, the probing doctors did.
       expect(h.cp.audit.byKind("DAEMON_CRASH_LOOP")).toHaveLength(0);
-      expect(stallNotices(h)).toHaveLength(0);
-      expect(sent).toEqual([]);
+      expect(stallNotices(h)).toHaveLength(1);
+      expect(stallNotices(h)[0]!.payload).toMatchObject({ phase: "SERVING", cause: "TRANSIENT", crashLoop: true });
     } finally {
       h.cp.close();
     }
