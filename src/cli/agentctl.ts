@@ -47,6 +47,11 @@ const USAGE = `agentctl — Agent Control Plane operator CLI
                                            register a project with no repository, for a bootstrap
                                            that adopts its canonical CTO and binds the repository it
                                            creates; entitle the CTO in ACP_CANONICAL_SESSIONS_JSON next
+  agentctl project bind-repository <projectId> <path>
+                                           bind the primary repository of a project registered with
+                                           --no-repository: the checkout's origin must be its GitHub
+                                           repository, and the .agent-control-plane/project.json at its
+                                           HEAD must name the project and that remote as primary
   agentctl project retire <id> <reason>    retire a project, preserving history
   agentctl project list                   list projects with derived activity and CI observations
   agentctl project rename-repository <id> <owner/name> [--role <role>] [--apply]
@@ -142,6 +147,7 @@ const OPERATOR_MUTATION_METHOD_NAMES = new Set([
   "repair.execute",
   "capacity.observe",
   "project.register",
+  "project.bindRepository",
   "project.retire",
   "actor.register",
   "actor.unregister",
@@ -621,6 +627,10 @@ export const dispatch = async (
       print(decision.allowed ? decision.value : decision);
       const clones = decision.allowed ? (decision.value as { clones?: Array<{ result?: string }> }).clones ?? [] : [];
       return decision.allowed && !clones.some((clone) => clone.result === "FAILED") ? 0 : 1;
+    }
+    if (args[0] === "bind-repository") {
+      if (args.length > 3) return fail(`unknown project bind-repository argument: ${args[3] ?? ""}`);
+      return call("project.bindRepository", { projectId: required(args[1], "projectId"), checkoutPath: required(args[2], "checkoutPath") });
     }
     if (args[0] === "register" && args[2] === "--no-repository") {
       if (args.length > 4) return fail(`unknown project register argument: ${args[4] ?? ""}`);

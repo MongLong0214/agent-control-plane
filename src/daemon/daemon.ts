@@ -23,7 +23,14 @@ import {
 import { digestOf } from "../core/digest.ts";
 import { DARWIN_START_TOKEN, readProcessStartToken } from "../core/process-argv.ts";
 import { lstartSecondStartMs, nativeStartIsInLstartSecond, processStartedAt } from "../core/process-identity.ts";
-import { acpError, type Decision, allow, deny } from "../core/errors.ts";
+import { acpError, type Decision, allow, deny, isAcpError } from "../core/errors.ts";
+import { normalizeRemoteIdentity } from "../core/ids.ts";
+import { parseGitHubIdentity } from "../bootstrap/github-write-port.ts";
+import { git, readBlob, remoteUrl, toplevel } from "../git/git.ts";
+import { canonical } from "../guard/workspace-probe.ts";
+import type { ProjectRecord } from "../registry/project-registry.ts";
+import type { RepositoryRecord } from "../registry/repository-registry.ts";
+import type { NodeIdUnrecorded } from "../registry/repository-rename.ts";
 import { ReasonCode, type ReasonCode as ReasonCodeValue } from "../core/reason-codes.ts";
 import type { BuzzMentionCounters } from "../buzz/buzz-mention-subscriber.ts";
 import {
@@ -510,6 +517,8 @@ export const OPERATOR_METHOD = {
   PROJECT_LIST: "project.list",
   PROJECT_RETIRE: "project.retire",
   PROJECT_REGISTER: "project.register",
+  /** Binds the primary repository of a project registered with `withoutRepository: true`; see `bindProjectRepository`. */
+  PROJECT_BIND_REPOSITORY: "project.bindRepository",
   /**
    * Adopts GitHub's new name for the same repository (`RepositoryRenames`). Deliberately not in
    * OPERATOR_MUTATION_METHODS: running the same command again must read the world again and continue
@@ -541,6 +550,7 @@ export const OPERATOR_MUTATION_METHODS: ReadonlySet<OperatorMethod> = new Set([
   OPERATOR_METHOD.REPAIR_EXECUTE,
   OPERATOR_METHOD.CAPACITY_OBSERVE,
   OPERATOR_METHOD.PROJECT_REGISTER,
+  OPERATOR_METHOD.PROJECT_BIND_REPOSITORY,
   OPERATOR_METHOD.PROJECT_RETIRE,
   OPERATOR_METHOD.ACTOR_REGISTER,
   OPERATOR_METHOD.ACTOR_UNREGISTER,
@@ -1182,6 +1192,9 @@ export class Daemon {
         case OPERATOR_METHOD.PROJECT_REGISTER:
           return this.registerProject(request.params);
 
+        case OPERATOR_METHOD.PROJECT_BIND_REPOSITORY:
+          return this.bindProjectRepository(request.params);
+
         case OPERATOR_METHOD.PROJECT_RENAME_REPOSITORY: {
           const projectId = requiredOperatorString(request.params, "projectId");
           if (!projectId.allowed) return projectId;
@@ -1566,10 +1579,24 @@ export class Daemon {
     });
     if (!project.allowed) return project;
     if (checkoutPath === null) return allow(ReasonCode.OK, { project: project.value, repository: null });
+    const registered = await this.registerPrimaryRepository(project.value.projectId, checkoutPath.value);
+    if (!registered.allowed) return registered;
+    return allow(ReasonCode.OK, { project: project.value, ...registered.value });
+  }
+
+  /** The primary repository registration `project.register` ends with and `project.bindRepository` makes. */
+  private async registerPrimaryRepository(
+    projectId: string,
+    checkoutPath: string,
+    bind?: { identity: string; guard: () => Decision<void> },
+  ): Promise<Decision<{ repository: RepositoryRecord; repositoryNodeId: string | null; repositoryNodeIdUnrecorded?: NodeIdUnrecorded }>> {
     const repository = await this.cp.repositories.register({
-      checkoutPath: checkoutPath.value,
-      projectId: project.value.projectId,
+      checkoutPath,
+      projectId,
       repositoryRole: "primary",
+      // The identity the caller read from the checkout (`register` refuses a checkout whose origin now says
+      // otherwise), and its preconditions, asked again in the transaction that inserts the row.
+      ...(bind === undefined ? {} : { identity: bind.identity, guard: bind.guard }),
     });
     if (!repository.allowed) return repository;
     // GitHub's node id for the repository at its registered name, which a later rename checks a new name
@@ -1577,11 +1604,97 @@ export class Daemon {
     // every registration (a bootstrap activation's included) goes through.
     const nodeId = await this.cp.repositoryRenames.recordRegisteredNodeId(repository.value.repositoryId);
     return allow(ReasonCode.OK, {
-      project: project.value,
       repository: repository.value,
       repositoryNodeId: nodeId.repositoryNodeId,
       ...(nodeId.unrecorded === undefined ? {} : { repositoryNodeIdUnrecorded: nodeId.unrecorded }),
     });
+  }
+
+  /**
+   * `agentctl project bind-repository <projectId> <checkoutPath>` — the primary repository of a project
+   * registered with `withoutRepository: true` and given none since, so that its CONTRACT_CHANGE first
+   * activation can meet E4 (the manifest's repositories are the project's REGISTERED ones). Registered as
+   * `project.register` registers one, and only for the project's own GitHub repository: the checkout's origin
+   * is `github:<owner>/<name>`, and the `.agent-control-plane/project.json` committed at its HEAD names this
+   * project and that remote for role primary. The project must still be as `--no-repository` left it: live,
+   * no active manifest, no repository, no bootstrap application, and one PROJECT_REGISTERED row recording a
+   * null manifest (E3's facts). The same repository again answers the binding and writes nothing; every
+   * refusal changes nothing.
+   */
+  private async bindProjectRepository(params: Record<string, unknown>): Promise<Decision<unknown>> {
+    const projectId = requiredOperatorString(params, "projectId");
+    if (!projectId.allowed) return projectId;
+    const checkoutPath = requiredOperatorString(params, "checkoutPath");
+    if (!checkoutPath.allowed) return checkoutPath;
+    const refuse = (reasonCode: ReasonCodeValue, refusal: string, message: string, evidence: Record<string, unknown> = {}) =>
+      deny<never>(reasonCode, message, { refusal, projectId: projectId.value, ...evidence });
+
+    const checkout = await checkoutDeclaringProject(checkoutPath.value, projectId.value);
+    if (!checkout.allowed) return checkout;
+    const { root, identity } = checkout.value;
+
+    // The project as `--no-repository` left it, read now and again in the transaction that inserts the row:
+    // the registration's own awaits come between, and another bind can insert meanwhile.
+    const unbound = (): Decision<{ project: ProjectRecord; repositories: RepositoryRecord[] }> => {
+      const project = this.cp.projects.get(projectId.value);
+      if (project === null) {
+        return refuse(ReasonCode.NOT_FOUND, ProjectBindRepositoryRefusal.PROJECT_NOT_FOUND, "no project has this id");
+      }
+      if (project.retiredAt !== null) {
+        return refuse(ReasonCode.NOT_FOUND, ProjectBindRepositoryRefusal.PROJECT_RETIRED, "the project is retired");
+      }
+      if (project.activeManifestDigest !== null) {
+        return refuse(ReasonCode.CONFLICT, ProjectBindRepositoryRefusal.PROJECT_HAS_MANIFEST, "the project has an active manifest; only a project with none is bound", {
+          activeManifestDigest: project.activeManifestDigest,
+        });
+      }
+      const bootstrapApplications = this.cp.db.get<{ n: number }>(
+        `SELECT COUNT(*) AS n FROM bootstrap_applications WHERE project_id = ?`, [projectId.value])?.n ?? 0;
+      if (bootstrapApplications > 0) {
+        return refuse(ReasonCode.CONFLICT, ProjectBindRepositoryRefusal.PROJECT_HAS_BOOTSTRAP_APPLICATION, "a bootstrap application names the project; its bootstrap binds its repository", {
+          bootstrapApplications,
+        });
+      }
+      // E3's read (`firstActivationFactsOf`): exactly one PROJECT_REGISTERED row, and it recorded a JSON-null manifest.
+      const registrations = this.cp.db.all<{ manifest_type: string | null }>(
+        `SELECT CASE WHEN json_valid(evidence_json) THEN json_type(evidence_json, '$.activeManifestDigest') END AS manifest_type
+           FROM audit_events
+          WHERE kind = 'PROJECT_REGISTERED' AND project_id = ?
+          ORDER BY event_id`,
+        [projectId.value],
+      );
+      if (registrations.length !== 1 || registrations[0]!.manifest_type !== "null") {
+        return refuse(ReasonCode.CONFLICT, ProjectBindRepositoryRefusal.PROJECT_NOT_OPERATOR_REGISTERED, "the project does not have exactly one registration record, without a manifest", {
+          registrations: registrations.length,
+        });
+      }
+      return allow(ReasonCode.OK, { project, repositories: this.cp.repositories.byProject(projectId.value) });
+    };
+    const hasRepository = (repositories: readonly RepositoryRecord[]) =>
+      refuse(ReasonCode.CONFLICT, ProjectBindRepositoryRefusal.PROJECT_HAS_REPOSITORY, "the project already has a repository", {
+        requested: { identity, checkoutPath: root },
+        repositories: repositories.map((repository) => ({ identity: repository.identity, checkoutPath: repository.checkoutPath, role: repository.repositoryRole })),
+      });
+
+    const state = unbound();
+    if (!state.allowed) return state;
+    const { project, repositories } = state.value;
+    const only = repositories.length === 1 ? repositories[0]! : null;
+    if (only !== null && only.identity === identity && only.checkoutPath === root && only.repositoryRole === "primary" && only.registration === "REGISTERED") {
+      return allow(ReasonCode.OK, { project, repository: only, alreadyBound: true });
+    }
+    if (repositories.length > 0) return hasRepository(repositories);
+
+    const registered = await this.registerPrimaryRepository(projectId.value, root, {
+      identity,
+      guard: () => {
+        const now = unbound();
+        if (!now.allowed) return now;
+        return now.value.repositories.length > 0 ? hasRepository(now.value.repositories) : allow(ReasonCode.OK, undefined);
+      },
+    });
+    if (!registered.allowed) return registered;
+    return allow(ReasonCode.OK, { project, ...registered.value });
   }
 
   /**
@@ -4723,6 +4836,91 @@ const isPlainRecord = (value: unknown): value is Record<string, unknown> => {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
   const prototype = Object.getPrototypeOf(value);
   return prototype === Object.prototype || prototype === null;
+};
+
+/** Why `project.bindRepository` refused, in `evidence.refusal`. A refusal changes nothing. */
+export const ProjectBindRepositoryRefusal = {
+  PROJECT_NOT_FOUND: "PROJECT_BIND_PROJECT_NOT_FOUND",
+  PROJECT_RETIRED: "PROJECT_BIND_PROJECT_RETIRED",
+  PROJECT_HAS_MANIFEST: "PROJECT_BIND_PROJECT_HAS_MANIFEST",
+  PROJECT_HAS_BOOTSTRAP_APPLICATION: "PROJECT_BIND_PROJECT_HAS_BOOTSTRAP_APPLICATION",
+  /** Not exactly one PROJECT_REGISTERED row, or it recorded a manifest (E3's facts). */
+  PROJECT_NOT_OPERATOR_REGISTERED: "PROJECT_BIND_PROJECT_NOT_OPERATOR_REGISTERED",
+  /** The project has a repository, and it is not this checkout's bound as primary. */
+  PROJECT_HAS_REPOSITORY: "PROJECT_BIND_PROJECT_HAS_REPOSITORY",
+  /** git did not name the work tree the path is in: not a work tree, or the probe did not finish. */
+  CHECKOUT_UNREADABLE: "PROJECT_BIND_CHECKOUT_UNREADABLE",
+  /** The checkout's origin is missing or does not normalize to `github:<owner>/<name>`. */
+  CHECKOUT_NOT_GITHUB: "PROJECT_BIND_CHECKOUT_NOT_GITHUB",
+  /** HEAD commits no `.agent-control-plane/project.json`. */
+  MANIFEST_MISSING: "PROJECT_BIND_MANIFEST_MISSING",
+  /** The committed manifest is not a JSON object. */
+  MANIFEST_UNREADABLE: "PROJECT_BIND_MANIFEST_UNREADABLE",
+  /** The committed manifest's projectId is not the requested project. */
+  MANIFEST_PROJECT_MISMATCH: "PROJECT_BIND_MANIFEST_PROJECT_MISMATCH",
+  /** The committed manifest does not name the origin's identity, exactly, as its one primary remote. */
+  MANIFEST_REMOTE_MISMATCH: "PROJECT_BIND_MANIFEST_REMOTE_MISMATCH",
+} as const;
+
+const PROJECT_MANIFEST_PATH = ".agent-control-plane/project.json";
+
+/**
+ * The checkout's work tree root and GitHub identity, when the checkout is `projectId`'s own repository: its
+ * origin normalizes to `github:<owner>/<name>`, and the manifest committed at its HEAD declares `projectId`
+ * and that identity, exactly, as its one primary remote. The work tree's copy of the manifest is not read.
+ */
+const checkoutDeclaringProject = async (path: string, projectId: string): Promise<Decision<{ root: string; identity: string }>> => {
+  const refuse = (reasonCode: ReasonCodeValue, refusal: string, message: string, evidence: Record<string, unknown> = {}) =>
+    deny<never>(reasonCode, message, { refusal, projectId, checkoutPath: path, ...evidence });
+  let root: string;
+  let identity: string | null;
+  let manifest: Buffer | null;
+  try {
+    const top = await toplevel(canonical(path));
+    if (top.length === 0) return refuse(ReasonCode.NOT_FOUND, ProjectBindRepositoryRefusal.CHECKOUT_UNREADABLE, "git named no work tree for this path");
+    root = canonical(top);
+    const origin = await remoteUrl(root);
+    identity = origin === null ? null : normalizeRemoteIdentity(origin);
+    const blob = await git(root, ["--no-replace-objects", "rev-parse", "--verify", "--quiet", `HEAD:${PROJECT_MANIFEST_PATH}`], { allowFailure: true });
+    manifest = blob.exitCode === 0 ? await readBlob(root, blob.stdout.trim()) : null;
+  } catch (error) {
+    // `git()`'s own verdict, named rather than read as "not a work tree": a probe that did not finish says nothing.
+    if (!isAcpError(error)) throw error;
+    return refuse(error.reasonCode, ProjectBindRepositoryRefusal.CHECKOUT_UNREADABLE, "git did not name the work tree this path is in");
+  }
+  const github = identity === null ? null : parseGitHubIdentity(identity);
+  if (identity === null || github === null || github.ref !== null) {
+    return refuse(ReasonCode.REPOSITORY_IDENTITY_MISMATCH, ProjectBindRepositoryRefusal.CHECKOUT_NOT_GITHUB, "the checkout's origin is not a GitHub repository", {
+      observedIdentity: identity,
+    });
+  }
+  if (manifest === null) {
+    return refuse(ReasonCode.NOT_FOUND, ProjectBindRepositoryRefusal.MANIFEST_MISSING, `the checkout's HEAD commits no ${PROJECT_MANIFEST_PATH}`, { identity });
+  }
+  let declared: unknown;
+  try {
+    declared = JSON.parse(manifest.toString("utf8"));
+  } catch {
+    declared = null;
+  }
+  if (!isPlainRecord(declared)) {
+    return refuse(ReasonCode.INVALID_ARGUMENT, ProjectBindRepositoryRefusal.MANIFEST_UNREADABLE, `the checkout's ${PROJECT_MANIFEST_PATH} is not a JSON object`, { identity });
+  }
+  if (declared["projectId"] !== projectId) {
+    return refuse(ReasonCode.REPOSITORY_IDENTITY_MISMATCH, ProjectBindRepositoryRefusal.MANIFEST_PROJECT_MISMATCH, "the checkout's manifest declares another project", {
+      identity,
+      declaredProjectId: typeof declared["projectId"] === "string" ? declared["projectId"] : null,
+    });
+  }
+  const repositories = declared["repositories"];
+  const primaries = Array.isArray(repositories) ? repositories.filter((entry) => isPlainRecord(entry) && entry["role"] === "primary") as Record<string, unknown>[] : [];
+  if (primaries.length !== 1 || primaries[0]!["remote"] !== identity) {
+    return refuse(ReasonCode.REPOSITORY_IDENTITY_MISMATCH, ProjectBindRepositoryRefusal.MANIFEST_REMOTE_MISMATCH, "the checkout's manifest does not name its origin as the one primary remote", {
+      identity,
+      declaredPrimaryRemotes: primaries.map((entry) => (typeof entry["remote"] === "string" ? entry["remote"] : null)),
+    });
+  }
+  return allow(ReasonCode.OK, { root, identity });
 };
 
 const requiredOperatorString = (
