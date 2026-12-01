@@ -117,9 +117,10 @@ export interface CanonicalCeoBuzzRoute {
   assignmentId: string; bindingGeneration: number; actorId: string; sessionId: string;
   incarnation: string; targetBindingId: string; roomId: string; recipient: string;
 }
-export const currentCanonicalCeoBuzzRoute = (db: Pick<Db, "all" | "get">): CanonicalCeoBuzzRoute | null => {
-  // The room and key are the CEO notification route's (`ceoNotificationBuzzDestination`): the session's own, or a key
-  // a re-adoption of the same CEO inherited.
+export const currentCanonicalCeoBuzzRoute = (db: Pick<Db, "all">): CanonicalCeoBuzzRoute | null => {
+  // The room and key are the CEO notification route's (`ceoNotificationBuzzDestination`): the session's own, or the key
+  // the CEO's actor recorded last. Callers hand only `all` (the host provisioner reads the daemon's database that way).
+  const reads = { get: <T>(sql: string, params?: unknown[]): T | undefined => db.all<T>(sql, params)[0] };
   const rows = db.all<CanonicalCeoBuzzRoute>(`SELECT DISTINCT a.assignment_id AS assignmentId,
     a.binding_generation AS bindingGeneration, c.actor_id AS actorId, c.current_session_id AS sessionId,
     c.current_session_incarnation AS incarnation, b.target_binding_id AS targetBindingId,
@@ -133,7 +134,7 @@ export const currentCanonicalCeoBuzzRoute = (db: Pick<Db, "all" | "get">): Canon
     WHERE a.role_key = 'CEO' AND a.role = 'CEO' AND a.status = 'ACTIVE' AND s.lifecycle IN ('READY','DRAINING')
       AND t.target_bind_receipt_json IS NOT NULL AND t.target_bind_executor_runtime_identity IS NOT NULL`)
     .flatMap((row) => {
-      const destination = ceoNotificationBuzzDestination(db, row.sessionId);
+      const destination = ceoNotificationBuzzDestination(reads, row.sessionId);
       return destination ? [{ ...row, roomId: destination.room, recipient: destination.recipient }] : [];
     });
   return rows.length === 1 ? rows[0]! : null;
