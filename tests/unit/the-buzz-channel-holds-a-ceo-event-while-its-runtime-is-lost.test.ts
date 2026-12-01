@@ -637,3 +637,27 @@ describe("a held event and a queued message are never lost to what the channel c
     expect(h.notifications.map((n) => n.content)).toEqual([event.content]);
   });
 });
+
+describe("a discard is a decision that survives a restart", () => {
+  it("delivers a discarded event 0 times after A, B, A and a restart, from the queue or the relay's replay", async () => {
+    const core = makeCore();
+    bindCeo(core, ceoPub);
+    lose(core);
+    let saved: ChannelState | null = null;
+    const store: ChannelStateStore = { load: () => saved, save: (state) => void (saved = state) };
+    const event = mention(ceoKey, "for A only", 1_999_990);
+    const one = await run(core, store);
+    await one.hear(event);
+    bindCeo(core, getPublicKey(generateSecretKey()));
+    await one.poll();
+    expect(one.diagnostics.join("\n")).toContain(`discarding held event ${event.id}`);
+    revoke(core, "CEO rotated back");
+    bindCeo(core, ceoPub);
+    one.relay.close();
+    // The daemon still holds it PENDING, and the relay replays it to the restarted channel.
+    const two = await run(core, store, () => [{ eventId: event.id, event }]);
+    await two.hear(event);
+    await two.poll();
+    expect(two.notifications).toEqual([]);
+  });
+});

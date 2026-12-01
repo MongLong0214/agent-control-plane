@@ -161,6 +161,8 @@ export interface ChannelState {
   readonly events: readonly ChannelEventEntry[];
   /** Signed events from the CEO's identity held while its runtime was lost (revoked, not decided); see `held`. Re-verified on load. */
   readonly held?: readonly unknown[];
+  /** Held events the hold discarded, with when (never before the event's own time): a decision a restart keeps. Pruned as `events` are. */
+  readonly discarded?: readonly (readonly [id: string, at: number])[];
 }
 
 export interface ChannelStateStore {
@@ -435,6 +437,8 @@ export class BuzzChannelRelay {
    * is not in here, so the next read tries it again.
    */
   readonly #decided = new Set<string>();
+  /** The held events the hold discarded, and when: saved and restored, so a restart does not bring one back from the queue or the relay. */
+  readonly #discarded = new Map<string, number>();
   /** In-band rows this process has announced: one notice each for the life of the process, however often the queue is asked or a row comes back. */
   readonly #announced = new Set<string>();
   #inBandPoll: unknown = null;
@@ -465,11 +469,15 @@ export class BuzzChannelRelay {
     if (saved !== null) {
       this.#cursor = saved.cursor;
       for (const [id, at] of saved.failed) this.#retry.set(id, at);
+      for (const [id, at] of saved.discarded ?? []) {
+        this.#discarded.set(id, at);
+        this.#decided.add(id);
+      }
       for (const raw of saved.held ?? []) {
         const entry = isPlainObject(raw) ? raw : null;
         const held = entry === null ? null : plainEventOf(entry["event"]);
         const generation = entry?.["generation"];
-        if (held !== null && typeof generation === "number" && validateEvent(held) && verifyEvent(held)) {
+        if (held !== null && typeof generation === "number" && !this.#discarded.has(held.id) && validateEvent(held) && verifyEvent(held)) {
           this.#held.set(held.id, { event: held, generation, ...(entry?.["fromQueue"] === true ? { fromQueue: true as const } : {}) });
         }
       }
@@ -845,8 +853,8 @@ export class BuzzChannelRelay {
     if (event === null || !validateEvent(event) || !verifyEvent(event)) return;
     if (event.pubkey === this.pubkey) this.#ownReply(event);
     const verdict = this.classify(event);
-    // Held (the hold decides it) or decided for good (handed over, or discarded by the hold): a replay of it is handled and
-    // neither delivered nor held again, whatever the CEO record says now.
+    // Held (the hold decides it) or decided for good (handed over, or discarded by the hold, which a restart keeps): a replay
+    // of it is handled and neither delivered nor held again, whatever the CEO record says now.
     const settled = this.#held.has(event.id) || this.#decided.has(event.id);
     // A refusal an operator can see: this room's event from a key that is neither owner nor the CEO is otherwise silent.
     if (!verdict.deliver && verdict.reason === "unbound-actor") {
@@ -1052,8 +1060,9 @@ export class BuzzChannelRelay {
       if (this.#closed) return;
       const discard = (why: string): void => {
         this.#held.delete(event.id);
-        // Decided: a later read of the queue, which may still hold it, does not bring it back.
+        // Decided: a later read of the queue, which may still hold it, does not bring it back, nor does a restart.
         this.#decided.add(event.id);
+        this.#discarded.set(event.id, Math.max(this.#sched.nowSeconds(), event.created_at));
         this.#o.onDiagnostic?.(`discarding held event ${event.id}: ${why}`);
       };
       if (ceo.standing === "decision") { discard("the CEO binding was ended by a decision"); continue; }
@@ -1136,6 +1145,9 @@ export class BuzzChannelRelay {
     // through the parent it answers: that parent is kept for as long as the event is held, however old it is.
     const heldParents = new Set([...this.#held.values()].map(({ event }) => replyToOf(event)));
     for (const [id, entry] of this.#events) if (entry.at < keepFrom && !heldParents.has(id)) this.#events.delete(id);
+    // A discard is kept while anything could bring the event back: at least the retention (far past a queued row's expiry),
+    // and as long as a resume could ask the relay for it, since it was discarded no earlier than it was written.
+    for (const [id, at] of this.#discarded) if (at < keepFrom) this.#discarded.delete(id);
   }
 
   #persist(): void {
@@ -1150,6 +1162,7 @@ export class BuzzChannelRelay {
       failed: [...this.#retry.entries()],
       events: [...this.#events.entries()].map(([id, e]) => [id, e.at, e.author, e.room, e.root, e.delivered] as const),
       held: [...this.#held.values()],
+      ...(this.#discarded.size > 0 ? { discarded: [...this.#discarded.entries()] } : {}),
     });
   }
 
