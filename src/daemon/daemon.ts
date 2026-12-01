@@ -74,6 +74,7 @@ import {
 } from "./start-stall.ts";
 import type { Db } from "../db/database.ts";
 import { fullIntegrityCheck } from "../db/full-integrity-check.ts";
+import { type BackgroundWorkToken, runAsBackgroundWork } from "../core/background-work.ts";
 import { EVERY_REPOSITORY_REACHED, FAILURE_CLEARED_REPORT, PROBING_DOCTOR_REPORT } from "../doctor/probing-reports.ts";
 import { workHoldEvidence, workHoldReason } from "../core/work-readiness.ts";
 import { routeUnreleasedWorkerOrphans } from "../run/worker-orphan-routing.ts";
@@ -297,6 +298,11 @@ export interface DaemonOptions {
   buzz?: BuzzAdapter;
   /** Consecutive start failures before the supervisor should back off harder. */
   crashLoopThreshold?: number;
+  /**
+   * How long a stop waits for the work its start set off in the background (`stop`) before it goes on without it;
+   * `STOP_SETTLE_MS` when absent.
+   */
+  stopSettleMs?: number;
   /** How long the whole capacity refresh may hold startup before it is abandoned. */
   capacityRefreshBudgetMs?: number;
   /**
@@ -361,10 +367,38 @@ export interface ReconcileReport {
 /** What a serving daemon's failed full integrity_check is told as (`DATABASE_INTEGRITY_FAILED`, start-stall.ts). */
 const DATABASE_INTEGRITY_FINDING: BlockingFinding = { code: "DATABASE_INTEGRITY_FAILED", severity: "CRITICAL", scope: "database" };
 
-/** A serving start: its report, for the stalls its later checks record and tell. */
+/**
+ * A serving start: its report, for the stalls its later checks record and tell; the token its background work runs
+ * under, which a stop cancels so nothing it set off writes after; and the abort of its full integrity check's worker.
+ */
 interface ServingStart {
   report: ReconcileReport;
+  background: BackgroundWorkToken;
+  integrity: AbortController;
 }
+
+/** How long a stop waits for its start's background work before it goes on without it (`Daemon.stop`). */
+const STOP_SETTLE_MS = 10_000;
+
+/** Which of `work` (by name) has not settled within `ms`; none once all have. */
+const settleWithin = async (ms: number, work: ReadonlyArray<readonly [string, Promise<unknown>]>): Promise<string[]> => {
+  const pending = new Set(work.map(([name]) => name));
+  let timer: NodeJS.Timeout | undefined;
+  const deadline = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, ms);
+    timer.unref?.();
+  });
+  const settled = Promise.all(work.map(async ([name, promise]) => {
+    await promise.catch(() => undefined);
+    pending.delete(name);
+  }));
+  try {
+    await Promise.race([settled, deadline]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+  return [...pending];
+};
 
 /** The work a start resumes once its deferred checks release it (`Daemon.startupChecksSettled`). */
 export interface StartupWork {
@@ -1661,7 +1695,9 @@ export class Daemon {
       // The runs this start used to dispatch itself: the ones queued as it opens its doors. A run created after that
       // is its creator's to dispatch, and joins them only if a hold refuses its dispatch.
       for (const run of this.cp.runs.list({ state: RunState.QUEUED })) this.cp.workReadiness.deferRun(run.runId);
-      this.#serving = { report };
+      // This start's own: a stop that lands in one of the awaits below cancels it, and what it then sets off writes nothing.
+      const serving: ServingStart = { report, background: { cancelled: false }, integrity: new AbortController() };
+      this.#serving = serving;
       this.#workReadyAt = null;
       this.#startupWork = { resumedRuns: [], resumedFinalizations: [] };
       // Issue #246 C1-R1 — before queued runs are resumed: a canonical CTO a pre-fix handoff or
@@ -1721,18 +1757,18 @@ export class Daemon {
       // repositories, worktrees) that writes health.json and DOCTOR_REPORT. A finding that would have refused this
       // start no longer holds the doors already open: it is recorded as a stall of a serving daemon and told to the
       // CEO through the start's own notice route, and the work it concerns stays held (`afterProbingDoctor`).
+      // All of it runs under this start's background token: once a stop cancels it, nothing it set off writes again.
       this.#integrityChecked = this.cp.db.integrityVerified
         ? Promise.resolve()
-        : this.checkIntegrityOnceServing().catch(() => undefined);
-      const serving = this.#serving;
-      this.#startupChecks = this.runPeriodic("startup_deferred_checks", async () => {
+        : runAsBackgroundWork(serving.background, () => this.checkIntegrityOnceServing(serving.integrity.signal)).catch(() => undefined);
+      this.#startupChecks = runAsBackgroundWork(serving.background, () => this.runPeriodic("startup_deferred_checks", async () => {
         // Each step is skipped once this start has stopped (`stop`): what it would find holds no work any more.
         await this.observeRepositories();
         if (this.#serving !== serving) return;
         await this.refreshCapacitySensors();
         if (this.#serving !== serving) return;
         await this.runSystemDoctorCheck();
-      }).catch(() => undefined).then(async () => {
+      })).catch(() => undefined).then(async () => {
         await this.#integrityChecked;
         await this.#heldWork;
       });
@@ -1875,7 +1911,7 @@ export class Daemon {
     if (!serving) return;
     const resume = released.first || released.released.length > 0;
     // In order, and never backed off: a failed pass is recorded, and the next one still runs with what it released.
-    this.#heldWork = this.#heldWork.then(async () => {
+    this.#heldWork = this.#heldWork.then(() => runAsBackgroundWork(serving.background, async () => {
       // A pass for a start this daemon has since stopped (or restarted) does nothing.
       if (this.#serving !== serving) return;
       // A failed full integrity check stays part of the stall until a check of the database passes.
@@ -1895,7 +1931,7 @@ export class Daemon {
         this.#workReadyAt = this.cp.clock.nowIso();
       }
       this.writeHealth(null);
-    }).catch((error: unknown) => {
+    })).catch((error: unknown) => {
       try {
         this.cp.audit.record({
           kind: "DAEMON_TIMER_FAILED",
@@ -1960,9 +1996,9 @@ export class Daemon {
    * the doors are open. Passed, mutations may run (`Db.markIntegrityVerified`); failed, every mutation stays held, the
    * failure is recorded, and the CEO is told as a stall of the serving daemon.
    */
-  private async checkIntegrityOnceServing(): Promise<void> {
+  private async checkIntegrityOnceServing(signal: AbortSignal): Promise<void> {
     const serving = this.#serving;
-    const verdict = await fullIntegrityCheck(this.cp.db.file);
+    const verdict = await fullIntegrityCheck(this.cp.db.file, { signal });
     // Answered for a start this daemon has since stopped: the database it checked may be closed already.
     if (this.#serving !== serving || serving === null) return;
     this.#integrityFailed = !verdict.ok;
@@ -4556,16 +4592,36 @@ export class Daemon {
     this.wakeBootstrap("ABANDONED");
     for (const timer of this.#timers) clearInterval(timer);
     this.#timers = [];
-    // No daemon serves this control plane once it stops: nothing is held for checks it will not run.
+    // No daemon serves this control plane once it stops, and what its start set off in the background stops too: its
+    // token is cancelled, so whatever it still does writes nothing and sends no notice (`background-work.ts`); its full
+    // integrity check's worker is terminated, which ends that thread's connection; and this stop waits for all of it, at
+    // most `stopSettleMs`, so the caller's close of the database is its last connection's and the write-ahead log goes
+    // with it. What has not settled by then is recorded and left behind: it can no longer write, though a connection it
+    // still holds would keep the log beside the file.
+    const serving = this.#serving;
     this.#serving = null;
     this.cp.workReadiness.reset();
-    // What the start set off after its doors opened settles before this stop returns, so the caller's close of the
-    // database is its last connection's: the full integrity_check reads it over a connection of its own, and a close
-    // while that one is open neither checkpoints nor removes the write-ahead log. The deferred checks and the held-work
-    // passes see `#serving` gone and end at their next step. Each of these promises settles and never rejects.
-    await this.#integrityChecked;
-    await this.#startupChecks;
-    await this.#heldWork;
+    if (serving) {
+      serving.background.cancelled = true;
+      serving.integrity.abort();
+    }
+    const settleMs = this.options.stopSettleMs ?? STOP_SETTLE_MS;
+    const abandoned = await settleWithin(settleMs, [
+      ["integrity_check", this.#integrityChecked],
+      ["deferred_checks", this.#startupChecks],
+      ["held_work", this.#heldWork],
+    ]);
+    if (abandoned.length > 0) {
+      try {
+        this.cp.audit.record({ kind: "DAEMON_STOP_WORK_ABANDONED", evidence: { abandoned, settleMs } });
+      } catch {
+        // A control plane that can no longer record it has nothing to keep it in.
+      }
+    }
+    // What was left behind is recorded once: a second stop does not wait on it again, nor do a later start's passes.
+    this.#integrityChecked = Promise.resolve();
+    this.#startupChecks = Promise.resolve();
+    this.#heldWork = Promise.resolve();
     this.uninstallContinuityCoordinator();
     // Only its own: a successor that registered after this daemon keeps its supplier.
     this.cp.doctor.clearSupplementalFindings(this.#doctorSupplier);

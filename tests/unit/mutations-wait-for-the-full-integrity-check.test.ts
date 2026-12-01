@@ -1,5 +1,6 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import Database from "better-sqlite3";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -9,7 +10,7 @@ import { ReasonCode } from "../../src/core/reason-codes.ts";
 import { Daemon, OPERATOR_METHOD } from "../../src/daemon/daemon.ts";
 import { AuditLog } from "../../src/db/audit.ts";
 import { Db } from "../../src/db/database.ts";
-import { type IntegrityVerdict, fullIntegrityCheck } from "../../src/db/full-integrity-check.ts";
+import { type FullIntegrityCheckOptions, type IntegrityVerdict, fullIntegrityCheck } from "../../src/db/full-integrity-check.ts";
 import type * as FullIntegrityCheck from "../../src/db/full-integrity-check.ts";
 import { ExecutionMode } from "../../src/domain/types.ts";
 import { idempotentMcpMutation, ok } from "../../src/mcp/shared.ts";
@@ -27,11 +28,31 @@ import { bindCeo, makeHarness, registerFixtureProject, type Harness } from "../h
  */
 
 // The daemon's check, answered by the test where it says so; the real check otherwise.
-const verdicts = vi.hoisted(() => ({ next: null as null | (() => Promise<IntegrityVerdict>) }));
+type Check = (file: string, options?: FullIntegrityCheckOptions) => Promise<IntegrityVerdict>;
+const verdicts = vi.hoisted(() => ({ next: null as null | Check }));
 vi.mock("../../src/db/full-integrity-check.ts", async (importOriginal) => {
   const real = await importOriginal<typeof FullIntegrityCheck>();
-  return { ...real, fullIntegrityCheck: (file: string) => (verdicts.next ? verdicts.next() : real.fullIntegrityCheck(file)) };
+  return {
+    ...real,
+    fullIntegrityCheck: (file: string, options?: FullIntegrityCheckOptions) =>
+      (verdicts.next ? verdicts.next(file, options) : real.fullIntegrityCheck(file, options)),
+  };
 });
+
+/** A full check's worker that opens its read-only connection, says so by creating `marker`, and never answers. */
+const neverAnswers = (marker: string): URL => {
+  const packageJson = fileURLToPath(new URL("../../package.json", import.meta.url));
+  return new URL(`data:text/javascript,${encodeURIComponent(`
+    import { writeFileSync } from "node:fs";
+    import { createRequire } from "node:module";
+    import { workerData } from "node:worker_threads";
+    const Database = createRequire(${JSON.stringify(packageJson)})("better-sqlite3");
+    const reader = new Database(workerData.file, { readonly: true, fileMustExist: true });
+    reader.prepare("SELECT COUNT(*) FROM sqlite_master").get();
+    writeFileSync(${JSON.stringify(marker)}, "");
+    setInterval(() => undefined, 1_000);
+  `)}`);
+};
 beforeEach(() => { verdicts.next = null; });
 afterAll(cleanupTempDirs);
 
@@ -198,6 +219,92 @@ describe("a daemon whose start opened its database with quick_check", () => {
     h.cp.close();
     await answered;
     expect({ wal: existsSync(`${file}-wal`), shm: existsSync(`${file}-shm`) }).toEqual({ wal: false, shm: false });
+  });
+
+  it("a stop does not wait on a full check that never answers: its worker is terminated, and the last close still removes the write-ahead log", async () => {
+    const { h } = await reopenedWithQuickCheck();
+    const file = h.cp.db.file;
+    const marker = join(tempDir("acp-integrity-hung-"), "reader-open");
+    const real = await vi.importActual<typeof FullIntegrityCheck>("../../src/db/full-integrity-check.ts");
+    let check: Promise<IntegrityVerdict> | null = null;
+    verdicts.next = (checked, options) => (check = real.fullIntegrityCheck(checked, { ...options, script: neverAnswers(marker) }));
+    const daemon = new Daemon(h.cp, { stateDir: tempDir("acp-integrity-hung-stop-") });
+    expect((await daemon.start()).allowed).toBe(true);
+    // The check's worker holds its own connection on the database, and will never answer.
+    await vi.waitFor(() => expect(existsSync(marker)).toBe(true), { timeout: 10_000, interval: 10 });
+    const began = Date.now();
+    await daemon.stop();
+    // Ended by the worker's termination, not by the stop's deadline: nothing was left behind.
+    expect(Date.now() - began).toBeLessThan(5_000);
+    expect(h.cp.audit.byKind("DAEMON_STOP_WORK_ABANDONED")).toEqual([]);
+    expect(await check).toMatchObject({ ok: false, result: expect.stringContaining("its worker exited") });
+    h.cp.close();
+    expect({ wal: existsSync(`${file}-wal`), shm: existsSync(`${file}-shm`) }).toEqual({ wal: false, shm: false });
+  });
+
+  it("a stop does not wait on a deferred check that hangs: it gives up at its deadline, says so, and the check writes nothing after", async () => {
+    verdicts.next = async () => ({ ok: true });
+    const { h } = await reopenedWithQuickCheck();
+    const daemon = new Daemon(h.cp, { stateDir: tempDir("acp-deferred-hung-"), stopSettleMs: 300 });
+    let release: () => void = () => undefined;
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    let attempted: (error: unknown) => void = () => undefined;
+    const lateWrite = new Promise<unknown>((resolve) => { attempted = resolve; });
+    // The first deferred step hangs until the test lets it go, then writes as such a step would.
+    vi.spyOn(daemon as unknown as { observeRepositories(): Promise<void> }, "observeRepositories").mockImplementation(async () => {
+      await released;
+      try {
+        h.cp.audit.record({ kind: "DEFERRED_CHECK_LATE_WRITE", evidence: {} });
+        attempted(null);
+      } catch (error) {
+        attempted(error);
+      }
+    });
+    try {
+      expect((await daemon.start()).allowed).toBe(true);
+      const began = Date.now();
+      await daemon.stop();
+      expect(Date.now() - began).toBeLessThan(5_000);
+      expect(h.cp.audit.byKind("DAEMON_STOP_WORK_ABANDONED").map((row) => row.evidence))
+        .toEqual([{ abandoned: ["deferred_checks"], settleMs: 300 }]);
+      // A second stop does not wait on what the first one left behind.
+      await daemon.stop();
+      expect(h.cp.audit.byKind("DAEMON_STOP_WORK_ABANDONED")).toHaveLength(1);
+      // The step comes back after the stop gave up on it, with the database still open: its write is refused.
+      release();
+      expect(await lateWrite).toMatchObject({ reasonCode: ReasonCode.BACKGROUND_WORK_STOPPED });
+      expect(h.cp.audit.byKind("DEFERRED_CHECK_LATE_WRITE")).toEqual([]);
+    } finally {
+      release();
+      h.cp.close();
+    }
+  });
+
+  it("a stop that lands while the start is still in its awaits after the doors opened leaves that start's answer as it was", async () => {
+    verdicts.next = async () => ({ ok: true });
+    const { h } = await reopenedWithQuickCheck();
+    const daemon = new Daemon(h.cp, { stateDir: tempDir("acp-stop-mid-start-") });
+    let entered: () => void = () => undefined;
+    const inside = new Promise<void>((resolve) => { entered = resolve; });
+    let letGo: () => void = () => undefined;
+    const goOn = new Promise<void>((resolve) => { letGo = resolve; });
+    // The start's first await once it serves holds until the test has stopped the daemon.
+    vi.spyOn(daemon as unknown as { settleCanonicalSwitchovers(): Promise<void> }, "settleCanonicalSwitchovers")
+      .mockImplementation(async () => {
+        entered();
+        await goOn;
+      });
+    try {
+      const starting = daemon.start();
+      await inside;
+      await daemon.stop();
+      letGo();
+      expect(await starting).toMatchObject({ allowed: true, reasonCode: ReasonCode.OK });
+    } finally {
+      letGo();
+      await daemon.stop();
+      h.cp.close();
+    }
   });
 
   it("keeps every mutation held when the full check fails, and tells the CEO", async () => {

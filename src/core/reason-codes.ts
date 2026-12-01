@@ -217,6 +217,8 @@ export const ReasonCode = {
    * (`WorkReadiness`). Nothing is recorded as an attempt: the work resumes once a check of the repository passes.
    */
   WORK_NOT_READY: "WORK_NOT_READY",
+  /** A write by work a daemon set off and then stopped (`background-work.ts`): refused, nothing written. */
+  BACKGROUND_WORK_STOPPED: "BACKGROUND_WORK_STOPPED",
 
   // --- task ----------------------------------------------------------------
   TASK_DEPENDENCY_UNSATISFIED: "TASK_DEPENDENCY_UNSATISFIED",
