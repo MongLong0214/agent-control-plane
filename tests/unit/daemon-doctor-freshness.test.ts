@@ -177,6 +177,9 @@ describe("#734 daemon doctor freshness", () => {
     });
     const started = await daemon.start();
     expect(started.allowed).toBe(true);
+    // The start's own capacity measurement runs a doctor after it returns; it is settled first, so the
+    // failure injected below is the forced re-evaluation's and no one else's.
+    await daemon.startupCapacityMeasured();
     const healthyBefore = readHealth(stateDir).doctor!;
     expect(healthyBefore.status).not.toBe("STALE");
 
@@ -271,6 +274,7 @@ describe("#734 daemon doctor freshness", () => {
     const first = new Daemon(harness.cp, { stateDir, doctorFreshnessMs: 5 * 60_000 });
     const firstStarted = await first.start();
     expect(firstStarted.allowed).toBe(true);
+    await first.startupCapacityMeasured();
     const healthyBefore = readHealth(stateDir).doctor!;
     expect(healthyBefore.status).not.toBe("STALE");
     await first.stop();

@@ -688,6 +688,8 @@ export class Daemon {
   #bootstrapBlocking: BlockingFinding[] = [];
   /** #1189 D1 — what this start is stalled on, in `health.json` until a start succeeds. */
   #startStall: StartStall | null = null;
+  /** The capacity measurement a start takes once it has returned; settled, never rejected. */
+  #startupMeasurement: Promise<void> = Promise.resolve();
   // A counter, not a one-shot waiter: an observation can land while the park is inside its
   // re-check, and a signal delivered to nobody must not be discarded. The park compares the
   // counter against what it last consumed, so it only sleeps when nothing is outstanding.
@@ -1592,10 +1594,10 @@ export class Daemon {
       });
       // The measurement the start used to wait on, taken now with the same two steps: the provider refresh,
       // then a system doctor whose sweep measures each role and writes health.json.
-      void this.runPeriodic("startup_capacity_measurement", async () => {
+      this.#startupMeasurement = this.runPeriodic("startup_capacity_measurement", async () => {
         await this.refreshCapacitySensors();
         await this.runSystemDoctorCheck();
-      });
+      }).catch(() => undefined);
       return allow(ReasonCode.OK, report);
     } catch (err) {
       const evidence = { error: safeErrorMessage(err) };
@@ -1883,6 +1885,11 @@ export class Daemon {
   }
 
   /** §34.5 — the documented restart sequence, in order. */
+  /** Settles once the capacity measurement the last start took after returning has finished (`start`). */
+  startupCapacityMeasured(): Promise<void> {
+    return this.#startupMeasurement;
+  }
+
   async reconcile(options: { measureCapacity?: boolean } = {}): Promise<ReconcileReport> {
     const expiredClaims = this.cp.claims.expireOverdue();
     const expiredMessages = this.cp.outbox.expireOverdue();

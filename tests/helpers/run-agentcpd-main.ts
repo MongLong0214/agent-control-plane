@@ -536,6 +536,8 @@ try {
         const sessionsBefore = context.cp.db
           .all<{ session_id: string }>(`SELECT session_id FROM sessions ORDER BY session_id`, [])
           .map((row) => row.session_id);
+        // The capacity probes a start runs once it has returned are its own children, not the turn's.
+        await context.daemon.startupCapacityMeasured();
         const childrenBefore = childPids();
 
         const message = {
