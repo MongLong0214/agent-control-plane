@@ -40,16 +40,40 @@ const ceoPub = getPublicKey(ceo);
 
 type Signed = ReturnType<typeof finalizeEvent>;
 let signedAt = NOW - 500;
-const sign = (key: Uint8Array, tags: string[][], content: string): Signed =>
-  finalizeEvent({ kind: 9, created_at: ++signedAt, tags, content }, key);
+const sign = (key: Uint8Array, tags: string[][], content: string, at = ++signedAt): Signed =>
+  finalizeEvent({ kind: 9, created_at: at, tags, content }, key);
 
-const scheduler: ChannelScheduler = { setTimeout: () => 0, clearTimeout: () => undefined, nowSeconds: () => NOW };
+/** A clock whose timers fire only when the test moves it. */
+const clock = (): ChannelScheduler & { advance(ms: number): void } => {
+  let next = 1;
+  const timers = new Map<number, () => void>();
+  return {
+    setTimeout: (fn) => {
+      timers.set(next, fn);
+      return next++;
+    },
+    clearTimeout: (handle) => void timers.delete(handle as number),
+    nowSeconds: () => NOW,
+    advance: () => {
+      for (const [id, fn] of [...timers]) {
+        timers.delete(id);
+        fn();
+      }
+    },
+  };
+};
 
-/** A channel over a relay that accepts every event it is sent. */
+/**
+ * A channel over a relay that keeps every event it takes and accepts every one. `relayer` says how it answers: whether it
+ * acknowledges a publish at once, and how it answers a question for the events naming a thread's root (`#e`).
+ */
 const harness = async () => {
   const sent: unknown[][] = [];
   const receipts: ChannelReceipt[] = [];
   const notified: string[] = [];
+  const stored = new Map<string, Signed>();
+  const relayer = { autoAck: true, threads: "answer" as "answer" | "close" | "silent" };
+  const scheduler = clock();
   let push: (frame: unknown[]) => void = () => undefined;
   const openSocket: BuzzRelaySocketFactory = (_url, handlers) => {
     push = (frame) => handlers.onFrame(JSON.stringify(frame));
@@ -57,7 +81,21 @@ const harness = async () => {
       send: (raw) => {
         const frame = JSON.parse(raw) as unknown[];
         sent.push(frame);
-        if (frame[0] === "EVENT") push(["OK", (frame[1] as Signed).id, true, ""]);
+        if (frame[0] === "EVENT") {
+          const event = frame[1] as Signed;
+          stored.set(event.id, event);
+          if (relayer.autoAck) push(["OK", event.id, true, ""]);
+        }
+        const filter = frame[2] as { "#e"?: string[]; "#h"?: string[] } | undefined;
+        if (frame[0] === "REQ" && Array.isArray(filter?.["#e"])) {
+          if (relayer.threads === "close") push(["CLOSED", frame[1], "error: not now"]);
+          if (relayer.threads !== "answer") return;
+          for (const event of stored.values()) {
+            const inRoom = event.tags.some((t) => t[0] === "h" && t[1] === filter["#h"]?.[0]);
+            if (inRoom && event.tags.some((t) => t[0] === "e" && filter["#e"]!.includes(t[1]!))) push(["EVENT", frame[1], event]);
+          }
+          push(["EOSE", frame[1]]);
+        }
       },
       close: () => undefined,
     };
@@ -83,14 +121,34 @@ const harness = async () => {
   const auth = sent.find((f) => f[0] === "AUTH") as [string, { id: string }];
   push(["OK", auth[1].id, true, ""]);
   await relay.settled();
+  /** Hands over the frames already due and the work they started. */
+  const flush = async () => {
+    for (let n = 0; n < 5; n += 1) {
+      await relay.settled();
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+  };
   return {
     relay,
+    relayer,
+    scheduler,
     notified,
+    flush,
+    /** What the relay already holds, written before this channel started. */
+    seed: (...events: Signed[]) => {
+      for (const event of events) stored.set(event.id, event);
+    },
     deliver: async (event: Signed) => {
+      stored.set(event.id, event);
       push(["EVENT", `acp-channel-${ctoPub.slice(0, 12)}`, event]);
       await relay.settled();
     },
+    ack: async (id: string) => {
+      push(["OK", id, true, ""]);
+      await relay.settled();
+    },
     published: () => sent.filter((f) => f[0] === "EVENT").map((f) => f[1] as Signed),
+    threadQuestions: () => sent.filter((f) => f[0] === "REQ" && Array.isArray((f[2] as { "#e"?: unknown })["#e"])),
     replied: () => receipts.filter((r): r is Extract<ChannelReceipt, { type: "replied" }> => r.type === "replied"),
   };
 };
@@ -147,6 +205,69 @@ describe("a Buzz thread holds at most six replies", () => {
     expect(sixth).toMatchObject({ ok: true });
     expect(seventh).toMatchObject({ ok: false, reasonCode: "BUZZ_THREAD_REPLY_CAP_REACHED" });
     expect(h.published()).toHaveLength(6);
+  });
+
+  it("asks the relay for the whole thread when it has not heard all of it, and refuses the seventh it would otherwise post", async () => {
+    const h = await harness();
+    // A thread written before this channel started: only its sixth reply reaches the subscription.
+    const root = sign(ceo, [["h", ROOM], ["p", ctoPub]], "the topic", NOW - 3_000);
+    const earlier: Signed[] = [];
+    let parent = root;
+    for (let n = 1; n <= 5; n += 1) {
+      parent = sign(n % 2 === 1 ? cto : ceo, [["h", ROOM], ["e", root.id, "", "root"], ["e", parent.id, "", "reply"]], `reply ${n}`, NOW - 3_000 + n);
+      earlier.push(parent);
+    }
+    h.seed(root, ...earlier);
+    const sixth = sign(ceo, [["h", ROOM], ["e", root.id, "", "root"], ["e", parent.id, "", "reply"], ["p", ctoPub]], "reply 6");
+    await h.deliver(sixth);
+    expect(h.notified).toEqual([sixth.id]);
+
+    const signaturesBefore = signing.count;
+    const seventh = await h.relay.reply({ room: ROOM, eventId: sixth.id, kind: "report", text: "reply 7" });
+    expect(seventh).toMatchObject({ ok: false, reasonCode: "BUZZ_THREAD_REPLY_CAP_REACHED" });
+    expect(signing.count).toBe(signaturesBefore);
+    expect(h.published()).toEqual([]);
+    expect(h.threadQuestions()).toHaveLength(1);
+    expect(h.threadQuestions()[0]![2]).toMatchObject({ kinds: [9], "#e": [root.id], "#h": [ROOM] });
+  });
+
+  it.each([
+    ["closes the question", "close"],
+    ["never answers it", "silent"],
+  ] as const)("refuses with its own reason, rather than risk a seventh, when the relay %s", async (_how, threads) => {
+    const h = await harness();
+    const root = sign(ceo, [["h", ROOM], ["p", ctoPub]], "the topic", NOW - 3_000);
+    h.seed(root);
+    const asked = sign(ceo, [["h", ROOM], ["e", root.id, "", "reply"], ["p", ctoPub]], "a reply in a thread this channel never saw start");
+    await h.deliver(asked);
+    h.relayer.threads = threads;
+
+    const pending = h.relay.reply({ room: ROOM, eventId: asked.id, kind: "report", text: "answer" });
+    await h.flush();
+    h.scheduler.advance(0);
+    const outcome = await pending;
+    expect(outcome).toMatchObject({ ok: false, reasonCode: "BUZZ_THREAD_REPLY_COUNT_UNAVAILABLE" });
+    expect(outcome.ok ? "" : outcome.reason).toMatch(/relay did not say how many replies.*rather than risk a seventh/u);
+    expect(h.published()).toEqual([]);
+  });
+
+  it("counts its own reply once when the relay shows it back before acknowledging it", async () => {
+    const h = await harness();
+    const root = sign(ceo, [["h", ROOM], ["p", ctoPub]], "the topic");
+    await h.deliver(root);
+    for (let n = 1; n <= 4; n += 1) posted(await h.relay.reply({ room: ROOM, eventId: root.id, kind: "report", text: `reply ${n}` }));
+
+    h.relayer.autoAck = false;
+    const fifth = h.relay.reply({ room: ROOM, eventId: root.id, kind: "report", text: "reply 5" });
+    await h.flush();
+    // The relay's echo of the fifth on the subscription, before its OK.
+    await h.deliver(h.published().at(-1)!);
+    const sixth = h.relay.reply({ room: ROOM, eventId: root.id, kind: "report", text: "reply 6" });
+    await h.flush();
+    expect(h.published()).toHaveLength(6);
+    for (const event of h.published().slice(4)) await h.ack(event.id);
+    await expect(fifth).resolves.toMatchObject({ ok: true });
+    await expect(sixth).resolves.toMatchObject({ ok: true });
   });
 
   it("counts every reply in the thread, the CEO's as well as this CTO's", async () => {

@@ -168,10 +168,17 @@ const harness = async (options: { relayModel: RelayModel; state?: ChannelState }
           const event = frame[1] as Signed;
           const verdict = options.relayModel.accept(event, ctoPub);
           push(["OK", event.id, verdict.ok, verdict.message]);
-        } else if (frame[0] === "REQ" && !options.relayModel.silentOnLookups) {
-          const filter = frame[2] as { ids?: string[]; "#h"?: string[] };
-          if (Array.isArray(filter.ids)) {
+        } else if (frame[0] === "REQ") {
+          const filter = frame[2] as { ids?: string[]; "#e"?: string[]; "#h"?: string[] };
+          if (Array.isArray(filter.ids) && !options.relayModel.silentOnLookups) {
             for (const id of filter.ids) for (const event of options.relayModel.answer(id, filter["#h"]?.[0] ?? "")) push(["EVENT", frame[1], event]);
+            push(["EOSE", frame[1]]);
+          }
+          // The replies in a thread, which a reply counts before it is signed: every stored event in the room naming the root.
+          if (Array.isArray(filter["#e"])) {
+            for (const { event, room } of options.relayModel.stored.values()) {
+              if (room === filter["#h"]?.[0] && event.tags.some((t) => t[0] === "e" && filter["#e"]!.includes(t[1]!))) push(["EVENT", frame[1], event]);
+            }
             push(["EOSE", frame[1]]);
           }
         }
@@ -231,8 +238,8 @@ describe("a reply carries the thread markers the relay requires", () => {
     const h = await harness({ relayModel: model });
     await h.deliver(ceoAnswer);
 
-    const pending = h.relay.reply({ room: ROOM, eventId: ceoAnswer.id, kind: "report", text: "@ceo 수신 확인." });
-    // The root is known from the event's own tags, so nothing is asked of the relay and the event goes out at once.
+    const outcome = await h.relay.reply({ room: ROOM, eventId: ceoAnswer.id, kind: "report", text: "@ceo 수신 확인." });
+    // The root is known from the event's own tags, so the relay is not asked about the parent (only for the thread's count).
     const published = h.sent.find((f) => f[0] === "EVENT") as [string, Signed];
     expect(published[1].tags).toEqual([
       ["h", ROOM],
@@ -242,7 +249,7 @@ describe("a reply carries the thread markers the relay requires", () => {
       ["acp-kind", "report"],
     ]);
     expect(verifyEvent(published[1])).toBe(true);
-    await expect(pending).resolves.toEqual({ ok: true, eventId: published[1].id, ack: "ACCEPTED" });
+    expect(outcome).toEqual({ ok: true, eventId: published[1].id, ack: "ACCEPTED" });
     expect(h.lookups()).toEqual([]);
   });
 
@@ -253,10 +260,10 @@ describe("a reply carries the thread markers the relay requires", () => {
     const h = await harness({ relayModel: model });
     await h.deliver(asked);
 
-    const pending = h.relay.reply({ room: ROOM, eventId: asked.id, kind: "report", text: "green on main" });
+    const outcome = await h.relay.reply({ room: ROOM, eventId: asked.id, kind: "report", text: "green on main" });
     const published = h.sent.find((f) => f[0] === "EVENT") as [string, Signed];
     expect(published[1].tags).toEqual([["h", ROOM], ["e", asked.id, "", "reply"], ["p", ceoPub], ["acp-kind", "report"]]);
-    await expect(pending).resolves.toMatchObject({ ok: true, ack: "ACCEPTED" });
+    expect(outcome).toMatchObject({ ok: true, ack: "ACCEPTED" });
   });
 
   it("keeps threading right down a conversation: the CEO answers the CTO's reply, and the CTO answers that", async () => {
@@ -270,10 +277,10 @@ describe("a reply carries the thread markers the relay requires", () => {
     const next = sign(ceo, [["h", ROOM], ["e", root.id, "", "root"], ["e", first.eventId, "", "reply"], ["p", ctoPub]], "and then?", 1_995);
     model.seed(next);
     await h.deliver(next);
-    const second = h.relay.reply({ room: ROOM, eventId: next.id, kind: "report", text: "second answer" });
+    const second = await h.relay.reply({ room: ROOM, eventId: next.id, kind: "report", text: "second answer" });
     const published = h.sent.filter((f) => f[0] === "EVENT").at(-1) as [string, Signed];
     expect(published[1].tags.filter((t) => t[0] === "e")).toEqual([["e", root.id, "", "root"], ["e", next.id, "", "reply"]]);
-    await expect(second).resolves.toMatchObject({ ok: true });
+    expect(second).toMatchObject({ ok: true });
   });
 
   it("asks the relay for the parent when the root it remembers was guessed by an earlier version, and then threads right", async () => {
@@ -318,10 +325,10 @@ describe("an event that carries only a root marker starts its own thread", () =>
     await h.deliver(named);
     await h.deliver(lone);
 
-    const pending = h.relay.reply({ room: ROOM, eventId: lone.id, kind: "report", text: "acknowledged" });
+    const outcome = await h.relay.reply({ room: ROOM, eventId: lone.id, kind: "report", text: "acknowledged" });
     const published = h.sent.filter((f) => f[0] === "EVENT").at(-1) as [string, Signed];
     expect(published[1].tags).toEqual([["h", ROOM], ["e", lone.id, "", "reply"], ["p", ceoPub], ["acp-kind", "report"]]);
-    await expect(pending).resolves.toMatchObject({ ok: true, ack: "ACCEPTED" });
+    expect(outcome).toMatchObject({ ok: true, ack: "ACCEPTED" });
   });
 
   it("is answered with the reply marker alone when it is restored from a saved state and the relay is asked for it", async () => {

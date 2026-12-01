@@ -454,8 +454,8 @@ export class BuzzChannelRelay {
   #inBandChain: Promise<void> = Promise.resolve();
   /** Publishes waiting for the relay's verdict, with the thread each is a reply in (`null` for a new thread). */
   readonly #pending = new Map<string, { generation: number; settle: (ack: ReplyAckResult) => void; timer: unknown; thread: ThreadKey | null }>();
-  /** One-shot questions to the relay about an event a reply is built on: subscription id -> what is asked and heard so far. */
-  readonly #lookups = new Map<string, ParentLookup>();
+  /** One-shot questions to the relay a reply waits on (its parent, its thread): subscription id -> what is asked and heard so far. */
+  readonly #lookups = new Map<string, RelayLookup>();
   #lookupSeq = 0;
 
   constructor(options: BuzzChannelOptions) {
@@ -612,19 +612,41 @@ export class BuzzChannelRelay {
         this.#events.set(input.eventId, { ...parent, root, exactRoot: true });
       }
     }
+    const newThread = input.newThread === true;
+    if (!newThread) {
+      // This channel remembers only what it heard of the thread; the relay holds all of it. So unless what is remembered
+      // already fills the thread, the relay is asked, once, and the two are counted together by event id. It is asked even
+      // when the thread's root was shown here, rather than trusting that the rest was heard too: a replay of stored events
+      // may come newest first, and a reply that arrives before the event it answers is not taken as part of this thread.
+      let replies = this.#repliesIn(root, input.room);
+      if (replies.size < MAX_THREAD_REPLIES) {
+        const shown = await this.#askRelayForThread(root, input.room);
+        if (shown === null) {
+          return {
+            ok: false,
+            reasonCode: ReasonCode.BUZZ_THREAD_REPLY_COUNT_UNAVAILABLE,
+            reason:
+              "the relay did not say how many replies this thread holds, so nothing was posted rather than risk a seventh: " +
+              "try again, or post a new top-level message (reply with new_thread set to true)",
+          };
+        }
+        // Counted again after the wait: a reply of this channel's own may have been sent or remembered meanwhile.
+        replies = this.#repliesIn(root, input.room);
+        for (const id of shown) replies.add(id);
+      }
+      if (replies.size >= MAX_THREAD_REPLIES) {
+        return {
+          ok: false,
+          reasonCode: ReasonCode.BUZZ_THREAD_REPLY_CAP_REACHED,
+          reason:
+            `this thread already holds ${MAX_THREAD_REPLIES} replies, the most one thread may hold: ` +
+            "post a summary of it as a new top-level message (reply with new_thread set to true)",
+        };
+      }
+    }
+    // Nothing waits between here and the publish being recorded as pending, so no other reply can be counted in between.
     const socket = this.#socket;
     if (socket === null || !this.#subscribed) return { ok: false, reason: "the relay connection is not up" };
-    const newThread = input.newThread === true;
-    // Counted from this channel's own record of the thread, which holds every reply it delivered or posted in it.
-    if (!newThread && this.#repliesIn(root, input.room) >= MAX_THREAD_REPLIES) {
-      return {
-        ok: false,
-        reasonCode: ReasonCode.BUZZ_THREAD_REPLY_CAP_REACHED,
-        reason:
-          `this thread already holds ${MAX_THREAD_REPLIES} replies, the most one thread may hold: ` +
-          "post a summary of it as a new top-level message (reply with new_thread set to true)",
-      };
-    }
     // NIP-10: a direct answer to the thread's root names it once, as the reply; anything deeper names the root and the parent.
     // A new thread carries no `e` tag, so the relay reads it as top-level; its own tag names the old thread and the message.
     const thread = newThread
@@ -794,7 +816,7 @@ export class BuzzChannelRelay {
       case "EOSE":
         if (frame[1] === this.#subId) this.#attempt = 0;
         if (typeof frame[1] === "string" && frame[1] === this.#probeId) this.#probeAnswered();
-        if (typeof frame[1] === "string") this.#lookupDone(frame[1]);
+        if (typeof frame[1] === "string") this.#lookupDone(frame[1], true);
         return;
       case "CLOSED":
         if (frame[1] === this.#probeId) return this.#probeAnswered();
@@ -810,29 +832,59 @@ export class BuzzChannelRelay {
    * Asks the relay for one event by id, in its room, and answers with it, or `null` when the relay does not show it, shows
    * something else, or does not answer in time. Only the event asked for, whole and validly signed, is believed.
    */
-  #askRelayForParent(eventId: string, room: string): Promise<RelayEvent | null> {
+  async #askRelayForParent(eventId: string, room: string): Promise<RelayEvent | null> {
+    const answer = await this.#ask({ ids: [eventId], "#h": [room], limit: 1 }, room, (event) => event.id === eventId, 1);
+    return answer.heard[0] ?? null;
+  }
+
+  /**
+   * Asks the relay for the replies in the thread `root` in `room`: the events that name the root and that the relay's own marker
+   * rule puts in that thread. The ids of up to `MAX_THREAD_REPLIES` of them, or `null` when the relay did not finish answering
+   * (it closed the question, the wait ran out, or the connection went), since then what it showed may be short.
+   */
+  async #askRelayForThread(root: string, room: string): Promise<Set<string> | null> {
+    const answer = await this.#ask(
+      { kinds: [BUZZ_MENTION_KIND], "#e": [root], "#h": [room] },
+      room,
+      (event) => event.id !== root && threadRootOf(event) === root,
+      MAX_THREAD_REPLIES,
+    );
+    return answer.ended ? new Set(answer.heard.map((event) => event.id)) : null;
+  }
+
+  /**
+   * One question to the relay: what it shows that is in `room`, `wanted`, and validly signed, up to `enough` events, and whether
+   * it finished answering (EOSE). A refusal (CLOSED), the end of the wait, or a lost connection hands over what was heard, unfinished.
+   */
+  #ask(
+    filter: Record<string, unknown>,
+    room: string,
+    wanted: (event: RelayEvent) => boolean,
+    enough: number,
+  ): Promise<{ readonly heard: readonly RelayEvent[]; readonly ended: boolean }> {
     const socket = this.#socket;
-    if (socket === null) return Promise.resolve(null);
+    if (socket === null) return Promise.resolve({ heard: [], ended: false });
     const subId = `${this.#subId}-at-${++this.#lookupSeq}`;
-    return new Promise<RelayEvent | null>((settle) => {
-      const timer = this.#sched.setTimeout(() => this.#lookupDone(subId), PARENT_LOOKUP_TIMEOUT_MS);
-      this.#lookups.set(subId, { generation: this.#generation, eventId, room, heard: null, settle, timer });
-      socket.send(JSON.stringify(["REQ", subId, { ids: [eventId], "#h": [room], limit: 1 }]));
+    return new Promise((settle) => {
+      const timer = this.#sched.setTimeout(() => this.#lookupDone(subId, false), PARENT_LOOKUP_TIMEOUT_MS);
+      this.#lookups.set(subId, { generation: this.#generation, room, wanted, enough, heard: new Map(), settle, timer });
+      socket.send(JSON.stringify(["REQ", subId, filter]));
     });
   }
 
   #lookupHeard(subId: string, raw: unknown): void {
     const lookup = this.#lookups.get(subId);
-    if (lookup === undefined || lookup.generation !== this.#generation) return;
+    if (lookup === undefined || lookup.generation !== this.#generation || lookup.heard.size >= lookup.enough) return;
     const event = plainEventOf(raw);
-    if (event === null || event.id !== lookup.eventId || !validateEvent(event) || !verifyEvent(event)) return;
+    if (event === null || lookup.heard.has(event.id)) return;
     const rooms = tagValues(event, "h");
-    if (rooms.length !== 1 || rooms[0] !== lookup.room) return;
-    lookup.heard = event;
+    if (rooms.length !== 1 || rooms[0] !== lookup.room || !lookup.wanted(event)) return;
+    if (!validateEvent(event) || !verifyEvent(event)) return;
+    lookup.heard.set(event.id, event);
   }
 
-  /** The relay has said all it will (end of stored events, a refusal), or the wait is over: hand over what was heard. */
-  #lookupDone(subId: string): void {
+  /** The relay has said all it will (`ended`: end of stored events), refused, or the wait is over: hand over what was heard. */
+  #lookupDone(subId: string, ended = false): void {
     const lookup = this.#lookups.get(subId);
     if (lookup === undefined) return;
     this.#lookups.delete(subId);
@@ -844,7 +896,7 @@ export class BuzzChannelRelay {
         /* the connection is going away; the question went with it */
       }
     }
-    lookup.settle(lookup.heard);
+    lookup.settle({ heard: [...lookup.heard.values()], ended: ended && lookup.generation === this.#generation });
   }
 
   async #ok(frame: readonly unknown[], generation: number): Promise<void> {
@@ -1128,16 +1180,15 @@ export class BuzzChannelRelay {
   }
 
   /**
-   * How many replies this channel knows in the thread `root` in `room`: every event it delivered or posted there but the root,
-   * and its own replies there still waiting for the relay's verdict, so two at once cannot both take the last place. A thread's
-   * entries share one retention (`#touchThread`), so while its parent can be answered they are all still here. Read from this
-   * record rather than asked of the relay, so a reply never waits on a relay round trip to be counted.
+   * The replies this channel knows in the thread `root` in `room`, by event id: every event it delivered or posted there but
+   * the root, and its own replies there still waiting for the relay's verdict, so two at once cannot both take the last place.
+   * By id, because the relay can show a reply back before it acknowledges it, and that reply is then both remembered and pending.
    */
-  #repliesIn(root: string, room: string): number {
-    let count = 0;
-    for (const [id, entry] of this.#events) if (id !== root && entry.root === root && entry.room === room) count += 1;
-    for (const { thread } of this.#pending.values()) if (thread?.root === root && thread.room === room) count += 1;
-    return count;
+  #repliesIn(root: string, room: string): Set<string> {
+    const ids = new Set<string>();
+    for (const [id, entry] of this.#events) if (id !== root && entry.root === root && entry.room === room) ids.add(id);
+    for (const [id, { thread }] of this.#pending) if (thread?.root === root && thread.room === room) ids.add(id);
+    return ids;
   }
 
   /**
@@ -1206,12 +1257,14 @@ interface ThreadKey {
   readonly room: string;
 }
 
-interface ParentLookup {
+interface RelayLookup {
   readonly generation: number;
-  readonly eventId: string;
   readonly room: string;
-  heard: RelayEvent | null;
-  readonly settle: (event: RelayEvent | null) => void;
+  readonly wanted: (event: RelayEvent) => boolean;
+  /** How many events answer the question: past this many, what the relay shows is not checked or kept. */
+  readonly enough: number;
+  readonly heard: Map<string, RelayEvent>;
+  readonly settle: (answer: { readonly heard: readonly RelayEvent[]; readonly ended: boolean }) => void;
   readonly timer: unknown;
 }
 

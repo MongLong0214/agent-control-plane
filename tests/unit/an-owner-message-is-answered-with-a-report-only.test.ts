@@ -43,7 +43,15 @@ const channel = async (saved?: ChannelState) => {
     onReceipt: (r) => void receipts.push(r),
     openSocket: (_url, h) => {
       handlers = h;
-      return { send: (f) => void sent.push(JSON.parse(f) as unknown[]), close: () => undefined };
+      return {
+        send: (f) => {
+          const frame = JSON.parse(f) as unknown[];
+          sent.push(frame);
+          // A reply counts its thread's replies before it is signed; this relay holds none beyond what the test delivers.
+          if (frame[0] === "REQ" && Array.isArray((frame[2] as { "#e"?: unknown })["#e"])) h.onFrame(JSON.stringify(["EOSE", frame[1]]));
+        },
+        close: () => undefined,
+      };
     },
     scheduler: stillClock,
     ...(saved ? { store: { load: () => saved, save: () => undefined } } : {}),
@@ -59,8 +67,11 @@ const channel = async (saved?: ChannelState) => {
   const published = () => sent.filter((f) => f[0] === "EVENT") as [string, { id: string; tags: string[][] }][];
   /** Replies and lets the relay accept whatever was signed. */
   const answer = async (eventId: string, kind: ReplyKind) => {
+    const before = published().length;
     const pending = relay.reply({ room: ROOM, eventId, kind, text: "body" });
-    const signed = published().at(-1);
+    await relay.settled();
+    await new Promise((resolve) => setImmediate(resolve));
+    const signed = published().length > before ? published().at(-1) : undefined;
     if (signed !== undefined) await push(["OK", signed[1].id, true, ""]);
     return pending;
   };
