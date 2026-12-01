@@ -679,7 +679,8 @@ describe("#1189: the remaining non-security owner routes are explicit failures t
         episode: expect.stringMatching(/^REPOSITORY_UNREADABLE\|repository:/),
       });
       expect(stall["routing"]).toMatchObject({ messageId: notice!.message_id });
-      expect(sent).toEqual([[notice!.message_id]]);
+      // A serving daemon's notice goes out through its own CEO route; the start's stall route is not opened again (R6).
+      expect(sent).toEqual([]);
       const findings = notice!.payload["findings"] as Array<Record<string, unknown>>;
       expect(findings).toContainEqual(expect.objectContaining({
         code: "REPOSITORY_UNREADABLE", scope: `repository:${identity}`, cause: "PERMANENT", repairOwner: "CEO", basis: "OWNER_GATED",
@@ -934,13 +935,13 @@ describe("#1189 D1: a stall on transient findings only", () => {
         episode: expect.stringMatching(/^TRANSIENT\|/),
       });
       expect(told["routing"]).toMatchObject({ messageId: notice!.message_id });
-      expect(sent).toEqual([[notice!.message_id]]);
+      expect(sent).toEqual([]);
 
       // Later checks that still find it add nothing: one notice per episode.
       await operatorDoctorRun(daemon);
       await operatorDoctorRun(daemon);
       expect(stallNotices(h)).toHaveLength(1);
-      expect(sent).toHaveLength(1);
+      expect(sent).toEqual([]);
     } finally {
       await daemon.stop();
       h.cp.close();
@@ -1435,6 +1436,98 @@ describe("#1189 D1: the stall notice's route while no daemon serves", () => {
       f.h.cp.close();
     }
   });
+
+  /**
+   * A daemon on the adopted fixture, started with the start's stall route and then given its full CEO route as agentcpd
+   * gives it once the start returns, both over `factory`; the Gateway process the fixture names is taken as alive.
+   */
+  const servingWithFullRoute = async (
+    f: ReturnType<typeof adoptedFixture>,
+    stateDir: string,
+    factory: ReturnType<typeof accepting>,
+  ): Promise<Daemon> => {
+    const daemon = new Daemon(f.h.cp, { stateDir });
+    const ports = { ...pinned(() => daemon.lock.held()), noticeSenderFactory: factory };
+    expect((await daemon.start({ stallNotice: startStallNoticeRoute(f.h.cp, { environment: LANE, hermesConfiguration: HERMES, ports }) })).allowed)
+      .toBe(true);
+    expect(startConfiguredCeoNotificationRoute(f.h.cp, { environment: LANE, hermesConfiguration: HERMES, ports })).toEqual({ started: true });
+    await daemon.startupChecksSettled();
+    return daemon;
+  };
+  const gatewayAlive = () => {
+    const realKill = process.kill.bind(process);
+    return vi.spyOn(process, "kill").mockImplementation((pid, sig) => (pid === GATEWAY && sig === 0 ? true : realKill(pid, sig)));
+  };
+  const doctorRun = async (daemon: Daemon): Promise<void> => {
+    expect((await daemon.handleOperatorRequest(
+      { requestId: `req-doctor-${Math.random()}`, method: OPERATOR_METHOD.DOCTOR_RUN, params: { scope: "system" } },
+      { channel: "cli", peerId: "cli:fixture-operator", actor: "fixture-operator", incarnation: "incarnation-1" },
+    )).allowed).toBe(true);
+    await daemon.heldWorkSettled();
+  };
+
+  it("R6: a checkout failure a serving daemon finds leaves its full CEO route in place, so an unrelated notification is still delivered", async () => {
+    const sent: string[] = [];
+    const f = adoptedFixture();
+    const kill = gatewayAlive();
+    let daemon: Daemon | null = null;
+    try {
+      const cp = f.h.cp;
+      cp.credentials.install({ token: "test-token", creatorIdentity: "acme-bot" });
+      await registerFixtureProject(f.h);
+      daemon = await servingWithFullRoute(f, tempDir("acp-r6-"), accepting(sent));
+      // The checkout fails while the daemon serves, and a check finds it.
+      rmSync(f.h.repoPath, { recursive: true, force: true });
+      await doctorRun(daemon);
+      const unrelated = enqueueForCeo(cp, "an-unrelated-notification");
+      await cp.outbox.deliverCeoNotifications();
+      expect(cp.outbox.get(unrelated)?.status).toBe("ACKED");
+    } finally {
+      await daemon?.stop();
+      kill.mockRestore();
+      f.h.cp.close();
+    }
+  });
+
+  it("R7: a serving failure's notice still owed when the checkout is restored and the daemon restarts is withdrawn, not sent once delivery comes back", async () => {
+    const sent: string[] = [];
+    let up = false;
+    const gateway: ReturnType<typeof accepting> = () => async (body: DaemonNoticeBody): Promise<DaemonNoticeSendOutcome> =>
+      up ? accepting(sent)()(body) : { kind: "NOT_SENT", reason: "the Gateway is down" };
+    const f = adoptedFixture();
+    const kill = gatewayAlive();
+    let daemon: Daemon | null = null;
+    try {
+      const cp = f.h.cp;
+      cp.credentials.install({ token: "test-token", creatorIdentity: "acme-bot" });
+      await registerFixtureProject(f.h);
+      const gone = `${f.h.repoPath}.gone`;
+      const stateDir = tempDir("acp-r7-");
+      // The checkout is gone at a start while the CEO's Gateway is down: the failure's notice stays owed.
+      renameSync(f.h.repoPath, gone);
+      daemon = await servingWithFullRoute(f, stateDir, gateway);
+      const owed = stallNotices(f.h).filter((notice) =>
+        (notice.payload["findings"] as Array<{ code: string }>).some((finding) => finding.code === "REPOSITORY_UNREADABLE"));
+      expect(owed).toHaveLength(1);
+      const stale = owed[0]!.message_id;
+      expect(cp.outbox.get(stale)?.status).toBe("PENDING");
+      await daemon.stop();
+
+      // Repaired, and the daemon restarts fine; then delivery comes back.
+      renameSync(gone, f.h.repoPath);
+      f.h.clock.advance(10 * 60_000);
+      daemon = await servingWithFullRoute(f, stateDir, gateway);
+      up = true;
+      f.h.clock.advance(10 * 60_000);
+      await cp.outbox.deliverCeoNotifications();
+      expect(cp.outbox.get(stale)?.status).toBe("REJECTED");
+      expect(sent).toEqual([]);
+    } finally {
+      await daemon?.stop();
+      kill.mockRestore();
+      f.h.cp.close();
+    }
+  });
 });
 
 describe("#1189 D1, CEO ruling 4: the refused start's notice", () => {
@@ -1666,6 +1759,38 @@ describe("#1562 re-review R4: a serving daemon's failure is told once per episod
       }
       expect(unreadable(h)).toHaveLength(1);
     } finally {
+      h.cp.close();
+    }
+  });
+
+  it("R8: a check that did not reach a failing checkout is no recovery: the same failure found again is not told twice", async () => {
+    const h = makeHarness();
+    const daemon = new Daemon(h.cp, { stateDir: tempDir("acp-1562-r8-") });
+    try {
+      bindCeo(h);
+      h.cp.credentials.install({ token: "test-token", creatorIdentity: "acme-bot" });
+      const { identity } = await registerFixtureProject(h);
+      rmSync(h.repoPath, { recursive: true, force: true });
+      expect((await daemon.start()).allowed).toBe(true);
+      await daemon.startupChecksSettled();
+      expect(unreadable(h)).toHaveLength(1);
+
+      // The next sweep runs out of its budget before the checkout: REPOSITORY_PROBE_NOT_REACHED in place of its probe.
+      let missed = true;
+      const doctor = h.cp.doctor as unknown as { checkRepositories(): Promise<Finding[]> };
+      const probe = doctor.checkRepositories.bind(doctor);
+      vi.spyOn(doctor, "checkRepositories").mockImplementation(async () => (missed
+        ? [{
+          code: "REPOSITORY_PROBE_NOT_REACHED", severity: "WARN", scope: `repository:${identity}`, blocking: false,
+          confidence: "HIGH", observedEvidence: {}, recommendedAction: "the sweep ran out of its budget before this checkout",
+        }]
+        : probe()));
+      await operatorDoctorRun(daemon);
+      missed = false;
+      await operatorDoctorRun(daemon);
+      expect(unreadable(h)).toHaveLength(1);
+    } finally {
+      await daemon.stop();
       h.cp.close();
     }
   });

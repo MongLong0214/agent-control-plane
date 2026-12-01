@@ -74,6 +74,7 @@ import {
 } from "./start-stall.ts";
 import type { Db } from "../db/database.ts";
 import { fullIntegrityCheck } from "../db/full-integrity-check.ts";
+import { EVERY_REPOSITORY_REACHED, FAILURE_CLEARED_REPORT, PROBING_DOCTOR_REPORT } from "../doctor/probing-reports.ts";
 import { workHoldEvidence, workHoldReason } from "../core/work-readiness.ts";
 import { routeUnreleasedWorkerOrphans } from "../run/worker-orphan-routing.ts";
 import {
@@ -357,10 +358,12 @@ export interface ReconcileReport {
   bootstrapParked?: boolean;
 }
 
-/** A serving start: its report and notice route, for the stalls its later checks record and tell. */
+/** What a serving daemon's failed full integrity_check is told as (`DATABASE_INTEGRITY_FAILED`, start-stall.ts). */
+const DATABASE_INTEGRITY_FINDING: BlockingFinding = { code: "DATABASE_INTEGRITY_FAILED", severity: "CRITICAL", scope: "database" };
+
+/** A serving start: its report, for the stalls its later checks record and tell. */
 interface ServingStart {
   report: ReconcileReport;
-  stallNotice: DaemonStartOptions["stallNotice"];
 }
 
 /** The work a start resumes once its deferred checks release it (`Daemon.startupChecksSettled`). */
@@ -386,17 +389,12 @@ const repositoryHoldsOf = (findings: readonly Finding[]): { failed: Map<string, 
   return { failed, unprobed };
 };
 
-/** The records of the system doctors that probed the repositories: a start's own doctor (HOST_PROBES_DEFERRED) did not. */
-const PROBING_DOCTOR_REPORT = `kind = 'DOCTOR_REPORT' AND json_valid(evidence_json)
-  AND json_extract(evidence_json, '$.scope') = 'system'
-  AND NOT EXISTS (SELECT 1 FROM json_each(evidence_json, '$.findings') AS h
-                   WHERE json_extract(h.value, '$.code') = 'HOST_PROBES_DEFERRED')`;
-
 /**
  * The episode of one failure a serving daemon tells (`describeServingStall`): the failure itself and when it began, read
  * from records that outlast a start, so it is told once however often the daemon restarts while it lasts, and again if
- * it clears and comes back. A doctor finding began after the last probing doctor that did not find it blocking (0 when
- * none did); DATABASE_INTEGRITY_FAILED, which no doctor finds, after the last full integrity check that passed.
+ * it clears and comes back. A doctor finding began after the last probing doctor that reached it and did not find it
+ * blocking (`FAILURE_CLEARED_REPORT`: a repository the sweep did not reach never counts), 0 when none did;
+ * DATABASE_INTEGRITY_FAILED, which no doctor finds, after the last full integrity check that passed.
  */
 const servingEpisodeOf = (db: Db, finding: { code: string; scope: string }): string => {
   const since = finding.code === "DATABASE_INTEGRITY_FAILED"
@@ -404,18 +402,15 @@ const servingEpisodeOf = (db: Db, finding: { code: string; scope: string }): str
       `SELECT MAX(event_id) AS id FROM audit_events WHERE kind = 'DATABASE_INTEGRITY_VERIFIED'`,
     )?.id ?? 0
     : db.get<{ id: number | null }>(
-      `SELECT MAX(event_id) AS id FROM audit_events WHERE ${PROBING_DOCTOR_REPORT}
-          AND NOT EXISTS (SELECT 1 FROM json_each(evidence_json, '$.findings') AS f
-                           WHERE json_extract(f.value, '$.code') = ? AND json_extract(f.value, '$.scope') = ?
-                             AND json_extract(f.value, '$.blocking') = 1)`,
-      [finding.code, finding.scope],
+      `SELECT MAX(event_id) AS id FROM audit_events WHERE ${FAILURE_CLEARED_REPORT}`,
+      [finding.code, finding.scope, finding.scope],
     )?.id ?? 0;
   return `${finding.code}|${finding.scope}|${since}`;
 };
 
 /**
- * The episode of a serving daemon's TRANSIENT crash loop: when the last probing doctor that did not find a TRANSIENT-only
- * blocking set ran (0 when none did), so one that lasts across restarts is told once.
+ * The episode of a serving daemon's TRANSIENT crash loop: when the last probing doctor that reached every repository and
+ * did not find a TRANSIENT-only blocking set ran (0 when none did), so one that lasts across restarts is told once.
  */
 const transientEpisodeOf = (db: Db): string => {
   const transientCode = [
@@ -423,7 +418,7 @@ const transientEpisodeOf = (db: Db): string => {
     ...TRANSIENT_START_FINDING_PREFIXES.map(() => `json_extract(f.value, '$.code') LIKE ?`),
   ].join(" OR ");
   const since = db.get<{ id: number | null }>(
-    `SELECT MAX(event_id) AS id FROM audit_events WHERE ${PROBING_DOCTOR_REPORT}
+    `SELECT MAX(event_id) AS id FROM audit_events WHERE ${PROBING_DOCTOR_REPORT} AND ${EVERY_REPOSITORY_REACHED}
         AND NOT (EXISTS (SELECT 1 FROM json_each(evidence_json, '$.findings') AS f WHERE json_extract(f.value, '$.blocking') = 1)
                  AND NOT EXISTS (SELECT 1 FROM json_each(evidence_json, '$.findings') AS f
                                   WHERE json_extract(f.value, '$.blocking') = 1 AND NOT (${transientCode})))`,
@@ -809,6 +804,8 @@ export class Daemon {
   #serving: ServingStart | null = null;
   /** When the work a start held was first all released: its deferred checks and the database's full check passed. */
   #workReadyAt: string | null = null;
+  /** The full integrity_check this start deferred failed: a stall of the serving daemon until one passes. */
+  #integrityFailed = false;
   // A counter, not a one-shot waiter: an observation can land while the park is inside its
   // re-check, and a signal delivered to nobody must not be discarded. The park compares the
   // counter against what it last consumed, so it only sleeps when nothing is outstanding.
@@ -1664,7 +1661,7 @@ export class Daemon {
       // The runs this start used to dispatch itself: the ones queued as it opens its doors. A run created after that
       // is its creator's to dispatch, and joins them only if a hold refuses its dispatch.
       for (const run of this.cp.runs.list({ state: RunState.QUEUED })) this.cp.workReadiness.deferRun(run.runId);
-      this.#serving = { report, stallNotice: options.stallNotice };
+      this.#serving = { report };
       this.#workReadyAt = null;
       this.#startupWork = { resumedRuns: [], resumedFinalizations: [] };
       // Issue #246 C1-R1 — before queued runs are resumed: a canonical CTO a pre-fix handoff or
@@ -1877,12 +1874,10 @@ export class Daemon {
     this.#heldWork = this.#heldWork.then(async () => {
       // A pass for a start this daemon has since stopped (or restarted) does nothing.
       if (this.#serving !== serving) return;
-      if (blocking.length > 0) {
-        await this.recordServingStall(
-          serving,
-          { ...serving.report, doctorStatus: report.status, blockingFindings: blocking },
-          crashLoopEpisode,
-        );
+      // A failed full integrity check stays part of the stall until a check of the database passes.
+      const stalled = this.#integrityFailed && !this.cp.db.integrityVerified ? [...blocking, DATABASE_INTEGRITY_FINDING] : blocking;
+      if (stalled.length > 0) {
+        this.recordServingStall({ ...serving.report, doctorStatus: report.status, blockingFindings: stalled }, crashLoopEpisode);
       } else {
         this.#startStall = null;
       }
@@ -1910,44 +1905,17 @@ export class Daemon {
   }
 
   /**
-   * Records a serving daemon's stall in health.json (`describeServingStall`) and sends, at once and over the start's
-   * notice route, the notices it wrote: a failure told before in its episode writes none. A send that fails or answers
-   * late leaves its notice owed in the outbox, where the daemon's own delivery takes it.
+   * Records a serving daemon's stall in health.json (`describeServingStall`). The notices it writes (a failure told before
+   * in its episode writes none) go out through the CEO notification route the serving daemon already has, which their
+   * enqueue asks to deliver. The start's stall route is never opened here: it would replace that full route with one
+   * restricted to these notices, and nothing would put the full one back.
    */
-  private async recordServingStall(
-    serving: ServingStart,
-    report: ReconcileReport,
-    crashLoopEpisode: string | null,
-  ): Promise<void> {
-    let route: StartStallNoticeRouteState = { started: false, reason: "no notice route" };
-    if (serving.stallNotice) {
-      try {
-        route = serving.stallNotice.open?.() ?? { started: true };
-      } catch (error) {
-        route = { started: false, reason: safeErrorMessage(error) };
-      }
-    }
-    const { created, ...stall } = describeServingStall(this.cp, report.blockingFindings, {
+  private recordServingStall(report: ReconcileReport, crashLoopEpisode: string | null): void {
+    this.#startStall = describeServingStall(this.cp, report.blockingFindings, {
       episodeOf: (finding) => servingEpisodeOf(this.cp.db, finding),
       crashLoopEpisode,
     });
-    this.#startStall = stall;
     this.writeHealth(report);
-    if (!serving.stallNotice || !route.started || created.length === 0) return;
-    let timer: NodeJS.Timeout | undefined;
-    try {
-      await Promise.race([
-        serving.stallNotice.deliver(created),
-        new Promise<void>((resolve) => {
-          timer = setTimeout(resolve, START_STALL_NOTICE_BUDGET_MS);
-          timer.unref?.();
-        }),
-      ]);
-    } catch {
-      // The notice stays owed in the outbox; its delivery records say why.
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
   }
 
   /**
@@ -1990,6 +1958,7 @@ export class Daemon {
     const verdict = await fullIntegrityCheck(this.cp.db.file);
     // Answered for a start this daemon has since stopped: the database it checked may be closed already.
     if (this.#serving !== serving || serving === null) return;
+    this.#integrityFailed = !verdict.ok;
     if (verdict.ok) {
       this.cp.db.markIntegrityVerified();
       // The mark a later integrity failure's episode is counted from (`servingEpisodeOf`).
@@ -2003,15 +1972,7 @@ export class Daemon {
       evidence: { pragma: "integrity_check", result: verdict.result.slice(0, 160) },
     });
     await this.runPeriodic("database_integrity_stall", async () => {
-      await this.recordServingStall(
-        serving,
-        {
-          ...serving.report,
-          doctorStatus: "ERROR",
-          blockingFindings: [{ code: "DATABASE_INTEGRITY_FAILED", severity: "CRITICAL", scope: "database" }],
-        },
-        null,
-      );
+      this.recordServingStall({ ...serving.report, doctorStatus: "ERROR", blockingFindings: [DATABASE_INTEGRITY_FINDING] }, null);
     });
   }
 

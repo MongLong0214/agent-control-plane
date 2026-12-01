@@ -101,7 +101,8 @@ describe("a daemon start opens its doors before its host and git probes", () => 
         acpActionPath: "RUNNING",
         findings: [{ code: "REPOSITORY_UNREADABLE", cause: "PERMANENT" }],
       });
-      expect(delivered).toEqual([[notices[0]!.message_id]]);
+      // Written for the serving daemon's own CEO route to deliver: the start's stall route is not opened while it serves.
+      expect(delivered).toEqual([]);
       expect(daemon.lock.held()).toBe(true);
     } finally {
       await daemon.stop();

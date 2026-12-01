@@ -1,5 +1,6 @@
 import {
-  CEO_NOTIFICATION_WITHDRAWN, DAEMON_START_SUBJECT, IncidentClass, type NoticePorts, correlationOf, deliverIncident,
+  CEO_NOTIFICATION_WITHDRAWN, DAEMON_START_SUBJECT, IncidentClass, type NoticePorts, SERVING_STALL_SUBJECT, correlationOf,
+  deliverIncident,
 } from "../ceo/ceo-incident-notices.ts";
 import { digestOf } from "../core/digest.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
@@ -190,12 +191,13 @@ export const START_STALL_SUBJECT = DAEMON_START_SUBJECT;
 export const START_STALL_SOURCE = "DAEMON_START_STALL";
 
 /**
- * The subject of a serving daemon's failures (`describeServingStall`): not resolved by a start, as a refused start's is,
- * because a start does not clear a checkout that is gone. Each failure is its own incident, its episode the failure and
- * when it began (`Daemon`'s `servingEpisodeOf`), so a failure that lasts across restarts is told once, and one that
- * clears and comes back is told again.
+ * A serving daemon's failures (`describeServingStall`) are told under `SERVING_STALL_SUBJECT`: not resolved by a start,
+ * as a refused start's are, because a start does not clear a checkout that is gone, but by a later check that reached it
+ * and did not find it. Each failure is its own incident, its episode the failure and when it began (`Daemon`'s
+ * `servingEpisodeOf`), so a failure that lasts across restarts is told once, and one that clears and comes back is told
+ * again.
  */
-export const SERVING_STALL_SUBJECT = "daemon-serving";
+export { SERVING_STALL_SUBJECT };
 /** The source a serving daemon's failure notice names, for its reader. */
 export const SERVING_STALL_SOURCE = "DAEMON_SERVING_STALL";
 
@@ -400,13 +402,12 @@ export const describeStartStall = (
  * the CEO (`SERVING_STALL_SUBJECT`): each PERMANENT finding as its own incident, in the episode `episodeOf` names for
  * it, and a TRANSIENT-only set as one crash-loop incident once it has persisted (`crashLoopEpisode`). An incident told
  * before in the same episode writes no second notice (`deliverIncident`), however many checks or starts find it again.
- * `created` names the notices this call wrote, for the caller to send at once.
  */
 export const describeServingStall = (
   ports: NoticePorts,
   blockingFindings: readonly BlockingFinding[],
   serving: { episodeOf: (finding: ClassifiedStartFinding) => string; crashLoopEpisode: string | null },
-): StartStall & { created: string[] } => {
+): StartStall => {
   const findings = blockingFindings
     .map((finding) => classifyStartFinding(finding, "SERVING"))
     .sort((a, b) => (a.code === b.code ? a.scope.localeCompare(b.scope) : a.code.localeCompare(b.code)));
@@ -441,11 +442,8 @@ export const describeServingStall = (
       whyItMatters: "ACP serves and acts elsewhere; the work on what the findings name waits, and the findings name who can clear them",
     },
   })));
-  const created = routings.flatMap((routing) => (routing.status === "ROUTED" ? [routing.messageId] : []));
   const routing: StartStallRouting = routings.find((candidate) => candidate.status === "ROUTED") ??
     routings[0] ?? { status: "NOT_ROUTED_TRANSIENT" };
   const stallId = digestOf({ serving: told.map((incident) => incident.episode) });
-  return {
-    phase: "SERVING", cause, crashLoop, stallId, findings, blockedRunCount: runs.length, blockedRuns, routing, created,
-  };
+  return { phase: "SERVING", cause, crashLoop, stallId, findings, blockedRunCount: runs.length, blockedRuns, routing };
 };

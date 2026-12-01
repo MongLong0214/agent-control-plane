@@ -6,7 +6,7 @@ import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { NotificationKind } from "../../src/ceo/production-gate.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
-import { Daemon } from "../../src/daemon/daemon.ts";
+import { Daemon, OPERATOR_METHOD } from "../../src/daemon/daemon.ts";
 import { AuditLog } from "../../src/db/audit.ts";
 import { Db } from "../../src/db/database.ts";
 import { type IntegrityVerdict, fullIntegrityCheck } from "../../src/db/full-integrity-check.ts";
@@ -149,6 +149,31 @@ describe("a daemon whose start opened its database with quick_check", () => {
       expect(work).toMatchObject({ integrityVerified: true, checksPending: false, readyAt: expect.any(String) });
     } finally {
       answer({ ok: true });
+      await daemon.stop();
+      h.cp.close();
+    }
+  });
+
+  it("R9: a failed full integrity check stays the serving daemon's stall in health.json after a later healthy check", async () => {
+    verdicts.next = async () => ({ ok: false, result: "row 3 missing from index outbox_idempotency" });
+    const { h } = await reopenedWithQuickCheck();
+    const stateDir = tempDir("acp-integrity-r9-");
+    const daemon = new Daemon(h.cp, { stateDir });
+    const stallOf = () => (JSON.parse(readFileSync(join(stateDir, "health.json"), "utf8")) as { startStall: unknown }).startStall;
+    try {
+      expect((await daemon.start()).allowed).toBe(true);
+      await daemon.startupChecksSettled();
+      expect(stallOf()).toMatchObject({ findings: [expect.objectContaining({ code: "DATABASE_INTEGRITY_FAILED" })] });
+
+      // A doctor run that finds nothing blocking does not clear it: the database is still unverified.
+      expect((await daemon.handleOperatorRequest(
+        { requestId: "req-r9-doctor", method: OPERATOR_METHOD.DOCTOR_RUN, params: { scope: "system" } },
+        { channel: "cli", peerId: "cli:fixture-operator", actor: "fixture-operator", incarnation: "incarnation-1" },
+      )).allowed).toBe(true);
+      await daemon.heldWorkSettled();
+      expect(h.cp.db.integrityVerified).toBe(false);
+      expect(stallOf()).toMatchObject({ findings: expect.arrayContaining([expect.objectContaining({ code: "DATABASE_INTEGRITY_FAILED" })]) });
+    } finally {
       await daemon.stop();
       h.cp.close();
     }
