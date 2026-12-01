@@ -276,6 +276,22 @@ describe("a held event is kept until the session has it, and never delivered twi
     expect(two.notifications.map((n) => n.content)).toEqual(["from the backlog"]);
   });
 
+  it("saves that a held message from the queue was released, so a restart before any relay event does not release it again", async () => {
+    const core = makeCore();
+    bindCeo(core, ceoPub);
+    lose(core);
+    const m = memory();
+    const event = mention(ceoKey, "held from the queue, then released", 1_999_990);
+    const one = await run(core, m.store, () => [{ eventId: event.id, event }]);
+    bindCeo(core, ceoPub);
+    await one.poll();
+    expect(one.notifications.map((n) => n.content)).toEqual([event.content]);
+    one.relay.close();
+    const two = await run(core, m.store);
+    await two.poll();
+    expect(two.notifications).toEqual([]);
+  });
+
   it("keeps a held event when the first notification write fails, and delivers it on the next poll", async () => {
     const core = makeCore();
     bindCeo(core, ceoPub);

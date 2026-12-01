@@ -1057,6 +1057,21 @@ describe("a message the daemon queues after the channel started", () => {
     expect(emitted(h.receipts)).toEqual([event.id]);
   });
 
+  it("is remembered across a restart once delivered, before any relay event moved the cursor, so the relay's replay is not shown again", async () => {
+    let saved: ChannelState | null = null;
+    const store: ChannelStateStore = { load: () => saved, save: (state) => void (saved = state) };
+    const event = queued("delivered from the queue on a fresh channel", 1_950);
+    const one = harness({ store, backlog: () => [{ eventId: event.id, event }] });
+    await one.connect();
+    expect(one.notifications.map((n) => n.content)).toEqual([event.content]);
+    one.relay.close();
+    // The daemon has settled it, so the restarted channel's queue is empty; the relay still replays it.
+    const two = harness({ store });
+    const connection = await two.connect();
+    await two.deliver(connection, event);
+    expect(two.notifications).toEqual([]);
+  });
+
   it("is tried again on the next poll when the session did not take it", async () => {
     const event = queued("needs a second try", 1_100);
     const rows: { eventId: string; event: typeof event }[] = [];
