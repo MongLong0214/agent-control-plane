@@ -201,6 +201,9 @@ export class BootstrapActivation {
     if (!run) return deny(ReasonCode.NOT_FOUND, "unknown run", { runId });
     const pinned = this.#adoptions.pinHolds(run, adoption);
     if (!pinned.allowed) return pinned as Decision<AdoptedCanonicalCto>;
+    // The PLAN promised the original CTO kept: a proven takeover carries the pin above but stops this run.
+    const unmoved = this.#adoptions.unmoved(run);
+    if (!unmoved.allowed) return unmoved as Decision<AdoptedCanonicalCto>;
     const validated = this.#adoptions.validate(adoption, options);
     if (!validated.allowed) return validated;
     const target = this.#adoptions.targetHolds(adoption, {

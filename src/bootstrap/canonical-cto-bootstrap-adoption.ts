@@ -346,6 +346,87 @@ export const adoptedOwnerPinHolds = (
   return allow(ReasonCode.OK, active);
 };
 
+/**
+ * An adopting bootstrap's PLAN promises the original CTO kept, so its application writes and activates
+ * only while what RUN_CREATED adopted is unchanged: the run's owner pin and the role's ACTIVE binding are
+ * the recorded session and generation, on the incarnation and in the Buzz room that session held then,
+ * and the project's effective entitlement is the recorded conversation and Buzz actor. A proven takeover
+ * (`carriedByTakeovers`) satisfies `adoptedOwnerPinHolds` but not this: it stops the run.
+ *
+ * RUN_CREATED records no incarnation or room, so both come from records that existed at RUN_CREATED,
+ * never from the current binding: the assignment it adopted, created no later than RUN_CREATED (its
+ * session_incarnation is immutable), and the session's Buzz address as of RUN_CREATED, fixed by the
+ * SESSION_BUZZ_ADDRESS_CHANGED trail every address change writes (the row's own value when there is no
+ * change, for a row created no later than RUN_CREATED). Without such a record the action refuses
+ * ADOPTION_PIN_FIELD_UNRECORDED. Process-free.
+ */
+export const adoptionUnmoved = (
+  deps: { db: Pick<Db, "get" | "all">; bindings: Pick<BindingRegistry, "active"> },
+  run: OwnerPin,
+): Decision<void> => {
+  const { db } = deps;
+  const unrecorded = (field: string): Decision<void> =>
+    refuse(ReasonCode.RUN_OWNER_NOT_PINNED, "ADOPTION_PIN_FIELD_UNRECORDED", `no record from the run's creation fixes the adopted CTO's ${field}`, {
+      runId: run.runId,
+      field,
+    });
+  // A refusal names the field, never a pin value (session, incarnation, room, entitlement or actor).
+  const moved = (field: string): Decision<void> =>
+    refuse(ReasonCode.RUN_OWNER_NOT_PINNED, "ADOPTION_PIN_MOVED", `the adopted CTO's ${field} is not the one the run was created with`, {
+      runId: run.runId,
+      field,
+    });
+  const created = db.get<{ event_id: number; at: string }>(
+    `SELECT event_id, at FROM audit_events WHERE run_id = ? AND kind = 'RUN_CREATED' ORDER BY event_id LIMIT 1`,
+    [run.runId],
+  );
+  const record = recordedBootstrapAdoption(db, run.runId);
+  if (!created || !record) return unrecorded("adoptCanonicalCto");
+
+  const roleKey = roleKeyFor(Role.PRIMARY_CTO, { projectId: record.projectId });
+  if (run.ownerRoleKey !== roleKey) return moved("roleKey");
+  const active = deps.bindings.active(roleKey);
+  if (!active || active.status !== "ACTIVE") return moved("sessionId");
+  if ([run.ownerSessionId, active.boundSessionId, active.sessionId].some((live) => live !== record.sessionId)) return moved("sessionId");
+  if ([run.ownerBindingGeneration, active.bindingGeneration].some((live) => live !== record.bindingGeneration)) return moved("bindingGeneration");
+
+  const assigned = db.all<{ session_incarnation: string }>(
+    `SELECT session_incarnation FROM assignments
+      WHERE role_key = ? AND binding_generation = ? AND session_id = ? AND created_at <= ?`,
+    [roleKey, record.bindingGeneration, record.sessionId, created.at],
+  );
+  if (assigned.length !== 1) return unrecorded("sessionIncarnation");
+  const incarnation = assigned[0]!.session_incarnation;
+  if ([run.ownerSessionIncarnation, active.boundSessionIncarnation, active.sessionIncarnation].some((live) => live !== incarnation)) {
+    return moved("sessionIncarnation");
+  }
+
+  const entry = new CanonicalSessionRegistry(db as Db).effective().find((candidate) => candidate.projectId === record.projectId);
+  if (entry?.sessionUuid !== record.entitlementSessionUuid) return moved("entitlementSessionUuid");
+  if (entry.buzzActorId !== record.buzzActorId) return moved("buzzActorId");
+
+  const session = db.get<{ buzz_address: string | null; created_at: string }>(
+    `SELECT buzz_address, created_at FROM sessions WHERE session_id = ?`,
+    [record.sessionId],
+  );
+  const lastBefore = db.get<{ address: string | null }>(
+    `SELECT json_extract(evidence_json, '$.to') AS address FROM audit_events
+      WHERE kind = 'SESSION_BUZZ_ADDRESS_CHANGED' AND session_id = ? AND event_id < ? ORDER BY event_id DESC LIMIT 1`,
+    [record.sessionId, created.event_id],
+  );
+  const firstAfter = db.get<{ address: string | null }>(
+    `SELECT json_extract(evidence_json, '$.from') AS address FROM audit_events
+      WHERE kind = 'SESSION_BUZZ_ADDRESS_CHANGED' AND session_id = ? AND event_id > ? ORDER BY event_id LIMIT 1`,
+    [record.sessionId, created.event_id],
+  );
+  const room = lastBefore ? lastBefore.address
+    : firstAfter ? firstAfter.address
+      : session && session.created_at <= created.at ? session.buzz_address : null;
+  if (!room) return unrecorded("buzzRoom");
+  if (session?.buzz_address !== room) return moved("buzzRoom");
+  return allow(ReasonCode.OK, undefined);
+};
+
 export interface CanonicalCtoBootstrapAdoptionDeps {
   db: Pick<Db, "get" | "all">;
   bindings: Pick<BindingRegistry, "active" | "activePrimaryCtos">;
@@ -551,6 +632,11 @@ export class CanonicalCtoBootstrapAdoptions {
   /** `adoptedOwnerPinHolds`, on this validator's database and bindings. */
   pinHolds(run: RunRow, adoption: CanonicalCtoBootstrapAdoption): Decision<RoleBinding> {
     return adoptedOwnerPinHolds(this.deps, run, adoption);
+  }
+
+  /** `adoptionUnmoved`, on this validator's database and bindings. */
+  unmoved(run: RunRow): Decision<void> {
+    return adoptionUnmoved(this.deps, run);
   }
 
   /**

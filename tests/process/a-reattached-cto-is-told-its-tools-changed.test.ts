@@ -42,6 +42,10 @@ import {
  * a restart onto a build with other tools leaves it holding the old list. The daemon tells it
  * `notifications/tools/list_changed`: every connection at `initialized`, whatever ids it uses, and
  * a connection the reattach door admitted again after each wake registration is answered.
+ * This tree's relay passes those on for a fresh connection; on a reattach it holds them back, asks the
+ * restarted daemon for its list, and tells the client only when that list differs from the one the
+ * client holds (relay-keeps-its-client-across-a-deploy.test.ts). A restart onto the same tools tells
+ * the client nothing.
  *
  * The client here records every notification and sends `tools/list` the moment it reads one. What
  * these cases measure is that client, the real relay and the real daemon listeners. Whether Claude
@@ -203,6 +207,15 @@ const refreshed = async (client: RecordingMcpClient, n: number, budgetMs = 10_00
   return answerTo(client, n)!;
 };
 
+/** The client's own `tools/list` once the relay is live again: asked again while it is answered "not sent". */
+const listedOnceLive = async (client: RecordingMcpClient, budgetMs = 10_000): Promise<RecordedWire> => {
+  for (const started = Date.now(); ;) {
+    const answer = await client.request("tools/list", {});
+    if (answer.error?.code !== RELAY_REATTACHING_ERROR_CODE || Date.now() - started > budgetMs) return answer;
+    await pause(50);
+  }
+};
+
 const servesTheList = (answer: RecordedWire): void => {
   expect(answer.error).toBeUndefined();
   expect(toolNames(answer)).toContain("role_owner_message_claim");
@@ -255,8 +268,8 @@ const secretDoorClient = async (f: Started) => {
  * running in a live session can be measured against this daemon. argv[0] is `process.execPath`.
  */
 const relayRoots = [
-  // Told at initialized; after a restart, at initialized and again after the restoring ping.
-  { name: "this tree", root: process.cwd(), compat: false, fresh: 1, restarted: 3 },
+  // Told at initialized; after a restart onto the same tools, told nothing more (the relay holds the daemon's two back).
+  { name: "this tree", root: process.cwd(), compat: false, fresh: 1, restarted: 1 },
   // An earlier build's relay registers its wake proxy, so it is told once more after that registration's answer,
   // and again after the replay of it on a restart. It never asks the restoring ping.
   ...(process.env["ACP_COMPAT_RELAY_ROOT"]
@@ -341,7 +354,7 @@ describe("every connection is told at initialized, whatever ids it uses", () => 
     await r.finish();
   });
 
-  it("a legal client whose initialize id is the relay's reinitialize shape is told, fresh and after a restart", async () => {
+  it("a legal client whose initialize id is the relay's reinitialize shape is told fresh, and served after a restart", async () => {
     const f = await started();
     const r = inProcessRelay(f);
     expect((await r.client.initialize(qualified, "acp-relay-reinitialize-client-choice")).error).toBeUndefined();
@@ -350,9 +363,9 @@ describe("every connection is told at initialized, whatever ids it uses", () => 
     const before = tuple(f);
 
     await f.restart();
-    // At initialized, and again after the restoring ping's answer.
-    servesTheList(await refreshed(r.client, 3));
-    await settled(r.client, 3);
+    // The restarted daemon lists the same tools, so the client is told nothing more; its own list is served.
+    servesTheList(await listedOnceLive(r.client));
+    await settled(r.client, 1);
     expect(tuple(f)).toEqual(before);
     await r.finish();
   });
@@ -387,7 +400,7 @@ describe("every connection is told at initialized, whatever ids it uses", () => 
 });
 
 describe("W2: a reattach restores the client's connection", () => {
-  it("the notification after the restoring ping's answer is answered, not refused", async () => {
+  it("passes no notification the restoring daemon sends to the client, so no refresh meets a relay still restoring", async () => {
     const f = await started();
     const r = inProcessRelay(f);
     expect((await r.client.initialize(qualified)).error).toBeUndefined();
@@ -396,11 +409,9 @@ describe("W2: a reattach restores the client's connection", () => {
     const before = tuple(f);
 
     await f.restart();
-    // At initialized, then after the ping's answer; the first may meet a relay still restoring.
-    const last = await refreshed(r.client, 3);
-    expect(last.error?.code).not.toBe(RELAY_REATTACHING_ERROR_CODE);
-    servesTheList(last);
-    await settled(r.client, 3);
+    servesTheList(await listedOnceLive(r.client));
+    await settled(r.client, 1);
+    expect(r.client.refreshes.filter((refresh) => refresh.answer.error !== undefined)).toEqual([]);
     expect(tuple(f)).toEqual(before);
     expect(before.sessionCount).toBe(1);
     expect(before.claims).toBe(0);
@@ -512,18 +523,20 @@ describe("W4: on the door socket", () => {
     await refreshed(r.client, 1);
 
     await f.restart();
-    await refreshed(r.client, 3);
-    await settled(r.client, 3);
+    servesTheList(await listedOnceLive(r.client));
+    // Both reach the relay, which asks the daemon's list after them and, the list unchanged, tells the client neither.
+    await settled(r.client, 1);
     const tap = f.tap!;
     const reattached = tap.connections() - 1;
     expect(reattached).toBeGreaterThan(0);
     const lines = tap.of(reattached);
     const sent = lines.filter((line) => line.direction === "toDaemon").map((line) => line.message);
-    // The relay's replay, in order: initialize, initialized, the restoring ping.
-    expect(sent.slice(0, 3).map((message) => message["method"])).toEqual([
+    // The relay's replay, in order: initialize, initialized, the restoring ping, then its own tools/list.
+    expect(sent.slice(0, 4).map((message) => message["method"])).toEqual([
       "initialize",
       "notifications/initialized",
       "ping",
+      "tools/list",
     ]);
     const pingId = sent[2]!["id"];
     expect(String(pingId)).toMatch(/^acp-relay-restored-/);
@@ -603,7 +616,7 @@ describe("the relay as a process, across a restart", () => {
       const before = tuple(f);
 
       await f.restart();
-      const last = await refreshed(r.client, restarted, 30_000);
+      const last = restarted > fresh ? await refreshed(r.client, restarted, 30_000) : await listedOnceLive(r.client, 30_000);
       expect(last.error?.code).not.toBe(RELAY_REATTACHING_ERROR_CODE);
       servesTheList(last);
       await settled(r.client, restarted);

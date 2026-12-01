@@ -178,7 +178,7 @@ export interface RepoFactoryBootstrapRunnerDeps {
    * The explicit canonical-CTO adoption's validator. A run created with the adoption is refused before
    * anything is consumed or written when this is absent; it never falls back to a resident.
    */
-  adoptions?: Pick<CanonicalCtoBootstrapAdoptions, "recorded" | "validate" | "pinHolds" | "targetHolds"> | null;
+  adoptions?: Pick<CanonicalCtoBootstrapAdoptions, "recorded" | "validate" | "pinHolds" | "unmoved" | "targetHolds"> | null;
   /**
    * #1271 — where a CommitLore observation that did not pass is recorded as an upstream dogfood finding.
    * The production composition passes the control plane's store; absent, nothing is recorded.
@@ -1445,8 +1445,19 @@ export class RepoFactoryBootstrapRunner {
   }
 
   /**
+   * An adopting run's PLAN promises the original CTO kept: what RUN_CREATED adopted is still the run's
+   * owner and the live holder (`adoptionUnmoved`), which a proven takeover does not satisfy. Asked from
+   * `assertOwnerPin`, so at the CONFIRM's preflight, before its first write, and before every write.
+   */
+  private assertAdoptionUnmoved(run: RunRow): Decision<void> {
+    return this.deps.adoptions?.unmoved(run) ?? deny(ReasonCode.BOOTSTRAP_APPLICATION_NOT_AVAILABLE,
+      "no canonical CTO adoption validator is configured", { refusal: "ADOPTION_UNAVAILABLE", runId: run.runId });
+  }
+
+  /**
    * #246 C3 — the run's owner pin is its ACTIVE BOOTSTRAP_CTO, at the pinned generation; for a run
-   * created with the canonical-CTO adoption, exactly the adopted PRIMARY_CTO binding at its generation.
+   * created with the canonical-CTO adoption, exactly the adopted PRIMARY_CTO binding at its generation,
+   * unmoved since RUN_CREATED.
    */
   private assertOwnerPin(run: RunRow): Decision<void> {
     const adoption = this.adoptionOf(run.runId);
@@ -1455,7 +1466,8 @@ export class RepoFactoryBootstrapRunner {
         return deny(ReasonCode.BOOTSTRAP_APPLICATION_NOT_AVAILABLE, "no canonical CTO adoption validator is configured", { refusal: "ADOPTION_UNAVAILABLE", runId: run.runId });
       }
       const pinned = this.deps.adoptions.pinHolds(run, adoption);
-      return pinned.allowed ? allow(ReasonCode.OK, undefined) : (pinned as Decision<void>);
+      if (!pinned.allowed) return pinned as Decision<void>;
+      return this.assertAdoptionUnmoved(run);
     }
     const roleKey = roleKeyFor(Role.BOOTSTRAP_CTO, { runId: run.runId });
     if (run.ownerSessionId === null || run.ownerBindingGeneration === null || run.ownerRoleKey !== roleKey) {
