@@ -380,7 +380,7 @@ describe("the CEO record is read fresh for each decision", () => {
       CREATE TABLE conversational_actors (actor_id TEXT, current_session_id TEXT);
       CREATE TABLE actor_target_bindings (target_binding_id TEXT, target_actor_id TEXT);
       CREATE TABLE actor_target_attestations (target_binding_id TEXT, assignment_id TEXT, binding_generation INTEGER, target_bind_receipt_json TEXT);
-      CREATE TABLE audit_events (kind TEXT, evidence_json TEXT);`);
+      CREATE TABLE audit_events (event_id INTEGER PRIMARY KEY, kind TEXT, session_id TEXT, role_key TEXT, evidence_json TEXT);`);
     const a = ceoPub;
     const b = getPublicKey(generateSecretKey());
     db.prepare("INSERT INTO sessions VALUES ('s1', ?, NULL, 'READY'), ('s2', ?, NULL, 'READY')").run(a, b);

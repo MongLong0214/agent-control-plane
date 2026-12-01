@@ -1190,7 +1190,7 @@ describe("#1189 D1: the stall notice's route while no daemon serves", () => {
     }
   };
 
-  it("I3-1: a start refused while the lane secret is missing establishes the attempt journal before its notice, and the next start, with the secret restored, sends that notice exactly once", async () => {
+  it("I3-1: a start refused while the lane secret is missing establishes the attempt journal before its notice; the next start, with the secret restored, sends a new notice once and leaves that one as backlog", async () => {
     const sent: string[] = [];
     const f = adoptedFixture();
     try {
@@ -1210,9 +1210,15 @@ describe("#1189 D1: the stall notice's route while no daemon serves", () => {
       f.h.clock.advance(10 * 60_000);
       const second = await startOver(f, stateDir, LANE, sent);
       expect(second.result).toMatchObject({ allowed: false, reasonCode: ReasonCode.DOCTOR_BLOCKED });
+      // The first notice was queued while the CEO had no route: backlog, never sent or settled by an automatic pass.
+      // The start mints a new one for the same stall, which its route sends once.
+      const [backlog, fresh, ...more] = stallNotices(f.h);
+      expect(more).toEqual([]);
+      expect(backlog!.message_id).toBe(notice!.message_id);
       expect(sent).toHaveLength(1);
-      expect(cp.outbox.get(notice!.message_id)?.status).toBe("ACKED");
-      expect(health(stateDir)["startStall"]).toMatchObject({ routing: { status: "ALREADY_ROUTED", messageId: notice!.message_id,
+      expect(cp.outbox.get(notice!.message_id)?.status).toBe("PENDING");
+      expect(cp.outbox.get(fresh!.message_id)?.status).toBe("ACKED");
+      expect(health(stateDir)["startStall"]).toMatchObject({ routing: { status: "ROUTED", messageId: fresh!.message_id,
         delivery: { delivered: true } } });
       // The genuinely uncertain row stays held; the stall notice, written after the boundary, never was.
       expect(legacyMarked(cp)).toEqual([legacy]);
@@ -1235,9 +1241,16 @@ describe("#1189 D1: the stall notice's route while no daemon serves", () => {
       const restored = startStallNoticeRoute(cp, { environment: LANE, hermesConfiguration: HERMES,
         ports: { ...pinned(() => true), noticeSenderFactory: accepting(sent) } });
       expect(restored.open!()).toEqual({ started: true });
+      // Named or not, the notice written while no route was open is backlog: the restricted transport skips it.
       expect(await restored.deliver([messageId])).toEqual({ started: true });
+      expect(sent).toHaveLength(0);
+      // The next refused start states the same stall under a new notice, which goes out once.
+      const fresh = routedId(describeStartStall(cp, PERMANENT, "REFUSED", false));
+      expect(fresh).not.toBe(messageId);
+      expect(await restored.deliver([fresh])).toEqual({ started: true });
       expect(sent).toHaveLength(1);
-      expect(cp.outbox.get(messageId)?.status).toBe("ACKED");
+      expect(cp.outbox.get(fresh)?.status).toBe("ACKED");
+      expect(cp.outbox.get(messageId)?.status).toBe("PENDING");
       expect(legacyMarked(cp)).toEqual([]);
     } finally {
       f.h.cp.close();
@@ -1505,6 +1518,23 @@ describe("#1189 D1, CEO ruling 3: one crash-loop notice per failure episode", ()
       expect(stallNotices(h)).toHaveLength(2);
     } finally {
       h.cp.close();
+    }
+  });
+});
+
+describe("a backlog stall notice is left for the CEO's triage", () => {
+  it("is not withdrawn for its obsolete owner route when a start revises it", () => {
+    const f = adoptedFixture();
+    try {
+      // Queued while the Hermes CEO had no route and its canonical transport was detached: backlog.
+      const base = queueBaseNotice(f.h);
+      expect(f.h.cp.audit.byKind("CEO_NOTIFICATION_ROUTE_UNAVAILABLE")).toContainEqual(expect.objectContaining({
+        evidence: expect.objectContaining({ messageId: base, reason: "CANONICAL_TRANSPORT_NOT_ATTACHED" }) }));
+      describeStartStall(f.h.cp, [{ code: "TRUSTED_GATE_CREDENTIAL_MISSING", severity: "ERROR", scope: "github" }], "REFUSED", false);
+      expect(f.h.cp.outbox.get(base)?.status).toBe("PENDING");
+      expect(f.h.cp.audit.byKind("CEO_NOTIFICATION_WITHDRAWN")).toHaveLength(0);
+    } finally {
+      f.h.cp.close();
     }
   });
 });

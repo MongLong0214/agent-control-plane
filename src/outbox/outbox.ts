@@ -1336,14 +1336,14 @@ export class Outbox {
         this.#ceoPending = false;
         this.#readdressCeoNotifications();
         this.#recordUnroutableCeoNotifications();
-        // Only the rows whose route is this transport; a Buzz-backed CEO's are the sweep's. Backlog is no automatic
-        // pass's: only a restricted transport that names it (a refused start's own stall notice, #1189 D1) sends it.
-        const rows = this.db.all<RawOutbox & { backlog: number }>(`SELECT o.*, ${ceoNoticeBacklogSql("o")} AS backlog FROM outbox o
+        // Only the rows whose route is this transport; a Buzz-backed CEO's are the sweep's, and backlog is no one's,
+        // a restricted transport that names it included.
+        const rows = this.db.all<RawOutbox>(`SELECT o.* FROM outbox o
           WHERE o.kind = 'CEO_NOTIFICATION' AND o.status = 'PENDING' AND ${liveDeliveryTarget("o")}
-            AND ${ceoCanonicalRouteSql("o", true)}
+            AND ${ceoCanonicalRouteSql("o", true)} AND NOT ${ceoNoticeBacklogSql("o")}
           ORDER BY o.created_at, o.rowid`);
         for (const row of rows) {
-          if (only ? !only.has(row.message_id) : row.backlog === 1) continue;
+          if (only && !only.has(row.message_id)) continue;
           let accepted = false;
           let unavailable = false;
           let reasonCode: ReasonCode = ReasonCode.CEO_CONVERSATION_TRANSPORT_FAILED;

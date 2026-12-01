@@ -1,13 +1,7 @@
-import { join } from "node:path";
-
-import Database from "better-sqlite3";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 
 import { withdrawResolvedNotices } from "../../src/ceo/ceo-incident-notices.ts";
-import {
-  CONTINUITY_CAPACITY_EXHAUSTED_REVOCATION_REASON,
-  CONTINUITY_RUNTIME_LOST_REVOCATION_REASON,
-} from "../../src/continuity/continuity-kernel.ts";
+import { CONTINUITY_RUNTIME_LOST_REVOCATION_REASON } from "../../src/continuity/continuity-kernel.ts";
 import { digestOf } from "../../src/core/digest.ts";
 import { allow } from "../../src/core/errors.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
@@ -15,13 +9,13 @@ import { Role, SessionLifecycle, roleKeyFor } from "../../src/domain/types.ts";
 import { MessageKind } from "../../src/outbox/envelope.ts";
 import type { HermesTargetBindResponse } from "../../src/runtime/hermes-target-bind.ts";
 import { ceoNotificationBuzzDestination, readCeoRecord } from "../../src/session/ceo-buzz-identity.ts";
-import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
+import { cleanupTempDirs } from "../helpers/fixtures.ts";
 import { makeHarness, type Harness } from "../helpers/harness.ts";
 
 /**
- * Owner ruling 2026-12-01: a re-adoption of the same CEO (the same conversational actor, attested as a runtime of the
- * same Hermes target, after only runtime losses) is the CEO the latest recorded Buzz key belongs to, with no signed
- * challenge again. A decision revoke, another CEO, or a newer key keeps the old key blocked.
+ * Owner ruling 2026-12-01 (a one-person local deployment): a CEO whose runtime recorded no Buzz key is named by the newest
+ * key a runtime of the same conversational actor recorded, with no further proof. A key only another actor recorded is
+ * not used, a newer key always wins, and a decision revoke leaves no CEO.
  */
 
 const CEO = roleKeyFor(Role.CEO);
@@ -76,8 +70,8 @@ const lose = (h: Harness, sessionId: string) => {
 };
 const scene = () => { const h = makeHarness(); harnesses.push(h); return h; };
 
-describe("a re-adoption of the same CEO inherits its latest Buzz key", () => {
-  it("names the recorded key as active, with the room it was bound in, after runtime losses and no signed challenge", () => {
+describe("a CEO without a key of its own is named by its actor's newest key", () => {
+  it("names the same actor's recorded key as active, with the room it was bound in", () => {
     const h = scene();
     const first = adopt(h, SAME, KEY_A);
     lose(h, first);
@@ -90,58 +84,24 @@ describe("a re-adoption of the same CEO inherits its latest Buzz key", () => {
     });
   });
 
-  it("keeps the old key blocked after a decision revoke", () => {
+  it("leaves no CEO after an explicit decision revoke", () => {
     const h = scene();
-    const first = adopt(h, SAME, KEY_A);
+    adopt(h, SAME, KEY_A);
     expect(h.cp.bindings.revoke(CEO, "operator stopped the CEO").allowed).toBe(true);
-    expect(h.cp.sessions.transition(first, SessionLifecycle.ERROR, "stopped").allowed).toBe(true);
-    adopt(h);
-    expect(readCeoRecord(h.cp.db)).toMatchObject({ generation: 2, identity: KEY_A, standing: "runtime-lost", inheritedFrom: null });
+    expect(readCeoRecord(h.cp.db)).toMatchObject({ generation: 1, identity: KEY_A, standing: "decision" });
+    expect(h.cp.bindings.active(CEO)).toBeNull();
   });
 
-  it("keeps the old key blocked after a switch to a different CEO", () => {
+  it("does not use a key only a different actor recorded", () => {
     const h = scene();
     const first = adopt(h, SAME, KEY_A);
     lose(h, first);
-    adopt(h, OTHER);
+    const other = adopt(h, OTHER);
     expect(readCeoRecord(h.cp.db)).toMatchObject({ generation: 2, identity: KEY_A, standing: "runtime-lost", inheritedFrom: null });
+    expect(ceoNotificationBuzzDestination(h.cp.db, other)).toBeNull();
   });
 
-  it("does not inherit across a capacity-only revoke: only a revoke that establishes runtime loss carries the key", () => {
-    const h = scene();
-    const first = adopt(h, SAME, KEY_A);
-    expect(h.cp.bindings.revoke(CEO, CONTINUITY_CAPACITY_EXHAUSTED_REVOCATION_REASON).allowed).toBe(true);
-    expect(h.cp.sessions.transition(first, SessionLifecycle.ERROR, "capacity").allowed).toBe(true);
-    adopt(h);
-    expect(readCeoRecord(h.cp.db)).toMatchObject({ generation: 2, identity: KEY_A, standing: "runtime-lost", inheritedFrom: null });
-  });
-
-  it("does not inherit across a missing generation; the complete chain does", () => {
-    const db = new Database(join(tempDir("acp-ceo-gap-"), "state.sqlite"));
-    db.exec(`CREATE TABLE assignments (assignment_id TEXT, role_key TEXT, binding_generation INTEGER, session_id TEXT, created_at TEXT,
-               status TEXT, revoked_reason TEXT, actor_id TEXT);
-      CREATE TABLE sessions (session_id TEXT, buzz_actor_id TEXT, buzz_address TEXT, lifecycle TEXT);
-      CREATE TABLE conversational_actors (actor_id TEXT, current_session_id TEXT);
-      CREATE TABLE actor_target_bindings (target_binding_id TEXT, target_actor_id TEXT);
-      CREATE TABLE actor_target_attestations (target_binding_id TEXT, assignment_id TEXT, binding_generation INTEGER, target_bind_receipt_json TEXT);
-      CREATE TABLE audit_events (kind TEXT, evidence_json TEXT);`);
-    db.prepare("INSERT INTO sessions VALUES ('s1', ?, ?, 'ERROR'), ('s2', NULL, NULL, 'ERROR'), ('s3', NULL, NULL, 'READY')").run(KEY_A, ROOM);
-    db.prepare("INSERT INTO conversational_actors VALUES ('actor:ceo', 's3')").run();
-    db.prepare("INSERT INTO actor_target_bindings VALUES ('tb', 'actor:ceo')").run();
-    const generation = (n: number, status: string, reason: string | null) => {
-      db.prepare("INSERT INTO assignments VALUES (?, 'CEO', ?, ?, 't', ?, ?, 'actor:ceo')").run(`as${n}`, n, `s${n}`, status, reason);
-      db.prepare("INSERT INTO actor_target_attestations VALUES ('tb', ?, ?, '{}')").run(`as${n}`, n);
-    };
-    generation(1, "REVOKED", CONTINUITY_RUNTIME_LOST_REVOCATION_REASON);
-    generation(3, "ACTIVE", null);
-    const record = () => readCeoRecord({ get: <T>(sql: string, params: unknown[] = []) => db.prepare(sql).get(...params) as T });
-    expect(record()).toMatchObject({ generation: 3, identity: KEY_A, standing: "runtime-lost", inheritedFrom: null });
-    generation(2, "REVOKED", CONTINUITY_RUNTIME_LOST_REVOCATION_REASON);
-    expect(record()).toMatchObject({ generation: 3, identity: KEY_A, standing: "active", inheritedFrom: { generation: 1, room: ROOM } });
-    db.close();
-  });
-
-  it("names a key the current runtime records after a surviving runtime move, never the inherited one", () => {
+  it("names a key the current runtime records after a surviving runtime move, and that newer key outlives the runtime", () => {
     const h = scene();
     const first = adopt(h, SAME, KEY_A);
     lose(h, first);
@@ -156,6 +116,14 @@ describe("a re-adoption of the same CEO inherits its latest Buzz key", () => {
     expect(readCeoRecord(h.cp.db)).toMatchObject({ generation: 2, identity: KEY_B, identityRecorded: true, standing: "active", inheritedFrom: null });
     expect(readCeoRecord(h.cp.db)?.runtimeSessionId).toBe(moved.sessionId);
     expect(ceoNotificationBuzzDestination(h.cp.db, moved.sessionId)).toEqual({ room: ROOM_B, recipient: KEY_B });
+
+    // That runtime dies and the same CEO is re-adopted with no key: B, recorded on the moved runtime, is inherited and
+    // A, superseded by it, does not come back.
+    lose(h, moved.sessionId);
+    const third = adopt(h);
+    expect(readCeoRecord(h.cp.db)).toMatchObject({ generation: 3, runtimeSessionId: third, identity: KEY_B, standing: "active",
+      inheritedFrom: { generation: 2, sessionId: moved.sessionId, room: ROOM_B } });
+    expect(ceoNotificationBuzzDestination(h.cp.db, third)).toEqual({ room: ROOM_B, recipient: KEY_B });
   });
 
   it("names only the newest key after a new key registration, never the older one", () => {
@@ -196,7 +164,7 @@ describe("CEO notifications on an inherited key", () => {
     expect(h.cp.outbox.get(backlog)).toMatchObject({ status: "PENDING", attempts: 0, payload: { key: "queued-while-unroutable" } });
   });
 
-  it("withholds a notice for a CEO that is not the same one, as before", async () => {
+  it("withholds a notice for a CEO whose actor recorded no key, as before", async () => {
     const h = scene();
     const first = adopt(h, SAME, KEY_A);
     lose(h, first);

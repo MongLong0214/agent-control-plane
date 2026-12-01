@@ -107,13 +107,3 @@ export const isContinuityRevocationReason = (reason: string | null): boolean =>
  */
 export const isRuntimeLossRevocationReason = (reason: string | null, recoveryRecorded: boolean): boolean =>
   recoveryRecorded || isContinuityRevocationReason(reason);
-
-/**
- * Whether a revocation says the bound runtime itself was lost: ACP's own dead-binding recovery record, or one of the
- * continuity reasons that measured the runtime gone or unavailable. A capacity-only or unclassified coverage revoke, an
- * incomplete failover, a lost daemon credential and the prefixed refusals do not establish that, so a re-adopted CEO
- * does not inherit a Buzz key across them (`readCeoRecord`).
- */
-export const establishesRuntimeLoss = (reason: string | null, recoveryRecorded: boolean): boolean =>
-  recoveryRecorded || reason === CONTINUITY_RUNTIME_LOST_REVOCATION_REASON ||
-  reason === CONTINUITY_RUNTIME_UNAVAILABLE_REVOCATION_REASON || reason === CONTINUITY_CAPACITY_AND_RUNTIME_REVOCATION_REASON;
