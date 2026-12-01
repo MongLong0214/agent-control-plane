@@ -6,12 +6,10 @@ import { join } from "node:path";
 
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 
-import type { ACPBootstrapActivationResult } from "../../src/bootstrap/activation.ts";
 import { recordedBootstrapAdoption } from "../../src/bootstrap/bootstrap-adoption-input.ts";
 import { sha256 } from "../../src/core/digest.ts";
-import { manifestDigest } from "../../src/contracts/manifest.ts";
 import { readProcessStartToken } from "../../src/core/process-argv.ts";
-import { ArtifactKind, Role, RunKind, RunState, SessionLifecycle, roleKeyFor } from "../../src/domain/types.ts";
+import { Role, RunKind, RunState, SessionLifecycle, roleKeyFor } from "../../src/domain/types.ts";
 import { CanonicalSelfClaim, hostSessionRegistryAbsent } from "../../src/registry/canonical-self-claim.ts";
 import { CanonicalSessionRegistry } from "../../src/registry/canonical-session-registry.ts";
 import type { HostObservation, HostOperation, HostProjectProvisioner } from "../../src/runtime/host-project-provisioner.ts";
@@ -34,7 +32,9 @@ afterEach(() => {
  * the same conversation has the run's owner pin moved to its new generation by the official takeover
  * (CANONICAL_LIVE_RUNS_TAKEN_OVER). The adoption follows that pin only along a proven chain: the same
  * project, run and conversation, from the generation RUN_CREATED recorded, one same-conversation restart
- * per generation, to the role's ACTIVE binding. Everything is real (SQLite, the control plane, the
+ * per generation, to the role's ACTIVE binding. Its PLAN promised the original CTO kept, so a moved CTO
+ * stops the run: the CONFIRM's preflight, every write and activation refuse it (`adoptionUnmoved`), proven
+ * takeover or not. Everything is real (SQLite, the control plane, the
  * self-claim and its dead-predecessor recovery, the run engine, the Repo Factory runner, activation and
  * the CEO door); only the claim's process table, image, transcript and Buzz room are fixtures.
  */
@@ -200,42 +200,6 @@ describe("an adopted bootstrap follows its canonical CTO through the official ta
     if (validated.allowed) expect(validated.value.binding).toMatchObject({ sessionId: successorId, bindingGeneration: 2 });
   });
 
-  it("W1 — after a same-conversation restart the bootstrap's next step, the CEO CONFIRM, connects the project on the restarted CTO", async () => {
-    const h = harness();
-    const f = genesisPlanFixture();
-    const { adopted, successorId } = await restartedOnce(h, f.manifest.projectId, "a".repeat(64));
-    const doctor = h.cp.doctor.run.bind(h.cp.doctor);
-    vi.spyOn(h.cp.doctor, "run").mockImplementation(async (...args) => ({ ...await doctor(...args), status: "HEALTHY", findings: [] }));
-    const ceoSessionId = bindCeo(h);
-    const reviewed = await reviewBootstrapPlan(h, adopted.runId, { ...f.artifact.content, githubOperations: undefined, requestDigest: h.cp.runs.require(adopted.runId).contractDigest });
-    const confirmed = await decideThroughHermes(h, { runId: adopted.runId, candidateSnapshotDigest: reviewed.snapshotDigest, ceoSessionId, rationale: "create and connect" });
-    expect(confirmed.allowed).toBe(false);
-    expect(confirmed.evidence["incomplete"], JSON.stringify(confirmed)).toEqual(["handoffAck"]);
-    expect(h.cp.projects.require(adopted.projectId).activeManifestDigest).toBe(manifestDigest(f.manifest));
-    expect(h.cp.runs.require(adopted.runId).state).toBe(RunState.READY_FOR_CEO_REVIEW);
-
-    // The restarted CTO acknowledges the handoff, and the same CONFIRM completes the bootstrap on it.
-    const pending = h.cp.db.get<{ handoff_id: string; to_session_id: string }>(`SELECT handoff_id, to_session_id FROM handoffs WHERE project_id = ? AND status = 'PENDING'`, [adopted.projectId])!;
-    expect(pending.to_session_id).toBe(successorId);
-    const session = h.cp.sessions.require(successorId);
-    const owner = { sessionId: session.sessionId, incarnation: session.incarnation };
-    const listed = await callCtoTool(h, owner, "role_dispatch_pending");
-    const received = (listed["value"] as { messages: Array<{ messageId: string; kind: string; payloadDigest: string; bindingGeneration: number; payload: { handoffId?: string } }> })
-      .messages.find((message) => message.kind === "HANDOFF_PACKAGE" && message.payload.handoffId === pending.handoff_id)!;
-    const acked = await callCtoTool(h, owner, "handoff_ack", {
-      idempotencyKey: "restarted-bootstrap-ack", handoffId: pending.handoff_id, messageId: received.messageId,
-      payloadDigest: received.payloadDigest, bindingGeneration: received.bindingGeneration,
-    });
-    expect(acked, JSON.stringify(acked)).toMatchObject({ ok: true });
-    const completed = await decideThroughHermes(h, { runId: adopted.runId, candidateSnapshotDigest: reviewed.snapshotDigest, ceoSessionId, rationale: "create and connect" });
-    expect(completed.allowed, JSON.stringify(completed)).toBe(true);
-    expect(h.cp.runs.require(adopted.runId).state).toBe(RunState.COMPLETED);
-    const result = h.cp.artifacts.latest<ACPBootstrapActivationResult>(adopted.runId, ArtifactKind.BOOTSTRAP_ACTIVATION_RESULT)!.content;
-    expect(result.primaryCtoBinding).toMatchObject({ sessionId: successorId, bindingGeneration: 2, promotedFromBootstrap: false });
-    expect(result.canonicalCtoAdoption).toMatchObject({ sessionId: successorId, bindingGeneration: 2, conversationUuid: adopted.sessionUuid });
-    expect(h.port.writes.filter((write) => write.method === "createRepository")).toHaveLength(1);
-  });
-
   it("W1s — after a restart the restarted CTO stages the adopted bootstrap's PLAN; its dead predecessor cannot", async () => {
     const h = harness();
     const f = genesisPlanFixture();
@@ -270,13 +234,15 @@ describe("an adopted bootstrap follows its canonical CTO through the official ta
     expect(h.cp.bindings.history(roleKeyFor(Role.BOOTSTRAP_CTO, { runId: adopted.runId }))).toEqual([]);
   });
 
-  /** A restarted adopted bootstrap at its CEO review, and what a refused CONFIRM of it must leave unwritten. */
-  const atConfirm = async (buzzActorId: string) => {
+  /** An adopted bootstrap at its CEO review, restarted once unless asked not to, and what a refused CONFIRM must leave unwritten. */
+  const atConfirm = async (buzzActorId: string, restart = true) => {
     const h = harness();
     const f = genesisPlanFixture();
     const doctor = h.cp.doctor.run.bind(h.cp.doctor);
     vi.spyOn(h.cp.doctor, "run").mockImplementation(async (...args) => ({ ...await doctor(...args), status: "HEALTHY", findings: [] }));
-    const { adopted, successorId } = await restartedOnce(h, f.manifest.projectId, buzzActorId);
+    const { adopted, successorId } = restart
+      ? await restartedOnce(h, f.manifest.projectId, buzzActorId)
+      : { adopted: await adoptedAndDispatched(h, f.manifest.projectId, buzzActorId), successorId: null };
     const ceoSessionId = bindCeo(h);
     const reviewed = await reviewBootstrapPlan(h, adopted.runId, { ...f.artifact.content, githubOperations: undefined, requestDigest: h.cp.runs.require(adopted.runId).contractDigest });
     const confirm = () => decideThroughHermes(h, { runId: adopted.runId, candidateSnapshotDigest: reviewed.snapshotDigest, ceoSessionId, rationale: "create and connect" });
@@ -286,14 +252,32 @@ describe("an adopted bootstrap follows its canonical CTO through the official ta
       expect(h.cp.repositories.byIdentity(f.outputs.target.repositoryIdentity)).toBeNull();
       expect(h.cp.bootstrapApplications.get(adopted.runId)?.phase ?? null).not.toBe("WRITTEN");
     };
-    return { h, adopted, successorId, confirm, nothingWritten };
+    /** The adopted CTO dies and the same conversation is claimed again: the official takeover moves the run's pin. */
+    const restartNow = async () => {
+      await adopted.first.kill();
+      const successor = await adopted.claimAs(2, thisProcess());
+      expect(pinOf(h, adopted.runId)).toMatchObject({ sessionId: successor, bindingGeneration: 2 });
+      return successor;
+    };
+    return { h, f, adopted, successorId, confirm, nothingWritten, restartNow };
   };
 
+  it("W1 — after a same-conversation restart the CEO CONFIRM is refused at its preflight, before anything is written", async () => {
+    const { h, adopted, successorId, confirm, nothingWritten } = await atConfirm("a".repeat(64));
+    const refused = await confirm();
+    expect(refused.allowed).toBe(false);
+    expect(refused.evidence, JSON.stringify(refused)).toMatchObject({
+      stage: "precondition", refusal: "ADOPTION_PIN_MOVED", field: "sessionId", recorded: adopted.sessionId, live: successorId,
+    });
+    nothingWritten();
+    expect(h.cp.runs.require(adopted.runId).state).toBe(RunState.READY_FOR_CEO_REVIEW);
+  });
+
   it("W5a — a CONFIRM whose adopted CTO stops holding after its precondition, before the first write, writes nothing to GitHub", async () => {
-    const { h, successorId, confirm, nothingWritten } = await atConfirm("6".repeat(64));
+    const { h, adopted, confirm, nothingWritten } = await atConfirm("6".repeat(64), false);
     const observe = h.port.observeRepository.bind(h.port);
     const spy = vi.spyOn(h.port, "observeRepository").mockImplementationOnce(async (...args) => {
-      h.cp.sessions.transition(successorId, SessionLifecycle.DRAINING, "test: the restarted CTO drains mid-CONFIRM");
+      h.cp.sessions.transition(adopted.sessionId, SessionLifecycle.DRAINING, "test: the adopted CTO drains mid-CONFIRM");
       return observe(...args);
     });
     const refused = await confirm();
@@ -303,9 +287,66 @@ describe("an adopted bootstrap follows its canonical CTO through the official ta
     nothingWritten();
   });
 
+  it("W5c — a restart after the CONFIRM's first write stops it before its next write", async () => {
+    const { h, adopted, confirm, restartNow } = await atConfirm("c".repeat(64), false);
+    const create = h.port.createRepository.bind(h.port);
+    let successorId: string | null = null;
+    vi.spyOn(h.port, "createRepository").mockImplementationOnce(async (...args) => {
+      const created = await create(...args);
+      successorId = await restartNow();
+      return created;
+    });
+    const refused = await confirm();
+    expect(refused.allowed).toBe(false);
+    expect(refused.evidence, JSON.stringify(refused)).toMatchObject({ refusal: "ADOPTION_PIN_MOVED", field: "sessionId", recorded: adopted.sessionId, live: successorId });
+    expect(h.port.writes.map((write) => write.method)).toEqual(["createRepository"]);
+    expect(h.cp.projects.require(adopted.projectId).activeManifestDigest).toBeNull();
+    expect(h.cp.runs.require(adopted.runId).state).toBe(RunState.READY_FOR_CEO_REVIEW);
+  });
+
+  it("W5d — a restart after the last write, before activation, is refused by activation: the project is not connected", async () => {
+    const { h, adopted, confirm, restartNow } = await atConfirm("d".repeat(64), false);
+    const activate = h.cp.bootstrap.activate.bind(h.cp.bootstrap);
+    let successorId: string | null = null;
+    vi.spyOn(h.cp.bootstrap, "activate").mockImplementationOnce(async (...args) => {
+      successorId = await restartNow();
+      return activate(...args);
+    });
+    const refused = await confirm();
+    expect(refused.allowed).toBe(false);
+    expect(refused.evidence, JSON.stringify(refused)).toMatchObject({ stage: "activation", refusal: "ADOPTION_PIN_MOVED", field: "sessionId", live: successorId });
+    expect(h.port.writes.filter((write) => write.method === "createRepository")).toHaveLength(1);
+    expect(h.cp.projects.require(adopted.projectId).activeManifestDigest).toBeNull();
+    expect(h.cp.db.all(`SELECT 1 FROM handoffs WHERE project_id = ?`, [adopted.projectId])).toEqual([]);
+  });
+
+  it("W5e — a moved Buzz room refuses the CONFIRM before anything is written", async () => {
+    const { h, adopted, confirm, nothingWritten } = await atConfirm("e".repeat(64), false);
+    const moved = randomUUID();
+    h.cp.sessions.setBuzzAddress(adopted.sessionId, moved);
+    const refused = await confirm();
+    expect(refused.allowed).toBe(false);
+    expect(refused.evidence, JSON.stringify(refused)).toMatchObject({ refusal: "ADOPTION_PIN_MOVED", field: "buzzRoom", recorded: adopted.roomId, live: moved });
+    nothingWritten();
+  });
+
+  it("W5f — an incarnation that moved, or that no record from the run's creation fixes, is refused; the unmoved pin holds", async () => {
+    const { h, adopted, confirm, nothingWritten } = await atConfirm("f".repeat(64), false);
+    const run = h.cp.runs.require(adopted.runId);
+    expect(h.cp.bootstrapAdoptions.unmoved(run)).toMatchObject({ allowed: true });
+    expect(h.cp.bootstrapAdoptions.unmoved({ ...run, ownerSessionIncarnation: `${run.ownerSessionIncarnation}-moved` }))
+      .toMatchObject({ allowed: false, evidence: { refusal: "ADOPTION_PIN_MOVED", field: "sessionIncarnation" } });
+    // The adopted assignment's row is the incarnation's record only if it existed at RUN_CREATED.
+    h.cp.db.run(`UPDATE assignments SET created_at = '9999-12-31T00:00:00.000Z' WHERE role_key = ? AND binding_generation = 1`, [adopted.roleKey]);
+    const refused = await confirm();
+    expect(refused.allowed).toBe(false);
+    expect(refused.evidence, JSON.stringify(refused)).toMatchObject({ refusal: "ADOPTION_PIN_FIELD_UNRECORDED", field: "sessionIncarnation" });
+    nothingWritten();
+  });
+
   it("W5b — a CONFIRM whose pin was moved past the proven chain is refused before anything is written", async () => {
     const { h, adopted, successorId, confirm, nothingWritten } = await atConfirm("5".repeat(64));
-    expect(movePinByHand(h, adopted.runId, adopted.roleKey, adopted.projectId, successorId)).toBe(3);
+    expect(movePinByHand(h, adopted.runId, adopted.roleKey, adopted.projectId, successorId!)).toBe(3);
     const refused = await confirm();
     expect(refused.allowed).toBe(false);
     expect(refused.evidence, JSON.stringify(refused)).toMatchObject({ refusal: "ADOPTION_OWNER_NOT_PINNED", takeover: "ADOPTION_TAKEOVER_MISSING", fromGeneration: 2 });
@@ -339,54 +380,28 @@ describe("an adopted bootstrap follows its canonical CTO through the official ta
     return { h, f, adopted, confirm, handoffs, original, ackAs };
   };
 
-  it("W6 — a restart while the activation handoff waits for its ACK reissues it to the restarted CTO; the dead predecessor's ACK counts for nothing", async () => {
-    const { h, f, adopted, confirm, handoffs, original, ackAs } = await handoffPending("4".repeat(64));
+  it("W6 — a restart while the activation handoff waits for its ACK stops the run: the next CONFIRM is refused and reissues nothing", async () => {
+    const { h, adopted, confirm, handoffs, original } = await handoffPending("4".repeat(64));
     await adopted.first.kill();
     const successorId = await adopted.claimAs(2, thisProcess());
     expect(pinOf(h, adopted.runId)).toMatchObject({ sessionId: successorId, bindingGeneration: 2 });
-
-    // The next CONFIRM reissues the pending handoff to the restarted CTO, the earlier one kept as it is.
-    const second = await confirm();
-    expect(second.allowed).toBe(false);
-    expect(second.evidence["incomplete"], JSON.stringify(second)).toEqual(["handoffAck"]);
-    const rows = handoffs();
-    expect(rows.map((row) => [row.to_session_id, row.status])).toEqual(expect.arrayContaining([[adopted.sessionId, "PENDING"], [successorId, "PENDING"]]));
-    expect(rows).toHaveLength(2);
-    const reissued = rows.find((row) => row.to_session_id === successorId)!.handoff_id;
-    expect(h.cp.audit.byKind("HANDOFF_SUBMITTED").at(-1)).toMatchObject({ sessionId: successorId, evidence: { handoffId: reissued, reissuedFrom: original } });
-
-    // The dead predecessor cannot acknowledge its package, and nothing it could do completes the run.
-    expect(await ackAs(adopted.sessionId, original, "predecessor-ack")).toMatchObject({ ok: false, reasonCode: "HANDOFF_ACK_REQUIRED" });
-    expect(handoffs().find((row) => row.handoff_id === original)?.status).toBe("PENDING");
-    expect((await confirm()).evidence["incomplete"]).toEqual(["handoffAck"]);
-
-    // The restarted CTO acknowledges the reissued package, and the same CONFIRM completes on it.
-    expect(await ackAs(successorId, reissued, "successor-ack"), "successor ack").toMatchObject({ ok: true });
-    const completed = await confirm();
-    expect(completed.allowed, JSON.stringify(completed)).toBe(true);
-    expect(h.cp.runs.require(adopted.runId).state).toBe(RunState.COMPLETED);
-    const result = h.cp.artifacts.latest<ACPBootstrapActivationResult>(adopted.runId, ArtifactKind.BOOTSTRAP_ACTIVATION_RESULT)!.content;
-    expect(result.primaryCtoBinding).toMatchObject({ sessionId: successorId, bindingGeneration: 2 });
-    expect(result.handoffAck).toMatchObject({ handoffId: reissued });
-    expect(h.port.writes.filter((write) => write.method === "createRepository")).toHaveLength(1);
-    expect(h.cp.projects.require(adopted.projectId).activeManifestDigest).toBe(manifestDigest(f.manifest));
+    const refused = await confirm();
+    expect(refused.allowed).toBe(false);
+    expect(refused.evidence, JSON.stringify(refused)).toMatchObject({ refusal: "ADOPTION_PIN_MOVED", field: "sessionId", recorded: adopted.sessionId, live: successorId });
+    expect(handoffs().map((row) => [row.handoff_id, row.to_session_id, row.status])).toEqual([[original, adopted.sessionId, "PENDING"]]);
+    expect(h.cp.runs.require(adopted.runId).state).toBe(RunState.READY_FOR_CEO_REVIEW);
   });
 
-  it("W6c — a restart after the predecessor ACKed but before the completing CONFIRM reissues the handoff, and only the successor's ACK completes", async () => {
+  it("W6c — a restart after the original CTO ACKed refuses the completing CONFIRM: the run does not complete on the moved CTO", async () => {
     const { h, adopted, confirm, handoffs, original, ackAs } = await handoffPending("2".repeat(64));
     expect(await ackAs(adopted.sessionId, original, "acked-before-restart")).toMatchObject({ ok: true });
     await adopted.first.kill();
     const successorId = await adopted.claimAs(2, thisProcess());
-    const second = await confirm();
-    expect(second.evidence["incomplete"], JSON.stringify(second)).toEqual(["handoffAck"]);
-    const reissued = handoffs().find((row) => row.to_session_id === successorId);
-    expect(reissued?.status).toBe("PENDING");
-    expect(handoffs().find((row) => row.handoff_id === original)?.status).toBe("ACKED");
-    expect(await ackAs(successorId, reissued!.handoff_id, "successor-ack-after")).toMatchObject({ ok: true });
-    const completed = await confirm();
-    expect(completed.allowed, JSON.stringify(completed)).toBe(true);
-    expect(h.cp.artifacts.latest<ACPBootstrapActivationResult>(adopted.runId, ArtifactKind.BOOTSTRAP_ACTIVATION_RESULT)!.content.handoffAck)
-      .toMatchObject({ handoffId: reissued!.handoff_id });
+    const refused = await confirm();
+    expect(refused.allowed).toBe(false);
+    expect(refused.evidence, JSON.stringify(refused)).toMatchObject({ refusal: "ADOPTION_PIN_MOVED", field: "sessionId", live: successorId });
+    expect(handoffs().map((row) => [row.handoff_id, row.status])).toEqual([[original, "ACKED"]]);
+    expect(h.cp.runs.require(adopted.runId).state).toBe(RunState.READY_FOR_CEO_REVIEW);
   });
 
   it("W6b — with the handoff pending, a pin moved to an unproven successor reissues nothing and refuses the CONFIRM", async () => {

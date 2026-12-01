@@ -239,7 +239,8 @@ describe("an adopted bootstrap and a canonical entitlement transfer", () => {
     const ceoSessionId = bindCeo(h);
     const reviewed = await reviewBootstrapPlan(h, a.runId, { ...f.artifact.content, githubOperations: undefined, requestDigest: h.cp.runs.require(a.runId).contractDigest });
     const confirmed = await decideThroughHermes(h, { runId: a.runId, candidateSnapshotDigest: reviewed.snapshotDigest, ceoSessionId, rationale: "create and connect" });
-    expect(confirmed).toMatchObject({ allowed: false, evidence: { refusal: "ADOPTION_TRANSFERRED_BEFORE_ACTIVATION" } });
+    // The PLAN promised the original CTO kept; the transfer moved it, so the run stops at its preflight.
+    expect(confirmed).toMatchObject({ allowed: false, evidence: { refusal: "ADOPTION_PIN_MOVED", field: "sessionId" } });
     expect(h.port.writes).toEqual([]);
     expect(h.cp.db.all(`SELECT 1 FROM bootstrap_applications`)).toEqual([]);
     expect(h.cp.projects.require(a.projectId).activeManifestDigest).toBeNull();
