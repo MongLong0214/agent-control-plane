@@ -17,6 +17,11 @@ runs:
       with:
         node-version: ${{ inputs.node-version }}
         cache: pnpm
+    # A dependency-cache hit (or a reused tree) skips install, which normally creates this
+    # directory. setup-node still saves its store cache in post-job cleanup on a store miss.
+    - name: Ensure the pnpm store exists for post-job caching
+      shell: bash
+      run: mkdir -p "$(pnpm store path --silent)"
     # Exact keys only: native outputs cannot survive a lockfile, runtime or source change.
     # pnpm install already runs the three in-tree native builds and better-sqlite3's install.
     - if: inputs.dependencies == 'true'
