@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import Database from "better-sqlite3";
@@ -177,6 +177,27 @@ describe("a daemon whose start opened its database with quick_check", () => {
       await daemon.stop();
       h.cp.close();
     }
+  });
+
+  it("a stop right after the start settles the full check's own connection first, so the last close removes the write-ahead log", async () => {
+    const { h } = await reopenedWithQuickCheck();
+    const file = h.cp.db.file;
+    // The full check as the worker runs it: a read-only connection of its own on the database, open until it answers.
+    let answered: Promise<void> = Promise.resolve();
+    verdicts.next = () => {
+      const reader = new Database(file, { readonly: true, fileMustExist: true });
+      reader.prepare("SELECT COUNT(*) FROM sqlite_master").get();
+      const verdict = new Promise<IntegrityVerdict>((resolve) => setTimeout(() => { reader.close(); resolve({ ok: true }); }, 300));
+      answered = verdict.then(() => undefined);
+      return verdict;
+    };
+    const daemon = new Daemon(h.cp, { stateDir: tempDir("acp-integrity-stop-") });
+    expect((await daemon.start()).allowed).toBe(true);
+    // Stopped at once, with that check still reading: the main handle must be the last connection to close.
+    await daemon.stop();
+    h.cp.close();
+    await answered;
+    expect({ wal: existsSync(`${file}-wal`), shm: existsSync(`${file}-shm`) }).toEqual({ wal: false, shm: false });
   });
 
   it("keeps every mutation held when the full check fails, and tells the CEO", async () => {

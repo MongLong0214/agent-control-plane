@@ -1724,9 +1724,13 @@ export class Daemon {
       this.#integrityChecked = this.cp.db.integrityVerified
         ? Promise.resolve()
         : this.checkIntegrityOnceServing().catch(() => undefined);
+      const serving = this.#serving;
       this.#startupChecks = this.runPeriodic("startup_deferred_checks", async () => {
+        // Each step is skipped once this start has stopped (`stop`): what it would find holds no work any more.
         await this.observeRepositories();
+        if (this.#serving !== serving) return;
         await this.refreshCapacitySensors();
+        if (this.#serving !== serving) return;
         await this.runSystemDoctorCheck();
       }).catch(() => undefined).then(async () => {
         await this.#integrityChecked;
@@ -1927,6 +1931,8 @@ export class Daemon {
   private async resumeHeldWork(released: { all: boolean; released: string[] }): Promise<StartupWork> {
     const resumedRuns: string[] = [];
     for (const runId of this.cp.workReadiness.deferredRuns()) {
+      // A stop (`stop`) ends the pass between runs: nothing more is dispatched once the daemon is stopping.
+      if (this.#serving === null) break;
       const run = this.cp.runs.get(runId);
       // Both states dispatch takes: a queued run, and one returned for revision whose dispatch a hold refused.
       if (!run || (run.state !== RunState.QUEUED && run.state !== RunState.REVISION_REQUIRED)) {
@@ -1943,8 +1949,9 @@ export class Daemon {
       const dispatched = await this.cp.runs.dispatch(runId);
       if (dispatched.allowed) resumedRuns.push(runId);
     }
+    if (this.#serving === null) return { resumedRuns, resumedFinalizations: [] };
     const resumedFinalizations = await this.resumeApprovedRuns();
-    if (released.all) await this.resumeResidentProjects();
+    if (released.all && this.#serving !== null) await this.resumeResidentProjects();
     return { resumedRuns, resumedFinalizations };
   }
 
@@ -4552,6 +4559,13 @@ export class Daemon {
     // No daemon serves this control plane once it stops: nothing is held for checks it will not run.
     this.#serving = null;
     this.cp.workReadiness.reset();
+    // What the start set off after its doors opened settles before this stop returns, so the caller's close of the
+    // database is its last connection's: the full integrity_check reads it over a connection of its own, and a close
+    // while that one is open neither checkpoints nor removes the write-ahead log. The deferred checks and the held-work
+    // passes see `#serving` gone and end at their next step. Each of these promises settles and never rejects.
+    await this.#integrityChecked;
+    await this.#startupChecks;
+    await this.#heldWork;
     this.uninstallContinuityCoordinator();
     // Only its own: a successor that registered after this daemon keeps its supplier.
     this.cp.doctor.clearSupplementalFindings(this.#doctorSupplier);
