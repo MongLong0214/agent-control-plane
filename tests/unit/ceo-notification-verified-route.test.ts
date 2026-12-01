@@ -236,7 +236,7 @@ it.each([undefined, "true"])("#1344: ACP_DAEMON_NOTICE_ENABLED=%s starts no cano
   expect(events(f, "CEO_NOTIFICATION_CANONICAL_ATTEMPT")).toHaveLength(0);
 });
 
-it("#1344: with the switch off and no bound Buzz route, the notification is withheld PENDING with one route-unavailable record, then delivered under its id once Buzz is bound", async () => {
+it("#1344: with the switch off and no bound Buzz route, the notification is withheld PENDING with one route-unavailable record and stays backlog once Buzz is bound, while a new one is delivered", async () => {
   const f = adoptedFixture(); fixtures.push(f);
   expect(startEnabledCeoNotificationRoute(f.h.cp, { ...routeOptions(), environment: { ACP_TELEGRAM_EXTERNAL_SECRET: "lane-secret" } }).started)
     .toBe(false);
@@ -248,7 +248,12 @@ it("#1344: with the switch off and no bound Buzz route, the notification is with
   expect(http.posts).toHaveLength(0);
   expect(f.h.buzz.sent).toHaveLength(0);
   await bindBuzz(f);
-  expect((await f.h.buzzAdapter.deliverPending()).delivered).toEqual([id]);
+  const fresh = notify(f, "fresh");
+  await f.h.cp.outbox.deliverCeoNotifications();
+  expect((await f.h.buzzAdapter.deliverPending()).delivered).toEqual([fresh]);
+  expect((await f.h.buzzAdapter.deliverPending()).delivered).toEqual([]);
+  expect(f.h.cp.outbox.get(id)).toMatchObject({ status: "PENDING", attempts: 0 });
+  expect(f.h.buzz.sent).toEqual([{ channel: "ceo-room", content: expect.stringContaining(fresh), recipients: ["ceo-key"] }]);
   expect(http.posts).toHaveLength(0);
 });
 

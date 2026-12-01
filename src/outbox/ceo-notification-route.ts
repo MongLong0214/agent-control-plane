@@ -7,6 +7,7 @@ import type { Db } from "../db/database.ts";
 import type { DaemonNoticeBody, DaemonNoticeDestination } from "../runtime/acp-daemon-notice.ts";
 import type { OutboxMessage } from "./outbox.ts";
 import { ceoBuzzHistoryIsPrePost } from "./ceo-buzz-signer.ts";
+import { ceoNotificationBuzzDestination } from "../session/ceo-buzz-identity.ts";
 import { readHermesTargetHead } from "../session/hermes-target-head.ts";
 
 export interface CeoNoticeAttempt {
@@ -25,6 +26,19 @@ export const ceoBuzzGrantSql = (alias: "o" | "outbox"): string => `EXISTS (
     AND json_extract(ceo_route.evidence_json, '$.targetSessionId') = ${alias}.target_session_id
     AND json_extract(ceo_route.evidence_json, '$.bindingGeneration') = ${alias}.binding_generation
 )`;
+
+/**
+ * Backlog: a CEO notification recorded withheld because the CEO was a Hermes runtime with its canonical transport detached
+ * and no Buzz route (CEO_NOTIFICATION_ROUTE_UNAVAILABLE, reason CANONICAL_TRANSPORT_NOT_ATTACHED, any target) was queued
+ * while the CEO was unreachable. Nothing automatic touches it again: not the Buzz sweep, not the canonical transport, not
+ * a withdrawal or a settlement. It stays PENDING with its body and history for the CEO's triage. A notice withheld for
+ * another reason (a non-Hermes CEO with no Buzz route, a canonical refusal handed to Buzz) still resumes when its route
+ * returns, as ACP-R1-03 and ACP-R2-01 have it.
+ */
+export const ceoNoticeBacklogSql = (alias: string): string =>
+  `EXISTS (SELECT 1 FROM audit_events ceo_backlog WHERE ceo_backlog.kind = 'CEO_NOTIFICATION_ROUTE_UNAVAILABLE'
+             AND json_extract(ceo_backlog.evidence_json, '$.messageId') = ${alias}.message_id
+             AND json_extract(ceo_backlog.evidence_json, '$.reason') = 'CANONICAL_TRANSPORT_NOT_ATTACHED')`;
 
 interface AttemptRecord {
   attemptId: string;
@@ -118,10 +132,9 @@ export class CeoNoticeRoute implements CeoNoticeAttempt {
        JOIN conversational_actors actor ON actor.actor_id = a.actor_id AND actor.current_session_id = o.target_session_id
        JOIN sessions s ON s.session_id = actor.current_session_id AND s.incarnation = actor.current_session_incarnation
        WHERE o.message_id = ? AND o.status = 'PENDING' AND a.status = 'ACTIVE'
-         AND o.target_session_id = ? AND o.binding_generation = ? AND s.lifecycle IN ('READY','DRAINING')
-         AND COALESCE(s.buzz_address, '') <> '' AND COALESCE(s.buzz_actor_id, '') <> ''`,
+         AND o.target_session_id = ? AND o.binding_generation = ? AND s.lifecycle IN ('READY','DRAINING')`,
       [this.message.messageId, this.message.targetSessionId, this.message.bindingGeneration]);
-    if (!current) return null;
+    if (!current || !ceoNotificationBuzzDestination(this.db, this.message.targetSessionId)) return null;
     const target = readHermesTargetHead(this.db, current.actor_id);
     const startedAt: unknown = current.pin ? JSON.parse(current.pin).startedAt : null;
     const receiver = target?.executorKind === "hermes" && current.os_pid && typeof startedAt === "string"
@@ -193,8 +206,7 @@ export class CeoNoticeRoute implements CeoNoticeAttempt {
       const receiverSupport = this.#support(receiver);
       const unsupported = receiverSupport === "UNSUPPORTED";
       const supported = receiverSupport === "SUPPORTED";
-      const buzzBound = this.db.get(`SELECT 1 FROM sessions WHERE session_id = ?
-        AND COALESCE(buzz_address, '') <> '' AND COALESCE(buzz_actor_id, '') <> ''`, [this.message.targetSessionId]);
+      const buzzBound = ceoNotificationBuzzDestination(this.db, this.message.targetSessionId) !== null;
 
       // Configuration is no support proof. Unsent mail uses the verified existing Buzz binding
       // while support is unverified, and never probes a receiver already known to be unsupported.

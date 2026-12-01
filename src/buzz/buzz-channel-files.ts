@@ -179,7 +179,7 @@ export const fileChannelStateStore = (stateDir: string, projectId: string): Chan
   return {
     load: (): ChannelState | null => {
       try {
-        const value = JSON.parse(readFileSync(path, "utf8")) as Partial<{ held: unknown; cursor: unknown; failed: unknown; events: unknown; seen: unknown; threads: unknown }>;
+        const value = JSON.parse(readFileSync(path, "utf8")) as Partial<{ held: unknown; discarded: unknown; cursor: unknown; failed: unknown; events: unknown; seen: unknown; threads: unknown }>;
         if (typeof value.cursor !== "number") return null;
         const cursor = value.cursor;
         const failed = (Array.isArray(value.failed) ? value.failed : []).flatMap((entry): [string, number][] =>
@@ -190,7 +190,9 @@ export const fileChannelStateStore = (stateDir: string, projectId: string): Chan
             Array.isArray(entry) && entry.length === 6 && typeof entry[0] === "string" && typeof entry[1] === "number" &&
             typeof entry[2] === "string" && typeof entry[3] === "string" && typeof entry[4] === "string" && typeof entry[5] === "boolean"
               ? [[entry[0], entry[1], entry[2], entry[3], entry[4], entry[5]]] : []);
-          return { cursor, failed, events, ...(Array.isArray(value.held) && value.held.length > 0 ? { held: value.held } : {}) };
+          const discarded = (Array.isArray(value.discarded) ? value.discarded : []).flatMap((entry): [string, number][] =>
+            Array.isArray(entry) && entry.length === 2 && typeof entry[0] === "string" && typeof entry[1] === "number" ? [[entry[0], entry[1]]] : []);
+          return { cursor, failed, events, ...(Array.isArray(value.held) && value.held.length > 0 ? { held: value.held } : {}), ...(discarded.length > 0 ? { discarded } : {}) };
         }
         // The previous revision kept delivered ids and parents in two lists, and one event can be in both. They are
         // merged by id: it was shown if either list says so (ids with no time are kept at the cursor), and it keeps
