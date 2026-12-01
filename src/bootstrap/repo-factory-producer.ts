@@ -965,7 +965,6 @@ export const produceRepoFactoryResult = async (
     cwd: string;
     approvedArgv: string[];
     executedArgv: string[];
-    compat?: "npm-test-node-test-in-process";
     outcome: SandboxOutcome;
   }> = [];
   const genesisEvidence = () => genesisVerification.length ? { genesisVerification } : {};
@@ -1009,8 +1008,12 @@ export const produceRepoFactoryResult = async (
     }
     return allow(ReasonCode.OK, undefined);
   };
-  // This compatibility is confined to the two RF genesis verification steps. The approved
-  // command stays frozen; all limits and sandbox executable resolution stay unchanged.
+  // The two RF genesis verification steps run each approved command exactly as declared,
+  // rather than an in-process `node --test --experimental-test-isolation=none` in its place,
+  // with all its limits and the sandbox's executable resolution. Like every declared
+  // verification command that runs no gate entry (verification-engine.ts), it may spawn children
+  // under the supervisor's process budget, which is polled, not a kernel limit: `npm test`
+  // running `node --test` needs them, and RLIMIT_NPROC 1 refuses every fork.
   const verifyGenesisCommands = async (
     head: string,
     phase: "verifyGenesis" | "GENESIS_TEST",
@@ -1020,25 +1023,10 @@ export const produceRepoFactoryResult = async (
     for (const command of plan.verificationCommands) {
       const before = await approvedGenesisCheckout(head);
       if (!before.allowed) return before;
-      let compat: "npm-test-node-test-in-process" | undefined;
-      if (canonicalJson(command.argv) === canonicalJson(["npm", "test"])) {
-        // Read the immutable approved git object, never candidate-writable package bytes.
-        // A package in the command's cwd is required; no parent-package/cwd inference.
-        const pkg = await git(localRepoPath, ["--no-replace-objects", "cat-file", "blob", `${head}:${join(command.cwd, "package.json")}`], { allowFailure: true });
-        if (pkg.exitCode === 0) {
-          try {
-            const parsed = z.object({ scripts: z.record(z.unknown()) }).safeParse(JSON.parse(pkg.stdout.replace(/^\uFEFF/, "")));
-            if (parsed.success && parsed.data.scripts["test"] === "node --test" &&
-                !Object.hasOwn(parsed.data.scripts, "pretest") && !Object.hasOwn(parsed.data.scripts, "posttest")) {
-              compat = "npm-test-node-test-in-process";
-            }
-          } catch { /* Invalid package JSON keeps the approved invocation unchanged. */ }
-        }
-      }
-      const execution = compat ? { ...command, argv: ["node", "--test", "--experimental-test-isolation=none"] } : command;
-      const outcome = await runSandboxed({ command: execution, worktreePath: localRepoPath, denyReadPaths: [dirname(dirname(input.workDir))] });
+      const outcome = await runSandboxed({ command, worktreePath: localRepoPath, denyReadPaths: [dirname(dirname(input.workDir))],
+        processLimit: "supervised-budget" });
       genesisVerification.push({ phase, head, commandId: command.id, cwd: command.cwd,
-        approvedArgv: [...command.argv], executedArgv: [...execution.argv], ...(compat ? { compat } : {}), outcome });
+        approvedArgv: [...command.argv], executedArgv: [...command.argv], outcome });
       const after = await approvedGenesisCheckout(head);
       if (outcome.status !== "PASS") return deny(ReasonCode.VERIFICATION_GAP, failureMessage, { commandId: command.id, status: outcome.status, ...genesisEvidence() });
       if (!after.allowed) return after;
@@ -1357,8 +1345,7 @@ export const produceRepoFactoryResult = async (
   // published head for every genesis command, including unchanged commands.
   const invocationAtPublishedHead = (commandId: string) => {
     const record = genesisVerification.find(row => row.phase === "GENESIS_TEST" && row.commandId === commandId && row.head === head);
-    return record ? { approvedArgv: record.approvedArgv, executedArgv: record.executedArgv,
-      ...(record.compat ? { compat: record.compat } : {}) } : {};
+    return record ? { approvedArgv: record.approvedArgv, executedArgv: record.executedArgv } : {};
   };
   const result: RepoFactoryResult = {
     schema: REPO_FACTORY_RESULT_SCHEMA_ID,
