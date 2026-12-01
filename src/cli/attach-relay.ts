@@ -143,11 +143,15 @@ export interface AttachRelayOptions {
  * inside it and never extends it. `flushTimeoutMs` bounds how long an exiting relay waits for a
  * client that stopped reading (PR1051-R4).
  *
- * `holdMs` and `endOnSilence` are the adopted CEO relay's (`ADOPTED_CEO_REATTACH`); the canonical
+ * `holdMs` and `probeSilentDoor` are the adopted CEO relay's (`ADOPTED_CEO_REATTACH`); the canonical
  * CTO relay keeps both off. `holdMs` is how long a client request that arrives while the relay is
- * reattaching waits for the restored link instead of being answered at once; 0 answers it at once.
- * `endOnSilence` ends the relay when a door connects and then names nothing for a whole attempt —
- * a daemon older than its acknowledgement, after a rollback — rather than asking it again forever.
+ * reattaching — or one in flight when the link was lost that is safe to send again — waits for the
+ * restored link instead of being answered at once; 0 answers it at once.
+ * `probeSilentDoor` asks a door that let the connection in and named nothing for a whole attempt a
+ * `ping`. A daemon older than its acknowledgement (after a rollback) serves MCP at once and answers
+ * it as traffic, so the relay ends rather than asking it again forever; a current door that is still
+ * deciding — a daemon busy starting, seen after every deploy of 2026-12-01 — keeps the ping unread
+ * until it admits, so it is asked again instead of being given up on.
  */
 export interface ReattachPolicy {
   maxWaitMs: number;
@@ -156,7 +160,7 @@ export interface ReattachPolicy {
   attemptTimeoutMs: number;
   flushTimeoutMs: number;
   holdMs: number;
-  endOnSilence: boolean;
+  probeSilentDoor: boolean;
 }
 
 export const DEFAULT_REATTACH_POLICY: ReattachPolicy = {
@@ -166,7 +170,7 @@ export const DEFAULT_REATTACH_POLICY: ReattachPolicy = {
   attemptTimeoutMs: 35_000,
   flushTimeoutMs: 5_000,
   holdMs: 0,
-  endOnSilence: false,
+  probeSilentDoor: false,
 };
 
 /**
@@ -177,10 +181,48 @@ export const DEFAULT_REATTACH_POLICY: ReattachPolicy = {
  */
 export const ADOPTED_CEO_REATTACH: Partial<ReattachPolicy> = {
   holdMs: 120_000,
-  endOnSilence: true,
+  probeSilentDoor: true,
 };
 
 const MAX_HELD_REQUESTS = 64;
+
+const LIST_CHANGED = "notifications/tools/list_changed";
+
+/**
+ * Whether a request lost with its link may be sent once more to the restarted daemon: `ping`, `tools/list`, or a call of
+ * a tool the daemon itself listed as safe to repeat (`resendableNames`). The daemon marks a tool `readOnlyHint` when it
+ * changes nothing, and `idempotentHint` when its call runs under `idempotentMcpMutation` (`src/mcp/shared.ts`), which
+ * reserves the call's `idempotencyKey` before it runs and answers a second call from that record. An `idempotencyKey`
+ * in the arguments proves nothing by itself: a tool that never reserves it (`buzz_actor_bind`) ran twice on a resend
+ * (review of #1557). Anything else may already have taken effect and is answered "outcome unknown" instead.
+ */
+const resendable = (message: RelayedMessage, resendableTools: ReadonlySet<string>): boolean => {
+  if (message.method === "ping" || message.method === "tools/list") return true;
+  if (message.method !== "tools/call") return false;
+  const params = typeof message.params === "object" && message.params !== null ? message.params as { name?: unknown } : {};
+  return typeof params.name === "string" && resendableTools.has(params.name);
+};
+
+/** A whole tool list as a daemon answered `tools/list`, or null for an error or one page of several. */
+const listedTools = (message: RelayedMessage): unknown[] | null => {
+  if (typeof message.result !== "object" || message.result === null) return null;
+  const result = message.result as { tools?: unknown; nextCursor?: unknown };
+  if (!Array.isArray(result.tools) || result.nextCursor !== undefined) return null;
+  return result.tools;
+};
+
+/** The tools a list marks `readOnlyHint` or `idempotentHint`: the ones a lost call of may be sent once more. */
+const resendableNames = (tools: unknown[]): Set<string> => {
+  const names = new Set<string>();
+  for (const tool of tools) {
+    const described = (typeof tool === "object" && tool !== null ? tool : {}) as {
+      name?: unknown; annotations?: { readOnlyHint?: unknown; idempotentHint?: unknown } | null;
+    };
+    if (typeof described.name !== "string") continue;
+    if (described.annotations?.readOnlyHint === true || described.annotations?.idempotentHint === true) names.add(described.name);
+  }
+  return names;
+};
 
 /**
  * How long a relay that has not been admitted yet keeps asking. Before the first receipt there is no credential to
@@ -354,6 +396,10 @@ const parseAdmission = (value: unknown): Admission | null => {
  * when the daemon tells the client its tool list may have changed.
  */
 export const RESTORED_PING_PREFIX = "acp-relay-restored";
+/** The id prefix of the `tools/list` a restore asks to compare the restarted daemon's tools with the client's. */
+const RESTORED_TOOLS_PREFIX = "acp-relay-tools";
+/** The id prefix of the `ping` asked of a door that let the relay in and said nothing (`probeSilentDoor`). */
+const PROBE_PREFIX = "acp-relay-probe";
 
 /**
  * Review S2B-R2-01 — what a reconnect whose acknowledgement named `named` is admitted under, or null,
@@ -455,11 +501,14 @@ const performClaim = (
   });
 
 type ReattachOutcome =
-  | { kind: "admitted"; socket: Socket; tuple: Admission | null }
+  /** `probe` is the id of the ping asked before the acknowledgement came, whose answer follows it; null when none was. */
+  | { kind: "admitted"; socket: Socket; tuple: Admission | null; probe: string | null }
   | { kind: "unbound" }
   | { kind: "unavailable" }
   /** Connected, and nothing came back for the whole attempt. */
   | { kind: "silent" }
+  /** Connected, and the probe was answered as MCP traffic: a door older than its acknowledgement. */
+  | { kind: "unacknowledged" }
   | { kind: "refused"; reasonCode: string }
   | { kind: "malformed" };
 
@@ -478,19 +527,33 @@ const CTO_REATTACH_UNBOUND = "CTO_REATTACH_UNBOUND";
  * there (an older daemon) or one that never answers sends the caller to the claim. Any other
  * refusal is the daemon's answer about this process and ends the attach. An aborted attempt
  * destroys its socket and answers `unavailable`, so nothing it opened outlives it. One that
- * connected and then heard nothing answers `silent`, which every caller but an `endOnSilence`
- * reattach treats as `unavailable`.
+ * connected and then heard nothing answers `silent`, which every caller treats as `unavailable`.
+ *
+ * With `probe`, a door that is silent for `timeoutMs` is asked one `ping` under that id and given
+ * `timeoutMs` more (`ReattachPolicy.probeSilentDoor`): answered as MCP traffic, it is a door older than
+ * its acknowledgement (`unacknowledged`); acknowledged, the ping's answer follows on the admitted socket.
  */
-const attemptReattach = (socketPath: string, timeoutMs: number, signal?: AbortSignal): Promise<ReattachOutcome> =>
+const attemptReattach = (socketPath: string, timeoutMs: number, signal?: AbortSignal, probe?: string): Promise<ReattachOutcome> =>
   new Promise<ReattachOutcome>((resolveReattach) => {
     const socket = createConnection(socketPath);
     let received = Buffer.alloc(0);
     let settled = false;
     let connected = false;
+    let probed = false;
     socket.once("connect", () => {
       connected = true;
     });
-    const timer: NodeJS.Timeout = setTimeout(() => finish(connected ? { kind: "silent" } : { kind: "unavailable" }), timeoutMs);
+    let timer: NodeJS.Timeout | undefined;
+    const quiet = (): void => {
+      if (!connected) return finish({ kind: "unavailable" });
+      if (probe === undefined || probed) return finish({ kind: "silent" });
+      // A current door reads nothing before it admits, so the ping waits unread behind its acknowledgement.
+      probed = true;
+      socket.write(`${JSON.stringify({ jsonrpc: "2.0", id: probe, method: "ping" })}\n`);
+      timer = setTimeout(quiet, timeoutMs);
+      timer.unref();
+    };
+    timer = setTimeout(quiet, timeoutMs);
     timer.unref();
     const abandon = (): void => finish({ kind: "unavailable" });
     const finish = (outcome: ReattachOutcome): void => {
@@ -522,10 +585,14 @@ const attemptReattach = (socketPath: string, timeoutMs: number, signal?: AbortSi
       if (reply.ok === true) {
         // The daemon writes nothing after its acknowledgement until the client speaks; anything
         // already here belongs to the pipe, not to this reader.
+        // Put back only once this reader is off the socket: unshifted under it, the bytes come straight back to it
+        // and are read again without end. Behind a probe they are its answer, which follows the acknowledgement.
         const rest = received.subarray(boundary + 1);
+        finish({ kind: "admitted", socket, tuple: parseAdmission(reply.admitted), probe: probed ? probe ?? null : null });
         if (rest.length > 0) socket.unshift(rest);
-        return finish({ kind: "admitted", socket, tuple: parseAdmission(reply.admitted) });
+        return;
       }
+      if (probed && typeof parsed === "object" && parsed !== null && "jsonrpc" in parsed) return finish({ kind: "unacknowledged" });
       if (typeof reply.reasonCode !== "string") return finish({ kind: "malformed" });
       if (reply.reasonCode === CTO_REATTACH_UNBOUND) return finish({ kind: "unbound" });
       finish({ kind: "refused", reasonCode: reply.reasonCode });
@@ -1169,9 +1236,16 @@ const lineSplitter = (onLine: (line: string) => void, onOverflow: () => void): (
 /** A client request in flight, under the id the client gave it. */
 interface InFlightRequest {
   client: unknown;
+  /** Kept only for a request that may be sent once more if this link is lost (`resendable`), and was not already. */
+  resend: ClientRequest | null;
+  /** A `tools/list` asking for the whole list, whose answer is the list the client holds. */
+  listing: boolean;
 }
 
-/** A client request that arrived while the relay was reattaching, held for the restored link (`ReattachPolicy.holdMs`). */
+/**
+ * A client request held for the restored link (`ReattachPolicy.holdMs`): one that arrived while the relay was
+ * reattaching, or (`retry`) one in flight on the lost link that is safe to send once more.
+ */
 interface HeldRequest {
   id: unknown;
   key: string;
@@ -1179,6 +1253,7 @@ interface HeldRequest {
   message: RelayedMessage | null;
   bytes: number;
   timer: NodeJS.Timeout;
+  retry: boolean;
 }
 
 /** A request of the client's as it arrived: the line, byte for byte, and what it parsed to. */
@@ -1262,6 +1337,11 @@ const succeeded = (message: RelayedMessage): boolean => {
  *     result — and `notifications/initialized` — kept once written on a live connection — and
  *     swallows their answers, then asks a `ping` of its own whose answer ends the restore. A request
  *     the client was told was not sent changes none of it.
+ *   - **The client hears `tools/list_changed` only when its tools changed.** Once a daemon answered
+ *     the client's whole `tools/list`, the restore ends by asking the restarted daemon for its list
+ *     and tells the client only when it differs; the notifications the daemon sends a restoring
+ *     connection are the relay's to judge and are not passed on. A relay that never saw a whole list
+ *     asks nothing and passes them, as before.
  *   - **It holds nothing without bound** (PR1051-R4). The client's stdin pauses while stdout or the
  *     daemon's socket is not accepting writes, or while `MAX_PENDING_REQUESTS` requests are
  *     unanswered; the daemon's socket pauses while stdout is not accepting writes; and the exit
@@ -1279,8 +1359,10 @@ const succeeded = (message: RelayedMessage): boolean => {
  * with nothing to compare a reconnect against, so it ends when that connection closes, writing
  * nothing. And its `holdMs` is not 0: a request that arrives while reattaching waits, at most that
  * long and within `MAX_HELD_REQUESTS` and `MAX_LINE_BYTES`, and is sent once the restore ends —
- * or answered "not sent" when the wait runs out or the relay ends. Only a request that was never
- * written to any daemon is held; one written to the lost link is answered and never sent again.
+ * or answered "not sent" when the wait runs out or the relay ends. A request in flight on the lost
+ * link is held the same way only when it is `resendable` — a tool the daemon lists as read-only, or
+ * as answering a repeated key from its record — and then only once; any other is answered "outcome unknown"
+ * and never sent again. With `holdMs` 0 (the canonical CTO relay) every one of them is answered at once.
  */
 const relayWithReattach = (
   first: Socket,
@@ -1313,6 +1395,10 @@ const relayWithReattach = (
     /** The client's `initialize` a daemon answered with a result, replayed as the client sent it. */
     let clientInitialize: ClientRequest | null = null;
     let clientInitialized: string | null = null;
+    /** The whole tool list a daemon last gave the client, serialized; null while the relay has seen none. */
+    let toolsSeen: string | null = null;
+    /** The tools the daemon last listed as safe to repeat (`resendableNames`): a call of one is `resendable`. */
+    let resendableTools: ReadonlySet<string> = new Set();
     /** Counts the relay's own requests, whose ids are strings. */
     let internalIds = 0;
     /** Ends the relay's own requests on a live link when the relay ends. */
@@ -1373,8 +1459,11 @@ const relayWithReattach = (
       heldBytes -= entry.bytes;
       clearTimeout(entry.timer);
     };
-    /** Holds a request that arrived while reattaching; false when the policy or a bound says it is answered now. */
-    const hold = (id: unknown, line: string, message: RelayedMessage | null): boolean => {
+    /**
+     * Holds a request for the restored link; false when the policy or a bound says it is answered now. `retry` is one
+     * in flight on the lost link: it is sent once more and never again, and "not sent" means not sent again.
+     */
+    const hold = (id: unknown, line: string, message: RelayedMessage | null, retry = false): boolean => {
       if (policy.holdMs <= 0) return false;
       if (held.length >= MAX_HELD_REQUESTS) return false;
       const bytes = Buffer.byteLength(line, "utf8");
@@ -1385,9 +1474,10 @@ const relayWithReattach = (
         line,
         message,
         bytes,
+        retry,
         timer: setTimeout(() => {
           unhold(entry);
-          undelivered(id, "agent-control-plane did not come back in time; this request was not sent");
+          undelivered(id, `agent-control-plane did not come back in time; this request was not sent${retry ? " again" : ""}`);
         }, policy.holdMs),
       };
       held.push(entry);
@@ -1407,7 +1497,7 @@ const relayWithReattach = (
     const refuseHeld = (message: string): void => {
       for (const entry of [...held]) {
         unhold(entry);
-        undelivered(entry.id, message);
+        undelivered(entry.id, `${message}${entry.retry ? " again" : ""}`);
       }
     };
 
@@ -1491,12 +1581,18 @@ const relayWithReattach = (
       forward(link, line, message, id);
     }, () => protocolFailure("client line"));
     /** One client line onto the live `link`, noted where the restore and the in-flight table need it. */
-    const forward = (link: Link, line: string, message: RelayedMessage | null, id: unknown): void => {
+    const forward = (link: Link, line: string, message: RelayedMessage | null, id: unknown, retry = false): void => {
       // Every line leaves exactly as it arrived, under the client's own id.
       if (id !== undefined) {
         const key = idKey(id);
-        link.inFlight.set(key, { client: id });
-        noteReplayable(link, key, message as RelayedMessage, line);
+        const request = message as RelayedMessage;
+        const params = typeof request.params === "object" && request.params !== null ? request.params as { cursor?: unknown } : {};
+        link.inFlight.set(key, {
+          client: id,
+          resend: !retry && policy.holdMs > 0 && resendable(request, resendableTools) ? { message: request, line } : null,
+          listing: request.method === "tools/list" && params.cursor === undefined,
+        });
+        noteReplayable(link, key, request, line);
       } else if (message?.method === "notifications/initialized") {
         clientInitialized = line;
       }
@@ -1506,7 +1602,7 @@ const relayWithReattach = (
     const sendHeld = (link: Link): void => {
       for (const entry of [...held]) {
         unhold(entry);
-        forward(link, entry.line, entry.message, entry.id);
+        forward(link, entry.line, entry.message, entry.id, entry.retry);
       }
     };
     // Paused between chunks rather than inside one: a chunk is bounded by stdin's own high-water
@@ -1545,9 +1641,24 @@ const relayWithReattach = (
         const key = idKey(id);
         const waiter = link.waiters.get(key);
         if (waiter !== undefined) return waiter(message);
-        if (link.inFlight.delete(key)) settleReplayable(link, key, message as RelayedMessage);
+        const request = link.inFlight.get(key);
+        if (request !== undefined) {
+          link.inFlight.delete(key);
+          settleReplayable(link, key, message as RelayedMessage);
+          if (request.listing) noteToolList(message as RelayedMessage);
+        }
       }
+      // While a restore runs, the daemon's own list_changed (at the replayed `initialized`, and after the restoring
+      // ping) is the relay's to judge: `restore` compares the daemon's list with the one the client holds.
+      if (phase === "reattaching" && toolsSeen !== null && message?.method === LIST_CHANGED) return;
       toClient(line);
+    };
+
+    /** The client's whole tool list, as the daemon answered it: what a restore compares, and what may be resent. */
+    const noteToolList = (answer: RelayedMessage): void => {
+      const tools = listedTools(answer);
+      toolsSeen = tools === null ? null : JSON.stringify(tools);
+      if (tools !== null) resendableTools = resendableNames(tools);
     };
 
     const lost = (link: Link): void => {
@@ -1562,7 +1673,10 @@ const relayWithReattach = (
       if (admittedUnder === null) return end(stdinEnded ? ATTACH_EXIT.OK : ATTACH_EXIT.STREAM_CLOSED);
       const unanswered = [...link.inFlight.values()];
       link.inFlight.clear();
-      for (const { client } of unanswered) {
+      for (const { client, resend } of unanswered) {
+        // One that reads, or that the daemon answers from its idempotency record, is sent once more on the restored
+        // link when the policy holds requests; any other may have taken effect and is never sent again.
+        if (resend !== null && hold(client, resend.line, resend.message, true)) continue;
         undelivered(client, "the agent-control-plane connection closed before this request was answered; its outcome is unknown");
       }
       // A link lost while it was being restored is noticed by that restore, through its waiters,
@@ -1637,22 +1751,34 @@ const relayWithReattach = (
       });
 
     /**
-     * Restores a fresh link to where the lost one was; false when it closes or the wait ends meanwhile.
+     * Restores a fresh link to where the lost one was; null when it closes or the wait ends meanwhile, otherwise
+     * whether the client must be told its tools changed.
      *
-     * The last thing asked is a `ping` under an id of the relay's own, and its answer is the point at
-     * which the relay stops refusing the client: the daemon sends the client `tools/list_changed`
-     * once it has answered it.
+     * After the replayed `initialize` and `initialized` the relay asks a `ping` under an id of its own (the daemon
+     * sends `tools/list_changed` once it has answered it). When the client holds a whole tool list, it then asks the
+     * daemon's, and the answer is the point at which the relay stops refusing the client: the client is told only when
+     * that list differs from its own. Holding none, the ping's answer is that point and the daemon's notifications pass.
      */
-    const restore = async (link: Link, deadlineAt: number, signal: AbortSignal): Promise<boolean> => {
+    const restore = async (link: Link, deadlineAt: number, signal: AbortSignal): Promise<{ toolsChanged: boolean } | null> => {
       const initialize = clientInitialize;
+      let toolsChanged = false;
       if (initialize !== null) {
-        if ((await ask(link, initialize.message.id, initialize.line, deadlineAt, signal)) === null) return false;
+        if ((await ask(link, initialize.message.id, initialize.line, deadlineAt, signal)) === null) return null;
         if (clientInitialized !== null) link.socket.write(`${clientInitialized}\n`);
         const id = nextInternalId(link, RESTORED_PING_PREFIX);
         const answer = await ask(link, id, JSON.stringify({ jsonrpc: "2.0", id, method: "ping" }), deadlineAt, signal);
-        if (answer === null) return false;
+        if (answer === null) return null;
+        const seen = toolsSeen;
+        if (seen !== null) {
+          const listId = nextInternalId(link, RESTORED_TOOLS_PREFIX);
+          const listed = await ask(link, listId, JSON.stringify({ jsonrpc: "2.0", id: listId, method: "tools/list" }), deadlineAt, signal);
+          if (listed === null) return null;
+          const tools = listedTools(listed);
+          if (tools !== null) resendableTools = resendableNames(tools);
+          toolsChanged = tools === null || JSON.stringify(tools) !== seen;
+        }
       }
-      return current === link;
+      return current === link ? { toolsChanged } : null;
     };
 
     /** The one wait for a daemon that went away. */
@@ -1675,12 +1801,15 @@ const relayWithReattach = (
       for (;;) {
         if (phase !== "reattaching") return;
         if (left() <= 0) return expire();
-        const outcome = await attemptReattach(reattachSocketPath, Math.min(policy.attemptTimeoutMs, left()), abort.signal);
+        const probe = policy.probeSilentDoor ? `${PROBE_PREFIX}-${++internalIds}` : undefined;
+        const outcome = await attemptReattach(reattachSocketPath, Math.min(policy.attemptTimeoutMs, left()), abort.signal, probe);
         if (phase !== "reattaching") {
           if (outcome.kind === "admitted") outcome.socket.destroy();
           return;
         }
-        if (outcome.kind === "refused") {
+        // A daemon that is starting or busy refuses for a reason that clears by itself, and is asked again like one
+        // that is not listening yet or has not answered: neither is its answer about this process.
+        if (outcome.kind === "refused" && !RETRIED_REASON_CODES.has(outcome.reasonCode)) {
           io.stderr.write(`attach: reattach refused ${outcome.reasonCode}\n`);
           return end(ATTACH_EXIT.HANDSHAKE_REFUSED);
         }
@@ -1689,9 +1818,9 @@ const relayWithReattach = (
           io.stderr.write(`attach: reattach refused ${CTO_REATTACH_UNBOUND}\n`);
           return end(ATTACH_EXIT.HANDSHAKE_REFUSED);
         }
-        // A door that let the connection in and named nothing is older than its acknowledgement:
-        // asking it again would never end, so the relay ends and its client starts a new one.
-        if (outcome.kind === "silent" && policy.endOnSilence) {
+        // A door that let the connection in and answered the probe as MCP traffic is older than its
+        // acknowledgement: asking it again would never end, so the relay ends and its client starts a new one.
+        if (outcome.kind === "unacknowledged") {
           io.stderr.write("attach: reattach unacknowledged\n");
           return end(ATTACH_EXIT.UNAVAILABLE);
         }
@@ -1714,10 +1843,15 @@ const relayWithReattach = (
           // As this admission named it, role included: the one every later reconnect is compared with.
           admittedUnder = next;
           const link = open(outcome.socket, true);
-          if (await restore(link, deadlineAt, abort.signal)) {
+          // The probe's answer follows the acknowledgement on this link; it is the relay's, and reaches nobody.
+          const probed = outcome.probe;
+          if (probed !== null) link.waiters.set(idKey(probed), () => link.waiters.delete(idKey(probed)));
+          const restored = await restore(link, deadlineAt, abort.signal);
+          if (restored !== null) {
             clearTimeout(wait.deadline);
             waiting = null;
             phase = "live";
+            if (restored.toolsChanged) toClient(JSON.stringify({ jsonrpc: "2.0", method: LIST_CHANGED }));
             sendHeld(link);
             flow();
             return;
