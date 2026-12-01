@@ -1,12 +1,13 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { createServer, type Socket } from "node:net";
+import { createConnection, createServer, type Socket } from "node:net";
 import { PassThrough, type Readable, type Writable } from "node:stream";
 
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ATTACH_EXIT, RELAY_REATTACHING_ERROR, runAdoptedCeoAttachRelay, type ReattachPolicy } from "../../src/cli/attach-relay.ts";
+import { BuzzBindChallenges } from "../../src/buzz/buzz-bind-challenge.ts";
 import { allow, type Decision } from "../../src/core/errors.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
 import { startAdoptedCeoToolSocket, startLocalMcpListeners } from "../../src/daemon/agentcpd.ts";
@@ -454,5 +455,112 @@ describe("what a reconnect may carry", () => {
     expect(await settles(r.exit)).toBe(ATTACH_EXIT.UNAVAILABLE);
     expect(r.err()).toBe("attach: reattach unacknowledged\n");
     expect((await read).error).toMatchObject({ code: RELAY_REATTACHING_ERROR, message: expect.stringContaining("not sent") });
+  });
+});
+
+/**
+ * The real door and Hermes server behind a proxy that, once, carries a call of `tool` to the daemon and then drops the
+ * connection instead of passing on its answer: the call ran and the relay never heard, which is what a daemon restart in
+ * the middle of a call does to it. Every other line passes as it came, and every later connection is carried whole.
+ */
+const droppingAnswerOf = async (doorPath: string, tool: string): Promise<string> => {
+  const socketPath = join(stateDir(), "proxy.sock");
+  let dropped = false;
+  const lines = (onLine: (line: string) => void): ((chunk: Buffer) => void) => {
+    let pending = "";
+    return (chunk) => {
+      pending += chunk.toString("utf8");
+      for (let newline = pending.indexOf("\n"); newline >= 0; newline = pending.indexOf("\n")) {
+        const line = pending.slice(0, newline);
+        pending = pending.slice(newline + 1);
+        onLine(line);
+      }
+    };
+  };
+  const open = new Set<Socket>();
+  const proxy = createServer((client) => {
+    const daemon = createConnection(doorPath);
+    open.add(client).add(daemon);
+    client.on("error", () => undefined);
+    daemon.on("error", () => undefined);
+    client.on("close", () => daemon.destroy());
+    daemon.on("close", () => client.destroy());
+    const watched = new Set<string>();
+    client.on("data", lines((line) => {
+      const message = JSON.parse(line) as { id?: unknown; method?: string; params?: { name?: string } };
+      if (!dropped && message.method === "tools/call" && message.params?.name === tool) watched.add(JSON.stringify(message.id));
+      daemon.write(`${line}\n`);
+    }));
+    daemon.on("data", lines((line) => {
+      const message = JSON.parse(line) as { id?: unknown; method?: string };
+      if (message.method === undefined && watched.has(JSON.stringify(message.id))) {
+        dropped = true;
+        client.destroy();
+        daemon.destroy();
+        return;
+      }
+      client.write(`${line}\n`);
+    }));
+  });
+  await new Promise<void>((resolve) => proxy.listen(socketPath, () => resolve()));
+  closers.push(() => new Promise<void>((resolve) => {
+    for (const socket of open) socket.destroy();
+    proxy.close(() => resolve());
+  }));
+  return socketPath;
+};
+
+describe("a call whose answer a restart cut off, on the real Hermes tools (review of #1557)", () => {
+  it("runs doctor_run once: it records a DOCTOR_REPORT and refreshes measurements, so it is not sent again", async () => {
+    const daemon = await adoptedDaemon();
+    daemon.fixture.parents.set(process.pid, GATEWAY);
+    const doctor = vi.spyOn(daemon.fixture.h.cp.doctor, "run");
+    const r = inProcessRelay(await droppingAnswerOf(daemon.socketPath, "doctor_run"));
+    await r.initialize();
+    expect((await r.request("tools/list", {})).error).toBeUndefined();
+
+    const answered = await r.request("tools/call", { name: "doctor_run", arguments: { scope: "system" }, _meta: OWNER_TURN });
+    expect(answered.error).toMatchObject({ code: RELAY_REATTACHING_ERROR, message: expect.stringContaining("outcome is unknown") });
+    // The relay is back and serving; the call it could not answer ran once.
+    expect((await r.request("tools/call", { name: "continuity_status", arguments: {} })).error).toBeUndefined();
+    expect(doctor).toHaveBeenCalledTimes(1);
+    r.stdin.end();
+    expect(await settles(r.exit)).toBe(ATTACH_EXIT.OK);
+  });
+
+  it("runs buzz_actor_bind once: the idempotencyKey it is given is stripped, never reserved, so it is not sent again", async () => {
+    const fixture = adoptedFixture();
+    fixtures.push(fixture);
+    fixture.parents.set(process.pid, GATEWAY);
+    const dir = stateDir();
+    const listeners = await startLocalMcpListeners(fixture.h.cp, dir, MCP_TOKEN);
+    closers.push(() => listeners.close());
+    const challenges = new BuzzBindChallenges({
+      nowMs: () => fixture.h.clock.now().getTime(),
+      currentCeo: () => null,
+      bindable: () => allow(ReasonCode.OK, undefined),
+      bind: () => allow(ReasonCode.OK, undefined),
+      recordRefusal: () => undefined,
+    });
+    const mint = vi.spyOn(challenges, "mint");
+    const tools = await startAdoptedCeoToolSocket(fixture.h.cp, { lock: { held: () => true } }, dir, fixture.admission(), {
+      buzzBindChallenges: challenges,
+    });
+    closers.push(() => tools.close());
+    const r = inProcessRelay(await droppingAnswerOf(join(dir, ADOPTED_CEO_TOOL_SOCKET_FILENAME), "buzz_actor_bind"));
+    await r.initialize();
+    const listed = await r.request("tools/list", {});
+    expect(listed.error).toBeUndefined();
+
+    const answered = await r.request("tools/call", {
+      name: "buzz_actor_bind",
+      arguments: { idempotencyKey: "bind-once", actor: "a".repeat(64) },
+      _meta: OWNER_TURN,
+    });
+    expect(answered.error).toMatchObject({ code: RELAY_REATTACHING_ERROR, message: expect.stringContaining("outcome is unknown") });
+    expect((await r.request("tools/call", { name: "continuity_status", arguments: {} })).error).toBeUndefined();
+    expect(mint).toHaveBeenCalledTimes(1);
+    r.stdin.end();
+    expect(await settles(r.exit)).toBe(ATTACH_EXIT.OK);
   });
 });

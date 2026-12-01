@@ -189,23 +189,18 @@ const MAX_HELD_REQUESTS = 64;
 const LIST_CHANGED = "notifications/tools/list_changed";
 
 /**
- * Whether a request lost with its link may be sent once more to the restarted daemon: one that reads, or one ACP
- * answers from its idempotency record. A `tools/call` carrying a non-empty `idempotencyKey` is reserved under that key
- * before it runs and its stored answer replayed (`idempotentMcpMutation` in `src/mcp/shared.ts`), so a second send never
- * runs it twice; a tool the daemon lists as `annotations.readOnlyHint` changes nothing. Anything else may already have
- * taken effect and is answered "outcome unknown" instead.
+ * Whether a request lost with its link may be sent once more to the restarted daemon: `ping`, `tools/list`, or a call of
+ * a tool the daemon itself listed as safe to repeat (`resendableNames`). The daemon marks a tool `readOnlyHint` when it
+ * changes nothing, and `idempotentHint` when its call runs under `idempotentMcpMutation` (`src/mcp/shared.ts`), which
+ * reserves the call's `idempotencyKey` before it runs and answers a second call from that record. An `idempotencyKey`
+ * in the arguments proves nothing by itself: a tool that never reserves it (`buzz_actor_bind`) ran twice on a resend
+ * (review of #1557). Anything else may already have taken effect and is answered "outcome unknown" instead.
  */
-const resendable = (message: RelayedMessage, readOnlyTools: ReadonlySet<string>): boolean => {
+const resendable = (message: RelayedMessage, resendableTools: ReadonlySet<string>): boolean => {
   if (message.method === "ping" || message.method === "tools/list") return true;
   if (message.method !== "tools/call") return false;
-  const params = typeof message.params === "object" && message.params !== null
-    ? message.params as { name?: unknown; arguments?: unknown }
-    : {};
-  const args = typeof params.arguments === "object" && params.arguments !== null
-    ? params.arguments as { idempotencyKey?: unknown }
-    : {};
-  if (typeof args.idempotencyKey === "string" && args.idempotencyKey.trim().length > 0) return true;
-  return typeof params.name === "string" && readOnlyTools.has(params.name);
+  const params = typeof message.params === "object" && message.params !== null ? message.params as { name?: unknown } : {};
+  return typeof params.name === "string" && resendableTools.has(params.name);
 };
 
 /** A whole tool list as a daemon answered `tools/list`, or null for an error or one page of several. */
@@ -216,11 +211,15 @@ const listedTools = (message: RelayedMessage): unknown[] | null => {
   return result.tools;
 };
 
-const readOnlyNames = (tools: unknown[]): Set<string> => {
+/** The tools a list marks `readOnlyHint` or `idempotentHint`: the ones a lost call of may be sent once more. */
+const resendableNames = (tools: unknown[]): Set<string> => {
   const names = new Set<string>();
   for (const tool of tools) {
-    const described = (typeof tool === "object" && tool !== null ? tool : {}) as { name?: unknown; annotations?: { readOnlyHint?: unknown } | null };
-    if (typeof described.name === "string" && described.annotations?.readOnlyHint === true) names.add(described.name);
+    const described = (typeof tool === "object" && tool !== null ? tool : {}) as {
+      name?: unknown; annotations?: { readOnlyHint?: unknown; idempotentHint?: unknown } | null;
+    };
+    if (typeof described.name !== "string") continue;
+    if (described.annotations?.readOnlyHint === true || described.annotations?.idempotentHint === true) names.add(described.name);
   }
   return names;
 };
@@ -1361,8 +1360,8 @@ const succeeded = (message: RelayedMessage): boolean => {
  * nothing. And its `holdMs` is not 0: a request that arrives while reattaching waits, at most that
  * long and within `MAX_HELD_REQUESTS` and `MAX_LINE_BYTES`, and is sent once the restore ends —
  * or answered "not sent" when the wait runs out or the relay ends. A request in flight on the lost
- * link is held the same way only when it is `resendable` — it reads, or carries an `idempotencyKey`
- * the daemon answers from its record — and then only once; any other is answered "outcome unknown"
+ * link is held the same way only when it is `resendable` — a tool the daemon lists as read-only, or
+ * as answering a repeated key from its record — and then only once; any other is answered "outcome unknown"
  * and never sent again. With `holdMs` 0 (the canonical CTO relay) every one of them is answered at once.
  */
 const relayWithReattach = (
@@ -1398,8 +1397,8 @@ const relayWithReattach = (
     let clientInitialized: string | null = null;
     /** The whole tool list a daemon last gave the client, serialized; null while the relay has seen none. */
     let toolsSeen: string | null = null;
-    /** The tools the daemon last listed as `readOnlyHint`: a call of one is `resendable`. */
-    let readOnlyTools: ReadonlySet<string> = new Set();
+    /** The tools the daemon last listed as safe to repeat (`resendableNames`): a call of one is `resendable`. */
+    let resendableTools: ReadonlySet<string> = new Set();
     /** Counts the relay's own requests, whose ids are strings. */
     let internalIds = 0;
     /** Ends the relay's own requests on a live link when the relay ends. */
@@ -1590,7 +1589,7 @@ const relayWithReattach = (
         const params = typeof request.params === "object" && request.params !== null ? request.params as { cursor?: unknown } : {};
         link.inFlight.set(key, {
           client: id,
-          resend: !retry && policy.holdMs > 0 && resendable(request, readOnlyTools) ? { message: request, line } : null,
+          resend: !retry && policy.holdMs > 0 && resendable(request, resendableTools) ? { message: request, line } : null,
           listing: request.method === "tools/list" && params.cursor === undefined,
         });
         noteReplayable(link, key, request, line);
@@ -1655,11 +1654,11 @@ const relayWithReattach = (
       toClient(line);
     };
 
-    /** The client's whole tool list, as the daemon answered it: what a restore compares, and what is read-only. */
+    /** The client's whole tool list, as the daemon answered it: what a restore compares, and what may be resent. */
     const noteToolList = (answer: RelayedMessage): void => {
       const tools = listedTools(answer);
       toolsSeen = tools === null ? null : JSON.stringify(tools);
-      if (tools !== null) readOnlyTools = readOnlyNames(tools);
+      if (tools !== null) resendableTools = resendableNames(tools);
     };
 
     const lost = (link: Link): void => {
@@ -1775,7 +1774,7 @@ const relayWithReattach = (
           const listed = await ask(link, listId, JSON.stringify({ jsonrpc: "2.0", id: listId, method: "tools/list" }), deadlineAt, signal);
           if (listed === null) return null;
           const tools = listedTools(listed);
-          if (tools !== null) readOnlyTools = readOnlyNames(tools);
+          if (tools !== null) resendableTools = resendableNames(tools);
           toolsChanged = tools === null || JSON.stringify(tools) !== seen;
         }
       }

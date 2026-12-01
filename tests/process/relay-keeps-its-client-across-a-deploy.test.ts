@@ -41,7 +41,8 @@ const TUPLE: CanonicalCtoAdmittedTuple = {
 const READ_ONLY = { readOnlyHint: true };
 const TOOLS = [
   { name: "run_get", inputSchema: { type: "object" }, annotations: READ_ONLY },
-  { name: "run_create", inputSchema: { type: "object" } },
+  // As the daemon marks a write whose key it answers once (`idempotentMcpMutation`).
+  { name: "run_create", inputSchema: { type: "object" }, annotations: { idempotentHint: true } },
   { name: "note_append", inputSchema: { type: "object" } },
 ];
 const OTHER_TOOLS = [...TOOLS, { name: "run_archive", inputSchema: { type: "object" } }];
@@ -282,10 +283,11 @@ describe("a request in flight when the daemon goes away", () => {
     expect(await settles(r.exit)).toBe(ATTACH_EXIT.OK);
   });
 
-  it("is sent once more when it carries an idempotencyKey, which the daemon answers once whatever happened before", async () => {
+  it("is sent once more when the daemon lists its tool as idempotent, as it does a write it answers once per key", async () => {
     const daemon = await standInDaemon({ label: "first", holds: (message) => message.method === "tools/call" });
     const r = relay(daemon.socketPath);
     await r.initialize();
+    expect((await r.request("tools/list", {})).error).toBeUndefined();
     const write = r.request("tools/call", call("run_create", { idempotencyKey: "keyed-write", projectId: "p" }));
     expect(await until(() => carrying(daemon.lines[0], "keyed-write") === 1)).toBe(true);
 
