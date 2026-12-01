@@ -33,6 +33,8 @@ export const workHoldEvidence = (hold: WorkHold): Record<string, unknown> => ({
 export class WorkReadiness {
   #awaiting = false;
   #failed = new Map<string, readonly string[]>();
+  /** Runs to dispatch once released: those a start found queued, and those whose dispatch a hold refused. */
+  #deferredRuns = new Set<string>();
 
   constructor(private readonly integrityVerified: () => boolean = () => true) {}
 
@@ -46,6 +48,25 @@ export class WorkReadiness {
   reset(): void {
     this.#awaiting = false;
     this.#failed = new Map();
+    this.#deferredRuns = new Set();
+  }
+
+  /**
+   * A run to dispatch once its repositories are released: one a start found queued (the start used to dispatch them
+   * itself), or one whose dispatch a hold refused. A run created later and never refused is its creator's to dispatch.
+   */
+  deferRun(runId: string): void {
+    this.#deferredRuns.add(runId);
+  }
+
+  /** The deferred runs, in the order they were deferred. */
+  deferredRuns(): string[] {
+    return [...this.#deferredRuns];
+  }
+
+  /** A deferred run taken up (or no longer waiting): it is no longer resumed. */
+  forgetRun(runId: string): void {
+    this.#deferredRuns.delete(runId);
   }
 
   /**

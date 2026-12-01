@@ -148,6 +148,34 @@ describe("a run waits for the checks of its repository (Daemon, RunEngine.dispat
     }
   });
 
+  it("resumes the runs queued when the start opened its doors, not one created after them that nobody dispatched", async () => {
+    const h = makeHarness();
+    h.cp.credentials.install({ token: "test-token", creatorIdentity: "acme-bot" });
+    bindCeo(h);
+    const { projectId, repositoryId } = await registerFixtureProject(h);
+    const queuedAtStart = await queuedRun(h, projectId, repositoryId);
+    let finishProbe: () => void = () => undefined;
+    const probeHeld = new Promise<void>((resolve) => { finishProbe = resolve; });
+    const doctor = h.cp.doctor as unknown as { checkRepositories(): Promise<Finding[]> };
+    const probe = doctor.checkRepositories.bind(doctor);
+    vi.spyOn(doctor, "checkRepositories").mockImplementation(async () => { await probeHeld; return probe(); });
+    const daemon = new Daemon(h.cp, { stateDir: tempDir("acp-work-created-after-") });
+    try {
+      expect((await daemon.start()).allowed).toBe(true);
+      // Created while the checks run, and left for its creator to dispatch.
+      const createdAfter = await queuedRun(h, projectId, repositoryId);
+      finishProbe();
+      expect((await daemon.startupChecksSettled()).resumedRuns).toEqual([queuedAtStart]);
+      expect(h.cp.runs.require(createdAfter).state).toBe(RunState.QUEUED);
+      expect(dispatches(h, createdAfter)).toBe(0);
+      expect((await h.cp.runs.dispatch(createdAfter)).allowed).toBe(true);
+    } finally {
+      finishProbe();
+      await daemon.stop();
+      h.cp.close();
+    }
+  });
+
   it("a repository whose check fails keeps its run held while another repository's run starts, and its run starts once a check passes", async () => {
     const h = makeHarness();
     h.cp.credentials.install({ token: "test-token", creatorIdentity: "acme-bot" });

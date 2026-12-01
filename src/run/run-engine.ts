@@ -730,9 +730,11 @@ export class RunEngine {
     }
 
     // A run on a repository a serving daemon has not checked yet, or found failing, does not start: it stays QUEUED,
-    // nothing is provisioned, and the daemon dispatches it once the repository passes (`Daemon`'s held-work pass).
+    // nothing is provisioned, and the daemon dispatches it once the repository passes (`Daemon`'s held-work pass, which
+    // takes up the runs `WorkReadiness.deferRun` remembers).
     const held = this.workHold(runId);
     if (held) {
+      this.#workReadiness?.deferRun(runId);
       const evidence = { runId, repositoryIdentity: held.repositoryIdentity, ...workHoldEvidence(held.hold) };
       this.audit.record({
         kind: "RUN_DISPATCH_DEFERRED",

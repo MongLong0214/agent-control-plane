@@ -1609,6 +1609,9 @@ export class Daemon {
       // full integrity check has not passed. Queued runs, finalizations and resident projects are resumed then, by the
       // held-work pass (`afterProbingDoctor`), not here.
       this.cp.workReadiness.awaitChecks();
+      // The runs this start used to dispatch itself: the ones queued as it opens its doors. A run created after that
+      // is its creator's to dispatch, and joins them only if a hold refuses its dispatch.
+      for (const run of this.cp.runs.list({ state: RunState.QUEUED })) this.cp.workReadiness.deferRun(run.runId);
       this.#serving = { report, stallNotice: options.stallNotice };
       this.#firstProbePending = true;
       this.#workReadyAt = null;
@@ -1858,20 +1861,28 @@ export class Daemon {
   }
 
   /**
-   * The work `afterProbingDoctor` released: the queued runs on a released repository (every one, once the start's
-   * checks have reported) that no other hold keeps, then the finalization sweep, and, after a start, the resident
-   * projects. A run still held is not asked, so no deferral is recorded for it again.
+   * The work `afterProbingDoctor` released: the deferred runs (`WorkReadiness.deferRun`) on a released repository, or
+   * every one once the start's checks have reported, that no other hold keeps, each asked once; then the finalization
+   * sweep, and, after a start, the resident projects. A run still held is not asked, so no deferral is recorded for it
+   * again, and it stays deferred.
    */
   private async resumeHeldWork(released: { all: boolean; released: string[] }): Promise<StartupWork> {
     const resumedRuns: string[] = [];
-    for (const run of this.cp.runs.list({ state: RunState.QUEUED })) {
+    for (const runId of this.cp.workReadiness.deferredRuns()) {
+      const run = this.cp.runs.get(runId);
+      if (!run || run.state !== RunState.QUEUED) {
+        this.cp.workReadiness.forgetRun(runId);
+        continue;
+      }
       if (!released.all) {
-        const identities = this.cp.runs.repositoriesOf(run.runId).map((repository) => repository.identity);
+        const identities = this.cp.runs.repositoriesOf(runId).map((repository) => repository.identity);
         if (!identities.some((identity) => released.released.includes(identity))) continue;
       }
-      if (this.cp.runs.workHold(run.runId)) continue;
-      const dispatched = await this.cp.runs.dispatch(run.runId);
-      if (dispatched.allowed) resumedRuns.push(run.runId);
+      if (this.cp.runs.workHold(runId)) continue;
+      // Taken up before it is asked: a dispatch a hold refuses again defers it again.
+      this.cp.workReadiness.forgetRun(runId);
+      const dispatched = await this.cp.runs.dispatch(runId);
+      if (dispatched.allowed) resumedRuns.push(runId);
     }
     const resumedFinalizations = await this.resumeApprovedRuns();
     if (released.all) await this.resumeResidentProjects();
