@@ -118,7 +118,7 @@ const harness = (core: Core, store?: ChannelStateStore, backlog?: () => { eventI
     await relay.settled();
   };
   const poll = async () => { scheduler.advance(IN_BAND_POLL_MS); await relay.settled(); };
-  return { relay, notifications, diagnostics, connect, hear, poll, scheduler };
+  return { relay, notifications, diagnostics, connect, hear, poll, scheduler, sent };
 };
 
 describe("a CEO event is delivered by the CEO's standing, from the one record", () => {
@@ -344,6 +344,57 @@ describe("a held event is kept until the session has it, and never delivered twi
     await two.poll();
     expect(two.notifications).toEqual([]);
     expect(two.diagnostics.join("\n")).toContain("discarding held event");
+  });
+
+  it("for a held event the relay delivered, reading the queue on every poll and reconnect changes neither the subscription nor what is delivered, A, B, A and a replay included", async () => {
+    const core = makeCore();
+    bindCeo(core, ceoPub);
+    lose(core);
+    const event = mention(ceoKey, "for A only");
+    const rows: { eventId: string; event: typeof event }[] = [];
+    const reads = await run(core, undefined, () => rows);
+    const never = await run(core, undefined);
+    const both = async (step: (h: typeof reads) => Promise<void>) => { await step(reads); await step(never); };
+    await both((h) => h.hear(event));
+    // The daemon queued it too, and it stays PENDING: the channel never handed it over.
+    rows.push({ eventId: event.id, event });
+    bindCeo(core, getPublicKey(generateSecretKey()));
+    await both((h) => h.poll());
+    revoke(core, "CEO rotated back");
+    bindCeo(core, ceoPub);
+    await both((h) => h.poll());
+    await both((h) => h.poll());
+    // A reconnect: the channel that reads the queue reads it again before it subscribes.
+    await both((h) => h.connect());
+    expect(reads.notifications).toEqual([]);
+    const subscriptions = (h: typeof reads) => h.sent.filter((f) => f[0] === "REQ");
+    expect(subscriptions(reads)).toEqual(subscriptions(never));
+    // Whatever the relay's replay of it then does, it does the same with or without the queue's reads.
+    await both((h) => h.hear(event));
+    expect(reads.notifications.map((n) => n.content)).toEqual(never.notifications.map((n) => n.content));
+  });
+
+  it("does not deliver from its first read of the queue a held event the poll discarded before the relay accepted the channel", async () => {
+    const core = makeCore();
+    const first = bindCeo(core, ceoPub);
+    lose(core);
+    expect(core.sessions.transition(first.sessionId, SessionLifecycle.STOPPED, "gone").allowed).toBe(true);
+    const m = memory();
+    const event = mention(ceoKey, "for A only");
+    const one = await run(core, m.store);
+    await one.hear(event);
+    one.relay.close();
+    const second = bindCeo(core, getPublicKey(generateSecretKey()));
+    revoke(core, "CEO rotated back");
+    expect(core.sessions.transition(second.sessionId, SessionLifecycle.STOPPED, "rotated").allowed).toBe(true);
+    bindCeo(core, ceoPub);
+    // The poll starts at the MCP initialize, which can come before the relay accepts the channel.
+    const two = harness(core, m.store, () => [{ eventId: event.id, event }]);
+    two.relay.startInBandNotices();
+    await two.relay.settled();
+    expect(two.diagnostics.join("\n")).toContain("discarding held event");
+    await two.connect();
+    expect(two.notifications).toEqual([]);
   });
 });
 
