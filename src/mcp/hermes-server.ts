@@ -79,6 +79,11 @@ const contractSchema = z.object({
 });
 
 const mutation = { idempotencyKey: z.string().min(1) };
+/**
+ * A tool that reads and changes nothing. The adopted CEO relay sends a call of one again after a daemon restart
+ * cut its answer off (`resendable` in src/cli/attach-relay.ts), so mark only a tool whose second call is harmless.
+ */
+const READ_ONLY = { readOnlyHint: true } as const;
 
 /**
  * Inputs from the composition root are reduced to function-only capabilities before a server
@@ -800,7 +805,7 @@ const createHermesServerFromPort = (
 
   server.registerTool(
     "run_get",
-    { description: "Fetch a run with its artifacts, tasks and evidence index.", inputSchema: { runId: z.string() } },
+    { description: "Fetch a run with its artifacts, tasks and evidence index.", inputSchema: { runId: z.string() }, annotations: READ_ONLY },
     async (args) => read(() => {
       const view = port.runView(args.runId);
       return view ? ok(view) : respond(deny(ReasonCode.NOT_FOUND, "unknown run", { runId: args.runId }));
@@ -820,6 +825,7 @@ const createHermesServerFromPort = (
         offset: z.number().int().min(0).default(0),
         limit: z.number().int().min(1).max(ARTIFACT_GET_MAX_CHARS).default(ARTIFACT_GET_MAX_CHARS),
       },
+      annotations: READ_ONLY,
     },
     async (args) => read(() => {
       const part = port.artifactPart(args.runId, args.artifactId, args.offset, args.limit);
@@ -862,6 +868,7 @@ const createHermesServerFromPort = (
         cursor: z.string().max(4096).optional(),
         pageChars: z.number().int().min(1).max(PR_EVIDENCE_DIFF_PAGE_MAX_CHARS).default(PR_EVIDENCE_DIFF_PAGE_MAX_CHARS),
       },
+      annotations: READ_ONLY,
     },
     async (args, extra) => read(async () => {
       const peer = authenticateMcpPeer(authenticate);
@@ -903,6 +910,7 @@ const createHermesServerFromPort = (
         commit: z.string().max(64),
         path: z.string().min(1).max(1024),
       },
+      annotations: READ_ONLY,
     },
     async (args, extra) => read(async () => {
       const peer = authenticateMcpPeer(authenticate);
@@ -928,7 +936,7 @@ const createHermesServerFromPort = (
   );
   server.registerTool(
     "project_get",
-    { description: "Project identity, active contract, and CI: declared workflows with their last recorded observation.", inputSchema: { projectId: z.string() } },
+    { description: "Project identity, active contract, and CI: declared workflows with their last recorded observation.", inputSchema: { projectId: z.string() }, annotations: READ_ONLY },
     async (args) => read(() => {
       const view = port.projectView(args.projectId);
       return view ? ok(view) : respond(deny(ReasonCode.NOT_FOUND, "unknown project", { projectId: args.projectId }));
@@ -997,12 +1005,12 @@ const createHermesServerFromPort = (
   );
   server.registerTool(
     "doctor_run",
-    { description: "Run a read-only doctor pass.", inputSchema: { scope: z.enum(["system", "project", "cto", "run", "session", "capacity", "github", "worktree"]).default("system"), target: z.string().optional() } },
+    { description: "Run a read-only doctor pass.", inputSchema: { scope: z.enum(["system", "project", "cto", "run", "session", "capacity", "github", "worktree"]).default("system"), target: z.string().optional() }, annotations: READ_ONLY },
     async (args) => read(async () => ok(await port.doctorRun(args.scope, args.target))),
   );
   server.registerTool(
     "continuity_status",
-    { description: "Current continuity mode and coverage plan.", inputSchema: {} },
+    { description: "Current continuity mode and coverage plan.", inputSchema: {}, annotations: READ_ONLY },
     async () => read(() => ok(port.continuityStatus())),
   );
   server.registerTool(

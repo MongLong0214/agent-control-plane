@@ -402,11 +402,12 @@ describe("what a reconnect may carry", () => {
     expect(await settles(r.exit)).toBe(ATTACH_EXIT.OK);
   });
 
-  it("answers a write that was on the lost connection, never sends it again, and serves the next call", async () => {
+  it("answers a write with no idempotencyKey that was on the lost connection, never sends it again, and serves the next call", async () => {
     const daemon = await standInDaemon(TUPLE, (method) => method === "tools/call");
     const r = inProcessRelay(daemon.socketPath);
     await r.initialize();
-    const write = r.request("tools/call", runCreate("in-flight-at-the-restart"));
+    // Keyed, it would be sent once more (relay-keeps-its-client-across-a-deploy.test.ts): the daemon answers a key once.
+    const write = r.request("tools/call", { name: "note_append", arguments: { text: "in-flight-at-the-restart" } });
     await vi.waitFor(() => expect(methodsOf(daemon.lines[0])).toContain("tools/call"));
 
     await daemon.stop();
@@ -433,8 +434,20 @@ describe("what a reconnect may carry", () => {
     await daemon.stop();
     await sleep(LOSS_SEEN_MS);
     const read = r.request("tools/list", {});
-    // A daemon older than the acknowledgement: it admits, says nothing, and waits for the client.
-    const older = createServer((socket) => socket.on("error", () => undefined));
+    // A daemon older than the acknowledgement: it admits, says nothing, and serves MCP to whoever speaks, so it
+    // answers the ping the relay asks of a door that stayed silent. A current door that is merely slow does not.
+    const older = createServer((socket) => {
+      socket.on("error", () => undefined);
+      let pending = "";
+      socket.on("data", (chunk: Buffer) => {
+        pending += chunk.toString("utf8");
+        for (let newline = pending.indexOf("\n"); newline >= 0; newline = pending.indexOf("\n")) {
+          const message = JSON.parse(pending.slice(0, newline)) as { id?: unknown };
+          pending = pending.slice(newline + 1);
+          if (message.id !== undefined) socket.write(`${JSON.stringify({ jsonrpc: "2.0", id: message.id, result: {} })}\n`);
+        }
+      });
+    });
     await new Promise<void>((resolve) => older.listen(daemon.socketPath, () => resolve()));
     closers.push(() => new Promise<void>((resolve) => older.close(() => resolve())));
 
