@@ -6318,7 +6318,14 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
   databaseOpened = true;
   raiseTestSignalAt("after-check");
 
-  const cp = new ControlPlane({ ...config, databaseMigrationLock: startLock, servingEntrypoint: realpathSync(fileURLToPath(import.meta.url)) });
+  const cp = new ControlPlane({
+    ...config,
+    databaseMigrationLock: startLock,
+    servingEntrypoint: realpathSync(fileURLToPath(import.meta.url)),
+    // The start opens with quick_check, not the full integrity_check: every backup takes the full one, a deploy's
+    // online backup minutes before this start included, and the start's doors wait on whatever this open costs.
+    databaseIntegrityCheck: "quick_check",
+  });
   cp.review.attach({ servingRuntimeEventId: recordBootstrapServingRuntime(cp.audit, import.meta.url) });
 
   // A migration that ran did so because someone approved it, and the approval names them.

@@ -688,8 +688,8 @@ export class Daemon {
   #bootstrapBlocking: BlockingFinding[] = [];
   /** #1189 D1 — what this start is stalled on, in `health.json` until a start succeeds. */
   #startStall: StartStall | null = null;
-  /** The capacity measurement a start takes once it has returned; settled, never rejected. */
-  #startupMeasurement: Promise<void> = Promise.resolve();
+  /** The checks a start defers until it has returned; settled, never rejected. */
+  #startupChecks: Promise<void> = Promise.resolve();
   // A counter, not a one-shot waiter: an observation can land while the park is inside its
   // re-check, and a signal delivered to nobody must not be discarded. The park compares the
   // counter against what it last consumed, so it only sleeps when nothing is outstanding.
@@ -1503,9 +1503,9 @@ export class Daemon {
       this.cp.outbox.startCeoNotificationAttemptJournal();
       this.installContinuityCoordinator();
       await this.reapReviewerEgress();
-      // No capacity measurement here: it is taken once this start has returned (below), so a provider CLI
-      // that hangs delays no door. The startup doctor reports what is persisted, as a deferred sweep.
-      let report = await this.reconcile({ measureCapacity: false });
+      // No capacity measurement and no host or git probe here: they run once this start has returned (below), so
+      // a provider CLI that hangs or a slow checkout delays no door. The startup doctor reports them as deferred.
+      let report = await this.reconcile({ measureCapacity: false, probeHost: false });
       this.writeHealth(report);
 
       if (report.doctorStatus === "BLOCKED" || report.doctorStatus === "ERROR") {
@@ -1592,11 +1592,20 @@ export class Daemon {
         kind: "DAEMON_STARTED",
         evidence: { pid: process.pid, startedAt, reconcile: report },
       });
-      // The measurement the start used to wait on, taken now with the same two steps: the provider refresh,
-      // then a system doctor whose sweep measures each role and writes health.json.
-      this.#startupMeasurement = this.runPeriodic("startup_capacity_measurement", async () => {
+      // What the start used to wait on, run now: the repository observation, the provider refresh, then a full
+      // system doctor (role capacity, host, repositories, worktrees) that writes health.json and DOCTOR_REPORT. A
+      // finding that would have refused this start no longer holds the doors already open; it is recorded as a
+      // stall of a serving daemon and told to the CEO through the start's own notice route.
+      const startReport = report;
+      const stallNotice = options.stallNotice;
+      this.#startupChecks = this.runPeriodic("startup_deferred_checks", async () => {
+        await this.observeRepositories();
         await this.refreshCapacitySensors();
-        await this.runSystemDoctorCheck();
+        const full = await this.runSystemDoctorCheck();
+        const blocking = blockingFindingsOf(full);
+        if (blocking.length > 0) {
+          await this.recordStartStall({ ...startReport, doctorStatus: full.status, blockingFindings: blocking }, "SERVING", stallNotice);
+        }
       }).catch(() => undefined);
       return allow(ReasonCode.OK, report);
     } catch (err) {
@@ -1675,7 +1684,7 @@ export class Daemon {
    *     with or without them -- so what this adds there is a report that names the same conditions
    *     as every other, and the stall findings it passes are still its own.
    */
-  private async runSystemDoctorCheck(options: { measureCapacity?: boolean } = {}): Promise<DoctorReport> {
+  private async runSystemDoctorCheck(options: { measureCapacity?: boolean; probeHost?: boolean } = {}): Promise<DoctorReport> {
     const startedAt = this.cp.clock.nowIso();
     let report: DoctorReport;
     // The `try` covers the evaluation and nothing else. It used to wrap the success path's
@@ -1885,12 +1894,12 @@ export class Daemon {
   }
 
   /** §34.5 — the documented restart sequence, in order. */
-  /** Settles once the capacity measurement the last start took after returning has finished (`start`). */
-  startupCapacityMeasured(): Promise<void> {
-    return this.#startupMeasurement;
+  /** Settles once the checks the last start deferred until it had returned have run (`start`). */
+  startupChecksSettled(): Promise<void> {
+    return this.#startupChecks;
   }
 
-  async reconcile(options: { measureCapacity?: boolean } = {}): Promise<ReconcileReport> {
+  async reconcile(options: { measureCapacity?: boolean; probeHost?: boolean } = {}): Promise<ReconcileReport> {
     const expiredClaims = this.cp.claims.expireOverdue();
     const expiredMessages = this.cp.outbox.expireOverdue();
     const reclaimedFinalizationAttempts = this.#finalizer.reclaimExpiredAttempts();
@@ -1900,7 +1909,7 @@ export class Daemon {
     const releasedCandidateAttempts = this.cp.watchdog.releaseAttemptsOfEndedDaemons();
 
     const sessionsMarkedError = this.settleDeadSessions();
-    await this.observeRepositories();
+    if (options.probeHost !== false) await this.observeRepositories();
 
     // #512 — a worker turn this control plane launched is never re-invoked. Its recorded process is
     // killed only when pid, OS start time and ownership all match; otherwise nothing is killed and

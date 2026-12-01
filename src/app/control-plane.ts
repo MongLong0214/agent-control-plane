@@ -100,6 +100,8 @@ export interface ControlPlaneConfig {
    * lease rather than contending with it. Absent, `Db` takes the lock itself for a migration, as before.
    */
   databaseMigrationLock?: SingleInstanceLock;
+  /** The integrity pragma the database open runs (`DbOpenOptions.integrityCheck`); the daemon's start takes `quick_check`. */
+  databaseIntegrityCheck?: "integrity_check" | "quick_check";
   /**
    * Identities that may act as the owner (§21). Empty means this deployment has no owner
    * identity, so no human gate can be satisfied — an explicit absence, never an implicit
@@ -512,6 +514,7 @@ export class ControlPlane {
     this.db = new Db(config.databasePath, {
       ...(config.databaseTemporaryStorage === undefined ? {} : { temporaryStorage: config.databaseTemporaryStorage }),
       ...(config.databaseMigrationLock === undefined ? {} : { migrationLock: config.databaseMigrationLock }),
+      ...(config.databaseIntegrityCheck === undefined ? {} : { integrityCheck: config.databaseIntegrityCheck }),
     });
     // Everything after the database handle exists, wrapped because the coordinator below claims
     // the materialization capability and this constructor can still throw afterwards — rejecting

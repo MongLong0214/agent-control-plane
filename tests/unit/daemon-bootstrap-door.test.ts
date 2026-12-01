@@ -215,7 +215,7 @@ describe("#582: reading a quota must not be able to stop the daemon starting", (
 
     expect(started.allowed, started.allowed ? "" : started.message).toBe(true);
     // The refresh now runs once the start has returned, under the same budget.
-    await daemon.startupCapacityMeasured();
+    await daemon.startupChecksSettled();
     expect(harness.cp.audit.byKind("CAPACITY_REFRESH_ABANDONED")).toHaveLength(1);
     await daemon.stop();
     held.release?.();

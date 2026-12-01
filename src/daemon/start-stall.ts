@@ -29,10 +29,13 @@ import type { BlockingFinding } from "./daemon.ts";
  * crash-loop threshold: then the backoff has shown it does not clear it, and it is routed the same way.
  * Either is one incident of `ceo-incident-notices.ts` (RESOURCE_STALLED, subject `daemon-start`, episode
  * the stall's id), which owns its dedup and its re-delivery to a CEO that replaced the one it was sent to.
- * The notice says the start is refused and that ACP's action path is not running. Nothing here moves a
- * run: a refused or parked start completes, fails and dispatches nothing, and the blocked runs are
- * reported with whether any execution of theirs was ever started, so whoever resumes them knows which
- * may have effects to check first.
+ * The notice says the start is refused and that ACP's action path is not running; a SERVING stall's says the daemon
+ * serves and that what the findings name can fail, and a finding text written for a refused start has its serving
+ * wording there (`servingAction`). Its stall id is bounded by the start it follows, so it needs no route revision.
+ * A SERVING stall is no refusal, so it never counts toward a crash loop: a TRANSIENT-only one is routed to no one.
+ * Nothing here moves a run: a refused or parked start completes, fails and dispatches nothing, and the blocked runs
+ * are reported with whether any execution of theirs was ever started, so whoever resumes them knows which may have
+ * effects to check first.
  */
 export type StartStallCause = "PERMANENT" | "TRANSIENT";
 
@@ -54,6 +57,8 @@ interface StartFindingClass {
   repairOwner: StartStallRepairOwner;
   basis: string;
   recoveryAction: string;
+  /** The statement for a SERVING stall, where `recoveryAction` would say a start that is serving stays refused. */
+  servingAction?: string;
 }
 
 const permanent = (repairOwner: StartStallRepairOwner, basis: string, recoveryAction: string): StartFindingClass =>
@@ -80,7 +85,11 @@ const START_FINDING_CLASSES: Readonly<Record<string, StartFindingClass>> = {
   TRUSTED_GATE_CREDENTIAL_PERMISSIONS: permanent("OWNER", "SECURITY", "restrict the secret directory to owner-only access, then restart the daemon"),
   CANONICAL_TURN_CONTRADICTED: permanent("CEO", "SECURITY", "nothing is requested of anyone: two records disagree on how a conversation turn ended, so this start stays refused; resolution is an operator-socket action (agentctl conversation adjudicate)"),
   // A checkout that is not there or not a repository: its registration, or the owner-gated project suspend.
-  REPOSITORY_UNREADABLE: permanent("CEO", "OWNER_GATED", "nothing is requested of anyone: a registered checkout is missing or not a repository, so this start stays refused; re-registering it or suspending its project is an open decision"),
+  REPOSITORY_UNREADABLE: {
+    ...permanent("CEO", "OWNER_GATED", "nothing is requested of anyone: a registered checkout is missing or not a repository, so this start stays refused; re-registering it or suspending its project is an open decision"),
+    // A start no longer probes its checkouts before it serves, so this is the text the CEO is told in practice.
+    servingAction: "nothing is requested of anyone: a registered checkout is missing or not a repository; the daemon serves, and work on it can fail; re-registering it or suspending its project is an open decision",
+  },
   // The restart reconcile marks a dead session ERROR and stops there: a binding it still holds or a run
   // it still owns is released by the daemon's own liveness sweep, once the daemon is running.
   SESSION_PROCESS_MISSING: permanent("CEO", "DEAD_SESSION", "nothing is requested of anyone: a dead session still holds a binding or owns work, so this start stays refused; releasing them is an open decision, and no operator door opens while starts refuse"),
@@ -96,12 +105,20 @@ const START_FINDING_CLASSES: Readonly<Record<string, StartFindingClass>> = {
   WORKTREE_PROBE_FAILED: transient("PROBE", "the next start inspects the worktrees again; if it keeps failing, restore the checkout"),
 };
 
-export const classifyStartFinding = (finding: BlockingFinding): ClassifiedStartFinding => {
-  const known = START_FINDING_CLASSES[finding.code] ??
+export const classifyStartFinding = (finding: BlockingFinding, phase?: StartStall["phase"]): ClassifiedStartFinding => {
+  const { servingAction, ...known } = START_FINDING_CLASSES[finding.code] ??
     (finding.code.startsWith("ROLE_COVERAGE_") || finding.code.startsWith("CAPACITY_")
       ? transient("COVERAGE", "the next capacity reading may restore coverage; an operator observation can also clear it")
-      : permanent("CEO", "UNCLASSIFIED", "nothing is requested of anyone: this start is blocked on a finding whose cause is unconfirmed, and it stays refused; the startup doctor report carries that finding's evidence"));
-  return { code: finding.code, scope: finding.scope, ...known };
+      : {
+        ...permanent("CEO", "UNCLASSIFIED", "nothing is requested of anyone: this start is blocked on a finding whose cause is unconfirmed, and it stays refused; the startup doctor report carries that finding's evidence"),
+        servingAction: "nothing is requested of anyone: a check this start ran once its doors were open found a finding whose cause is unconfirmed; the daemon serves, and the doctor report carries its evidence",
+      });
+  return {
+    code: finding.code,
+    scope: finding.scope,
+    ...known,
+    ...(phase === "SERVING" && servingAction !== undefined ? { recoveryAction: servingAction } : {}),
+  };
 };
 
 /** A run a stalled start holds back: nonterminal, and whether any execution of it was ever started. */
@@ -117,7 +134,11 @@ export interface StartStallRun {
 }
 
 export interface StartStall {
-  phase: "REFUSED" | "PARKED";
+  /**
+   * `SERVING` is a start that opened its doors and then found, in the checks it defers until it has returned (host,
+   * repositories, worktrees, capacity), a finding that would have refused it: told the same way, not held for it.
+   */
+  phase: "REFUSED" | "PARKED" | "SERVING";
   cause: StartStallCause;
   /** A TRANSIENT stall whose refusal reached the crash-loop threshold: the backoff is not clearing it. */
   crashLoop: boolean;
@@ -311,7 +332,7 @@ export const describeStartStall = (
 ): StartStall => {
   const { db } = ports;
   const findings = blockingFindings
-    .map(classifyStartFinding)
+    .map((finding) => classifyStartFinding(finding, phase))
     .sort((a, b) => (a.code === b.code ? a.scope.localeCompare(b.scope) : a.code.localeCompare(b.code)));
   const cause: StartStallCause = findings.some((finding) => finding.cause === "PERMANENT") ? "PERMANENT" : "TRANSIENT";
   const crashLooping = cause === "TRANSIENT" && crashLoop;
@@ -332,9 +353,11 @@ export const describeStartStall = (
           phase,
           cause,
           crashLoop: crashLooping,
-          startRefused: true,
-          acpActionPath: "NOT_RUNNING",
-          blocker: phase === "PARKED"
+          startRefused: phase !== "SERVING",
+          acpActionPath: phase === "SERVING" ? "RUNNING" : "NOT_RUNNING",
+          blocker: phase === "SERVING"
+            ? "the daemon is serving and dispatch has resumed, but a startup check it ran after opening its doors found what would have refused the start; nothing waits on it, and the findings name who can clear them"
+            : phase === "PARKED"
             ? "the daemon start is refused: it is parked on its startup doctor, dispatch is not resumed and ACP's action path is not running; only the operator bootstrap door is open"
             : crashLooping
               ? "the daemon start is refused and ACP's action path is not running: its startup doctor keeps blocking on findings the restart backoff has not cleared"
@@ -342,8 +365,12 @@ export const describeStartStall = (
           findings,
           blockedRunCount: runs.length,
           blockedRuns,
-          runEffect: "no run was completed, failed or dispatched by this start; a run whose execution ran may have effects to check before it runs again",
-          whyItMatters: "until a start succeeds no run is dispatched and no ACP tool acts on the CEO's behalf; the findings name who can clear them",
+          runEffect: phase === "SERVING"
+            ? "this start resumed dispatch before the check ran; a run on a repository the findings name may fail on it"
+            : "no run was completed, failed or dispatched by this start; a run whose execution ran may have effects to check before it runs again",
+          whyItMatters: phase === "SERVING"
+            ? "ACP is acting, so nothing is held for these findings; until they are cleared, work on what they name can fail"
+            : "until a start succeeds no run is dispatched and no ACP tool acts on the CEO's behalf; the findings name who can clear them",
         },
       }));
   return { phase, cause, crashLoop: crashLooping, stallId, findings, blockedRunCount: runs.length, blockedRuns, routing };

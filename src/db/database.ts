@@ -158,6 +158,13 @@ export interface DbOpenOptions {
    * this open will consider is the one on disk.
    */
   migrationApproval?: MigrationApproval;
+  /**
+   * The integrity pragma this open runs. `quick_check` is the daemon start's (`agentcpd`): it reads every page and
+   * b-tree but skips the index-to-table comparison, about a third of `integrity_check`'s time on the live database
+   * (measured 1.2 s against 3.0 to 3.5 s on a 995 MB image). The full check still runs on every backup, so a deploy's
+   * online backup has just taken it. Every other open keeps the full check.
+   */
+  integrityCheck?: "integrity_check" | "quick_check";
 }
 const EVIDENCE_WRITE_MINT: unique symbol = Symbol("evidence-write-mint");
 const TURN_MATERIALIZATION_MINT: unique symbol = Symbol("turn-materialization-mint");
@@ -544,7 +551,7 @@ export class Db {
         return this.#raw.pragma(source, options);
       },
     });
-    if (persistent) assertIntegrity(this.#raw, this.file);
+    if (persistent) assertIntegrity(this.#raw, this.file, this.options.integrityCheck ?? "integrity_check");
     this.applySchema(filename);
   }
 

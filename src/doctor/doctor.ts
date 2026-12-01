@@ -545,7 +545,7 @@ export class Doctor {
     scope: DoctorScope = "system",
     target?: string,
     supplementalFindings: readonly Finding[] = [],
-    options: { measureCapacity?: boolean } = {},
+    options: { measureCapacity?: boolean; probeHost?: boolean } = {},
   ): Promise<DoctorReport> {
     // The registered set first, then the caller's own. `supplementalFindings` stays a parameter for
     // findings that belong to *this* call and to no other — `Watchdog.tick` passes the
@@ -584,14 +584,20 @@ export class Doctor {
       findings.push(...this.checkPacketReviewerScope());
       findings.push(...this.checkReviewerPreferences());
       findings.push(...this.checkStatePaths());
-      findings.push(...(await this.checkHostResources()));
+      // A daemon's start defers the host and git probes (`probeHost: false`) with the capacity sweep: they run, with
+      // whatever they find, once its doors are open (`Daemon.start`).
+      const probeHost = options.probeHost !== false;
+      if (probeHost) findings.push(...(await this.checkHostResources()));
+      else findings.push(HOST_PROBES_DEFERRED);
       findings.push(...this.checkClaims());
       findings.push(...this.checkOutbox());
       findings.push(...this.checkTerminalTelegramReplies());
       findings.push(...this.checkUnresolvedTurns());
       findings.push(...this.checkCanonicalTurns());
-      findings.push(...(await this.checkRepositories()));
-      findings.push(...(await this.checkWorktrees()));
+      if (probeHost) {
+        findings.push(...(await this.checkRepositories()));
+        findings.push(...(await this.checkWorktrees()));
+      }
     }
     if (scope === "system" || scope === "github") {
       findings.push(...this.checkGitHubGate());
@@ -2396,6 +2402,19 @@ export const repositoryProbeFailedFinding = (
     : "the repository probe did not complete, so this checkout's drift state is unknown; " +
       "check that the checkout is reachable and that git responds there",
 });
+
+/** What a start's report says in place of the host, repository and worktree probes it leaves to after its doors open. */
+const HOST_PROBES_DEFERRED: Finding = {
+  code: "HOST_PROBES_DEFERRED",
+  severity: "WARN",
+  scope: "system",
+  blocking: false,
+  confidence: "HIGH",
+  observedEvidence: {},
+  recommendedAction:
+    "the daemon is starting: host resources, repositories and worktrees are probed once its doors are open, and a " +
+    "finding that would have blocked this start is then recorded, written to health and told to the CEO",
+};
 
 /** A registered checkout that is missing or not a repository. Not blocking for a suspended project. */
 export const repositoryUnreadableFinding = (repository: ProbedRepository, projectSuspended: boolean): Finding => ({
