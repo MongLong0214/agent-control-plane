@@ -386,6 +386,8 @@ export const makeStartedOperator = async (options: {
   const daemon = new Daemon(harness.cp, { stateDir });
   const started = await daemon.start();
   if (!started.allowed) throw new Error(`${started.reasonCode}: ${started.message}`);
+  // A started operator is a settled one: the start's deferred checks (their DOCTOR_REPORT among them) have run.
+  await daemon.startupChecksSettled();
   const operatorToken = options.operatorToken ?? TEST_OPERATOR_TOKEN;
   const operatorActor = options.operatorActor ?? TEST_OWNER.actor;
   const peer: AuthenticatedOperatorPeer = {

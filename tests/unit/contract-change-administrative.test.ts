@@ -24,7 +24,7 @@ it('reviews an unexecuted metadata activation task and lets only the daemon sett
   expect(h.cp.db.get<{n:number}>('SELECT count(*) AS n FROM task_executions WHERE run_id = ?',[run.runId])?.n).toBe(0);
   const confirmed = await decideThroughHermes(h,{runId:run.runId,decision:'CONFIRM',candidateSnapshotDigest:h.cp.runs.currentCandidate(run.runId)!,rationale:'reviewed metadata'});expect(confirmed.allowed,JSON.stringify(confirmed)).toBe(true);
   expect(h.cp.tasks.list(run.runId)[0]!.state).toBe('READY');
-  const daemon = new Daemon(h.cp,{stateDir:tempDir('admin-daemon-')});await daemon.start();await daemon.stop();
+  const daemon = new Daemon(h.cp,{stateDir:tempDir('admin-daemon-')});await daemon.start();await daemon.startupChecksSettled();await daemon.stop();
   expect(h.cp.runs.get(run.runId)?.state).toBe(RunState.COMPLETED);expect(h.cp.tasks.list(run.runId)[0]!.state).toBe('SUCCEEDED');expect(h.cp.projects.get(project.projectId)?.activeManifestDigest).toBe(manifestDigest(proposed));h.cp.close();
 });
 it('permits workflow digest replacement in the reviewed PLAN while still refusing verification removal',() => {

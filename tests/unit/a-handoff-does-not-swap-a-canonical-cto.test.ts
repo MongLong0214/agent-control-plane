@@ -422,6 +422,8 @@ describe("C1-R1: a canonical CTO is never left draining", () => {
     const daemon = new Daemon(f.h.cp, { stateDir: tempDir("acp-hof-daemon-"), watchdogIntervalMs });
     const started = await daemon.start();
     if (!started.allowed) throw new Error(`${started.reasonCode}: ${started.message} ${JSON.stringify(started.evidence)}`);
+    // Work on the holder's runs waits for the start's deferred checks.
+    await daemon.startupChecksSettled();
     return daemon;
   };
 

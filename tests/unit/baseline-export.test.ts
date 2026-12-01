@@ -184,6 +184,8 @@ describe("host-anchored redacted run-evidence export", () => {
     const started = await daemon.start();
     expect(started.allowed).toBe(true);
     if (!started.allowed) return;
+    // The start's finalization sweep runs once its deferred checks have released the work.
+    await daemon.startupChecksSettled();
     await daemon.stop();
     const before = exporterFor(harness).exportRun(created.value.runId);
     expect(before.allowed).toBe(true);

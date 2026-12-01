@@ -109,6 +109,8 @@ const runDaemonOnce = async (harness: Harness, prefix: string): Promise<void> =>
   const daemon = new Daemon(harness.cp, { stateDir: tempDir(prefix) });
   const started = await daemon.start();
   expect(started.allowed).toBe(true);
+  // The start's finalization sweep runs once its deferred checks have released the work.
+  await daemon.startupChecksSettled();
   await daemon.stop();
 };
 
