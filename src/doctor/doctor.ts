@@ -928,10 +928,11 @@ export class Doctor {
         recommendedAction: "bind the CEO role so production-ready notifications are deliverable",
       });
     } else {
-      // The same record as the Buzz peer rule: the CEO assignment's own session key, with no borrowed one.
+      // The same record as the Buzz peer rule: the CEO's own key or one a re-adoption of the same CEO inherited.
       const runtime = this.sessions.get(ceo.sessionId);
       const live = runtime?.lifecycle === SessionLifecycle.READY || runtime?.lifecycle === SessionLifecycle.DRAINING;
-      if (runtime && live && readCeoRecord(this.db)?.identityRecorded !== true) {
+      const record = readCeoRecord(this.db);
+      if (runtime && live && (record?.standing !== "active" || record.identity === null)) {
         findings.push({
           code: "CEO_BUZZ_IDENTITY_UNBOUND",
           severity: "WARN",

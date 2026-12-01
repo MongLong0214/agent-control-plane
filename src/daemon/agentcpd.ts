@@ -3446,6 +3446,9 @@ export const startStallNoticeRoute = (
       const laneSecret = options.environment["ACP_TELEGRAM_EXTERNAL_SECRET"]?.trim();
       if (!laneSecret) return { started: false, reason: "ACP_TELEGRAM_EXTERNAL_SECRET is not configured" };
       send = createCeoNotificationSender(target, laneSecret);
+      // Attached, restricted to nothing yet: the notice this start writes next has a route, so it is not recorded as
+      // queued while the CEO was unreachable (backlog), and nothing already queued is touched before `deliver` names it.
+      cp.outbox.attachCeoNotificationDelivery(send, []);
       return { started: true };
     },
     // Never opened here: a journal opened after the notice was written would hold that notice back.
