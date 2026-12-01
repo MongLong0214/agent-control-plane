@@ -4592,25 +4592,24 @@ export class Daemon {
     this.wakeBootstrap("ABANDONED");
     for (const timer of this.#timers) clearInterval(timer);
     this.#timers = [];
-    // No daemon serves this control plane once it stops, and what its start set off in the background stops too: its
-    // token is cancelled, so whatever it still does writes nothing and sends no notice (`background-work.ts`); its full
-    // integrity check's worker is terminated, which ends that thread's connection; and this stop waits for all of it, at
-    // most `stopSettleMs`, so the caller's close of the database is its last connection's and the write-ahead log goes
-    // with it. What has not settled by then is recorded and left behind: it can no longer write, though a connection it
-    // still holds would keep the log beside the file.
+    // No daemon serves this control plane once it stops, and what its start set off in the background ends: its full
+    // integrity check's worker is terminated at once, which ends that thread's connection; the deferred checks and the
+    // held-work passes see `#serving` gone and end at their next step; and this stop waits for all of it, at most
+    // `stopSettleMs`, so the caller's close of the database is its last connection's and the write-ahead log goes with
+    // it. A step in flight finishes within that wait and keeps what it writes. Then the start's token is cancelled, so
+    // what has not settled writes nothing and sends no notice (`background-work.ts`); it is recorded and left behind,
+    // though a connection it still holds would keep the log beside the file.
     const serving = this.#serving;
     this.#serving = null;
     this.cp.workReadiness.reset();
-    if (serving) {
-      serving.background.cancelled = true;
-      serving.integrity.abort();
-    }
+    serving?.integrity.abort();
     const settleMs = this.options.stopSettleMs ?? STOP_SETTLE_MS;
     const abandoned = await settleWithin(settleMs, [
       ["integrity_check", this.#integrityChecked],
       ["deferred_checks", this.#startupChecks],
       ["held_work", this.#heldWork],
     ]);
+    if (serving) serving.background.cancelled = true;
     if (abandoned.length > 0) {
       try {
         this.cp.audit.record({ kind: "DAEMON_STOP_WORK_ABANDONED", evidence: { abandoned, settleMs } });
