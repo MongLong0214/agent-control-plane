@@ -186,10 +186,13 @@ describe("the channel tells its CTO that an in-band instruction is waiting", () 
     c.relay.close();
   });
 
-  it("the entry starts the reminders in the MCP initialized callback and nowhere else", () => {
+  it("the entry starts the reminders only once the MCP initialized callback has run, and nowhere else", () => {
+    // A worker serves only while the front says so, so the one call waits for both; only the initialized callback says the client is listening.
     const entry = readFileSync(new URL("../../src/cli/buzz-channel.ts", import.meta.url), "utf8");
     expect(entry.match(/startInBandNotices\(\)/gu)).toHaveLength(1);
-    expect(entry).toMatch(/buildChannelMcpServer\([^]*?\(\) => \{\s*\/\/[^\n]*\n\s*relay\.startInBandNotices\(\);/u);
+    expect(entry).toMatch(/if \(relay === null \|\| !initialized\) return;\s*relay\.startInBandNotices\(\);/u);
+    expect(entry.match(/initialized = true/gu)).toHaveLength(1);
+    expect(entry).toMatch(/buildChannelMcpServer\([^]*?\(\) => \{\s*initialized = true;/u);
   });
 
   it("still reminds when the relay refuses the channel's AUTH, and keeps asking the queue", async () => {
