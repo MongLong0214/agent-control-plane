@@ -5,6 +5,7 @@ import { digestOf } from "../core/digest.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
 import type { Db } from "../db/database.ts";
 import { TERMINAL_RUN_STATES } from "../domain/run-state.ts";
+import { ceoNoticeBacklogSql } from "../outbox/ceo-notification-route.ts";
 import { outboxDeliveryReadback } from "../outbox/outbox.ts";
 import type { BlockingFinding } from "./daemon.ts";
 
@@ -248,7 +249,7 @@ const withdrawObsoleteRouteNotices = (ports: NoticePorts): void => {
     `SELECT o.message_id, o.role_key, o.target_session_id, o.binding_generation, o.status,
             json_extract(o.payload_json, '$.episode') AS episode
        FROM outbox o
-      WHERE o.kind = 'CEO_NOTIFICATION' AND o.run_id IS NULL AND ${owed}
+      WHERE o.kind = 'CEO_NOTIFICATION' AND o.run_id IS NULL AND ${owed} AND NOT ${ceoNoticeBacklogSql("o")}
         AND json_valid(o.payload_json) = 1 AND json_extract(o.payload_json, '$.correlation') = ?
         AND EXISTS (SELECT 1 FROM json_each(o.payload_json, '$.findings') AS f
                      WHERE json_extract(f.value, '$.repairOwner') = ?
@@ -326,6 +327,7 @@ export const describeStartStall = (
         subject: START_STALL_SUBJECT,
         runId: null,
         episode: stallId,
+        replacesBacklog: true,
         payload: {
           source: START_STALL_SOURCE,
           stallId,

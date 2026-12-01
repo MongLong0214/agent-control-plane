@@ -6,6 +6,7 @@ import type { Db } from "../db/database.ts";
 import { OWNERLESS_STALL_ROUTED, runProgressAt } from "../doctor/watchdog.ts";
 import { isTerminal } from "../domain/run-state.ts";
 import { Role, type RoleBinding, RunState, roleKeyFor } from "../domain/types.ts";
+import { ceoNoticeBacklogSql } from "../outbox/ceo-notification-route.ts";
 import { MessageKind } from "../outbox/envelope.ts";
 import { type Outbox, type OutboxMessage, outboxDeliveryReadback } from "../outbox/outbox.ts";
 import type { BindingRegistry } from "../session/binding-registry.ts";
@@ -152,6 +153,12 @@ export interface Incident {
   describe?: () => Record<string, unknown>;
   /** The delivery record's own evidence; by default the payload without `whyItMatters`. */
   record?: Record<string, unknown>;
+  /**
+   * A delivery queued while the CEO had no route (backlog, `ceoNoticeBacklogSql`) does not stand for this incident: a new
+   * notice is minted beside it under its own id, and the backlog stays as it is. A refused start's stall notice (#1189 D1)
+   * sets it, since its restricted transport sends only what it names and never backlog.
+   */
+  replacesBacklog?: boolean;
 }
 
 export const correlationOf = (cls: IncidentClass, subject: string): string => `ceo-incident:${cls}:${subject}`;
@@ -303,6 +310,15 @@ export interface NoticeDelivery {
 
 const UNSETTLED = new Set(["PENDING", "IN_FLIGHT", "SENT"]);
 
+/** Which of these deliveries are backlog (`ceoNoticeBacklogSql`). */
+const backlogOf = (db: Pick<Db, "all">, deliveries: NoticeStatus["deliveries"]): Set<string> => deliveries.length === 0
+  ? new Set()
+  : new Set(db.all<{ message_id: string }>(
+    `SELECT o.message_id FROM outbox o WHERE o.message_id IN (${deliveries.map(() => "?").join(", ")})
+       AND ${ceoNoticeBacklogSql("o")}`,
+    deliveries.map((delivery) => delivery.messageId),
+  ).map((row) => row.message_id));
+
 const deliveriesOf = (db: Pick<Db, "all">, incident: Incident): NoticeStatus["deliveries"] => {
   const prefix = episodePrefix(incident);
   return db.all<{ message_id: string; status: string; binding_generation: number }>(
@@ -446,6 +462,7 @@ export const withdrawResolvedNotices = (
         AND (binding_generation <> ? OR target_session_id <> ?
           OR (status = 'PENDING' AND json_valid(payload_json) = 1 AND json_extract(payload_json, '$.correlation') = ?))
         AND json_valid(payload_json) = 1 AND json_extract(payload_json, '$.correlation') LIKE 'ceo-incident:%'
+        AND NOT ${ceoNoticeBacklogSql("outbox")}
       ORDER BY created_at, rowid`,
     [holder.generation, holder.sessionId, correlationOf(IncidentClass.RESOURCE_STALLED, DAEMON_START_SUBJECT)],
   );
@@ -768,7 +785,7 @@ export const settleConcludedNotices = (db: Db, audit: AuditLog): string[] => {
   const rows = db.all<NoticeRow>(
     `SELECT message_id, idempotency_key, run_id, role_key, target_session_id, binding_generation, status, reason_code,
             attempts, failure_class, payload_json FROM outbox
-      WHERE kind = 'CEO_NOTIFICATION' AND status IN ('PENDING', 'SENT')
+      WHERE kind = 'CEO_NOTIFICATION' AND status IN ('PENDING', 'SENT') AND NOT ${ceoNoticeBacklogSql("outbox")}
       ORDER BY created_at, rowid`,
   );
   for (const row of rows) {
@@ -864,7 +881,12 @@ export const deliverIncident = (ports: NoticePorts, incident: Incident): Decisio
     if (status.state === "RESOLVED") {
       return allow(ReasonCode.CEO_INCIDENT_RESOLVED, { state: "RESOLVED", messageId: null, created: false, redelivery: false });
     }
-    const live = status.deliveries.find((delivery) => UNSETTLED.has(delivery.status));
+    const backlog = incident.replacesBacklog === true ? backlogOf(ports.db, status.deliveries) : new Set<string>();
+    const deliveries = status.deliveries.filter((delivery) => !backlog.has(delivery.messageId));
+    const state: NoticeState = deliveries.length === 0 ? "NOT_ENQUEUED"
+      : deliveries.some((delivery) => UNSETTLED.has(delivery.status)) ? "ENQUEUED"
+        : deliveries.some((delivery) => delivery.status === "ACKED") ? "ACKED" : "REJECTED";
+    const live = deliveries.find((delivery) => UNSETTLED.has(delivery.status));
     if (live) return covered(ports, incident, "ENQUEUED", live.messageId);
     const ceo = ports.bindings.active(roleKeyFor(Role.CEO));
     if (!ceo) {
@@ -874,14 +896,16 @@ export const deliverIncident = (ports: NoticePorts, incident: Incident): Decisio
       });
     }
     const rule = CLASS_RULES[incident.cls];
-    const redelivery = status.state !== "NOT_ENQUEUED";
+    const redelivery = state !== "NOT_ENQUEUED";
     if (redelivery) {
-      const toCurrent = status.deliveries.find((delivery) => delivery.generation === ceo.bindingGeneration);
+      const toCurrent = deliveries.find((delivery) => delivery.generation === ceo.bindingGeneration);
       if (toCurrent || !rule.redeliverToNewCeo) {
-        return covered(ports, incident, status.state, (toCurrent ?? status.deliveries.at(-1))?.messageId ?? null);
+        return covered(ports, incident, state, (toCurrent ?? deliveries.at(-1))?.messageId ?? null);
       }
     }
-    const key = deliveryKey(incident, ceo.bindingGeneration);
+    // Beside a backlog notice to this generation, under its own key: replaying that key would name the backlog again.
+    const beside = status.deliveries.filter((delivery) => backlog.has(delivery.messageId) && delivery.generation === ceo.bindingGeneration).at(-1);
+    const key = `${deliveryKey(incident, ceo.bindingGeneration)}${beside ? `|after:${beside.messageId}` : ""}`;
     const payload = incident.describe ? { ...incident.payload, ...incident.describe() } : incident.payload;
     let refusal: { reasonCode: ReasonCode; outcome: "REFUSED" | "UNKNOWN"; error?: string } | null = null;
     try {
