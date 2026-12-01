@@ -134,7 +134,10 @@ const harness = (options: {
     connections.push(connection);
     return {
       send: (frame) => {
-        connection.sent.push(JSON.parse(frame) as unknown[]);
+        const parsed = JSON.parse(frame) as unknown[];
+        connection.sent.push(parsed);
+        // A reply counts its thread's replies before it is signed; this relay holds none beyond what the test delivers.
+        if (parsed[0] === "REQ" && Array.isArray((parsed[2] as { "#e"?: unknown })["#e"])) connection.push(["EOSE", parsed[1]]);
       },
       close: () => {
         connection.closed = true;
@@ -183,7 +186,13 @@ const harness = (options: {
     connection.push(["EVENT", "acp-channel-" + ctoPub.slice(0, 12), event]);
     await relay.settled();
   };
-  return { relay, connections, notifications, receipts, scheduler, connect, deliver };
+  /** The newest event a reply published, once the reply has counted its thread and sent it. */
+  const sentEvent = async <T = ReturnType<typeof sign>>(connection: FakeConnection): Promise<[string, T]> => {
+    await relay.settled();
+    await new Promise((resolve) => setImmediate(resolve));
+    return connection.sent.filter((f) => f[0] === "EVENT").at(-1) as [string, T];
+  };
+  return { relay, connections, notifications, receipts, scheduler, connect, deliver, sentEvent };
 };
 
 /**
@@ -364,7 +373,7 @@ describe("a mention of this CTO reaches its session once, as untrusted data", ()
     const asked = mention(ceo, "status?", 1_001);
     await h.deliver(connection, asked);
     const pending = h.relay.reply({ room: ROOM, eventId: asked.id, kind: "report", text: "green on main" });
-    const published = connection.sent.find((f) => f[0] === "EVENT") as [string, ReturnType<typeof sign>];
+    const published = await h.sentEvent(connection);
     await h.deliver(connection, published[1]);
     connection.push(["OK", published[1].id, true, ""]);
     await expect(pending).resolves.toMatchObject({ ok: true });
@@ -460,7 +469,7 @@ describe("a reply is the CTO's own, in the right room and thread", () => {
     await h.deliver(connection, asked);
 
     const pending = h.relay.reply({ room: ROOM, eventId: asked.id, kind: "report", text: "green on main" });
-    const published = connection.sent.find((f) => f[0] === "EVENT") as [string, ReturnType<typeof sign>];
+    const published = await h.sentEvent(connection);
     expect(published[1].pubkey).toBe(ctoPub);
     expect(published[1].pubkey).not.toBe(ceoPub);
     expect(verifyEvent(published[1])).toBe(true);
@@ -485,7 +494,7 @@ describe("a reply is the CTO's own, in the right room and thread", () => {
     expect(connection.sent.filter((f) => f[0] === "EVENT")).toEqual([]);
 
     const refused = h.relay.reply({ room: ROOM, eventId: asked.id, kind: "report", text: "x" });
-    const published = connection.sent.find((f) => f[0] === "EVENT") as [string, { id: string }];
+    const published = await h.sentEvent(connection);
     connection.push(["OK", published[1].id, false, "blocked: not a member"]);
     await expect(refused).resolves.toMatchObject({ ok: false });
     expect(h.receipts.some((r) => r.type === "replied")).toBe(false);
@@ -608,7 +617,7 @@ describe("a reply goes to an event this channel received, in the room it was wri
     expect(connection.sent.filter((f) => f[0] === "EVENT")).toEqual([]);
 
     const pending = h.relay.reply({ room: ROOM, eventId: inA.id, kind: "report", text: "right room" });
-    const published = connection.sent.find((f) => f[0] === "EVENT") as [string, { id: string; tags: string[][] }];
+    const published = await h.sentEvent(connection);
     expect(published[1].tags).toEqual([["h", ROOM], ["e", inA.id, "", "reply"], ["p", ceoPub], ["acp-kind", "report"]]);
     connection.push(["OK", published[1].id, true, ""]);
     await expect(pending).resolves.toMatchObject({ ok: true });
@@ -620,7 +629,7 @@ describe("a reply goes to an event this channel received, in the room it was wri
     const fromOwner = sign(owner, [["h", ROOM]], "owner says hi", 1_001);
     await h.deliver(connection, fromOwner);
     const pending = h.relay.reply({ room: ROOM, eventId: fromOwner.id, kind: "report", text: "hi owner" });
-    const published = connection.sent.find((f) => f[0] === "EVENT") as [string, { id: string; tags: string[][] }];
+    const published = await h.sentEvent(connection);
     expect(published[1].tags).toContainEqual(["p", ownerPub]);
     connection.push(["OK", published[1].id, true, ""]);
     await pending;
@@ -674,7 +683,8 @@ describe("a reply says what it is: its kind is a tag the sender wrote", () => {
   it.each(["question", "ruling_request", "report"] as const)("posts kind %s as an acp-kind tag on the signed event, and nothing else is added", async (kind) => {
     const { h, connection, event } = await asked();
     const pending = h.relay.reply({ room: ROOM, eventId: event.id, kind, text: "body" });
-    const [sent] = published(connection);
+    const sent = await h.sentEvent(connection);
+    expect(published(connection)).toHaveLength(1);
     expect(sent![1].tags).toEqual([["h", ROOM], ["e", event.id, "", "reply"], ["p", ceoPub], ["acp-kind", kind]]);
     expect(verifyEvent(sent![1] as never)).toBe(true);
     connection.push(["OK", sent![1].id, true, ""]);

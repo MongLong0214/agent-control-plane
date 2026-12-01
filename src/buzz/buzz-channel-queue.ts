@@ -5,7 +5,7 @@ import type { Decision } from "../core/errors.ts";
 import { buzzMessageEventId, ownerMessagePointerOf } from "../ingress/buzz-message.ts";
 import { outboxDeliveryReadback, type HolderIdentity, type OutboxMessage } from "../outbox/outbox.ts";
 import type { ChannelReceipt } from "./buzz-channel.ts";
-import { isChannelReceipt, replyParentOf } from "./buzz-channel.ts";
+import { answeredEventOf, isChannelReceipt } from "./buzz-channel.ts";
 import { BUZZ_CHANNEL_RECEIPT_SUFFIX, channelDir, readChannelReceipts, replyReceiptVerifies } from "./buzz-channel-files.ts";
 
 /**
@@ -106,7 +106,7 @@ export const applyChannelReceipts = (
     const key = receiptKey(receipt);
     try {
       if (receipt.type === "replied") {
-        const parent = replyParentOf(receipt.event);
+        const parent = answeredEventOf(receipt.event);
         const target = parent === null ? undefined : queued().get(parent);
         if (target === undefined) result.ignored += 1;
         else if (!settled.has(`${key}${ROW}${target.messageId}`) && applyReply(deps, receipt, target, result, queued())) {
@@ -139,8 +139,9 @@ const applyOne = (
 };
 
 /**
- * Whether a CTO's posted reply completed `message`, the one whose event its `reply` marker names: a signed kind-9 by the
- * holder's bound Buzz actor, in the message's room. Naming the event's id is the proof it answered that message.
+ * Whether a CTO's posted reply completed `message`, the one whose event its `reply` marker names (or, on a top-level post
+ * that continues a full thread, its `acp-continues` tag): a signed kind-9 by the holder's bound Buzz actor, in the message's
+ * room. Naming the event's id is the proof it answered that message.
  */
 const applyReply = (
   deps: ChannelQueueDeps,
