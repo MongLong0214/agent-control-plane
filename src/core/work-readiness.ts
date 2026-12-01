@@ -4,9 +4,10 @@
  * Buzz and status never ask.
  *
  * A daemon's start opens its doors before it probes its checkouts (`Daemon.start`). From then until a system doctor
- * that probed them has reported, no repository is ready; after it, one that doctor found a blocking finding on stays
- * held until a later probing doctor finds none (the periodic `doctor_refresh`, or an operator's doctor run). A process
- * with nothing awaited, which is every process but a serving daemon, holds nothing.
+ * that probed a repository has reported on it, that repository is not ready; one a doctor found a blocking finding on
+ * stays held until a later probing doctor finds none (the periodic `doctor_refresh`, or an operator's doctor run). A
+ * repository a doctor's sweep did not reach keeps whatever it was held for: only a check that reaches it releases it. A
+ * process with nothing awaited, which is every process but a serving daemon, holds nothing.
  *
  * Every repository, and work that joins none, also waits while the database's full integrity check has not passed
  * (`Db.integrityVerified`): a daemon start opens it with `quick_check` and runs the full check once its doors are open.
@@ -31,7 +32,8 @@ export const workHoldEvidence = (hold: WorkHold): Record<string, unknown> => ({
 });
 
 export class WorkReadiness {
-  #awaiting = false;
+  /** The repositories no probing doctor has reported on since the start: every one right after `awaitChecks`. */
+  #pending: "ALL" | Set<string> = new Set();
   #failed = new Map<string, readonly string[]>();
   /** Runs to dispatch once released: those a start found queued, and those whose dispatch a hold refused. */
   #deferredRuns = new Set<string>();
@@ -40,13 +42,13 @@ export class WorkReadiness {
 
   /** A start that defers its repository probes: every repository waits for them. */
   awaitChecks(): void {
-    this.#awaiting = true;
+    this.#pending = "ALL";
     this.#failed = new Map();
   }
 
   /** No daemon serves: nothing is awaited and nothing is held. */
   reset(): void {
-    this.#awaiting = false;
+    this.#pending = new Set();
     this.#failed = new Map();
     this.#deferredRuns = new Set();
   }
@@ -70,22 +72,38 @@ export class WorkReadiness {
   }
 
   /**
-   * What a system doctor that probed the repositories found: each repository it found a blocking finding on, with
-   * those findings' codes. `all` says the checks a start deferred have now reported; `released` names each repository
-   * held for a failed check that no longer fails.
+   * What a system doctor that probed the repositories found: `failed`, each repository it found a blocking finding on,
+   * with those findings' codes; `unprobed`, each repository its sweep did not reach (REPOSITORY_PROBE_NOT_REACHED). An
+   * unprobed repository keeps its hold: still pending if no doctor has reported on it, still failed with its last
+   * findings if its last check failed. `first` says this is the first report since the start's checks were awaited;
+   * `released` names each repository a hold was lifted from.
    */
-  record(failed: ReadonlyMap<string, readonly string[]>): { all: boolean; released: string[] } {
-    const all = this.#awaiting;
-    const released = [...this.#failed.keys()].filter((identity) => !failed.has(identity)).sort();
-    this.#awaiting = false;
-    this.#failed = new Map(failed);
-    return { all, released };
+  record(failed: ReadonlyMap<string, readonly string[]>, unprobed: Iterable<string>): { first: boolean; released: string[] } {
+    const first = this.#pending === "ALL";
+    const heldBefore = new Set([...this.#failed.keys(), ...(this.#pending === "ALL" ? [] : this.#pending)]);
+    const pending = new Set<string>();
+    const nextFailed = new Map(failed);
+    for (const identity of unprobed) {
+      if (nextFailed.has(identity)) continue;
+      const earlier = this.#failed.get(identity);
+      if (earlier) nextFailed.set(identity, earlier);
+      else if (this.#pending === "ALL" || this.#pending.has(identity)) pending.add(identity);
+    }
+    const released = [...heldBefore].filter((identity) => !nextFailed.has(identity) && !pending.has(identity)).sort();
+    this.#pending = pending;
+    this.#failed = nextFailed;
+    return { first, released };
   }
 
   /** What is held now, for health.json. */
-  snapshot(): { checksPending: boolean; failed: Array<{ repositoryIdentity: string; findings: readonly string[] }> } {
+  snapshot(): {
+    checksPending: boolean;
+    pending: string[] | "ALL";
+    failed: Array<{ repositoryIdentity: string; findings: readonly string[] }>;
+  } {
     return {
-      checksPending: this.#awaiting,
+      checksPending: this.#pending === "ALL" || this.#pending.size > 0,
+      pending: this.#pending === "ALL" ? "ALL" : [...this.#pending].sort(),
       failed: [...this.#failed].map(([repositoryIdentity, findings]) => ({ repositoryIdentity, findings })),
     };
   }
@@ -94,7 +112,7 @@ export class WorkReadiness {
   hold(repositoryIdentity: string | null | undefined): WorkHold | null {
     if (!this.integrityVerified()) return { state: "INTEGRITY_UNVERIFIED" };
     if (!repositoryIdentity) return null;
-    if (this.#awaiting) return { state: "CHECKS_PENDING" };
+    if (this.#pending === "ALL" || this.#pending.has(repositoryIdentity)) return { state: "CHECKS_PENDING" };
     const findings = this.#failed.get(repositoryIdentity);
     return findings ? { state: "CHECK_FAILED", findings } : null;
   }

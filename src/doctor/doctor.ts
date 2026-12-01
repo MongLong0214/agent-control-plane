@@ -625,7 +625,9 @@ export class Doctor {
         scope,
         target: target ?? null,
         status: report.status,
-        findings: findings.map((f) => ({ code: f.code, severity: f.severity, blocking: f.blocking })),
+        // With its scope, so a serving daemon can tell when a failure of one repository began (`Daemon`'s
+        // `servingEpisodeOf`).
+        findings: findings.map((f) => ({ code: f.code, severity: f.severity, blocking: f.blocking, scope: f.scope })),
       },
     });
     return report;

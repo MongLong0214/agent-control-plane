@@ -832,6 +832,17 @@ export class RunEngine {
     if (!activated.allowed && staffed) {
       await this.#bootstrapCto!.discard(staffed, `bootstrap dispatch refused: ${activated.reasonCode}`);
     }
+    if (!activated.allowed && activated.reasonCode === ReasonCode.WORK_NOT_READY) {
+      // Held at activation: deferred like a hold found at admission, and recorded outside the rolled-back transaction.
+      this.#workReadiness?.deferRun(runId);
+      this.audit.record({
+        kind: "RUN_DISPATCH_DEFERRED",
+        runId,
+        projectId: run.projectId,
+        reasonCode: ReasonCode.WORK_NOT_READY,
+        evidence: { ...activated.evidence, ...hermesTurnEvidence(options.hermesTurn) },
+      });
+    }
     return activated;
   }
 
@@ -851,6 +862,14 @@ export class RunEngine {
       const fresh = this.require(runId);
       const transition = canTransition(fresh.state, RunState.ACTIVE);
       if (!transition.allowed) return transition as Decision<RunRow>;
+      // The awaits since admission (capacity, CTO provisioning) let a check of the run's repositories fail, or a start
+      // begin awaiting them: asked again where the run is activated. `dispatch` records the deferral.
+      const held = this.workHold(runId);
+      if (held) {
+        return deny(ReasonCode.WORK_NOT_READY, `${workHoldReason(held.hold)}; the run remains queued`, {
+          runId, repositoryIdentity: held.repositoryIdentity, ...workHoldEvidence(held.hold), atActivation: true,
+        });
+      }
 
       let binding = provisioned;
       if (adoption) {

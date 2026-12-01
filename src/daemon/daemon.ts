@@ -68,7 +68,10 @@ import { OWNERLESS_STALL_OWED, type ReleasedPipelineAttempt } from "../doctor/wa
 import { StopFailure } from "./graceful-stop.ts";
 import { type CrashLoopFile, backoffSecondsFor, clearCrashLoopFile, countStartupFailure, readCrashLoopFile } from "./crash-loop.ts";
 import { reapOrphanedReviewerEgress } from "../runtime/reviewer-egress.ts";
-import { classifyStartFinding, describeStartStall, type StartStall } from "./start-stall.ts";
+import {
+  TRANSIENT_START_FINDING_CODES, TRANSIENT_START_FINDING_PREFIXES, classifyStartFinding, describeServingStall,
+  describeStartStall, type StartStall,
+} from "./start-stall.ts";
 import type { Db } from "../db/database.ts";
 import { fullIntegrityCheck } from "../db/full-integrity-check.ts";
 import { workHoldEvidence, workHoldReason } from "../core/work-readiness.ts";
@@ -354,6 +357,12 @@ export interface ReconcileReport {
   bootstrapParked?: boolean;
 }
 
+/** A serving start: its report and notice route, for the stalls its later checks record and tell. */
+interface ServingStart {
+  report: ReconcileReport;
+  stallNotice: DaemonStartOptions["stallNotice"];
+}
+
 /** The work a start resumes once its deferred checks release it (`Daemon.startupChecksSettled`). */
 export interface StartupWork {
   resumedRuns: string[];
@@ -361,17 +370,66 @@ export interface StartupWork {
 }
 
 /**
- * Each repository a system doctor found a blocking finding on, with those findings' codes: what `WorkReadiness` holds.
- * A repository finding is scoped `repository:<identity>`.
+ * What `WorkReadiness` holds after a system doctor that probed the repositories: each repository it found a blocking
+ * finding on, with those findings' codes, and each its sweep did not reach (REPOSITORY_PROBE_NOT_REACHED, which is not
+ * blocking but is no pass either). A repository finding is scoped `repository:<identity>`.
  */
-const repositoryHoldsOf = (findings: readonly Finding[]): Map<string, string[]> => {
-  const holds = new Map<string, string[]>();
+const repositoryHoldsOf = (findings: readonly Finding[]): { failed: Map<string, string[]>; unprobed: string[] } => {
+  const failed = new Map<string, string[]>();
+  const unprobed: string[] = [];
   for (const finding of findings) {
-    if (!finding.blocking || !finding.scope.startsWith("repository:")) continue;
+    if (!finding.scope.startsWith("repository:")) continue;
     const identity = finding.scope.slice("repository:".length);
-    holds.set(identity, [...(holds.get(identity) ?? []), finding.code]);
+    if (finding.code === "REPOSITORY_PROBE_NOT_REACHED") unprobed.push(identity);
+    else if (finding.blocking) failed.set(identity, [...(failed.get(identity) ?? []), finding.code]);
   }
-  return holds;
+  return { failed, unprobed };
+};
+
+/** The records of the system doctors that probed the repositories: a start's own doctor (HOST_PROBES_DEFERRED) did not. */
+const PROBING_DOCTOR_REPORT = `kind = 'DOCTOR_REPORT' AND json_valid(evidence_json)
+  AND json_extract(evidence_json, '$.scope') = 'system'
+  AND NOT EXISTS (SELECT 1 FROM json_each(evidence_json, '$.findings') AS h
+                   WHERE json_extract(h.value, '$.code') = 'HOST_PROBES_DEFERRED')`;
+
+/**
+ * The episode of one failure a serving daemon tells (`describeServingStall`): the failure itself and when it began, read
+ * from records that outlast a start, so it is told once however often the daemon restarts while it lasts, and again if
+ * it clears and comes back. A doctor finding began after the last probing doctor that did not find it blocking (0 when
+ * none did); DATABASE_INTEGRITY_FAILED, which no doctor finds, after the last full integrity check that passed.
+ */
+const servingEpisodeOf = (db: Db, finding: { code: string; scope: string }): string => {
+  const since = finding.code === "DATABASE_INTEGRITY_FAILED"
+    ? db.get<{ id: number | null }>(
+      `SELECT MAX(event_id) AS id FROM audit_events WHERE kind = 'DATABASE_INTEGRITY_VERIFIED'`,
+    )?.id ?? 0
+    : db.get<{ id: number | null }>(
+      `SELECT MAX(event_id) AS id FROM audit_events WHERE ${PROBING_DOCTOR_REPORT}
+          AND NOT EXISTS (SELECT 1 FROM json_each(evidence_json, '$.findings') AS f
+                           WHERE json_extract(f.value, '$.code') = ? AND json_extract(f.value, '$.scope') = ?
+                             AND json_extract(f.value, '$.blocking') = 1)`,
+      [finding.code, finding.scope],
+    )?.id ?? 0;
+  return `${finding.code}|${finding.scope}|${since}`;
+};
+
+/**
+ * The episode of a serving daemon's TRANSIENT crash loop: when the last probing doctor that did not find a TRANSIENT-only
+ * blocking set ran (0 when none did), so one that lasts across restarts is told once.
+ */
+const transientEpisodeOf = (db: Db): string => {
+  const transientCode = [
+    `json_extract(f.value, '$.code') IN (${TRANSIENT_START_FINDING_CODES.map(() => "?").join(", ")})`,
+    ...TRANSIENT_START_FINDING_PREFIXES.map(() => `json_extract(f.value, '$.code') LIKE ?`),
+  ].join(" OR ");
+  const since = db.get<{ id: number | null }>(
+    `SELECT MAX(event_id) AS id FROM audit_events WHERE ${PROBING_DOCTOR_REPORT}
+        AND NOT (EXISTS (SELECT 1 FROM json_each(evidence_json, '$.findings') AS f WHERE json_extract(f.value, '$.blocking') = 1)
+                 AND NOT EXISTS (SELECT 1 FROM json_each(evidence_json, '$.findings') AS f
+                                  WHERE json_extract(f.value, '$.blocking') = 1 AND NOT (${transientCode})))`,
+    [...TRANSIENT_START_FINDING_CODES, ...TRANSIENT_START_FINDING_PREFIXES.map((prefix) => `${prefix}%`)],
+  )?.id ?? 0;
+  return `TRANSIENT|${since}`;
 };
 
 /**
@@ -748,14 +806,8 @@ export class Daemon {
   /** The full integrity_check a start that opened its database with quick_check runs once its doors are open. */
   #integrityChecked: Promise<void> = Promise.resolve();
   /** The serving start's report and notice route, for the stalls its later checks record and tell. */
-  #serving: { report: ReconcileReport; stallNotice: DaemonStartOptions["stallNotice"] } | null = null;
-  /** The first probing doctor after a start records its stall whatever it is; later ones only a persisting one. */
-  #firstProbePending = false;
-  /** Probing doctors that found no TRANSIENT-only blocking set: one TRANSIENT episode from the next. */
-  #transientEpisode = 0;
-  /** The TRANSIENT episode this daemon has told as a crash loop: told once; a notice its send missed stays owed. */
-  #toldCrashLoopEpisode: string | null = null;
-  /** When the work a start held was first released: its deferred checks and the database's full check passed. */
+  #serving: ServingStart | null = null;
+  /** When the work a start held was first all released: its deferred checks and the database's full check passed. */
   #workReadyAt: string | null = null;
   // A counter, not a one-shot waiter: an observation can land while the park is inside its
   // re-check, and a signal delivered to nobody must not be discarded. The park compares the
@@ -1613,7 +1665,6 @@ export class Daemon {
       // is its creator's to dispatch, and joins them only if a hold refuses its dispatch.
       for (const run of this.cp.runs.list({ state: RunState.QUEUED })) this.cp.workReadiness.deferRun(run.runId);
       this.#serving = { report, stallNotice: options.stallNotice };
-      this.#firstProbePending = true;
       this.#workReadyAt = null;
       this.#startupWork = { resumedRuns: [], resumedFinalizations: [] };
       // Issue #246 C1-R1 — before queued runs are resumed: a canonical CTO a pre-fix handoff or
@@ -1797,56 +1848,54 @@ export class Daemon {
 
   /**
    * What a serving daemon does with a system doctor that probed its repositories: `WorkReadiness` takes what it found,
-   * and a pass scheduled on `#heldWork` (never awaited here, so no door waits on it) records and tells a stall and
+   * and a pass scheduled on `#heldWork` (never awaited here, so no door waits on it) records and tells what it found and
    * resumes the work it released.
    *
-   * - The first such doctor after a start records the stall of a serving daemon whatever its blocking set is.
+   * - Every such doctor states its blocking findings (`recordServingStall`): each PERMANENT one is told to the CEO once
+   *   in its episode (`servingEpisodeOf`), whenever it first appears and however many starts or checks find it again.
    * - A TRANSIENT-only blocking set that persists across as many probing doctors as the crash-loop threshold, restarts
-   *   included (`transientStreakOf`), is told to the CEO as the crash loop the refused starts used to be, through the
-   *   same notice path: once per episode, an episode ending at the first probing doctor that does not find one.
-   * - Released work: once the start's checks have reported, the queued runs, finalizations and resident projects the
-   *   start used to resume itself; after a failed repository passes, the queued runs and finalizations on it. Neither
-   *   runs while the database's full integrity check has not passed.
+   *   included (`transientStreakOf`), is told as the crash loop the refused starts used to be, once per episode
+   *   (`transientEpisodeOf`).
+   * - Released work: after the start's checks first report, the deferred runs (the ones queued at the start, and any
+   *   whose dispatch a hold refused), the finalization sweep and the resident projects; after a held repository passes,
+   *   the deferred runs on it and the finalization sweep. Neither runs while the database's full check has not passed.
    */
   private afterProbingDoctor(report: DoctorReport): void {
-    const released = this.cp.workReadiness.record(repositoryHoldsOf(report.findings));
+    const holds = repositoryHoldsOf(report.findings);
+    const released = this.cp.workReadiness.record(holds.failed, holds.unprobed);
     const blocking = blockingFindingsOf(report);
     const transientOnly = blocking.length > 0 &&
       blocking.every((finding) => classifyStartFinding(finding).cause === "TRANSIENT");
-    if (!transientOnly) this.#transientEpisode += 1;
     const threshold = this.options.crashLoopThreshold ?? 3;
-    const crashLoop = transientOnly && transientStreakOf(this.cp.db, threshold) >= threshold;
-    const first = this.#firstProbePending;
-    this.#firstProbePending = false;
-    const episode = String(this.#transientEpisode);
-    // Told once per episode; the notice it writes stays owed in the outbox until it is delivered.
-    const newCrashLoop = crashLoop && this.#toldCrashLoopEpisode !== episode;
-    if (newCrashLoop) this.#toldCrashLoopEpisode = episode;
-    const tell = blocking.length > 0 && (first || newCrashLoop);
-    const resume = released.all || released.released.length > 0;
+    const crashLoopEpisode = transientOnly && transientStreakOf(this.cp.db, threshold) >= threshold
+      ? transientEpisodeOf(this.cp.db)
+      : null;
     const serving = this.#serving;
-    if (!serving || (!tell && !resume)) return;
+    if (!serving) return;
+    const resume = released.first || released.released.length > 0;
     // In order, and never backed off: a failed pass is recorded, and the next one still runs with what it released.
     this.#heldWork = this.#heldWork.then(async () => {
       // A pass for a start this daemon has since stopped (or restarted) does nothing.
       if (this.#serving !== serving) return;
-      if (tell) {
-        await this.recordStartStall(
+      if (blocking.length > 0) {
+        await this.recordServingStall(
+          serving,
           { ...serving.report, doctorStatus: report.status, blockingFindings: blocking },
-          "SERVING",
-          serving.stallNotice,
-          crashLoop ? { episode } : undefined,
+          crashLoopEpisode,
         );
+      } else {
+        this.#startStall = null;
       }
-      if (!resume) return;
-      await this.#integrityChecked;
-      if (this.#serving !== serving || !this.cp.db.integrityVerified) return;
-      const resumed = await this.resumeHeldWork(released);
-      if (released.all) {
-        this.#startupWork = resumed;
+      if (resume) {
+        await this.#integrityChecked;
+        if (this.#serving !== serving || !this.cp.db.integrityVerified) return;
+        const resumed = await this.resumeHeldWork({ all: released.first, released: released.released });
+        if (released.first) this.#startupWork = resumed;
+      }
+      if (this.#workReadyAt === null && this.cp.db.integrityVerified && !this.cp.workReadiness.snapshot().checksPending) {
         this.#workReadyAt = this.cp.clock.nowIso();
-        this.writeHealth(null);
       }
+      this.writeHealth(null);
     }).catch((error: unknown) => {
       try {
         this.cp.audit.record({
@@ -1861,6 +1910,47 @@ export class Daemon {
   }
 
   /**
+   * Records a serving daemon's stall in health.json (`describeServingStall`) and sends, at once and over the start's
+   * notice route, the notices it wrote: a failure told before in its episode writes none. A send that fails or answers
+   * late leaves its notice owed in the outbox, where the daemon's own delivery takes it.
+   */
+  private async recordServingStall(
+    serving: ServingStart,
+    report: ReconcileReport,
+    crashLoopEpisode: string | null,
+  ): Promise<void> {
+    let route: StartStallNoticeRouteState = { started: false, reason: "no notice route" };
+    if (serving.stallNotice) {
+      try {
+        route = serving.stallNotice.open?.() ?? { started: true };
+      } catch (error) {
+        route = { started: false, reason: safeErrorMessage(error) };
+      }
+    }
+    const { created, ...stall } = describeServingStall(this.cp, report.blockingFindings, {
+      episodeOf: (finding) => servingEpisodeOf(this.cp.db, finding),
+      crashLoopEpisode,
+    });
+    this.#startStall = stall;
+    this.writeHealth(report);
+    if (!serving.stallNotice || !route.started || created.length === 0) return;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        serving.stallNotice.deliver(created),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, START_STALL_NOTICE_BUDGET_MS);
+          timer.unref?.();
+        }),
+      ]);
+    } catch {
+      // The notice stays owed in the outbox; its delivery records say why.
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  /**
    * The work `afterProbingDoctor` released: the deferred runs (`WorkReadiness.deferRun`) on a released repository, or
    * every one once the start's checks have reported, that no other hold keeps, each asked once; then the finalization
    * sweep, and, after a start, the resident projects. A run still held is not asked, so no deferral is recorded for it
@@ -1870,7 +1960,8 @@ export class Daemon {
     const resumedRuns: string[] = [];
     for (const runId of this.cp.workReadiness.deferredRuns()) {
       const run = this.cp.runs.get(runId);
-      if (!run || run.state !== RunState.QUEUED) {
+      // Both states dispatch takes: a queued run, and one returned for revision whose dispatch a hold refused.
+      if (!run || (run.state !== RunState.QUEUED && run.state !== RunState.REVISION_REQUIRED)) {
         this.cp.workReadiness.forgetRun(runId);
         continue;
       }
@@ -1901,6 +1992,8 @@ export class Daemon {
     if (this.#serving !== serving || serving === null) return;
     if (verdict.ok) {
       this.cp.db.markIntegrityVerified();
+      // The mark a later integrity failure's episode is counted from (`servingEpisodeOf`).
+      this.cp.audit.record({ kind: "DATABASE_INTEGRITY_VERIFIED", evidence: { pragma: "integrity_check" } });
       this.writeHealth(null);
       return;
     }
@@ -1910,14 +2003,14 @@ export class Daemon {
       evidence: { pragma: "integrity_check", result: verdict.result.slice(0, 160) },
     });
     await this.runPeriodic("database_integrity_stall", async () => {
-      await this.recordStartStall(
+      await this.recordServingStall(
+        serving,
         {
           ...serving.report,
           doctorStatus: "ERROR",
           blockingFindings: [{ code: "DATABASE_INTEGRITY_FAILED", severity: "CRITICAL", scope: "database" }],
         },
-        "SERVING",
-        serving.stallNotice,
+        null,
       );
     });
   }
@@ -4219,10 +4312,8 @@ export class Daemon {
    */
   private async recordStartStall(
     report: ReconcileReport,
-    phase: StartStall["phase"],
+    phase: "REFUSED" | "PARKED",
     stallNotice: DaemonStartOptions["stallNotice"],
-    /** A serving daemon's persisting TRANSIENT stall, told as a crash loop once per `episode` (`afterProbingDoctor`). */
-    servingCrashLoop?: { episode: string },
   ): Promise<StartStall | { error: string }> {
     let stall: StartStall;
     // The route opens before the notice is written (the canonical route's attempt journal must predate
@@ -4236,12 +4327,10 @@ export class Daemon {
       }
     }
     try {
-      // A refusal is the next crash-loop failure; a park holds its lock and is not one. A serving daemon's is the
-      // persisting TRANSIENT set its probing doctors counted.
-      const crashLoop = phase === "SERVING"
-        ? servingCrashLoop !== undefined
-        : phase === "REFUSED" && this.readCrashLoop().failures + 1 >= (this.options.crashLoopThreshold ?? 3);
-      stall = describeStartStall(this.cp, report.blockingFindings, phase, crashLoop, servingCrashLoop?.episode);
+      // A refusal is the next crash-loop failure; a park holds its lock and is not one.
+      const crashLoop = phase === "REFUSED" &&
+        this.readCrashLoop().failures + 1 >= (this.options.crashLoopThreshold ?? 3);
+      stall = describeStartStall(this.cp, report.blockingFindings, phase, crashLoop);
     } catch (error) {
       return { error: safeErrorMessage(error) };
     }

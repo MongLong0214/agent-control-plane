@@ -1,4 +1,4 @@
-import { chmodSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 
 import { afterAll, describe, expect, it, vi } from "vitest";
@@ -673,9 +673,12 @@ describe("#1189: the remaining non-security owner routes are explicit failures t
       expect(stall).toMatchObject({ phase: "SERVING", cause: "PERMANENT", crashLoop: false, routing: { status: "ROUTED" } });
       const [notice, ...others] = stallNotices(h);
       expect(others).toEqual([]);
+      // The serving daemon's failure is its own incident: told by its notice, named by the health stall's routing.
       expect(notice!.payload).toMatchObject({
-        source: "DAEMON_START_STALL", phase: "SERVING", startRefused: false, acpActionPath: "RUNNING", stallId: stall["stallId"],
+        source: "DAEMON_SERVING_STALL", phase: "SERVING", startRefused: false, acpActionPath: "RUNNING",
+        episode: expect.stringMatching(/^REPOSITORY_UNREADABLE\|repository:/),
       });
+      expect(stall["routing"]).toMatchObject({ messageId: notice!.message_id });
       expect(sent).toEqual([[notice!.message_id]]);
       const findings = notice!.payload["findings"] as Array<Record<string, unknown>>;
       expect(findings).toContainEqual(expect.objectContaining({
@@ -927,8 +930,10 @@ describe("#1189 D1: a stall on transient findings only", () => {
       const [notice, ...others] = stallNotices(h);
       expect(others).toEqual([]);
       expect(notice!.payload).toMatchObject({
-        source: "DAEMON_START_STALL", phase: "SERVING", cause: "TRANSIENT", crashLoop: true, stallId: told["stallId"],
+        source: "DAEMON_SERVING_STALL", phase: "SERVING", cause: "TRANSIENT", crashLoop: true,
+        episode: expect.stringMatching(/^TRANSIENT\|/),
       });
+      expect(told["routing"]).toMatchObject({ messageId: notice!.message_id });
       expect(sent).toEqual([[notice!.message_id]]);
 
       // Later checks that still find it add nothing: one notice per episode.
@@ -942,18 +947,18 @@ describe("#1189 D1: a stall on transient findings only", () => {
     }
   });
 
-  it("on a checkout probe that persists across restarts, is told once at the threshold, counted from the doctors' records", async () => {
+  it("on a checkout probe that persists across restarts, is told once at the threshold, counted from the doctors' records, and not again by later starts", async () => {
     const h = await transientlyStalled();
     try {
       const stateDir = tempDir("acp-1189-transient-restarts-");
-      for (const start of [1, 2, 3]) {
+      for (const start of [1, 2, 3, 4]) {
         h.clock.advance(10 * 60_000);
         const daemon = new Daemon(h.cp, { stateDir, crashLoopThreshold: 3 });
         try {
           expect((await daemon.start()).allowed, `start ${start}`).toBe(true);
           await daemon.startupChecksSettled();
           expect(health(stateDir)["startStall"], `start ${start}`).toMatchObject({
-            phase: "SERVING", cause: "TRANSIENT", crashLoop: start === 3,
+            phase: "SERVING", cause: "TRANSIENT", crashLoop: start >= 3,
           });
         } finally {
           await daemon.stop();
@@ -1625,6 +1630,83 @@ describe("a backlog stall notice is left for the CEO's triage", () => {
       expect(f.h.cp.audit.byKind("CEO_NOTIFICATION_WITHDRAWN")).toHaveLength(0);
     } finally {
       f.h.cp.close();
+    }
+  });
+});
+
+describe("#1562 re-review R4: a serving daemon's failure is told once per episode of the failure, not of a start", () => {
+  const operatorDoctorRun = async (daemon: Daemon): Promise<void> => {
+    expect((await daemon.handleOperatorRequest(
+      { requestId: `req-doctor-${Math.random()}`, method: OPERATOR_METHOD.DOCTOR_RUN, params: { scope: "system" } },
+      { channel: "cli", peerId: "cli:fixture-operator", actor: "fixture-operator", incarnation: "incarnation-1" },
+    )).allowed).toBe(true);
+    await daemon.heldWorkSettled();
+  };
+  const unreadable = (h: Harness) => stallNotices(h).filter((notice) =>
+    (notice.payload["findings"] as Array<{ code: string }>).some((finding) => finding.code === "REPOSITORY_UNREADABLE"));
+
+  it("(a) a checkout that stays gone across four starts is told once", async () => {
+    const h = makeHarness();
+    try {
+      bindCeo(h);
+      h.cp.credentials.install({ token: "test-token", creatorIdentity: "acme-bot" });
+      await registerFixtureProject(h);
+      rmSync(h.repoPath, { recursive: true, force: true });
+      const stateDir = tempDir("acp-1562-r4a-");
+      for (const start of [1, 2, 3, 4]) {
+        h.clock.advance(10 * 60_000);
+        const daemon = new Daemon(h.cp, { stateDir });
+        try {
+          expect((await daemon.start()).allowed, `start ${start}`).toBe(true);
+          await daemon.startupChecksSettled();
+          expect(health(stateDir)["startStall"], `start ${start}`).toMatchObject({ phase: "SERVING", cause: "PERMANENT" });
+        } finally {
+          await daemon.stop();
+        }
+      }
+      expect(unreadable(h)).toHaveLength(1);
+    } finally {
+      h.cp.close();
+    }
+  });
+
+  it("(b) a checkout removed after a healthy start is told once, and again only after it was restored and removed again", async () => {
+    const h = makeHarness();
+    const stateDir = tempDir("acp-1562-r4b-");
+    let daemon = new Daemon(h.cp, { stateDir });
+    try {
+      bindCeo(h);
+      h.cp.credentials.install({ token: "test-token", creatorIdentity: "acme-bot" });
+      await registerFixtureProject(h);
+      const gone = `${h.repoPath}.gone`;
+      expect((await daemon.start()).allowed).toBe(true);
+      await daemon.startupChecksSettled();
+      expect(stallNotices(h)).toHaveLength(0);
+
+      // Removed while the daemon serves: the next check finds it and the CEO is told, once.
+      renameSync(h.repoPath, gone);
+      await operatorDoctorRun(daemon);
+      expect(unreadable(h)).toHaveLength(1);
+      await operatorDoctorRun(daemon);
+      expect(unreadable(h)).toHaveLength(1);
+      // A restart while it is still gone is the same failure: nothing more.
+      await daemon.stop();
+      h.clock.advance(10 * 60_000);
+      daemon = new Daemon(h.cp, { stateDir });
+      expect((await daemon.start()).allowed).toBe(true);
+      await daemon.startupChecksSettled();
+      expect(unreadable(h)).toHaveLength(1);
+
+      // Restored, a check finds it well; removed again, it is a new failure and is told again.
+      renameSync(gone, h.repoPath);
+      await operatorDoctorRun(daemon);
+      expect(health(stateDir)["startStall"]).toBeNull();
+      renameSync(h.repoPath, gone);
+      await operatorDoctorRun(daemon);
+      expect(unreadable(h)).toHaveLength(2);
+    } finally {
+      await daemon.stop();
+      h.cp.close();
     }
   });
 });
