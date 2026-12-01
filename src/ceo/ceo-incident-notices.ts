@@ -6,6 +6,7 @@ import type { Db } from "../db/database.ts";
 import { OWNERLESS_STALL_ROUTED, runProgressAt } from "../doctor/watchdog.ts";
 import { isTerminal } from "../domain/run-state.ts";
 import { Role, type RoleBinding, RunState, roleKeyFor } from "../domain/types.ts";
+import { ceoNoticeBacklogSql } from "../outbox/ceo-notification-route.ts";
 import { MessageKind } from "../outbox/envelope.ts";
 import { type Outbox, type OutboxMessage, outboxDeliveryReadback } from "../outbox/outbox.ts";
 import type { BindingRegistry } from "../session/binding-registry.ts";
@@ -446,6 +447,7 @@ export const withdrawResolvedNotices = (
         AND (binding_generation <> ? OR target_session_id <> ?
           OR (status = 'PENDING' AND json_valid(payload_json) = 1 AND json_extract(payload_json, '$.correlation') = ?))
         AND json_valid(payload_json) = 1 AND json_extract(payload_json, '$.correlation') LIKE 'ceo-incident:%'
+        AND NOT ${ceoNoticeBacklogSql("outbox")}
       ORDER BY created_at, rowid`,
     [holder.generation, holder.sessionId, correlationOf(IncidentClass.RESOURCE_STALLED, DAEMON_START_SUBJECT)],
   );
@@ -768,7 +770,7 @@ export const settleConcludedNotices = (db: Db, audit: AuditLog): string[] => {
   const rows = db.all<NoticeRow>(
     `SELECT message_id, idempotency_key, run_id, role_key, target_session_id, binding_generation, status, reason_code,
             attempts, failure_class, payload_json FROM outbox
-      WHERE kind = 'CEO_NOTIFICATION' AND status IN ('PENDING', 'SENT')
+      WHERE kind = 'CEO_NOTIFICATION' AND status IN ('PENDING', 'SENT') AND NOT ${ceoNoticeBacklogSql("outbox")}
       ORDER BY created_at, rowid`,
   );
   for (const row of rows) {

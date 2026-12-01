@@ -1244,7 +1244,7 @@ describe("#1189 D1: the stall notice's route while no daemon serves", () => {
     }
   });
 
-  it("I3-1: a daemon that started without the lane secret: what it queued is sent once, after a restart restores the secret", async () => {
+  it("I3-1: a daemon that started without the lane secret: what it queued stays backlog after a restart restores the secret, and new mail is sent once", async () => {
     const sent: string[] = [];
     const f = adoptedFixture();
     try {
@@ -1265,8 +1265,14 @@ describe("#1189 D1: the stall notice's route while no daemon serves", () => {
         expect(startConfiguredCeoNotificationRoute(cp, { environment: LANE, hermesConfiguration: HERMES,
           ports: { ...pinned(() => second.daemon.lock.held()), noticeSenderFactory: accepting(sent) } })).toEqual({ started: true });
         await cp.outbox.deliverCeoNotifications();
+        // Queued while the CEO had no route: backlog, which no automatic pass sends, ACKs, withdraws or settles.
+        expect(sent).toHaveLength(0);
+        expect(cp.outbox.get(queued)?.status).toBe("PENDING");
+        const fresh = enqueueForCeo(cp, "queued-after-the-secret-returned");
+        await cp.outbox.deliverCeoNotifications();
         expect(sent).toHaveLength(1);
-        expect(cp.outbox.get(queued)?.status).toBe("ACKED");
+        expect(cp.outbox.get(fresh)?.status).toBe("ACKED");
+        expect(cp.outbox.get(queued)?.status).toBe("PENDING");
         expect(legacyMarked(cp)).toEqual([]);
       } finally {
         await second.daemon.stop();

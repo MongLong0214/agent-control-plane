@@ -377,6 +377,7 @@ describe("the CEO record is read fresh for each decision", () => {
     const db = new Database(join(dir, "state.sqlite"));
     db.exec(`CREATE TABLE assignments (assignment_id TEXT, role_key TEXT, binding_generation INTEGER, session_id TEXT, created_at TEXT, status TEXT, revoked_reason TEXT, actor_id TEXT);
       CREATE TABLE sessions (session_id TEXT, buzz_actor_id TEXT, buzz_address TEXT, lifecycle TEXT);
+      CREATE TABLE conversational_actors (actor_id TEXT, current_session_id TEXT);
       CREATE TABLE actor_target_bindings (target_binding_id TEXT, target_actor_id TEXT);
       CREATE TABLE actor_target_attestations (target_binding_id TEXT, assignment_id TEXT, binding_generation INTEGER, target_bind_receipt_json TEXT);
       CREATE TABLE audit_events (kind TEXT, evidence_json TEXT);`);

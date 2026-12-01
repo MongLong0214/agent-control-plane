@@ -1327,12 +1327,12 @@ describe("the CEO's identity is the one record, not the runtime binding (2026-11
     }
   });
 
-  it("names the assignment session's key, not the serving runtime's, after a same-generation runtime move", async () => {
+  it("names the serving runtime's recorded key, not the assignment session's, after a same-generation runtime move", async () => {
     const fixture = await startPeerFixture();
     try {
       const moved = moveCeoRuntime(fixture);
       bindChannelIdentity(fixture.harness, moved, fixture.ceoNext.pubkey);
-      expect(buzzPeerRegistry(fixture.harness.cp).currentCeo()?.channelIdentity).toBe(fixture.ceo.pubkey);
+      expect(buzzPeerRegistry(fixture.harness.cp).currentCeo()?.channelIdentity).toBe(fixture.ceoNext.pubkey);
     } finally {
       await fixture.close();
     }

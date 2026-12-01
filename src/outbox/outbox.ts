@@ -9,7 +9,7 @@ import { randomUUID } from "node:crypto";
 import { digestOf } from "../core/digest.ts";
 
 import { newMessageId } from "../core/ids.ts";
-import { CeoNoticeRoute, ceoBuzzGrantSql, recordCeoNoticeReceiptSupport, type CeoNoticeAttempt, type CeoNoticeOutcome } from "./ceo-notification-route.ts";
+import { CeoNoticeRoute, ceoBuzzGrantSql, ceoNoticeBacklogSql, recordCeoNoticeReceiptSupport, type CeoNoticeAttempt, type CeoNoticeOutcome } from "./ceo-notification-route.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
 import type { AuditLog } from "../db/audit.ts";
 import type { Db } from "../db/database.ts";
@@ -581,20 +581,9 @@ const ceoBuzzSessionSql = (alias: "o" | "outbox", inheritedHolder: string | null
   `(EXISTS (SELECT 1 FROM sessions ceo_s WHERE ceo_s.session_id = ${alias}.target_session_id
              AND COALESCE(ceo_s.buzz_address, '') <> '' AND COALESCE(ceo_s.buzz_actor_id, '') <> '')${
     inheritedHolder === null ? "" : ` OR ${alias}.target_session_id = '${inheritedHolder.replaceAll("'", "''")}'`})`;
-/**
- * Backlog: a CEO notification recorded withheld because the CEO was a Hermes runtime with its canonical transport
- * detached and no Buzz route (CEO_NOTIFICATION_ROUTE_UNAVAILABLE, reason CANONICAL_TRANSPORT_NOT_ATTACHED, any target)
- * was queued while the CEO was unreachable. The Buzz sweep never posts it on its own; it stays PENDING with its body and
- * history for the CEO's triage. A notice withheld for another reason (a non-Hermes CEO with no Buzz route, a canonical
- * refusal handed to Buzz) still resumes when its route returns, as ACP-R1-03 and ACP-R2-01 have it.
- */
-const ceoBacklogSql = (alias: "o" | "outbox"): string =>
-  `EXISTS (SELECT 1 FROM audit_events ceo_backlog WHERE ceo_backlog.kind = 'CEO_NOTIFICATION_ROUTE_UNAVAILABLE'
-             AND json_extract(ceo_backlog.evidence_json, '$.messageId') = ${alias}.message_id
-             AND json_extract(ceo_backlog.evidence_json, '$.reason') = 'CANONICAL_TRANSPORT_NOT_ATTACHED')`;
 const ceoBuzzRouteSql = (alias: "o" | "outbox", canonicalAttached: boolean, inheritedHolder: string | null): string =>
   `(NOT ${ceoCanonicalRouteSql(alias, canonicalAttached)} AND ${ceoBuzzSessionSql(alias, inheritedHolder)}
-    AND NOT ${ceoBacklogSql(alias)}
+    AND NOT ${ceoNoticeBacklogSql(alias)}
     AND (${ceoBuzzGrantSql(alias)} OR NOT EXISTS (
       SELECT 1 FROM audit_events ceo_history
        WHERE ceo_history.kind IN ('CEO_NOTIFICATION_CANONICAL_ATTEMPT', 'CEO_NOTIFICATION_DELIVERY_FAILED',
@@ -1347,13 +1336,14 @@ export class Outbox {
         this.#ceoPending = false;
         this.#readdressCeoNotifications();
         this.#recordUnroutableCeoNotifications();
-        // Only the rows whose route is this transport; a Buzz-backed CEO's are the sweep's.
-        const rows = this.db.all<RawOutbox>(`SELECT o.* FROM outbox o
+        // Only the rows whose route is this transport; a Buzz-backed CEO's are the sweep's. Backlog is no automatic
+        // pass's: only a restricted transport that names it (a refused start's own stall notice, #1189 D1) sends it.
+        const rows = this.db.all<RawOutbox & { backlog: number }>(`SELECT o.*, ${ceoNoticeBacklogSql("o")} AS backlog FROM outbox o
           WHERE o.kind = 'CEO_NOTIFICATION' AND o.status = 'PENDING' AND ${liveDeliveryTarget("o")}
             AND ${ceoCanonicalRouteSql("o", true)}
           ORDER BY o.created_at, o.rowid`);
         for (const row of rows) {
-          if (only && !only.has(row.message_id)) continue;
+          if (only ? !only.has(row.message_id) : row.backlog === 1) continue;
           let accepted = false;
           let unavailable = false;
           let reasonCode: ReasonCode = ReasonCode.CEO_CONVERSATION_TRANSPORT_FAILED;
