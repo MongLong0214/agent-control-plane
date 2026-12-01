@@ -398,6 +398,69 @@ describe("a held event is kept until the session has it, and never delivered twi
   });
 });
 
+describe("the relay's replay of an event never overrides the hold", () => {
+  it("does not deliver a discarded event when A comes back and the relay replays it after a reconnect (A, B, A)", async () => {
+    const core = makeCore();
+    bindCeo(core, ceoPub);
+    lose(core);
+    const event = mention(ceoKey, "for A only");
+    const h = await run(core, undefined);
+    await h.hear(event);
+    bindCeo(core, getPublicKey(generateSecretKey()));
+    await h.poll();
+    expect(h.diagnostics.join("\n")).toContain(`discarding held event ${event.id}`);
+    revoke(core, "CEO rotated back");
+    bindCeo(core, ceoPub);
+    await h.poll();
+    await h.connect();
+    await h.hear(event);
+    expect(h.notifications).toEqual([]);
+  });
+
+  it("does not deliver a discarded untagged reply whose thread root reached the CTO only through a later read of the queue", async () => {
+    const core = makeCore();
+    bindCeo(core, ceoPub);
+    const root = mention(ceoKey, "root, queued after the channel started", 1_999_900);
+    const reply = finalizeEvent({ kind: 9, created_at: 1_999_910, tags: [["h", ROOM], ["e", root.id, "", "reply"]], content: "untagged reply in that thread" }, ceoKey);
+    const rows: { eventId: string; event: typeof root }[] = [];
+    const h = await run(core, undefined, () => rows);
+    rows.push({ eventId: root.id, event: root });
+    await h.poll();
+    expect(h.notifications.map((n) => n.content)).toEqual([root.content]);
+    lose(core);
+    // Untagged, it is for this CTO only because its root was delivered here.
+    await h.hear(reply);
+    expect(h.diagnostics.join("\n")).toContain(`holding event ${reply.id}`);
+    bindCeo(core, getPublicKey(generateSecretKey()));
+    await h.poll();
+    expect(h.diagnostics.join("\n")).toContain(`discarding held event ${reply.id}`);
+    revoke(core, "CEO rotated back");
+    bindCeo(core, ceoPub);
+    await h.poll();
+    await h.connect();
+    await h.hear(reply);
+    expect(h.notifications.map((n) => n.content)).toEqual([root.content]);
+  });
+
+  it("leaves a held event to the hold when the relay replays it before the poll has decided it (A, B, A within one poll)", async () => {
+    const core = makeCore();
+    bindCeo(core, ceoPub);
+    lose(core);
+    const event = mention(ceoKey, "for A only");
+    const h = await run(core, undefined);
+    await h.hear(event);
+    bindCeo(core, getPublicKey(generateSecretKey()));
+    revoke(core, "CEO rotated back");
+    bindCeo(core, ceoPub);
+    await h.connect();
+    await h.hear(event);
+    expect(h.notifications).toEqual([]);
+    await h.poll();
+    expect(h.diagnostics.join("\n")).toContain(`discarding held event ${event.id}`);
+    expect(h.notifications).toEqual([]);
+  });
+});
+
 describe("a replacement that has not recorded its key yet is not the old key", () => {
   it("keeps A's held event held, and delivers no new A event, while an unidentified B is the active CEO", async () => {
     const core = makeCore();

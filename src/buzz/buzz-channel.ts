@@ -843,18 +843,21 @@ export class BuzzChannelRelay {
     if (event === null || !validateEvent(event) || !verifyEvent(event)) return;
     if (event.pubkey === this.pubkey) this.#ownReply(event);
     const verdict = this.classify(event);
+    // Held (the hold decides it) or decided for good (handed over, or discarded by the hold): a replay of it is handled and
+    // neither delivered nor held again, whatever the CEO record says now.
+    const settled = this.#held.has(event.id) || this.#decided.has(event.id);
     // A refusal an operator can see: this room's event from a key that is neither owner nor the CEO is otherwise silent.
     if (!verdict.deliver && verdict.reason === "unbound-actor") {
       this.#o.onDiagnostic?.(`refused event ${event.id} in this room from ${event.pubkey}: not the owner or the CEO's recorded Buzz identity (unbound-actor)`);
     } else if (!verdict.deliver && verdict.reason === "ceo-revoked") {
       this.#o.onDiagnostic?.(`refused event ${event.id} from ${event.pubkey}: the CEO binding was revoked by a decision, not a runtime loss (ceo-revoked)`);
     } else if (!verdict.deliver && verdict.reason === "ceo-held") {
-      if (!this.#held.has(event.id)) {
+      if (!settled) {
         this.#held.set(event.id, { event, generation: this.#ceo().generation });
         this.#o.onDiagnostic?.(`holding event ${event.id} from the CEO: its runtime is lost; delivered once the same CEO identity is bound again (ceo-held)`);
       }
     }
-    if (verdict.deliver && !(await this.#emit(event, verdict, true))) return;
+    if (verdict.deliver && !settled && !(await this.#emit(event, verdict, true))) return;
     // A handled event, delivered or not, is behind the cursor; one whose notification failed is not.
     const claimed = Math.min(event.created_at, this.#sched.nowSeconds());
     this.#cursor = Math.max(this.#cursor ?? 0, claimed);
