@@ -18,6 +18,7 @@ import Database from "better-sqlite3";
 import { afterAll, describe, expect, it } from "vitest";
 
 import { isAcpError } from "../../src/core/errors.ts";
+import { backupDatabase, restoreDatabase } from "../../src/db/backup.ts";
 import { Db, SCHEMA_VERSION } from "../../src/db/database.ts";
 import {
   applyRollbackPair,
@@ -510,6 +511,77 @@ describe("a rollback installs one whole generation", () => {
     expect(existsSync(join(fixture.installRoot, "db", "state-admin.js"))).toBe(true);
   });
 
+
+  it("seals the online image a running daemon's database was backed up to, and a rollback installs exactly it", async () => {
+    expect(existsSync(VALIDATOR), `${VALIDATOR} is missing — run pnpm build first`).toBe(true);
+    const fixture = makeGenerationFixture("acp-rollback-online-");
+    new Db(fixture.databasePath).close();
+    probeDatabase(fixture.databasePath, "generation-a");
+    const closureA = runtimeClosureFor(fixture.root, "generation-a");
+
+    // The old daemon is still running: a connection holds the database in WAL mode with a committed write
+    // the main file does not have yet. The deploy backs it up there, online, once.
+    const daemon = new Database(fixture.databasePath);
+    daemon.pragma("journal_mode = WAL");
+    daemon.pragma("wal_autocheckpoint = 0");
+    daemon.exec("CREATE TABLE IF NOT EXISTS generation_probe (marker TEXT NOT NULL)");
+    daemon.prepare("INSERT INTO generation_probe (marker) VALUES (?)").run("written-while-running");
+    const imageDir = tempDir("acp-online-image-");
+    chmodSync(imageDir, 0o700);
+    const image = join(imageDir, "state.sqlite");
+    await backupDatabase(fixture.databasePath, image);
+
+    // The daemon goes on writing after the backup, as it does until it is stopped.
+    daemon.prepare("INSERT INTO generation_probe (marker) VALUES (?)").run("written-after-the-backup");
+
+    // Sealed from that image: no second imaging pass, so the member is the image byte for byte and holds
+    // nothing written after it.
+    const sealed = await sealRollbackPair(fixture.pairsRoot, { ...fixture.sourcesFor("generation-a", closureA), databaseImage: image });
+    const member = join(sealed.root, sealed.manifest.database.member);
+    expect(readFileSync(member).equals(readFileSync(image))).toBe(true);
+    expect(databaseMarkers(member)).toEqual(["generation-a", "written-while-running"]);
+    daemon.close();
+
+    // The deploy's new generation is installed.
+    cpSync(runtimeClosureFor(fixture.root, "generation-b"), fixture.installRoot, { recursive: true });
+    writeFileSync(fixture.plistDestination, "<!-- generation-b plist -->\n", { mode: 0o600 });
+    writeFileSync(fixture.launcherDestination, "#!/bin/bash\n# generation-b\n", { mode: 0o700 });
+
+    // The live database holds a write the image does not, so the pair is refused rather than silently
+    // rewinding it (SSOT U5), online image or not.
+    const refused = boundedSpawnSync(process.execPath, [VALIDATOR, "rollback", ...cliFlags(fixture, sealed)], {
+      encoding: "utf8",
+    });
+    expect(refused.status, refused.stdout).toBe(1);
+    expect(refused.stderr).toContain("ROLLBACK_PAIR_STALE_DATABASE");
+    expect(installedGeneration(fixture.installRoot)).toBe("generation-b");
+
+    // Going back to the image is a decision about data, taken by restoring it; the pair then installs it whole.
+    restoreDatabase(fixture.databasePath, image);
+    const applied = boundedSpawnSync(process.execPath, [VALIDATOR, "rollback", ...cliFlags(fixture, sealed)], {
+      encoding: "utf8",
+    });
+    expect(applied.status, applied.stderr).toBe(0);
+    expect(installedGeneration(fixture.installRoot)).toBe("generation-a");
+    expect(readFileSync(fixture.databasePath).equals(readFileSync(member))).toBe(true);
+    expect(databaseMarkers(fixture.databasePath)).toEqual(["generation-a", "written-while-running"]);
+    expect(readFileSync(fixture.plistDestination, "utf8")).toContain("generation-a");
+  });
+
+  it("refuses to seal an image that is not of the database being sealed", async () => {
+    const fixture = makeGenerationFixture("acp-rollback-foreign-image-");
+    new Db(fixture.databasePath).close();
+    const elsewhere = join(tempDir("acp-foreign-db-"), "state.sqlite");
+    new Db(elsewhere).close();
+    chmodSync(elsewhere, 0o600);
+    const imageDir = tempDir("acp-foreign-image-");
+    chmodSync(imageDir, 0o700);
+    const image = join(imageDir, "state.sqlite");
+    await backupDatabase(elsewhere, image);
+    await expect(
+      sealRollbackPair(fixture.pairsRoot, { ...fixture.sourcesFor("generation-a", runtimeClosureFor(fixture.root, "generation-a")), databaseImage: image }),
+    ).rejects.toThrow("the database image is not an image of the database being sealed");
+  });
 
   it("runs the sealed generation after the source, the external Node and node_modules are gone", async () => {
     const fixture = makeGenerationFixture("acp-rollback-closure-");
