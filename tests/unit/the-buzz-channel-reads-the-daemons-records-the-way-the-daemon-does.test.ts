@@ -150,6 +150,24 @@ describe("the queue's pending Buzz messages for the role, read for the channel",
     // Buzz signs whole seconds, so the floor rounds up to the next whole second: T0 + 301.
     expect(queuedBuzzBacklog(core.db, projectId).map((m) => m.event.content)).toEqual(["at the floor", "after"]);
   });
+
+  it("reads through the outbox_role index, so another project's pending messages do not slow the channel's poll", () => {
+    const { core, seeded, projectId } = seed();
+    queue(core, seeded, signed("mine", T0 + 100));
+    let asked: { sql: string; params: unknown[] } | null = null;
+    const backlog = queuedBuzzBacklog({
+      get: (sql, params) => core.db.get(sql, params),
+      all: (sql, params) => {
+        asked = { sql, params: params ?? [] };
+        return core.db.all(sql, params);
+      },
+    }, projectId);
+    expect(backlog.map((m) => m.event.content)).toEqual(["mine"]);
+    expect(asked).not.toBeNull();
+    const plan = core.db.all<{ detail: string }>(`EXPLAIN QUERY PLAN ${asked!.sql}`, asked!.params).map((step) => step.detail).join("\n");
+    expect(plan).toMatch(/USING (COVERING )?INDEX outbox_role/u);
+    expect(plan).not.toMatch(/outbox_pending/u);
+  });
 });
 
 describe("how far back the channel asks for the CTO's own replies", () => {
