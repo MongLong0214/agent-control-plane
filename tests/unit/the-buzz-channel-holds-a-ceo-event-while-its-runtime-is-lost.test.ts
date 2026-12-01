@@ -573,6 +573,36 @@ describe("a held event and a queued message are never lost to what the channel c
     expect(h.notifications.map((n) => n.content)).toEqual([root.content, reply.content]);
   });
 
+  it("delivers exactly once a queued CEO message that names nobody, held while the runtime was lost, when the same CEO returns", async () => {
+    const core = makeCore();
+    bindCeo(core, ceoPub);
+    lose(core);
+    // The daemon addressed it to this CTO by queueing it; the relay's own rules would not.
+    const event = finalizeEvent({ kind: 9, created_at: START - 10, tags: [["h", ROOM]], content: "queued, names nobody" }, ceoKey);
+    const h = await run(core, undefined, () => [{ eventId: event.id, event }]);
+    expect(h.diagnostics.join("\n")).toContain(`holding queued event ${event.id}`);
+    bindCeo(core, ceoPub);
+    await h.poll();
+    await h.poll();
+    expect(h.notifications.map((n) => n.content)).toEqual([event.content]);
+  });
+
+  it("keeps that a held message came from the queue across a restart, and delivers it once there", async () => {
+    const core = makeCore();
+    bindCeo(core, ceoPub);
+    lose(core);
+    let saved: ChannelState | null = null;
+    const store: ChannelStateStore = { load: () => saved, save: (state) => void (saved = state) };
+    const event = finalizeEvent({ kind: 9, created_at: START - 10, tags: [["h", ROOM]], content: "queued, names nobody" }, ceoKey);
+    const one = await run(core, store, () => [{ eventId: event.id, event }]);
+    one.relay.close();
+    bindCeo(core, ceoPub);
+    const two = await run(core, store, () => [{ eventId: event.id, event }]);
+    await two.poll();
+    await two.poll();
+    expect(two.notifications.map((n) => n.content)).toEqual([event.content]);
+  });
+
   it("leaves a queued CEO message undecided while the CEO record cannot be read, and delivers it once the record is back", async () => {
     const core = makeCore();
     bindCeo(core, ceoPub);
