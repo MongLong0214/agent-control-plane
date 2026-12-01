@@ -15,9 +15,10 @@ export default [
     languageOptions: {
       parser: tsparser,
       parserOptions: {
+        // All enabled rules are syntactic; constructing a second TypeScript program here
+        // used 63s in CI. Semantic checking belongs to pnpm typecheck.
         ecmaVersion: 2023,
         sourceType: "module",
-        project: "./tsconfig.json",
       },
     },
     plugins: { "@typescript-eslint": tseslint },

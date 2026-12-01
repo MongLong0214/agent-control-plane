@@ -17,6 +17,7 @@ import { digestOf, sha256 } from '../../src/core/digest.ts';
 import Database from 'better-sqlite3';
 import { cleanupTempDirs, tempDir } from '../helpers/fixtures.ts';
 import { startLocalWebSocketRelay, type LocalWebSocketRelay } from '../helpers/local-websocket-relay.ts';
+import { stableFixtureLink } from '../helpers/stable-fixture-executable.ts';
 
 // Only the tables and columns currentCanonicalCeoBuzzRoute reads, with one current canonical CEO.
 const writeCeoDatabase = (path:string, recipient:string) => {
@@ -153,7 +154,9 @@ else if(cmd === 'buzz') {
 } else process.exit(2);
 save();
 `;
-  for (const cmd of ['git','gh','docker','buzz','claude','tmux','ps','lsof']) writeFileSync(join(['buzz','claude'].includes(cmd) ? resolvedBin : bin,cmd),fake,{mode:0o700});
+  // Keep each fixture's paths and HOME state, but reuse executable inodes so macOS does not
+  // rescan eight identical CLI shims for each case. These linked files are never mutated.
+  for (const cmd of ['git','gh','docker','buzz','claude','tmux','ps','lsof']) stableFixtureLink(join(['buzz','claude'].includes(cmd) ? resolvedBin : bin,cmd),fake);
   writeFileSync(join(home,'allocation.json'),JSON.stringify(a));
   const script = fileURLToPath(new URL('../../dist/host/host-project-provisioner.mjs',import.meta.url));
   fakeHomes.push({home,pubFile:a.privateKeyFile.replace('.priv','.pub')});
