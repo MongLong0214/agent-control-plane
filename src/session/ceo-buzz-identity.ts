@@ -50,18 +50,31 @@ interface CeoGenerationRow {
   actorId: string;
   key: string | null;
   room: string | null;
+  bound: number | null;
   runtime: string;
   runtimeKey: string | null;
 }
 
-/** A runtime a CEO generation ran on: the assignment's own session, then each one a surviving move put it on. */
+/**
+ * A runtime a CEO generation ran on: the assignment's own session, then each one a surviving move put it on, with the
+ * SESSION_BUZZ_ACTOR_BOUND event that first recorded its key (`bound`; null for a key recorded without one).
+ */
 interface CeoRuntime {
   generation: number;
   order: number;
   sessionId: string;
   key: string | null;
   room: string | null;
+  bound: number | null;
 }
+
+/** The first SESSION_BUZZ_ACTOR_BOUND event of a session: when its key was recorded. Re-presenting it is not a new one. */
+const keyBoundSql = (sessionExpr: string): string =>
+  `(SELECT MIN(kb.event_id) FROM audit_events kb WHERE kb.kind = 'SESSION_BUZZ_ACTOR_BOUND' AND kb.session_id = ${sessionExpr})`;
+
+/** Registration order: when the key was recorded, then the generation and move order for a key recorded without a record. */
+const byRegistration = (x: CeoRuntime, y: CeoRuntime): number =>
+  (x.bound ?? 0) - (y.bound ?? 0) || x.generation - y.generation || x.order - y.order;
 
 const present = (value: string | null): value is string => value !== null && value.length > 0;
 
@@ -71,7 +84,7 @@ export const readCeoRecord = (db: Pick<Db, "get">): CeoRecord | null => {
     `SELECT (SELECT json_group_array(json_object(
               'generation', a.binding_generation, 'sessionId', a.session_id, 'createdAt', a.created_at,
               'status', a.status, 'reason', a.revoked_reason, 'recovered', ${deadBindingRecoveredSql("a")},
-              'actorId', a.actor_id, 'key', s.buzz_actor_id, 'room', s.buzz_address,
+              'actorId', a.actor_id, 'key', s.buzz_actor_id, 'room', s.buzz_address, 'bound', ${keyBoundSql("a.session_id")},
               'runtime', COALESCE(c.current_session_id, a.session_id), 'runtimeKey', rs.buzz_actor_id))
        FROM assignments a LEFT JOIN sessions s ON s.session_id = a.session_id
        LEFT JOIN conversational_actors c ON c.actor_id = a.actor_id
@@ -79,7 +92,7 @@ export const readCeoRecord = (db: Pick<Db, "get">): CeoRecord | null => {
       WHERE a.role_key = ?) AS rows,
             (SELECT json_group_array(json_object(
               'generation', json_extract(e.evidence_json, '$.generation'), 'order', e.event_id,
-              'sessionId', e.session_id, 'key', ms.buzz_actor_id, 'room', ms.buzz_address))
+              'sessionId', e.session_id, 'key', ms.buzz_actor_id, 'room', ms.buzz_address, 'bound', ${keyBoundSql("e.session_id")}))
        FROM audit_events e LEFT JOIN sessions ms ON ms.session_id = e.session_id
       WHERE e.kind = 'BINDING_RUNTIME_MOVED' AND e.role_key = ?) AS moves`,
     [role, role],
@@ -87,10 +100,11 @@ export const readCeoRecord = (db: Pick<Db, "get">): CeoRecord | null => {
   const rows = (JSON.parse(read?.rows ?? "[]") as CeoGenerationRow[]).sort((x, y) => x.generation - y.generation);
   const newest = rows.at(-1);
   if (newest === undefined) return null;
+  // Ordered by when each key was recorded, so the newest registration wins wherever the runtime sits in the history.
   const runtimes: CeoRuntime[] = [
-    ...rows.map((row) => ({ generation: row.generation, order: 0, sessionId: row.sessionId, key: row.key, room: row.room })),
+    ...rows.map((row) => ({ generation: row.generation, order: 0, sessionId: row.sessionId, key: row.key, room: row.room, bound: row.bound })),
     ...(JSON.parse(read?.moves ?? "[]") as CeoRuntime[]),
-  ].sort((x, y) => x.generation - y.generation || x.order - y.order);
+  ].sort(byRegistration);
   // Only the newest assignment's runtime is current; an older one's actor pointer has moved on since.
   const recorded = present(newest.runtimeKey);
   const actorOf = new Map(rows.map((row) => [row.generation, row.actorId]));
@@ -102,7 +116,7 @@ export const readCeoRecord = (db: Pick<Db, "get">): CeoRecord | null => {
   const standing: CeoStanding = newest.status === "ACTIVE" ? (held === null ? "active" : "runtime-lost")
     : newest.status === "REVOKED" && isRuntimeLossRevocationReason(newest.reason, newest.recovered === 1) ? "runtime-lost"
     : "decision";
-  // A generation's key is the last one its runtimes recorded; one that recorded none after the identity was recorded
+  // A generation's key is the newest one its runtimes recorded; one that recorded none after the identity was recorded
   // named it too. Another identity, or a generation with none before it, ends the run of the same identity.
   const since = recorded ? newest.generation : keyed?.generation ?? Number.POSITIVE_INFINITY;
   const keyOf = (row: CeoGenerationRow): string | null => row === newest && recorded ? newest.runtimeKey

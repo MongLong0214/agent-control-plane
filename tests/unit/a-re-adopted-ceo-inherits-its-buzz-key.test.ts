@@ -126,6 +126,30 @@ describe("a CEO without a key of its own is named by its actor's newest key", ()
     expect(ceoNotificationBuzzDestination(h.cp.db, third)).toEqual({ room: ROOM_B, recipient: KEY_B });
   });
 
+  it("sends to the newest registered key, not the key of the runtime it moved back to, once that runtime is lost", async () => {
+    const h = scene();
+    const s = adopt(h, SAME, KEY_A);
+    const t = h.cp.sessions.create({ provider: "hermes", model: "hermes-runtime", osPid: pid++, osStartedAt: "Tue Dec  1 00:00:00 2026" });
+    expect(h.cp.sessions.transition(t.sessionId, SessionLifecycle.READY, "moved").allowed).toBe(true);
+    expect(h.cp.bindings.switchTo({ role: Role.CEO, sessionId: t.sessionId, reason: "runtime moved", conversation: "SURVIVED" }).allowed).toBe(true);
+    expect(h.cp.sessions.bindBuzzActor({ sessionId: t.sessionId, sessionSecret: t.sessionSecret!, buzzActorId: KEY_B },
+      { isAllowedActor: () => true }).allowed).toBe(true);
+    h.cp.sessions.setBuzzAddress(t.sessionId, ROOM_B);
+    expect(h.cp.bindings.switchTo({ role: Role.CEO, sessionId: s, reason: "runtime moved back", conversation: "SURVIVED" }).allowed).toBe(true);
+    // Back on S its own key A is the CEO's, as any current runtime's own key is.
+    expect(readCeoRecord(h.cp.db)).toMatchObject({ identity: KEY_A, identityRecorded: true, runtimeSessionId: s });
+    lose(h, s);
+    const u = adopt(h);
+    expect(readCeoRecord(h.cp.db)).toMatchObject({ generation: 2, identity: KEY_B, standing: "active",
+      inheritedFrom: { generation: 1, sessionId: t.sessionId, room: ROOM_B } });
+    const queued = h.cp.outbox.enqueue({ idempotencyKey: "after-move-back", roleKey: CEO, bindingGeneration: 2, targetSessionId: u,
+      kind: MessageKind.CEO_NOTIFICATION, payload: { question: "decision needed" } });
+    if (!queued.allowed) throw new Error(queued.message);
+    await h.cp.outbox.deliverCeoNotifications();
+    expect((await h.buzzAdapter.deliverPending()).delivered).toEqual([queued.value.messageId]);
+    expect(h.buzz.sent).toEqual([{ channel: ROOM_B, content: expect.stringContaining(queued.value.messageId), recipients: [KEY_B] }]);
+  });
+
   it("names only the newest key after a new key registration, never the older one", () => {
     const h = scene();
     const first = adopt(h, SAME, KEY_A);
