@@ -7,6 +7,7 @@ import { finalizeEvent, generateSecretKey, getPublicKey, verifyEvent } from "nos
 
 import {
   BuzzChannelRelay,
+  IN_BAND_POLL_MS,
   KEEPALIVE_ANSWER_MS,
   ANSWERABLE_RETENTION_SECONDS,
   KEEPALIVE_INTERVAL_MS,
@@ -110,8 +111,10 @@ const harness = (options: {
   now?: number;
   /** Notification bodies whose first write to the session throws, as a closed transport would. */
   failOnce?: Set<string>;
-  /** What the daemon's queue holds for this role, asked once when the relay first accepts the channel. */
+  /** What the daemon's queue holds for this role, asked when the relay accepts the channel and on every poll. */
   backlog?: () => readonly { eventId: string; event: ReturnType<typeof sign> }[];
+  /** Awaited before each notification is written to the session, as a slow transport would be. */
+  beforeWrite?: () => Promise<void>;
   answeredSince?: () => number | null;
   historyBefore?: number;
   /** The first N replied-receipt appends fail (the sink answers `false`), as a full disk would. */
@@ -152,6 +155,7 @@ const harness = (options: {
     ...(options.answeredSince ? { answeredSince: options.answeredSince } : {}),
     ...(options.historyBefore !== undefined ? { historyBefore: options.historyBefore } : {}),
     onNotification: async (n) => {
+      await options.beforeWrite?.();
       if (options.failOnce?.delete(n.content)) throw new Error("transport closed");
       notifications.push(n);
     },
@@ -963,16 +967,19 @@ describe("the queued backlog, delivered when the channel starts", () => {
     expect(h.notifications.map((n) => n.content)).toEqual(["queued 1", "queued 2", "queued 3", "queued 4", "arrived on the relay only"]);
   });
 
-  it("asks the queue once, not on every reconnect", async () => {
+  it("asks the queue again on every reconnect: what was queued while the relay was away is delivered, and nothing twice", async () => {
     let asked = 0;
     const event = queued("only once", 1_100);
-    const h = harness({ backlog: () => { asked += 1; return [{ eventId: event.id, event }]; } });
+    const later = queued("queued while the relay was away", 1_200);
+    const rows = [{ eventId: event.id, event }];
+    const h = harness({ backlog: () => { asked += 1; return rows; } });
     const first = await h.connect();
     first.drop();
+    rows.push({ eventId: later.id, event: later });
     h.scheduler.advance(1_000);
     await h.connect();
-    expect(asked).toBe(1);
-    expect(h.notifications.map((n) => n.content)).toEqual(["only once"]);
+    expect(asked).toBe(2);
+    expect(h.notifications.map((n) => n.content)).toEqual(["only once", "queued while the relay was away"]);
   });
 
   it("delivers nothing from the queue that its own rules refuse: a forged event, an unbound author, another room, its own post, or a different id than the queue named", async () => {
@@ -999,6 +1006,72 @@ describe("the queued backlog, delivered when the channel starts", () => {
     expect(h.receipts.filter((r) => r.type === "emitted")).toHaveLength(1);
     // The resume point is the relay's alone: a queued message that failed does not drag it back to its own time.
     expect(h.relay.status().cursor).toBeNull();
+  });
+});
+
+describe("a message the daemon queues after the channel started", () => {
+  const queued = (content: string, at: number) => sign(ceo, [["h", ROOM], ["p", ctoPub]], content, at);
+  const emitted = (receipts: readonly ChannelReceipt[]) => receipts.flatMap((r) => (r.type === "emitted" ? [r.eventId] : []));
+
+  it("is delivered on the next poll, exactly once, and one already delivered is not shown again while the queue still lists it", async () => {
+    const early = queued("there when the channel started", 1_100);
+    const late = queued("admitted after the first read", 1_200);
+    const rows = [{ eventId: early.id, event: early }];
+    const h = harness({ backlog: () => rows });
+    await h.connect();
+    h.relay.startInBandNotices();
+    await h.relay.settled();
+    expect(h.notifications.map((n) => n.content)).toEqual(["there when the channel started"]);
+
+    // The daemon admits one more and has settled neither yet, so every read from here lists both.
+    rows.push({ eventId: late.id, event: late });
+    for (let poll = 0; poll < 3; poll += 1) {
+      h.scheduler.advance(IN_BAND_POLL_MS);
+      await h.relay.settled();
+    }
+    expect(h.notifications.map((n) => n.content)).toEqual(["there when the channel started", "admitted after the first read"]);
+    expect(emitted(h.receipts)).toEqual([early.id, late.id]);
+  });
+
+  it("is handed over once when two polls and the relay's copy of it all arrive while its first write is still in flight", async () => {
+    const event = queued("slow to write", 1_100);
+    const rows: { eventId: string; event: typeof event }[] = [];
+    let gate: Promise<void> = Promise.resolve();
+    const h = harness({ backlog: () => rows, beforeWrite: () => gate });
+    const connection = await h.connect();
+    h.relay.startInBandNotices();
+    await h.relay.settled();
+
+    let open!: () => void;
+    gate = new Promise((resolve) => { open = resolve; });
+    rows.push({ eventId: event.id, event });
+    h.scheduler.advance(IN_BAND_POLL_MS);
+    connection.push(["EVENT", "acp-channel-" + ctoPub.slice(0, 12), event]);
+    h.scheduler.advance(IN_BAND_POLL_MS);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(h.notifications).toEqual([]);
+    gate = Promise.resolve();
+    open();
+    await h.relay.settled();
+    expect(h.notifications.map((n) => n.content)).toEqual(["slow to write"]);
+    expect(emitted(h.receipts)).toEqual([event.id]);
+  });
+
+  it("is tried again on the next poll when the session did not take it", async () => {
+    const event = queued("needs a second try", 1_100);
+    const rows: { eventId: string; event: typeof event }[] = [];
+    const h = harness({ backlog: () => rows, failOnce: new Set(["needs a second try"]) });
+    await h.connect();
+    h.relay.startInBandNotices();
+    await h.relay.settled();
+    rows.push({ eventId: event.id, event });
+    h.scheduler.advance(IN_BAND_POLL_MS);
+    await h.relay.settled();
+    expect(h.notifications).toEqual([]);
+    h.scheduler.advance(IN_BAND_POLL_MS);
+    await h.relay.settled();
+    expect(h.notifications.map((n) => n.content)).toEqual(["needs a second try"]);
+    expect(emitted(h.receipts)).toEqual([event.id]);
   });
 });
 

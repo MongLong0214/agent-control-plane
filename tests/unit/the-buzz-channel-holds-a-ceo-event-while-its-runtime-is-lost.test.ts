@@ -307,6 +307,26 @@ describe("a held event is kept until the session has it, and never delivered twi
     expect(two.notifications.map((n) => n.content)).toEqual(["both ways"]);
   });
 
+  it("does not let a later read of the queue bring back a held event it discarded, when A comes back in the same channel (A, B, A)", async () => {
+    const core = makeCore();
+    bindCeo(core, ceoPub);
+    lose(core);
+    const event = mention(ceoKey, "for A only");
+    const rows: { eventId: string; event: typeof event }[] = [];
+    const h = await run(core, undefined, () => rows);
+    await h.hear(event);
+    // The daemon admitted it too, and it stays queued: the channel never handed it over.
+    rows.push({ eventId: event.id, event });
+    bindCeo(core, getPublicKey(generateSecretKey()));
+    await h.poll();
+    expect(h.diagnostics.join("\n")).toContain("discarding held event");
+    revoke(core, "CEO rotated back");
+    bindCeo(core, ceoPub);
+    await h.poll();
+    await h.poll();
+    expect(h.notifications).toEqual([]);
+  });
+
   it("does not deliver A's held event when B was bound while the channel was stopped and A came back (A, B, A)", async () => {
     const core = makeCore();
     const first = bindCeo(core, ceoPub);

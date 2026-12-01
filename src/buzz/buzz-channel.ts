@@ -243,10 +243,11 @@ export interface BuzzChannelOptions {
   readonly scheduler?: ChannelScheduler;
   readonly store?: ChannelStateStore;
   /**
-   * What the daemon's queue still holds for this role, oldest first. Asked once, when the relay first accepts the
-   * channel and before the subscription is requested: each is delivered the way a relay event is, once, and the relay's
-   * replay of the same event is then a repeat. A message its own rules refuse is skipped, never delivered on the
-   * queue's say-so alone.
+   * What the daemon's queue still holds for this role, oldest first. Asked each time the relay accepts the channel, before
+   * the subscription is requested, and again on every `IN_BAND_POLL_MS` poll while it is accepted, so a message the daemon
+   * admits after the channel started is delivered too. Each is delivered the way a relay event is, once however often it is
+   * read, and the relay's replay of the same event is then a repeat. A message its own rules refuse is skipped, never
+   * delivered on the queue's say-so alone.
    */
   readonly backlog?: () => readonly QueuedBuzzMessage[];
   /**
@@ -427,7 +428,13 @@ export class BuzzChannelRelay {
   #probeId: string | null = null;
   #probeTimer: unknown = null;
   #chain: Promise<void> = Promise.resolve();
-  #backlogDone = false;
+  /**
+   * What this process has decided for good: every event it handed to the session by any path, every queued message it held or
+   * refused, and every held event it discarded. A read of the queue never decides one of these again, however often it is read,
+   * however long the daemon takes to settle it, and after the event's own entry has been pruned. One the session did not take
+   * is not in here, so the next read tries it again.
+   */
+  readonly #decided = new Set<string>();
   /** In-band rows this process has announced: one notice each for the life of the process, however often the queue is asked or a row comes back. */
   readonly #announced = new Set<string>();
   #inBandPoll: unknown = null;
@@ -892,6 +899,7 @@ export class BuzzChannelRelay {
       return false;
     }
     this.#retry.delete(event.id);
+    this.#decided.add(event.id);
     // The thread's root as the relay holds it, read from the event's own markers and from nothing the channel happens to
     // know: an event the relay reads as top-level is the root of its own thread, whoever it names.
     this.#events.set(event.id, {
@@ -951,10 +959,13 @@ export class BuzzChannelRelay {
     this.#reportReply({ type: "replied", event, room, parentEventId, ack: "ACCEPTED", repliedAt: this.#sched.nowSeconds() });
   }
 
-  /** The queue's pending messages for this role, once per process. See `BuzzChannelOptions.backlog`. */
+  /**
+   * The queue's pending messages for this role, read while the relay accepts the channel: each one this process has not
+   * decided yet is decided now, by the rules a relay event is. See `BuzzChannelOptions.backlog`. Runs on `#chain` only, and
+   * marks a message decided before the session is written to, so no two reads can hand the same message over.
+   */
   async #deliverBacklog(): Promise<void> {
-    if (this.#backlogDone || this.#o.backlog === undefined) return;
-    this.#backlogDone = true;
+    if (this.#o.backlog === undefined || !this.#subscribed) return;
     let queued: readonly QueuedBuzzMessage[];
     try {
       queued = this.#o.backlog();
@@ -962,8 +973,12 @@ export class BuzzChannelRelay {
       this.#o.onDiagnostic?.("the daemon's queue could not be read; its messages stay pending");
       return;
     }
+    let changed = false;
     for (const item of queued) {
-      if (this.#events.get(item.eventId)?.delivered === true || this.#held.has(item.eventId)) continue;
+      // A held event is the hold's to decide: delivered by `#releaseHeld`, or discarded there and marked decided.
+      if (this.#decided.has(item.eventId) || this.#held.has(item.eventId)) continue;
+      this.#decided.add(item.eventId);
+      if (this.#events.get(item.eventId)?.delivered === true) continue;
       const event = plainEventOf(item.event);
       // The queue names the event; the event must be that one, validly signed, and one this channel would hear.
       if (event === null || event.id !== item.eventId || !validateEvent(event) || !verifyEvent(event)) continue;
@@ -982,13 +997,15 @@ export class BuzzChannelRelay {
           this.#o.onDiagnostic?.(`refused queued event ${event.id} from ${event.pubkey}: the CEO binding was revoked by a decision, not a runtime loss (ceo-revoked)`);
         } else {
           this.#held.set(event.id, { event, generation: ceo.generation });
+          changed = true;
           this.#o.onDiagnostic?.(`holding queued event ${event.id} from the CEO: its runtime is lost; delivered once the same CEO identity is bound again (ceo-held)`);
         }
         continue;
       }
-      await this.#emit(event, { role, room, replyTo: replyToOf(event) }, false);
+      if (await this.#emit(event, { role, room, replyTo: replyToOf(event) }, false)) changed = true;
+      else this.#decided.delete(item.eventId);
     }
-    this.#persist();
+    if (changed) this.#persist();
   }
 
   /**
@@ -997,11 +1014,13 @@ export class BuzzChannelRelay {
    * client has completed the MCP initialize: a notification sent before it reaches a client that is not listening yet.
    */
   startInBandNotices(): void {
-    if (this.#o.pendingInBand === undefined || this.#closed || this.#inBandPoll !== null) return;
+    if ((this.#o.pendingInBand === undefined && this.#o.backlog === undefined) || this.#closed || this.#inBandPoll !== null) return;
     const tick = (): void => {
       this.#inBandPoll = this.#sched.setTimeout(tick, IN_BAND_POLL_MS);
       this.#inBandChain = this.#inBandChain.then(() => this.#announceInBand()).catch(() => undefined);
-      // Held CEO events are re-decided on this same poll, in the relay frames' own order so one is never emitted twice at once.
+      // The queue's Buzz messages and the held CEO events are read again on this same poll, in the relay frames' own order so
+      // one is never emitted twice at once: a message the daemon admitted after the channel started is delivered here.
+      this.#chain = this.#chain.then(() => this.#deliverBacklog()).catch(() => undefined);
       this.#chain = this.#chain.then(() => this.#releaseHeld()).catch(() => undefined);
     };
     tick();
@@ -1022,6 +1041,8 @@ export class BuzzChannelRelay {
       if (this.#closed) return;
       const discard = (why: string): void => {
         this.#held.delete(event.id);
+        // Decided: a later read of the queue, which may still hold it, does not bring it back.
+        this.#decided.add(event.id);
         this.#o.onDiagnostic?.(`discarding held event ${event.id}: ${why}`);
       };
       if (ceo.standing === "decision") { discard("the CEO binding was ended by a decision"); continue; }
