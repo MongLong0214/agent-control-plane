@@ -112,7 +112,7 @@ describe("a daemon start opens its doors before its host and git probes", () => 
 });
 
 describe("the database open's integrity pragma", () => {
-  /** A database whose first table page is overwritten: both pragmas find it, and the refusal names the one that ran. */
+  /** A database whose first table page is overwritten: both pragmas find it, and the refusal shows which one ran. */
   const corrupted = (): string => {
     const path = join(tempDir("acp-quick-check-"), "state.sqlite");
     new Db(path).close();
@@ -122,18 +122,19 @@ describe("the database open's integrity pragma", () => {
     writeFileSync(path, bytes, { mode: 0o600 });
     return path;
   };
-  const pragmaOf = (open: () => unknown): unknown => {
+  const refusalOf = (open: () => unknown): Record<string, unknown> => {
     try {
       open();
     } catch (error) {
-      if (isAcpError(error)) return error.evidence["pragma"];
+      if (isAcpError(error)) return error.evidence;
       throw error;
     }
     throw new Error("the corrupted database opened");
   };
 
-  it("is the daemon start's quick_check when asked, and integrity_check otherwise", () => {
-    expect(pragmaOf(() => new Db(corrupted(), { integrityCheck: "quick_check" }))).toBe("quick_check");
-    expect(pragmaOf(() => new Db(corrupted()))).toBe("integrity_check");
+  it("is quick_check when asked, and integrity_check otherwise", () => {
+    expect(refusalOf(() => new Db(corrupted(), { integrityCheck: "quick_check" }))).toMatchObject({ pragma: "quick_check" });
+    // The full check is backup.ts's assertIntegrity, held byte-identical across a code-only deploy: its own refusal.
+    expect(refusalOf(() => new Db(corrupted()))).toEqual({ path: expect.any(String), integrityCheck: expect.any(String) });
   });
 });

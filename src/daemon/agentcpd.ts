@@ -6328,9 +6328,8 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
     ...config,
     databaseMigrationLock: startLock,
     servingEntrypoint: realpathSync(fileURLToPath(import.meta.url)),
-    // The start opens with quick_check, not the full integrity_check: every backup takes the full one, a deploy's
-    // online backup minutes before this start included, and the start's doors wait on whatever this open costs.
-    databaseIntegrityCheck: "quick_check",
+    // The start opens with the full integrity_check, the default. A quick_check open needed src/db/backup.ts changed,
+    // and a code-only deploy holds that file byte-identical to the generation it replaces.
   });
   cp.review.attach({ servingRuntimeEventId: recordBootstrapServingRuntime(cp.audit, import.meta.url) });
 
