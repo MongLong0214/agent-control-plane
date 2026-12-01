@@ -20,8 +20,6 @@ afterEach(() => {
 });
 
 const approvedArgv = ["npm", "test"];
-const executedArgv = ["node", "--test", "--experimental-test-isolation=none"];
-const compat = "npm-test-node-test-in-process";
 const realRunSandboxed = sandbox.runSandboxed;
 const passing = "const {test}=require('node:test');const assert=require('node:assert/strict');test('smoke',()=>assert.equal(2+2,4));\n";
 
@@ -57,8 +55,11 @@ function fixture(options: { scripts?: Record<string, unknown>; argv?: string[]; 
   return { input, port, checkout, runs };
 }
 
-describe.skipIf(process.platform !== "darwin" || !existsSync("/usr/bin/sandbox-exec"))("RF genesis npm test compatibility (real sandbox)", () => {
-  it("persists both invocations for every genesis command on PASS, preserving the v2 optional-field digest contract", async () => {
+// Node's default reporter is TAP before Node 23 and spec from it: "# pass 3" or "ℹ pass 3".
+const passes = (count: number) => expect.stringMatching(new RegExp(`(#|ℹ) pass ${count}\\n`));
+
+describe.skipIf(process.platform !== "darwin" || !existsSync("/usr/bin/sandbox-exec"))("RF genesis runs the declared commands (real sandbox)", () => {
+  it("persists the declared invocation for every genesis command on PASS, preserving the v2 optional-field digest contract", async () => {
     const f = fixture();
     const directArgv = ["node", "test.js"];
     f.input.plan.verificationCommands!.push({ ...f.input.plan.verificationCommands![0]!, id: "direct", argv: directArgv });
@@ -69,10 +70,10 @@ describe.skipIf(process.platform !== "darwin" || !existsSync("/usr/bin/sandbox-e
       expect(parsed.allowed, JSON.stringify(parsed)).toBe(true);
       if (!parsed.allowed) return;
       expect(parsed.value.bootstrapVerification).toEqual(expect.arrayContaining([
-        expect.objectContaining({ commandId: "test", status: "PASS", approvedArgv, executedArgv, compat }),
+        expect.objectContaining({ commandId: "test", status: "PASS", approvedArgv, executedArgv: approvedArgv }),
         expect.objectContaining({ commandId: "direct", status: "PASS", approvedArgv: directArgv, executedArgv: directArgv }),
       ]));
-      expect(parsed.value.bootstrapVerification.find(row => row.commandId === "direct")).not.toHaveProperty("compat");
+      for (const row of parsed.value.bootstrapVerification) expect(row).not.toHaveProperty("compat");
       expect(parsed.value).toEqual(stored);
       expect(digestOf(parsed.value)).toBe(digestOf(stored));
       // Old v2 results acquire no default fields and retain their artifact identity.
@@ -90,42 +91,25 @@ describe.skipIf(process.platform !== "darwin" || !existsSync("/usr/bin/sandbox-e
     expect(f.runs).toHaveBeenCalledTimes(4);
   });
 
-  it.each([".", "app"])("passes default discovery in approved cwd %s and records both invocations at both verification steps", async cwd => {
+  it.each([".", "app"])("runs the declared npm test as approved in cwd %s, its node --test children under the supervised process budget, at both verification steps", async cwd => {
     const f = fixture({ cwd });
     const passCount = cwd === "." ? 3 : 2; // Root discovery also includes the approved legacy test.js.
     const decision = await produceRepoFactoryResult(f.input);
     expect(decision.allowed, JSON.stringify(decision)).toBe(true);
     expect(decision.evidence.genesisVerification).toEqual([
-      expect.objectContaining({ phase: "verifyGenesis", commandId: "test", approvedArgv, executedArgv, compat,
-        outcome: expect.objectContaining({ status: "PASS", exitCode: 0, stdout: expect.stringContaining(`# pass ${passCount}`),
+      expect.objectContaining({ phase: "verifyGenesis", commandId: "test", approvedArgv, executedArgv: approvedArgv,
+        outcome: expect.objectContaining({ status: "PASS", exitCode: 0, stdout: passes(passCount),
           enforcement: expect.objectContaining({ mechanism: "seatbelt", networkEnforced: true, networkPolicy: "deny", resourceLimitsEnforced: true }) }) }),
-      expect.objectContaining({ phase: "GENESIS_TEST", commandId: "test", approvedArgv, executedArgv, compat,
-        outcome: expect.objectContaining({ status: "PASS", exitCode: 0, stdout: expect.stringContaining(`# pass ${passCount}`) }) }),
+      expect.objectContaining({ phase: "GENESIS_TEST", commandId: "test", approvedArgv, executedArgv: approvedArgv,
+        outcome: expect.objectContaining({ status: "PASS", exitCode: 0, stdout: passes(passCount) }) }),
     ]);
+    for (const row of decision.evidence.genesisVerification as Array<Record<string, unknown>>) expect(row).not.toHaveProperty("compat");
     expect(f.runs).toHaveBeenCalledTimes(2);
     for (const [request] of f.runs.mock.calls) {
-      expect(request.command).toEqual({ ...f.input.plan.verificationCommands![0]!, argv: executedArgv });
+      expect(request.command).toEqual(f.input.plan.verificationCommands![0]!);
+      expect(request.processLimit).toBe("supervised-budget");
       expect(request.worktreePath).toBe(f.checkout);
     }
-    expect(f.input.plan.verificationCommands![0]!.argv).toEqual(approvedArgv);
-  });
-
-  it("accepts one leading UTF-8 BOM in the approved package.json", async () => {
-    const f = fixture({ packageBytes: "\uFEFF" + JSON.stringify({ scripts: { test: "node --test" } }) });
-    const decision = await produceRepoFactoryResult(f.input);
-    expect(decision.allowed, JSON.stringify(decision)).toBe(true);
-    expect(f.runs).toHaveBeenCalledTimes(2);
-    expect(decision.evidence.genesisVerification).toEqual([
-      expect.objectContaining({ phase: "verifyGenesis", approvedArgv, executedArgv, compat,
-        outcome: expect.objectContaining({ status: "PASS" }) }),
-      expect.objectContaining({ phase: "GENESIS_TEST", approvedArgv, executedArgv, compat,
-        outcome: expect.objectContaining({ status: "PASS" }) }),
-    ]);
-    if (decision.allowed) expect(decision.value.bootstrapVerification).toEqual([
-      expect.objectContaining({ commandId: "test", approvedArgv, executedArgv, compat }),
-      // #1268 — every bootstrap is observed by CommitLore at its published head.
-      expect.objectContaining({ commandId: "commitlore:doctor", status: "PASS" }),
-    ]);
   });
 
   it.each(["verifyGenesis", "GENESIS_TEST"])("propagates a real assertion failure in %s", async phase => {
@@ -135,38 +119,20 @@ describe.skipIf(process.platform !== "darwin" || !existsSync("/usr/bin/sandbox-e
     const decision = await produceRepoFactoryResult(f.input);
     expect(decision).toMatchObject({ allowed: false, reasonCode: ReasonCode.VERIFICATION_GAP,
       evidence: { commandId: "test", status: "FAIL", genesisVerification: expect.arrayContaining([
-        expect.objectContaining({ phase, approvedArgv, executedArgv, compat, outcome: expect.objectContaining({ status: "FAIL", exitCode: 1 }) }),
+        expect.objectContaining({ phase, approvedArgv, executedArgv: approvedArgv, outcome: expect.objectContaining({ status: "FAIL", exitCode: 1 }) }),
       ]) } });
     expect(f.runs).toHaveBeenCalledTimes(phase === "verifyGenesis" ? 1 : 2);
   });
 
-  it.each([
-    { name: "pretest", scripts: { test: "node --test", pretest: "node test.js" } },
-    { name: "empty pretest", scripts: { test: "node --test", pretest: "" } },
-    { name: "posttest", scripts: { test: "node --test", posttest: "node test.js" } },
-    { name: "empty posttest", scripts: { test: "node --test", posttest: "" } },
-    { name: "explicit file", scripts: { test: "node --test test/x.test.js" } },
-    { name: "other script", scripts: { test: "node test.js" } },
-    { name: "trailing whitespace", scripts: { test: "node --test " } },
-    { name: "npm run test", argv: ["npm", "run", "test"] },
-    { name: "extra argv", argv: ["npm", "test", "--", "test/smoke.test.js"] },
-    { name: "missing package", packageBytes: null },
-    { name: "invalid JSON", packageBytes: "{" },
-    { name: "two leading BOMs", packageBytes: '\uFEFF\uFEFF{"scripts":{"test":"node --test"}}' },
-    { name: "non-leading BOM", packageBytes: ' \uFEFF{"scripts":{"test":"node --test"}}' },
-  ])("runs unchanged for $name and records no compatibility reason", async options => {
-    const f = fixture(options);
+  it("runs the declared script as npm does, its pretest included", async () => {
+    const f = fixture({ scripts: { pretest: "node -e \"require('node:fs').writeFileSync('.git/pretest-ran','')\"", test: "node --test" } });
     const decision = await produceRepoFactoryResult(f.input);
-    expect(decision.allowed).toBe(false);
-    expect(decision.reasonCode).toBe(ReasonCode.VERIFICATION_GAP);
-    const argv = options.argv ?? approvedArgv;
-    expect(f.runs).toHaveBeenCalledTimes(1);
-    expect(f.runs.mock.calls[0]![0].command).toEqual(f.input.plan.verificationCommands![0]);
-    const records = decision.evidence.genesisVerification as Array<Record<string, unknown>>;
-    expect(records).toHaveLength(1);
-    expect(records[0]).toMatchObject({ commandId: "test", approvedArgv: argv, executedArgv: argv,
-      outcome: expect.objectContaining({ status: expect.stringMatching(/^(FAIL|ERROR)$/) }) });
-    expect(records[0]).not.toHaveProperty("compat");
+    expect(decision.allowed, JSON.stringify(decision)).toBe(true);
+    expect(decision.evidence.genesisVerification).toEqual([
+      expect.objectContaining({ phase: "verifyGenesis", approvedArgv, executedArgv: approvedArgv, outcome: expect.objectContaining({ status: "PASS" }) }),
+      expect.objectContaining({ phase: "GENESIS_TEST", approvedArgv, executedArgv: approvedArgv, outcome: expect.objectContaining({ status: "PASS" }) }),
+    ]);
+    expect(existsSync(join(f.checkout, ".git", "pretest-ran"))).toBe(true);
   });
 });
 
