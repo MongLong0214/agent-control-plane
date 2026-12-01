@@ -171,24 +171,30 @@ export interface ChannelStateStore {
 }
 
 /**
- * What one worker hands the next when a deploy changes the session's channel over (`handover`): what it decided and the in-band
- * rows it announced. Never saved, because a new session must be told again; carried, because this is the same session.
+ * What one worker hands the next when a deploy changes the session's channel over (`handover`): what it decided, the in-band
+ * rows it announced, and the events the session has already been shown (`notified`). Never saved, because a new session must
+ * be told again; carried, because this is the same session.
  */
 export interface ChannelCarry {
   readonly decided: readonly string[];
   readonly announced: readonly string[];
+  /**
+   * Events the session has been shown, possibly by a worker that died before it recorded them. Unlike `decided`, which skips an
+   * event whole, one of these is still taken in when it is met again (remembered, threaded, receipted, saved), only not shown.
+   */
+  readonly notified: readonly string[];
 }
 
 /**
  * A handover as another generation sent it: the lists of strings it has, `null` when it is not one. `shown` is the front's own
- * record of every event and notice id the client was handed, whatever became of the worker that sent it: each is decided and
- * announced. The two kinds of id never collide (a 64-hex event id, a `msg_` row id), so one list serves both sets.
+ * record of every event and notice id the client was handed, whatever became of the worker that sent it: each is notified and
+ * announced, never decided. The two kinds of id never collide (a 64-hex event id, a `msg_` row id), so one list serves both.
  */
 export const channelCarryOf = (value: unknown): ChannelCarry | null => {
   if (!isPlainObject(value)) return null;
   const ids = (list: unknown): string[] => (Array.isArray(list) ? list.filter(isString) : []);
   const shown = ids(value["shown"]);
-  return { decided: [...ids(value["decided"]), ...shown], announced: [...ids(value["announced"]), ...shown] };
+  return { decided: ids(value["decided"]), announced: [...ids(value["announced"]), ...shown], notified: [...ids(value["notified"]), ...shown] };
 };
 
 export interface ChannelScheduler {
@@ -464,6 +470,8 @@ export class BuzzChannelRelay {
   readonly #discarded = new Map<string, number>();
   /** In-band rows announced to this session: one notice each for its life, however often the queue is asked or a row comes back. */
   readonly #announced = new Set<string>();
+  /** Events the session was shown before this instance met them (`ChannelCarry.notified`): taken in as delivered, never shown again. */
+  readonly #notified = new Set<string>();
   #inBandPoll: unknown = null;
   /** The in-band notices' own order: they wait on the queue and the session, never on the relay's frames. */
   #inBandChain: Promise<void> = Promise.resolve();
@@ -508,6 +516,7 @@ export class BuzzChannelRelay {
     }
     for (const id of options.carry?.decided ?? []) this.#decided.add(id);
     for (const id of options.carry?.announced ?? []) this.#announced.add(id);
+    for (const id of options.carry?.notified ?? []) this.#notified.add(id);
   }
 
   status(): BuzzChannelStatus {
@@ -549,7 +558,7 @@ export class BuzzChannelRelay {
   async handover(): Promise<ChannelCarry> {
     this.close();
     await this.settled();
-    return { decided: [...this.#decided], announced: [...this.#announced] };
+    return { decided: [...this.#decided], announced: [...this.#announced], notified: [...this.#notified] };
   }
 
   /**
@@ -936,7 +945,8 @@ export class BuzzChannelRelay {
     };
     const claimed = Math.min(event.created_at, this.#sched.nowSeconds());
     try {
-      await this.#o.onNotification(notification);
+      // Already shown to this session by a worker before this one: everything below still happens, the session is not told twice.
+      if (!this.#notified.has(event.id)) await this.#o.onNotification(notification);
     } catch {
       this.#o.onDiagnostic?.("channel notification was not written to the session");
       if (fromRelay) {

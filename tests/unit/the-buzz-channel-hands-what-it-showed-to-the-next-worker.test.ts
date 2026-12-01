@@ -96,7 +96,7 @@ describe("a channel handing its session to the next worker", () => {
     const carry = await first.relay.handover();
     expect(first.socketOpen()).toBe(false);
     expect(first.relay.status()).toMatchObject({ connected: false, subscribed: false });
-    expect(carry).toEqual({ decided: [queued.id], announced: ["msg_in_band_1"] });
+    expect(carry).toEqual({ decided: [queued.id], announced: ["msg_in_band_1"], notified: [] });
 
     // A saved state that no longer remembers the queued event, as one pruned by time while the daemon still holds the row.
     const next = worker({ store: memoryStore(), backlog, pendingInBand, carry: channelCarryOf(JSON.parse(JSON.stringify(carry))) ?? undefined });
@@ -117,13 +117,19 @@ describe("a channel handing its session to the next worker", () => {
     const next = worker({ store: memoryStore(), backlog, pendingInBand, carry: channelCarryOf({ shown: [queued.id, "msg_in_band_1"] }) ?? undefined });
     await next.serve();
     expect(next.shown).toEqual([]);
+    // Not shown again, but taken in all the same: the message is this CTO's, so the CEO's follow-up in its thread that names
+    // nobody is addressed to it, and a second sight of the message itself is a repeat.
+    const followUp = finalizeEvent({ kind: 9, created_at: Math.floor(Date.now() / 1000), tags: [["h", ROOM], ["e", queued.id, "", "reply"]], content: "and one more thing" }, ceo);
+    expect(next.relay.classify(followUp)).toMatchObject({ deliver: true, role: "ceo", replyTo: queued.id });
+    expect(next.relay.classify(queued)).toEqual({ deliver: false, reason: "duplicate" });
     next.relay.close();
   });
 
   it("reads a handover from another generation by what it can use, and nothing from what is not one", () => {
-    expect(channelCarryOf({ decided: ["a", 7], announced: ["b"], later: true })).toEqual({ decided: ["a"], announced: ["b"] });
-    expect(channelCarryOf({ decided: ["a"] })).toEqual({ decided: ["a"], announced: [] });
-    expect(channelCarryOf({ decided: ["a"], shown: ["e", "msg_1"] })).toEqual({ decided: ["a", "e", "msg_1"], announced: ["e", "msg_1"] });
+    expect(channelCarryOf({ decided: ["a", 7], announced: ["b"], later: true })).toEqual({ decided: ["a"], announced: ["b"], notified: [] });
+    expect(channelCarryOf({ decided: ["a"] })).toEqual({ decided: ["a"], announced: [], notified: [] });
+    // What the front saw shown is never shown again, and is still taken in: it is not decided, which would skip it whole.
+    expect(channelCarryOf({ decided: ["a"], shown: ["e", "msg_1"] })).toEqual({ decided: ["a"], announced: ["e", "msg_1"], notified: ["e", "msg_1"] });
     expect(channelCarryOf(null)).toBeNull();
     expect(channelCarryOf("decided")).toBeNull();
   });

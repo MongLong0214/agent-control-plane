@@ -188,9 +188,11 @@ const world = async (generations: Record<string, (src: string) => void>) => {
   };
   const sendRaw = (id: string, method: string) => transport.send({ jsonrpc: "2.0", id, method });
 
-  const say = (text: string) => {
-    const event = finalizeEvent({ kind: 9, created_at: Math.floor(Date.now() / 1000), tags: [["h", ROOM], ["p", ctoPub]], content: text }, ceo);
-    relay.publish(event);
+  /** A CEO message to this CTO; `tags` replaces the mention, and `push: false` stores it for the next subscription only. */
+  const say = (text: string, options: { tags?: string[][]; push?: boolean } = {}) => {
+    const tags = options.tags ?? [["h", ROOM], ["p", ctoPub]];
+    const event = finalizeEvent({ kind: 9, created_at: Math.floor(Date.now() / 1000), tags, content: text }, ceo);
+    relay.publish(event, { push: options.push ?? true });
     return event.id;
   };
   const timesShown = (eventId: string) => shown.filter((meta) => meta["event_id"] === eventId).length;
@@ -374,5 +376,36 @@ describe("a channel whose runtime's current link moves", () => {
     await until("the front to exit with its serving worker", () => w.closed(), 60_000);
     const answered = new Set(w.raw.filter((m) => m.error !== undefined).map((m) => m.id));
     expect(answered.size).toBe(ids.length);
+  }, 180_000);
+
+  it("keeps a message the new worker showed before it died answerable and its thread heard, once the old worker serves again", async () => {
+    const w = await world({
+      // Shows the first message it is handed, and exits the moment the client has it: before it records the message, saves
+      // anything about it, or says it took the session over.
+      F: (src) => {
+        edit(join(src, "cli", "buzz-channel.ts"), "      accepted();\n", "      void accepted;\n");
+        edit(join(src, "buzz", "buzz-channel.ts"), "await this.#o.onNotification(notification);\n",
+          "await this.#o.onNotification(notification);\n      await new Promise<void>((written) => process.stdout.write(\"\", () => written()));\n      process.exit(6);\n");
+      },
+    });
+    const first = w.say("before the deploy");
+    await until("the mention sent before the deploy", () => w.timesShown(first) === 1);
+
+    // Stored, not pushed: the serving worker never hears it, so the new worker is the first to show it.
+    const shownByTheDead = w.say("shown by a worker that died", { push: false });
+    point(w.current, w.gens["F"]!);
+    await until("the front to give up on generation F", () => /stays on .*generation-F/u.test(w.stderr()), 60_000);
+    await until("the message the new worker showed", () => w.timesShown(shownByTheDead) >= 1);
+
+    const replied = await w.reply(shownByTheDead, "answered after the recovery");
+    // The CEO answers in that thread without naming the CTO: heard only because the message it answers is this CTO's.
+    const inThread = w.say("a follow-up in the thread", { tags: [["h", ROOM], ["e", shownByTheDead, "", "reply"]] });
+    await until("the follow-up in the thread", () => w.timesShown(inThread) >= 1, 20_000).catch(() => undefined);
+    await sleep(1_500);
+    expect({ replied, shown: [first, shownByTheDead, inThread].map(w.timesShown), published: w.timesPublished("answered after the recovery") }).toEqual({
+      replied: { isError: false, text: expect.stringMatching(/^posted /u) },
+      shown: [1, 1, 1],
+      published: 1,
+    });
   }, 180_000);
 });
