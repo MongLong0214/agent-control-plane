@@ -1072,6 +1072,18 @@ describe("a message the daemon queues after the channel started", () => {
     expect(two.notifications).toEqual([]);
   });
 
+  it("keeps a root it just delivered on a fresh channel, a day and a second old, so an untagged CEO reply naming it is delivered", async () => {
+    const now = 200_000;
+    // No saved state: nothing has moved the cursor when the queue's root is delivered.
+    const root = queued("queued root, a day and a second old", now - 86_401);
+    const h = harness({ now, backlog: () => [{ eventId: root.id, event: root }] });
+    const connection = await h.connect();
+    expect(h.notifications.map((n) => n.content)).toEqual([root.content]);
+    const reply = sign(ceo, [["h", ROOM], ["e", root.id, "", "reply"]], "untagged reply naming that root", now - 1);
+    await h.deliver(connection, reply);
+    expect(h.notifications.map((n) => n.content)).toEqual([root.content, reply.content]);
+  });
+
   it("is tried again on the next poll when the session did not take it", async () => {
     const event = queued("needs a second try", 1_100);
     const rows: { eventId: string; event: typeof event }[] = [];

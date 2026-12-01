@@ -1138,8 +1138,10 @@ export class BuzzChannelRelay {
   #persist(): void {
     const resume = this.#resumeFrom();
     // Saved whether or not a relay event has moved the cursor yet: a delivery from the queue, a hold and a hold's release
-    // must survive a restart, or the restart shows the message again or releases it twice.
-    this.#prune();
+    // must survive a restart, or the restart shows the message again or releases it twice. Pruned only once there is a
+    // resume point: before it nothing says what a subscription can still return, and an old root just delivered from the
+    // queue may be the parent the next reply names.
+    if (resume !== null) this.#prune();
     this.#o.store?.save({
       cursor: this.#cursor ?? resume ?? this.#sched.nowSeconds() - FIRST_START_LOOKBACK_SECONDS,
       failed: [...this.#retry.entries()],
