@@ -373,9 +373,10 @@ describe("a held event is kept until the session has it, and never delivered twi
     expect(reads.notifications).toEqual([]);
     const subscriptions = (h: typeof reads) => h.sent.filter((f) => f[0] === "REQ");
     expect(subscriptions(reads)).toEqual(subscriptions(never));
-    // Whatever the relay's replay of it then does, it does the same with or without the queue's reads.
+    // The relay's replay of it is settled by the discard, with or without the queue's reads.
     await both((h) => h.hear(event));
-    expect(reads.notifications.map((n) => n.content)).toEqual(never.notifications.map((n) => n.content));
+    expect(reads.notifications).toEqual([]);
+    expect(never.notifications).toEqual([]);
   });
 
   it("does not deliver from its first read of the queue a held event the poll discarded before the relay accepted the channel", async () => {
@@ -552,6 +553,24 @@ describe("a held event and a queued message are never lost to what the channel c
     rows.push({ eventId: other.id, event: other });
     await h.poll();
     expect(h.notifications.map((n) => n.content)).toEqual([root.content, other.content, reply.content]);
+  });
+
+  it("keeps the thread root a held untagged reply is addressed by when a relay replay of the reply is settled and written before the poll releases it", async () => {
+    const core = makeCore();
+    bindCeo(core, ceoPub);
+    const root = mention(ceoKey, "root, near the end of its retention", START - ANSWERABLE_RETENTION_SECONDS + 5);
+    const reply = replyTo(root, "untagged reply in that thread", START - 1);
+    const h = await run(core, undefined, () => [{ eventId: root.id, event: root }]);
+    lose(core);
+    await h.hear(reply);
+    expect(h.diagnostics.join("\n")).toContain(`holding event ${reply.id}`);
+    bindCeo(core, ceoPub);
+    // Ten seconds on, the relay sends the reply again: the hold owns it, so the replay delivers nothing but writes the state.
+    h.scheduler.advance(10_000);
+    await h.hear(reply);
+    expect(h.notifications.map((n) => n.content)).toEqual([root.content]);
+    await h.poll();
+    expect(h.notifications.map((n) => n.content)).toEqual([root.content, reply.content]);
   });
 
   it("leaves a queued CEO message undecided while the CEO record cannot be read, and delivers it once the record is back", async () => {
