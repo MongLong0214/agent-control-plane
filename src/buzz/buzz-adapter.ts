@@ -17,6 +17,7 @@ import type { RoleBinding } from "../domain/types.ts";
 import type { OutboxMessage } from "../outbox/outbox.ts";
 import { hermesCanonicalRuntimeSql, liveDeliveryTarget, type Outbox } from "../outbox/outbox.ts";
 import type { BindingRegistry } from "../session/binding-registry.ts";
+import { ceoNotificationBuzzDestination } from "../session/ceo-buzz-identity.ts";
 import type { SessionRegistry } from "../session/session-registry.ts";
 
 const exec = promisify(execFile);
@@ -770,6 +771,19 @@ export class BuzzAdapter {
   }
 
   /**
+   * Where a message goes on Buzz: its target session's own room and key, and for a CEO notification the CEO's route,
+   * which may be a key inherited by a re-adoption of the same CEO (`ceoNotificationBuzzDestination`).
+   */
+  #destination(message: OutboxMessage): { channel: string | null; recipient: string | null } {
+    if (message.kind === MessageKind.CEO_NOTIFICATION) {
+      const ceo = ceoNotificationBuzzDestination(this.db, message.targetSessionId);
+      if (ceo) return { channel: ceo.room, recipient: ceo.recipient };
+    }
+    const session = this.sessions.get(message.targetSessionId);
+    return { channel: session?.buzzAddress ?? null, recipient: session?.buzzActorId ?? null };
+  }
+
+  /**
    * Deliver everything currently deliverable. `claimDeliverable` already filters to the
    * generation that is active, so a message addressed to a revoked binding is never
    * transmitted (§27.5).
@@ -782,38 +796,37 @@ export class BuzzAdapter {
     // Existing sweep/delivery triggers observe readiness; no post retry timer is scheduled.
     // Unknown/failed readback cannot re-arm a refused row. Claims still serialize overlapping calls.
     for (const message of this.outbox.pendingCeoBuzzSignerRoutes()) {
-      const session = this.sessions.get(message.targetSessionId);
-      if (!session?.buzzAddress || !session.buzzActorId) continue;
+      const { channel, recipient } = this.#destination(message);
+      if (!channel || !recipient) continue;
       // A local-policy hold does not provision membership merely because a later roster differs.
       const policyHeld = this.db.get(`SELECT 1 FROM outbox WHERE message_id = ? AND reason_code = 'BUZZ_LOCAL_SEND_POLICY_REFUSED'`,
         [message.messageId]);
       if (policyHeld) {
-        const observed = await this.#signerReadiness(session.buzzAddress);
+        const observed = await this.#signerReadiness(channel);
         if (!observed || !this.outbox.resumeCeoBuzzSigner(message,
-          { room: session.buzzAddress, recipient: session.buzzActorId }, false,
-          this.#policyBinding(message, session.buzzAddress, session.buzzActorId, observed.signer))) continue;
+          { room: channel, recipient }, false,
+          this.#policyBinding(message, channel, recipient, observed.signer))) continue;
         if (!observed.registered && !this.#hostGatesCeo(message)) continue;
       }
       // Normalize only a proven old pre-post refusal before attempting membership repair.
-      this.outbox.resumeCeoBuzzSigner(message, { room: session.buzzAddress, recipient: session.buzzActorId }, false);
-      const ready = await this.#ceoSignerReadiness(message, session.buzzAddress, session.buzzActorId);
+      this.outbox.resumeCeoBuzzSigner(message, { room: channel, recipient }, false);
+      const ready = await this.#ceoSignerReadiness(message, channel, recipient);
       if (!ready) continue;
-      const before = this.#policyBinding(message, session.buzzAddress, session.buzzActorId, ready.signer);
+      const before = this.#policyBinding(message, channel, recipient, ready.signer);
       // This call also migrates a precise historical refusal before considering permission.
       if (!this.outbox.resumeCeoBuzzSigner(message,
-        { room: session.buzzAddress, recipient: session.buzzActorId }, false, before)) continue;
+        { room: channel, recipient }, false, before)) continue;
       if (!ready.registered) continue;
-      const verdict = await this.#policyReadiness(message, session.buzzAddress, session.buzzActorId, ready.signer);
-      if (before.routeDigest !== this.#policyBinding(message, session.buzzAddress, session.buzzActorId, ready.signer).routeDigest) continue;
-      if (this.outbox.resumeCeoBuzzSigner(message, { room: session.buzzAddress, recipient: session.buzzActorId }, true,
+      const verdict = await this.#policyReadiness(message, channel, recipient, ready.signer);
+      if (before.routeDigest !== this.#policyBinding(message, channel, recipient, ready.signer).routeDigest) continue;
+      if (this.outbox.resumeCeoBuzzSigner(message, { room: channel, recipient }, true,
         { ...before, policyDigest: verdict.policyDigest, policyIdentity: verdict.policyIdentity, policyCause: verdict.cause }, verdict) && verdict.verdict === "allowed") {
         revalidated.set(message.messageId, before);
       }
     }
 
     for (const message of this.outbox.claimDeliverable(limit)) {
-      const session = this.sessions.get(message.targetSessionId);
-      const channel = session?.buzzAddress;
+      const { channel, recipient } = this.#destination(message);
       if (!channel) {
         this.outbox.markAttemptFailed(
           message.messageId,
@@ -834,7 +847,6 @@ export class BuzzAdapter {
       // `bindBuzzActor`; the channel says which room, and this says who in it. A target with
       // no bound identity cannot be addressed, and the answer to that is to refuse the
       // delivery rather than to send an unaddressed message into the room and call it sent.
-      const recipient = session?.buzzActorId;
       if (!recipient) {
         this.outbox.markAttemptFailed(
           message.messageId,
@@ -881,11 +893,13 @@ export class BuzzAdapter {
         continue;
       }
       // A holder/room change during readback must not authorize a post to the old binding.
-      const currentHolder = () => this.db.get(`SELECT 1 FROM outbox o JOIN sessions s ON s.session_id = o.target_session_id
-        WHERE o.message_id = ? AND o.status = 'IN_FLIGHT' AND o.claim_token = ?
-          AND o.target_session_id = ? AND o.binding_generation = ? AND s.buzz_address = ? AND s.buzz_actor_id = ?
-          AND ${liveDeliveryTarget("o")}`,
-      [message.messageId, message.claimToken, message.targetSessionId, message.bindingGeneration, channel, recipient]);
+      const currentHolder = () => {
+        const now = this.#destination(message);
+        return now.channel === channel && now.recipient === recipient && !!this.db.get(`SELECT 1 FROM outbox o
+          WHERE o.message_id = ? AND o.status = 'IN_FLIGHT' AND o.claim_token = ?
+            AND o.target_session_id = ? AND o.binding_generation = ? AND ${liveDeliveryTarget("o")}`,
+        [message.messageId, message.claimToken, message.targetSessionId, message.bindingGeneration]);
+      };
       if (!currentHolder()) {
         this.outbox.markAttemptFailed(message.messageId, message.claimToken,
           { failureClass: "contract", retryable: false, error: "target changed before Buzz post", destination, routeAbsent: true });

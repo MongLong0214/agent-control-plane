@@ -255,7 +255,7 @@ it("an address-audit failure rolls back both binding and address; the spent proo
   } finally { await f.close(); }
 });
 
-it("a fresh signed bind restores the same CEO runtime's room and the real sweep sends all 12 pending ids once", async () => {
+it("a fresh signed bind restores the same CEO runtime's room; the 12 ids queued while it was unroutable stay backlog and a new one is sent", async () => {
   const f = await start();
   try {
     // The live shape: this exact adopted runtime already holds its key, but has no room.
@@ -278,18 +278,16 @@ it("a fresh signed bind restores the same CEO runtime's room and the real sweep 
     expect(f.cp.sessions.require(f.f.gatewaySessionId)).toMatchObject({ buzzAddress: ROOM, buzzActorId: f.ceo.pubkey });
     expect(f.bound()).toHaveLength(bound);
     expect(f.cp.audit.byKind("SESSION_BUZZ_ADDRESS_CHANGED").filter((row) => row.sessionId === f.f.gatewaySessionId)).toEqual([expect.objectContaining({ evidence: { from: null, to: ROOM } })]);
-    expect((await f.adapter.deliverPending()).delivered).toEqual(ids);
-    expect(f.send).toHaveBeenCalledTimes(12);
-    expect(f.policyReadiness).toHaveBeenCalledTimes(12);
-    for (const id of ids) {
-      expect(f.policyReadiness).toHaveBeenCalledWith(ROOM, expect.stringContaining(id), f.ceo.pubkey, "fixture-signer");
-      expect(f.send).toHaveBeenCalledWith(ROOM, expect.stringContaining(id), [f.ceo.pubkey]);
-      expect(f.cp.outbox.get(id)).toMatchObject({ status: "SENT", attempts: 1 });
-      expect(f.cp.db.get("SELECT acked_at FROM outbox WHERE message_id = ?", [id])).toEqual({ acked_at: null });
-    }
+    // Backlog: queued while the CEO was unroutable, so the sweep never posts them on its own. They stay PENDING, body kept.
+    const fresh = f.notify("fresh");
+    expect((await f.adapter.deliverPending()).delivered).toEqual([fresh]);
+    expect(f.send).toHaveBeenCalledTimes(1);
+    expect(f.send).toHaveBeenCalledWith(ROOM, expect.stringContaining(fresh), [f.ceo.pubkey]);
+    expect(f.cp.outbox.get(fresh)).toMatchObject({ status: "SENT", attempts: 1 });
+    for (const id of ids) expect(f.cp.outbox.get(id)).toMatchObject({ status: "PENDING", attempts: 0 });
     expect((await f.adapter.deliverPending()).delivered).toEqual([]);
+    expect(f.send).toHaveBeenCalledTimes(1);
     expect(f.cp.audit.byKind("CEO_NOTIFICATION_ROUTE_UNAVAILABLE")).toHaveLength(12);
-    await noPendingVisible(f);
   } finally { await f.close(); }
 });
 

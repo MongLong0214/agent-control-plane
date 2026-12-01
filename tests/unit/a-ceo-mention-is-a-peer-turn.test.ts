@@ -1327,12 +1327,18 @@ describe("the CEO's identity is the one record, not the runtime binding (2026-11
     }
   });
 
-  it("names the assignment session's key, not the serving runtime's, after a same-generation runtime move", async () => {
+  it("names the serving runtime's recorded key, not the assignment session's, after a same-generation runtime move", async () => {
     const fixture = await startPeerFixture();
     try {
       const moved = moveCeoRuntime(fixture);
       bindChannelIdentity(fixture.harness, moved, fixture.ceoNext.pubkey);
-      expect(buzzPeerRegistry(fixture.harness.cp).currentCeo()?.channelIdentity).toBe(fixture.ceo.pubkey);
+      expect(buzzPeerRegistry(fixture.harness.cp).currentCeo()?.channelIdentity).toBe(fixture.ceoNext.pubkey);
+      // The moved runtime dies and a CEO comes back with no key yet: the newest key across the chain is the moved
+      // runtime's, so the superseded first key is never named again.
+      loseCeoRuntime(fixture);
+      expect(fixture.harness.cp.sessions.transition(moved.sessionId, SessionLifecycle.STOPPED, "gone").reasonCode).toBe(ReasonCode.OK);
+      bindCeoSession(fixture.harness, readySession(fixture.harness, "ceo-back", null));
+      expect(buzzPeerRegistry(fixture.harness.cp).currentCeo()?.channelIdentity).toBe(fixture.ceoNext.pubkey);
     } finally {
       await fixture.close();
     }
