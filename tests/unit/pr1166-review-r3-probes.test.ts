@@ -23,13 +23,16 @@ vi.mock("../../src/verify/sandbox.ts", async (importOriginal) => {
 afterAll(cleanupTempDirs);
 
 describe("R1 repository envelope budget", () => {
-  it("keeps a one-line change reviewable across 140 participating repositories", async () => {
+  it("keeps a one-line change reviewable across 12 participating repositories", async () => {
     const harness = makeHarness();
     try {
-      const count = 140;
+      const count = 12;
       const entries = Array.from({ length: count }, (_, i) => ({
         role: i === 0 ? "primary" : `repo-${i}`,
-        remote: `github:acme/repo-${String(i).padStart(3, "0")}`,
+        // Long, nested remote identities fill the real repository-envelope budget with fewer
+        // checkouts. This still exercises registration, freeze and review; the omission
+        // assertion below must fire, and the real 120K reviewer limit stays unchanged.
+        remote: i === 0 ? "github:acme/repo-000" : `git:fixture.invalid/${"nested-component/".repeat(140)}repo-${i}`,
         manifestRoot: ".",
       }));
       const manifest = fixtureManifest("many-repositories", { repositories: entries });
@@ -72,7 +75,7 @@ describe("R1 repository envelope budget", () => {
       // Added by the implementer: a reviewer ran, every prompt fits, and the cut is declared.
       expect(prompts.length).toBeGreaterThan(0);
       for (const p of prompts) expect(p.prompt.length).toBeLessThanOrEqual(120_000);
-      expect(prompts[0]!.prompt).toMatch(/\d+ of 140 participating repositories are omitted from this listing for size/);
+      expect(prompts[0]!.prompt).toMatch(/\d+ of 12 participating repositories are omitted from this listing for size/);
     } finally { harness.cp.close(); }
   }, 120_000);
 });
