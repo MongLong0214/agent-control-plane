@@ -234,7 +234,7 @@ const startupFinding = (fixture: Awaited<ReturnType<typeof rebootedCto>>) =>
     .byKind("DOCTOR_REPORT")
     .map((event) => event.evidence as {
       scope: string;
-      findings: Array<{ code: string; severity: string; blocking: boolean }>;
+      findings: Array<{ code: string; severity: string; blocking: boolean; scope: string }>;
     })
     .filter((evidence) => evidence.scope === "system")
     .at(-1)
@@ -252,8 +252,10 @@ describe("a reboot that kills a canonical CTO owning an ACTIVE run", () => {
       expect(f.harness.cp.sessions.require(f.sessionId).lifecycle).toBe(SessionLifecycle.ERROR);
       expect(f.harness.cp.bindings.active(f.roleKey)?.bindingGeneration).toBe(1);
       expect(f.owner()).toEqual({ owner_session_id: f.sessionId, owner_binding_generation: 1, state: RunState.ACTIVE });
-      // The audit row keeps code, severity and blocking; the live report names the session.
-      expect(startupFinding(f)).toEqual([{ code: "SESSION_PROCESS_MISSING", severity: "ERROR", blocking: false }]);
+      // The audit row keeps code, severity, blocking and scope; the live report names the session too.
+      expect(startupFinding(f)).toEqual([{
+        code: "SESSION_PROCESS_MISSING", severity: "ERROR", blocking: false, scope: `session:${f.sessionId}`,
+      }]);
       expect(await f.finding("system", f.sessionId)).toEqual({ severity: "ERROR", blocking: false });
 
       const claimed = await f.claimAs(2);

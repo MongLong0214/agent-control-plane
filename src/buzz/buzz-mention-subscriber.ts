@@ -63,6 +63,44 @@ export const BUZZ_MENTION_ADDRESSED_TO = "ROLE";
  */
 export const MAX_RELAY_FRAME_BYTES = 256 * 1024;
 
+/** How long frames may be handled, in ms, before the event loop is given a turn (`frameSlice`). */
+const FRAME_SLICE_MS = 50;
+
+/** Frames handled since the event loop's last turn, and the time their handling took. */
+interface FrameRun {
+  busyMs: number;
+}
+let frameRun: FrameRun | null = null;
+
+/**
+ * Taken before a queued frame is handled: a turn of the event loop once frames have been handled for `FRAME_SLICE_MS`
+ * since its last one, and nothing otherwise. Only the frames' own handling counts (`frameSpent`), never their callers'.
+ *
+ * A mention's admission is synchronous database work (the ingress seam's reads and writes), and a connection that asks
+ * with no `since`, as every one does after a daemon start, is handed every stored mention at once. Chained on promises
+ * alone, that backlog ran as one unbroken run of microtasks: no socket was read, no timer fired and no HTTP answer was
+ * taken until it ended. On 2026-12-01 that kept the adopted CEO's tool door silent for six minutes after a deploy's
+ * start, and the daemon's own 30 s tick found a 90 s relay stall at 282 s. A frame or a short burst is still handled in
+ * the turn it arrived in, as before; frames keep their order either way.
+ */
+const frameSlice = async (): Promise<FrameRun> => {
+  // The spent run's end-of-turn callback was queued before this one, so it has closed the run when this resumes.
+  if (frameRun !== null && frameRun.busyMs >= FRAME_SLICE_MS) await new Promise<void>((resolve) => setImmediate(resolve));
+  if (frameRun === null) {
+    const opened: FrameRun = { busyMs: 0 };
+    frameRun = opened;
+    setImmediate(() => {
+      if (frameRun === opened) frameRun = null;
+    });
+  }
+  return frameRun;
+};
+
+/** Counts a frame's handling against its run, unless the event loop turned while it was handled. */
+const frameSpent = (run: FrameRun, began: number): void => {
+  if (frameRun === run) run.busyMs += performance.now() - began;
+};
+
 /**
  * One reconnect timer, backing off and capping.
  *
@@ -1872,10 +1910,12 @@ class BuzzMentionSubscription {
         // processing, not arrival.
         const receipt = this.#peerReceipt();
         this.#queue = this.#queue.then(async () => {
+          const run = await frameSlice();
           // Checked here, and then again everywhere below. Reaching the front of the queue is the
           // *first* moment "is this still the connection I arrived on" has a truthful answer; it
           // is not the last, because `#handleFrame` suspends on the sink.
           if (!this.#isCurrent(generation)) return;
+          const began = performance.now();
           try {
             // The outcome was discarded here, which is why "connected and silent" and "receiving
             // and refusing" looked the same from outside (#841).
@@ -1911,6 +1951,7 @@ class BuzzMentionSubscription {
             this.#tally.record({ rejected: "frame-handler-threw", admission: null });
             this.#reconnect(generation);
           }
+          frameSpent(run, began);
         });
       },
       onClose: () => {

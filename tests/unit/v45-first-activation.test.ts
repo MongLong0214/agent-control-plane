@@ -92,6 +92,7 @@ const confirm = async (r: Ready, runId = r.runId, candidate = r.candidate) => {
 const runDaemon = async (h: Harness): Promise<void> => {
   const daemon = new Daemon(h.cp, { stateDir: tempDir("acp-v45-daemon-") });
   const started = await daemon.start();
+  await daemon.startupChecksSettled();
   expect(started.allowed, JSON.stringify(started)).toBe(true);
   await daemon.stop();
 };

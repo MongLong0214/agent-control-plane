@@ -59,6 +59,14 @@ const stubbedPnpm = (): { path: string; log: string } => {
 const invocations = (log: string): string[] => readFileSync(log, "utf8").split("\n").filter(Boolean);
 
 describe("the two halves of pnpm gates", () => {
+  it("rechecks merge commit records on a reused tree without repeating code gates", () => {
+    const stub = stubbedPnpm();
+    const result = runner(["--no-tests", "--reused-tree"], stub.path);
+    expect(result.status, result.stdout).toBe(0);
+    expect(invocations(stub.log)).toEqual(["trailers", "merge-records"]);
+    expect(runner(["--tests-only", "--reused-tree"]).status).toBe(2);
+  });
+
   it("partition the manifest: every gate in exactly one half, the suite alone in its own", () => {
     const whole = listed([]);
     const gates = listed(["--no-tests"]);

@@ -18,6 +18,7 @@ import { ConversationTurnCoordinator, NEVER_FOUND_RECEIPT_PORT } from "../conver
 import { AuditLog } from "../db/audit.ts";
 import { allow, deny, fail } from "../core/errors.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
+import { WorkReadiness } from "../core/work-readiness.ts";
 import { ArtifactStore, type EvidenceWriterSet } from "../db/artifacts.ts";
 import { Db } from "../db/database.ts";
 import type { SingleInstanceLock } from "../daemon/single-instance.ts";
@@ -100,6 +101,8 @@ export interface ControlPlaneConfig {
    * lease rather than contending with it. Absent, `Db` takes the lock itself for a migration, as before.
    */
   databaseMigrationLock?: SingleInstanceLock;
+  /** The integrity pragma the database open runs (`DbOpenOptions.integrityCheck`); the daemon's start takes `quick_check`. */
+  databaseIntegrityCheck?: "integrity_check" | "quick_check";
   /**
    * Identities that may act as the owner (§21). Empty means this deployment has no owner
    * identity, so no human gate can be satisfied — an explicit absence, never an implicit
@@ -343,6 +346,8 @@ export class ControlPlane {
   readonly providers: ProviderRegistry;
   readonly worktrees: WorktreeManager;
   readonly guard: ManagedWriteGuard;
+  /** Whether a repository may take work: a serving daemon sets it from its checks; the guard and dispatch ask it. */
+  readonly workReadiness = new WorkReadiness(() => this.db.integrityVerified);
   readonly tasks: TaskGraph;
   /** #512 — runs one worker turn for a task the CTO chose, and owns its receipts and evidence. */
   readonly workerTurns: WorkerTurnRunner;
@@ -512,6 +517,7 @@ export class ControlPlane {
     this.db = new Db(config.databasePath, {
       ...(config.databaseTemporaryStorage === undefined ? {} : { temporaryStorage: config.databaseTemporaryStorage }),
       ...(config.databaseMigrationLock === undefined ? {} : { migrationLock: config.databaseMigrationLock }),
+      ...(config.databaseIntegrityCheck === undefined ? {} : { integrityCheck: config.databaseIntegrityCheck }),
     });
     // Everything after the database handle exists, wrapped because the coordinator below claims
     // the materialization capability and this constructor can still throw afterwards — rejecting
@@ -570,7 +576,7 @@ export class ControlPlane {
         config.workspaceProbe ?? realWorkspaceProbe,
         this.audit,
         this.clock,
-        { directWriteRoots: config.directWriteRoots },
+        { directWriteRoots: config.directWriteRoots, workReadiness: this.workReadiness },
       );
       // Claim before any request-facing service is assembled. A second component cannot mint
       // itself a daemon identity after it has obtained the composition root.
@@ -1019,7 +1025,10 @@ export class ControlPlane {
         continuity: { evaluate: (reason) => this.continuity.evaluate(reason) },
       });
       // A run continuity paused at CEO review goes back to it only with its human gate satisfied.
-      this.runs.attach({ ceoReview: { humanGateStatus: (runId) => this.ceo.humanGateStatus(runId) } });
+      this.runs.attach({
+        ceoReview: { humanGateStatus: (runId) => this.ceo.humanGateStatus(runId) },
+        workReadiness: this.workReadiness,
+      });
       this.cto.attach({ readiness: { checkSession: (id) => this.doctor.sessionReadiness(id) } });
       this.continuity.attach({ readiness: { checkSession: (id) => this.doctor.sessionReadiness(id) } });
       this.workers = new WorkerStaffing(this.db, this.clock, this.audit, {

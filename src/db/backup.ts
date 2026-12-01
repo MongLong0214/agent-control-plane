@@ -118,10 +118,14 @@ export const nextBackupPath = (databasePath: string, label: string): string => {
   );
 };
 
-export const assertIntegrity = (raw: Database.Database, path: string): void => {
-  const result = raw.pragma("integrity_check", { simple: true });
+export const assertIntegrity = (
+  raw: Database.Database,
+  path: string,
+  pragma: "integrity_check" | "quick_check" = "integrity_check",
+): void => {
+  const result = raw.pragma(pragma, { simple: true });
   if (result === "ok") return;
-  throw acpError(ReasonCode.INTERNAL_ERROR, "SQLite integrity check failed", { path, integrityCheck: result });
+  throw acpError(ReasonCode.INTERNAL_ERROR, "SQLite integrity check failed", { path, integrityCheck: result, pragma });
 };
 
 const schemaVersion = (raw: Database.Database): number =>

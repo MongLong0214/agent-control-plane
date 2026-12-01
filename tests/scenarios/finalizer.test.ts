@@ -486,6 +486,7 @@ describe("daemon-owned approved-run finalization", () => {
     const daemon = new Daemon(harness.cp, { stateDir: tempDir("acp-finalizer-ceo-proof-") });
     const started = await daemon.start();
     expect(started.allowed).toBe(true);
+    await daemon.startupChecksSettled();
     expect(harness.cp.runs.require(driven.runId).state).toBe(RunState.CEO_APPROVED);
     expect(github.mergeCount).toBe(0);
     await daemon.stop();
@@ -508,6 +509,7 @@ describe("daemon-owned approved-run finalization", () => {
     const daemon = new Daemon(harness.cp, { stateDir: tempDir("acp-finalizer-unapproved-state-") });
     const started = await daemon.start();
     expect(started.allowed).toBe(true);
+    await daemon.startupChecksSettled();
     const finalized = await daemon.finalizeApprovedRun(driven.runId);
     expect(finalized.allowed).toBe(false);
     expect(finalized.reasonCode).toBe(ReasonCode.GATE_AUTHORITY_DENIED);
@@ -529,6 +531,7 @@ describe("daemon-owned approved-run finalization", () => {
       const daemon = new Daemon(harness.cp, { stateDir: tempDir("acp-finalizer-unverified-manifest-") });
       const started = await daemon.start();
       expect(started.allowed).toBe(true);
+      await daemon.startupChecksSettled();
       const finalized = await daemon.finalizeApprovedRun(driven.runId);
       expect(finalized.allowed).toBe(false);
       expect(finalized.reasonCode).toBe(ReasonCode.EVIDENCE_MISSING);
@@ -540,14 +543,43 @@ describe("daemon-owned approved-run finalization", () => {
     }
   });
 
+  it("waits for the start's checks of its repository: no GitHub write before them, and it merges once they pass", async () => {
+    const { github, harness, driven } = await approvedFixture();
+    // The start's repository probe, held open until the test lets it finish.
+    let finishProbe: () => void = () => undefined;
+    const probeHeld = new Promise<void>((resolve) => { finishProbe = resolve; });
+    const doctor = harness.cp.doctor as unknown as { checkRepositories(): Promise<unknown[]> };
+    const probe = doctor.checkRepositories.bind(doctor);
+    vi.spyOn(doctor, "checkRepositories").mockImplementation(async () => { await probeHeld; return probe(); });
+    const daemon = new Daemon(harness.cp, { stateDir: tempDir("acp-finalizer-waits-") });
+    try {
+      expect((await daemon.start()).allowed).toBe(true);
+      expect(await daemon.finalizeApprovedRun(driven.runId)).toMatchObject({
+        allowed: false, reasonCode: ReasonCode.WORK_NOT_READY, evidence: { workHold: "CHECKS_PENDING" },
+      });
+      expect(github.calls.filter((call) => call.method !== "GET")).toHaveLength(0);
+      // Refused before the finalizer: no attempt was leased, so nothing is counted or backed off.
+      expect(harness.cp.db.get("SELECT run_id FROM finalization_attempts WHERE run_id = ?", [driven.runId])).toBeUndefined();
+
+      finishProbe();
+      expect((await daemon.startupChecksSettled()).resumedFinalizations).toEqual([driven.runId]);
+      expect(harness.cp.runs.require(driven.runId).state).toBe(RunState.COMPLETED);
+      expect(github.mergeCount).toBe(1);
+    } finally {
+      finishProbe();
+      await daemon.stop();
+    }
+  });
+
   it("finalizes one repository through the production daemon entry point and replays with zero external writes", async () => {
     const { github, harness, driven } = await approvedFixture();
     const daemon = new Daemon(harness.cp, { stateDir: tempDir("acp-finalizer-daemon-") });
     const started = await daemon.start();
     expect(started.allowed).toBe(true);
+    await daemon.startupChecksSettled();
     if (!started.allowed) return;
 
-    expect(started.value.resumedFinalizations).toContain(driven.runId);
+    expect((await daemon.startupChecksSettled()).resumedFinalizations).toContain(driven.runId);
     expect(harness.cp.runs.require(driven.runId).state).toBe(RunState.COMPLETED);
     expect(github.pulls).toHaveLength(1);
     expect(github.checkRuns.filter((check) => check.name === "acp-production-gate")).toHaveLength(1);
@@ -608,6 +640,7 @@ describe("daemon-owned approved-run finalization", () => {
     const daemon = new Daemon(harness.cp, { stateDir: tempDir("acp-finalizer-completed-replay-") });
     const started = await daemon.start();
     expect(started.allowed).toBe(true);
+    await daemon.startupChecksSettled();
     if (!started.allowed) return;
     expect(harness.cp.runs.require(driven.runId).state).toBe(RunState.COMPLETED);
 
@@ -660,6 +693,7 @@ describe("daemon-owned approved-run finalization", () => {
     const daemon = new Daemon(harness.cp, { stateDir: tempDir("acp-finalizer-compensation-") });
     const started = await daemon.start();
     expect(started.allowed).toBe(true);
+    await daemon.startupChecksSettled();
     if (!started.allowed) return;
 
     expect(harness.cp.runs.require(driven.runId).state).toBe(RunState.BLOCKED_POST_MERGE);
@@ -687,6 +721,7 @@ describe("daemon-owned approved-run finalization", () => {
     const daemon = new Daemon(harness.cp, { stateDir: tempDir("acp-finalizer-two-") });
     const started = await daemon.start();
     expect(started.allowed).toBe(true);
+    await daemon.startupChecksSettled();
     if (!started.allowed) return;
 
     expect(harness.cp.runs.require(runId).state).toBe(RunState.COMPLETED);
@@ -720,6 +755,7 @@ describe("daemon-owned approved-run finalization", () => {
     const daemon = new Daemon(harness.cp, { stateDir: tempDir("acp-finalizer-two-distinct-") });
     const started = await daemon.start();
     expect(started.allowed).toBe(true);
+    await daemon.startupChecksSettled();
     if (!started.allowed) return;
 
     expect(firstGitHub.mergeCount).toBe(1);
@@ -749,6 +785,7 @@ describe("daemon-owned approved-run finalization", () => {
     const daemon = new Daemon(harness.cp, { stateDir: tempDir("acp-finalizer-two-names-") });
     const started = await daemon.start();
     expect(started.allowed).toBe(true);
+    await daemon.startupChecksSettled();
     if (!started.allowed) return;
 
     expect(firstGitHub.mergeCount).toBe(1);
@@ -805,6 +842,7 @@ describe("daemon-owned approved-run finalization", () => {
     const daemon = new Daemon(harness.cp, { stateDir: tempDir("acp-finalizer-recovery-") });
     const started = await daemon.start();
     expect(started.allowed).toBe(true);
+    await daemon.startupChecksSettled();
     if (!started.allowed) return;
     expect(started.value.reclaimedFinalizationAttempts).toContainEqual(expect.objectContaining({
       runId: driven.runId,
@@ -914,6 +952,7 @@ describe("post-merge no-check declarations and recovery", () => {
     const daemon = new Daemon(harness.cp, { stateDir: tempDir("acp-no-check-recovery-") });
     try {
       expect((await daemon.start()).allowed).toBe(true);
+      await daemon.startupChecksSettled();
       expect(harness.cp.runs.require(driven.runId).state).toBe(RunState.COMPLETED);
       expect(writeCalls(github)).toEqual(before);
       const current = harness.cp.db.get<{ attempt_id: string; state: string }>("SELECT * FROM finalization_attempts WHERE run_id = ?", [driven.runId])!;

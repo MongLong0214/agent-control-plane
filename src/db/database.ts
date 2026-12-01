@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 
 import { acpError, fail, isAcpError, type Decision } from "../core/errors.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
+import { backgroundWorkCancelled } from "../core/background-work.ts";
 import {
   isIngressClaimAuthority,
   isIngressDeleteAuthority,
@@ -158,6 +159,13 @@ export interface DbOpenOptions {
    * this open will consider is the one on disk.
    */
   migrationApproval?: MigrationApproval;
+  /**
+   * The integrity pragma this open runs. `quick_check` is the daemon start's (`agentcpd`): it reads every page and
+   * b-tree but skips the index-to-table comparison, about a third of `integrity_check`'s time on the live database
+   * (measured 1.2 s against 3.0 to 3.5 s on a 995 MB image). The full check still runs on every backup, so a deploy's
+   * online backup has just taken it. Every other open keeps the full check.
+   */
+  integrityCheck?: "integrity_check" | "quick_check";
 }
 const EVIDENCE_WRITE_MINT: unique symbol = Symbol("evidence-write-mint");
 const TURN_MATERIALIZATION_MINT: unique symbol = Symbol("turn-materialization-mint");
@@ -333,6 +341,13 @@ export class Db {
   readonly identity: string;
   /** The connection's observed SQLite temporary-storage policy. */
   readonly temporaryStorage: "DEFAULT" | "FILE" | "MEMORY";
+  /**
+   * Whether this database's full `integrity_check` has passed: at this open, or, for an open that took only
+   * `quick_check` (the daemon start's), once `markIntegrityVerified` records the full check that followed it. Until
+   * then an index may be corrupt where quick_check does not look, so a read that a unique index decides is taken from
+   * the table itself (`Outbox.byIdempotencyKey`).
+   */
+  #integrityVerified = true;
   /**
    * The approval this open spent, or null when it did not migrate. Read by the composition
    * root so a migration that happened lands in the audit trail with the name of whoever
@@ -544,8 +559,21 @@ export class Db {
         return this.#raw.pragma(source, options);
       },
     });
-    if (persistent) assertIntegrity(this.#raw, this.file);
+    if (persistent) {
+      const pragma = this.options.integrityCheck ?? "integrity_check";
+      assertIntegrity(this.#raw, this.file, pragma);
+      this.#integrityVerified = pragma === "integrity_check";
+    }
     this.applySchema(filename);
+  }
+
+  get integrityVerified(): boolean {
+    return this.#integrityVerified;
+  }
+
+  /** The full `integrity_check` this open deferred has passed on this database (`Daemon`'s background check). */
+  markIntegrityVerified(): void {
+    this.#integrityVerified = true;
   }
 
   /**
@@ -906,6 +934,7 @@ export class Db {
    */
   tx<T>(fn: () => T): T {
     this.assertUsable();
+    this.assertBackgroundWorkLive();
     if (this.#depth > 0) return this.guardSync(fn());
     this.#raw.exec("BEGIN IMMEDIATE");
     this.#depth += 1;
@@ -1338,6 +1367,16 @@ export class Db {
     }
   }
 
+  /**
+   * Every write enters through `run` or `tx`, and this is asked there, right before it: work a stopped daemon set off
+   * and gave up on writes nothing more (`background-work.ts`).
+   */
+  private assertBackgroundWorkLive(): void {
+    if (backgroundWorkCancelled()) {
+      fail(ReasonCode.BACKGROUND_WORK_STOPPED, "the daemon that set off this work has stopped; it writes nothing more", {});
+    }
+  }
+
   all<T>(sql: string, params: unknown[] = []): T[] {
     this.assertUsable();
     assertReadQuery(sql);
@@ -1352,6 +1391,7 @@ export class Db {
 
   run(sql: string, params: unknown[] = []): Database.RunResult {
     this.assertUsable();
+    this.assertBackgroundWorkLive();
     assertDataMutation(sql);
     try {
       return this.#raw.prepare(sql).run(...(params as never[]));

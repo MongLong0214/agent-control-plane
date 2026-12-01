@@ -239,7 +239,7 @@ const startupFindings = (f: Fixture) =>
     .byKind("DOCTOR_REPORT")
     .map((event) => event.evidence as {
       scope: string;
-      findings: Array<{ code: string; severity: string; blocking: boolean }>;
+      findings: Array<{ code: string; severity: string; blocking: boolean; scope: string }>;
     })
     .filter((evidence) => evidence.scope === "system")
     .at(-1)
@@ -271,7 +271,9 @@ describe("a restart after continuity revoked a dead canonical CTO that still own
       expect({ allowed: started.allowed, reasonCode: started.reasonCode, blocking }).toEqual({
         allowed: true, reasonCode: ReasonCode.OK, blocking: [],
       });
-      expect(startupFindings(f)).toEqual([{ code: "SESSION_PROCESS_MISSING", severity: "ERROR", blocking: false }]);
+      expect(startupFindings(f)).toEqual([{
+        code: "SESSION_PROCESS_MISSING", severity: "ERROR", blocking: false, scope: `session:${f.sessionId}`,
+      }]);
       expect(await f.finding(f.sessionId)).toEqual({ severity: "ERROR", blocking: false });
       // Still held for the dead generation until the successor exists.
       expect(f.owner()).toEqual({ owner_session_id: f.sessionId, owner_binding_generation: 1, state: RunState.BLOCKED });
@@ -292,7 +294,9 @@ describe("a restart after continuity revoked a dead canonical CTO that still own
       expect({ allowed: started.allowed, reasonCode: started.reasonCode, blocking }).toEqual({
         allowed: true, reasonCode: ReasonCode.OK, blocking: [],
       });
-      expect(startupFindings(f)).toEqual([{ code: "SESSION_PROCESS_MISSING", severity: "ERROR", blocking: false }]);
+      expect(startupFindings(f)).toEqual([{
+        code: "SESSION_PROCESS_MISSING", severity: "ERROR", blocking: false, scope: `session:${f.sessionId}`,
+      }]);
       await expectHandedTo(f, daemon);
     } finally {
       await daemon.stop();

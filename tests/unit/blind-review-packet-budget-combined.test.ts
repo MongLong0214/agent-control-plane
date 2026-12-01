@@ -23,13 +23,16 @@ vi.mock("../../src/verify/sandbox.ts", async (importOriginal) => {
 afterAll(cleanupTempDirs);
 
 describe("packet listings share the reviewer budget", () => {
-  it("keeps a one-line change reviewable with 140 repositories and 650 superseded tasks together", async () => {
+  it("keeps a one-line change reviewable with 12 repositories and 650 superseded tasks together", async () => {
     const harness = makeHarness();
     try {
-      const count = 140;
+      const count = 12;
       const entries = Array.from({ length: count }, (_, i) => ({
         role: i === 0 ? "primary" : `repo-${i}`,
-        remote: `github:acme/repo-${String(i).padStart(3, "0")}`,
+        // Long, nested remote identities fill the real repository-envelope budget with fewer
+        // checkouts. This still exercises registration, freeze and review; the omission
+        // assertion below must fire, and the real 120K reviewer limit stays unchanged.
+        remote: i === 0 ? "github:acme/repo-000" : `git:fixture.invalid/${"nested-component/".repeat(140)}repo-${i}`,
         manifestRoot: ".",
       }));
       const manifest = fixtureManifest("many-repositories", { repositories: entries });
@@ -77,7 +80,7 @@ describe("packet listings share the reviewer budget", () => {
       // A reviewer ran, every prompt fits, and both cuts are declared.
       expect(prompts.length).toBeGreaterThan(0);
       for (const p of prompts) expect(p.prompt.length).toBeLessThanOrEqual(120_000);
-      expect(prompts[0]!.prompt).toMatch(/\d+ of 140 participating repositories are omitted from this listing for size/);
+      expect(prompts[0]!.prompt).toMatch(/\d+ of 12 participating repositories are omitted from this listing for size/);
       expect(prompts[0]!.prompt).toMatch(/"total": 651/);
       // The candidate's own task and its WORKER binding are listed, not only counted in the summary.
       const section = prompts[0]!.prompt.split("## Control-plane evidence\n")[1]!;
@@ -86,7 +89,5 @@ describe("packet listings share the reviewer budget", () => {
       expect(evidence.tasks[0]).toMatchObject({ taskId: task.taskId, state: "SUCCEEDED", workerBindingCount: 1 });
       expect(prompts[0]!.prompt).toMatch(/"truncated": true/);
     } finally { harness.cp.close(); }
-    // Building 140 repositories and 650 tasks took 70.8s, 98.6s and 116.3s on three green CI shards and 126.0s on a
-    // red one (PR #1435 run 44099206899), against about 44s locally: the old 120s bound was inside CI's spread.
   }, 300_000);
 });

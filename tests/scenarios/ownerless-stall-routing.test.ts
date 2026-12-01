@@ -189,6 +189,7 @@ describe("a merge whose post-merge verification failed reaches the CEO", () => {
     let notice: Notice;
     try {
       expect((await daemon.start()).allowed).toBe(true);
+      await daemon.startupChecksSettled();
       facts = mergedFacts(harness, driven.runId);
       // The merge happened and its check failed: terminal BLOCKED_POST_MERGE, the merge kept, nothing reverted.
       expect(facts.run.state).toBe(RunState.BLOCKED_POST_MERGE);
@@ -250,6 +251,7 @@ describe("a merge whose post-merge verification failed reaches the CEO", () => {
     const restarted = new Daemon(harness.cp, { stateDir: tempDir("acp-stall-post-merge-restart-") });
     try {
       expect((await restarted.start()).allowed).toBe(true);
+      await restarted.startupChecksSettled();
       expect(criticalNotices(harness, driven.runId)).toEqual([{ ...notice, status: "ACKED" }]);
       expect(criticalAudits(harness, driven.runId)).toHaveLength(1);
       expect(mergedFacts(harness, driven.runId)).toEqual(facts);
@@ -292,6 +294,7 @@ describe("a merge whose post-merge verification failed reaches the CEO", () => {
     const daemon = new Daemon(harness.cp, { stateDir: tempDir("acp-stall-resumable-") });
     try {
       expect((await daemon.start()).allowed).toBe(true);
+      await daemon.startupChecksSettled();
       expect(harness.cp.runs.require(driven.runId).state).toBe(RunState.COMPLETED);
       expect(criticalNotices(harness, driven.runId)).toEqual([]);
     } finally {
@@ -306,6 +309,7 @@ describe("an owner retirement held by a terminal BLOCKED_POST_MERGE run", () => 
     const daemon = new Daemon(harness.cp, { stateDir: tempDir("acp-stall-retirement-") });
     try {
       expect((await daemon.start()).allowed).toBe(true);
+      await daemon.startupChecksSettled();
       const facts = mergedFacts(harness, driven.runId);
       expect(facts.run.state).toBe(RunState.BLOCKED_POST_MERGE);
       const held = () => criticalNotices(harness, driven.runId).filter((notice) => notice.payload["stall"] === "PROJECT_RETIREMENT_HELD");
@@ -413,6 +417,7 @@ describe("a stranded bootstrap application reaches the CEO", () => {
     const daemon = new Daemon(h.cp, { stateDir: tempDir("acp-stall-stranded-"), watchdogIntervalMs: 25 });
     try {
       const started = await daemon.start();
+      await daemon.startupChecksSettled();
       expect(started.allowed, JSON.stringify(started)).toBe(true);
       await ticks(3);
       const notices = criticalNotices(h, runId);
@@ -464,6 +469,7 @@ describe("a CONTRACT_CHANGE run the activation path cannot finish reaches the CE
       const daemon = new Daemon(h.cp, { stateDir: tempDir(prefix) });
       try {
         const started = await daemon.start();
+        await daemon.startupChecksSettled();
         expect(started.allowed, JSON.stringify(started)).toBe(true);
       } finally {
         await daemon.stop();
@@ -528,6 +534,7 @@ describe("round 2, item 1 — an ACK is not a resolution: an unresolved incident
     let second: Notice;
     try {
       expect((await daemon.start()).allowed).toBe(true);
+      await daemon.startupChecksSettled();
       facts = mergedFacts(harness, driven.runId);
       expect(facts.run.state).toBe(RunState.BLOCKED_POST_MERGE);
       [first] = criticalNotices(harness, driven.runId) as [Notice];
@@ -564,6 +571,7 @@ describe("round 2, item 1 — an ACK is not a resolution: an unresolved incident
     const restarted = new Daemon(harness.cp, { stateDir: tempDir("acp-incident-redelivery-restart-") });
     try {
       expect((await restarted.start()).allowed).toBe(true);
+      await restarted.startupChecksSettled();
       expect(criticalNotices(harness, driven.runId)).toHaveLength(2);
       expect(criticalNotices(harness, driven.runId)).toEqual(expect.arrayContaining([{ ...first, status: "ACKED" }, second]));
       expect(mergedFacts(harness, driven.runId)).toEqual(facts);
@@ -629,6 +637,7 @@ describe("round 2, item 1 — an ACK is not a resolution: an unresolved incident
     const daemon = new Daemon(h.cp, { stateDir: tempDir("acp-incident-decided-") });
     try {
       const started = await daemon.start();
+      await daemon.startupChecksSettled();
       expect(started.allowed, JSON.stringify(started)).toBe(true);
       expect(escalationNotices(decided.runId)).toEqual([]);
       expect(escalationNotices(undecided.runId)).toEqual([
@@ -668,6 +677,7 @@ describe("round 2, item 2 — a CTO escalation's notice the outbox refused is re
     const daemon = new Daemon(h.cp, { stateDir: tempDir(`acp-escalation-${outcome}-`), watchdogIntervalMs: 25 });
     try {
       const started = await daemon.start();
+      await daemon.startupChecksSettled();
       expect(started.allowed, JSON.stringify(started)).toBe(true);
       await ticks(3);
       const escalationId = opened.allowed ? opened.value.escalationId : null;

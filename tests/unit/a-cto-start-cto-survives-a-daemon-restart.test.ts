@@ -462,14 +462,15 @@ describe("O4 D1 — a CTO the restarted daemon spawned while starting is not rep
     const started = await daemon.start();
     try {
       if (!started.allowed) throw new Error(`${started.reasonCode}: ${started.message} ${JSON.stringify(started.evidence)}`);
-      // The start dispatched the queued run, and that dispatch spawned the project's CTO before DAEMON_STARTED.
-      expect(started.value.resumedRuns).toEqual([queued.value.runId]);
+      // The start dispatched the queued run once its deferred checks released the work, after DAEMON_STARTED, and that
+      // dispatch spawned the project's CTO.
+      expect((await daemon.startupChecksSettled()).resumedRuns).toEqual([queued.value.runId]);
       const binding = cp.bindings.activePrimaryCto(projectId)!;
       const eventOf = (kind: string, sessionId: string | null) => cp.db.get<{ id: number }>(
         `SELECT MIN(event_id) AS id FROM audit_events WHERE kind = ? AND (? IS NULL OR session_id = ?)`,
         [kind, sessionId, sessionId],
       )!.id;
-      expect(eventOf("SESSION_CREATED", binding.sessionId)).toBeLessThan(eventOf("DAEMON_STARTED", null));
+      expect(eventOf("SESSION_CREATED", binding.sessionId)).toBeGreaterThan(eventOf("DAEMON_STARTED", null));
       // Its credential waits in this daemon's launch channel, and it is the session's current one.
       expect(offered.map((credential) => credential.sessionId)).toEqual([binding.sessionId]);
       expect(cp.sessions.verifySecret(binding.sessionId, offered[0]!.sessionSecret).allowed).toBe(true);

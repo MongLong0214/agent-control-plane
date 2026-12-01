@@ -205,6 +205,8 @@ const finalizeAttempts = async (fixture: Fixture, explicit: number) => {
   try {
     const started = await daemon.start();
     if (!started.allowed) throw new Error(`${started.reasonCode}: ${started.message}`);
+    // The start's resumed attempt runs once its deferred checks have released the work.
+    await daemon.startupChecksSettled();
     const decisions = [];
     for (let attempt = 0; attempt < explicit; attempt += 1) {
       decisions.push(await daemon.finalizeApprovedRun(fixture.driven.runId));

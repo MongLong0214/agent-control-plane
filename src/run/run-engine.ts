@@ -10,6 +10,7 @@ import { digestOf } from "../core/digest.ts";
 import { type Decision, allow, deny, fail } from "../core/errors.ts";
 import { newRunId } from "../core/ids.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
+import { type WorkHold, type WorkReadiness, workHoldEvidence, workHoldReason } from "../core/work-readiness.ts";
 import { deriveHumanGate } from "../snapshot/blast-radius.ts";
 import type { AuditLog } from "../db/audit.ts";
 import type { ArtifactStore } from "../db/artifacts.ts";
@@ -495,6 +496,7 @@ export class RunEngine {
   #capacity: CapacityGate | null = null;
   #continuity: ContinuityGate | null = null;
   #ceoReview: CeoReviewGate | null = null;
+  #workReadiness: WorkReadiness | null = null;
   readonly #baseline: BaselineRecorder;
 
   constructor(
@@ -526,6 +528,7 @@ export class RunEngine {
     capacity?: CapacityGate;
     continuity?: ContinuityGate;
     ceoReview?: CeoReviewGate;
+    workReadiness?: WorkReadiness;
   }): void {
     if (ports.cto) this.#cto = ports.cto;
     if (ports.bootstrapCto) this.#bootstrapCto = ports.bootstrapCto;
@@ -535,6 +538,26 @@ export class RunEngine {
     if (ports.capacity) this.#capacity = ports.capacity;
     if (ports.continuity) this.#continuity = ports.continuity;
     if (ports.ceoReview) this.#ceoReview = ports.ceoReview;
+    if (ports.workReadiness) this.#workReadiness = ports.workReadiness;
+  }
+
+  /**
+   * The first repository of `runId`, by identity, that may not take work yet (`WorkReadiness`), with why; null when
+   * every one may. A run that joins no repository is held only while the database's full integrity is unverified.
+   */
+  workHold(runId: string): { repositoryIdentity: string | null; hold: WorkHold } | null {
+    if (!this.#workReadiness) return null;
+    const unverified = this.#workReadiness.hold(null);
+    if (unverified) return { repositoryIdentity: null, hold: unverified };
+    for (const { identity } of this.db.all<{ identity: string }>(
+      `SELECT r.identity FROM run_repositories rr JOIN repositories r ON r.repository_id = rr.repository_id
+        WHERE rr.run_id = ? ORDER BY r.identity`,
+      [runId],
+    )) {
+      const hold = this.#workReadiness.hold(identity);
+      if (hold) return { repositoryIdentity: identity, hold };
+    }
+    return null;
   }
 
   create(input: CreateRunInput): Decision<RunRow> {
@@ -706,6 +729,23 @@ export class RunEngine {
       if (!repin.allowed) return repin as Decision<RunRow>;
     }
 
+    // A run on a repository a serving daemon has not checked yet, or found failing, does not start: it stays QUEUED,
+    // nothing is provisioned, and the daemon dispatches it once the repository passes (`Daemon`'s held-work pass, which
+    // takes up the runs `WorkReadiness.deferRun` remembers).
+    const held = this.workHold(runId);
+    if (held) {
+      this.#workReadiness?.deferRun(runId);
+      const evidence = { runId, repositoryIdentity: held.repositoryIdentity, ...workHoldEvidence(held.hold) };
+      this.audit.record({
+        kind: "RUN_DISPATCH_DEFERRED",
+        runId,
+        projectId: run.projectId,
+        reasonCode: ReasonCode.WORK_NOT_READY,
+        evidence: { ...evidence, ...hermesTurnEvidence(options.hermesTurn) },
+      });
+      return deny(ReasonCode.WORK_NOT_READY, `${workHoldReason(held.hold)}; the run remains queued`, evidence);
+    }
+
     let binding: RoleBinding | null = null;
     // A bootstrap created with the explicit adoption input is owned by exactly that canonical CTO,
     // validated again now: no BOOTSTRAP_CTO is staffed for it, and a refusal never falls back to one.
@@ -792,6 +832,17 @@ export class RunEngine {
     if (!activated.allowed && staffed) {
       await this.#bootstrapCto!.discard(staffed, `bootstrap dispatch refused: ${activated.reasonCode}`);
     }
+    if (!activated.allowed && activated.reasonCode === ReasonCode.WORK_NOT_READY) {
+      // Held at activation: deferred like a hold found at admission, and recorded outside the rolled-back transaction.
+      this.#workReadiness?.deferRun(runId);
+      this.audit.record({
+        kind: "RUN_DISPATCH_DEFERRED",
+        runId,
+        projectId: run.projectId,
+        reasonCode: ReasonCode.WORK_NOT_READY,
+        evidence: { ...activated.evidence, ...hermesTurnEvidence(options.hermesTurn) },
+      });
+    }
     return activated;
   }
 
@@ -811,6 +862,14 @@ export class RunEngine {
       const fresh = this.require(runId);
       const transition = canTransition(fresh.state, RunState.ACTIVE);
       if (!transition.allowed) return transition as Decision<RunRow>;
+      // The awaits since admission (capacity, CTO provisioning) let a check of the run's repositories fail, or a start
+      // begin awaiting them: asked again where the run is activated. `dispatch` records the deferral.
+      const held = this.workHold(runId);
+      if (held) {
+        return deny(ReasonCode.WORK_NOT_READY, `${workHoldReason(held.hold)}; the run remains queued`, {
+          runId, repositoryIdentity: held.repositoryIdentity, ...workHoldEvidence(held.hold), atActivation: true,
+        });
+      }
 
       let binding = provisioned;
       if (adoption) {

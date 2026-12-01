@@ -862,7 +862,8 @@ describe("B15 recovery block — a run blocked for recovery stays CEO_APPROVED, 
     const daemon = new Daemon(h.cp, { stateDir: tempDir("acp-b15-hold-") });
     const started = await daemon.start();
     expect(started, JSON.stringify(started)).toMatchObject({ allowed: true });
-    expect(started.allowed ? started.value.resumedFinalizations : null).toEqual([]);
+    // The start's sweep over CEO_APPROVED runs runs once its deferred checks have released the work.
+    expect((await daemon.startupChecksSettled()).resumedFinalizations).toEqual([]);
     for (let pass = 0; pass < 2; pass += 1) {
       expect(await daemon.finalizeApprovedRun(runId)).toMatchObject({ allowed: false, reasonCode: ReasonCode.CONFLICT });
     }
@@ -891,7 +892,7 @@ describe("B15 recovery block — a run blocked for recovery stays CEO_APPROVED, 
     const restarted = new Daemon(h.cp, { stateDir: tempDir("acp-b15-hold-restart-") });
     const again = await restarted.start();
     expect(again, JSON.stringify(again)).toMatchObject({ allowed: true });
-    expect(again.allowed ? again.value.resumedFinalizations : null).toEqual([]);
+    expect((await restarted.startupChecksSettled()).resumedFinalizations).toEqual([]);
     expect(await restarted.finalizeApprovedRun(runId)).toMatchObject({ allowed: false, reasonCode: ReasonCode.CONFLICT });
     await restarted.stop();
     expect(count("FINALIZATION_ATTEMPT_RECLAIMED")).toBe(0);

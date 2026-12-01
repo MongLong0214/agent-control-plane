@@ -187,6 +187,7 @@ describe("#1189 B5 — an approved run that cannot merge has an exit", () => {
     const fixture = await approved();
     fixture.github.setBranch("dev", "b".repeat(40));
     const started = await fixture.daemon.start();
+    await fixture.daemon.startupChecksSettled();
     expect(started.allowed).toBe(true);
     expectReturnedForRevision(fixture, RunState.CEO_APPROVED, ReasonCode.MERGE_BASE_STALE);
     const calls = fixture.github.calls.length;
@@ -206,6 +207,7 @@ describe("#1189 B5 — an approved run that cannot merge has an exit", () => {
       },
     });
     const started = await fixture.daemon.start();
+    await fixture.daemon.startupChecksSettled();
     expect(started.allowed).toBe(true);
     expectReturnedForRevision(fixture, RunState.MERGING, ReasonCode.MERGE_BASE_STALE);
     await fixture.daemon.stop();
@@ -228,6 +230,7 @@ describe("#1189 B5 — an approved run that cannot merge has an exit", () => {
     const { harness, driven, daemon } = fixture;
     fixture.github.setBranch("dev", "b".repeat(40));
     expect((await daemon.start()).allowed).toBe(true);
+    await daemon.startupChecksSettled();
     const run = harness.cp.runs.require(driven.runId);
     expect(run.state).toBe(RunState.REVISION_REQUIRED);
     expect(transitions(fixture).slice(-1)).toEqual([[RunState.CEO_APPROVED, RunState.REVISION_REQUIRED]]);
@@ -252,6 +255,7 @@ describe("#1189 B5 — an approved run that cannot merge has an exit", () => {
       },
     });
     const started = await fixture.daemon.start();
+    await fixture.daemon.startupChecksSettled();
     expect(started.allowed).toBe(true);
     expectReturnedForRevision(fixture, RunState.MERGING, ReasonCode.MERGE_CONFLICT);
     await fixture.daemon.stop();
@@ -263,6 +267,7 @@ describe("#1189 B5 — an approved run that cannot merge has an exit", () => {
       deny(ReasonCode.BRANCH_PUBLISH_CONTENT_REFUSED, "the public-safety scan refused the publication; nothing was sent", { findingCount: 20 }),
     );
     const started = await fixture.daemon.start();
+    await fixture.daemon.startupChecksSettled();
     expect(started.allowed).toBe(true);
     expect(publish).toHaveBeenCalledTimes(1);
     expectReturnedForRevision(fixture, RunState.CEO_APPROVED, ReasonCode.BRANCH_PUBLISH_CONTENT_REFUSED);
@@ -308,6 +313,7 @@ describe("#1189 B5 — an approved run that cannot merge has an exit", () => {
     const fixture = await approved();
     fixture.github.setPostMergeCheck(fixture.driven.candidateHead, "project-ci", "failure");
     const started = await fixture.daemon.start();
+    await fixture.daemon.startupChecksSettled();
     expect(started.allowed).toBe(true);
     expectReturnedForRevision(fixture, RunState.MERGING, ReasonCode.MERGE_CHECK_FAILED);
     await fixture.daemon.stop();
@@ -321,6 +327,7 @@ describe("#1189 B5 — an approved run that cannot merge has an exit", () => {
     });
     const { harness, driven, daemon } = fixture;
     const started = await daemon.start();
+    await daemon.startupChecksSettled();
     expect(started.allowed).toBe(true);
     expect(failedAttempts(fixture)).toBe(1);
 
@@ -378,6 +385,7 @@ describe("#1189 B5 — an approved run that cannot merge has an exit", () => {
     });
     const { harness, driven, daemon } = fixture;
     expect((await daemon.start()).allowed).toBe(true);
+    await daemon.startupChecksSettled();
     for (let sweep = 0; sweep < 5; sweep += 1) {
       harness.clock.advance(60 * MINUTE);
       await daemon.resumeApprovedRuns();
@@ -393,6 +401,7 @@ describe("#1189 B5 — an approved run that cannot merge has an exit", () => {
     await daemon.stop();
     const restarted = new Daemon(harness.cp, { stateDir: tempDir("acp-b5-restart-"), watchdogIntervalMs: 24 * 60 * MINUTE });
     expect((await restarted.start()).allowed).toBe(true);
+    await restarted.startupChecksSettled();
     expect(failedAttempts(fixture)).toBe(6);
     expect(fixture.github.calls.length).toBe(calls);
     expect(fixture.github.mergeCount).toBe(0);
@@ -415,6 +424,7 @@ describe("#1189 B5 — an approved run that cannot merge has an exit", () => {
     });
     const { harness, driven, daemon } = fixture;
     expect((await daemon.start()).allowed).toBe(true);
+    await daemon.startupChecksSettled();
     for (const next of ["list", "all", "list", "all", "list"] as const) {
       mode = next;
       harness.clock.advance(60 * MINUTE);
@@ -447,6 +457,7 @@ describe("#1189 B5 — an approved run that cannot merge has an exit", () => {
     });
     const { harness, driven, daemon } = fixture;
     expect((await daemon.start()).allowed).toBe(true);
+    await daemon.startupChecksSettled();
     for (let sweep = 0; sweep < 12; sweep += 1) {
       turn += 1;
       harness.clock.advance(60 * MINUTE);
@@ -471,6 +482,7 @@ describe("#1189 B5 — an approved run that cannot merge has an exit", () => {
     const fixture = await approved({ pinnedMergeStrategy: strategy });
     const { harness, driven, daemon } = fixture;
     const started = await daemon.start();
+    await daemon.startupChecksSettled();
     expect(started.allowed).toBe(true);
     const run = harness.cp.runs.require(driven.runId);
     expect(run.state).toBe(RunState.FAILED);
@@ -532,6 +544,7 @@ describe("#1189 B5 — an approved run that cannot merge has an exit", () => {
     });
     const { harness, driven, daemon } = fixture;
     expect((await daemon.start()).allowed).toBe(true);
+    await daemon.startupChecksSettled();
     expect(mergePuts(fixture)).toBe(1);
     expectHeld(fixture, { status: 405, outcome: "answered" });
 
@@ -569,6 +582,7 @@ describe("#1189 B5 — an approved run that cannot merge has an exit", () => {
     });
     const { harness, driven, daemon } = fixture;
     expect((await daemon.start()).allowed).toBe(true);
+    await daemon.startupChecksSettled();
     expect(fixture.github.mergeCount).toBe(1);
     expectHeld(fixture, { outcome: "unheard" });
     expect(fixture.github.pulls.map((pull) => [pull.state, pull.merged])).toEqual([["closed", true]]);
@@ -668,6 +682,7 @@ describe("#1189 B5 — an approved run that cannot merge has an exit", () => {
     const { harness, driven, daemon } = fixture;
     const blob = noteOnCandidate(fixture);
     expect((await daemon.start()).allowed).toBe(true);
+    await daemon.startupChecksSettled();
     expectHeld(fixture, { outcome: "unheard" });
     expect(fixture.github.remoteNoteFor(driven.candidateHead)).toBeUndefined();
     harness.clock.advance(MINUTE);
@@ -685,6 +700,7 @@ describe("#1189 B5 — an approved run that cannot merge has an exit", () => {
     const { harness, driven, daemon } = fixture;
     const blob = noteOnCandidate(fixture);
     expect((await daemon.start()).allowed).toBe(true);
+    await daemon.startupChecksSettled();
     expectNotesHeld(fixture, 1);
     expect(fixture.github.remoteNoteFor(driven.candidateHead)).toBeUndefined();
     down = false;
@@ -723,12 +739,14 @@ describe("#1189 B5 — an approved run that cannot merge has an exit", () => {
     github.notesRef = keptCommit;
     const blob = noteOnCandidate(fixture);
     expect((await daemon.start()).allowed).toBe(true);
+    await daemon.startupChecksSettled();
     expectNotesHeld(fixture, 1);
     await daemon.stop();
     // A restart before the retry is due attempts nothing, and the count it resumes is the durable one.
     let calls = github.calls.length;
     let daemonNow = restarted(fixture);
     expect((await daemonNow.start()).allowed).toBe(true);
+    await daemonNow.startupChecksSettled();
     expect(github.calls).toHaveLength(calls);
     harness.clock.advance(MINUTE);
     await daemonNow.resumeApprovedRuns();
@@ -744,6 +762,7 @@ describe("#1189 B5 — an approved run that cannot merge has an exit", () => {
     calls = github.calls.length;
     daemonNow = restarted(fixture);
     expect((await daemonNow.start()).allowed).toBe(true);
+    await daemonNow.startupChecksSettled();
     expect(github.calls).toHaveLength(calls);
     harness.clock.advance(4 * MINUTE);
     await daemonNow.resumeApprovedRuns();
@@ -770,6 +789,7 @@ describe("#1189 B5 — an approved run that cannot merge has an exit", () => {
       [new Date(harness.clock.now().getTime() + 3 * MINUTE).toISOString(), driven.runId]);
     const claimed = harness.cp.claims.heldByRun(driven.runId).map((claim) => claim.claimId).sort();
     expect((await daemon.start()).allowed).toBe(true);
+    await daemon.startupChecksSettled();
     for (const delay of [1, 2, 4, 8, 16]) {
       harness.clock.advance(delay * MINUTE);
       await daemon.resumeApprovedRuns();
@@ -794,6 +814,7 @@ describe("#1189 B5 — an approved run that cannot merge has an exit", () => {
     harness.clock.advance(3 * 60 * MINUTE);
     const daemonNow = restarted(fixture);
     expect((await daemonNow.start()).allowed).toBe(true);
+    await daemonNow.startupChecksSettled();
     expect(github.calls).toHaveLength(calls);
     expect(harness.cp.runs.require(driven.runId).state).toBe(RunState.MERGING);
     expect(mergeReceipts(fixture)).toEqual([{ status: "PENDING", verified: 0 }]);
@@ -809,6 +830,7 @@ describe("#1189 B5 — an approved run that cannot merge has an exit", () => {
     const { harness, driven, daemon, github } = fixture;
     noteOnCandidate(fixture);
     expect((await daemon.start()).allowed).toBe(true);
+    await daemon.startupChecksSettled();
     expectNotesHeld(fixture, 1);
     await daemon.stop();
     harness.clock.advance(3 * 60 * MINUTE);
@@ -817,6 +839,7 @@ describe("#1189 B5 — an approved run that cannot merge has an exit", () => {
     const before = writes();
     let daemonNow = restarted(fixture);
     expect((await daemonNow.start()).allowed).toBe(true);
+    await daemonNow.startupChecksSettled();
     expect(writes()).toBe(before);
     expect(github.remoteNoteFor(driven.candidateHead)).toBeUndefined();
     expect(harness.cp.runs.require(driven.runId).state).toBe(RunState.MERGING);
@@ -839,6 +862,7 @@ describe("#1189 B5 — an approved run that cannot merge has an exit", () => {
     await daemonNow.stop();
     daemonNow = restarted(fixture);
     expect((await daemonNow.start()).allowed).toBe(true);
+    await daemonNow.startupChecksSettled();
     expect(github.calls).toHaveLength(calls);
     await expectTargetClosed(fixture);
     expect(github.mergeCount).toBe(1);
@@ -854,6 +878,7 @@ describe("#1189 B5 — an approved run that cannot merge has an exit", () => {
     const { harness, driven, daemon, github } = fixture;
     noteOnCandidate(fixture);
     expect((await daemon.start()).allowed).toBe(true);
+    await daemon.startupChecksSettled();
     expectNotesHeld(fixture, 1);
     rewrite(github.pulls[0]! as never);
     down = false;
@@ -886,6 +911,7 @@ describe("#1189 B5 — an approved run that cannot merge has an exit", () => {
     });
     const { harness, driven, daemon } = fixture;
     expect((await daemon.start()).allowed).toBe(true);
+    await daemon.startupChecksSettled();
     expectHeld(fixture, { status: 502, outcome: "answered" });
     fixture.github.setBranch("dev", "c".repeat(40));
     for (const pull of fixture.github.pulls) pull.base.sha = "c".repeat(40);
@@ -926,6 +952,7 @@ describe("#1189 B5 — an approved run that cannot merge has an exit", () => {
       });
       const { harness, driven, daemon } = fixture;
       expect((await daemon.start()).allowed).toBe(true);
+      await daemon.startupChecksSettled();
       expectHeld(fixture, { status: 502, outcome: "answered" });
       for (const pull of fixture.github.pulls) rewrite(pull);
       const callsBefore = fixture.github.calls.length;
@@ -964,6 +991,7 @@ describe("#1189 B5 — an approved run that cannot merge has an exit", () => {
     }
     expect(harness.cp.bindings.revoke(roleKeyFor(Role.CEO), "the CEO seat is vacated").allowed).toBe(true);
     expect((await daemon.start()).allowed).toBe(true);
+    await daemon.startupChecksSettled();
     const handedOff = () => harness.cp.audit.forRun(driven.runId).filter((entry) => entry.kind === "FINALIZATION_HANDED_OFF");
     const notices = () => outboxOf(fixture, "CEO_NOTIFICATION").filter((notice) => notice.payload.notification === "CRITICAL_SYSTEM_FAILURE");
     expect(handedOff().map((entry) => entry.evidence.delivered)).toEqual([false]);
@@ -1007,6 +1035,7 @@ describe("#1189 B5 — an approved run that cannot merge has an exit", () => {
     });
     const { harness, driven, daemon } = fixture;
     expect((await daemon.start()).allowed).toBe(true);
+    await daemon.startupChecksSettled();
     expectHeld(fixture, { status: 502, outcome: "answered" });
     const firstPut = fixture.github.calls.findIndex((call) => isMergePut(call.method as HttpMethod, call.path));
     harness.clock.advance(MINUTE);
@@ -1034,6 +1063,7 @@ describe("#1189 B5 — an approved run that cannot merge has an exit", () => {
     });
     const { harness, driven, daemon } = fixture;
     expect((await daemon.start()).allowed).toBe(true);
+    await daemon.startupChecksSettled();
     const refused = harness.cp.audit.forRun(driven.runId).filter((entry) => entry.kind === "FINALIZATION_ATTEMPT_FAILED");
     expect(refused).toHaveLength(1);
     expect(refused[0]!.reasonCode).toBe(ReasonCode.MERGE_BRANCH_PROFILE_UNSATISFIED);
@@ -1052,6 +1082,7 @@ describe("#1189 B5 — an approved run that cannot merge has an exit", () => {
     expect(held.length).toBeGreaterThan(0);
     for (const claim of held) expect(harness.cp.claims.release(claim.claim_id, driven.runId).allowed).toBe(true);
     expect((await daemon.start()).allowed).toBe(true);
+    await daemon.startupChecksSettled();
     const refused = harness.cp.audit.forRun(driven.runId).filter((entry) => entry.kind === "FINALIZATION_ATTEMPT_FAILED");
     expect(refused).toHaveLength(1);
     expect(refused[0]!.reasonCode).toBe(ReasonCode.MERGE_CLAIM_INVALID);
@@ -1133,6 +1164,7 @@ describe("#1189 B5 — an approved run that cannot merge has an exit", () => {
     const fixture = await approved();
     const { harness, driven, daemon } = fixture;
     const started = await daemon.start();
+    await daemon.startupChecksSettled();
     expect(started.allowed).toBe(true);
     expect(harness.cp.runs.require(driven.runId).state).toBe(RunState.COMPLETED);
     const writes = fixture.github.calls.filter((call) => call.method !== "GET");
@@ -1191,6 +1223,7 @@ describe("#1414 — the claim on the branch an approved candidate merges", () =>
     const { harness, driven, daemon } = fixture;
     releaseAll(fixture);
     expect((await daemon.start()).allowed).toBe(true);
+    await daemon.startupChecksSettled();
     expect(harness.cp.runs.require(driven.runId).state).toBe(RunState.CEO_APPROVED);
     expect(harness.cp.audit.forRun(driven.runId).filter((entry) => entry.kind === "FINALIZATION_RETRIES_EXHAUSTED")).toHaveLength(1);
     expect(fixture.github.mergeCount).toBe(0);
@@ -1279,6 +1312,7 @@ describe("#1189 — a FAILED run's CEO notice no CEO could take is owed until a 
     const fixture = await approved({ pinnedMergeStrategy: "fast_forward" });
     expect(fixture.harness.cp.bindings.revoke(roleKeyFor(Role.CEO), "the CEO seat is vacated").allowed).toBe(true);
     expect((await fixture.daemon.start()).allowed).toBe(true);
+    await fixture.daemon.startupChecksSettled();
     expect(fixture.harness.cp.runs.require(fixture.driven.runId).state).toBe(RunState.FAILED);
     return fixture;
   };
@@ -1350,12 +1384,14 @@ describe("#1189 — a FAILED run's CEO notice no CEO could take is owed until a 
     await fixture.daemon.stop();
     const restarted = restartedDaemon(fixture);
     expect((await restarted.start()).allowed).toBe(true);
+    await restarted.startupChecksSettled();
     expect(failureNotices(fixture)).toHaveLength(0);
     expect(owed(fixture)).toEqual([false]);
     await restarted.stop();
     const ceoSessionId = bindCeo(harness);
     const again = restartedDaemon(fixture);
     expect((await again.start()).allowed).toBe(true);
+    await again.startupChecksSettled();
     await sweep(fixture, again, 3);
     expect(failureNotices(fixture).map((notice) => notice.target)).toEqual([ceoSessionId]);
     expect(owed(fixture)).toEqual([false, true]);
@@ -1387,6 +1423,7 @@ describe("#1189 — a FAILED run's CEO notice no CEO could take is owed until a 
     await daemon.stop();
     const restarted = restartedDaemon(fixture);
     expect((await restarted.start()).allowed).toBe(true);
+    await restarted.startupChecksSettled();
     await sweep(fixture, restarted, 5);
     expect(failureNotices(fixture)).toHaveLength(1);
     expect(owed(fixture)).toEqual([false, true]);
@@ -1431,12 +1468,14 @@ describe("#1189 — a FAILED run's CEO notice no CEO could take is owed until a 
       return returned;
     });
     await daemon.start();
+    await daemon.startupChecksSettled();
     died.mockRestore();
     await daemon.stop();
     expect(harness.cp.runs.require(driven.runId).state).toBe(RunState.FAILED);
     const ceoSessionId = bound ? harness.cp.bindings.active(roleKeyFor(Role.CEO))!.sessionId : bindCeo(harness);
     const restarted = restartedDaemon(fixture);
     expect((await restarted.start()).allowed).toBe(true);
+    await restarted.startupChecksSettled();
     await sweep(fixture, restarted, 3);
     expect(failureNotices(fixture).map((notice) => notice.target)).toEqual([ceoSessionId]);
     expect(failureNotices(fixture)[0]!.payload).toMatchObject({ failureReasonCode: ReasonCode.MERGE_BRANCH_PROFILE_UNSATISFIED, failureClass: "UNRECOVERABLE" });
@@ -1468,6 +1507,7 @@ describe("#1189 — a FAILED run's CEO notice no CEO could take is owed until a 
     const fixture = await approved({ pinnedMergeStrategy: "fast_forward" });
     const { harness, driven, daemon } = fixture;
     expect((await daemon.start()).allowed).toBe(true);
+    await daemon.startupChecksSettled();
     expect(harness.cp.runs.require(driven.runId).state).toBe(RunState.FAILED);
     const ceo = harness.cp.bindings.active(roleKeyFor(Role.CEO))!;
     expect(failureNotices(fixture)).toEqual([expect.objectContaining({ target: ceo.sessionId, generation: ceo.bindingGeneration })]);

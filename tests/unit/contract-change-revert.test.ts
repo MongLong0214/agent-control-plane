@@ -55,6 +55,7 @@ const activationsOf = (h: Harness, projectId: string) =>
 const runDaemon = async (h: Harness): Promise<void> => {
   const daemon = new Daemon(h.cp, { stateDir: tempDir("acp-cc-revert-") });
   const started = await daemon.start();
+  await daemon.startupChecksSettled();
   expect(started.allowed, JSON.stringify(started)).toBe(true);
   await daemon.stop();
 };

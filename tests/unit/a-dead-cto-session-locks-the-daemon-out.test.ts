@@ -202,7 +202,7 @@ const startupFinding = (harness: Harness, code: string) =>
     .byKind("DOCTOR_REPORT")
     .map((event) => event.evidence as {
       scope: string;
-      findings: Array<{ code: string; severity: string; blocking: boolean }>;
+      findings: Array<{ code: string; severity: string; blocking: boolean; scope: string }>;
     })
     .find((evidence) => evidence.scope === "system")
     ?.findings.find((finding) => finding.code === code);
@@ -484,6 +484,7 @@ describe("a canonical CTO whose process is gone", () => {
       code: "CTO_MISSING_WITH_OPEN_RUNS",
       severity: "ERROR",
       blocking: false,
+      scope: expect.stringMatching(/^project:/),
     });
     expect([RunState.CANCELLED, RunState.FAILED]).not.toContain(
       harness.cp.runs.require(created.value.runId).state,

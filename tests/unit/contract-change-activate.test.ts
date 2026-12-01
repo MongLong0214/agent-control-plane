@@ -78,6 +78,8 @@ const runDaemon = async (h: Harness, prefix = "acp-cc-activate-"): Promise<void>
   const daemon = new Daemon(h.cp, { stateDir: tempDir(prefix) });
   const started = await daemon.start();
   expect(started.allowed, JSON.stringify(started)).toBe(true);
+  // The start's finalization sweep runs once its deferred checks have released the work.
+  await daemon.startupChecksSettled();
   await daemon.stop();
 };
 

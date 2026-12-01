@@ -416,6 +416,8 @@ describe("round-2 ops regressions", () => {
     const daemon = new Daemon(harness.cp, { stateDir: tempDir("acp-rf-s18-projection-") });
     const started = await daemon.start();
     expect(started.allowed).toBe(true);
+    // GitHub writes wait for the start's deferred checks.
+    await daemon.startupChecksSettled();
     try {
       await approveReviewedCandidateForFinalization(harness, projectionRun);
       const first = await daemon.projectTickets(projectionRun.runId, projectionRun.identity, [

@@ -33,6 +33,7 @@
  *   node scripts/run-prepush-gates.mjs            (run every gate, stop at the first failure)
  *   node scripts/run-prepush-gates.mjs --list     (print the manifest, run nothing)
  *   node scripts/run-prepush-gates.mjs --no-tests                 (CI: every gate but `test`)
+ *   node scripts/run-prepush-gates.mjs --no-tests --reused-tree   (CI: commit-history checks after proven tree reuse)
  *   node scripts/run-prepush-gates.mjs --tests-only [--shard i/N] (CI: `test`, or one shard of it)
  *
  * `--list` combines with either half and prints what that half would run.
@@ -58,11 +59,13 @@ const refuse = (message) => {
 const argv = process.argv.slice(2);
 let listOnly = false;
 let half = null;
+let reusedTree = false;
 let shard = null;
 const unknown = [];
 for (let index = 0; index < argv.length; index += 1) {
   const argument = argv[index];
   if (argument === "--list") listOnly = true;
+  else if (argument === "--reused-tree") reusedTree = true;
   else if (argument === "--no-tests" || argument === "--tests-only") {
     if (half !== null && half !== argument) refuse(`${half} and ${argument} are the two halves; name one`);
     half = argument;
@@ -89,14 +92,15 @@ if (shard !== null) {
 if (half !== null && !GATES.some((gate) => gate.script === SUITE)) {
   refuse(`the manifest has no \`${SUITE}\` gate, so ${half} has nothing to split on`);
 }
+if (reusedTree && half !== "--no-tests") refuse("--reused-tree requires --no-tests; CI must prove the tree before using it");
 
 const selected =
   half === "--no-tests"
-    ? GATES.filter((gate) => gate.script !== SUITE)
+    ? GATES.filter((gate) => gate.script !== SUITE && (!reusedTree || gate.commitSensitive))
     : half === "--tests-only"
       ? GATES.filter((gate) => gate.script === SUITE)
       : GATES;
-const scope = half === null ? "" : ` ${half}${shard === null ? "" : ` --shard ${shard}`}`;
+const scope = half === null ? "" : ` ${half}${reusedTree ? " --reused-tree" : ""}${shard === null ? "" : ` --shard ${shard}`}`;
 
 const width = String(selected.length).length;
 const label = (index) => `${String(index + 1).padStart(width, "0")}/${selected.length}`;
