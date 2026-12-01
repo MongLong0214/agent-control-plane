@@ -32,8 +32,7 @@
  */
 export const GATES = [
   // The same dependency-free working-tree check the pre-commit hook runs: a workflow `pnpm`
-  // command with no package script, or a `run:` that does not parse under Bash. CI also runs it
-  // once before `pnpm install`, where that costs seconds rather than the job's minutes.
+  // command with no package script, or a `run:` that does not parse under Bash.
   { script: "ci:preflight" },
   // #736 failed CI in 35 seconds on one `@typescript-eslint/consistent-type-imports` error while
   // four hand-written local lists all omitted this line. It is the reason the manifest exists.
@@ -74,14 +73,14 @@ export const GATES = [
   // *detected* — `commitlore validate` printed a warning and exited 0, after the commit it
   // described already existed. The local commit-msg hook refuses it up front; this is the half
   // that holds for a clone that never installed the hooks, and for a message a server composes.
-  { script: "trailers", argumentFrom: "ACP_TRAILERS_RANGE" },
+  { script: "trailers", argumentFrom: "ACP_TRAILERS_RANGE", commitSensitive: true },
   // The other half of the same question, and the half `trailers` cannot answer. `trailers` asks
   // whether the lines in this message parse; this asks whether every line the *branch* carried is
   // reachable from the merge at all. A squash whose body is written by hand drops the records
   // entirely and leaves nothing unparseable behind, which is the case `trailers` passes. Shares
   // `ACP_TRAILERS_RANGE` deliberately: the two are about one commit range and a second variable
   // would be a second authority over what that range is.
-  { script: "merge-records", argumentFrom: "ACP_TRAILERS_RANGE" },
+  { script: "merge-records", argumentFrom: "ACP_TRAILERS_RANGE", commitSensitive: true },
   { script: "build" },
   // One suite run.
   { script: "test" },
