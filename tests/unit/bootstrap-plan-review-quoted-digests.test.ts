@@ -27,15 +27,16 @@ const CONTRACT: TaskContract = {
   acceptance: ["the planned repository is what the manifest describes"], priority: "NORMAL", humanGate: [], references: [],
 };
 
-const fixture = async () => {
+/** A reviewed genesis bootstrap: attached as exact bytes unless `inline`, with `overrides` on the submitted PLAN. */
+const fixture = async (options: { inline?: boolean; overrides?: Record<string, unknown> } = {}) => {
   const h = makeHarness();
   bindCeo(h);
   const created = h.cp.runs.create({ kind: RunKind.PROJECT_BOOTSTRAP, executionMode: ExecutionMode.STANDARD, contract: CONTRACT });
   if (!created.allowed) throw new Error(created.message);
   const runId = created.value.runId;
   await dispatchBootstrapRun(h.cp, h.clock, runId);
-  // Attached as exact bytes, so the PLAN carries the bootstrapPlanDigest ACP checked them against.
-  await reviewBootstrapPlan(h, runId, genesisPlanFixture().artifact.content, true);
+  // Attached, the PLAN carries the bootstrapPlanDigest of the bytes ACP stored.
+  await reviewBootstrapPlan(h, runId, { ...genesisPlanFixture().artifact.content, ...options.overrides }, options.inline !== true);
   const plan = h.cp.artifacts.latest<Record<string, unknown>>(runId, "PLAN")!;
   const current = currentBootstrapPlan(runId, plan);
   if (!current.allowed) throw new Error(current.message);
@@ -56,11 +57,11 @@ const review = async ({ h, runId }: Fixture, omitted: readonly string[]) => {
 
 const refusals = ({ h, runId }: Fixture) => h.cp.audit.forRun(runId).filter((row) => row.kind === "BLIND_REVIEW_STORAGE_REFUSED");
 
-const expectRefused = async (f: Fixture, item: string, rule: string, form: string, value: string) => {
+const expectRefused = async (f: Fixture, item: string, rule: string, form: string, value: string, inPacket = false) => {
   const before = refusals(f).length;
   const result = await review(f, [item]);
   expect(result, item).toMatchObject({ allowed: false, reasonCode: ReasonCode.TRUSTED_CREDENTIAL_LEAK_BLOCKED,
-    evidence: { field: "omittedItems", rule, form, inPacket: false } });
+    evidence: { field: "omittedItems", rule, form, inPacket } });
   expect(refusals(f)).toHaveLength(before + 1);
   expect(JSON.stringify([result, refusals(f).at(-1)])).not.toContain(value);
 };
@@ -76,7 +77,6 @@ describe("run_f4dda52a: a BOOTSTRAP_PLAN review quoting a digest of the PLAN it 
         projectManifestDigest: binding.projectManifestDigest,
         plannedOutputsDigest: binding.plannedOutputsDigest,
         bootstrapPlanDigest: f.plan["bootstrapPlanDigest"] as string,
-        requestDigest: outputs.requestDigest,
         approvedDigest: outputs.ciWorkflows![0]!.approvedDigest,
         ...Object.fromEntries(outputs.genesis!.files.map((file) => [`file ${file.path}`, file.sha256])),
       };
@@ -111,6 +111,31 @@ describe("run_f4dda52a: a BOOTSTRAP_PLAN review quoting a digest of the PLAN it 
       await expectRefused(f, `the log printed ${base64}`, "long_base64_run", "base64", base64);
       // Only the PASS review of the fixture was stored.
       expect(f.h.cp.artifacts.list<ReviewPacket>(f.runId, "BLIND_REVIEW")).toHaveLength(1);
+    } finally {
+      f.h.cp.close();
+    }
+  }, 60_000);
+
+  it("refuses a requestDigest the PLAN only states: ACP neither computes nor checks it", async () => {
+    const synthetic = sha256("an arbitrary synthetic value submitted as requestDigest");
+    const f = await fixture({ inline: true, overrides: { requestDigest: synthetic } });
+    try {
+      expect(f.current.outputs.requestDigest).toBe(synthetic);
+      await expectRefused(f, `could not trace request ${synthetic}`, "long_base64_run", "sha256-64hex", synthetic.slice(7));
+      expect(f.h.cp.artifacts.list<ReviewPacket>(f.runId, "BLIND_REVIEW")).toHaveLength(1);
+    } finally {
+      f.h.cp.close();
+    }
+  }, 60_000);
+
+  it("exempts a verified digest only as its full sha256: token, never as its bare hex", async () => {
+    const f = await fixture();
+    try {
+      const file = f.current.outputs.genesis!.files[0]!.sha256;
+      const genesis = genesisDigest(f.current.outputs.genesis!);
+      expect(await review(f, [`could not read ${file}`]).then((result) => result.reasonCode)).toBe(ReasonCode.REVIEW_REVISE);
+      await expectRefused(f, `could not read ${file.slice(7)}`, "long_base64_run", "hex64", file.slice(7), true);
+      await expectRefused(f, `could not read ${genesis.slice(7)}`, "long_base64_run", "hex64", genesis.slice(7), true);
     } finally {
       f.h.cp.close();
     }

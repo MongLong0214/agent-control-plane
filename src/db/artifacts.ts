@@ -186,6 +186,8 @@ export interface ReviewPacketDigests {
   readonly runId: string;
   readonly candidateSnapshotDigest: string;
   readonly digests: ReadonlySet<string>;
+  /** A digest here is exempt only as its exact `sha256:<64hex>` token, never as its bare hex (`WriteSite.prefixedPacketDigestsOnly`). */
+  readonly prefixedOnly?: boolean;
 }
 
 /** Artifact kinds that must be bound to an exact candidate (§30.2 #7, CP-HI-06). */
@@ -366,6 +368,7 @@ export class ArtifactStore {
       EVIDENCE_PRODUCERS[kind],
       writePort,
       ownPacket ? packetDigests.digests : undefined,
+      ownPacket && packetDigests.prefixedOnly === true,
     );
   }
 
@@ -377,6 +380,7 @@ export class ArtifactStore {
     producedBy: string,
     evidenceWritePort?: EvidenceWritePort,
     packetDigests?: ReadonlySet<string>,
+    prefixedPacketDigestsOnly = false,
   ): StoredArtifact<T> {
     if (SNAPSHOT_BOUND.has(kind) && !candidateSnapshotDigest) {
       fail(
@@ -404,7 +408,7 @@ export class ArtifactStore {
     // included, is checked against the store's own configuration and stored facts.
     const credential = credentialRefusal(content, 0, [], {
       writer: kind, runId, locations: this.locations, registry: registryView(this.db), record: content,
-      ...(packetDigests === undefined ? {} : { packetDigests }),
+      ...(packetDigests === undefined ? {} : { packetDigests, ...(prefixedPacketDigestsOnly ? { prefixedPacketDigestsOnly: true } : {}) }),
     });
     if (credential) {
       // #1307 — the rule and the class of what it matched, never the matched text.

@@ -2,6 +2,7 @@ import { FRONTIER_SIMPLIFY_SOURCE, frontierReviewPolicy, type FrontierSimplifySo
 import { DogfoodFindingStore } from "../quality/upstream-dogfood.ts";
 import { frozenBootstrapReviewEvidence, originalReviewRecords, type FrozenReviewEvidence, type ReviewEvidenceFile } from "../bootstrap/bootstrap-review-evidence.ts";
 import { genesisDigest } from "../bootstrap/genesis-bundle.ts";
+import { isBootstrapPlanAttachment } from "../bootstrap/bootstrap-plan-artifact.ts";
 import { REVIEW_CHUNK_ENVELOPE_CHARS, REVIEW_PROMPT_BUDGET_CHARS, REVIEW_PROMPT_BUDGET_PROBLEM, chunkBudgetChars, renderedSectionChars, type ReviewPromptProbe } from "./review-prompt-budget.ts";
 import { frozenStandardReviewEvidence, standardReviewEvidenceDigests, standardReviewEvidenceSection, type FrozenStandardReviewEvidence } from "./standard-review-evidence.ts";
 import type { ReviewRecordVerification } from "../bootstrap/bootstrap-review-evidence-github.ts";
@@ -535,13 +536,15 @@ interface TrustedBootstrapPlanReview {
   /** Whether a BOOTSTRAP_PLAN_TASKS record binds the run's live task to this PLAN, read from the store. */
   planTask: BootstrapPlanTaskProvenance;
   reviewEvidence: FrozenReviewEvidence | null;
-  /** The PLAN's bootstrapPlanDigest, the attached bytes' digest plan_submit checked, or null for a PLAN submitted inline. */
+  /** The PLAN's bootstrapPlanDigest when it is the sha256 recomputed here over a stored attachment's bytes, else null. */
   bootstrapPlanDigest: string | null;
 }
 
-const bootstrapPlanDigestOf = (plan: unknown): string | null => {
+/** The PLAN's bootstrapPlanDigest, only when it equals the sha256 of one of the run's stored PLAN attachments' bytes. */
+const recomputedBootstrapPlanDigest = (plan: unknown, attachments: readonly { content: unknown }[]): string | null => {
   const named = (plan as { bootstrapPlanDigest?: unknown } | null)?.bootstrapPlanDigest;
-  return isDigest(named) ? named : null;
+  return isDigest(named) && attachments.some((artifact) => isBootstrapPlanAttachment(artifact.content)
+    && sha256(Buffer.from(artifact.content.bodyBase64, "base64")) === named) ? named : null;
 };
 
 /** A CONTRACT_CHANGE candidate's change once it has been reloaded from the PLAN it names. */
@@ -726,22 +729,23 @@ const reviewPacketDigests = (
 };
 
 /**
- * run_f4dda52a — a BOOTSTRAP_PLAN review's counterpart of `reviewPacketDigests`: only the digests ACP
- * computed or checked from the structured fields of the PLAN it reviews — the binding's plan, manifest and
- * planned-outputs digests, the PLAN's checked bootstrapPlanDigest and its requestDigest, the genesis digest
- * and file sha256s, the genesis-pinned workflow approvedDigests, and the attached review evidence's file
- * sha256s. A `sha256:` string anywhere else in the packet (file contents, evidence bodies) is not among them.
+ * run_f4dda52a — a BOOTSTRAP_PLAN review's counterpart of `reviewPacketDigests`: only digests ACP computed,
+ * or checked against bytes or a value it computed, while loading the inputs of this review
+ * (`trustedBootstrapPlanInputs`): the binding's plan, manifest and planned-outputs digests, the
+ * bootstrapPlanDigest recomputed over the stored attachment, the genesis digest, the genesis file sha256s
+ * and the workflow approvedDigests pinned to them (`parseGenesis`), and the attached review evidence's file
+ * sha256s (`parseBundle`). Never a value only copied from the PLAN, such as requestDigest, and never a
+ * `sha256:` string in free text (file contents, evidence bodies). Exempt only as the exact prefixed token.
  */
 const bootstrapPlanReviewDigests = (inputs: TrustedBootstrapPlanReview, snapshotDigest: string): ReviewPacketDigests => {
   const { binding, outputs } = inputs;
   const digests = [
-    binding.planDigest, binding.projectManifestDigest, binding.plannedOutputsDigest,
-    inputs.bootstrapPlanDigest, outputs.requestDigest, outputs.projectManifestDigest,
+    binding.planDigest, binding.projectManifestDigest, binding.plannedOutputsDigest, inputs.bootstrapPlanDigest,
     ...(outputs.genesis === undefined ? [] : [genesisDigest(outputs.genesis), ...outputs.genesis.files.map((file) => file.sha256)]),
     ...(outputs.ciWorkflows ?? []).map((workflow) => workflow.approvedDigest),
     ...(inputs.reviewEvidence?.bundle.files ?? []).map((file) => file.sha256),
   ].filter(isDigest);
-  return { runId: inputs.runId, candidateSnapshotDigest: snapshotDigest, digests: new Set(digests) };
+  return { runId: inputs.runId, candidateSnapshotDigest: snapshotDigest, digests: new Set(digests), prefixedOnly: true };
 };
 
 /** Diff size above which a single reviewer context is not trusted to hold everything. */
@@ -2969,7 +2973,7 @@ export class BlindReviewGate {
       intentDigest: intent.value.digest,
       planTask,
       reviewEvidence,
-      bootstrapPlanDigest: bootstrapPlanDigestOf(planArtifact.content),
+      bootstrapPlanDigest: recomputedBootstrapPlanDigest(planArtifact.content, this.artifacts.list<unknown>(request.runId, ArtifactKind.HANDOFF)),
     });
   }
 
