@@ -2,6 +2,7 @@ import { afterAll, describe, expect, it } from "vitest";
 import { finalizeEvent, generateSecretKey, getPublicKey } from "nostr-tools/pure";
 
 import {
+  ANSWERABLE_RETENTION_SECONDS,
   BuzzChannelRelay,
   IN_BAND_POLL_MS,
   type ChannelNotification,
@@ -66,7 +67,10 @@ const bindCeo = (core: Core, identity: string | null) => {
 };
 const revoke = (core: Core, reason: string) => expect(core.bindings.revoke(ceoRole, reason).allowed).toBe(true);
 
-const harness = (core: Core, store?: ChannelStateStore, backlog?: () => { eventId: string; event: ReturnType<typeof mention> }[], failWrites = { n: 0 }) => {
+/** What `ceoRecordReader` answers while the daemon's database cannot be read: no identity, and not a decision. */
+const UNREADABLE = { identity: null, standing: "runtime-lost" as const, generation: 0, sameIdentitySince: 0 };
+
+const harness = (core: Core, store?: ChannelStateStore, backlog?: () => { eventId: string; event: ReturnType<typeof mention> }[], failWrites = { n: 0 }, ceoRead = { down: false }) => {
   let ms = 2_000_000_000;
   const timers = new Map<number, { at: number; fn: () => void }>();
   let next = 1;
@@ -93,7 +97,7 @@ const harness = (core: Core, store?: ChannelStateStore, backlog?: () => { eventI
   const diagnostics: string[] = [];
   const relay = new BuzzChannelRelay({
     relayUrl: "wss://relay.example.test", projectId: "demo", secretKey: cto, rooms: [ROOM],
-    ceoRecord: () => readCeoRecord(core.db), ownerPubkeys: [],
+    ceoRecord: () => (ceoRead.down ? UNREADABLE : readCeoRecord(core.db)), ownerPubkeys: [],
     pendingInBand: () => [],
     ...(backlog ? { backlog } : {}),
     onNotification: async (n) => {
@@ -459,5 +463,49 @@ describe("the CEO record is read fresh for each decision", () => {
     db.prepare("INSERT INTO assignments VALUES ('as2', 'CEO', 2, 's2', 't', 'ACTIVE', NULL)").run();
     expect(read()).toMatchObject({ identity: b, standing: "active" });
     db.close();
+  });
+});
+
+describe("a held event and a queued message are never lost to what the channel could not see at the time", () => {
+  /** The harness clock's first second. */
+  const START = 2_000_000;
+  const replyTo = (root: ReturnType<typeof mention>, content: string, at: number) =>
+    finalizeEvent({ kind: 9, created_at: at, tags: [["h", ROOM], ["e", root.id, "", "reply"]], content }, ceoKey);
+
+  it("keeps the thread root a held untagged reply is addressed by, so a poll that first delivers another queued message still releases the reply", async () => {
+    const core = makeCore();
+    bindCeo(core, ceoPub);
+    // Five seconds inside retention: any state written after that would otherwise drop it.
+    const root = mention(ceoKey, "root, near the end of its retention", START - ANSWERABLE_RETENTION_SECONDS + 5);
+    const reply = replyTo(root, "untagged reply in that thread", START - 1);
+    const rows = [{ eventId: root.id, event: root }];
+    const h = await run(core, undefined, () => rows);
+    expect(h.notifications.map((n) => n.content)).toEqual([root.content]);
+    lose(core);
+    await h.hear(reply);
+    expect(h.diagnostics.join("\n")).toContain(`holding event ${reply.id}`);
+    bindCeo(core, ceoPub);
+    const other = mention(ceoKey, "another queued message", START - 2);
+    rows.push({ eventId: other.id, event: other });
+    await h.poll();
+    expect(h.notifications.map((n) => n.content)).toEqual([root.content, other.content, reply.content]);
+  });
+
+  it("leaves a queued CEO message undecided while the CEO record cannot be read, and delivers it once the record is back", async () => {
+    const core = makeCore();
+    bindCeo(core, ceoPub);
+    const outage = { down: false };
+    const rows: { eventId: string; event: ReturnType<typeof mention> }[] = [];
+    const h = harness(core, undefined, () => rows, { n: 0 }, outage);
+    await h.connect();
+    const event = mention(ceoKey, "queued while the record could not be read");
+    outage.down = true;
+    rows.push({ eventId: event.id, event });
+    await h.poll();
+    expect(h.notifications).toEqual([]);
+    outage.down = false;
+    await h.poll();
+    await h.poll();
+    expect(h.notifications.map((n) => n.content)).toEqual([event.content]);
   });
 });

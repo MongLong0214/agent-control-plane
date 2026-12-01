@@ -989,6 +989,12 @@ export class BuzzChannelRelay {
       const ceo = this.#ceo();
       const role = this.#roleOf(event.pubkey, ceo.keys);
       if (role === null) {
+        // No CEO named and none decided (the record could not be read, or names no key yet): the author may still be the CEO,
+        // so nothing is decided and the next read asks again.
+        if (ceo.keys.length === 0 && ceo.standing !== "decision") {
+          this.#decided.delete(item.eventId);
+          continue;
+        }
         this.#o.onDiagnostic?.(`refused queued event ${event.id} in this room from ${event.pubkey}: not the owner or the CEO's recorded Buzz identity (unbound-actor)`);
         continue;
       }
@@ -1115,7 +1121,10 @@ export class BuzzChannelRelay {
       resume === null ? Number.POSITIVE_INFINITY : Math.max(0, resume - RESUME_OVERLAP_SECONDS),
       horizon,
     );
-    for (const [id, entry] of this.#events) if (entry.at < keepFrom) this.#events.delete(id);
+    // A held event is decided again by the same rules when it is released, and a reply that names nobody is this CTO's only
+    // through the parent it answers: that parent is kept for as long as the event is held, however old it is.
+    const heldParents = new Set([...this.#held.values()].map(({ event }) => replyToOf(event)));
+    for (const [id, entry] of this.#events) if (entry.at < keepFrom && !heldParents.has(id)) this.#events.delete(id);
   }
 
   #persist(): void {
