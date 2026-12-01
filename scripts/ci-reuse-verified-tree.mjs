@@ -203,6 +203,7 @@ export const decideReuse = async (context, api, download) => {
     }
 
     const attempt = newest.run_attempt;
+    if (!Number.isInteger(attempt) || attempt < 1) refuse(`run ${newest.id} has no valid latest attempt`);
     // Failed-only reruns do not execute successful jobs again. Read all attempts and keep
     // each job's newest execution; an older success can never hide its newer failure.
     const listed = await api(`/repos/${repository}/actions/runs/${newest.id}/jobs?filter=all&per_page=100`);

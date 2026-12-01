@@ -193,6 +193,17 @@ const setRecord = (job: string, over: Record<string, unknown>) => ({ records }: 
 };
 
 describe("the reuse decision", () => {
+  it("refuses unreadable latest-attempt metadata instead of accepting an unbounded job attempt", async () => {
+    for (const run_attempt of [undefined, null, "2", 0, -1, 1.5]) {
+      const { decision } = await decide({}, ({ routes }) => {
+        routes.set(`/repos/${REPO}/actions/workflows/${WORKFLOW_ID}/runs?event=pull_request&head_sha=${HEAD}&per_page=100`,
+          { workflow_runs: [prRun({ run_attempt })] });
+      });
+      expect(decision.reuse, String(run_attempt)).toBe(false);
+      expect(decision.reason).toContain("no valid latest attempt");
+    }
+  });
+
   it("reuses a failed-only rerun with earlier successful shards, but never an older pass over a newer failure", async () => {
     for (const conclusion of ["success", "failure", "cancelled"]) {
       const { decision } = await decide({}, ({ routes }) => {
