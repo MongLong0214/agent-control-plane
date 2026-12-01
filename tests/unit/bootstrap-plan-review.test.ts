@@ -700,4 +700,31 @@ describe("authenticated run-bound CEO decisions", () => {
       expect(currentBootstrapPlan(run.runId,cp.artifacts.latest(run.runId,"PLAN"))).toMatchObject({allowed:true,value:{outputs:{handoff:resubmitted.value.outputs.handoff}}});
     });
   });
+  it("hands the PLAN's verificationIntent to the resident CTO verbatim after the unchanged text; absent or empty leaves the handoff as today", async () => {
+    await withFixture(async f => {
+      const run = await dispatchedBootstrap(f); const cp = f.harness.cp;
+      const opened = cp.ceo.openEscalation({runId:run.runId,openedBySessionId:run.owner,openedAt:f.harness.clock.nowIso(),question:"stage split?",options:["yes"],ctoRecommendation:"yes",whyItMatters:"acceptance",blocksCriticalPath:true});
+      if (!opened.allowed) throw new Error(opened.message);
+      expect(cp.ceo.resolveEscalation(run.runId,"Accept bootstrap as stage one; verify seeded issues in STANDARD_WORK.",f.ceoSessionId,{escalationId:opened.value.escalationId!}).allowed).toBe(true);
+      const intent = ["SOURCE OF TRUTH: start from the existing \"tools/xb\" commit and add only what is missing.", "Import criteria: code only; no bookmark text, DB, vault, tokens, keys or local paths."];
+      const manifest = cleanTreeManifest("verification-intent");
+      expect(await submitPlan(f,run,{...bootstrapPlan(manifest),verificationIntent:intent},"verification-intent")).toMatchObject({ok:true});
+      const stored = cp.artifacts.latest<Record<string,unknown>>(run.runId,"PLAN")!;
+      expect(stored.content["verificationIntent"]).toEqual(intent);
+      const without = (...keys: string[]) => Object.fromEntries(Object.entries(stored.content).filter(([key]) => !keys.includes(key)));
+      const actionOf = (content: Record<string,unknown>): string => {
+        const planned = currentBootstrapPlan(run.runId,{...stored,content}); if (!planned.allowed) throw new Error(planned.message);
+        return planned.value.outputs.handoff.recommendedNextAction;
+      };
+      const appended = `\n\nThe approved PLAN's verificationIntent, verbatim:\n${intent.join("\n")}`;
+      const today = actionOf(without("verificationIntent"));
+      expect(today).toContain("never create runs mechanically one per issue");
+      expect(actionOf({...stored.content,verificationIntent:[]})).toBe(today);
+      expect(actionOf(stored.content)).toBe(today + appended);
+      // Without frozen CEO decisions the base text is the legacy handoff's, unchanged, and the intent follows it.
+      const legacy = bootstrapActivationHandoff(manifest).recommendedNextAction;
+      expect(actionOf(without("verificationIntent","authenticatedCeoDecisions"))).toBe(legacy);
+      expect(actionOf(without("authenticatedCeoDecisions"))).toBe(legacy + appended);
+    });
+  });
 });

@@ -441,6 +441,12 @@ export const plannedBootstrapOutputs = (
     const issues = executable.genesis?.issues.map(issue => ({repository:shape.value.repositoryIdentity,key:issue.key,title:issue.title,acceptance:issue.body})) ?? [];
     handoff.recommendedNextAction = "acknowledge this handoff. As resident CTO, inspect existing runs and dependencies first and never create duplicates; reuse or create appropriate follow-on STANDARD_WORK runs assigned by independent rollback responsibility. Preserve responsibility for EVERY seeded issue's acceptance; group issues into rollback-able runs where appropriate; never create runs mechanically one per issue. Explicitly track and verify each issue's acceptance, covering ALL seeded issues: " + JSON.stringify(issues);
   }
+  // The PLAN's verificationIntent reaches the resident CTO whole and verbatim, one item per line;
+  // an absent or empty one leaves the handoff as it was.
+  const verificationIntent = isRecord(plan.planArtifact?.content) ? plan.planArtifact.content["verificationIntent"] : undefined;
+  if (Array.isArray(verificationIntent) && verificationIntent.length > 0 && verificationIntent.every(item => typeof item === "string")) {
+    handoff.recommendedNextAction += "\n\nThe approved PLAN's verificationIntent, verbatim:\n" + verificationIntent.join("\n");
+  }
   return allow(ReasonCode.OK, {
     schema: BOOTSTRAP_PLANNED_OUTPUTS_SCHEMA_ID,
     runId: plan.runId,
