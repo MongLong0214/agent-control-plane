@@ -730,12 +730,20 @@ stop_job() {
 
 start_job() {
   private_file "$plist_path"
-  if ! job_loaded; then launchctl bootstrap "$domain" "$plist_path"; fi
   # main() writes its started record only after daemon.start() and all startup listeners finish.
   # Record the current end so an earlier successful start cannot satisfy this kickstart.
   local stdout_log="$state_dir/agentcpd.out.log" stdout_bytes=0
   if [[ -f "$stdout_log" ]]; then stdout_bytes="$(wc -c < "$stdout_log")"; fi
-  launchctl kickstart -k "$job"
+  # A job this bootstraps is already starting (RunAtLoad), so it is kickstarted without -k. Killing that
+  # instance made launchd hold its respawn for the plist's ThrottleInterval: 30 s of every deploy, measured
+  # 2026-12-01 (spawned 11:22:20.959, killed, respawned 11:22:50.995). Only a job that was already loaded
+  # is restarted with -k.
+  if job_loaded; then
+    launchctl kickstart -k "$job"
+  else
+    launchctl bootstrap "$domain" "$plist_path"
+    launchctl kickstart "$job"
+  fi
   job_loaded || fail "launchd job $LABEL is not loaded after start"
   # STARTUP_CAPACITY_REFRESH_BUDGET_MS (15s) covers the sequential provider refresh.
   # The startup doctor then has CAPACITY_SWEEP_BUDGET_MS (45s) for global and role-scoped
