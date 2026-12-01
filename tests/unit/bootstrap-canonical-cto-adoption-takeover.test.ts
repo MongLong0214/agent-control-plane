@@ -146,6 +146,23 @@ const pinOf = (h: Harness, runId: string) => {
   return { sessionId: run.ownerSessionId, bindingGeneration: run.ownerBindingGeneration, incarnation: run.ownerSessionIncarnation };
 };
 
+/**
+ * A refusal names the field that moved and never a pin value: no session id, incarnation, Buzz room,
+ * entitlement conversation or Buzz actor of the adopted CTO, of the sessions named, or of the rooms named.
+ */
+const expectNoPinValue = (
+  h: Harness,
+  refused: unknown,
+  adopted: { sessionUuid: string; buzzActorId: string; roomId: string },
+  sessionIds: Array<string | null>,
+  rooms: string[] = [],
+) => {
+  const text = JSON.stringify(refused);
+  const values = [adopted.sessionUuid, adopted.buzzActorId, adopted.roomId, ...rooms];
+  for (const sessionId of sessionIds) if (sessionId) values.push(sessionId, h.cp.sessions.require(sessionId).incarnation);
+  for (const value of values) expect(text, `the refusal carries the pin value ${value}`).not.toContain(value);
+};
+
 /** Moves the role and the run's pin to a new generation by hand, with no takeover: what no ACP path does. */
 const movePinByHand = (h: Harness, runId: string, roleKey: string, projectId: string, sessionId: string): number => {
   const held = h.cp.bindings.active(roleKey)!;
@@ -267,8 +284,9 @@ describe("an adopted bootstrap follows its canonical CTO through the official ta
     const refused = await confirm();
     expect(refused.allowed).toBe(false);
     expect(refused.evidence, JSON.stringify(refused)).toMatchObject({
-      stage: "precondition", refusal: "ADOPTION_PIN_MOVED", field: "sessionId", recorded: adopted.sessionId, live: successorId,
+      stage: "precondition", refusal: "ADOPTION_PIN_MOVED", field: "sessionId",
     });
+    expectNoPinValue(h, refused, adopted, [adopted.sessionId, successorId]);
     nothingWritten();
     expect(h.cp.runs.require(adopted.runId).state).toBe(RunState.READY_FOR_CEO_REVIEW);
   });
@@ -298,7 +316,8 @@ describe("an adopted bootstrap follows its canonical CTO through the official ta
     });
     const refused = await confirm();
     expect(refused.allowed).toBe(false);
-    expect(refused.evidence, JSON.stringify(refused)).toMatchObject({ refusal: "ADOPTION_PIN_MOVED", field: "sessionId", recorded: adopted.sessionId, live: successorId });
+    expect(refused.evidence, JSON.stringify(refused)).toMatchObject({ refusal: "ADOPTION_PIN_MOVED", field: "sessionId" });
+    expectNoPinValue(h, refused, adopted, [adopted.sessionId, successorId]);
     expect(h.port.writes.map((write) => write.method)).toEqual(["createRepository"]);
     expect(h.cp.projects.require(adopted.projectId).activeManifestDigest).toBeNull();
     expect(h.cp.runs.require(adopted.runId).state).toBe(RunState.READY_FOR_CEO_REVIEW);
@@ -314,7 +333,8 @@ describe("an adopted bootstrap follows its canonical CTO through the official ta
     });
     const refused = await confirm();
     expect(refused.allowed).toBe(false);
-    expect(refused.evidence, JSON.stringify(refused)).toMatchObject({ stage: "activation", refusal: "ADOPTION_PIN_MOVED", field: "sessionId", live: successorId });
+    expect(refused.evidence, JSON.stringify(refused)).toMatchObject({ stage: "activation", refusal: "ADOPTION_PIN_MOVED", field: "sessionId" });
+    expectNoPinValue(h, refused, adopted, [adopted.sessionId, successorId]);
     expect(h.port.writes.filter((write) => write.method === "createRepository")).toHaveLength(1);
     expect(h.cp.projects.require(adopted.projectId).activeManifestDigest).toBeNull();
     expect(h.cp.db.all(`SELECT 1 FROM handoffs WHERE project_id = ?`, [adopted.projectId])).toEqual([]);
@@ -326,7 +346,8 @@ describe("an adopted bootstrap follows its canonical CTO through the official ta
     h.cp.sessions.setBuzzAddress(adopted.sessionId, moved);
     const refused = await confirm();
     expect(refused.allowed).toBe(false);
-    expect(refused.evidence, JSON.stringify(refused)).toMatchObject({ refusal: "ADOPTION_PIN_MOVED", field: "buzzRoom", recorded: adopted.roomId, live: moved });
+    expect(refused.evidence, JSON.stringify(refused)).toMatchObject({ refusal: "ADOPTION_PIN_MOVED", field: "buzzRoom" });
+    expectNoPinValue(h, refused, adopted, [adopted.sessionId], [moved]);
     nothingWritten();
   });
 
@@ -334,13 +355,15 @@ describe("an adopted bootstrap follows its canonical CTO through the official ta
     const { h, adopted, confirm, nothingWritten } = await atConfirm("f".repeat(64), false);
     const run = h.cp.runs.require(adopted.runId);
     expect(h.cp.bootstrapAdoptions.unmoved(run)).toMatchObject({ allowed: true });
-    expect(h.cp.bootstrapAdoptions.unmoved({ ...run, ownerSessionIncarnation: `${run.ownerSessionIncarnation}-moved` }))
-      .toMatchObject({ allowed: false, evidence: { refusal: "ADOPTION_PIN_MOVED", field: "sessionIncarnation" } });
+    const movedIncarnation = h.cp.bootstrapAdoptions.unmoved({ ...run, ownerSessionIncarnation: `${run.ownerSessionIncarnation}-moved` });
+    expect(movedIncarnation).toMatchObject({ allowed: false, evidence: { refusal: "ADOPTION_PIN_MOVED", field: "sessionIncarnation" } });
+    expectNoPinValue(h, movedIncarnation, adopted, [adopted.sessionId]);
     // The adopted assignment's row is the incarnation's record only if it existed at RUN_CREATED.
     h.cp.db.run(`UPDATE assignments SET created_at = '9999-12-31T00:00:00.000Z' WHERE role_key = ? AND binding_generation = 1`, [adopted.roleKey]);
     const refused = await confirm();
     expect(refused.allowed).toBe(false);
     expect(refused.evidence, JSON.stringify(refused)).toMatchObject({ refusal: "ADOPTION_PIN_FIELD_UNRECORDED", field: "sessionIncarnation" });
+    expectNoPinValue(h, refused, adopted, [adopted.sessionId]);
     nothingWritten();
   });
 
@@ -387,7 +410,8 @@ describe("an adopted bootstrap follows its canonical CTO through the official ta
     expect(pinOf(h, adopted.runId)).toMatchObject({ sessionId: successorId, bindingGeneration: 2 });
     const refused = await confirm();
     expect(refused.allowed).toBe(false);
-    expect(refused.evidence, JSON.stringify(refused)).toMatchObject({ refusal: "ADOPTION_PIN_MOVED", field: "sessionId", recorded: adopted.sessionId, live: successorId });
+    expect(refused.evidence, JSON.stringify(refused)).toMatchObject({ refusal: "ADOPTION_PIN_MOVED", field: "sessionId" });
+    expectNoPinValue(h, refused, adopted, [adopted.sessionId, successorId]);
     expect(handoffs().map((row) => [row.handoff_id, row.to_session_id, row.status])).toEqual([[original, adopted.sessionId, "PENDING"]]);
     expect(h.cp.runs.require(adopted.runId).state).toBe(RunState.READY_FOR_CEO_REVIEW);
   });
@@ -399,7 +423,8 @@ describe("an adopted bootstrap follows its canonical CTO through the official ta
     const successorId = await adopted.claimAs(2, thisProcess());
     const refused = await confirm();
     expect(refused.allowed).toBe(false);
-    expect(refused.evidence, JSON.stringify(refused)).toMatchObject({ refusal: "ADOPTION_PIN_MOVED", field: "sessionId", live: successorId });
+    expect(refused.evidence, JSON.stringify(refused)).toMatchObject({ refusal: "ADOPTION_PIN_MOVED", field: "sessionId" });
+    expectNoPinValue(h, refused, adopted, [adopted.sessionId, successorId]);
     expect(handoffs().map((row) => [row.handoff_id, row.status])).toEqual([[original, "ACKED"]]);
     expect(h.cp.runs.require(adopted.runId).state).toBe(RunState.READY_FOR_CEO_REVIEW);
   });

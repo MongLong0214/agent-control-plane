@@ -370,12 +370,11 @@ export const adoptionUnmoved = (
       runId: run.runId,
       field,
     });
-  const moved = (field: string, recorded: unknown, live: unknown): Decision<void> =>
+  // A refusal names the field, never a pin value (session, incarnation, room, entitlement or actor).
+  const moved = (field: string): Decision<void> =>
     refuse(ReasonCode.RUN_OWNER_NOT_PINNED, "ADOPTION_PIN_MOVED", `the adopted CTO's ${field} is not the one the run was created with`, {
       runId: run.runId,
       field,
-      recorded,
-      live,
     });
   const created = db.get<{ event_id: number; at: string }>(
     `SELECT event_id, at FROM audit_events WHERE run_id = ? AND kind = 'RUN_CREATED' ORDER BY event_id LIMIT 1`,
@@ -385,15 +384,11 @@ export const adoptionUnmoved = (
   if (!created || !record) return unrecorded("adoptCanonicalCto");
 
   const roleKey = roleKeyFor(Role.PRIMARY_CTO, { projectId: record.projectId });
-  if (run.ownerRoleKey !== roleKey) return moved("roleKey", roleKey, run.ownerRoleKey);
+  if (run.ownerRoleKey !== roleKey) return moved("roleKey");
   const active = deps.bindings.active(roleKey);
-  if (!active || active.status !== "ACTIVE") return moved("sessionId", record.sessionId, null);
-  for (const live of [run.ownerSessionId, active.boundSessionId, active.sessionId]) {
-    if (live !== record.sessionId) return moved("sessionId", record.sessionId, live);
-  }
-  for (const live of [run.ownerBindingGeneration, active.bindingGeneration]) {
-    if (live !== record.bindingGeneration) return moved("bindingGeneration", record.bindingGeneration, live);
-  }
+  if (!active || active.status !== "ACTIVE") return moved("sessionId");
+  if ([run.ownerSessionId, active.boundSessionId, active.sessionId].some((live) => live !== record.sessionId)) return moved("sessionId");
+  if ([run.ownerBindingGeneration, active.bindingGeneration].some((live) => live !== record.bindingGeneration)) return moved("bindingGeneration");
 
   const assigned = db.all<{ session_incarnation: string }>(
     `SELECT session_incarnation FROM assignments
@@ -402,15 +397,13 @@ export const adoptionUnmoved = (
   );
   if (assigned.length !== 1) return unrecorded("sessionIncarnation");
   const incarnation = assigned[0]!.session_incarnation;
-  for (const live of [run.ownerSessionIncarnation, active.boundSessionIncarnation, active.sessionIncarnation]) {
-    if (live !== incarnation) return moved("sessionIncarnation", incarnation, live);
+  if ([run.ownerSessionIncarnation, active.boundSessionIncarnation, active.sessionIncarnation].some((live) => live !== incarnation)) {
+    return moved("sessionIncarnation");
   }
 
   const entry = new CanonicalSessionRegistry(db as Db).effective().find((candidate) => candidate.projectId === record.projectId);
-  if (entry?.sessionUuid !== record.entitlementSessionUuid) {
-    return moved("entitlementSessionUuid", record.entitlementSessionUuid, entry?.sessionUuid ?? null);
-  }
-  if (entry.buzzActorId !== record.buzzActorId) return moved("buzzActorId", record.buzzActorId, entry.buzzActorId);
+  if (entry?.sessionUuid !== record.entitlementSessionUuid) return moved("entitlementSessionUuid");
+  if (entry.buzzActorId !== record.buzzActorId) return moved("buzzActorId");
 
   const session = db.get<{ buzz_address: string | null; created_at: string }>(
     `SELECT buzz_address, created_at FROM sessions WHERE session_id = ?`,
@@ -430,7 +423,7 @@ export const adoptionUnmoved = (
     : firstAfter ? firstAfter.address
       : session && session.created_at <= created.at ? session.buzz_address : null;
   if (!room) return unrecorded("buzzRoom");
-  if (session?.buzz_address !== room) return moved("buzzRoom", room, session?.buzz_address ?? null);
+  if (session?.buzz_address !== room) return moved("buzzRoom");
   return allow(ReasonCode.OK, undefined);
 };
 
