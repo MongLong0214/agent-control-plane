@@ -233,13 +233,18 @@ describe("an adopted bootstrap and a canonical entitlement transfer", () => {
     const f = genesisPlanFixture();
     const a = await adoptedBootstrap(h, f.manifest.projectId);
     expect(a.transfer().allowed).toBe(true);
-    expect((await a.claimAs(a.newUuid, 2, { pid: process.pid, startedAt: readProcessStartToken(process.pid)! })).allowed).toBe(true);
+    const claimed = await a.claimAs(a.newUuid, 2, { pid: process.pid, startedAt: readProcessStartToken(process.pid)! });
+    if (!claimed.allowed) throw new Error(`${claimed.reasonCode}: ${claimed.message}`);
     const doctor = h.cp.doctor.run.bind(h.cp.doctor);
     vi.spyOn(h.cp.doctor, "run").mockImplementation(async (...args) => ({ ...await doctor(...args), status: "HEALTHY", findings: [] }));
     const ceoSessionId = bindCeo(h);
     const reviewed = await reviewBootstrapPlan(h, a.runId, { ...f.artifact.content, githubOperations: undefined, requestDigest: h.cp.runs.require(a.runId).contractDigest });
     const confirmed = await decideThroughHermes(h, { runId: a.runId, candidateSnapshotDigest: reviewed.snapshotDigest, ceoSessionId, rationale: "create and connect" });
-    expect(confirmed).toMatchObject({ allowed: false, evidence: { refusal: "ADOPTION_TRANSFERRED_BEFORE_ACTIVATION" } });
+    // The PLAN promised the original CTO kept; the transfer moved it, so the run stops at its preflight.
+    expect(confirmed).toMatchObject({ allowed: false, evidence: { refusal: "ADOPTION_PIN_MOVED", field: "sessionId" } });
+    // It names the field, never a pin value: no session (incarnations start with it), conversation or Buzz actor.
+    const refusal = JSON.stringify(confirmed);
+    for (const value of [a.oldSessionId, claimed.value.sessionId, a.oldUuid, a.newUuid, "7".repeat(64)]) expect(refusal).not.toContain(value);
     expect(h.port.writes).toEqual([]);
     expect(h.cp.db.all(`SELECT 1 FROM bootstrap_applications`)).toEqual([]);
     expect(h.cp.projects.require(a.projectId).activeManifestDigest).toBeNull();
