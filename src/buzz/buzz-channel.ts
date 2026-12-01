@@ -1140,8 +1140,8 @@ export class BuzzChannelRelay {
 
   #persist(): void {
     const resume = this.#resumeFrom();
-    // A held event is saved even before any cursor exists, so a restart cannot lose it.
-    if (resume === null && this.#held.size === 0) return;
+    // Saved whether or not a relay event has moved the cursor yet: a delivery from the queue, a hold and a hold's release
+    // must survive a restart, or the restart shows the message again or releases it twice.
     this.#prune();
     this.#o.store?.save({
       cursor: this.#cursor ?? resume ?? this.#sched.nowSeconds() - FIRST_START_LOOKBACK_SECONDS,
