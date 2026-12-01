@@ -119,7 +119,7 @@ export const runBuzzChannel = async (argv: readonly string[]): Promise<number> =
       ceoRecord,
       ownerPubkeys: readBuzzOwnerPubkeys(args.stateDir),
       store: fileChannelStateStore(args.stateDir, args.projectId),
-      // What the daemon's queue still holds for this role: delivered once, oldest first, when the relay first accepts the channel.
+      // What the daemon's queue still holds for this role: read when the relay accepts the channel and on every poll, each delivered once, oldest first.
       backlog: backlogReader(args.stateDir, args.projectId),
       // In-band instructions never travel as Buzz messages: the channel tells the session one is waiting, and the session pulls it.
       pendingInBand: inBandPendingReader(args.stateDir, args.projectId),

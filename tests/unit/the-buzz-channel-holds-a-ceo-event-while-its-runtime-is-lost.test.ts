@@ -2,6 +2,7 @@ import { afterAll, describe, expect, it } from "vitest";
 import { finalizeEvent, generateSecretKey, getPublicKey } from "nostr-tools/pure";
 
 import {
+  ANSWERABLE_RETENTION_SECONDS,
   BuzzChannelRelay,
   IN_BAND_POLL_MS,
   type ChannelNotification,
@@ -66,7 +67,10 @@ const bindCeo = (core: Core, identity: string | null) => {
 };
 const revoke = (core: Core, reason: string) => expect(core.bindings.revoke(ceoRole, reason).allowed).toBe(true);
 
-const harness = (core: Core, store?: ChannelStateStore, backlog?: () => { eventId: string; event: ReturnType<typeof mention> }[], failWrites = { n: 0 }) => {
+/** What `ceoRecordReader` answers while the daemon's database cannot be read: no identity, and not a decision. */
+const UNREADABLE = { identity: null, standing: "runtime-lost" as const, generation: 0, sameIdentitySince: 0 };
+
+const harness = (core: Core, store?: ChannelStateStore, backlog?: () => { eventId: string; event: ReturnType<typeof mention> }[], failWrites = { n: 0 }, ceoRead = { down: false }) => {
   let ms = 2_000_000_000;
   const timers = new Map<number, { at: number; fn: () => void }>();
   let next = 1;
@@ -93,7 +97,7 @@ const harness = (core: Core, store?: ChannelStateStore, backlog?: () => { eventI
   const diagnostics: string[] = [];
   const relay = new BuzzChannelRelay({
     relayUrl: "wss://relay.example.test", projectId: "demo", secretKey: cto, rooms: [ROOM],
-    ceoRecord: () => readCeoRecord(core.db), ownerPubkeys: [],
+    ceoRecord: () => (ceoRead.down ? UNREADABLE : readCeoRecord(core.db)), ownerPubkeys: [],
     pendingInBand: () => [],
     ...(backlog ? { backlog } : {}),
     onNotification: async (n) => {
@@ -118,7 +122,7 @@ const harness = (core: Core, store?: ChannelStateStore, backlog?: () => { eventI
     await relay.settled();
   };
   const poll = async () => { scheduler.advance(IN_BAND_POLL_MS); await relay.settled(); };
-  return { relay, notifications, diagnostics, connect, hear, poll, scheduler };
+  return { relay, notifications, diagnostics, connect, hear, poll, scheduler, sent };
 };
 
 describe("a CEO event is delivered by the CEO's standing, from the one record", () => {
@@ -272,6 +276,22 @@ describe("a held event is kept until the session has it, and never delivered twi
     expect(two.notifications.map((n) => n.content)).toEqual(["from the backlog"]);
   });
 
+  it("saves that a held message from the queue was released, so a restart before any relay event does not release it again", async () => {
+    const core = makeCore();
+    bindCeo(core, ceoPub);
+    lose(core);
+    const m = memory();
+    const event = mention(ceoKey, "held from the queue, then released", 1_999_990);
+    const one = await run(core, m.store, () => [{ eventId: event.id, event }]);
+    bindCeo(core, ceoPub);
+    await one.poll();
+    expect(one.notifications.map((n) => n.content)).toEqual([event.content]);
+    one.relay.close();
+    const two = await run(core, m.store);
+    await two.poll();
+    expect(two.notifications).toEqual([]);
+  });
+
   it("keeps a held event when the first notification write fails, and delivers it on the next poll", async () => {
     const core = makeCore();
     bindCeo(core, ceoPub);
@@ -307,6 +327,26 @@ describe("a held event is kept until the session has it, and never delivered twi
     expect(two.notifications.map((n) => n.content)).toEqual(["both ways"]);
   });
 
+  it("does not let a later read of the queue bring back a held event it discarded, when A comes back in the same channel (A, B, A)", async () => {
+    const core = makeCore();
+    bindCeo(core, ceoPub);
+    lose(core);
+    const event = mention(ceoKey, "for A only");
+    const rows: { eventId: string; event: typeof event }[] = [];
+    const h = await run(core, undefined, () => rows);
+    await h.hear(event);
+    // The daemon admitted it too, and it stays queued: the channel never handed it over.
+    rows.push({ eventId: event.id, event });
+    bindCeo(core, getPublicKey(generateSecretKey()));
+    await h.poll();
+    expect(h.diagnostics.join("\n")).toContain("discarding held event");
+    revoke(core, "CEO rotated back");
+    bindCeo(core, ceoPub);
+    await h.poll();
+    await h.poll();
+    expect(h.notifications).toEqual([]);
+  });
+
   it("does not deliver A's held event when B was bound while the channel was stopped and A came back (A, B, A)", async () => {
     const core = makeCore();
     const first = bindCeo(core, ceoPub);
@@ -324,6 +364,57 @@ describe("a held event is kept until the session has it, and never delivered twi
     await two.poll();
     expect(two.notifications).toEqual([]);
     expect(two.diagnostics.join("\n")).toContain("discarding held event");
+  });
+
+  it("for a held event the relay delivered, reading the queue on every poll and reconnect changes neither the subscription nor what is delivered, A, B, A and a replay included", async () => {
+    const core = makeCore();
+    bindCeo(core, ceoPub);
+    lose(core);
+    const event = mention(ceoKey, "for A only");
+    const rows: { eventId: string; event: typeof event }[] = [];
+    const reads = await run(core, undefined, () => rows);
+    const never = await run(core, undefined);
+    const both = async (step: (h: typeof reads) => Promise<void>) => { await step(reads); await step(never); };
+    await both((h) => h.hear(event));
+    // The daemon queued it too, and it stays PENDING: the channel never handed it over.
+    rows.push({ eventId: event.id, event });
+    bindCeo(core, getPublicKey(generateSecretKey()));
+    await both((h) => h.poll());
+    revoke(core, "CEO rotated back");
+    bindCeo(core, ceoPub);
+    await both((h) => h.poll());
+    await both((h) => h.poll());
+    // A reconnect: the channel that reads the queue reads it again before it subscribes.
+    await both((h) => h.connect());
+    expect(reads.notifications).toEqual([]);
+    const subscriptions = (h: typeof reads) => h.sent.filter((f) => f[0] === "REQ");
+    expect(subscriptions(reads)).toEqual(subscriptions(never));
+    // Whatever the relay's replay of it then does, it does the same with or without the queue's reads.
+    await both((h) => h.hear(event));
+    expect(reads.notifications.map((n) => n.content)).toEqual(never.notifications.map((n) => n.content));
+  });
+
+  it("does not deliver from its first read of the queue a held event the poll discarded before the relay accepted the channel", async () => {
+    const core = makeCore();
+    const first = bindCeo(core, ceoPub);
+    lose(core);
+    expect(core.sessions.transition(first.sessionId, SessionLifecycle.STOPPED, "gone").allowed).toBe(true);
+    const m = memory();
+    const event = mention(ceoKey, "for A only");
+    const one = await run(core, m.store);
+    await one.hear(event);
+    one.relay.close();
+    const second = bindCeo(core, getPublicKey(generateSecretKey()));
+    revoke(core, "CEO rotated back");
+    expect(core.sessions.transition(second.sessionId, SessionLifecycle.STOPPED, "rotated").allowed).toBe(true);
+    bindCeo(core, ceoPub);
+    // The poll starts at the MCP initialize, which can come before the relay accepts the channel.
+    const two = harness(core, m.store, () => [{ eventId: event.id, event }]);
+    two.relay.startInBandNotices();
+    await two.relay.settled();
+    expect(two.diagnostics.join("\n")).toContain("discarding held event");
+    await two.connect();
+    expect(two.notifications).toEqual([]);
   });
 });
 
@@ -391,5 +482,103 @@ describe("the CEO record is read fresh for each decision", () => {
     db.prepare("INSERT INTO assignments VALUES ('as2', 'CEO', 2, 's2', 't', 'ACTIVE', NULL, 'actor:2')").run();
     expect(read()).toMatchObject({ identity: b, standing: "active" });
     db.close();
+  });
+});
+
+describe("a held event and a queued message are never lost to what the channel could not see at the time", () => {
+  /** The harness clock's first second. */
+  const START = 2_000_000;
+  const replyTo = (root: ReturnType<typeof mention>, content: string, at: number) =>
+    finalizeEvent({ kind: 9, created_at: at, tags: [["h", ROOM], ["e", root.id, "", "reply"]], content }, ceoKey);
+
+  it("keeps the thread root a held untagged reply is addressed by, so a poll that first delivers another queued message still releases the reply", async () => {
+    const core = makeCore();
+    bindCeo(core, ceoPub);
+    // Five seconds inside retention: any state written after that would otherwise drop it.
+    const root = mention(ceoKey, "root, near the end of its retention", START - ANSWERABLE_RETENTION_SECONDS + 5);
+    const reply = replyTo(root, "untagged reply in that thread", START - 1);
+    const rows = [{ eventId: root.id, event: root }];
+    const h = await run(core, undefined, () => rows);
+    expect(h.notifications.map((n) => n.content)).toEqual([root.content]);
+    lose(core);
+    await h.hear(reply);
+    expect(h.diagnostics.join("\n")).toContain(`holding event ${reply.id}`);
+    bindCeo(core, ceoPub);
+    const other = mention(ceoKey, "another queued message", START - 2);
+    rows.push({ eventId: other.id, event: other });
+    await h.poll();
+    expect(h.notifications.map((n) => n.content)).toEqual([root.content, other.content, reply.content]);
+  });
+
+  it("delivers exactly once a queued CEO message that names nobody, held while the runtime was lost, when the same CEO returns", async () => {
+    const core = makeCore();
+    bindCeo(core, ceoPub);
+    lose(core);
+    // The daemon addressed it to this CTO by queueing it; the relay's own rules would not.
+    const event = finalizeEvent({ kind: 9, created_at: START - 10, tags: [["h", ROOM]], content: "queued, names nobody" }, ceoKey);
+    const h = await run(core, undefined, () => [{ eventId: event.id, event }]);
+    expect(h.diagnostics.join("\n")).toContain(`holding queued event ${event.id}`);
+    bindCeo(core, ceoPub);
+    await h.poll();
+    await h.poll();
+    expect(h.notifications.map((n) => n.content)).toEqual([event.content]);
+  });
+
+  it("keeps that a held message came from the queue across a restart, and delivers it once there", async () => {
+    const core = makeCore();
+    bindCeo(core, ceoPub);
+    lose(core);
+    let saved: ChannelState | null = null;
+    const store: ChannelStateStore = { load: () => saved, save: (state) => void (saved = state) };
+    const event = finalizeEvent({ kind: 9, created_at: START - 10, tags: [["h", ROOM]], content: "queued, names nobody" }, ceoKey);
+    const one = await run(core, store, () => [{ eventId: event.id, event }]);
+    one.relay.close();
+    bindCeo(core, ceoPub);
+    const two = await run(core, store, () => [{ eventId: event.id, event }]);
+    await two.poll();
+    await two.poll();
+    expect(two.notifications.map((n) => n.content)).toEqual([event.content]);
+  });
+
+  it("leaves a queued CEO message undecided while the CEO record cannot be read, and delivers it once the record is back", async () => {
+    const core = makeCore();
+    bindCeo(core, ceoPub);
+    const outage = { down: false };
+    const rows: { eventId: string; event: ReturnType<typeof mention> }[] = [];
+    const h = harness(core, undefined, () => rows, { n: 0 }, outage);
+    await h.connect();
+    const event = mention(ceoKey, "queued while the record could not be read");
+    outage.down = true;
+    rows.push({ eventId: event.id, event });
+    await h.poll();
+    expect(h.notifications).toEqual([]);
+    outage.down = false;
+    await h.poll();
+    await h.poll();
+    expect(h.notifications.map((n) => n.content)).toEqual([event.content]);
+  });
+});
+
+describe("a discard is a decision that survives a restart", () => {
+  it("delivers a discarded event 0 times after A, B, A and a restart, from the queue or the relay's replay", async () => {
+    const core = makeCore();
+    bindCeo(core, ceoPub);
+    lose(core);
+    let saved: ChannelState | null = null;
+    const store: ChannelStateStore = { load: () => saved, save: (state) => void (saved = state) };
+    const event = mention(ceoKey, "for A only", 1_999_990);
+    const one = await run(core, store);
+    await one.hear(event);
+    bindCeo(core, getPublicKey(generateSecretKey()));
+    await one.poll();
+    expect(one.diagnostics.join("\n")).toContain(`discarding held event ${event.id}`);
+    revoke(core, "CEO rotated back");
+    bindCeo(core, ceoPub);
+    one.relay.close();
+    // The daemon still holds it PENDING, and the relay replays it to the restarted channel.
+    const two = await run(core, store, () => [{ eventId: event.id, event }]);
+    await two.hear(event);
+    await two.poll();
+    expect(two.notifications).toEqual([]);
   });
 });
