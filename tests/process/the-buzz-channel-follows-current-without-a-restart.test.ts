@@ -1,0 +1,278 @@
+import { execFileSync } from "node:child_process";
+import { chmodSync, cpSync, mkdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { afterAll, afterEach, describe, expect, it } from "vitest";
+import { finalizeEvent, generateSecretKey, getPublicKey } from "nostr-tools/pure";
+
+import { ManualClock } from "../../src/core/clock.ts";
+import { AuditLog } from "../../src/db/audit.ts";
+import { Db } from "../../src/db/database.ts";
+import { Role, SessionLifecycle, roleKeyFor } from "../../src/domain/types.ts";
+import { MessageKind } from "../../src/outbox/envelope.ts";
+import { Outbox } from "../../src/outbox/outbox.ts";
+import { BindingRegistry } from "../../src/session/binding-registry.ts";
+import { readCeoRecord } from "../../src/session/ceo-buzz-identity.ts";
+import { SessionRegistry } from "../../src/session/session-registry.ts";
+import { cleanupTempDirs, seedRun, tempDir } from "../helpers/fixtures.ts";
+import { startLocalWebSocketRelay, type LocalWebSocketRelay } from "../helpers/local-websocket-relay.ts";
+
+/**
+ * A CTO session's channel is started once, through `<runtime>/current`, and lives as long as the session: Claude Code never
+ * restarts a stdio server that exits. A deploy moves `current`; the session must then be served by the new generation's code
+ * on the same stdio, with nothing it was shown shown twice and nothing sent to it lost, and a generation that cannot serve
+ * must leave the one that does in place. Everything here is the test's own: keys, relay, daemon database and runtime links.
+ */
+
+afterAll(cleanupTempDirs);
+
+const SRC = fileURLToPath(new URL("../../src/", import.meta.url));
+const REPO = fileURLToPath(new URL("../../", import.meta.url));
+const SOURCE_NODE = ["--experimental-transform-types", "--disable-warning=ExperimentalWarning"];
+const ROOM = "11111111-1111-4111-8111-111111111111";
+const MARK = "[generation B]";
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const until = async (what: string, ok: () => boolean | Promise<boolean>, ms = 45_000): Promise<void> => {
+  const deadline = Date.now() + ms;
+  while (!(await ok())) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
+    await sleep(50);
+  }
+};
+
+/** A generation as a deploy installs one beside the others: its own copy of the code, altered when the test says so. */
+const generation = (root: string, name: string, alter?: (src: string) => void): string => {
+  const dir = join(root, name);
+  cpSync(SRC, join(dir, "src"), { recursive: true });
+  symlinkSync(join(REPO, "node_modules"), join(dir, "node_modules"));
+  cpSync(join(REPO, "package.json"), join(dir, "package.json"));
+  alter?.(join(dir, "src"));
+  return join(dir, "src");
+};
+
+const edit = (file: string, from: string, to: string): void => {
+  const text = readFileSync(file, "utf8");
+  if (!text.includes(from)) throw new Error(`${file} has no ${from}`);
+  writeFileSync(file, text.replace(from, to));
+};
+
+/** `current` moved the way a deploy moves it: a new link renamed over the old one. */
+const point = (current: string, target: string): void => {
+  const staged = `${current}.next`;
+  symlinkSync(target, staged);
+  renameSync(staged, current);
+};
+
+const cto = generateSecretKey();
+const ctoPub = getPublicKey(cto);
+const ceo = generateSecretKey();
+const ceoPub = getPublicKey(ceo);
+
+const relays: LocalWebSocketRelay[] = [];
+const clients: Client[] = [];
+const databases: Db[] = [];
+afterEach(async () => {
+  for (const client of clients.splice(0)) await client.close().catch(() => undefined);
+  for (const relay of relays.splice(0)) await relay.close();
+  for (const db of databases.splice(0)) db.close();
+});
+
+/** The daemon's state directory: a bound CEO with this Buzz identity, and one in-band instruction waiting for the CTO. */
+const daemonState = (state: string): { projectId: string; inBandMessageId: string } => {
+  const db = new Db(join(state, "state.sqlite"));
+  databases.push(db);
+  const clock = new ManualClock();
+  const audit = new AuditLog(db, clock);
+  const sessions = new SessionRegistry(db, clock, audit);
+  const outbox = new Outbox(db, clock, audit);
+  const bindings = new BindingRegistry(db, clock, audit, sessions, outbox);
+  const ceoSession = sessions.create({ provider: "scripted", model: "ceo" });
+  sessions.transition(ceoSession.sessionId, SessionLifecycle.READY, "test");
+  const bound = sessions.bindBuzzActor({ sessionId: ceoSession.sessionId, sessionSecret: ceoSession.sessionSecret!, buzzActorId: ceoPub }, { isAllowedActor: () => true });
+  if (!bound.allowed) throw new Error(bound.message);
+  expect(bindings.bind({ roleKey: roleKeyFor(Role.CEO), role: Role.CEO, sessionId: ceoSession.sessionId }).allowed).toBe(true);
+  expect(readCeoRecord(db)).toMatchObject({ identity: ceoPub, standing: "active" });
+  const run = seedRun({ db, clock, repoPath: state });
+  const queued = outbox.enqueue({
+    idempotencyKey: "resume-review-1",
+    roleKey: run.roleKey,
+    bindingGeneration: run.generation,
+    targetSessionId: run.sessionId,
+    runId: run.runId,
+    kind: MessageKind.RESUME_REVIEW,
+    payload: { runId: run.runId },
+  });
+  if (!queued.allowed) throw new Error(queued.message);
+  return { projectId: run.projectId, inBandMessageId: queued.value.messageId };
+};
+
+const world = async (generations: Record<string, (src: string) => void>) => {
+  const root = tempDir("acp-channel-swap-");
+  const state = join(root, "state");
+  mkdirSync(state, { recursive: true, mode: 0o700 });
+  chmodSync(state, 0o700);
+  const { projectId, inBandMessageId } = daemonState(state);
+  const keyFile = join(root, "cto.priv");
+  writeFileSync(keyFile, `${Buffer.from(cto).toString("hex")}\n`, { mode: 0o600 });
+  chmodSync(keyFile, 0o600);
+  const certKey = join(root, "relay.key");
+  const certPem = join(root, "relay.pem");
+  execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", certKey, "-out", certPem, "-days", "1", "-subj", "/CN=localhost",
+    "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1"], { stdio: "ignore", timeout: 30_000 });
+  const relay = await startLocalWebSocketRelay({ tls: { key: readFileSync(certKey), cert: readFileSync(certPem) } });
+  relays.push(relay);
+  const published: { readonly content: string }[] = [];
+  // A reply waits a while for the relay's verdict, as one does over a real network, so a deploy finds replies in flight.
+  relay.onEvent = async (event) => {
+    published.push(event);
+    await sleep(600);
+    return { ok: true, message: "" };
+  };
+  const gens: Record<string, string> = { A: SRC };
+  for (const [name, alter] of Object.entries(generations)) gens[name] = generation(root, `generation-${name}`, alter);
+  const current = join(root, "current");
+  point(current, gens["A"]!);
+
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [
+      ...SOURCE_NODE, join(current, "cli", "buzz-channel.ts"),
+      "--project-id", projectId, "--key-file", keyFile, "--room", ROOM, "--state-dir", state, "--relay-url", relay.url,
+    ],
+    env: { PATH: process.env["PATH"] ?? "", HOME: process.env["HOME"] ?? "", NODE_EXTRA_CA_CERTS: certPem },
+    stderr: "pipe",
+  });
+  let stderr = "";
+  transport.stderr?.on("data", (chunk: Buffer) => {
+    stderr += chunk.toString("utf8");
+  });
+  const client = new Client({ name: "claude-code-stand-in", version: "0" }, { capabilities: {} });
+  clients.push(client);
+  const shown: Record<string, string>[] = [];
+  client.fallbackNotificationHandler = async (notification) => {
+    if (notification.method === "notifications/claude/channel") shown.push((notification.params as { meta: Record<string, string> }).meta);
+  };
+  const clientErrors: string[] = [];
+  client.onerror = (error) => void clientErrors.push(error.message);
+  let closed = false;
+  client.onclose = () => {
+    closed = true;
+  };
+  await client.connect(transport);
+  const pid = transport.pid;
+
+  const say = (text: string) => {
+    const event = finalizeEvent({ kind: 9, created_at: Math.floor(Date.now() / 1000), tags: [["h", ROOM], ["p", ctoPub]], content: text }, ceo);
+    relay.publish(event);
+    return event.id;
+  };
+  const timesShown = (eventId: string) => shown.filter((meta) => meta["event_id"] === eventId).length;
+  const notices = () => shown.filter((meta) => meta["message_id"] === inBandMessageId).length;
+  const reply = async (eventId: string, text: string) => {
+    const result = await client.callTool({ name: "reply", arguments: { room: ROOM, event_id: eventId, kind: "report", text } });
+    return { isError: result.isError === true, text: (result.content as { text: string }[])[0]?.text ?? "" };
+  };
+  const timesPublished = (text: string) => published.filter((event) => event.content === text).length;
+  const replyTool = async () => (await client.listTools()).tools.find((tool) => tool.name === "reply")?.description ?? "";
+  return {
+    gens, current, client, transport, pid, shown, clientErrors, say, timesShown, notices, reply, timesPublished, replyTool,
+    stderr: () => stderr,
+    closed: () => closed,
+  };
+};
+
+describe("a channel whose runtime's current link moves", () => {
+  it("is served by the new generation on the same stdio session, and shows every message once and answers every reply once", async () => {
+    const w = await world({ B: (src) => edit(join(src, "buzz", "buzz-channel-mcp.ts"), "\"Post a reply in the project's Buzz room", `"${MARK} Post a reply in the project's Buzz room`) });
+    expect(await w.replyTool()).not.toContain(MARK);
+    await until("the in-band notice", () => w.notices() === 1);
+
+    const before = w.say("before the deploy");
+    await until("the mention sent before the deploy", () => w.timesShown(before) === 1);
+    expect(await w.reply(before, "answered before the deploy")).toEqual({ isError: false, text: expect.stringMatching(/^posted [0-9a-f]{64}$/u) });
+
+    // The deploy. While the channel changes over, the CEO keeps writing and the CTO keeps answering, on a clock of their own,
+    // so some of it lands while the front holds the session between the two workers.
+    point(w.current, w.gens["B"]!);
+    const around: string[] = [];
+    const answers: Promise<{ isError: boolean; text: string }>[] = [];
+    const traffic = setInterval(() => {
+      const i = around.length;
+      around.push(w.say(`around the deploy ${i}`));
+      answers.push(w.reply(before, `answered around the deploy ${i}`));
+    }, 150);
+    try {
+      await until("the worker of generation B", async () => (await w.replyTool()).includes(MARK));
+      await sleep(1_000);
+    } finally {
+      clearInterval(traffic);
+    }
+    await until("every mention sent around the deploy", () => around.every((id) => w.timesShown(id) >= 1));
+    const results = await Promise.all(answers);
+    const last = w.say("after the deploy");
+    await until("the mention sent after the deploy", () => w.timesShown(last) === 1);
+    expect(await w.reply(last, "answered after the deploy")).toEqual({ isError: false, text: expect.stringMatching(/^posted [0-9a-f]{64}$/u) });
+    // Anything shown twice would have arrived by now: the relay and the queue are read again on every connect.
+    await sleep(1_500);
+
+    expect([before, ...around, last].map(w.timesShown)).toEqual([before, ...around, last].map(() => 1));
+    expect(w.notices()).toBe(1);
+    expect(results.every((result) => !result.isError && /^posted /u.test(result.text))).toBe(true);
+    expect(results.map((_, i) => w.timesPublished(`answered around the deploy ${i}`))).toEqual(results.map(() => 1));
+    expect(w.timesPublished("answered before the deploy")).toBe(1);
+    expect(w.timesPublished("answered after the deploy")).toBe(1);
+    // One session: the process Claude Code started is the one still answering, it was never closed or re-initialized, and
+    // nothing arrived that the client did not ask for.
+    expect(w.transport.pid).toBe(w.pid);
+    expect(w.closed()).toBe(false);
+    expect(w.clientErrors).toEqual([]);
+    expect(await w.replyTool()).toContain(MARK);
+  }, 120_000);
+
+  it("stays on the generation it runs when the new one cannot start or cannot take over, and moves once a good one is current", async () => {
+    const w = await world({
+      // Fails as it loads: the entry throws before anything runs.
+      C: (src) => edit(join(src, "cli", "buzz-channel.ts"), "#!/usr/bin/env node\n", "#!/usr/bin/env node\nthrow new Error(\"generation C does not load\");\n"),
+      // Starts and answers initialize, then fails when it is asked to take the session over.
+      D: (src) => edit(join(src, "buzz", "buzz-channel.ts"), "  constructor(options: BuzzChannelOptions) {\n", "  constructor(options: BuzzChannelOptions) {\n    throw new Error(\"generation D cannot take over\");\n"),
+      B: (src) => edit(join(src, "buzz", "buzz-channel-mcp.ts"), "\"Post a reply in the project's Buzz room", `"${MARK} Post a reply in the project's Buzz room`),
+    });
+    await until("the in-band notice", () => w.notices() === 1);
+    const first = w.say("before any deploy");
+    await until("the first mention", () => w.timesShown(first) === 1);
+
+    const stillServing = async (label: string): Promise<string> => {
+      expect(await w.replyTool()).not.toContain(MARK);
+      const id = w.say(`while ${label} is current`);
+      await until(`the mention sent while ${label} is current`, () => w.timesShown(id) === 1);
+      expect(await w.reply(id, `answered while ${label} is current`)).toEqual({ isError: false, text: expect.stringMatching(/^posted /u) });
+      return id;
+    };
+
+    point(w.current, w.gens["C"]!);
+    await until("the front to give up on generation C", () => /stays on .*generation-C/u.test(w.stderr()));
+    const duringC = await stillServing("C");
+
+    point(w.current, w.gens["D"]!);
+    await until("the front to give up on generation D", () => /stays on .*generation-D/u.test(w.stderr()));
+    const duringD = await stillServing("D");
+
+    point(w.current, w.gens["B"]!);
+    await until("the worker of generation B", async () => (await w.replyTool()).includes(MARK));
+    const onB = w.say("once B is current");
+    await until("the mention sent once B is current", () => w.timesShown(onB) === 1);
+    expect(await w.reply(onB, "answered once B is current")).toEqual({ isError: false, text: expect.stringMatching(/^posted /u) });
+    await sleep(1_500);
+
+    expect([first, duringC, duringD, onB].map(w.timesShown)).toEqual([1, 1, 1, 1]);
+    expect(w.notices()).toBe(1);
+    expect(["C", "D"].map((label) => w.timesPublished(`answered while ${label} is current`))).toEqual([1, 1]);
+    expect(w.transport.pid).toBe(w.pid);
+    expect(w.closed()).toBe(false);
+    expect(w.clientErrors).toEqual([]);
+  }, 180_000);
+});

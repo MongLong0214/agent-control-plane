@@ -170,6 +170,22 @@ export interface ChannelStateStore {
   save(state: ChannelState): void;
 }
 
+/**
+ * What one worker hands the next when a deploy changes the session's channel over (`handover`): what it decided and the in-band
+ * rows it announced. Never saved, because a new session must be told again; carried, because this is the same session.
+ */
+export interface ChannelCarry {
+  readonly decided: readonly string[];
+  readonly announced: readonly string[];
+}
+
+/** A handover as another generation sent it: the lists of strings it has, `null` when it is not one. */
+export const channelCarryOf = (value: unknown): ChannelCarry | null => {
+  if (!isPlainObject(value)) return null;
+  const ids = (list: unknown): string[] => (Array.isArray(list) ? list.filter(isString) : []);
+  return { decided: ids(value["decided"]), announced: ids(value["announced"]) };
+};
+
 export interface ChannelScheduler {
   setTimeout(fn: () => void, ms: number): unknown;
   clearTimeout(handle: unknown): void;
@@ -270,6 +286,8 @@ export interface BuzzChannelOptions {
    * conversation, never as a plain notification: `history="pre-switch"` and a first line saying so. Unset otherwise.
    */
   readonly historyBefore?: number;
+  /** What the worker this one takes the session over from handed over (`handover`): decided, or announced, here as well. */
+  readonly carry?: ChannelCarry;
 }
 
 /** The first line of a message from before a fresh conversation's switch. */
@@ -439,7 +457,7 @@ export class BuzzChannelRelay {
   readonly #decided = new Set<string>();
   /** The held events the hold discarded, and when: saved and restored, so a restart does not bring one back from the queue or the relay. */
   readonly #discarded = new Map<string, number>();
-  /** In-band rows this process has announced: one notice each for the life of the process, however often the queue is asked or a row comes back. */
+  /** In-band rows announced to this session: one notice each for its life, however often the queue is asked or a row comes back. */
   readonly #announced = new Set<string>();
   #inBandPoll: unknown = null;
   /** The in-band notices' own order: they wait on the queue and the session, never on the relay's frames. */
@@ -483,6 +501,8 @@ export class BuzzChannelRelay {
       }
       for (const [id, at, author, room, root, delivered] of saved.events) this.#events.set(id, { at, author, room, root, exactRoot: false, delivered });
     }
+    for (const id of options.carry?.decided ?? []) this.#decided.add(id);
+    for (const id of options.carry?.announced ?? []) this.#announced.add(id);
   }
 
   status(): BuzzChannelStatus {
@@ -515,6 +535,16 @@ export class BuzzChannelRelay {
   /** Resolves once every frame already received, and every in-band notice already due, has been handled. */
   settled(): Promise<void> {
     return Promise.all([this.#chain, this.#inBandChain]).then(() => undefined);
+  }
+
+  /**
+   * Gives the session up to another worker: unsubscribes, lets what it was already handling finish (each step saves the state as
+   * it goes), and answers with what the next worker needs that is never saved. Nothing is delivered by this instance afterwards.
+   */
+  async handover(): Promise<ChannelCarry> {
+    this.close();
+    await this.settled();
+    return { decided: [...this.#decided], announced: [...this.#announced] };
   }
 
   /**
