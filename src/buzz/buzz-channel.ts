@@ -409,7 +409,7 @@ export class BuzzChannelRelay {
    */
   readonly #events = new Map<string, KnownEvent>();
   /** The CEO's events addressed to this CTO that arrived while its runtime was lost: kept, behind the cursor, until the binding returns. */
-  readonly #held = new Map<string, { readonly event: RelayEvent; readonly generation: number }>();
+  readonly #held = new Map<string, { readonly event: RelayEvent; readonly generation: number; readonly fromQueue?: true }>();
   /** Own replies whose `replied` receipt was written by this process: a replay of one is never reported again, whether or not it is still remembered. */
   readonly #reported = new Set<string>();
   /** The `since` of the subscription that is open now: it can still return anything written at or after it. */
@@ -469,7 +469,9 @@ export class BuzzChannelRelay {
         const entry = isPlainObject(raw) ? raw : null;
         const held = entry === null ? null : plainEventOf(entry["event"]);
         const generation = entry?.["generation"];
-        if (held !== null && typeof generation === "number" && validateEvent(held) && verifyEvent(held)) this.#held.set(held.id, { event: held, generation });
+        if (held !== null && typeof generation === "number" && validateEvent(held) && verifyEvent(held)) {
+          this.#held.set(held.id, { event: held, generation, ...(entry?.["fromQueue"] === true ? { fromQueue: true as const } : {}) });
+        }
       }
       for (const [id, at, author, room, root, delivered] of saved.events) this.#events.set(id, { at, author, room, root, exactRoot: false, delivered });
     }
@@ -1002,7 +1004,7 @@ export class BuzzChannelRelay {
         if (ceo.standing === "decision") {
           this.#o.onDiagnostic?.(`refused queued event ${event.id} from ${event.pubkey}: the CEO binding was revoked by a decision, not a runtime loss (ceo-revoked)`);
         } else {
-          this.#held.set(event.id, { event, generation: ceo.generation });
+          this.#held.set(event.id, { event, generation: ceo.generation, fromQueue: true });
           changed = true;
           this.#o.onDiagnostic?.(`holding queued event ${event.id} from the CEO: its runtime is lost; delivered once the same CEO identity is bound again (ceo-held)`);
         }
@@ -1043,7 +1045,7 @@ export class BuzzChannelRelay {
     if (ceo.standing === "runtime-lost") return;
     // Bound, but its session has not recorded a Buzz key yet: nobody is named, so nothing is released and nothing is lost.
     if (ceo.standing === "active" && ceo.keys.length === 0) return;
-    for (const { event, generation } of [...this.#held.values()]) {
+    for (const { event, generation, fromQueue } of [...this.#held.values()]) {
       if (this.#closed) return;
       const discard = (why: string): void => {
         this.#held.delete(event.id);
@@ -1057,7 +1059,13 @@ export class BuzzChannelRelay {
         discard("a different CEO identity was bound after it was held");
         continue;
       }
-      const verdict = this.#classify(event, ceo);
+      // The daemon addressed a queued message to this CTO by queueing it: only the CEO's identity, above, decides it here,
+      // never the relay's addressing, which it may not meet (a message that names nobody, in no thread this channel knows).
+      const room = tagValues(event, "h")[0] ?? "";
+      const verdict: ChannelVerdict = fromQueue !== true ? this.#classify(event, ceo)
+        : !this.#o.rooms.includes(room) ? { deliver: false, reason: "other-room" }
+        : this.#events.get(event.id)?.delivered === true ? { deliver: false, reason: "duplicate" }
+        : { deliver: true, role: "ceo", room, replyTo: replyToOf(event) };
       if (!verdict.deliver) {
         if (verdict.reason === "ceo-held") continue;
         discard(`it is no longer deliverable (${verdict.reason})`);
