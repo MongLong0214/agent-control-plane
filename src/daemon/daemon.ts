@@ -1500,9 +1500,10 @@ export class Daemon {
       // A notice written from here on is one no pre-journal daemon saw; one still PENDING now stays held.
       this.cp.outbox.startCeoNotificationAttemptJournal();
       this.installContinuityCoordinator();
-      await this.refreshCapacitySensors();
       await this.reapReviewerEgress();
-      let report = await this.reconcile();
+      // No capacity measurement here: it is taken once this start has returned (below), so a provider CLI
+      // that hangs delays no door. The startup doctor reports what is persisted, as a deferred sweep.
+      let report = await this.reconcile({ measureCapacity: false });
       this.writeHealth(report);
 
       if (report.doctorStatus === "BLOCKED" || report.doctorStatus === "ERROR") {
@@ -1589,6 +1590,12 @@ export class Daemon {
         kind: "DAEMON_STARTED",
         evidence: { pid: process.pid, startedAt, reconcile: report },
       });
+      // The measurement the start used to wait on, taken now with the same two steps: the provider refresh,
+      // then a system doctor whose sweep measures each role and writes health.json.
+      void this.runPeriodic("startup_capacity_measurement", async () => {
+        await this.refreshCapacitySensors();
+        await this.runSystemDoctorCheck();
+      });
       return allow(ReasonCode.OK, report);
     } catch (err) {
       const evidence = { error: safeErrorMessage(err) };
@@ -1666,7 +1673,7 @@ export class Daemon {
    *     with or without them -- so what this adds there is a report that names the same conditions
    *     as every other, and the stall findings it passes are still its own.
    */
-  private async runSystemDoctorCheck(): Promise<DoctorReport> {
+  private async runSystemDoctorCheck(options: { measureCapacity?: boolean } = {}): Promise<DoctorReport> {
     const startedAt = this.cp.clock.nowIso();
     let report: DoctorReport;
     // The `try` covers the evaluation and nothing else. It used to wrap the success path's
@@ -1679,7 +1686,7 @@ export class Daemon {
     // success. The generation mechanism was doing exactly what it should with a fact that was
     // not true. Persistence is not evaluation, and only the evaluation belongs in here.
     try {
-      report = await this.cp.doctor.run("system");
+      report = await this.cp.doctor.run("system", undefined, [], options);
     } catch (err) {
       const generation = ++this.#doctorCompletions;
       this.#lastDoctorAttempt = {
@@ -1876,7 +1883,7 @@ export class Daemon {
   }
 
   /** §34.5 — the documented restart sequence, in order. */
-  async reconcile(): Promise<ReconcileReport> {
+  async reconcile(options: { measureCapacity?: boolean } = {}): Promise<ReconcileReport> {
     const expiredClaims = this.cp.claims.expireOverdue();
     const expiredMessages = this.cp.outbox.expireOverdue();
     const reclaimedFinalizationAttempts = this.#finalizer.reclaimExpiredAttempts();
@@ -1923,7 +1930,7 @@ export class Daemon {
       `SELECT COUNT(*) AS n FROM assignments WHERE status = 'ACTIVE'`,
     );
 
-    const report = await this.runSystemDoctorCheck();
+    const report = await this.runSystemDoctorCheck(options);
 
     return {
       activeBindings: activeBindings?.n ?? 0,

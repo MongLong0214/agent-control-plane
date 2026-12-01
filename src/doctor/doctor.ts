@@ -545,6 +545,7 @@ export class Doctor {
     scope: DoctorScope = "system",
     target?: string,
     supplementalFindings: readonly Finding[] = [],
+    options: { measureCapacity?: boolean } = {},
   ): Promise<DoctorReport> {
     // The registered set first, then the caller's own. `supplementalFindings` stays a parameter for
     // findings that belong to *this* call and to no other — `Watchdog.tick` passes the
@@ -577,7 +578,7 @@ export class Doctor {
       // `--scope capacity` is where an operator looks when the
       // numbers are wrong, so the cause has to be reachable from there and not only from `system`.
       findings.push(...this.checkProviderExecutables());
-      findings.push(...(await this.checkCapacity()));
+      findings.push(...(await this.checkCapacity(options.measureCapacity !== false)));
     }
     if (scope === "system") {
       findings.push(...this.checkPacketReviewerScope());
@@ -1256,7 +1257,7 @@ export class Doctor {
     }
   }
 
-  private async checkCapacity(): Promise<Finding[]> {
+  private async checkCapacity(measure: boolean): Promise<Finding[]> {
     const findings: Finding[] = [];
     // Both refreshes under one deadline, because a budget has to cover the pass rather than one of
     // its halves. The coverage score below reads role capacity, which the provider refresh does not
@@ -1264,10 +1265,28 @@ export class Doctor {
     // provider-global row cannot carry role provenance (#917). Taking that measurement here is what
     // makes this method's own two halves agree — otherwise it refreshes one set of readings and
     // then scores a different one, and on a cold process that second set is empty.
-    const swept = await this.withinCapacityBudget(async () => ({
-      providers: await this.capacity.refresh(RefreshTrigger.DOCTOR_CAPACITY_REPORT),
-      roles: await this.continuity.refreshRoleScopedCapacity(),
-    }));
+    // A daemon's start does not measure (`measureCapacity: false`): it reports what is persisted and
+    // measures once its doors are open (`Daemon.start`). Claude's non-interactive /usage timed out at
+    // 20 s for each role at every start of 2026-12-01, and a client waited out both before any door opened.
+    const swept = measure
+      ? await this.withinCapacityBudget(async () => ({
+        providers: await this.capacity.refresh(RefreshTrigger.DOCTOR_CAPACITY_REPORT),
+        roles: await this.continuity.refreshRoleScopedCapacity(),
+      }))
+      : "DEFERRED" as const;
+    if (swept === "DEFERRED") {
+      findings.push({
+        code: "CAPACITY_SWEEP_DEFERRED",
+        severity: "WARN",
+        scope: "capacity",
+        blocking: false,
+        confidence: "HIGH",
+        observedEvidence: {},
+        recommendedAction:
+          "the daemon is starting and measures capacity once its doors are open; the readings below are " +
+          "whatever was already known rather than a fresh measurement",
+      });
+    }
     if (swept === "BUDGET_SPENT") {
       findings.push({
         code: "CAPACITY_SWEEP_NOT_REACHED",
@@ -1283,8 +1302,8 @@ export class Doctor {
     }
     // Whatever is already persisted, rather than nothing: an abandoned sweep is a reason to distrust
     // the freshness of these numbers, not a reason to report the providers as absent.
-    const readings = swept === "BUDGET_SPENT" ? this.capacity.all() : swept.providers;
-    const roleReadings = swept === "BUDGET_SPENT" ? [] : swept.roles;
+    const readings = typeof swept === "string" ? this.capacity.all() : swept.providers;
+    const roleReadings = typeof swept === "string" ? [] : swept.roles;
     // A role-scoped provider is absent from `readings` and its provider-global row is never
     // written again, so without this it has no representation in the report at all. Measured
     // 2026-09-16: this deployment's `CAPACITY_LOW` findings went from two to one when `claude`
