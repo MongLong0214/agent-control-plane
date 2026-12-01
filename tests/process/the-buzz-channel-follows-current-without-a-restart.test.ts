@@ -81,8 +81,8 @@ afterEach(async () => {
   for (const db of databases.splice(0)) db.close();
 });
 
-/** The daemon's state directory: a bound CEO with this Buzz identity, and one in-band instruction waiting for the CTO. */
-const daemonState = (state: string): { projectId: string; inBandMessageId: string } => {
+/** The daemon's state directory: a bound CEO with this Buzz identity, and one in-band instruction waiting for the CTO; `enqueue` adds another. */
+const daemonState = (state: string): { projectId: string; inBandMessageId: string; enqueue: (key: string) => string } => {
   const db = new Db(join(state, "state.sqlite"));
   databases.push(db);
   const clock = new ManualClock();
@@ -97,25 +97,39 @@ const daemonState = (state: string): { projectId: string; inBandMessageId: strin
   expect(bindings.bind({ roleKey: roleKeyFor(Role.CEO), role: Role.CEO, sessionId: ceoSession.sessionId }).allowed).toBe(true);
   expect(readCeoRecord(db)).toMatchObject({ identity: ceoPub, standing: "active" });
   const run = seedRun({ db, clock, repoPath: state });
-  const queued = outbox.enqueue({
-    idempotencyKey: "resume-review-1",
-    roleKey: run.roleKey,
-    bindingGeneration: run.generation,
-    targetSessionId: run.sessionId,
-    runId: run.runId,
-    kind: MessageKind.RESUME_REVIEW,
-    payload: { runId: run.runId },
-  });
-  if (!queued.allowed) throw new Error(queued.message);
-  return { projectId: run.projectId, inBandMessageId: queued.value.messageId };
+  const enqueue = (key: string): string => {
+    const queued = outbox.enqueue({
+      idempotencyKey: key,
+      roleKey: run.roleKey,
+      bindingGeneration: run.generation,
+      targetSessionId: run.sessionId,
+      runId: run.runId,
+      kind: MessageKind.RESUME_REVIEW,
+      payload: { runId: run.runId },
+    });
+    if (!queued.allowed) throw new Error(queued.message);
+    return queued.value.messageId;
+  };
+  return { projectId: run.projectId, inBandMessageId: enqueue("resume-review-1"), enqueue };
 };
+
+/** The processes `pid` started: the front's workers. */
+const childrenOf = (pid: number): number[] =>
+  execFileSync("ps", ["-A", "-o", "pid=,ppid="], { encoding: "utf8", timeout: 10_000 })
+    .split("\n")
+    .map((line) => line.trim().split(/\s+/u).map(Number))
+    .filter((row) => row.length === 2 && row[1] === pid)
+    .map((row) => row[0]!);
+
+/** The id the front gives the initialize it sends a new worker itself; a client may use any id, this one included. */
+const FRONT_INITIALIZE_ID = "acp-buzz-channel-front:initialize";
 
 const world = async (generations: Record<string, (src: string) => void>) => {
   const root = tempDir("acp-channel-swap-");
   const state = join(root, "state");
   mkdirSync(state, { recursive: true, mode: 0o700 });
   chmodSync(state, 0o700);
-  const { projectId, inBandMessageId } = daemonState(state);
+  const { projectId, inBandMessageId, enqueue } = daemonState(state);
   const keyFile = join(root, "cto.priv");
   writeFileSync(keyFile, `${Buffer.from(cto).toString("hex")}\n`, { mode: 0o600 });
   chmodSync(keyFile, 0o600);
@@ -132,6 +146,7 @@ const world = async (generations: Record<string, (src: string) => void>) => {
     await sleep(600);
     return { ok: true, message: "" };
   };
+  // Generation A is this checkout's own code unless the test alters it too.
   const gens: Record<string, string> = { A: SRC };
   for (const [name, alter] of Object.entries(generations)) gens[name] = generation(root, `generation-${name}`, alter);
   const current = join(root, "current");
@@ -164,6 +179,14 @@ const world = async (generations: Record<string, (src: string) => void>) => {
   };
   await client.connect(transport);
   const pid = transport.pid;
+  // The SDK client numbers its own requests; a string id is one this test sent itself, and its answer is kept here.
+  const raw: { id?: unknown; result?: unknown; error?: unknown }[] = [];
+  const toClient = transport.onmessage;
+  transport.onmessage = (message) => {
+    if ("id" in message && typeof message.id === "string") raw.push(message);
+    else toClient?.(message);
+  };
+  const sendRaw = (id: string, method: string) => transport.send({ jsonrpc: "2.0", id, method });
 
   const say = (text: string) => {
     const event = finalizeEvent({ kind: 9, created_at: Math.floor(Date.now() / 1000), tags: [["h", ROOM], ["p", ctoPub]], content: text }, ceo);
@@ -171,7 +194,7 @@ const world = async (generations: Record<string, (src: string) => void>) => {
     return event.id;
   };
   const timesShown = (eventId: string) => shown.filter((meta) => meta["event_id"] === eventId).length;
-  const notices = () => shown.filter((meta) => meta["message_id"] === inBandMessageId).length;
+  const notices = (messageId = inBandMessageId) => shown.filter((meta) => meta["message_id"] === messageId).length;
   const reply = async (eventId: string, text: string) => {
     const result = await client.callTool({ name: "reply", arguments: { room: ROOM, event_id: eventId, kind: "report", text } });
     return { isError: result.isError === true, text: (result.content as { text: string }[])[0]?.text ?? "" };
@@ -179,7 +202,8 @@ const world = async (generations: Record<string, (src: string) => void>) => {
   const timesPublished = (text: string) => published.filter((event) => event.content === text).length;
   const replyTool = async () => (await client.listTools()).tools.find((tool) => tool.name === "reply")?.description ?? "";
   return {
-    gens, current, client, transport, pid, shown, clientErrors, say, timesShown, notices, reply, timesPublished, replyTool,
+    gens, current, client, transport, pid, shown, clientErrors, say, timesShown, notices, reply, timesPublished, replyTool, enqueue, raw, sendRaw,
+    workers: () => childrenOf(pid!),
     stderr: () => stderr,
     closed: () => closed,
   };
@@ -274,5 +298,81 @@ describe("a channel whose runtime's current link moves", () => {
     expect(w.transport.pid).toBe(w.pid);
     expect(w.closed()).toBe(false);
     expect(w.clientErrors).toEqual([]);
+  }, 180_000);
+
+  const markB = (src: string): void =>
+    edit(join(src, "buzz", "buzz-channel-mcp.ts"), "\"Post a reply in the project's Buzz room", `"${MARK} Post a reply in the project's Buzz room`);
+
+  it("shows an announced notice once when the serving worker stalls in its release and the new one takes over with no handover from it", async () => {
+    const w = await world({ B: markB });
+    await until("the in-band notice", () => w.notices() === 1);
+    expect(w.workers()).toHaveLength(1);
+    const [serving] = w.workers();
+    // Stopped, it never answers the release: the front gives up on it after its wait and the new worker takes over without its carry.
+    // Nothing is asked of the session meanwhile: a request would wait on the stopped worker, not on what is measured here.
+    process.kill(serving!, "SIGSTOP");
+    try {
+      point(w.current, w.gens["B"]!);
+      await until("the front to run generation B", () => /runs .*generation-B/u.test(w.stderr()), 120_000);
+      expect(await w.replyTool()).toContain(MARK);
+    } finally {
+      try {
+        process.kill(serving!, "SIGKILL");
+      } catch {
+        /* the front already ended it */
+      }
+    }
+    const after = w.say("after the stalled release");
+    await until("the mention sent after the stalled release", () => w.timesShown(after) === 1);
+    await sleep(1_500);
+    expect(w.notices()).toBe(1);
+    expect(w.timesShown(after)).toBe(1);
+  }, 180_000);
+
+  it("shows a notice once when the new worker announces it and dies before it takes over, and the old one serves again", async () => {
+    const w = await world({
+      // The serving generation asks its queue once, when it starts serving, so only the new worker sees a row added after that.
+      A: (src) => edit(join(src, "buzz", "buzz-channel.ts"), "export const IN_BAND_POLL_MS = 15_000;", "export const IN_BAND_POLL_MS = 3_600_000;"),
+      // Starts, serves, announces what is waiting, and exits before it ever says it took the session over.
+      E: (src) => {
+        edit(join(src, "cli", "buzz-channel.ts"), "      accepted();\n", "      void accepted;\n");
+        edit(join(src, "buzz", "buzz-channel.ts"), "      this.#announced.add(row.messageId);\n", "      this.#announced.add(row.messageId);\n      setTimeout(() => process.exit(5), 200);\n");
+      },
+    });
+    await until("the in-band notice", () => w.notices() === 1);
+    const first = w.say("before the deploy");
+    await until("the mention sent before the deploy", () => w.timesShown(first) === 1);
+
+    const late = w.enqueue("resume-review-late");
+    point(w.current, w.gens["E"]!);
+    await until("the front to give up on generation E", () => /stays on .*generation-E/u.test(w.stderr()), 60_000);
+    await until("the notice for the row added during the handover", () => w.notices(late) >= 1);
+    const after = w.say("after the failed handover");
+    await until("the mention sent after the failed handover", () => w.timesShown(after) === 1);
+    expect(await w.reply(after, "answered after the failed handover")).toEqual({ isError: false, text: expect.stringMatching(/^posted /u) });
+    await sleep(1_500);
+    expect(w.notices(late)).toBe(1);
+    expect([first, after].map(w.timesShown)).toEqual([1, 1]);
+  }, 180_000);
+
+  it("answers a client request whose id is the one the front gives its own initialize", async () => {
+    const w = await world({});
+    await w.sendRaw(FRONT_INITIALIZE_ID, "tools/list");
+    await until("the answer to that request", () => w.raw.some((m) => m.id === FRONT_INITIALIZE_ID), 15_000);
+    expect(w.raw.find((m) => m.id === FRONT_INITIALIZE_ID)).toMatchObject({ result: { tools: [expect.objectContaining({ name: "reply" })] } });
+  }, 120_000);
+
+  it("writes every answer it owes before it exits, when the serving worker dies with thousands of requests outstanding", async () => {
+    const w = await world({});
+    const [serving] = w.workers();
+    // Stopped, it answers nothing, so every request is still outstanding when it dies.
+    process.kill(serving!, "SIGSTOP");
+    const ids = Array.from({ length: 5_000 }, (_, i) => `outstanding-${i}`);
+    await Promise.all(ids.map((id) => w.sendRaw(id, "tools/list")));
+    await sleep(3_000);
+    process.kill(serving!, "SIGKILL");
+    await until("the front to exit with its serving worker", () => w.closed(), 60_000);
+    const answered = new Set(w.raw.filter((m) => m.error !== undefined).map((m) => m.id));
+    expect(answered.size).toBe(ids.length);
   }, 180_000);
 });

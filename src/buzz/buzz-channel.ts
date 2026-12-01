@@ -179,11 +179,16 @@ export interface ChannelCarry {
   readonly announced: readonly string[];
 }
 
-/** A handover as another generation sent it: the lists of strings it has, `null` when it is not one. */
+/**
+ * A handover as another generation sent it: the lists of strings it has, `null` when it is not one. `shown` is the front's own
+ * record of every event and notice id the client was handed, whatever became of the worker that sent it: each is decided and
+ * announced. The two kinds of id never collide (a 64-hex event id, a `msg_` row id), so one list serves both sets.
+ */
 export const channelCarryOf = (value: unknown): ChannelCarry | null => {
   if (!isPlainObject(value)) return null;
   const ids = (list: unknown): string[] => (Array.isArray(list) ? list.filter(isString) : []);
-  return { decided: ids(value["decided"]), announced: ids(value["announced"]) };
+  const shown = ids(value["shown"]);
+  return { decided: [...ids(value["decided"]), ...shown], announced: [...ids(value["announced"]), ...shown] };
 };
 
 export interface ChannelScheduler {

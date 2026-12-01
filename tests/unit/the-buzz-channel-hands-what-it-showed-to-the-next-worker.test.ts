@@ -112,9 +112,18 @@ describe("a channel handing its session to the next worker", () => {
     fresh.relay.close();
   });
 
+  it("shows none of it again when all it is given is what the front saw handed to the client, as after a worker died", async () => {
+    // The worker that showed these never handed anything over (it stalled, or crashed taking over): only the front's record is left.
+    const next = worker({ store: memoryStore(), backlog, pendingInBand, carry: channelCarryOf({ shown: [queued.id, "msg_in_band_1"] }) ?? undefined });
+    await next.serve();
+    expect(next.shown).toEqual([]);
+    next.relay.close();
+  });
+
   it("reads a handover from another generation by what it can use, and nothing from what is not one", () => {
     expect(channelCarryOf({ decided: ["a", 7], announced: ["b"], later: true })).toEqual({ decided: ["a"], announced: ["b"] });
     expect(channelCarryOf({ decided: ["a"] })).toEqual({ decided: ["a"], announced: [] });
+    expect(channelCarryOf({ decided: ["a"], shown: ["e", "msg_1"] })).toEqual({ decided: ["a", "e", "msg_1"], announced: ["e", "msg_1"] });
     expect(channelCarryOf(null)).toBeNull();
     expect(channelCarryOf("decided")).toBeNull();
   });

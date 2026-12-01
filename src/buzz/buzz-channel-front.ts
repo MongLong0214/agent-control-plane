@@ -17,8 +17,9 @@ import type { Readable } from "node:stream";
  *   2. the client's messages are held, and the serving worker answers the requests it already has;
  *   3. it is told to release: it unsubscribes, finishes what it was handling (its state is saved as it goes) and answers with
  *      what it never saves (`ChannelCarry`);
- *   4. the new worker is told to activate with that: it loads the saved state and subscribes. If it does not, it is stopped and
- *      the released worker is activated again from the same state and carry;
+ *   4. the new worker is told to activate with that, and with the id of every message and notice the front has handed the
+ *      client (`shown`), which no worker's death can take away: it loads the saved state and subscribes. If it does not, it is
+ *      stopped and the released worker is activated again from the same state, carry and `shown`;
  *   5. the held messages go to whichever worker serves now, and the other is stopped.
  *
  * So at most one worker is subscribed to the relay, and every request is answered by exactly one. Everything else passes
@@ -38,7 +39,7 @@ export const HANDOVER_STEP_MS = 30_000;
 /** How long a stopped worker has to exit on its own before it is killed. */
 const STOP_GRACE_MS = 10_000;
 
-/** The id of the initialize the front sends a new worker itself; its answer is the front's and never reaches the client. */
+/** The id of the initialize the front sends a new worker itself; that worker's answer to it is the front's and never reaches the client. */
 const FRONT_INITIALIZE_ID = "acp-buzz-channel-front:initialize";
 
 /** What the front tells a worker over its IPC channel; MCP itself travels over the worker's stdin and stdout. */
@@ -53,6 +54,8 @@ interface Worker {
   /** The client's requests it has and has not answered: the id as JSON -> the id as the client sent it. */
   readonly inflight: Map<string, unknown>;
   readonly events: EventEmitter;
+  /** Whether the front's own initialize is still unanswered: only then is an answer with its id the front's. */
+  initializing: boolean;
   gone: boolean;
 }
 
@@ -102,6 +105,11 @@ export const runBuzzChannelFront = (argv: readonly string[]): Promise<number> =>
     };
 
     const workers = new Set<Worker>();
+    /**
+     * Every message and notice handed to the client, by its `event_id` or `message_id`: whichever worker serves next is told, so
+     * none is shown twice however the worker that showed it ended (a release that never came, a crash while taking over).
+     */
+    const shown = new Set<string>();
     let serving!: Worker;
     let initParams: unknown;
     let initialized = false;
@@ -122,12 +130,19 @@ export const runBuzzChannelFront = (argv: readonly string[]): Promise<number> =>
     const fromWorker = (w: Worker, line: string): void => {
       const m = peek(line);
       if (m !== null && m.method === undefined && m.id !== undefined) {
-        if (m.id === FRONT_INITIALIZE_ID) {
+        if (w.initializing && m.id === FRONT_INITIALIZE_ID) {
+          w.initializing = false;
           w.events.emit("initialize", m.error === undefined);
           return;
         }
         w.inflight.delete(JSON.stringify(m.id));
         if (w.inflight.size === 0) w.events.emit("idle");
+      } else if (typeof m?.method === "string" && m.id === undefined) {
+        const meta = (m.params as { meta?: Record<string, unknown> } | undefined)?.meta;
+        for (const key of ["event_id", "message_id"]) {
+          const id = meta?.[key];
+          if (typeof id === "string" && id !== "") shown.add(id);
+        }
       }
       toClient(line);
     };
@@ -137,7 +152,7 @@ export const runBuzzChannelFront = (argv: readonly string[]): Promise<number> =>
         stdio: ["pipe", "pipe", "inherit", "ipc"],
         env: { ...process.env, [CHANNEL_WORKER_ENV]: "1" },
       });
-      const w: Worker = { entry, child, inflight: new Map(), events: new EventEmitter(), gone: false };
+      const w: Worker = { entry, child, inflight: new Map(), events: new EventEmitter(), initializing: false, gone: false };
       workers.add(w);
       child.stdin?.on("error", () => undefined);
       eachLine(child.stdout!, (line) => fromWorker(w, line));
@@ -188,6 +203,9 @@ export const runBuzzChannelFront = (argv: readonly string[]): Promise<number> =>
         w.events.on("gone", onGone);
       });
 
+    /** What a worker taking the session over is given: what the last one handed over, if it did, and everything already shown. */
+    const carryFrom = (handed: unknown): unknown => ({ ...(typeof handed === "object" && handed !== null ? handed : {}), shown: [...shown] });
+
     const tell = (w: Worker, message: FrontToWorker): void => {
       try {
         w.child.send(message);
@@ -229,6 +247,7 @@ export const runBuzzChannelFront = (argv: readonly string[]): Promise<number> =>
       handingOver = true;
       const old = serving;
       const fresh = start(entry);
+      fresh.initializing = true;
       fresh.child.stdin?.write(`${JSON.stringify({ jsonrpc: "2.0", id: FRONT_INITIALIZE_ID, method: "initialize", params: initParams })}\n`);
       if ((await next(fresh, "initialize")) !== true) {
         await kill(fresh);
@@ -237,12 +256,14 @@ export const runBuzzChannelFront = (argv: readonly string[]): Promise<number> =>
       } else {
         fresh.child.stdin?.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
         held ??= [];
+        // One wait for both, so a worker that is stuck holds the client's messages for one step's time, not two.
+        const releasedBy = Date.now() + HANDOVER_STEP_MS;
         if (old.inflight.size > 0) await next(old, "idle");
         tell(old, { type: "release" });
-        const released = (await next(old, "released")) as { carry?: unknown } | undefined;
+        const released = (await next(old, "released", Math.max(0, releasedBy - Date.now()))) as { carry?: unknown } | undefined;
         // One that will not release is ended before another subscribes; its state is as it last saved it.
         if (released === undefined) await kill(old);
-        const carry = released?.carry ?? null;
+        const carry = carryFrom(released?.carry);
         tell(fresh, { type: "activate", carry });
         if ((await next(fresh, "activated")) !== undefined) {
           serving = fresh;
@@ -251,7 +272,7 @@ export const runBuzzChannelFront = (argv: readonly string[]): Promise<number> =>
         } else {
           await kill(fresh);
           refused = entry;
-          tell(old, { type: "activate", carry });
+          tell(old, { type: "activate", carry: carryFrom(carry) });
           if ((await next(old, "activated")) === undefined) {
             log(`neither ${old.entry} nor ${entry} would serve`);
             end(1);

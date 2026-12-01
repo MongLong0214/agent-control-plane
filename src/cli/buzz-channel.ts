@@ -244,8 +244,23 @@ const isMainModule = (): boolean => {
   }
 };
 
+/**
+ * Exits once everything written to stdout has been handed to the pipe. `process.exit` drops what a pipe has not taken yet, and
+ * a front whose worker died owes the client an answer for every request that worker held. A reader that is gone, or stops
+ * reading for `EXIT_DRAIN_MS`, does not keep the process.
+ */
+const EXIT_DRAIN_MS = 10_000;
+const exitOnceWritten = (code: number): void => {
+  const deadline = Date.now() + EXIT_DRAIN_MS;
+  const check = (): void => {
+    if (process.stdout.writableLength === 0 || process.stdout.destroyed || Date.now() > deadline) process.exit(code);
+    else setTimeout(check, 10);
+  };
+  check();
+};
+
 if (isMainModule()) {
   // The process Claude Code starts is the front; the front starts this same entry, marked, as the worker that runs the channel.
   const run = process.env[CHANNEL_WORKER_ENV] === "1" ? runBuzzChannel : runBuzzChannelFront;
-  run(process.argv.slice(2)).then((code) => process.exit(code), () => process.exit(1));
+  run(process.argv.slice(2)).then(exitOnceWritten, () => exitOnceWritten(1));
 }
