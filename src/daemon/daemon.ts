@@ -68,7 +68,15 @@ import { OWNERLESS_STALL_OWED, type ReleasedPipelineAttempt } from "../doctor/wa
 import { StopFailure } from "./graceful-stop.ts";
 import { type CrashLoopFile, backoffSecondsFor, clearCrashLoopFile, countStartupFailure, readCrashLoopFile } from "./crash-loop.ts";
 import { reapOrphanedReviewerEgress } from "../runtime/reviewer-egress.ts";
-import { describeStartStall, type StartStall } from "./start-stall.ts";
+import {
+  TRANSIENT_START_FINDING_CODES, TRANSIENT_START_FINDING_PREFIXES, classifyStartFinding, describeServingStall,
+  describeStartStall, type StartStall,
+} from "./start-stall.ts";
+import type { Db } from "../db/database.ts";
+import { fullIntegrityCheck } from "../db/full-integrity-check.ts";
+import { type BackgroundWorkToken, runAsBackgroundWork } from "../core/background-work.ts";
+import { EVERY_REPOSITORY_REACHED, FAILURE_CLEARED_REPORT, PROBING_DOCTOR_REPORT } from "../doctor/probing-reports.ts";
+import { workHoldEvidence, workHoldReason } from "../core/work-readiness.ts";
 import { routeUnreleasedWorkerOrphans } from "../run/worker-orphan-routing.ts";
 import {
   ArtifactKind,
@@ -290,6 +298,11 @@ export interface DaemonOptions {
   buzz?: BuzzAdapter;
   /** Consecutive start failures before the supervisor should back off harder. */
   crashLoopThreshold?: number;
+  /**
+   * How long a stop waits for the work its start set off in the background (`stop`) before it goes on without it;
+   * `STOP_SETTLE_MS` when absent.
+   */
+  stopSettleMs?: number;
   /** How long the whole capacity refresh may hold startup before it is abandoned. */
   capacityRefreshBudgetMs?: number;
   /**
@@ -350,6 +363,131 @@ export interface ReconcileReport {
   /** Present when this start went through a bootstrap park, so the printed report says so. */
   bootstrapParked?: boolean;
 }
+
+/** What a serving daemon's failed full integrity_check is told as (`DATABASE_INTEGRITY_FAILED`, start-stall.ts). */
+const DATABASE_INTEGRITY_FINDING: BlockingFinding = { code: "DATABASE_INTEGRITY_FAILED", severity: "CRITICAL", scope: "database" };
+
+/**
+ * A serving start: its report, for the stalls its later checks record and tell; the token its background work runs
+ * under, which a stop cancels so nothing it set off writes after; and the abort of its full integrity check's worker.
+ */
+interface ServingStart {
+  report: ReconcileReport;
+  background: BackgroundWorkToken;
+  integrity: AbortController;
+}
+
+/** How long a stop waits for its start's background work before it goes on without it (`Daemon.stop`). */
+const STOP_SETTLE_MS = 10_000;
+
+/** Which of `work` (by name) has not settled within `ms`; none once all have. */
+const settleWithin = async (ms: number, work: ReadonlyArray<readonly [string, Promise<unknown>]>): Promise<string[]> => {
+  const pending = new Set(work.map(([name]) => name));
+  let timer: NodeJS.Timeout | undefined;
+  const deadline = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, ms);
+    timer.unref?.();
+  });
+  const settled = Promise.all(work.map(async ([name, promise]) => {
+    await promise.catch(() => undefined);
+    pending.delete(name);
+  }));
+  try {
+    await Promise.race([settled, deadline]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+  return [...pending];
+};
+
+/** The work a start resumes once its deferred checks release it (`Daemon.startupChecksSettled`). */
+export interface StartupWork {
+  resumedRuns: string[];
+  resumedFinalizations: string[];
+}
+
+/**
+ * What `WorkReadiness` holds after a system doctor that probed the repositories: each repository it found a blocking
+ * finding on, with those findings' codes, and each its sweep did not reach (REPOSITORY_PROBE_NOT_REACHED, which is not
+ * blocking but is no pass either). A repository finding is scoped `repository:<identity>`.
+ */
+const repositoryHoldsOf = (findings: readonly Finding[]): { failed: Map<string, string[]>; unprobed: string[] } => {
+  const failed = new Map<string, string[]>();
+  const unprobed: string[] = [];
+  for (const finding of findings) {
+    if (!finding.scope.startsWith("repository:")) continue;
+    const identity = finding.scope.slice("repository:".length);
+    if (finding.code === "REPOSITORY_PROBE_NOT_REACHED") unprobed.push(identity);
+    else if (finding.blocking) failed.set(identity, [...(failed.get(identity) ?? []), finding.code]);
+  }
+  return { failed, unprobed };
+};
+
+/**
+ * The episode of one failure a serving daemon tells (`describeServingStall`): the failure itself and when it began, read
+ * from records that outlast a start, so it is told once however often the daemon restarts while it lasts, and again if
+ * it clears and comes back. A doctor finding began after the last probing doctor that reached it and did not find it
+ * blocking (`FAILURE_CLEARED_REPORT`: a repository the sweep did not reach never counts), 0 when none did;
+ * DATABASE_INTEGRITY_FAILED, which no doctor finds, after the last full integrity check that passed.
+ */
+const servingEpisodeOf = (db: Db, finding: { code: string; scope: string }): string => {
+  const since = finding.code === "DATABASE_INTEGRITY_FAILED"
+    ? db.get<{ id: number | null }>(
+      `SELECT MAX(event_id) AS id FROM audit_events WHERE kind = 'DATABASE_INTEGRITY_VERIFIED'`,
+    )?.id ?? 0
+    : db.get<{ id: number | null }>(
+      `SELECT MAX(event_id) AS id FROM audit_events WHERE ${FAILURE_CLEARED_REPORT}`,
+      [finding.code, finding.scope, finding.scope],
+    )?.id ?? 0;
+  return `${finding.code}|${finding.scope}|${since}`;
+};
+
+/**
+ * The episode of a serving daemon's TRANSIENT crash loop: when the last probing doctor that reached every repository and
+ * did not find a TRANSIENT-only blocking set ran (0 when none did), so one that lasts across restarts is told once.
+ */
+const transientEpisodeOf = (db: Db): string => {
+  const transientCode = [
+    `json_extract(f.value, '$.code') IN (${TRANSIENT_START_FINDING_CODES.map(() => "?").join(", ")})`,
+    ...TRANSIENT_START_FINDING_PREFIXES.map(() => `json_extract(f.value, '$.code') LIKE ?`),
+  ].join(" OR ");
+  const since = db.get<{ id: number | null }>(
+    `SELECT MAX(event_id) AS id FROM audit_events WHERE ${PROBING_DOCTOR_REPORT} AND ${EVERY_REPOSITORY_REACHED}
+        AND NOT (EXISTS (SELECT 1 FROM json_each(evidence_json, '$.findings') AS f WHERE json_extract(f.value, '$.blocking') = 1)
+                 AND NOT EXISTS (SELECT 1 FROM json_each(evidence_json, '$.findings') AS f
+                                  WHERE json_extract(f.value, '$.blocking') = 1 AND NOT (${transientCode})))`,
+    [...TRANSIENT_START_FINDING_CODES, ...TRANSIENT_START_FINDING_PREFIXES.map((prefix) => `${prefix}%`)],
+  )?.id ?? 0;
+  return `TRANSIENT|${since}`;
+};
+
+/**
+ * How many of the latest system doctors that probed the repositories, newest first and back to the first that did
+ * not, found a blocking set that was TRANSIENT only: read from their DOCTOR_REPORT records, so a restart does not reset
+ * it. A start's own doctor, which probes no repository (HOST_PROBES_DEFERRED), is passed over. Counted up to `limit`.
+ */
+const transientStreakOf = (db: Db, limit: number): number => {
+  let streak = 0;
+  const reports = db.all<{ evidence_json: string }>(
+    `SELECT evidence_json FROM audit_events
+      WHERE kind = 'DOCTOR_REPORT' AND json_valid(evidence_json) AND json_extract(evidence_json, '$.scope') = 'system'
+      ORDER BY event_id DESC LIMIT ?`,
+    [limit * 2 + 2],
+  );
+  for (const { evidence_json } of reports) {
+    const findings = (JSON.parse(evidence_json) as { findings?: unknown }).findings;
+    if (!Array.isArray(findings)) break;
+    const typed = findings as Array<{ code?: unknown; blocking?: unknown }>;
+    if (typed.some((finding) => finding.code === "HOST_PROBES_DEFERRED")) continue;
+    const blocking = typed.filter((finding) => finding.blocking === true).map((finding) => String(finding.code));
+    const transientOnly = blocking.length > 0 &&
+      blocking.every((code) => classifyStartFinding({ code, severity: "ERROR", scope: "" }).cause === "TRANSIENT");
+    if (!transientOnly) break;
+    streak += 1;
+    if (streak >= limit) break;
+  }
+  return streak;
+};
 
 /** Methods exposed by the authenticated local operator socket. */
 export const OPERATOR_METHOD = {
@@ -688,6 +826,20 @@ export class Daemon {
   #bootstrapBlocking: BlockingFinding[] = [];
   /** #1189 D1 — what this start is stalled on, in `health.json` until a start succeeds. */
   #startStall: StartStall | null = null;
+  /** The checks a start defers until it has returned, and the work they resumed; settled, never rejected. */
+  #startupChecks: Promise<void> = Promise.resolve();
+  /** What the start's own resumption, run once its deferred checks released the work, dispatched and finalized. */
+  #startupWork: StartupWork = { resumedRuns: [], resumedFinalizations: [] };
+  /** The stall and resumption passes probing doctors scheduled (`afterProbingDoctor`), in order; never rejected. */
+  #heldWork: Promise<void> = Promise.resolve();
+  /** The full integrity_check a start that opened its database with quick_check runs once its doors are open. */
+  #integrityChecked: Promise<void> = Promise.resolve();
+  /** The serving start's report and notice route, for the stalls its later checks record and tell. */
+  #serving: ServingStart | null = null;
+  /** When the work a start held was first all released: its deferred checks and the database's full check passed. */
+  #workReadyAt: string | null = null;
+  /** The full integrity_check this start deferred failed: a stall of the serving daemon until one passes. */
+  #integrityFailed = false;
   // A counter, not a one-shot waiter: an observation can land while the park is inside its
   // re-check, and a signal delivered to nobody must not be discarded. The park compares the
   // counter against what it last consumed, so it only sleeps when nothing is outstanding.
@@ -1500,9 +1652,10 @@ export class Daemon {
       // A notice written from here on is one no pre-journal daemon saw; one still PENDING now stays held.
       this.cp.outbox.startCeoNotificationAttemptJournal();
       this.installContinuityCoordinator();
-      await this.refreshCapacitySensors();
       await this.reapReviewerEgress();
-      let report = await this.reconcile();
+      // No capacity measurement and no host or git probe here: they run once this start has returned (below), so
+      // a provider CLI that hangs or a slow checkout delays no door. The startup doctor reports them as deferred.
+      let report = await this.reconcile({ measureCapacity: false, probeHost: false });
       this.writeHealth(report);
 
       if (report.doctorStatus === "BLOCKED" || report.doctorStatus === "ERROR") {
@@ -1534,12 +1687,22 @@ export class Daemon {
         }
       }
 
+      // From here the doors open before the checks that say whether work may proceed have run: every repository's
+      // work waits (`WorkReadiness`) until the deferred doctor below has probed it, and all of it while the database's
+      // full integrity check has not passed. Queued runs, finalizations and resident projects are resumed then, by the
+      // held-work pass (`afterProbingDoctor`), not here.
+      this.cp.workReadiness.awaitChecks();
+      // The runs this start used to dispatch itself: the ones queued as it opens its doors. A run created after that
+      // is its creator's to dispatch, and joins them only if a hold refuses its dispatch.
+      for (const run of this.cp.runs.list({ state: RunState.QUEUED })) this.cp.workReadiness.deferRun(run.runId);
+      // This start's own: a stop that lands in one of the awaits below cancels it, and what it then sets off writes nothing.
+      const serving: ServingStart = { report, background: { cancelled: false }, integrity: new AbortController() };
+      this.#serving = serving;
+      this.#workReadyAt = null;
+      this.#startupWork = { resumedRuns: [], resumedFinalizations: [] };
       // Issue #246 C1-R1 — before queued runs are resumed: a canonical CTO a pre-fix handoff or
       // replacement left DRAINING would hold every one of its project's runs back.
       await this.runPeriodic("cto_canonical_switchover_settle", () => this.settleCanonicalSwitchovers());
-      report.resumedRuns = await this.resumeQueuedRuns();
-      report.resumedFinalizations = await this.resumeApprovedRuns();
-      await this.resumeResidentProjects();
       // #1189 — a stranded bootstrap application or a CONTRACT_CHANGE run that cannot finish is routed to
       // the CEO once each, and a notice the outbox refused while its fact was kept is delivered; the watchdog
       // repeats the pass, and an incident already told to the current CEO sends nothing more.
@@ -1588,6 +1751,26 @@ export class Daemon {
       this.cp.audit.record({
         kind: "DAEMON_STARTED",
         evidence: { pid: process.pid, startedAt, reconcile: report },
+      });
+      // What the start used to wait on, run now: the database's full integrity_check (off the event loop, beside the
+      // rest), the repository observation, the provider refresh, then a full system doctor (role capacity, host,
+      // repositories, worktrees) that writes health.json and DOCTOR_REPORT. A finding that would have refused this
+      // start no longer holds the doors already open: it is recorded as a stall of a serving daemon and told to the
+      // CEO through the start's own notice route, and the work it concerns stays held (`afterProbingDoctor`).
+      // All of it runs under this start's background token: once a stop cancels it, nothing it set off writes again.
+      this.#integrityChecked = this.cp.db.integrityVerified
+        ? Promise.resolve()
+        : runAsBackgroundWork(serving.background, () => this.checkIntegrityOnceServing(serving.integrity.signal)).catch(() => undefined);
+      this.#startupChecks = runAsBackgroundWork(serving.background, () => this.runPeriodic("startup_deferred_checks", async () => {
+        // Each step is skipped once this start has stopped (`stop`): what it would find holds no work any more.
+        await this.observeRepositories();
+        if (this.#serving !== serving) return;
+        await this.refreshCapacitySensors();
+        if (this.#serving !== serving) return;
+        await this.runSystemDoctorCheck();
+      })).catch(() => undefined).then(async () => {
+        await this.#integrityChecked;
+        await this.#heldWork;
       });
       return allow(ReasonCode.OK, report);
     } catch (err) {
@@ -1666,7 +1849,7 @@ export class Daemon {
    *     with or without them -- so what this adds there is a report that names the same conditions
    *     as every other, and the stall findings it passes are still its own.
    */
-  private async runSystemDoctorCheck(): Promise<DoctorReport> {
+  private async runSystemDoctorCheck(options: { measureCapacity?: boolean; probeHost?: boolean } = {}): Promise<DoctorReport> {
     const startedAt = this.cp.clock.nowIso();
     let report: DoctorReport;
     // The `try` covers the evaluation and nothing else. It used to wrap the success path's
@@ -1679,7 +1862,7 @@ export class Daemon {
     // success. The generation mechanism was doing exactly what it should with a fact that was
     // not true. Persistence is not evaluation, and only the evaluation belongs in here.
     try {
-      report = await this.cp.doctor.run("system");
+      report = await this.cp.doctor.run("system", undefined, [], options);
     } catch (err) {
       const generation = ++this.#doctorCompletions;
       this.#lastDoctorAttempt = {
@@ -1696,7 +1879,144 @@ export class Daemon {
     this.#lastDoctorSuccess = { report, generation };
     this.#lastDoctorAttempt = { startedAt, completedAt: this.cp.clock.nowIso(), generation, ok: true };
     this.persistDoctorHealth();
+    if (options.probeHost !== false && this.#serving !== null) this.afterProbingDoctor(report);
     return report;
+  }
+
+  /**
+   * What a serving daemon does with a system doctor that probed its repositories: `WorkReadiness` takes what it found,
+   * and a pass scheduled on `#heldWork` (never awaited here, so no door waits on it) records and tells what it found and
+   * resumes the work it released.
+   *
+   * - Every such doctor states its blocking findings (`recordServingStall`): each PERMANENT one is told to the CEO once
+   *   in its episode (`servingEpisodeOf`), whenever it first appears and however many starts or checks find it again.
+   * - A TRANSIENT-only blocking set that persists across as many probing doctors as the crash-loop threshold, restarts
+   *   included (`transientStreakOf`), is told as the crash loop the refused starts used to be, once per episode
+   *   (`transientEpisodeOf`).
+   * - Released work: after the start's checks first report, the deferred runs (the ones queued at the start, and any
+   *   whose dispatch a hold refused), the finalization sweep and the resident projects; after a held repository passes,
+   *   the deferred runs on it and the finalization sweep. Neither runs while the database's full check has not passed.
+   */
+  private afterProbingDoctor(report: DoctorReport): void {
+    const holds = repositoryHoldsOf(report.findings);
+    const released = this.cp.workReadiness.record(holds.failed, holds.unprobed);
+    const blocking = blockingFindingsOf(report);
+    const transientOnly = blocking.length > 0 &&
+      blocking.every((finding) => classifyStartFinding(finding).cause === "TRANSIENT");
+    const threshold = this.options.crashLoopThreshold ?? 3;
+    const crashLoopEpisode = transientOnly && transientStreakOf(this.cp.db, threshold) >= threshold
+      ? transientEpisodeOf(this.cp.db)
+      : null;
+    const serving = this.#serving;
+    if (!serving) return;
+    const resume = released.first || released.released.length > 0;
+    // In order, and never backed off: a failed pass is recorded, and the next one still runs with what it released.
+    this.#heldWork = this.#heldWork.then(() => runAsBackgroundWork(serving.background, async () => {
+      // A pass for a start this daemon has since stopped (or restarted) does nothing.
+      if (this.#serving !== serving) return;
+      // A failed full integrity check stays part of the stall until a check of the database passes.
+      const stalled = this.#integrityFailed && !this.cp.db.integrityVerified ? [...blocking, DATABASE_INTEGRITY_FINDING] : blocking;
+      if (stalled.length > 0) {
+        this.recordServingStall({ ...serving.report, doctorStatus: report.status, blockingFindings: stalled }, crashLoopEpisode);
+      } else {
+        this.#startStall = null;
+      }
+      if (resume) {
+        await this.#integrityChecked;
+        if (this.#serving !== serving || !this.cp.db.integrityVerified) return;
+        const resumed = await this.resumeHeldWork({ all: released.first, released: released.released });
+        if (released.first) this.#startupWork = resumed;
+      }
+      if (this.#workReadyAt === null && this.cp.db.integrityVerified && !this.cp.workReadiness.snapshot().checksPending) {
+        this.#workReadyAt = this.cp.clock.nowIso();
+      }
+      this.writeHealth(null);
+    })).catch((error: unknown) => {
+      try {
+        this.cp.audit.record({
+          kind: "DAEMON_TIMER_FAILED",
+          reasonCode: ReasonCode.DAEMON_TIMER_FAILED,
+          evidence: { timer: "held_work", error: safeErrorMessage(error) },
+        });
+      } catch {
+        // A control plane closed under the pass has nothing to record it in.
+      }
+    });
+  }
+
+  /**
+   * Records a serving daemon's stall in health.json (`describeServingStall`). The notices it writes (a failure told before
+   * in its episode writes none) go out through the CEO notification route the serving daemon already has, which their
+   * enqueue asks to deliver. The start's stall route is never opened here: it would replace that full route with one
+   * restricted to these notices, and nothing would put the full one back.
+   */
+  private recordServingStall(report: ReconcileReport, crashLoopEpisode: string | null): void {
+    this.#startStall = describeServingStall(this.cp, report.blockingFindings, {
+      episodeOf: (finding) => servingEpisodeOf(this.cp.db, finding),
+      crashLoopEpisode,
+    });
+    this.writeHealth(report);
+  }
+
+  /**
+   * The work `afterProbingDoctor` released: the deferred runs (`WorkReadiness.deferRun`) on a released repository, or
+   * every one once the start's checks have reported, that no other hold keeps, each asked once; then the finalization
+   * sweep, and, after a start, the resident projects. A run still held is not asked, so no deferral is recorded for it
+   * again, and it stays deferred.
+   */
+  private async resumeHeldWork(released: { all: boolean; released: string[] }): Promise<StartupWork> {
+    const resumedRuns: string[] = [];
+    for (const runId of this.cp.workReadiness.deferredRuns()) {
+      // A stop (`stop`) ends the pass between runs: nothing more is dispatched once the daemon is stopping.
+      if (this.#serving === null) break;
+      const run = this.cp.runs.get(runId);
+      // Both states dispatch takes: a queued run, and one returned for revision whose dispatch a hold refused.
+      if (!run || (run.state !== RunState.QUEUED && run.state !== RunState.REVISION_REQUIRED)) {
+        this.cp.workReadiness.forgetRun(runId);
+        continue;
+      }
+      if (!released.all) {
+        const identities = this.cp.runs.repositoriesOf(runId).map((repository) => repository.identity);
+        if (!identities.some((identity) => released.released.includes(identity))) continue;
+      }
+      if (this.cp.runs.workHold(runId)) continue;
+      // Taken up before it is asked: a dispatch a hold refuses again defers it again.
+      this.cp.workReadiness.forgetRun(runId);
+      const dispatched = await this.cp.runs.dispatch(runId);
+      if (dispatched.allowed) resumedRuns.push(runId);
+    }
+    if (this.#serving === null) return { resumedRuns, resumedFinalizations: [] };
+    const resumedFinalizations = await this.resumeApprovedRuns();
+    if (released.all && this.#serving !== null) await this.resumeResidentProjects();
+    return { resumedRuns, resumedFinalizations };
+  }
+
+  /**
+   * The full integrity_check a start that opened its database with quick_check deferred, run off the event loop once
+   * the doors are open. Passed, mutations may run (`Db.markIntegrityVerified`); failed, every mutation stays held, the
+   * failure is recorded, and the CEO is told as a stall of the serving daemon.
+   */
+  private async checkIntegrityOnceServing(signal: AbortSignal): Promise<void> {
+    const serving = this.#serving;
+    const verdict = await fullIntegrityCheck(this.cp.db.file, { signal });
+    // Answered for a start this daemon has since stopped: the database it checked may be closed already.
+    if (this.#serving !== serving || serving === null) return;
+    this.#integrityFailed = !verdict.ok;
+    if (verdict.ok) {
+      this.cp.db.markIntegrityVerified();
+      // The mark a later integrity failure's episode is counted from (`servingEpisodeOf`).
+      this.cp.audit.record({ kind: "DATABASE_INTEGRITY_VERIFIED", evidence: { pragma: "integrity_check" } });
+      this.writeHealth(null);
+      return;
+    }
+    this.cp.audit.record({
+      kind: "DATABASE_INTEGRITY_FAILED",
+      reasonCode: ReasonCode.INTERNAL_ERROR,
+      evidence: { pragma: "integrity_check", result: verdict.result.slice(0, 160) },
+    });
+    await this.runPeriodic("database_integrity_stall", async () => {
+      this.recordServingStall({ ...serving.report, doctorStatus: "ERROR", blockingFindings: [DATABASE_INTEGRITY_FINDING] }, null);
+    });
   }
 
   /**
@@ -1876,7 +2196,22 @@ export class Daemon {
   }
 
   /** §34.5 — the documented restart sequence, in order. */
-  async reconcile(): Promise<ReconcileReport> {
+  /**
+   * Settles once the checks the last start deferred until it had returned have run (`start`), with what the start's
+   * held work dispatched and finalized once they released it: the `resumedRuns` and `resumedFinalizations` a start
+   * reported itself before it deferred them.
+   */
+  async startupChecksSettled(): Promise<StartupWork> {
+    await this.#startupChecks;
+    return this.#startupWork;
+  }
+
+  /** Settles once every stall and resumption pass a probing doctor has scheduled so far has run. */
+  heldWorkSettled(): Promise<void> {
+    return this.#heldWork;
+  }
+
+  async reconcile(options: { measureCapacity?: boolean; probeHost?: boolean } = {}): Promise<ReconcileReport> {
     const expiredClaims = this.cp.claims.expireOverdue();
     const expiredMessages = this.cp.outbox.expireOverdue();
     const reclaimedFinalizationAttempts = this.#finalizer.reclaimExpiredAttempts();
@@ -1886,7 +2221,7 @@ export class Daemon {
     const releasedCandidateAttempts = this.cp.watchdog.releaseAttemptsOfEndedDaemons();
 
     const sessionsMarkedError = this.settleDeadSessions();
-    await this.observeRepositories();
+    if (options.probeHost !== false) await this.observeRepositories();
 
     // #512 — a worker turn this control plane launched is never re-invoked. Its recorded process is
     // killed only when pid, OS start time and ownership all match; otherwise nothing is killed and
@@ -1923,7 +2258,7 @@ export class Daemon {
       `SELECT COUNT(*) AS n FROM assignments WHERE status = 'ACTIVE'`,
     );
 
-    const report = await this.runSystemDoctorCheck();
+    const report = await this.runSystemDoctorCheck(options);
 
     return {
       activeBindings: activeBindings?.n ?? 0,
@@ -2230,6 +2565,16 @@ export class Daemon {
     if (!this.lock.held()) {
       return deny(ReasonCode.DAEMON_LOCK_LOST, "daemon finalization requires the held single-instance lock", {
         runId,
+      });
+    }
+    // Asked before the finalizer, so a hold is no attempt: nothing is leased, counted or backed off, and the watchdog's
+    // finalization sweep (or the held-work pass) takes the run up once its repositories may take work.
+    const held = this.cp.runs.workHold(runId);
+    if (held) {
+      return deny(ReasonCode.WORK_NOT_READY, `${workHoldReason(held.hold)}; the finalization waits until it does`, {
+        runId,
+        repositoryIdentity: held.repositoryIdentity,
+        ...workHoldEvidence(held.hold),
       });
     }
     const finalized = await this.#finalizer.finalizeApprovedRun(runId);
@@ -3835,6 +4180,13 @@ export class Daemon {
       mode: this.#mode,
       blockingFindings: this.#bootstrapBlocking,
       startStall: this.#startStall,
+      // Whether work may run (`WorkReadiness`): `readyAt` is when the work this start held was first released, its
+      // deferred checks and the database's full integrity check having passed; null until then.
+      work: {
+        readyAt: this.#workReadyAt,
+        integrityVerified: this.cp.db.integrityVerified,
+        ...this.cp.workReadiness.snapshot(),
+      },
       lockHeld: this.lock.held(),
       runs: {
         queued: this.cp.runs.list({ state: RunState.QUEUED }).length,
@@ -3964,7 +4316,7 @@ export class Daemon {
    */
   private async recordStartStall(
     report: ReconcileReport,
-    phase: StartStall["phase"],
+    phase: "REFUSED" | "PARKED",
     stallNotice: DaemonStartOptions["stallNotice"],
   ): Promise<StartStall | { error: string }> {
     let stall: StartStall;
@@ -4240,6 +4592,35 @@ export class Daemon {
     this.wakeBootstrap("ABANDONED");
     for (const timer of this.#timers) clearInterval(timer);
     this.#timers = [];
+    // No daemon serves this control plane once it stops, and what its start set off in the background ends: its full
+    // integrity check's worker is terminated at once, which ends that thread's connection; the deferred checks and the
+    // held-work passes see `#serving` gone and end at their next step; and this stop waits for all of it, at most
+    // `stopSettleMs`, so the caller's close of the database is its last connection's and the write-ahead log goes with
+    // it. A step in flight finishes within that wait and keeps what it writes. Then the start's token is cancelled, so
+    // what has not settled writes nothing and sends no notice (`background-work.ts`); it is recorded and left behind,
+    // though a connection it still holds would keep the log beside the file.
+    const serving = this.#serving;
+    this.#serving = null;
+    this.cp.workReadiness.reset();
+    serving?.integrity.abort();
+    const settleMs = this.options.stopSettleMs ?? STOP_SETTLE_MS;
+    const abandoned = await settleWithin(settleMs, [
+      ["integrity_check", this.#integrityChecked],
+      ["deferred_checks", this.#startupChecks],
+      ["held_work", this.#heldWork],
+    ]);
+    if (serving) serving.background.cancelled = true;
+    if (abandoned.length > 0) {
+      try {
+        this.cp.audit.record({ kind: "DAEMON_STOP_WORK_ABANDONED", evidence: { abandoned, settleMs } });
+      } catch {
+        // A control plane that can no longer record it has nothing to keep it in.
+      }
+    }
+    // What was left behind is recorded once: a second stop does not wait on it again, nor do a later start's passes.
+    this.#integrityChecked = Promise.resolve();
+    this.#startupChecks = Promise.resolve();
+    this.#heldWork = Promise.resolve();
     this.uninstallContinuityCoordinator();
     // Only its own: a successor that registered after this daemon keeps its supplier.
     this.cp.doctor.clearSupplementalFindings(this.#doctorSupplier);

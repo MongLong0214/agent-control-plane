@@ -1,15 +1,23 @@
-import { rmSync } from "node:fs";
+import { readFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
 
 import { gitSync } from "../helpers/fixtures.ts";
 
 import { afterAll, describe, expect, it } from "vitest";
 
-import { ReasonCode } from "../../src/core/reason-codes.ts";
 import { Daemon } from "../../src/daemon/daemon.ts";
 import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
 import { makeHarness, registerFixtureProject } from "../helpers/harness.ts";
 
 afterAll(cleanupTempDirs);
+
+/**
+ * A start no longer probes its checkouts before it serves: it opens its doors, then probes them, and a finding that
+ * would have refused it is recorded as the stall of a serving daemon (`startStall`, phase SERVING) in health.json.
+ */
+interface RecordedStall { phase: string; cause: string; findings: Array<{ code: string; scope: string }> }
+const startStallOf = (stateDir: string): RecordedStall | null =>
+  (JSON.parse(readFileSync(join(stateDir, "health.json"), "utf8")) as { startStall?: RecordedStall | null }).startStall ?? null;
 
 const missingCheckout = async (suspended: boolean) => {
   const harness = makeHarness();
@@ -43,7 +51,8 @@ describe("#1032: a registered checkout disappears", () => {
       expect(finding.recommendedAction).toMatch(/restore.*checkout.*before resuming the project/i);
     }
 
-    const daemon = new Daemon(harness.cp, { stateDir: tempDir("acp-1032-suspended-") });
+    const stateDir = tempDir("acp-1032-suspended-");
+    const daemon = new Daemon(harness.cp, { stateDir });
     const started = await daemon.start();
     expect(started.allowed).toBe(true);
     if (started.allowed) {
@@ -51,10 +60,13 @@ describe("#1032: a registered checkout disappears", () => {
       expect(started.value.blockingFindings.map((finding) => finding.code)).not.toContain("REPOSITORY_UNREADABLE");
       expect(started.value.blockingFindings.map((finding) => finding.code)).not.toContain("WORKTREE_PROBE_FAILED");
     }
+    // The probes the start ran once serving find the checkout gone and, for a suspended project, record no stall.
+    await daemon.startupChecksSettled();
+    expect(startStallOf(stateDir)).toBeNull();
     await daemon.stop();
   });
 
-  it("keeps both findings blocking for an active project and refuses daemon startup", async () => {
+  it("keeps both findings blocking for an active project, and a start serves and records them as its stall", async () => {
     const { harness, identity } = await missingCheckout(false);
     const report = await harness.cp.doctor.run("system");
     const missing = report.findings.filter((finding) =>
@@ -70,10 +82,18 @@ describe("#1032: a registered checkout disappears", () => {
       expect(finding.observedEvidence).not.toHaveProperty("projectSuspended");
     }
 
-    const daemon = new Daemon(harness.cp, { stateDir: tempDir("acp-1032-active-") });
-    const started = await daemon.start();
-    expect(started.allowed).toBe(false);
-    expect(started.reasonCode).toBe(ReasonCode.DOCTOR_BLOCKED);
+    const stateDir = tempDir("acp-1032-active-");
+    const daemon = new Daemon(harness.cp, { stateDir });
+    try {
+      expect((await daemon.start()).allowed).toBe(true);
+      await daemon.startupChecksSettled();
+      const stall = startStallOf(stateDir);
+      expect(stall).toMatchObject({ phase: "SERVING", cause: "PERMANENT" });
+      expect(stall!.findings.filter((finding) => finding.scope === `repository:${identity}`).map((finding) => finding.code).sort())
+        .toEqual(["REPOSITORY_UNREADABLE", "WORKTREE_PROBE_FAILED"]);
+    } finally {
+      await daemon.stop();
+    }
   });
 
   it("keeps a repository with no project blocking", async () => {

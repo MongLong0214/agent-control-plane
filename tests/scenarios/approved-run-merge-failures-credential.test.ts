@@ -156,7 +156,11 @@ let starting = false;
 const start = async (daemon: Daemon): Promise<boolean> => {
   starting = true;
   try {
-    return (await daemon.start()).allowed;
+    const started = (await daemon.start()).allowed;
+    // The start's own sweep, its finalizations among it, runs once its deferred checks have released the work: still
+    // part of the start, so still read with the credential readable.
+    if (started) await daemon.startupChecksSettled();
+    return started;
   } finally {
     starting = false;
   }

@@ -663,6 +663,8 @@ describe("W6: a refused egress boundary reads as unknown capacity on every probe
     const started = await daemon.start();
     try {
       expect(started.allowed, JSON.stringify(started)).toBe(true);
+      // The start's probe is taken once it has returned.
+      await daemon.startupChecksSettled();
       expect(readings.some((entry) => entry.phase === "daemon start")).toBe(true);
       // After start, the next probe is the periodic sweep's (its interval is 2.5s).
       phase = "periodic sweep";

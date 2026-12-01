@@ -98,6 +98,7 @@ import {
   type MigrationApproval,
 } from "../db/migration-approval.ts";
 import { SCHEMA_VERSION } from "../db/migrations.ts";
+import { isSameTarget, targetIdentityOf } from "../db/target-identity.ts";
 import { RollbackFilesystem, type RollbackEntry, type RollbackParent } from "../db/fd-vfs.ts";
 import { PRIVATE_FILE_MODE } from "../db/state-preflight.ts";
 
@@ -262,6 +263,14 @@ export interface SealedRollbackPair {
  */
 export interface RollbackPairSources {
   databasePath: string;
+  /**
+   * An image already taken of `databasePath` with `state-admin backup` (the SQLite backup API, so it is
+   * consistent while the daemon runs), sealed as the pair's database member instead of imaging the
+   * database again. It must be named as the database is, carry its manifest, and be an image of this
+   * very database; the seal's own checks of the member then hold for it unchanged. A deploy takes one
+   * image, before it stops anything, and seals and gates from that one.
+   */
+  databaseImage?: string;
   /**
    * The runtime closure that reads the database: a directory tree sealed and installed whole.
    *
@@ -1586,7 +1595,18 @@ export const sealRollbackPair = async (
     // bytes of the main file are older than the last commit until something checkpoints them;
     // `cp` yields a database that opens cleanly and is silently missing writes. `backupDatabase`
     // reads through SQLite's own backup API and writes the manifest a copy cannot produce.
-    await backupDatabase(sources.databasePath, sealedDatabase);
+    if (sources.databaseImage === undefined) {
+      await backupDatabase(sources.databasePath, sealedDatabase);
+    } else {
+      if (!isAbsolute(sources.databaseImage) || basename(sources.databaseImage) !== basename(sources.databasePath)) {
+        throw acpError(ReasonCode.INVALID_ARGUMENT, "a database image is an absolute path named as the database it was taken of", {
+          databaseImage: sources.databaseImage,
+          databasePath: sources.databasePath,
+        });
+      }
+      copyPrivateFile(sources.databaseImage, sealedDatabase);
+      copyPrivateFile(`${sources.databaseImage}.manifest.json`, `${sealedDatabase}.manifest.json`);
+    }
     const backupManifestMember = `${databaseMember}.manifest.json`;
 
     copyPrivateTree(sources.runtimeRoot, join(building, "runtime"));
@@ -1599,6 +1619,13 @@ export const sealRollbackPair = async (
     if (sealedManifest.source === undefined) {
       throw acpError(ReasonCode.INTERNAL_ERROR, "the sealed backup records no database it was taken from", {
         databasePath: sources.databasePath,
+      });
+    }
+    // An image the caller supplied is someone's backup until its manifest says whose: this database's, or refused.
+    if (!isSameTarget(sealedManifest.source, targetIdentityOf(sources.databasePath))) {
+      throw acpError(ReasonCode.INVALID_ARGUMENT, "the database image is not an image of the database being sealed", {
+        databasePath: sources.databasePath,
+        ...(sources.databaseImage === undefined ? {} : { databaseImage: sources.databaseImage }),
       });
     }
     // Measured from the image, not the source: the image is what a rollback installs, and a source
@@ -2977,7 +3004,8 @@ const USAGE = `rollback-pair — seal, validate and roll back one exact sealed p
     --node-executable REL --node-version vX.Y.Z \\
     --install-runtime-root DIR --install-plist FILE --install-launcher FILE \\
     --working-directory DIR \\
-    --service-label LABEL --service-generation NAME --plist FILE --launcher FILE
+    --service-label LABEL --service-generation NAME --plist FILE --launcher FILE \\
+    [--database-image IMAGE]
 
   rollback-pair validate|rollback --pair-root DIR --pair-id UUID \\
     --expected-index-digest sha256:HEX --expect-database FILE \\
@@ -2996,7 +3024,9 @@ const USAGE = `rollback-pair — seal, validate and roll back one exact sealed p
   rollback-pair guards
 
 seal states every identity rather than probing for it, so the same command seals the generation
-being left and the one being moved to. It prints the pair id and SHA256(SHA256SUMS); retain both
+being left and the one being moved to. --database-image seals IMAGE, a state-admin backup of --database
+named as it is and carrying its manifest, instead of imaging the database again; the backup API takes it
+consistently while the daemon runs. It prints the pair id and SHA256(SHA256SUMS); retain both
 OUTSIDE the pair, because a pair cannot prove its own index.
 
 validate mutates nothing. rollback does the whole operation under one authority — validate, a
@@ -3113,8 +3143,10 @@ const main = async (argv: readonly string[]): Promise<number> => {
       process.stderr.write(USAGE);
       return 2;
     }
+    const databaseImage = argumentValue(argv, "--database-image");
     const sealed = await sealRollbackPair(supplied.get("--pairs-root")!, {
       databasePath: supplied.get("--database")!,
+      ...(databaseImage === undefined ? {} : { databaseImage }),
       runtimeRoot: supplied.get("--runtime-root")!,
       entrypoint: supplied.get("--entrypoint")!,
       stateAdmin: supplied.get("--state-admin")!,

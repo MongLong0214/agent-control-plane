@@ -3960,7 +3960,12 @@ export class Outbox {
   }
 
   byIdempotencyKey(key: string): OutboxMessage | null {
-    const row = this.db.get<RawOutbox>(`SELECT * FROM outbox WHERE idempotency_key = ?`, [key]);
+    // Until the database's full integrity_check has passed (`Db.integrityVerified`), the replay lookup reads the
+    // table rather than `outbox_idempotency`: a corrupt index quick_check does not inspect would miss the row, and the
+    // same index then lets the duplicate commit. A scan costs milliseconds and lasts only until that check passes.
+    const row = this.db.integrityVerified
+      ? this.db.get<RawOutbox>(`SELECT * FROM outbox WHERE idempotency_key = ?`, [key])
+      : this.db.get<RawOutbox>(`SELECT * FROM outbox NOT INDEXED WHERE idempotency_key = ?`, [key]);
     return row ? hydrate(row) : null;
   }
 

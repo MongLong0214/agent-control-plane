@@ -1203,6 +1203,21 @@ exec /bin/cp "$@"
     expect(plist).not.toContain("ACP_TELEGRAM_BOT_TOKEN");
   });
 
+  it("starts a job it bootstrapped without killing it, and restarts one already loaded with -k", () => {
+    const harness = makeHarness();
+    const kickstarts = (): string[] =>
+      readFileSync(harness.launchLog, "utf8").split("\n").filter((line) => line.startsWith("kickstart"));
+    expect(runInstaller(installer, ["install", "--app-root", root, "--node", harness.node], harness).status).toBe(0);
+    // RunAtLoad has already started a job this bootstraps. A kickstart -k killed that instance, and launchd held
+    // the respawn for the plist's 30 s ThrottleInterval at every deploy.
+    expect(kickstarts()).toHaveLength(1);
+    expect(kickstarts()[0]).not.toContain(" -k ");
+    writeFileSync(harness.launchLog, "");
+    expect(runInstaller(installer, ["start"], harness).status).toBe(0);
+    expect(kickstarts()).toHaveLength(1);
+    expect(kickstarts()[0]).toMatch(/^kickstart -k /);
+  });
+
   it("installs through fake launchctl/security and observes the rendered job", () => {
     const harness = makeHarness();
     const result = runInstaller(

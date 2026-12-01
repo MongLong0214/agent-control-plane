@@ -3,7 +3,6 @@ import { type ChildProcess, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   chmodSync,
-  copyFileSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -11,7 +10,6 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
-  statSync,
   symlinkSync,
   utimesSync,
   writeFileSync,
@@ -446,115 +444,55 @@ describe("a start the doctor will refuse leaves the database as it found it (mig
     expect(readFileSync(database).subarray(0, 16).toString("latin1")).toBe("SQLite format 3\0");
   }, 120_000);
 
-  it("round 2 item 2: a registration that is only in the write-ahead log is judged from a private copy, and the originals are untouched", async () => {
-    const { home, root, database } = newHome();
+  /**
+   * A checkout the start used to refuse on, through the real `agentcpd` main: the start serves, and its deferred checks
+   * hold the work on that repository (`work` in health.json) instead. Nothing of the refusal path runs.
+   */
+  const servesAndHolds = async (prepare: (root: string, database: string) => void, code: string): Promise<void> => {
+    const { home, root, database } = newHome("/tmp");
     currentDatabase(database);
     installGitHubAppCredential(root);
-    const writer = new Database(database);
-    writer.pragma("wal_autocheckpoint = 0");
-    writer
-      .prepare(
-        `INSERT INTO repositories (repository_id, identity, checkout_path, created_at)
-         VALUES ('repo_wal', 'example/wal', ?, '2026-11-22T00:00:00.000Z')`,
-      )
-      .run(join(root, "no-such-checkout"));
+    prepare(root, database);
+
+    const run = startDaemon(home);
     try {
-      expect(statSync(`${database}-wal`).size).toBeGreaterThan(0);
-      const before = imageOf(database);
-
-      const result = await runToExit(home);
-
-      // Only the missing checkout can have refused it: the credential is installed.
-      expectRefusedUntouched(result, database, before, "REPOSITORY_UNREADABLE");
-      expect(crashLoopOf(root).lastRefusal?.blockingFindings.map((finding) => finding.code)).toContain("REPOSITORY_UNREADABLE");
+      const health = join(root, "health.json");
+      type Work = { readyAt: string | null; checksPending: boolean; integrityVerified: boolean; failed: Array<{ repositoryIdentity: string; findings: string[] }> };
+      let seen: { work?: Work; startStall?: { phase: string } | null } = {};
+      const deadline = Date.now() + 90_000;
+      for (;;) {
+        if (existsSync(health)) {
+          try { seen = JSON.parse(readFileSync(health, "utf8")) as typeof seen; } catch { seen = {}; }
+          if (seen.work?.readyAt) break;
+        }
+        if (Date.now() > deadline) throw new Error(`work never became ready; health: ${JSON.stringify(seen.work)}; stderr: ${run.stderr().slice(-600)}`);
+        await new Promise<void>((resolveWait) => setTimeout(resolveWait, 100));
+      }
+      expect(seen.work).toMatchObject({ checksPending: false, integrityVerified: true });
+      expect(seen.work!.failed).toEqual([{ repositoryIdentity: "example/gate", findings: expect.arrayContaining([code]) }]);
+      expect(seen.startStall).toMatchObject({ phase: "SERVING" });
+      expect(run.stderr()).not.toContain(ReasonCode.DOCTOR_BLOCKED);
+      expect(existsSync(join(root, "crash-loop.json")) ? crashLoopOf(root).lastRefusal ?? null : null).toBeNull();
+      expect(countOf(database, "SELECT COUNT(*) AS n FROM audit_events WHERE kind = 'DAEMON_STARTED'")).toBe(1);
     } finally {
-      writer.close();
+      run.child.kill("SIGTERM");
+      await run.exited;
     }
-  }, 120_000);
+  };
 
-  it("round 2 item 3: a malformed checkout registration refuses the start before the database is opened", async () => {
-    const { home, root, database } = newHome();
-    currentDatabase(database);
-    installGitHubAppCredential(root);
-    const repo = makeRepo({ "docs.md": "# gate\n" });
-    registerCheckout(database, repo);
-    const registry = join(root, "worktrees", ".verification-checkouts");
-    mkdirSync(registry, { recursive: true, mode: 0o700 });
-    chmodSync(join(root, "worktrees"), 0o700);
-    chmodSync(registry, 0o700);
-    writeFileSync(join(registry, "broken.json"), "{ not a registration", { mode: 0o600 });
-    const before = imageOf(database);
+  it("R3: a registered checkout that is gone does not refuse the start through main: the daemon serves and holds its work", async () => {
+    await servesAndHolds((root, database) => registerCheckout(database, join(root, "no-such-checkout")), "REPOSITORY_UNREADABLE");
+  }, 180_000);
 
-    const result = await runToExit(home);
-
-    expectRefusedUntouched(result, database, before, "WORKTREE_PROBE_FAILED");
-  }, 120_000);
-
-  it("final review A: a SIGTERM while a gate git probe is paused gives the lock back and writes nothing", async () => {
-    const { home, root, database } = newHome();
-    currentDatabase(database);
-    const repo = makeRepo({ "docs.md": "# gate\n" });
-    registerCheckout(database, repo);
-    // A `git` that says it started and then waits: the gate's first probe, held open.
-    const bin = mkdtempSync(join(tmpdir(), "acp-gate-slow-git-"));
-    homes.push(bin);
-    const marker = join(bin, "started");
-    writeFileSync(join(bin, "git"), `#!/bin/sh\necho started > "${marker}"\nexec sleep 8\n`, { mode: 0o755 });
-    const before = imageOf(database);
-
-    const run = startDaemon(home, { PATH: `${bin}:${process.env["PATH"] ?? ""}` });
-    const deadline = Date.now() + 60_000;
-    while (!existsSync(marker)) {
-      if (Date.now() > deadline) throw new Error(`the gate never reached its git probe; stderr: ${run.stderr().slice(-400)}`);
-      await new Promise<void>((resolveWait) => setTimeout(resolveWait, 50));
-    }
-    // The probe is paused with the lock held: this is the window the signal lands in.
-    expect(existsSync(join(root, "agentcpd.lock"))).toBe(true);
-    run.child.kill("SIGTERM");
-    const exit = await run.exited;
-
-    expect(exit.status === 0 || exit.signal === "SIGTERM").toBe(true);
-    // Nothing is left for the installer to wait on, and the database is the file it was.
-    expect(existsSync(join(root, "agentcpd.lock"))).toBe(false);
-    expect(imageOf(database)).toEqual(before);
-  }, 120_000);
-
-  it("final review: a SIGTERM during the snapshot copy of a large database leaves before the live database is opened", async () => {
-    const { home, root, database } = newHome();
-    currentDatabase(database, "DELETE");
-    installGitHubAppCredential(root);
-    // 512 MiB: the copy is the longest stretch before anything is opened. A valid credential and no
-    // registered checkouts, so the gate passes and a start that went on would open the file.
-    const raw = new Database(database);
-    raw.exec("CREATE TABLE gate_padding (b BLOB)");
-    for (let row = 0; row < 4; row += 1) raw.prepare("INSERT INTO gate_padding VALUES (zeroblob(?))").run(128 * 1024 * 1024);
-    raw.close();
-    expect(statSync(database).size).toBeGreaterThan(512 * 1024 * 1024);
-    const auditBefore = countOf(database, "SELECT COUNT(*) AS n FROM audit_events");
-    const before = imageOf(database);
-    expect(before.header).toBe("0101");
-    const scratch = mkdtempSync(join(tmpdir(), "acp-gate-scratch-"));
-    homes.push(scratch);
-
-    const run = startDaemon(home, { TMPDIR: scratch });
-    // As soon as the copy exists, which is while it is still being made.
-    const deadline = Date.now() + 90_000;
-    const copying = (): boolean =>
-      readdirSync(scratch).some((name) => existsSync(join(scratch, name, "snapshot.sqlite")));
-    while (!copying()) {
-      if (Date.now() > deadline) throw new Error(`no snapshot copy appeared; stderr: ${run.stderr().slice(-400)}`);
-      await new Promise<void>((resolveWait) => setTimeout(resolveWait, 2));
-    }
-    run.child.kill("SIGTERM");
-    const exit = await run.exited;
-
-    expect(exit.status === 0 || exit.signal === "SIGTERM").toBe(true);
-    // Nothing of the live database moved: not its bytes, not its journal mode, no sidecar, no audit row.
-    expect(existsSync(join(root, "agentcpd.lock"))).toBe(false);
-    expect(imageOf(database)).toEqual(before);
-    expect(countOf(database, "SELECT COUNT(*) AS n FROM audit_events")).toBe(auditBefore);
-    // And the copy it was making is gone.
-    expect(readdirSync(scratch).filter((name) => name.startsWith("acp-db-snapshot-"))).toEqual([]);
+  it("R3: a malformed checkout registration does not refuse the start through main: the worktree probe holds the work", async () => {
+    await servesAndHolds((root, database) => {
+      registerCheckout(database, makeRepo({ "docs.md": "# gate\n" }));
+      const registry = join(root, "worktrees", ".verification-checkouts");
+      mkdirSync(registry, { recursive: true, mode: 0o700 });
+      chmodSync(join(root, "worktrees"), 0o700);
+      chmodSync(registry, 0o700);
+      writeFileSync(join(registry, "broken.json"), "{ not a registration", { mode: 0o600 });
+    }, "WORKTREE_PROBE_FAILED");
   }, 180_000);
 
   it("structural (a): a SIGTERM raised the instant the lock is published leaves no holder.json and writes nothing", async () => {
@@ -887,7 +825,7 @@ describe("the gate before the database is opened (judgeStartBeforeOpening)", () 
     githubAppEnvFile: join(root, "credentials", "github-app.env"),
   });
 
-  it("finds a registered checkout that is gone, without opening the database", async () => {
+  it("leaves a registered checkout that is gone to the serving daemon: no copy of the database, no git, no finding", async () => {
     const { root, database } = newHome();
     currentDatabase(database);
     registerCheckout(database, join(root, "no-such-checkout"));
@@ -896,123 +834,10 @@ describe("the gate before the database is opened (judgeStartBeforeOpening)", () 
     const { judgeStartBeforeOpening } = await import("../../src/daemon/start-gate.ts");
     const judged = await judgeStartBeforeOpening(gateConfig(root, database));
 
-    expect(judged.findings.map((finding) => finding.code)).toEqual(
-      expect.arrayContaining(["TRUSTED_GATE_CREDENTIAL_MISSING", "REPOSITORY_UNREADABLE", "WORKTREE_PROBE_FAILED"]),
-    );
-    expect(judged.status).toBe("BLOCKED");
+    // Only the credential refuses here; the checkout is the serving daemon's to probe, and it holds its work.
+    expect(judged.findings.map((finding) => finding.code)).toEqual(["TRUSTED_GATE_CREDENTIAL_MISSING"]);
+    expect(judged.notJudged).toEqual([expect.stringMatching(/^repository and worktree probes: run by the daemon once its doors are open/)]);
     expect(imageOf(database)).toEqual(before);
-  });
-
-  it("reads a registration that is only in the write-ahead log, from a copy, and fails closed when it cannot", async () => {
-    const { root, database } = newHome();
-    currentDatabase(database);
-    const writer = new Database(database);
-    writer.pragma("wal_autocheckpoint = 0");
-    writer
-      .prepare(
-        `INSERT INTO repositories (repository_id, identity, checkout_path, created_at)
-         VALUES ('repo_wal', 'example/wal', ?, '2026-11-22T00:00:00.000Z')`,
-      )
-      .run(join(root, "no-such-checkout"));
-    try {
-      const before = imageOf(database);
-      const { judgeStartBeforeOpening } = await import("../../src/daemon/start-gate.ts");
-      const judged = await judgeStartBeforeOpening(gateConfig(root, database));
-      expect(judged.findings.map((finding) => finding.code)).toContain("REPOSITORY_UNREADABLE");
-      expect(imageOf(database)).toEqual(before);
-
-      // A database file that is not one: the copy cannot be opened, and the gate refuses rather than skip.
-      const broken = join(root, "broken.sqlite");
-      writeFileSync(broken, "not a database", { mode: 0o600 });
-      const refused = await judgeStartBeforeOpening(gateConfig(root, broken));
-      expect(refused.findings.map((finding) => finding.code)).toContain("START_GATE_DATABASE_UNREADABLE");
-      expect(refused.status).toBe("BLOCKED");
-    } finally {
-      writer.close();
-    }
-  });
-
-  it("judges the probes of a database larger than the old in-memory cap, from an on-disk copy it removes", async () => {
-    const { root, database } = newHome();
-    currentDatabase(database);
-    registerCheckout(database, join(root, "no-such-checkout"));
-    const raw = new Database(database);
-    raw.pragma("journal_mode = DELETE");
-    raw.exec("CREATE TABLE gate_padding (b BLOB)");
-    // 300 MiB, past the 256 MiB the gate once refused to copy into memory (and so skipped, on a live database).
-    raw.prepare("INSERT INTO gate_padding VALUES (zeroblob(?))").run(300 * 1024 * 1024);
-    raw.close();
-    expect(statSync(database).size).toBeGreaterThan(256 * 1024 * 1024);
-    const before = imageOf(database);
-    const scratch = mkdtempSync(join(tmpdir(), "acp-gate-scratch-"));
-    homes.push(scratch);
-    const previous = process.env["TMPDIR"];
-    process.env["TMPDIR"] = scratch;
-    try {
-      const { judgeStartBeforeOpening } = await import("../../src/daemon/start-gate.ts");
-      const judged = await judgeStartBeforeOpening(gateConfig(root, database));
-
-      expect(judged.notJudged).toEqual([]);
-      expect(judged.findings.map((finding) => finding.code)).toContain("REPOSITORY_UNREADABLE");
-      expect(imageOf(database)).toEqual(before);
-      // The private copy lived in the scratch directory and is gone.
-      expect(readdirSync(scratch)).toEqual([]);
-    } finally {
-      if (previous === undefined) delete process.env["TMPDIR"];
-      else process.env["TMPDIR"] = previous;
-    }
-  }, 180_000);
-
-  it("refuses, and does not skip, when the private copy cannot be made", async () => {
-    const { root, database } = newHome();
-    currentDatabase(database);
-    const before = imageOf(database);
-    const previous = process.env["TMPDIR"];
-    // Nowhere to put a copy, as when the disk is full or the directory is gone.
-    process.env["TMPDIR"] = join(root, "no-such-scratch-directory");
-    try {
-      const { judgeStartBeforeOpening } = await import("../../src/daemon/start-gate.ts");
-      const judged = await judgeStartBeforeOpening(gateConfig(root, database));
-
-      expect(judged.status).toBe("BLOCKED");
-      expect(judged.findings.map((finding) => finding.code)).toContain("START_GATE_DATABASE_UNREADABLE");
-      expect(judged.notJudged).toEqual([]);
-      expect(imageOf(database)).toEqual(before);
-    } finally {
-      if (previous === undefined) delete process.env["TMPDIR"];
-      else process.env["TMPDIR"] = previous;
-    }
-  });
-
-  it("final review B: a hot rollback journal is recovered in the copy, and the original is left exactly as it was", async () => {
-    const { root, database } = newHome();
-    currentDatabase(database, "DELETE");
-    registerCheckout(database, join(root, "no-such-checkout"));
-    // A transaction big enough to spill pages to the main file, caught mid-way: the file is changed, and
-    // the journal holds the pages that undo it. That pair, copied elsewhere, is what a killed daemon leaves.
-    const writer = new Database(database);
-    writer.pragma("cache_size = 10");
-    writer.exec("BEGIN");
-    writer.exec("CREATE TABLE gate_pad (b BLOB)");
-    writer.prepare("INSERT INTO gate_pad VALUES (zeroblob(?))").run(8 * 1024 * 1024);
-    const hot = join(root, "hot.sqlite");
-    copyFileSync(database, hot);
-    copyFileSync(`${database}-journal`, `${hot}-journal`);
-    chmodSync(hot, 0o600);
-    chmodSync(`${hot}-journal`, 0o600);
-    writer.exec("ROLLBACK");
-    writer.close();
-    expect(statSync(`${hot}-journal`).size).toBeGreaterThan(0);
-    const before = imageOf(hot);
-    expect(before.journal).toBe(true);
-
-    const { judgeStartBeforeOpening } = await import("../../src/daemon/start-gate.ts");
-    const judged = await judgeStartBeforeOpening(gateConfig(root, hot));
-
-    // Judged as an ordinary database, not refused for being unreadable.
-    expect(judged.findings.map((finding) => finding.code)).toContain("REPOSITORY_UNREADABLE");
-    expect(judged.findings.map((finding) => finding.code)).not.toContain("START_GATE_DATABASE_UNREADABLE");
-    expect(imageOf(hot)).toEqual(before);
   });
 
   it("structural (c): every way out of a snapshot, normal or not, leaves no snapshot directory", async () => {
