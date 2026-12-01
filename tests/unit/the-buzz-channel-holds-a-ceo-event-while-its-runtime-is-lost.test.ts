@@ -661,3 +661,38 @@ describe("a discard is a decision that survives a restart", () => {
     expect(two.notifications).toEqual([]);
   });
 });
+
+describe("acceptance: through a restart and a relay re-subscribe, a discard holds and pending mail arrives once", () => {
+  it("delivers the discarded event 0 times and each normal pending message exactly once", async () => {
+    const core = makeCore();
+    bindCeo(core, ceoPub);
+    let saved: ChannelState | null = null;
+    const store: ChannelStateStore = { load: () => saved, save: (state) => void (saved = state) };
+    const first = mention(ceoKey, "pending before the switch", 1_999_900);
+    const held = mention(ceoKey, "for A only", 1_999_910);
+    const during = mention(ceoKey, "sent once A is back", 1_999_920);
+    const later = mention(ceoKey, "queued while the channel was down", 1_999_930);
+    const rows = [{ eventId: first.id, event: first }];
+    const one = await run(core, store, () => rows);
+    lose(core);
+    await one.hear(held);
+    rows.push({ eventId: held.id, event: held });
+    bindCeo(core, getPublicKey(generateSecretKey()));
+    await one.poll();
+    expect(one.diagnostics.join("\n")).toContain(`discarding held event ${held.id}`);
+    revoke(core, "CEO rotated back");
+    bindCeo(core, ceoPub);
+    await one.hear(during);
+    rows.push({ eventId: during.id, event: during });
+    one.relay.close();
+    rows.push({ eventId: later.id, event: later });
+    // The daemon still lists every row; the restarted channel reads them, re-subscribes, and the relay replays all four.
+    const two = await run(core, store, () => rows);
+    await two.connect();
+    for (const event of [first, held, during, later]) await two.hear(event);
+    await two.poll();
+    const delivered = [...one.notifications, ...two.notifications].map((n) => n.content);
+    expect(delivered.filter((content) => content === held.content)).toHaveLength(0);
+    for (const message of [first, during, later]) expect(delivered.filter((content) => content === message.content)).toHaveLength(1);
+  });
+});
