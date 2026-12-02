@@ -17,7 +17,7 @@ import { buildNoRepositoryCandidateSnapshot, candidateSnapshotDigest, type Candi
 import { callCtoToolAsOwner } from "../helpers/bootstrap-plan.ts";
 import { CONTRACT_CHANGE_CONTRACT, WORKFLOW, WORKFLOW_PATH } from "../helpers/contract-change.ts";
 import { cleanupTempDirs, commitAll, gitSync, makeRepo, writeFiles } from "../helpers/fixtures.ts";
-import { FIRST_IDENTITY, createRun, firstManifest, firstPlan, operatorRegisteredProject, revisionsFor, unitTestsWorkflow } from "../helpers/first-activation.ts";
+import { FIRST_IDENTITY, createRun, firstManifest, firstPlan, lintWorkflow, operatorRegisteredProject, revisionsFor, unitTestsWorkflow } from "../helpers/first-activation.ts";
 import { driveToReviewedCandidate, makeHarness, reviewerPass, type Harness } from "../helpers/harness.ts";
 
 afterAll(cleanupTempDirs);
@@ -67,15 +67,19 @@ const SECOND_IDENTITY = "github:acme/second";
 /**
  * An operator-registered NULL project, a dispatched first-activation run and its PLAN, not yet submitted.
  * With `secondCheckout`, the project also registers a `secondary` repository there, and M1 names it.
+ * With `manifestFile`, the bound commit also commits `.agent-control-plane/project.json` with its text.
  */
 const firstActivation = async (
   planText: Record<string, unknown> = PLAN_TEXT,
   workflows: Parameters<typeof firstManifest>[1] = [unitTestsWorkflow],
-  options: { secondCheckout?: string } = {},
+  options: { secondCheckout?: string; manifestFile?: (projectId: string) => string } = {},
 ): Promise<FirstActivation> => {
-  const repoPath = makeRepo({ "README.md": "# fixture\n", "verify.js": "console.log('ok')\n", [WORKFLOW_PATH]: WORKFLOW }, "dev");
-  const h = makeHarness({ repoPath });
   const projectId = `review-packet-${++projectSeq}`;
+  const repoPath = makeRepo({
+    "README.md": "# fixture\n", "verify.js": "console.log('ok')\n", [WORKFLOW_PATH]: WORKFLOW,
+    ...(options.manifestFile === undefined ? {} : { ".agent-control-plane/project.json": options.manifestFile(projectId) }),
+  }, "dev");
+  const h = makeHarness({ repoPath });
   const project = await operatorRegisteredProject(h, projectId);
   if (options.secondCheckout !== undefined) {
     const second = await h.cp.repositories.register({
@@ -423,6 +427,55 @@ describe("#1255: the CONTRACT_CHANGE first-activation packet carries the PLAN an
       const again = await review(bare);
       expect(again.allowed, JSON.stringify(again)).toBe(true);
       expect(contractChangePrompts(r.h).at(-1)).toContain("MISSING: ACP stored no readback for this candidate");
+    } finally { r.h.cp.close(); }
+  }, 60_000);
+});
+
+describe("run_8955fd4a: the first-activation packet carries ACP's own read of project.json at the bound commit", () => {
+  const manifestReadsOf = (prompt: string) =>
+    fencedJsonAfter(prompt, "### Manifest file at the bound commits, as ACP read it") as Array<Record<string, unknown>>;
+
+  it("the committed manifest is the submitted one: commit, blob id, computed digest and match:true", async () => {
+    const r = await firstActivation(PLAN_TEXT, [unitTestsWorkflow], {
+      manifestFile: (projectId) => `${JSON.stringify(firstManifest(projectId), null, 2)}\n`,
+    });
+    try {
+      r.h.scripted.script({ match: /Contract change review/, text: reviewerPass([r.coverage]) });
+      const result = await submit(r);
+      expect(result.allowed, JSON.stringify(result)).toBe(true);
+      expect(manifestReadsOf(contractChangePrompts(r.h)[0]!)).toEqual([{
+        repositoryIdentity: FIRST_IDENTITY,
+        commitSha: r.bound,
+        path: ".agent-control-plane/project.json",
+        submittedDigest: manifestDigest(r.m1),
+        status: "READ",
+        blobSha: gitSync(r.repoPath, ["rev-parse", `${r.bound}:.agent-control-plane/project.json`]),
+        computedDigest: manifestDigest(r.m1),
+        match: true,
+      }]);
+    } finally { r.h.cp.close(); }
+  }, 60_000);
+
+  it("the committed manifest is another one: its own computed digest and match:false, and a review quoting it is stored", async () => {
+    const r = await firstActivation(PLAN_TEXT, [unitTestsWorkflow], {
+      manifestFile: (projectId) => JSON.stringify(firstManifest(projectId, [unitTestsWorkflow, lintWorkflow])),
+    });
+    try {
+      const committed = manifestDigest(firstManifest(r.projectId, [unitTestsWorkflow, lintWorkflow]));
+      expect(committed).not.toBe(manifestDigest(r.m1));
+      r.h.scripted.script({ match: /Contract change review/, text: blocking(r, "nothing", `project.json at the bound commit digests to ${committed}`) });
+      const result = await submit(r);
+      expect(result.allowed && result.value.stage, JSON.stringify(result)).toBe("REVISION_REQUIRED");
+      expect(manifestReadsOf(contractChangePrompts(r.h)[0]!)).toEqual([expect.objectContaining({
+        commitSha: r.bound,
+        status: "READ",
+        blobSha: gitSync(r.repoPath, ["rev-parse", `${r.bound}:.agent-control-plane/project.json`]),
+        computedDigest: committed,
+        submittedDigest: manifestDigest(r.m1),
+        match: false,
+      })]);
+      const stored = r.h.cp.artifacts.list<ReviewPacket>(r.run.runId, "BLIND_REVIEW").at(-1)!.content;
+      expect(stored.findings[0]!.detail).toContain(committed);
     } finally { r.h.cp.close(); }
   }, 60_000);
 });
