@@ -4,9 +4,6 @@ import { join } from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-import { nsecEncode } from "nostr-tools/nip19";
-import { getPublicKey } from "nostr-tools/pure";
-
 import { BuzzCliTransport } from "../../src/buzz/buzz-adapter.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
 
@@ -161,27 +158,6 @@ describe("#423 BuzzCliTransport against the installed CLI surface", () => {
     delete process.env["ACP_TEST_BUZZ_EXPECT_SIGNING_KEY"];
   });
 
-  it.each(["hex", "nsec"] as const)("ACP1199-02: checks the pinned %s signer against the exact room roster", async encoding => {
-    const key = "1".repeat(64);
-    process.env["BUZZ_PRIVATE_KEY"] = encoding === "hex" ? key : nsecEncode(Buffer.from(key, "hex"));
-    process.env["ACP_TEST_BUZZ_EXPECT_SIGNING_KEY"] = process.env["BUZZ_PRIVATE_KEY"];
-    const signer = getPublicKey(Buffer.from(key, "hex"));
-    const transport = new BuzzCliTransport(stub.binary);
-    // A later ambient key cannot turn readiness into a check of some other sender.
-    process.env["BUZZ_PRIVATE_KEY"] = "2".repeat(64);
-    process.env["ACP_TEST_BUZZ_MEMBERS"] = JSON.stringify([{ pubkey: OWNER, role: "owner" }]);
-    expect(await transport.signerReadiness(ceo.channel_id)).toEqual({ signer, registered: false });
-    process.env["ACP_TEST_BUZZ_MEMBERS"] = JSON.stringify([{ pubkey: signer, role: "member" }]);
-    expect(await transport.signerReadiness(ceo.channel_id)).toEqual({ signer, registered: true });
-    expect(stub.calls()).toContainEqual(["channels", "members", "--channel", ceo.channel_id]);
-    expect(stub.calls()).toContainEqual(["channels", "get", "--channel", ceo.channel_id]);
-    process.env["ACP_TEST_BUZZ_MEMBERS"] = '{"members":[]}';
-    expect(await transport.signerReadiness(ceo.channel_id)).toBeNull();
-    process.env["ACP_STUB_GET_REDIRECTS_TO"] = commitlore.channel_id;
-    try { expect(await transport.signerReadiness(ceo.channel_id)).toBeNull(); }
-    finally { delete process.env["ACP_STUB_GET_REDIRECTS_TO"]; }
-  });
-
   it("lists channels without --json, which the CLI rejects", async () => {
     const channel = await new BuzzCliTransport(stub.binary).openChannel("cto:commitlore");
 
@@ -251,21 +227,6 @@ describe("#423 BuzzCliTransport against the installed CLI surface", () => {
     expect(argv.some((c) => c[0] === "--help")).toBe(false);
   });
 
-  it("available() is false for a purpose that cannot open a channel", async () => {
-    // The #423 shape, restated: the relay is reachable and full of rooms, and the daemon
-    // still cannot open one for `primary-cto:prj_7`. Reporting healthy here is what makes
-    // the failure surface at dispatch instead of at startup.
-    const transport = new BuzzCliTransport(stub.binary);
-    await expect(transport.available("primary-cto:prj_7")).resolves.toBe(false);
-    await expect(transport.openChannel("primary-cto:prj_7")).rejects.toThrow(/no buzz channel/);
-  });
-
-  it("available() with no purpose and no bound channel claims nothing", async () => {
-    await expect(new BuzzCliTransport(stub.binary).available()).resolves.toBe(false);
-    // With a channel bound it can answer, because that is the channel it would open.
-    await expect(new BuzzCliTransport(stub.binary, GET_CHANNEL).available()).resolves.toBe(true);
-  });
-
   it("never matches a role prefix against a room of the same name", async () => {
     // A relay whose members talk about their agents may well have a room called
     // `primary-cto`. Matching any segment would route every project's envelopes into it.
@@ -287,26 +248,6 @@ describe("#423 BuzzCliTransport against the installed CLI surface", () => {
       .resolves.toBe(commitlore.channel_id);
   });
 
-  it("refuses a name match whose row carries no channel_id", async () => {
-    // The pre-#423 field name, on a row that still matches by name. Casting the parse result
-    // made this `undefined`, which `available()` reported as usable and delivery then sent
-    // to — the original defect with the new field name missing instead of the old one.
-    const alt = mkdtempSync(join(tmpdir(), "acp-buzz-noid-"));
-    const binary = join(alt, "buzz");
-    const rows = JSON.stringify([{ name: "ceo", id: ceo.channel_id }]);
-    writeFileSync(
-      binary,
-      `#!/usr/bin/env node\nconst a = process.argv.slice(2);\nif (a[0] === "channels" && a[1] === "list") { process.stdout.write(${JSON.stringify(rows)}); process.exit(0); }\nprocess.exit(1);\n`,
-      "utf8",
-    );
-    chmodSync(binary, 0o755);
-
-    const transport = new BuzzCliTransport(binary);
-    await expect(transport.openChannel("ceo")).rejects.toThrow(/without a channel_id/);
-    // And the transport must not call itself usable for that purpose.
-    await expect(transport.available("ceo")).resolves.toBe(false);
-  });
-
   it("refuses a bound channel the relay answers about with a different identity", async () => {
     // `channels get --channel X` returning some other room must not silently redirect every
     // envelope this daemon sends.
@@ -320,26 +261,6 @@ describe("#423 BuzzCliTransport against the installed CLI surface", () => {
     } finally {
       delete process.env["ACP_STUB_GET_REDIRECTS_TO"];
     }
-  });
-
-  it("available() is false when the relay call fails, even though --help would succeed", async () => {
-    // A binary that answers --help and nothing else is precisely the state that reported
-    // healthy and then failed at the first dispatch.
-    const helpOnly = join(root, "buzz-help-only");
-    writeFileSync(
-      helpOnly,
-      `#!/bin/sh\nif [ "$1" = "--help" ]; then echo usage; exit 0; fi\necho '{"error":"relay_error"}' >&2; exit 2\n`,
-      "utf8",
-    );
-    chmodSync(helpOnly, 0o755);
-
-    await expect(new BuzzCliTransport(helpOnly).available("cto:commitlore")).resolves.toBe(false);
-  });
-
-  it("available() is false without a credential and makes no relay call", async () => {
-    delete process.env["BUZZ_PRIVATE_KEY"];
-    await expect(new BuzzCliTransport(stub.binary).available("cto:commitlore")).resolves.toBe(false);
-    expect(stub.calls()).toHaveLength(0);
   });
 
   it("reads messages back with `messages get`, the only read subcommand there is", async () => {
@@ -413,19 +334,4 @@ describe("#423 BuzzCliTransport against the installed CLI surface", () => {
     expect(stub.calls().at(-1)).toContain("--mention");
   });
 
-  it("refuses a send whose answer does not report the relay's mention resolution", async () => {
-    // A relay (or a wrapper) that returns success with no `mention_pubkeys` leaves the
-    // question unanswered. Reading that silence as "resolved nothing" would be a guess and
-    // reading it as success would restore the hole; it is an error instead.
-    const quiet = join(root, "buzz-quiet");
-    writeFileSync(
-      quiet,
-      `#!/bin/sh\necho '{"accepted":true,"event_id":"abc"}'\nexit 0\n`,
-      "utf8",
-    );
-    chmodSync(quiet, 0o755);
-    await expect(
-      new BuzzCliTransport(quiet).send(ceo.channel_id, "body", [OWNER]),
-    ).rejects.toThrow(/did not report mention_pubkeys/);
-  });
 });

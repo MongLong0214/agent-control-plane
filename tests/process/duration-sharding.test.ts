@@ -24,7 +24,7 @@ describe("duration-based test placement", () => {
   });
 
   it("puts measured long files on separate runners", async () => {
-    const files = [file("tests/process/host-project-provisioner.test.ts"), file("tests/unit/deploy-launchd.test.ts"),
+    const files = [file("tests/scenarios/branch-publish.test.ts"), file("tests/unit/deploy-launchd.test.ts"),
       ...Array.from({ length: 8 }, (_, i) => file(`tests/new-${i}.test.ts`))];
     const shards = await Promise.all([1, 2].map(i => sequencer(i, 2).shard(files)));
     expect(shards.some(s => s.includes(files[0]!) && s.includes(files[1]!))).toBe(false);
@@ -35,7 +35,7 @@ describe("duration-based test placement", () => {
   });
 
   it("keeps the process witness after all parallel files even when it is longer", async () => {
-    const serial = file("tests/process/host-project-provisioner.test.ts", 1);
+    const serial = file("tests/scenarios/branch-publish.test.ts", 1);
     const parallel = file("tests/new.test.ts");
     expect(await sequencer(1, 1).sort([serial, parallel])).toEqual([parallel, serial]);
   });

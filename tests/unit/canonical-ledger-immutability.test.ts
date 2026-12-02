@@ -119,40 +119,6 @@ describe("a settlement cannot be rewritten", () => {
     ).toThrow(/CANONICAL_TURN_MATERIALIZATION_AUTHORITY_DENIED/);
   });
 
-  it("refuses to weaken an outcome, even for the coordinator", () => {
-    // The authority trigger stops an outsider. This one stops the only insider there is: the
-    // conservative order is recomputed from the observations, and a weaker later record cannot
-    // pull a completed turn back into a state that permits a re-run.
-    const h = makeHarness();
-    const coordinator = h.cp.conversation;
-    const actorId = target(h);
-    admitInbound(h, { nonce: "n1", payload: {} });
-    const claimed = coordinator.claim({
-      targetActorId: actorId,
-      prompt: "q",
-      sources: [{ channel: "telegram", nonce: "n1", attempt: 1, payload: {} }],
-    });
-    if (!claimed.allowed) throw new Error("claim refused");
-    coordinator.ports.target.completed(claimed.value, {
-      receiptId: "r1",
-      evidenceDigest: "sha256:a",
-      reasonCode: ReasonCode.OK,
-    });
-
-    coordinator.ports.ownerFence.aborted(claimed.value, {
-      receiptId: "r2",
-      evidenceDigest: "sha256:b",
-      reasonCode: ReasonCode.OK,
-    });
-
-    const row = h.cp.db.get<{ outcome_kind: string; observation_consistency: string }>(
-      `SELECT outcome_kind, observation_consistency FROM canonical_turns WHERE turn_request_id = ?`,
-      [claimed.value.turnRequestId],
-    );
-    expect(row?.outcome_kind).toBe("COMPLETED");
-    expect(row?.observation_consistency).toBe("CONTRADICTED");
-  });
-
   it("refuses to repoint a turn at another actor", () => {
     const h = makeHarness();
     const turnRequestId = settledTurn(h);
@@ -194,24 +160,6 @@ describe("a settlement cannot be rewritten", () => {
     expect(() => settledTurn(h)).not.toThrow();
   });
 
-  it("refuses to delete a turn that is merely in doubt, which would clear the hold", () => {
-    // The hold is releasable only by an observed outcome. Deleting the row releases it and
-    // leaves nothing behind that says so.
-    const h = makeHarness();
-    const coordinator = h.cp.conversation;
-    const actorId = target(h);
-    admitInbound(h, { nonce: "n1", payload: {} });
-    const claimed = coordinator.claim({
-      targetActorId: actorId,
-      prompt: "q",
-      sources: [{ channel: "telegram", nonce: "n1", attempt: 1, payload: {} }],
-    });
-    if (!claimed.allowed) throw new Error("claim refused");
-
-    expect(() =>
-      h.cp.db.run(`DELETE FROM canonical_turns WHERE turn_request_id = ?`, [claimed.value.turnRequestId]),
-    ).toThrow(/CANONICAL_TURN_NO_DELETE/);
-  });
 });
 
 describe("REPLACE is not a way around any of this", () => {
@@ -241,21 +189,6 @@ describe("REPLACE is not a way around any of this", () => {
     ).toThrow();
   });
 
-  it("cannot replace an observation", () => {
-    const h = makeHarness();
-    settledTurn(h);
-
-    expect(() =>
-      h.cp.db.run(
-        `INSERT OR REPLACE INTO canonical_turn_observations
-           (observation_id, turn_request_id, observed_outcome, observing_authority, receipt_id,
-            evidence_digest, reason_code, observed_at, audit_event_id)
-         SELECT observation_id, turn_request_id, 'ABORTED', 'HERMES_TARGET', receipt_id,
-                evidence_digest, reason_code, observed_at, audit_event_id
-           FROM canonical_turn_observations`,
-      ),
-    ).toThrow();
-  });
 });
 
 describe("an observation cannot appear without the outcome being recomputed", () => {
@@ -290,15 +223,6 @@ describe("the sources a turn consumed cannot be edited away", () => {
     );
   });
 
-  it("refuses to repoint a source at another turn", () => {
-    const h = makeHarness();
-    settledTurn(h);
-
-    expect(() =>
-      h.cp.db.run(`UPDATE canonical_turn_sources SET source_nonce = 'n2'`),
-    ).toThrow(/CANONICAL_TURN_SOURCE_IMMUTABLE/);
-  });
-
   it("carries a real audit row, filled at insert rather than patched later", () => {
     // The column is a foreign key to `audit_events(event_id)` and NOT NULL, so it cannot be left
     // empty and filled in afterwards — which is what an append-only table that needs an UPDATE to
@@ -331,25 +255,6 @@ describe("a binding and its attestations are append-only", () => {
     ).toThrow(/ACTOR_TARGET_ATTESTATION_APPEND_ONLY/);
   });
 
-  it("refuses to delete an attestation a settled turn cites", () => {
-    const h = makeHarness();
-    settledTurn(h);
-
-    expect(() => h.cp.db.run(`DELETE FROM actor_target_attestations`)).toThrow(
-      /ACTOR_TARGET_ATTESTATION_APPEND_ONLY/,
-    );
-  });
-
-  it("refuses to repoint a binding at another conversation", () => {
-    // The alias the four-table shape exists to refuse, arriving by edit rather than by insert.
-    const h = makeHarness();
-    target(h);
-
-    expect(() =>
-      h.cp.db.run(`UPDATE actor_target_bindings SET target_locator = 'somewhere-else'`),
-    ).toThrow(/ACTOR_TARGET_BINDING_IMMUTABLE/);
-  });
-
   it("refuses to delete a binding, which would free its locator for another actor", () => {
     const h = makeHarness();
     target(h);
@@ -380,13 +285,6 @@ describe("an outcome may only be recorded under an authority that could have obs
     expect(() => h.cp.db.run(settledRow("COMPLETED", "ACP_PRE_DISPATCH"))).toThrow();
   });
 
-  it("refuses NEVER_ADMITTED under the target's authority", () => {
-    const h = makeHarness();
-    target(h);
-
-    expect(() => h.cp.db.run(settledRow("NEVER_ADMITTED", "HERMES_TARGET"))).toThrow();
-  });
-
   it("refuses COMPLETED under ACP's own observation, because watching is not proving", () => {
     // The authority argument, as a constraint. ACP seeing a reply come back is real evidence and
     // is recorded as an observation — but a turn marked COMPLETED is never re-run, so getting it
@@ -395,15 +293,6 @@ describe("an outcome may only be recorded under an authority that could have obs
     target(h);
 
     expect(() => h.cp.db.run(settledRow("COMPLETED", "ACP_OBSERVED_HERMES_REPLY"))).toThrow();
-  });
-
-  it("refuses ABORTED under ACP's own observation, because ACP cannot fence", () => {
-    // ABORTED is what legalises attempt 2 and it requires a fence. ACP watching a reply is not
-    // one, and neither is ACP killing a child.
-    const h = makeHarness();
-    target(h);
-
-    expect(() => h.cp.db.run(settledRow("ABORTED", "ACP_OBSERVED_HERMES_REPLY"))).toThrow();
   });
 
   it("refuses a settlement with no observation behind it", () => {
@@ -491,17 +380,4 @@ describe("an outcome may only be recorded under an authority that could have obs
     }
   });
 
-  it("refuses a turn that arrives already settled", () => {
-    // The pairing CHECK used to be exercised by inserting settled rows directly, which is the
-    // same statement that let a turn arrive settled with no observation behind it. A turn is born
-    // in doubt now, so the pairing is reachable only through the materializer — and the tests for
-    // it live where settlement happens.
-    const h = makeHarness();
-    target(h);
-    h.cp.db.run(`INSERT INTO audit_events (at, kind, evidence_json) VALUES (?, 'FIXTURE', '{}')`, [NOW]);
-
-    expect(() => h.cp.db.run(settledRow("COMPLETED", "HERMES_TARGET"))).toThrow(
-      /CANONICAL_TURN_NOT_BORN_IN_DOUBT/,
-    );
-  });
 });

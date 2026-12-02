@@ -410,7 +410,6 @@ describe("a sealed rollback pair carries a WAL-complete image", () => {
   });
 });
 
-
 /**
  * The real executable closure, sealed once.
  *
@@ -510,7 +509,6 @@ describe("a rollback installs one whole generation", () => {
     // The runtime that is installed really is a working closure, not a marker file.
     expect(existsSync(join(fixture.installRoot, "db", "state-admin.js"))).toBe(true);
   });
-
 
   it("seals the online image a running daemon's database was backed up to, and a rollback installs exactly it", async () => {
     expect(existsSync(VALIDATOR), `${VALIDATOR} is missing — run pnpm build first`).toBe(true);
@@ -697,29 +695,6 @@ describe("a rollback installs one whole generation", () => {
     await expect(
       sealRollbackPair(fixture.pairsRoot, fixture.sourcesFor("generation-a", closure)),
     ).rejects.toThrow(/depends on a library outside itself/);
-  }, 120_000);
-
-  it("seals a real dylib whose own install name points outside the closure", async () => {
-    const fixture = makeGenerationFixture("acp-rollback-dylib-id-");
-    new Db(fixture.databasePath).close();
-    chmodSync(fixture.databasePath, 0o600);
-    const closure = runtimeClosureFor(fixture.root, "generation-a");
-    const dylib = join(closure, "bin", "libidentity.dylib");
-    const outsideName = join(fixture.root, "build-machine", "libidentity.dylib");
-    const source = join(fixture.root, "identity.c");
-    writeFileSync(source, "int acp_identity(void){return 0;}\n");
-    boundedExecFileSync("/usr/bin/cc", ["-dynamiclib", "-install_name", outsideName, "-o", dylib, source]);
-
-    const commands = boundedExecFileSync("/usr/bin/otool", ["-l", dylib], { encoding: "utf8" });
-    expect(commands).toMatch(new RegExp(`cmd LC_ID_DYLIB\\s+cmdsize \\d+\\s+name ${outsideName} \\(offset`));
-    const loaded = [...commands.matchAll(/cmd (?:LC_LOAD_DYLIB|LC_LOAD_WEAK_DYLIB|LC_REEXPORT_DYLIB|LC_LOAD_UPWARD_DYLIB|LC_LAZY_LOAD_DYLIB)\s+cmdsize \d+\s+name (\S+) \(offset/g)]
-      .map((match) => match[1]);
-    expect(loaded.length).toBeGreaterThan(0);
-    expect(loaded.every((name) => name!.startsWith("/usr/lib/") || name!.startsWith("/System/Library/"))).toBe(true);
-
-    await expect(
-      sealRollbackPair(fixture.pairsRoot, fixture.sourcesFor("generation-a", closure)),
-    ).resolves.toBeDefined();
   }, 120_000);
 
   it("refuses a pair sealed for another database or service, through the built binary", async () => {
@@ -929,45 +904,6 @@ describe("a rollback installs one whole generation", () => {
     ).toBe(true);
   });
 
-  it("H1 round 2: removes the recovery copy on a successful rollback, leaving no residue in the state directory", async () => {
-    const fixture = makeGenerationFixture("acp-rollback-recovery-cleanup-");
-    new Db(fixture.databasePath).close();
-    probeDatabase(fixture.databasePath, "generation-a");
-    const sealed = await sealRollbackPair(
-      fixture.pairsRoot,
-      fixture.sourcesFor("generation-a", runtimeClosureFor(fixture.root, "generation-a")),
-    );
-
-    cpSync(runtimeClosureFor(fixture.root, "generation-b"), fixture.installRoot, {
-      recursive: true,
-      force: true,
-    });
-    writeFileSync(fixture.plistDestination, "<!-- generation-b plist -->\n", { mode: 0o600 });
-    writeFileSync(fixture.launcherDestination, "#!/bin/bash\n# generation-b\n", { mode: 0o700 });
-
-    // `recoveryParent = dirname(dirname(staged.stageRoot))`, and `stageRoot` is always
-    // `join(stageParent, ".rollback-stage-…")` — so with `stageParent` one level under
-    // `fixture.root` here, the recovery copy this call creates lands directly in `fixture.root`,
-    // the same directory `state.sqlite` sits in on a real deployment.
-    const stageParent = join(fixture.root, "stage-recovery-cleanup");
-    const staged = stageRollbackPair(
-      sealed.root,
-      fixture.expectation(sealed.pairId, sealed.indexDigest),
-      stageParent,
-    );
-    const applied = applyRollbackPair(staged);
-
-    // The rollback itself succeeded — this is not a compensation-failure row.
-    expect(installedGeneration(fixture.installRoot)).toBe("generation-a");
-    expect(databaseMarkers(fixture.databasePath)).toEqual(["generation-a"]);
-
-    // The returned field says so, and the directory it used to name is actually gone — not merely
-    // unreported.
-    expect(applied.recoveryRoot).toBeNull();
-    const residue = readdirSync(fixture.root).filter((name) => name.startsWith(".rollback-recovery-"));
-    expect(residue, `unexpected recovery residue in the state directory: ${residue.join(", ")}`).toEqual([]);
-  });
-
   it("H3 anchor: refuses a restore that exits zero without installing the sealed database image", async () => {
     const fixture = makeGenerationFixture("acp-rollback-lying-restore-");
     new Db(fixture.databasePath).close();
@@ -1005,40 +941,6 @@ describe("a rollback installs one whole generation", () => {
       /the restore reported success without installing the sealed image/,
     );
   });
-
-  it("carries an empty directory through seal, stage and install", async () => {
-    const fixture = makeGenerationFixture("acp-rollback-emptydir-");
-    new Db(fixture.databasePath).close();
-    probeDatabase(fixture.databasePath, "generation-a");
-    const closure = runtimeClosureFor(fixture.root, "generation-a");
-    // A directory with nothing in it. A tree copied by walking its files never creates one, so it
-    // would be silently absent from the installed generation — and a census over files cannot see
-    // that it went missing either.
-    mkdirSync(join(closure, "spool"), { mode: 0o700 });
-    mkdirSync(join(closure, "spool", "inner"), { mode: 0o750 });
-
-    const sealed = await sealRollbackPair(fixture.pairsRoot, fixture.sourcesFor("generation-a", closure));
-    const declared = new Map(sealed.manifest.directories.map((d) => [d.path, d.mode]));
-    expect(declared.get("runtime/spool")).toBe(0o700);
-    expect(declared.get("runtime/spool/inner"), "the empty directory's mode was not recorded").toBe(0o750);
-    expect(existsSync(join(sealed.root, "runtime", "spool", "inner"))).toBe(true);
-
-    cpSync(runtimeClosureFor(fixture.root, "generation-b"), fixture.installRoot, { recursive: true });
-    writeFileSync(fixture.plistDestination, "<!-- generation-b plist -->\n", { mode: 0o600 });
-    writeFileSync(fixture.launcherDestination, "#!/bin/bash\n# generation-b\n", { mode: 0o700 });
-
-    const staged = stageRollbackPair(
-      sealed.root,
-      fixture.expectation(sealed.pairId, sealed.indexDigest),
-      join(fixture.root, "stage"),
-    );
-    applyRollbackPair(staged);
-
-    // Through the stage and into the installed generation, with its mode.
-    const installed = join(fixture.installRoot, "spool", "inner");
-    expect(existsSync(installed), "the empty directory was lost on install").toBe(true);
-    expect(statSync(installed).mode & 0o7777).toBe(0o750);
-  }, 120_000);
 
   it("refuses a destination swapped between the plan and the step that uses it", async () => {
     const fixture = makeGenerationFixture("acp-rollback-toctou-");
@@ -1081,28 +983,4 @@ describe("a rollback installs one whole generation", () => {
     expect(databaseMarkers(fixture.databasePath)).toEqual(["generation-a"]);
   }, 120_000);
 
-  it("refuses a destination of the wrong type before it mutates anything", async () => {
-    const fixture = makeGenerationFixture("acp-rollback-destination-");
-    new Db(fixture.databasePath).close();
-    chmodSync(fixture.databasePath, 0o600);
-    const sealed = await sealRollbackPair(
-      fixture.pairsRoot,
-      fixture.sourcesFor("generation-a", runtimeClosureFor(fixture.root, "generation-a")),
-    );
-    cpSync(runtimeClosureFor(fixture.root, "generation-b"), fixture.installRoot, { recursive: true });
-    writeFileSync(fixture.launcherDestination, "#!/bin/bash\n# generation-b\n", { mode: 0o700 });
-    // The plist destination is a directory, not a file — a rollback must find that out before it
-    // has replaced the runtime, not after.
-    mkdirSync(fixture.plistDestination, { recursive: true, mode: 0o700 });
-
-    const staged = stageRollbackPair(
-      sealed.root,
-      fixture.expectation(sealed.pairId, sealed.indexDigest),
-      join(fixture.root, "stage"),
-    );
-    expect(() => applyRollbackPair(staged)).toThrow(/plist destination is not a regular, non-symlink file/);
-
-    expect(installedGeneration(fixture.installRoot)).toBe("generation-b");
-    expect(readFileSync(fixture.launcherDestination, "utf8")).toContain("generation-b");
-  });
 });

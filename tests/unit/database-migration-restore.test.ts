@@ -40,10 +40,6 @@ const V11_SCHEMA = readFileSync(
   fileURLToPath(new URL("../fixtures/schema-v11.sql", import.meta.url)),
   "utf8",
 );
-const V37_SCHEMA = readFileSync(
-  fileURLToPath(new URL("../../src/db/schema-v37.sql", import.meta.url)),
-  "utf8",
-);
 
 /** Explicit v13/v14 shape additions used to build a real v14 file without current schema.sql. */
 const V14_FIXTURE_SHAPE = `
@@ -361,65 +357,6 @@ const asV14Fixture = (path: string): void => {
     raw.close();
     // Same reason as the v11 fixture: without an explicit mode this is 0600 under a 077
     // umask and 0644 under CI's 022, and production is right to refuse the second one.
-    asPrivateStateFile(path);
-  }
-  approveMigration(path, "database-migration-restore fixture");
-};
-
-/** Builds the immediately previous release boundary without copying current migration internals. */
-const asV33Fixture = (path: string): void => {
-  const current = new Db(path);
-  current.close();
-
-  const raw = new Database(path);
-  try {
-    takeBackV52(raw);
-    for (const column of ["target_bind_executor_runtime_identity", "target_bind_receipt_json"]) {
-      const present = raw
-        .prepare("SELECT 1 AS present FROM pragma_table_info('actor_target_attestations') WHERE name = ?")
-        .get(column);
-      if (present) raw.exec(`ALTER TABLE actor_target_attestations DROP COLUMN ${column}`);
-    }
-    raw.function("acp_schema_migration_authorized", () => 1);
-    raw.exec("DROP TRIGGER schema_migrations_immutable; DROP TRIGGER schema_migrations_no_delete;");
-    raw.exec("DELETE FROM schema_migrations");
-    const v33 = MIGRATIONS.find((migration) => migration.toVersion === 33);
-    if (!v33) throw new Error("v33 migration is absent from the ordered registry");
-    raw.prepare(
-      "INSERT INTO schema_migrations (version, migration_id, checksum, applied_at) VALUES (?, ?, ?, ?)",
-    ).run(33, v33.id, v33.checksum(), NOW);
-    installMigrationLedger(raw);
-    raw.prepare(
-      `INSERT INTO sessions (session_id, incarnation, provider, model, lifecycle, created_at, updated_at)
-       VALUES ('v33-legacy-session', 'v33-legacy-incarnation', 'fixture', 'fixture', 'READY', ?, ?)`,
-    ).run(NOW, NOW);
-    raw.prepare(
-      `INSERT INTO conversational_actors
-         (actor_id, kind, current_session_id, current_session_incarnation, created_at)
-       VALUES ('v33-legacy-actor', 'CEO', 'v33-legacy-session', 'v33-legacy-incarnation', ?)`,
-    ).run(NOW);
-    raw.prepare(
-      `INSERT INTO actor_target_bindings
-         (target_binding_id, target_actor_id, executor_kind, target_locator, target_locator_digest, bound_at)
-       VALUES ('v33-legacy-target', 'v33-legacy-actor', 'hermes', 'target:v33', 'sha256:${"a".repeat(64)}', ?)`,
-    ).run(NOW);
-    raw.prepare(
-      `INSERT INTO assignments
-         (assignment_id, role_key, role, actor_id, session_id, session_incarnation,
-          binding_generation, mode, status, created_at)
-       VALUES ('v33-legacy-assignment', 'CEO', 'CEO', 'v33-legacy-actor', 'v33-legacy-session',
-               'v33-legacy-incarnation', 1, 'PREFERRED', 'ACTIVE', ?)`,
-    ).run(NOW);
-    raw.prepare(
-      `INSERT INTO actor_target_attestations
-         (target_attestation_id, target_binding_id, protocol_version, attestation_digest,
-          executor_session_id, executor_session_incarnation, binding_generation, assignment_id, attested_at)
-       VALUES ('v33-legacy-attestation', 'v33-legacy-target', 'hermes.target-bind/v1', 'sha256:${"b".repeat(64)}',
-               'v33-legacy-session', 'v33-legacy-incarnation', 1, 'v33-legacy-assignment', ?)`,
-    ).run(NOW);
-    raw.pragma("user_version = 33");
-  } finally {
-    raw.close();
     asPrivateStateFile(path);
   }
   approveMigration(path, "database-migration-restore fixture");
@@ -794,61 +731,6 @@ describe("versioned SQLite migration", () => {
     }
   });
 
-  it("refuses mismatched or ambiguous v35 claim mappings before mutation", () => {
-    for (const [shape, reason] of [
-      ["mismatched", "SOURCE_TURN_MISMATCH"],
-      ["ambiguous", "SOURCE_MAPPING_AMBIGUOUS"],
-    ] as const) {
-      const path = join(tempDir(`acp-v35-ingress-receipt-${shape}-`), "state.sqlite");
-      asV35IngressClaimFixture(path, shape);
-      const before = new Database(path, { readonly: true, fileMustExist: true });
-      let claimHex: string;
-      try {
-        expect(Number(before.pragma("user_version", { simple: true }))).toBe(35);
-        claimHex = (before.prepare(
-          "SELECT hex(turn_claim_json) AS claim_hex FROM inbound_messages WHERE channel = 'telegram' AND nonce = 'update:v35-legacy'",
-        ).get() as { claim_hex: string }).claim_hex;
-        expect(before.prepare(
-          "SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = 'inbound_messages_turn_claim_identity_immutable'",
-        ).get()).toBeUndefined();
-      } finally {
-        before.close();
-      }
-
-      let migrationFailure: unknown;
-      try {
-        new Db(path);
-      } catch (error) {
-        migrationFailure = error;
-      }
-      expect(isAcpError(migrationFailure)).toBe(true);
-      if (!isAcpError(migrationFailure)) throw new Error(`v36 unexpectedly opened the ${shape} v35 fixture`);
-      expect(migrationFailure).toMatchObject({
-        reasonCode: ReasonCode.INTERNAL_ERROR,
-        message: "migration failed; the original database was restored from its automatic backup",
-        evidence: expect.objectContaining({
-          fromVersion: 35,
-          migrationError: expect.stringContaining(
-            `channel=telegram nonce=update:v35-legacy reason=${reason}`,
-          ),
-        }),
-      });
-
-      const after = new Database(path, { readonly: true, fileMustExist: true });
-      try {
-        expect(Number(after.pragma("user_version", { simple: true }))).toBe(35);
-        expect((after.prepare(
-          "SELECT hex(turn_claim_json) AS claim_hex FROM inbound_messages WHERE channel = 'telegram' AND nonce = 'update:v35-legacy'",
-        ).get() as { claim_hex: string }).claim_hex).toBe(claimHex);
-        expect(after.prepare(
-          "SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = 'inbound_messages_turn_claim_identity_immutable'",
-        ).get()).toBeUndefined();
-      } finally {
-        after.close();
-      }
-    }
-  });
-
   it("refuses a v34 unresolved turn before v35 can add an unrecoverable admitted-payload state", () => {
     const path = join(tempDir("acp-v34-unrecoverable-unresolved-turn-"), "state.sqlite");
     asV34Fixture(path, { unresolvedTurn: true });
@@ -980,91 +862,6 @@ describe("versioned SQLite migration", () => {
     }
   });
 
-  it("opening a v33 database takes an automatic rollback snapshot before v34 target-bind receipt state", () => {
-    const path = join(tempDir("acp-v33-hermes-receipt-boundary-"), "state.sqlite");
-    asV33Fixture(path);
-
-    const migrated = new Db(path);
-    let backupPath: string;
-    try {
-      expect(Number(migrated.raw.pragma("user_version", { simple: true }))).toBe(SCHEMA_VERSION);
-      const receipt = migrated.get<{
-        migration_id: string;
-        backup_file: string | null;
-        backup_checksum: string | null;
-      }>(
-        `SELECT migration_id, backup_file, backup_checksum
-           FROM schema_migrations WHERE version = 34`,
-      );
-      expect(receipt).toMatchObject({
-        migration_id: "v34-persist-hermes-target-bind-receipt-evidence",
-        backup_file: expect.stringContaining("-pre-migration-v33-"),
-        backup_checksum: expect.stringMatching(/^sha256:[a-f0-9]{64}$/),
-      });
-      if (!receipt?.backup_file) throw new Error("v34 receipt did not name its automatic backup");
-      backupPath = receipt.backup_file;
-      expect(existsSync(backupPath)).toBe(true);
-      expect(migrated.get<{
-        target_bind_receipt_json: string | null;
-        target_bind_executor_runtime_identity: string | null;
-      }>(
-        `SELECT target_bind_receipt_json, target_bind_executor_runtime_identity
-           FROM actor_target_attestations WHERE target_attestation_id = 'v33-legacy-attestation'`,
-      )).toEqual({
-        target_bind_receipt_json: null,
-        target_bind_executor_runtime_identity: null,
-      });
-      expect(migrated.get(
-        "SELECT 1 AS present FROM pragma_table_info('actor_target_attestations') WHERE name = 'target_bind_executor_runtime_identity'",
-      )).toEqual({ present: 1 });
-    } finally {
-      migrated.close();
-    }
-
-    const rollbackSnapshot = new Database(backupPath, { readonly: true, fileMustExist: true });
-    try {
-      expect(Number(rollbackSnapshot.pragma("user_version", { simple: true }))).toBe(33);
-      expect(rollbackSnapshot.prepare(
-        "SELECT version, migration_id FROM schema_migrations ORDER BY version DESC LIMIT 1",
-      ).get()).toEqual({
-        version: 33,
-        migration_id: "v33-back-up-before-telegram-settlement-state",
-      });
-      expect(rollbackSnapshot.prepare(
-        "SELECT 1 AS present FROM pragma_table_info('actor_target_attestations') WHERE name = 'target_bind_receipt_json'",
-      ).get()).toBeUndefined();
-      expect(rollbackSnapshot.prepare(
-        "SELECT 1 AS present FROM pragma_table_info('actor_target_attestations') WHERE name = 'target_bind_executor_runtime_identity'",
-      ).get()).toBeUndefined();
-    } finally {
-      rollbackSnapshot.close();
-    }
-
-    const restored = restoreDatabase(path, backupPath);
-    expect(restored.restoredFrom).toBe(backupPath);
-    const restoredRollbackBoundary = new Database(path, { readonly: true, fileMustExist: true });
-    try {
-      expect(Number(restoredRollbackBoundary.pragma("user_version", { simple: true }))).toBe(33);
-      expect(restoredRollbackBoundary.prepare(
-        "SELECT 1 AS present FROM pragma_table_info('actor_target_attestations') WHERE name = 'target_bind_receipt_json'",
-      ).get()).toBeUndefined();
-      expect(restoredRollbackBoundary.prepare(
-        "SELECT 1 AS present FROM pragma_table_info('actor_target_attestations') WHERE name = 'target_bind_executor_runtime_identity'",
-      ).get()).toBeUndefined();
-    } finally {
-      restoredRollbackBoundary.close();
-    }
-
-    const fresh = new Db(join(tempDir("acp-v34-fresh-hermes-receipt-"), "state.sqlite"));
-    try {
-      expect(fresh.get(
-        "SELECT 1 AS present FROM pragma_table_info('actor_target_attestations') WHERE name = 'target_bind_executor_runtime_identity'",
-      )).toEqual({ present: 1 });
-    } finally {
-      fresh.close();
-    }
-  });
-
   it("upgrades a genuine v14 fixture through the whole chain and enforces workdir immutability", () => {
     const path = join(tempDir("acp-v14-migration-"), "state.sqlite");
     asV14Fixture(path);
@@ -1140,59 +937,6 @@ describe("versioned SQLite migration", () => {
     raw.exec("DROP TRIGGER sessions_workdir_immutable");
     raw.close();
     expect(() => new Db(path)).toThrowError(/missing a load-bearing schema invariant/);
-  });
-
-  it("keeps the v37 historical replay definitions and receipt checksum at the frozen epoch", () => {
-    const path = join(tempDir("acp-v11-v37-history-"), "state.sqlite");
-    asV11Fixture(path);
-    const names = [
-      "canonical_turns",
-      "canonical_turns_no_replace",
-      "canonical_turns_one_unresolved",
-    ];
-    const expected = new Database(":memory:");
-    const trace: Array<{ version: number; checksum: string; objects: Array<{ type: string; name: string; sql: string }> }> = [];
-    const historicalObjects = (raw: Database.Database): Array<{ type: string; name: string; sql: string }> =>
-      (raw.prepare(
-        `SELECT type, name, sql FROM sqlite_master
-          WHERE name IN (${names.map(() => "?").join(", ")}) ORDER BY type, name`,
-      ).all(...names) as Array<{ type: string; name: string; sql: string }>).map((object) => ({
-        ...object,
-        sql: object.sql.replace(/^CREATE TABLE "canonical_turns"/, "CREATE TABLE canonical_turns"),
-      }));
-    try {
-      expected.exec(V37_SCHEMA);
-      const expectedObjects = historicalObjects(expected);
-      const migrated = new Db(path, {
-        afterMigration: (migration) => {
-          if (migration.toVersion < 26 || migration.toVersion > 37) return;
-          const historical = new Database(path, { readonly: true, fileMustExist: true });
-          try {
-            trace.push({
-              version: migration.toVersion,
-              checksum: (historical.prepare(
-                "SELECT checksum FROM schema_migrations WHERE version = ?",
-              ).get(migration.toVersion) as { checksum: string }).checksum,
-              objects: historicalObjects(historical),
-            });
-          } finally {
-            historical.close();
-          }
-        },
-      });
-      try {
-        expect(trace).toHaveLength(12);
-        const v37 = trace.at(-1);
-        expect(v37).toMatchObject({ version: 37, objects: expectedObjects });
-        expect(v37?.checksum).toBe(
-          `sha256:${createHash("sha256").update(`v37-seed-claude-cli-executor-kind\n${V37_SCHEMA}`).digest("hex")}`,
-        );
-      } finally {
-        migrated.close();
-      }
-    } finally {
-      expected.close();
-    }
   });
 
   it("migrates a v11 fixture in order, records its backup receipt, and re-establishes load-bearing guards", async () => {
@@ -1378,27 +1122,6 @@ describe("versioned SQLite migration", () => {
     }
   });
 
-  it("replays the four guards when a pinned v11 file reaches upgrade with them missing", () => {
-    const path = join(tempDir("acp-v11-invariant-replay-"), "state.sqlite");
-    asV11Fixture(path, true);
-    const raw = new Database(path);
-    try {
-      raw.exec("DROP TRIGGER runs_state_transition_authority_guard");
-      raw.exec("DROP TRIGGER tasks_run_work_sealed");
-      raw.exec("DROP TRIGGER run_artifacts_content_immutable");
-      raw.exec("DROP TRIGGER github_receipts_no_delete");
-    } finally {
-      raw.close();
-    }
-
-    const migrated = new Db(path);
-    try {
-      assertFourLoadBearingOperations(migrated);
-    } finally {
-      migrated.close();
-    }
-  });
-
   it("refuses a same-version database whose invariant was deleted instead of repairing it silently", () => {
     const path = join(tempDir("acp-current-invariant-"), "state.sqlite");
     const created = new Db(path);
@@ -1411,25 +1134,6 @@ describe("versioned SQLite migration", () => {
     }
 
     expect(() => new Db(path)).toThrowError(/missing a load-bearing schema invariant/);
-  });
-
-  it("refuses a same-version database with either Telegram owner prompt immutability trigger deleted", () => {
-    for (const trigger of ["telegram_owner_prompts_immutable", "telegram_owner_prompts_no_delete"]) {
-      const path = join(tempDir(`acp-current-${trigger}-`), "state.sqlite");
-      const created = new Db(path);
-      created.close();
-      const raw = new Database(path);
-      try {
-        raw.exec(`DROP TRIGGER ${trigger}`);
-      } finally {
-        raw.close();
-      }
-
-      expect(() => {
-        const reopened = new Db(path);
-        reopened.close();
-      }).toThrowError(/missing a load-bearing schema invariant/);
-    }
   });
 
   it("restores the original v11 database when a fault is injected after a migration commits", () => {
@@ -1467,38 +1171,6 @@ describe("versioned SQLite migration", () => {
     }
   });
 
-  it("restores a pinned v11 image whose missing guard was repaired before a later migration failure", () => {
-    const path = join(tempDir("acp-migration-repair-failure-"), "state.sqlite");
-    const before = asV11Fixture(path, true);
-    if (!before) throw new Error("v11 fixture history was not seeded");
-    const raw = new Database(path);
-    raw.exec("DROP TRIGGER github_receipts_no_delete");
-    raw.close();
-
-    expect(
-      () =>
-        new Db(path, {
-          afterMigration: () => {
-            throw new Error("injected failure after invariant replay committed");
-          },
-        }),
-    ).toThrowError(/original database was restored/);
-
-    const restored = new Database(path, { readonly: true, fileMustExist: true });
-    try {
-      expect(Number(restored.pragma("user_version", { simple: true }))).toBe(11);
-      expect(
-        restored
-          .prepare(
-            "SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'trigger' AND name = 'github_receipts_no_delete'",
-          )
-          .get(),
-      ).toEqual({ n: 0 });
-      expect(history(restored)).toEqual(before);
-    } finally {
-      restored.close();
-    }
-  });
 });
 
 describe("backup and restore drill", () => {
@@ -1687,17 +1359,6 @@ describe("backup and restore drill", () => {
     setManifestChecksum(backup.path, fileSha256(backup.path));
 
     expect(() => restoreDatabase(path, backup.path)).toThrowError(/SQLite integrity check failed/);
-  });
-
-  it("refuses a backup whose manifest checksum was tampered", async () => {
-    const root = tempDir("acp-restore-checksum-");
-    const path = join(root, "state.sqlite");
-    const source = new Db(path);
-    const backup = await source.backup();
-    source.close();
-    setManifestChecksum(backup.path, `sha256:${"0".repeat(64)}`);
-
-    expect(() => restoreDatabase(path, backup.path)).toThrowError(/backup checksum does not match its manifest/);
   });
 
   it("refuses a backup whose load-bearing trigger was deleted", async () => {

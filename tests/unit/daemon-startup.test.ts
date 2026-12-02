@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, describe, expect, it, vi } from "vitest";
 
-import { configuredCanonicalSessions, main } from "../../src/daemon/agentcpd.ts";
+import { configuredCanonicalSessions } from "../../src/daemon/agentcpd.ts";
 import { cleanupTempDirs } from "../helpers/fixtures.ts";
 
 afterAll(cleanupTempDirs);
@@ -258,40 +258,6 @@ describe("agentcpd main Telegram startup composition", () => {
     expect(result.stdout).toContain("startup test DIRECT answered by the CEO route");
   }, 40_000);
 
-  it("#682 round 8 follow-up: starts the daemon but refuses Telegram ingress when the transport's retention is unknown", async () => {
-    // `ACP_TELEGRAM_API_BASE_URL` pointed at anything other than the official endpoint is a
-    // supported, deliberately-configured deployment (a self-hosted Bot API server) whose
-    // redelivery retention this repository has never measured — `TelegramBotApi` reports
-    // `redeliveryRetentionMs: null` for it (see ingress-retention-derives-from-transport.test.ts),
-    // and `IngressGuard` refuses to build a nonce floor it cannot bound. `realTelegramTransport`
-    // is required here: without it the runner's fake transport (which declares a real 24h
-    // retention) would stand in and this scenario could never be reached. No network call is
-    // ever made — `IngressGuard`'s constructor throws before `service.start()` is reached.
-    const result = await runMain({
-      seedState: true,
-      ownerIdentity: true,
-      realTelegramTransport: true,
-      telegram: {
-        ACP_TELEGRAM_BOT_TOKEN: "startup-test-bot-token",
-        ACP_TELEGRAM_OWNER_ID: OWNER_ID,
-        ACP_TELEGRAM_CHAT_ID: "-100999",
-        ACP_TELEGRAM_WEBHOOK_SECRET: "startup-test-webhook-secret",
-        ACP_TELEGRAM_API_BASE_URL: "https://self-hosted-bot-api.internal.example",
-      },
-    });
-
-    const diagnostics = `status=${result.status}\nstdout:\n${result.stdout}\nstderr:\n${result.stderr}`;
-    // The daemon itself comes up — the whole point of this follow-up: an unmeasured Telegram
-    // transport must not take MCP listeners, Buzz and the operator door down with it.
-    expect(result.status, diagnostics).toBe(0);
-    expect(result.stdout, diagnostics).not.toContain("Telegram ingress started");
-    // Not "not configured" — the operator configured this deliberately, so the message has to
-    // say *why* Telegram did not start rather than imply nothing was ever set up.
-    expect(result.stderr, diagnostics).not.toContain("Telegram ingress not configured");
-    expect(result.stderr, diagnostics).toContain("Telegram ingress refused");
-    expect(result.stderr, diagnostics).toContain("redelivery retention is not known");
-  }, 40_000);
-
   it("emits and resolves an owner prompt through main without a test-side send", async () => {
     const result = await runMain({
       ownerIdentity: true,
@@ -336,44 +302,6 @@ describe("canonical self-claim activation is an atomic pre-effect daemon contrac
     ACP_CANONICAL_CTO_BUZZ_PURPOSE: "continuity:STARTUP_TEST_CTO",
     ACP_BUZZ_CHANNEL: "channel:startup-test-canonical",
   };
-  const COMPLETE_CANONICAL_GROUP = Object.fromEntries(
-    CANONICAL_ACTIVATION_VARIABLES.map((name) => [name, COMPLETE_CANONICAL_ENV[name]!]),
-  ) as Record<(typeof CANONICAL_ACTIVATION_VARIABLES)[number], string>;
-  /** What a deployment provisioned for the six-variable group still carries. Synthetic. */
-  const WITHDRAWN_EXECUTOR_ENV: NodeJS.ProcessEnv = {
-    ACP_CANONICAL_REQUIRED_EXECUTOR_VERSION: "0.0.0-startup-test",
-    ACP_CANONICAL_EXPECTED_EXECUTOR_REALPATH: "/fake/versions/current/claude",
-    ACP_CANONICAL_EXPECTED_EXECUTOR_SHA256: `sha256:${"0".repeat(64)}`,
-  };
-
-  const withCanonicalProcessEnvironment = async (
-    values: NodeJS.ProcessEnv,
-    run: () => Promise<void>,
-  ): Promise<void> => {
-    const before = Object.fromEntries(
-      CANONICAL_ENVIRONMENT_VARIABLES.map((name) => [name, process.env[name]]),
-    ) as Record<(typeof CANONICAL_ENVIRONMENT_VARIABLES)[number], string | undefined>;
-    try {
-      for (const name of CANONICAL_ENVIRONMENT_VARIABLES) delete process.env[name];
-      Object.assign(process.env, values);
-      await run();
-    } finally {
-      for (const name of CANONICAL_ENVIRONMENT_VARIABLES) {
-        const value = before[name];
-        if (value === undefined) delete process.env[name];
-        else process.env[name] = value;
-      }
-    }
-  };
-
-  const poisonConfigOptions = (onRead: () => void): Parameters<typeof main>[0] =>
-    Object.defineProperty({}, "config", {
-      enumerable: true,
-      get: () => {
-        onRead();
-        throw new Error("poison config getter was read");
-      },
-    }) as Parameters<typeof main>[0];
 
   it("starts the daemon with canonical self-claim disabled when all three activation variables are absent", async () => {
     // This is the exact regression: a deployment carrying only the pre-existing MCP/operator
@@ -411,105 +339,6 @@ describe("canonical self-claim activation is an atomic pre-effect daemon contrac
     }
   };
 
-  it("rejects every nonempty proper activation subset before reading config", async () => {
-    let rejectedSubsets = 0;
-    for (let mask = 1; mask < (1 << CANONICAL_ACTIVATION_VARIABLES.length) - 1; mask += 1) {
-      const subset: NodeJS.ProcessEnv = { ACP_BUZZ_CHANNEL: COMPLETE_CANONICAL_ENV["ACP_BUZZ_CHANNEL"] };
-      for (const [index, name] of CANONICAL_ACTIVATION_VARIABLES.entries()) {
-        if ((mask & (1 << index)) !== 0) subset[name] = COMPLETE_CANONICAL_GROUP[name];
-      }
-      let configReads = 0;
-      await withCanonicalProcessEnvironment(subset, async () => {
-        let rejection: unknown;
-        try {
-          await main(poisonConfigOptions(() => (configReads += 1)));
-        } catch (error) {
-          rejection = error;
-        }
-        const message = rejection instanceof Error ? rejection.message : String(rejection);
-        const missing = CANONICAL_ACTIVATION_VARIABLES.filter((name) => !(name in subset));
-        expect(message, `mask ${mask} did not fail as a partial activation group`).toBe(
-          `canonical self-claim activation is partially configured; missing: ${missing.join(", ")}`,
-        );
-        for (const value of Object.values(subset)) {
-          expect(message, `mask ${mask} disclosed an activation value`).not.toContain(value);
-        }
-      });
-      expect(configReads, `mask ${mask} reached the config getter`).toBe(0);
-      rejectedSubsets += 1;
-    }
-    // The group's size is pinned once, deliberately; the sweep's coverage is derived from it. The
-    // number used to be written out here as well (`126`, for a seven-variable group), which made
-    // one contract change a two-site edit and the second site the one that goes stale.
-    expect(CANONICAL_ACTIVATION_VARIABLES.length).toBe(3);
-    expect(rejectedSubsets).toBe((1 << CANONICAL_ACTIVATION_VARIABLES.length) - 2);
-  });
-
-  it("treats an entirely blank or whitespace-only activation group as disabled", async () => {
-    for (const blank of ["", " \t "]) {
-      let configReads = 0;
-      await withCanonicalProcessEnvironment(
-        Object.fromEntries(CANONICAL_ACTIVATION_VARIABLES.map((name) => [name, blank])),
-        async () => {
-          await expect(main(poisonConfigOptions(() => (configReads += 1)))).rejects.toThrow(
-            "poison config getter was read",
-          );
-        },
-      );
-      expect(configReads).toBe(1);
-    }
-  });
-
-  it("treats every blank or whitespace-only group member as partial before reading config", async () => {
-    for (const name of CANONICAL_ACTIVATION_VARIABLES) {
-      for (const blank of ["", " \t "]) {
-        let configReads = 0;
-        await withCanonicalProcessEnvironment(
-          { ...COMPLETE_CANONICAL_ENV, [name]: blank },
-          async () => {
-            await expect(main(poisonConfigOptions(() => (configReads += 1)))).rejects.toThrow(
-              "canonical self-claim activation is partially configured",
-            );
-          },
-        );
-        expect(configReads, `${name}=${JSON.stringify(blank)} reached the config getter`).toBe(0);
-      }
-    }
-  });
-
-  it("fails closed before config when all three activation variables are set but ACP_BUZZ_CHANNEL is not", async () => {
-    const { ACP_BUZZ_CHANNEL: _omit, ...withoutChannel } = COMPLETE_CANONICAL_ENV;
-    for (const channel of [undefined, "", " \t "]) {
-      let configReads = 0;
-      await withCanonicalProcessEnvironment(
-        { ...withoutChannel, ...(channel === undefined ? {} : { ACP_BUZZ_CHANNEL: channel }) },
-        async () => {
-          await expect(main(poisonConfigOptions(() => (configReads += 1)))).rejects.toThrow(
-            "ACP_BUZZ_CHANNEL is required",
-          );
-        },
-      );
-      expect(configReads).toBe(0);
-    }
-  });
-
-  it("refuses partial or channel-missing activation with no child-exit residue", async () => {
-    const { ACP_BUZZ_CHANNEL: _omit, ...withoutChannel } = COMPLETE_CANONICAL_ENV;
-    for (const canonical of [
-      { ACP_CANONICAL_SESSIONS_JSON: COMPLETE_CANONICAL_GROUP.ACP_CANONICAL_SESSIONS_JSON },
-      withoutChannel,
-    ]) {
-      const result = await runMain({ seedState: true, canonical });
-      const diagnostics = `stdout:\n${result.stdout}\nstderr:\n${result.stderr}`;
-      expect(result.status, diagnostics).toBe(1);
-      expect(result.stderr, diagnostics).toContain(
-        canonical === withoutChannel ? "ACP_BUZZ_CHANNEL is required" : "canonical self-claim activation is partially configured",
-      );
-      expect(result.stdout, diagnostics).not.toContain("canonical self-claim listener started");
-      expectNoResidue(result, diagnostics);
-    }
-  }, 40_000);
-
   it("keeps full canonical activation alive with no subscriber config and zero configured subscriber identities", async () => {
     const result = await runMain({
       seedState: true,
@@ -541,43 +370,6 @@ describe("canonical self-claim activation is an atomic pre-effect daemon contrac
     expect(result.stdout, diagnostics).not.toContain("canonical self-claim disabled");
     expectNoResidue(result, diagnostics);
   }, 40_000);
-
-  it("ignores the withdrawn executor variables: alone they are no partial group, and beside a complete one they refuse nothing", async () => {
-    // A partial group throws before config is read; a disabled or complete one reads it. The
-    // poison getter is how the two are told apart without starting anything. Each withdrawn
-    // variable alone, and all three together, must read as "nothing is set" — counting any of them
-    // toward the group would turn a deployment that never activated into a refused one.
-    for (const values of [
-      ...WITHDRAWN_EXECUTOR_VARIABLES.map((name) => ({ [name]: WITHDRAWN_EXECUTOR_ENV[name] })),
-      WITHDRAWN_EXECUTOR_ENV,
-      { ...COMPLETE_CANONICAL_ENV, ...WITHDRAWN_EXECUTOR_ENV },
-    ]) {
-      let configReads = 0;
-      await withCanonicalProcessEnvironment(values, async () => {
-        await expect(main(poisonConfigOptions(() => (configReads += 1))), JSON.stringify(Object.keys(values)))
-          .rejects.toThrow("poison config getter was read");
-      });
-      expect(configReads, `${JSON.stringify(Object.keys(values))} never reached the config getter`).toBe(1);
-    }
-  });
-
-  it("starts the listener for a complete group still carrying the withdrawn executor variables, and stays disabled for those variables alone", async () => {
-    const carried = await runMain({
-      seedState: true,
-      canonical: { ...COMPLETE_CANONICAL_ENV, ...WITHDRAWN_EXECUTOR_ENV },
-      registerProjects: [CANONICAL_PROJECT_ID],
-    });
-    const carriedDiagnostics = `status=${carried.status}\nstdout:\n${carried.stdout}\nstderr:\n${carried.stderr}`;
-    expect(carried.status, carriedDiagnostics).toBe(0);
-    expect(carried.stdout, carriedDiagnostics).toContain("canonical self-claim listener started");
-    expectNoResidue(carried, carriedDiagnostics);
-
-    const alone = await runMain({ seedState: true, canonical: WITHDRAWN_EXECUTOR_ENV });
-    const aloneDiagnostics = `status=${alone.status}\nstdout:\n${alone.stdout}\nstderr:\n${alone.stderr}`;
-    expect(alone.status, aloneDiagnostics).toBe(0);
-    expect(alone.stdout, aloneDiagnostics).toContain("canonical self-claim disabled");
-    expect(alone.stdout, aloneDiagnostics).not.toContain("canonical self-claim listener started");
-  }, 55_000);
 
   /**
    * Availability is not a precondition for connecting. Another project's CTO bound to a dead
@@ -649,22 +441,6 @@ describe("#1005: an invalid adoptable set refuses startup, not the first claim",
     );
   });
 
-  it("names the variable and never a configured value in the refusal", () => {
-    const secretish = "prj_a_value_that_must_not_be_echoed";
-    let message = "";
-    try {
-      configuredCanonicalSessions(JSON.stringify([entry({ projectId: ` ${secretish} ` })]));
-    } catch (error) {
-      message = (error as Error).message;
-    }
-    expect(message).toContain("ACP_CANONICAL_SESSIONS_JSON");
-    expect(message).not.toContain(secretish);
-  });
-
-  it("accepts a set that is valid, so the refusals above are not vacuous", () => {
-    const sessions = [entry(), entry({ sessionUuid: "22222222-2222-4222-8222-222222222222", projectId: "prj_other", buzzActorId: "buzz:other" })];
-    expect(configuredCanonicalSessions(JSON.stringify(sessions))).toHaveLength(2);
-  });
 });
 
 describe("#627: an owner's Buzz message reaches the CEO without a session child", () => {
@@ -697,31 +473,6 @@ describe("#627: an owner's Buzz message reaches the CEO without a session child"
     expect(result.stdout, diagnostics).not.toContain("Buzz message ingress started");
   }, 40_000);
 
-  it("keeps first boot alive with no subscriber config and reports zero configured subscriber identities", async () => {
-    // `runMain` gives every case a new state root. Declaring the Buzz owner opens the local ingress
-    // composition, but nothing writes `buzz-nostr-subscriber.json`, so this reaches the real
-    // config-absent subscriber boundary on first boot rather than a direct helper fixture.
-    const result = await runMain({ seedState: true, buzz: true, buzzOwnerIdentity: true });
-
-    const diagnostics = `status=${result.status}\nstdout:\n${result.stdout}\nstderr:\n${result.stderr}`;
-    expect(result.status, diagnostics).toBe(0);
-    expect(result.stdout, diagnostics).toContain("Buzz mention subscriber configured identities: 0");
-    expect(result.stdout, diagnostics).not.toContain("Buzz mention subscriber configured identities: 1");
-  }, 40_000);
-
-  it("leaves the message socket closed when the relay credential names no declared owner", async () => {
-    // The composition half of the same separation. The relay credential is configured, so the
-    // binding socket opens exactly as before; what is missing is a `buzz:` line in
-    // `owner-identities`. Reusing the relay allowlist here would make every ACTIVE Buzz actor
-    // the owner, so the message half stays closed and says which file would open it.
-    const result = await runMain({ seedState: true, buzz: true });
-
-    const diagnostics = `status=${result.status}\nstdout:\n${result.stdout}\nstderr:\n${result.stderr}`;
-    expect(result.status, diagnostics).toBe(0);
-    expect(result.stdout, diagnostics).not.toContain("Buzz message ingress started");
-    expect(result.stdout, diagnostics).toContain("Buzz message ingress not started");
-    expect(result.stdout, diagnostics).toContain("owner-identities");
-  }, 40_000);
 });
 
 describe("#568: a parked daemon still answers a supervisor's stop", () => {

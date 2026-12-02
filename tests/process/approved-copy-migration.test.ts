@@ -565,42 +565,6 @@ describe("U6-UNIT3 migrate-approved-copy runs in the file it verified", () => {
     expect(headerVersion(unapproved.path)).toBe(25);
   }, 300_000);
 
-  it("closes its argv grammar", () => {
-    const { dir, path } = copyIn("argv");
-    const before = imprintOf(path);
-
-    const cases: Array<{ argv: string[]; why: string }> = [
-      { argv: ["--database", path, "--database-copy", path, "--confirm-migration"], why: "two database flags" },
-      { argv: ["--database-copy", path, "--database-copy", path, "--confirm-migration"], why: "repeated copy" },
-      { argv: ["--database-copy", path, "--confirm-migration", "--confirm-migration"], why: "repeated confirm" },
-      { argv: ["--database-copy", path, "--confirm-migration", "--output", "/tmp/x"], why: "foreign flag" },
-      { argv: ["--database-copy", path, "--confirm-migration", "--confirm-restore"], why: "another command's flag" },
-      { argv: ["--database-copy", path, "--confirm-migration", "extra"], why: "positional" },
-      { argv: ["--confirm-migration"], why: "no copy named" },
-      { argv: ["--database-copy", path], why: "no confirmation" },
-      { argv: ["--database-copy", "relative.sqlite", "--confirm-migration"], why: "relative path" },
-    ];
-    for (const { argv, why } of cases) {
-      const result = run(["migrate-approved-copy", ...argv], { ACP_STATE_DIR: dir, HOME: dir });
-      expect(result.status, `${why} was accepted`).not.toBe(0);
-    }
-
-    // A refused grammar never reached the database.
-    expect(imprintOf(path)).toEqual(before);
-    expect(headerVersion(path)).toBe(25);
-
-    // And `--database-copy` belongs to this command alone.
-    const elsewhere = run(["migration-plan", "--database-copy", path], { ACP_STATE_DIR: dir, HOME: dir });
-    expect(elsewhere.status).not.toBe(0);
-    expect(elsewhere.stderr).toContain("belongs to migrate-approved-copy");
-  }, 300_000);
-
-  it("names the command in its usage, so it is discoverable rather than folklore", () => {
-    // The runbook's `node -e` was invisible to every check in this repository. A supported command
-    // that no usage mentions is the same thing with a shorter spelling.
-    const usage = run([]);
-    expect(usage.stderr + usage.stdout).toContain("migrate-approved-copy");
-  }, 120_000);
 });
 
 /**

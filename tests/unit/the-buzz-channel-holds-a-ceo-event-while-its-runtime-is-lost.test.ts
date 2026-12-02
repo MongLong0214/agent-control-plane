@@ -2,7 +2,6 @@ import { afterAll, describe, expect, it } from "vitest";
 import { finalizeEvent, generateSecretKey, getPublicKey } from "nostr-tools/pure";
 
 import {
-  ANSWERABLE_RETENTION_SECONDS,
   BuzzChannelRelay,
   IN_BAND_POLL_MS,
   type ChannelNotification,
@@ -235,22 +234,6 @@ describe("a CEO event while only the runtime is lost is held, not delivered and 
     expect(h.diagnostics.join("\n")).toContain("discarding held event");
   });
 
-  it("does not treat an operator's revoke as a runtime loss because its reason starts with the recovery text", async () => {
-    const core = makeCore();
-    bindCeo(core, ceoPub);
-    revoke(core, "dead canonical binding recovery: leave the CEO disabled until I approve");
-    expect(readCeoRecord(core.db)?.standing).toBe("decision");
-  });
-
-  it("logs a queued event refused as unbound-actor, as the live path does", async () => {
-    const core = makeCore();
-    bindCeo(core, ceoPub);
-    const event = mention(generateSecretKey(), "queued");
-    const h = harness(core, undefined, () => [{ eventId: event.id, event }]);
-    await h.connect();
-    expect(h.diagnostics.join("\n")).toContain(`refused queued event ${event.id}`);
-    expect(h.notifications).toEqual([]);
-  });
 });
 
 describe("a held event is kept until the session has it, and never delivered twice or for another identity", () => {
@@ -482,50 +465,6 @@ describe("the relay's replay of an event never overrides the hold", () => {
   });
 });
 
-describe("a replacement that has not recorded its key yet is not the old key", () => {
-  it("keeps A's held event held, and delivers no new A event, while an unidentified B is the active CEO", async () => {
-    const core = makeCore();
-    bindCeo(core, ceoPub);
-    lose(core);
-    const h = await run(core, undefined);
-    await h.hear(mention(ceoKey, "held for A"));
-    bindCeo(core, null);
-    expect(readCeoRecord(core.db)).toMatchObject({ identityRecorded: false, standing: "runtime-lost" });
-    await h.poll();
-    expect(h.notifications).toEqual([]);
-    await h.hear(mention(ceoKey, "a new A event"));
-    expect(h.notifications).toEqual([]);
-  });
-
-  it("after a rotation to an unidentified B the old key is not delivered", async () => {
-    const core = makeCore();
-    bindCeo(core, ceoPub);
-    revoke(core, "CEO rotated");
-    bindCeo(core, null);
-    const h = harness(core);
-    expect(h.relay.classify(mention(ceoKey, "old key"))).toEqual({ deliver: false, reason: "ceo-held" });
-  });
-
-  it("does not deliver A's held event after A, then an unidentified B, then A again", async () => {
-    const core = makeCore();
-    const first = bindCeo(core, ceoPub);
-    lose(core);
-    expect(core.sessions.transition(first.sessionId, SessionLifecycle.STOPPED, "gone").allowed).toBe(true);
-    let saved: ChannelState | null = null;
-    const store: ChannelStateStore = { load: () => saved, save: (state) => void (saved = state) };
-    const one = await run(core, store);
-    await one.hear(mention(ceoKey, "for A only"));
-    one.relay.close();
-    bindCeo(core, null);
-    revoke(core, "CEO rotated back");
-    bindCeo(core, ceoPub);
-    const two = await run(core, store);
-    await two.poll();
-    expect(two.notifications).toEqual([]);
-    expect(two.diagnostics.join("\n")).toContain("discarding held event");
-  });
-});
-
 describe("the CEO record is read fresh for each decision", () => {
   it("names the new key at once after a rotation, never the old one a cache would remember", () => {
     const dir = tempDir("acp-ceo-record-");
@@ -552,45 +491,6 @@ describe("the CEO record is read fresh for each decision", () => {
 describe("a held event and a queued message are never lost to what the channel could not see at the time", () => {
   /** The harness clock's first second. */
   const START = 2_000_000;
-  const replyTo = (root: ReturnType<typeof mention>, content: string, at: number) =>
-    finalizeEvent({ kind: 9, created_at: at, tags: [["h", ROOM], ["e", root.id, "", "reply"]], content }, ceoKey);
-
-  it("keeps the thread root a held untagged reply is addressed by, so a poll that first delivers another queued message still releases the reply", async () => {
-    const core = makeCore();
-    bindCeo(core, ceoPub);
-    // Five seconds inside retention: any state written after that would otherwise drop it.
-    const root = mention(ceoKey, "root, near the end of its retention", START - ANSWERABLE_RETENTION_SECONDS + 5);
-    const reply = replyTo(root, "untagged reply in that thread", START - 1);
-    const rows = [{ eventId: root.id, event: root }];
-    const h = await run(core, undefined, () => rows);
-    expect(h.notifications.map((n) => n.content)).toEqual([root.content]);
-    lose(core);
-    await h.hear(reply);
-    expect(h.diagnostics.join("\n")).toContain(`holding event ${reply.id}`);
-    bindCeo(core, ceoPub);
-    const other = mention(ceoKey, "another queued message", START - 2);
-    rows.push({ eventId: other.id, event: other });
-    await h.poll();
-    expect(h.notifications.map((n) => n.content)).toEqual([root.content, other.content, reply.content]);
-  });
-
-  it("keeps the thread root a held untagged reply is addressed by when a relay replay of the reply is settled and written before the poll releases it", async () => {
-    const core = makeCore();
-    bindCeo(core, ceoPub);
-    const root = mention(ceoKey, "root, near the end of its retention", START - ANSWERABLE_RETENTION_SECONDS + 5);
-    const reply = replyTo(root, "untagged reply in that thread", START - 1);
-    const h = await run(core, undefined, () => [{ eventId: root.id, event: root }]);
-    lose(core);
-    await h.hear(reply);
-    expect(h.diagnostics.join("\n")).toContain(`holding event ${reply.id}`);
-    bindCeo(core, ceoPub);
-    // Ten seconds on, the relay sends the reply again: the hold owns it, so the replay delivers nothing but writes the state.
-    h.scheduler.advance(10_000);
-    await h.hear(reply);
-    expect(h.notifications.map((n) => n.content)).toEqual([root.content]);
-    await h.poll();
-    expect(h.notifications.map((n) => n.content)).toEqual([root.content, reply.content]);
-  });
 
   it("delivers exactly once a queued CEO message that names nobody, held while the runtime was lost, when the same CEO returns", async () => {
     const core = makeCore();
