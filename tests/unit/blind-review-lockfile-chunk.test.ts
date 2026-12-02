@@ -396,7 +396,7 @@ const omittedForSize = (identity: string, path: string): RegExp => new RegExp(
 /** The review refuses PASS and stores the size omission for `path`, whose patch and text no reviewer received. */
 const expectOmittedForSize = (setup: Awaited<ReturnType<typeof prepareCandidate>>, result: Awaited<ReturnType<Awaited<ReturnType<typeof prepareCandidate>>["invoke"]>>, path: string, atLeast: number): void => {
   expect(result.allowed).toBe(false);
-  expect(result.reasonCode).toBe(ReasonCode.REVIEW_REVISE);
+  expect(result.reasonCode).toBe(ReasonCode.REVIEW_EVIDENCE_INSUFFICIENT);
   const prompts = setup.harness.scripted.invocations.map((invocation) => invocation.prompt);
   expect(prompts.some((prompt) => prompt.includes(`Lockfile ${path}`) || prompt.includes('"node_modules/p00002": "2.0.0"'))).toBe(false);
   const packet = setup.harness.cp.review.latestPacket(setup.run.runId, candidateSnapshotDigest(setup.snapshot));
@@ -605,7 +605,7 @@ describe("a review binds each whole lockfile to the candidate in a chunk of its 
         const result = await setup.invoke();
 
         expect(result.allowed).toBe(false);
-        expect(result.reasonCode).toBe(ReasonCode.REVIEW_REVISE);
+        expect(result.reasonCode).toBe(ReasonCode.REVIEW_EVIDENCE_INSUFFICIENT);
         const prompts = setup.harness.scripted.invocations.map((invocation) => invocation.prompt);
         expect(prompts.some((prompt) => prompt.includes(`diff --git a/${LOCKFILE}`) || prompt.includes(`Lockfile ${LOCKFILE}`))).toBe(false);
         const packet = setup.harness.cp.review.latestPacket(setup.run.runId, candidateSnapshotDigest(setup.snapshot));
@@ -743,7 +743,7 @@ describe("a review binds each whole lockfile to the candidate in a chunk of its 
       const result = await setup.invoke();
 
       expect(result.allowed).toBe(false);
-      expect(result.reasonCode).toBe(ReasonCode.REVIEW_REVISE);
+      expect(result.reasonCode).toBe(ReasonCode.REVIEW_EVIDENCE_INSUFFICIENT);
       expect(setup.harness.scripted.invocations.some((invocation) => invocation.prompt.includes(`Lockfile ${LOCKFILE}`))).toBe(false);
       const packet = setup.harness.cp.review.latestPacket(setup.run.runId, candidateSnapshotDigest(setup.snapshot));
       expect(packet?.omittedItems).toEqual(expect.arrayContaining([

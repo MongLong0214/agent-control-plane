@@ -117,15 +117,16 @@ const expectNotCeoReady = (harness: Harness, runId: string, candidateSnapshotDig
 };
 
 describe("#1189 §3: a verdict other than PASS never reaches CEO-ready", () => {
-  const cases: Array<{ name: string; answer: (covered: string[], identity: string) => string; reason: string }> = [
+  const cases: Array<{ name: string; answer: (covered: string[], identity: string) => string; reason: string; returned?: string }> = [
     { name: "REVISE", answer: (covered) => reviewerRevise(covered, "app() is wrong"), reason: ReasonCode.REVIEW_REVISE },
     {
       name: "BLOCK",
       answer: (covered) => verdict("BLOCK", covered, [{ severity: "BLOCKER", summary: "unsafe" }]),
       reason: ReasonCode.REVIEW_BLOCK,
     },
-    // The reviewer claims PASS but never covered the touched file: the omission is evidence missing.
-    { name: "omitted evidence", answer: (_covered, identity) => reviewerPass([`${identity}:README.md`]), reason: ReasonCode.REVIEW_REVISE },
+    // The reviewer claims PASS but never covered the touched file: the omission is evidence missing, returned as an evidence gap.
+    { name: "omitted evidence", answer: (_covered, identity) => reviewerPass([`${identity}:README.md`]), reason: ReasonCode.REVIEW_EVIDENCE_INSUFFICIENT,
+      returned: "REVIEW_EVIDENCE_GAP" },
     // No host rule turns a REVISE into a PASS because every finding is INFO or MINOR, or because there is none.
     {
       name: "REVISE with only INFO and MINOR findings",
@@ -151,7 +152,7 @@ describe("#1189 §3: a verdict other than PASS never reaches CEO-ready", () => {
       }
       expect(outcome.value.reasonCode).toBe(testCase.reason);
       expect(outcome.value.review?.verdict).not.toBe("PASS");
-      expect(harness.cp.audit.forRun(runId).filter((row) => row.kind === "REVISION_RETURNED_TO_CTO")).toHaveLength(1);
+      expect(harness.cp.audit.forRun(runId).filter((row) => row.kind === (testCase.returned ?? "REVISION_RETURNED_TO_CTO"))).toHaveLength(1);
       expectNotCeoReady(harness, runId, outcome.value.snapshotDigest, ceoSessionId);
     });
   }
