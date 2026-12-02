@@ -165,6 +165,12 @@ export class RepositoryRegistry {
     activeManifestDigest?: string | null;
     trustClass?: "OWNER_TRUSTED" | "UNTRUSTED";
     identity?: string;
+    /**
+     * The caller's preconditions, asked again in the transaction that inserts a new row, after every await
+     * here: another writer can break them meanwhile. A denial is returned and nothing is written. Not asked
+     * when the registration already exists.
+     */
+    guard?: () => Decision<void>;
   }): Promise<Decision<RepositoryRecord>> {
     const path = canonical(input.checkoutPath);
     const rootDecision = await toplevelOrRefusal(path);
@@ -266,24 +272,32 @@ export class RepositoryRegistry {
       createdAt: this.clock.nowIso(),
     };
 
-    this.db.run(
-      `INSERT INTO repositories (repository_id, identity, checkout_path, project_id, repository_role,
-                                 trust_class, active_manifest_digest, observed_remote_url,
-                                 last_observed_head, last_observed_at, drift_state, registration, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'IN_SYNC', 'REGISTERED', ?)`,
-      [
-        record.repositoryId, record.identity, record.checkoutPath, record.projectId,
-        record.repositoryRole, record.trustClass, record.activeManifestDigest,
-        record.observedRemoteUrl, record.lastObservedHead, record.lastObservedAt, record.createdAt,
-      ],
-    );
+    const insert = (): Decision<RepositoryRecord> => {
+      this.db.run(
+        `INSERT INTO repositories (repository_id, identity, checkout_path, project_id, repository_role,
+                                   trust_class, active_manifest_digest, observed_remote_url,
+                                   last_observed_head, last_observed_at, drift_state, registration, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'IN_SYNC', 'REGISTERED', ?)`,
+        [
+          record.repositoryId, record.identity, record.checkoutPath, record.projectId,
+          record.repositoryRole, record.trustClass, record.activeManifestDigest,
+          record.observedRemoteUrl, record.lastObservedHead, record.lastObservedAt, record.createdAt,
+        ],
+      );
 
-    this.audit.record({
-      kind: "REPOSITORY_REGISTERED",
-      projectId: record.projectId,
-      evidence: { identity, checkoutPath: record.checkoutPath, role: record.repositoryRole },
+      this.audit.record({
+        kind: "REPOSITORY_REGISTERED",
+        projectId: record.projectId,
+        evidence: { identity, checkoutPath: record.checkoutPath, role: record.repositoryRole },
+      });
+      return allow(ReasonCode.OK, record);
+    };
+    const guard = input.guard;
+    if (guard === undefined) return insert();
+    return this.db.txDecision(() => {
+      const held = guard();
+      return held.allowed ? insert() : (held as Decision<RepositoryRecord>);
     });
-    return allow(ReasonCode.OK, record);
   }
 
   /**
