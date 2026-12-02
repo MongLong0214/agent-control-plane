@@ -1,9 +1,10 @@
+import { assertPortableManifest, manifestDigest } from "../contracts/manifest.ts";
 import type { Clock } from "../core/clock.ts";
 import { isAcpError } from "../core/errors.ts";
 import type { ArtifactStore } from "../db/artifacts.ts";
 import type { Db } from "../db/database.ts";
 import { ArtifactKind } from "../domain/types.ts";
-import { workflowDigestAtCommitLocal, type LocalWorkflowRead } from "../github/workflow-digest-at-commit.ts";
+import { fileAtCommitLocal, workflowDigestAtCommitLocal, type LocalWorkflowRead } from "../github/workflow-digest-at-commit.ts";
 import type { WorkflowRevision } from "../registry/contract-change-plan.ts";
 import type { RepositoryDriftCause, RepositoryInspection, RepositoryRegistry } from "../registry/repository-registry.ts";
 import type { SnapshotCanonicalCtoIdentity } from "../snapshot/candidate-snapshot.ts";
@@ -233,6 +234,65 @@ export const captureContractChangeReviewContext = async (
     repositories: repositoryFacts,
     workflowRevisions,
   };
+};
+
+const PROJECT_MANIFEST_PATH = ".agent-control-plane/project.json";
+
+/** What ACP read of the manifest file at one bound commit, and whether it is the manifest the PLAN names. */
+export type ProjectManifestRead = {
+  repositoryIdentity: string;
+  commitSha: string;
+  path: string;
+  submittedDigest: string;
+  match: boolean;
+} & (
+  | { status: "READ"; blobSha: string; computedDigest: string }
+  /** The bytes are not JSON, or not a manifest plan_submit would accept. */
+  | { status: "NOT_A_MANIFEST"; blobSha: string; reasonCode: string }
+  | Exclude<LocalWorkflowRead, { status: "READ" }>
+  | { status: "UNREADABLE" }
+);
+
+/**
+ * run_8955fd4a — a first activation's `.agent-control-plane/project.json`, read by ACP from the registered
+ * primary checkout at each commit the PLAN's primary workflow revisions are bound to, by the same exact local
+ * read as those revisions, and digested as plan_submit digests the carried manifest (`assertPortableManifest`,
+ * `manifestDigest`). `match` compares it with the PLAN's projectManifestDigest; a mismatch is shown, not refused.
+ */
+export const readProjectManifestAtBoundCommits = async (
+  repositories: Parameters<typeof fileAtCommitLocal>[0],
+  input: { projectId: string; workflowRevisions: readonly WorkflowRevision[]; submittedDigest: string },
+): Promise<ProjectManifestRead[]> => {
+  const commits = new Map<string, { repositoryIdentity: string; commitSha: string }>();
+  for (const revision of input.workflowRevisions) {
+    if (revision.repositoryRole !== "primary") continue;
+    commits.set(`${revision.repositoryIdentity} ${revision.commitSha}`, { repositoryIdentity: revision.repositoryIdentity, commitSha: revision.commitSha });
+  }
+  const reads: ProjectManifestRead[] = [];
+  for (const commit of commits.values()) {
+    const base = { ...commit, path: PROJECT_MANIFEST_PATH, submittedDigest: input.submittedDigest, match: false };
+    let file: Awaited<ReturnType<typeof fileAtCommitLocal>>;
+    try {
+      file = await fileAtCommitLocal(repositories, { ...commit, projectId: input.projectId, path: PROJECT_MANIFEST_PATH });
+    } catch {
+      reads.push({ ...base, status: "UNREADABLE" });
+      continue;
+    }
+    if (file.status !== "READ") {
+      reads.push({ ...base, ...file });
+      continue;
+    }
+    let parsed: unknown;
+    try { parsed = JSON.parse(file.content); } catch { parsed = undefined; }
+    const manifest = parsed === undefined ? null : assertPortableManifest(parsed);
+    if (manifest === null || !manifest.allowed) {
+      reads.push({ ...base, status: "NOT_A_MANIFEST", blobSha: file.blobSha, reasonCode: manifest?.reasonCode ?? "INVALID_JSON" });
+      continue;
+    }
+    const computedDigest = manifestDigest(manifest.value);
+    reads.push({ ...base, status: "READ", blobSha: file.blobSha, computedDigest, match: computedDigest === input.submittedDigest });
+  }
+  return reads;
 };
 
 interface ContractChangeReviewContextRefusal extends FreezeIdentity {
