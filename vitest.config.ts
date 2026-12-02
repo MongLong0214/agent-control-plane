@@ -5,14 +5,6 @@ import { prepareVitestRpcTrace, VITEST_RPC_TRACE_ENV } from "./tests/helpers/vit
 import { DurationSequencer } from "./tests/helpers/duration-sequencer.ts";
 
 const rpcTrace = prepareVitestRpcTrace(process.env[VITEST_RPC_TRACE_ENV], process.cwd());
-const serialProcessWitnesses = [
-  // Stops and kills real process groups while proving restart recovery.
-  "tests/unit/a-task-claim-is-handed-over-at-its-execution-end.test.ts",
-  // The first Python proxy missed its 3s START deadline under three-fork load (run 46623958068).
-  // Keep the real startup/CONNECT/seatbelt assertions and production deadline intact, but give
-  // this file the runner alone, as with the process-group witness above.
-  "tests/unit/reviewer-egress.test.ts",
-];
 const sourceAlias = { "@": fileURLToPath(new URL("./src", import.meta.url)) };
 // #1093: HOME is private before any test file loads. Both projects must use the same setup so moving
 // a file between them cannot weaken the live-state boundary or the optional RPC trace.
@@ -27,36 +19,20 @@ export default defineConfig({
   },
   test: {
     sequence: { sequencer: DurationSequencer },
-    // These real-process witnesses need the runner alone. Finish all parallel files first,
-    // then run the serial group one file at a time; no test is skipped or retried.
     projects: [
       {
         resolve: { alias: sourceAlias },
         test: {
           name: "parallel",
           include: ["tests/**/*.test.ts"],
-          exclude: serialProcessWitnesses,
           testTimeout: 60_000,
           hookTimeout: 60_000,
           // Forks isolate native addons and real sandbox children. Hosted arm64 runners have
-          // three cores; keep one fork per core and retain the serial project below.
+          // three cores; keep one fork per core.
           pool: "forks",
           maxWorkers: process.env.CI ? 3 : 2,
           setupFiles,
           sequence: { groupOrder: 0 },
-        },
-      },
-      {
-        resolve: { alias: sourceAlias },
-        test: {
-          name: "serial-process-witnesses",
-          include: serialProcessWitnesses,
-          testTimeout: 60_000,
-          hookTimeout: 60_000,
-          pool: "forks",
-          fileParallelism: false,
-          setupFiles,
-          sequence: { groupOrder: 1 },
         },
       },
     ],
