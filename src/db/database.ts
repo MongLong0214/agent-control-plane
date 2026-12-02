@@ -160,10 +160,9 @@ export interface DbOpenOptions {
    */
   migrationApproval?: MigrationApproval;
   /**
-   * The integrity pragma this open runs. `quick_check` is the daemon start's (`agentcpd`): it reads every page and
-   * b-tree but skips the index-to-table comparison, about a third of `integrity_check`'s time on the live database
-   * (measured 1.2 s against 3.0 to 3.5 s on a 995 MB image). The full check still runs on every backup, so a deploy's
-   * online backup has just taken it. Every other open keeps the full check.
+   * The integrity pragma this open runs; the full `integrity_check` (`assertIntegrity`) when absent, as every open in
+   * production takes it, the daemon start's included. `quick_check` reads every page and b-tree but skips the
+   * index-to-table comparison; an open that takes it leaves `integrityVerified` false until `markIntegrityVerified`.
    */
   integrityCheck?: "integrity_check" | "quick_check";
 }
@@ -561,7 +560,12 @@ export class Db {
     });
     if (persistent) {
       const pragma = this.options.integrityCheck ?? "integrity_check";
-      assertIntegrity(this.#raw, this.file, pragma);
+      if (pragma === "integrity_check") {
+        assertIntegrity(this.#raw, this.file);
+      } else {
+        const result = this.#raw.pragma(pragma, { simple: true });
+        if (result !== "ok") fail(ReasonCode.INTERNAL_ERROR, "SQLite integrity check failed", { path: this.file, integrityCheck: result, pragma });
+      }
       this.#integrityVerified = pragma === "integrity_check";
     }
     this.applySchema(filename);
