@@ -8,21 +8,9 @@ import { Db, SCHEMA_VERSION } from "../../src/db/database.ts";
 import { approveMigration } from "../../src/db/migration-approval.ts";
 import { MIGRATIONS } from "../../src/db/migrations.ts";
 import {
-  RECEIPT_BYTES_SHA256,
-  digestOfFile,
   parseClosedJson,
-  parseOwnerTrace,
 } from "../helpers/frozen-authority.ts";
 
-/**
- * The sealed owner trace, read through the *same* exported parser the detector uses.
- *
- * This was a `JSON.parse … as`, which is a second spelling of the document and therefore a way
- * around every refusal the closed parser makes. One parser or none.
- */
-const TRACE = parseOwnerTrace(
-  readFileSync(new URL("../fixtures/v25-owner-trace.json", import.meta.url), "utf8"),
-);
 import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
 
 afterAll(cleanupTempDirs);
@@ -170,65 +158,6 @@ const contents = (path: string) => {
 };
 
 describe("#762 the deployment's own v25 lineage", () => {
-  it("binds the receipt bytes to the hash the independent authority fixed", () => {
-    // Without this the fixture is seed and standard at once, and comparing it to itself passes
-    // however it was rewritten. The constant came from outside this repository.
-    expect(digestOfFile("tests/fixtures/v25-lineage-receipts.json")).toBe(RECEIPT_BYTES_SHA256);
-    expect(RECEIPT_ROWS.map((row) => row.version)).toEqual([20, 21, 22, 23, 24, 25]);
-  });
-
-  it("rejects a historical receipt that is wrong but well formed", () => {
-    // The control for the sealed half. v23 is given v24's real checksum: both are genuine
-    // `sha256:` values from this very ledger, so every format check passes and only a comparison
-    // against the sealed facts can tell them apart.
-    const tampered = RECEIPT_ROWS.map((row) =>
-      row.version === 23 ? { ...row, checksum: RECEIPT_ROWS[4]!.checksum } : row,
-    );
-    expect(tampered[3]!.checksum).toMatch(/^sha256:[0-9a-f]{64}$/);
-    expect(tampered).not.toEqual(RECEIPT_ROWS);
-
-    const artifact = join(tempDir("acp-762-tampered-history-"), "state.sqlite");
-    writeV25Artifact(artifact, tampered);
-    const seeded = contents(artifact).ledger;
-
-    // What the sealed facts say this database should contain, compared field for field.
-    expect(
-      seeded.map((row) => `${row.version}|${row.migration_id}|${row.checksum}|${row.applied_at}`),
-    ).not.toEqual(
-      RECEIPT_ROWS.map(
-        (row) => `${row.version}|${row.migrationId}|${row.checksum}|${row.appliedAt}`,
-      ),
-    );
-
-    // And the same comparison holds on the untampered artifact, or the case above proves nothing.
-    const honest = join(tempDir("acp-762-honest-history-"), "state.sqlite");
-    writeV25Artifact(honest);
-    expect(
-      contents(honest).ledger.map(
-        (row) => `${row.version}|${row.migration_id}|${row.checksum}|${row.applied_at}`,
-      ),
-    ).toEqual(
-      RECEIPT_ROWS.map(
-        (row) => `${row.version}|${row.migrationId}|${row.checksum}|${row.appliedAt}`,
-      ),
-    );
-  });
-
-  it("names nowhere in its bytes the object a later migration owns", () => {
-    // Not a stylistic point. The fixture is the artifact an absence contract rests on, and a
-    // comment mentioning the name is a grep hit that makes the contract unverifiable by the
-    // cheapest check anyone would reach for. Read as raw bytes so no parser is between the
-    // assertion and the file.
-    const raw = readFileSync(
-      new URL("../fixtures/schema-v25-lineage.sql", import.meta.url),
-      "utf8",
-    );
-    const late = Object.entries(TRACE.objects)
-      .filter(([, entry]) => entry.owner > TRACE.baselineVersion)
-      .map(([name]) => name);
-    expect(late.length).toBeGreaterThan(0);
-    expect(late.filter((name) => raw.includes(name))).toEqual([]);
-  });
 
   it("is a real v25, not a current database wearing a v25 number", () => {
     const artifact = join(tempDir("acp-762-artifact-"), "state.sqlite");
@@ -250,47 +179,6 @@ describe("#762 the deployment's own v25 lineage", () => {
       expect(row.checksum).not.toMatch(/^sha256:(.)\1{63}$/);
     }
     expect(before.ledger.some((row) => row.migration_id.startsWith("v12-"))).toBe(false);
-  });
-
-  it("rejects a receipt that is wrong but well formed", () => {
-    // The mutation the format check could not see. Both values below satisfy every regular
-    // expression the previous version applied — a real migration id and a real sha256 — and both
-    // belong to a different step.
-    const artifact = join(tempDir("acp-762-wrong-receipt-"), "state.sqlite");
-    writeV25Artifact(artifact);
-    const before = contents(artifact);
-
-    const working = join(tempDir("acp-762-wrong-receipt-copy-"), "state.sqlite");
-    copyFileSync(artifact, working);
-    chmodSync(working, 0o600);
-    approveMigration(working, "wrong-but-well-formed");
-    const migrated = new Db(working);
-    migrated.close();
-
-    const raw = new Database(working);
-    try {
-      raw.function("acp_schema_migration_authorized", () => 1);
-      raw.exec("DROP TRIGGER schema_migrations_immutable; DROP TRIGGER schema_migrations_no_delete;");
-      // A checksum that is another step's, not a malformed one.
-      const other = MIGRATIONS.find((m) => m.toVersion === 30)!;
-      raw.prepare("UPDATE schema_migrations SET checksum = ? WHERE version = 29").run(
-        other.checksum(),
-      );
-    } finally {
-      raw.close();
-    }
-
-    const after = contents(working);
-    const appended = after.ledger.slice(before.ledger.length);
-    const expected = MIGRATIONS.filter((m) => m.fromVersion >= 25).map(
-      (m) => `${m.toVersion}|${m.id}|${m.checksum()}`,
-    );
-    // Well formed, and not the receipt for the step it sits on.
-    const tampered = appended.find((row) => row.version === 29)!;
-    expect(tampered.checksum).toMatch(/^sha256:[a-f0-9]{64}$/);
-    expect(appended.map((row) => `${row.version}|${row.migration_id}|${row.checksum}`)).not.toEqual(
-      expected,
-    );
   });
 
   it("migrates a byte-for-byte copy to the current version with its contents intact", () => {

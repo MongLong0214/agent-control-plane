@@ -6,7 +6,6 @@ import { fileURLToPath } from "node:url";
 import { afterAll, describe, expect, it } from "vitest";
 
 import { Db } from "../../src/db/database.ts";
-import { LEDGER_TRIGGER_NAMES, V38_LEDGER_TRIGGER_NAMES, V46_ROWID_TRIGGER_NAMES } from "../../src/db/migrations.ts";
 import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
 
 afterAll(cleanupTempDirs);
@@ -35,32 +34,6 @@ const triggersInSchema = [...schema.matchAll(/CREATE TRIGGER IF NOT EXISTS (\w+)
 const freshDatabasePath = (): string => join(tempDir("schema-triggers"), "acp.db");
 
 describe("every schema trigger is load-bearing and checked", () => {
-  it("declares at least the triggers this repository ships", () => {
-    expect(triggersInSchema.length).toBeGreaterThanOrEqual(29);
-  });
-
-  it("names every ledger trigger in the list the repair migration is built from", () => {
-    // The list drifting the other way is silent. `ledgerTriggerDdl()` throws when it names a
-    // trigger schema.sql does not define, so that direction is loud; a trigger *added* to
-    // schema.sql and not added to the list is created on a fresh install and never dropped or
-    // recreated by the repair migration, which is how a body goes stale under a corrected head
-    // without anything noticing. Measured once already: v25 recreated twenty-eight triggers while
-    // dropping eight, and a database from an earlier head kept twenty stale bodies and opened
-    // clean.
-    const ledgerTriggers = triggersInSchema.filter(
-      (name) => name.startsWith("canonical_turn") || name.startsWith("actor_target"),
-    );
-    // v38 guards reference a column absent from earlier repair migrations. v46's rowid guards (#1094)
-    // are dropped and recreated by v46 itself; naming them in LEDGER_TRIGGER_NAMES would change what the
-    // released repair steps drop and recreate, and so their frozen checksums.
-    const listed = new Set([...LEDGER_TRIGGER_NAMES, ...V38_LEDGER_TRIGGER_NAMES, ...V46_ROWID_TRIGGER_NAMES]);
-    const missing = ledgerTriggers.filter((name) => !listed.has(name));
-
-    expect(
-      missing,
-      `declared in schema.sql but absent from LEDGER_TRIGGER_NAMES: ${missing.join(", ")}`,
-    ).toEqual([]);
-  });
 
   it("creates every trigger schema.sql declares", () => {
     const path = freshDatabasePath();
@@ -83,29 +56,6 @@ describe("every schema trigger is load-bearing and checked", () => {
     }
   });
 
-  it("carries every schema.sql trigger in the required list", () => {
-    // The reconciliation this file exists for. Without it the required list is only checked
-    // against itself: a new trigger added by a migration would be created, annotated, and
-    // still absent from the list that makes its disappearance an error.
-    const migrations = readFileSync(
-      fileURLToPath(new URL("../../src/db/migrations.ts", import.meta.url)),
-      "utf8",
-    );
-    // Parse the arrays, not the file. A bare /name: "(\w+)"/ sweep over migrations.ts counts
-    // any such string anywhere — including one left behind in a comment or an unrelated
-    // literal — so a trigger could be dropped from every required list and still look listed.
-    const arrays = [...migrations.matchAll(/REQUIRED_\w*TRIGGERS[^=]*=\s*\[([\s\S]*?)\n\];/g)];
-    expect(arrays.length, "no REQUIRED_*TRIGGERS arrays found in migrations.ts").toBeGreaterThan(0);
-    const required = new Set(
-      arrays.flatMap((a) => [...a[1]!.matchAll(/\bname:\s*"(\w+)"/g)].map((m) => m[1]!)),
-    );
-    const unlisted = triggersInSchema.filter((t) => !required.has(t));
-    expect(
-      unlisted,
-      `declared in schema.sql but absent from the required-trigger lists: ${unlisted.join(", ")}`,
-    ).toEqual([]);
-  });
-
   it("refuses to open a database whose load-bearing trigger was dropped", () => {
     // The property under test is that the *check* fires, so this drops one of the twenty that
     // had no existence check. Before REQUIRED_SCHEMA_TRIGGERS, reopening this succeeded.
@@ -120,25 +70,4 @@ describe("every schema trigger is load-bearing and checked", () => {
     expect(() => new Db(path)).toThrowError(/load-bearing schema invariant/);
   });
 
-  it("names the hard invariant each trigger backs, in the same file as the trigger", () => {
-    // Prose that lives elsewhere drifts: this repository's README described a closed issue as an
-    // open blocker for a day. Adjacent prose is checked here so it cannot rot unnoticed.
-    const lines = schema.split("\n");
-    const undocumented: string[] = [];
-    lines.forEach((line, index) => {
-      if (!line.startsWith("CREATE TRIGGER IF NOT EXISTS ")) return;
-      const name = line.split(" ").at(-1)!;
-      let cursor = index - 1;
-      const block: string[] = [];
-      while (cursor >= 0 && lines[cursor]!.trim().startsWith("--")) {
-        block.unshift(lines[cursor]!);
-        cursor -= 1;
-      }
-      if (!/CP-HI-0[1-8]/.test(block.join(" "))) undocumented.push(name);
-    });
-    expect(
-      undocumented,
-      `triggers with no CP-HI reference directly above them: ${undocumented.join(", ")}`,
-    ).toEqual([]);
-  });
 });

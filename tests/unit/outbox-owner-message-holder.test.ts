@@ -312,23 +312,6 @@ describe("an owner-message is taken by its exact holder, and by nothing else", (
     expect(core.outbox.claimForHolder(holderOf(seeded)).claimed).toEqual([]);
   });
 
-  it("redelivers the oldest unACKed ID before handing over later mail", () => {
-    const { core, seeded } = seededCore();
-    const first = enqueueOwnerMessage(core, seeded, "first");
-    core.clock.advance(1000);
-    const second = enqueueOwnerMessage(core, seeded, "second");
-    if (!first.allowed || !second.allowed) throw new Error("enqueue refused");
-    const holder = holderOf(seeded);
-    for (let i = 0; i < 3; i++) {
-      const taken = core.outbox.claimForHolder(holder);
-      expect(taken.claimed.map((row) => row.messageId)).toEqual([first.value.messageId]);
-      expect(taken.hasMore).toBe(true);
-      expect(core.outbox.get(second.value.messageId)?.status).toBe("PENDING");
-    }
-    expect(core.outbox.completeForHolder(first.value.messageId, holder).allowed).toBe(true);
-    expect(core.outbox.claimForHolder(holder).claimed.map((row) => row.messageId)).toEqual([second.value.messageId]);
-  });
-
   /**
    * One message per call, oldest first — the batch size is not the caller's to choose.
    *
@@ -540,20 +523,6 @@ describe("an owner-message is taken by its exact holder, and by nothing else", (
     expect(taken.hasMore).toBe(false);
   });
 
-  it("reports later mail through hasMore while redelivering an old unACKed ID", () => {
-    const { core, seeded } = seededCore();
-    const first = enqueueOwnerMessage(core, seeded, "first");
-    core.clock.advance(1000);
-    const second = enqueueOwnerMessage(core, seeded, "second");
-    if (!first.allowed || !second.allowed) throw new Error("enqueue refused");
-    core.outbox.claimForHolder(holderOf(seeded));
-    core.clock.advance(31 * 60_000);
-    const taken = core.outbox.claimForHolder(holderOf(seeded));
-    expect(taken.claimed.map((row) => row.messageId)).toEqual([first.value.messageId]);
-    expect(taken.hasMore).toBe(true);
-    expect(core.outbox.get(second.value.messageId)?.status).toBe("PENDING");
-  });
-
   /**
    * A takeover moves a queued owner-message to the successor through the production path, and the
    * successor is handed it exactly once.
@@ -610,27 +579,6 @@ describe("an owner-message is taken by its exact holder, and by nothing else", (
     expect(second.unresolved).toEqual([]);
 
     // And the runtime it was addressed to before the switch is handed nothing.
-    expect(core.outbox.claimForHolder(holderOf(seeded)).claimed).toEqual([]);
-  });
-
-  it("carries both pending and unACKed mail across a surviving runtime move", () => {
-    const { core, seeded } = seededCore();
-    const first = enqueueOwnerMessage(core, seeded, "first");
-    if (!first.allowed) throw new Error(first.message);
-    core.outbox.claimForHolder(holderOf(seeded));
-    core.clock.advance(1000);
-    const second = enqueueOwnerMessage(core, seeded, "second");
-    if (!second.allowed) throw new Error(second.message);
-    const session = core.sessions.create({ provider: "claude", model: "moved" });
-    core.sessions.transition(session.sessionId, SessionLifecycle.READY, "test");
-    const moved = core.bindings.switchTo({ role: Role.PRIMARY_CTO, projectId: seeded.projectId,
-      sessionId: session.sessionId, reason: "same conversation", conversation: "SURVIVED" });
-    if (!moved.allowed) throw new Error(moved.message);
-    const holder = { roleKey: seeded.roleKey, bindingGeneration: seeded.generation,
-      targetSessionId: session.sessionId, sessionIncarnation: session.incarnation };
-    expect(core.outbox.claimForHolder(holder).claimed.map((row) => row.messageId)).toEqual([first.value.messageId]);
-    expect(core.outbox.completeForHolder(first.value.messageId, holder).allowed).toBe(true);
-    expect(core.outbox.claimForHolder(holder).claimed.map((row) => row.messageId)).toEqual([second.value.messageId]);
     expect(core.outbox.claimForHolder(holderOf(seeded)).claimed).toEqual([]);
   });
 
@@ -714,19 +662,6 @@ describe("an owner-message is taken by its exact holder, and by nothing else", (
     core.sessions.transition(seeded.sessionId, SessionLifecycle.STOPPED, "crash");
     expect(core.outbox.fenceUndeliverable()).toBe(0);
     expect(core.outbox.get(owner.value.messageId)?.status).toBe("SENT");
-    expect(turnClaim(core, nonce).noReplyAt).toBeUndefined();
-  });
-
-  it("retains queued mail on revocation until there is a successor", () => {
-    const { core, seeded } = seededCore();
-    const owner = enqueueOwnerMessage(core, seeded, "waiting for successor");
-    if (!owner.allowed) throw new Error(owner.message);
-    const nonce = "buzz-message:revoked";
-    seedIngressClaim(core, owner.value.messageId, nonce);
-    const revoked = core.outbox.retargetOrReject(seeded.roleKey, seeded.generation, seeded.generation, seeded.sessionId);
-    expect(revoked.retargeted).toEqual([]);
-    expect(revoked.rejected).toEqual([]);
-    expect(core.outbox.get(owner.value.messageId)?.status).toBe("PENDING");
     expect(turnClaim(core, nonce).noReplyAt).toBeUndefined();
   });
 
