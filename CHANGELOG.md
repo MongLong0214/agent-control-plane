@@ -2,9 +2,8 @@
 
 Entries are newest first.
 
-This file records **what a release is**, not how much of it there is. Counts belong to
-`scripts/ssot-report.mjs`, which derives them from the tree it is run against; a count typed here
-would be a claim about a moment, stated where people read it as current (#448 item 4).
+This file records **what a release is**, not how much of it there is. A count typed here would be
+a claim about a moment, stated where people read it as current (#448 item 4).
 
 ## 1.0.0
 

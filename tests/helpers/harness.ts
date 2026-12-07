@@ -9,7 +9,7 @@ import { PROJECT_MANIFEST_SCHEMA_ID, manifestDigest, type ProjectManifest } from
 import { ExecutionMode, Role, RunKind, RunState, SessionLifecycle, roleKeyFor } from "../../src/domain/types.ts";
 import { Daemon, type AuthenticatedOperatorPeer } from "../../src/daemon/daemon.ts";
 import { startOperatorSocket } from "../../src/daemon/agentcpd.ts";
-import type { ScriptedAdapter } from "../../src/runtime/scripted-adapter.ts";
+import type { ScriptedAdapter } from "./scripted-adapter.ts";
 import { REVIEWER_PROVIDER_ENDPOINTS } from "../../src/runtime/provider.ts";
 import { BuzzAdapter, InMemoryBuzzTransport, type BuzzTransport } from "../../src/buzz/buzz-adapter.ts";
 import { TestProductionAdapter } from "./production-adapter.ts";

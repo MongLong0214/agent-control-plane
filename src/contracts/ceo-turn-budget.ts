@@ -57,9 +57,9 @@ export const CEO_CONVERSATION_BUDGET_MS = CEO_REPLY_TIMEOUT_MS + CEO_BUDGET_MARG
  * defaults. A derived default that any override can invert is a default that documents an
  * invariant without enforcing it.
  *
- * Today the only callers that override are tests: production builds both sides with no options
- * (`agentcpd.ts` constructs `new CeoConversationPort()`, and `hermes-ceo.ts` calls `serve`
- * without `replyTimeoutMs`), and there is no CLI, env var or plist entry for either. An earlier
+ * Today the only callers that override are tests: production builds it with no options
+ * (`agentcpd.ts` constructs `new CeoConversationPort()`), and there is no CLI, env var or plist
+ * entry for either value. An earlier
  * draft of this comment claimed operator configuration as a reason; that path does not exist,
  * and citing it would have made this check look like it covered a case it never sees.
  */

@@ -44,14 +44,5 @@ service's access control, not on this repository.
 
 Those links are not part of this project's record. Decisions, evidence and review live in this
 repository, its issues and its pull requests, and nothing is to be read from or cited through such
-a link. New commit messages must not carry one, and a check refuses them: the `commit-msg` hook
-and the CI range check (`pnpm trailers`) both run `scripts/verify-trailers-are-parsable.mjs`, which
-rejects a session link, bare, labelled or embedded, and a session metadata line such as
-`Claude-Session:`. It reads only the message or range it is given, so the published commits keep
-their links (#1107).
-
-The hook reads every line of the file git hands it, including anything below git's scissors line.
-The hook is not told whether git will discard that part: `git commit -F` keeps it, so skipping it
-let a link through. The accepted cost is that a verbose editor commit (`git commit -v`) whose
-staged diff contains such a link is refused as well. Commit that change without `-v`, and the
-message is checked on its own.
+a link. New commit messages must not carry one, nor a session metadata line such as
+`Claude-Session:` (#1107).
