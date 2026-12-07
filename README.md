@@ -222,7 +222,7 @@ Individual checks:
 
 | Script | Purpose |
 |---|---|
-| `pnpm test` | Full vitest run (`test:unit`, `test:scenarios` and `test:e2e` run the parts) |
+| `pnpm test` | Full vitest run (`test:unit` and `test:scenarios` run the parts) |
 | `pnpm typecheck` | `tsc --noEmit` |
 | `pnpm lint` | `eslint .` |
 | `pnpm ci:preflight` | Checks workflow `pnpm` commands exist and `run:` steps parse |

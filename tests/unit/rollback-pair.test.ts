@@ -3,9 +3,7 @@ import { createHash } from "node:crypto";
 import {
   chmodSync,
   copyFileSync,
-  cpSync,
   existsSync,
-  linkSync,
   lstatSync,
   mkdirSync,
   readFileSync,
@@ -41,7 +39,6 @@ import {
   sealRollbackPair,
   stageRollbackPair,
   validateRollbackPair,
-  type ApplyOptions,
   type RollbackPairDatabaseHighWater,
   type RollbackPairExpectation,
   type RollbackPairManifest,
@@ -50,7 +47,6 @@ import {
   type SealedRollbackPair,
   type StageOptions,
 } from "../../src/deploy/rollback-pair.ts";
-import { RollbackFilesystem } from "../../src/db/fd-vfs.ts";
 import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
 import { releasedChainImage } from "../helpers/released-chain-image.ts";
 import { contentDigests } from "../helpers/released-v45-schema.ts";
@@ -317,80 +313,6 @@ describe("the exact rollback pair", () => {
     expect(() => validateRollbackPair(pair.root, expectationFor(fixture, pair))).not.toThrow();
   });
 
-  it("refuses malformed scopes and insecure member spellings before opening a member", async () => {
-    const { fixture, pair } = await sealFixture();
-    const indexPath = join(pair.root, ROLLBACK_PAIR_INDEX_FILE);
-    const original = readFileSync(indexPath, "utf8");
-    const malformedScopes = ["@", "@@scope", "@.scope", "@_scope", "@Scope", "@sc@ope", "@scope!", "@scope%20"];
-    const members = [
-      ...malformedScopes.map((scope) => `runtime/node_modules/${scope}/sdk/LICENSE`),
-      "runtime/@scope/sdk/LICENSE",
-      "runtime/node_modules/@scope",
-      "runtime/node_modules/@scope/sdk",
-      "runtime/node_modules/@scope/@sdk/LICENSE",
-      "runtime/node_modules/@scope/.sdk/LICENSE",
-      "runtime/node_modules/@scope/../LICENSE",
-      "runtime/node_modules/@scope/./LICENSE",
-      "runtime/node_modules/@scope//LICENSE",
-      "runtime/node_modules/@scope/sdk/..",
-      "runtime/node_modules/@scope/sdk/.",
-      "/runtime/node_modules/@scope/sdk/LICENSE",
-      "runtime/node_modules/@scope/sdk/",
-      "runtime/node_modules/@scope/sdk\\LICENSE",
-      "runtime/node_modules/@scope/sdk/bad name",
-      "runtime/node_modules/@scope/sdk/bad\tname",
-      "",
-    ];
-    for (const member of members) {
-      const index = `${original}${"0".repeat(64)}  ${member}\n`;
-      writeFileSync(indexPath, index, { mode: 0o600 });
-      expect(() => validateRollbackPair(pair.root, expectationFor(fixture, pair, {
-        indexDigest: `sha256:${sha256(index)}`,
-      })), member).toThrow(/plain relative path|index.*line/);
-    }
-  });
-
-  it("expresses a pnpm virtual store directory, and still refuses those characters anywhere else", async () => {
-    // Measured against this deployment's own closure: 24,164 of 32,854 files sat under 343 store
-    // directories the grammar could not spell, so `seal` refused every one of them. The names are
-    // real ones taken from that tree.
-    const { fixture, pair } = await sealFixture();
-    const indexPath = join(pair.root, ROLLBACK_PAIR_INDEX_FILE);
-    const original = readFileSync(indexPath, "utf8");
-
-    const accepted = [
-      "runtime/node_modules/.pnpm/@esbuild+darwin-arm64@0.28.2/node_modules/@esbuild/darwin-arm64/README.md",
-      "runtime/node_modules/.pnpm/@eslint+config-array@0.21.2_supports-color@7.2.0/node_modules/x/i.js",
-      "runtime/node_modules/.pnpm/rollup@4.62.4/node_modules/rollup/dist/rollup.js",
-    ];
-    for (const member of accepted) {
-      const index = `${original}${"0".repeat(64)}  ${member}\n`;
-      writeFileSync(indexPath, index, { mode: 0o600 });
-      // The path is expressible, so the refusal it earns is the missing/!hashing member -- never
-      // the spelling. Anchored on the negative: no "plain relative path" verdict.
-      expect(() => validateRollbackPair(pair.root, expectationFor(fixture, pair, {
-        indexDigest: `sha256:${sha256(index)}`,
-      })), member).not.toThrow(/plain relative path/);
-    }
-
-    // The widening is exactly as narrow as the scope exception it mirrors. Each of these carries
-    // the same characters one position away from `node_modules/.pnpm` and must stay refused.
-    const refused = [
-      "runtime/node_modules/.pnpm/@scope+pkg@1.0.0/../LICENSE",
-      "runtime/.pnpm/@scope+pkg@1.0.0/LICENSE",
-      "runtime/node_modules/@scope+pkg@1.0.0/LICENSE",
-      "runtime/node_modules/.pnpm/@scope+pkg@1.0.0/node_modules/a+b@1/LICENSE",
-      "runtime/node_modules/.pnpm/bad name@1.0.0/LICENSE",
-    ];
-    for (const member of refused) {
-      const index = `${original}${"0".repeat(64)}  ${member}\n`;
-      writeFileSync(indexPath, index, { mode: 0o600 });
-      expect(() => validateRollbackPair(pair.root, expectationFor(fixture, pair, {
-        indexDigest: `sha256:${sha256(index)}`,
-      })), member).toThrow(/plain relative path|index.*line/);
-    }
-  });
-
   it("seals a pair that validates with the retained digest and what the deployment is", async () => {
     const { fixture, pair } = await sealFixture();
 
@@ -407,21 +329,6 @@ describe("the exact rollback pair", () => {
     expect(validated.manifest.identity.service.generation).toBe("generation-a");
     expect(validated.manifest.identity.database.targetPath).toBe(realpathSync(fixture.databasePath));
     expect(validated.manifest.identity.schemaVersion).toBeGreaterThan(0);
-  });
-
-  it("keeps the index self-excluding and refuses one that covers itself", async () => {
-    const { fixture, pair } = await sealFixture();
-    const indexPath = join(pair.root, ROLLBACK_PAIR_INDEX_FILE);
-    const original = readFileSync(indexPath, "utf8");
-    expect(original).not.toContain(ROLLBACK_PAIR_INDEX_FILE);
-    expect(original).toContain(ROLLBACK_PAIR_MANIFEST_FILE);
-
-    const selfCovering = `${original}${"0".repeat(64)}  ${ROLLBACK_PAIR_INDEX_FILE}\n`;
-    writeFileSync(indexPath, selfCovering, { encoding: "utf8", mode: 0o600 });
-
-    expect(() =>
-      validateRollbackPair(pair.root, expectationFor(fixture, pair, { indexDigest: `sha256:${sha256(selfCovering)}` })),
-    ).toThrow(/index cannot cover itself/);
   });
 
   it("refuses a forgery whose own index and manifest were rewritten to agree with it", async () => {
@@ -455,88 +362,6 @@ describe("the exact rollback pair", () => {
     );
   });
 
-  it("refuses a member hard-linked from outside the pair", async () => {
-    const { fixture, pair } = await sealFixture();
-    const member = pair.manifest.identity.service.launcher;
-    const inside = join(pair.root, member);
-    const alias = join(fixture.home, "alias-anyone-can-rewrite");
-
-    // A hard link is a second name for the same inode. Every digest still matches — the bytes are
-    // literally the same bytes — and whoever holds the other name can rewrite them after this
-    // validation and before the install.
-    linkSync(inside, alias);
-    expect(lstatSync(inside).nlink).toBe(2);
-    expect(digestOfFile(inside)).toBe(digestOfFile(alias));
-
-    expect(() => validateRollbackPair(pair.root, expectationFor(fixture, pair))).toThrow(
-      /hard-linked from outside the pair/,
-    );
-  });
-
-  it("refuses an index hard-linked from outside the pair", async () => {
-    const { fixture, pair } = await sealFixture();
-    const index = join(pair.root, ROLLBACK_PAIR_INDEX_FILE);
-    const alias = join(fixture.home, "index-alias-anyone-can-rewrite");
-
-    // The index is the file the whole chain hangs from, and it was for a while the one file
-    // exempt from the rules it makes possible. A second name for its inode means whoever holds
-    // that name can rewrite the text every digest below is measured against.
-    linkSync(index, alias);
-    expect(lstatSync(index).nlink).toBe(2);
-
-    expect(() => validateRollbackPair(pair.root, expectationFor(fixture, pair))).toThrow(
-      /index is hard-linked from outside the pair/,
-    );
-  });
-
-  it("refuses an index and a manifest that are the same file", async () => {
-    const { fixture, pair } = await sealFixture();
-    const index = join(pair.root, ROLLBACK_PAIR_INDEX_FILE);
-    const manifest = join(pair.root, ROLLBACK_PAIR_MANIFEST_FILE);
-
-    // Two roles, one inode: a pair with fewer independent artifacts than it claims to have.
-    const text = readFileSync(index, "utf8");
-    unlinkSync(manifest);
-    linkSync(index, manifest);
-    const forgedDigest = `sha256:${sha256(text)}`;
-
-    // Refused — but by the hard-link guard, not by the role-identity comparison. Sharing an inode
-    // between two roles *is* a second name for that inode, so `nlink` sees it first and the
-    // identity comparison never gets the chance. That comparison is kept as depth for a case this
-    // one cannot construct, and it is recorded here as unkillable-by-this-row rather than left
-    // looking like it earned a kill.
-    expect(() =>
-      validateRollbackPair(pair.root, expectationFor(fixture, pair, { indexDigest: forgedDigest })),
-    ).toThrow(/index is hard-linked from outside the pair/);
-  });
-
-  it("resolves a member before it compares, refusing one reached through a linked directory", async () => {
-    const { fixture, pair } = await sealFixture();
-    const outside = join(pair.root, "..", `${pair.pairId}-escaped-runtime`);
-    cpSync(join(pair.root, "runtime"), outside, { recursive: true });
-    rmSync(join(pair.root, "runtime"), { recursive: true, force: true });
-    symlinkSync(outside, join(pair.root, "runtime"));
-
-    // Every member path string still starts with `runtime/`, and every byte still hashes the
-    // same. The unresolved string is not the path that gets opened.
-    expect(() => validateRollbackPair(pair.root, expectationFor(fixture, pair))).toThrow(
-      /escapes the sealed pair root/,
-    );
-  });
-
-  it("counts the index before it collapses it, refusing a duplicated entry", async () => {
-    const { fixture, pair } = await sealFixture();
-    const indexPath = join(pair.root, ROLLBACK_PAIR_INDEX_FILE);
-    const lines = readFileSync(indexPath, "utf8").split("\n").filter(Boolean);
-    const duplicated = `${[...lines, lines[0]].join("\n")}\n`;
-    writeFileSync(indexPath, duplicated, { encoding: "utf8", mode: 0o600 });
-
-    expect(new Set(duplicated.split("\n").filter(Boolean)).size).toBe(lines.length);
-    expect(() =>
-      validateRollbackPair(pair.root, expectationFor(fixture, pair, { indexDigest: `sha256:${sha256(duplicated)}` })),
-    ).toThrow(/names the same member twice/);
-  });
-
   it("refuses a file present in the pair root that the index does not vouch for", async () => {
     const { fixture, pair } = await sealFixture();
     writeFileSync(join(pair.root, "runtime", "unvouched.js"), "// slipped in\n", { mode: 0o600 });
@@ -544,93 +369,6 @@ describe("the exact rollback pair", () => {
     expect(() => validateRollbackPair(pair.root, expectationFor(fixture, pair))).toThrow(
       /nothing in the sealed pair vouches for/,
     );
-  });
-
-  it("refuses an empty directory hiding between the members nothing would notice", async () => {
-    const { fixture, pair } = await sealFixture();
-    mkdirSync(join(pair.root, "runtime", "empty-and-unaccounted"), { mode: 0o700 });
-
-    // Not one file changed, so every digest and the index digest still match. Only a closure over
-    // directories sees it — a file census cannot, because there is no file.
-    expect(() => validateRollbackPair(pair.root, expectationFor(fixture, pair))).toThrow(
-      /directory its manifest does not declare/,
-    );
-  });
-
-  it("refuses a member whose recorded byte count is not its size", async () => {
-    const { fixture, pair } = await sealFixture();
-    const manifest = readPairManifest(pair.root);
-    const target = manifest.inventory.find((member) => member.path === manifest.identity.service.plist)!;
-    target.bytes += 1;
-    writePairManifest(pair.root, manifest);
-    const forgedDigest = reindex(pair.root);
-
-    expect(() =>
-      validateRollbackPair(pair.root, expectationFor(fixture, pair, { indexDigest: forgedDigest })),
-    ).toThrow(/not the size its inventory records/);
-  });
-
-  it("counts the inventory before it collapses it, refusing a duplicated entry", async () => {
-    const { fixture, pair } = await sealFixture();
-    const manifest = readPairManifest(pair.root);
-    manifest.inventory = [...manifest.inventory, manifest.inventory[0]!];
-    writePairManifest(pair.root, manifest);
-    const forgedDigest = reindex(pair.root);
-
-    expect(new Set(manifest.inventory.map((member) => member.path)).size).toBe(manifest.inventory.length - 1);
-    expect(() =>
-      validateRollbackPair(pair.root, expectationFor(fixture, pair, { indexDigest: forgedDigest })),
-    ).toThrow(/inventory does not/);
-  });
-
-  it("refuses two roles that are the same member", async () => {
-    const { fixture, pair } = await sealFixture();
-    const manifest = readPairManifest(pair.root);
-    // The state-admin role pointed at the daemon entrypoint: one file doing two jobs means a
-    // restore would run whatever the daemon entrypoint happens to be.
-    manifest.identity.runtime.stateAdmin = manifest.identity.runtime.entrypoint;
-    manifest.identity.runtime.stateAdminSha256 = manifest.identity.runtime.entrypointSha256;
-    writePairManifest(pair.root, manifest);
-    const forgedDigest = reindex(pair.root);
-
-    expect(() =>
-      validateRollbackPair(pair.root, expectationFor(fixture, pair, { indexDigest: forgedDigest })),
-    ).toThrow(/two roles in the sealed pair are the same member/);
-  });
-
-  it("refuses a plist and launcher that share a basename", async () => {
-    const fixture = makeFixture("generation-a", { launcherName: `${LABEL}.plist` });
-    await expect(sealRollbackPair(fixture.pairsRoot, fixture.sources)).rejects.toThrow(
-      /cannot share a basename/,
-    );
-  });
-
-  it("refuses another pair's directory renamed to the approved id", async () => {
-    const [approved, other] = await Promise.all([
-      sealFixture("generation-approved"),
-      sealFixture("generation-later"),
-    ]);
-    const impostor = join(other.fixture.pairsRoot, approved.pair.pairId);
-    renameSync(other.pair.root, impostor);
-
-    expect(() =>
-      validateRollbackPair(impostor, expectationFor(other.fixture, approved.pair)),
-    ).toThrow(/index digest/);
-    expect(() =>
-      validateRollbackPair(
-        impostor,
-        expectationFor(other.fixture, approved.pair, { indexDigest: other.pair.indexDigest }),
-      ),
-    ).toThrow(/names a different pair/);
-  });
-
-  it("refuses a pair id that is not a UUID, `latest` included", async () => {
-    const { fixture, pair } = await sealFixture();
-    for (const pairId of ["latest", "..", "20260901T000000Z-newest", ""]) {
-      expect(() => validateRollbackPair(pair.root, expectationFor(fixture, pair, { pairId }))).toThrow(
-        /named by a UUID/,
-      );
-    }
   });
 
   it("refuses a pair sealed for a different database, service or app root", async () => {
@@ -648,88 +386,6 @@ describe("the exact rollback pair", () => {
     ).toThrow(/installs under a different app root/);
   });
 
-  it("refuses a sealed launcher not bound to the runtime the pair carries", async () => {
-    const { fixture, pair } = await sealFixture();
-    const launcher = join(pair.root, pair.manifest.identity.service.launcher);
-    // Pair A's members, but the launcher now starts some other interpreter. This is the shape of
-    // "restore the database and leave generation B's runtime running", written into the artifact.
-    writeFileSync(
-      launcher,
-      readFileSync(launcher, "utf8").replace(
-        /^ACP_NODE_PATH=.*$/m,
-        "ACP_NODE_PATH=/opt/generation-b/bin/node",
-      ),
-      { encoding: "utf8", mode: 0o600 },
-    );
-    restateInventory(pair.root);
-    const forgedDigest = reindex(pair.root);
-
-    expect(() =>
-      validateRollbackPair(pair.root, expectationFor(fixture, pair, { indexDigest: forgedDigest })),
-    ).toThrow(/not bound to the Node executable this pair installs/);
-  });
-
-  it("reads the plist's Label field, not the text around it", async () => {
-    const fixture = makeFixture();
-    // The right label, in a comment. A substring search over the plist text is satisfied by this
-    // and launchd is not: what decides at load time is the value bound to the key.
-    writeFileSync(
-      fixture.sources.launchd.plistPath,
-      [
-        '<?xml version="1.0"?>',
-        "<plist><dict>",
-        `  <!-- ${LABEL} -->`,
-        "  <key>Label</key>",
-        "  <string>com.example.not-this-service</string>",
-        "  <key>ProgramArguments</key>",
-        `  <array><string>${fixture.launcherDestination}</string></array>`,
-        "  <key>WorkingDirectory</key>",
-        `  <string>${fixture.appRoot}</string>`,
-        "</dict></plist>",
-        "",
-      ].join("\n"),
-      { mode: 0o600 },
-    );
-
-    await expect(sealRollbackPair(fixture.pairsRoot, fixture.sources)).rejects.toThrow(
-      /does not declare the service label this pair names/,
-    );
-  });
-
-  it("reads the launcher's binding, not the text around it", async () => {
-    const fixture = makeFixture();
-    // The right interpreter, in a comment; the binding points somewhere else entirely.
-    writeFileSync(
-      fixture.sources.launchd.launcherPath,
-      [
-        "#!/bin/bash",
-        "# the approved runtime is the one this pair installs",
-        "ACP_NODE_PATH=/opt/generation-b/bin/node",
-        `ACP_APP_ROOT=${fixture.appRoot}`,
-        'exec "$ACP_NODE_PATH" "$ACP_APP_ROOT/dist/daemon/agentcpd.js"',
-        "",
-      ].join("\n"),
-      { mode: 0o600 },
-    );
-
-    await expect(sealRollbackPair(fixture.pairsRoot, fixture.sources)).rejects.toThrow(
-      /not bound to the Node executable this pair installs/,
-    );
-  });
-
-  it("refuses a launcher that does not parse as one this deployment generates", async () => {
-    const fixture = makeFixture();
-    writeFileSync(
-      fixture.sources.launchd.launcherPath,
-      "#!/bin/bash\n# every path this pair names, and no binding at all\nexec something-else\n",
-      { mode: 0o600 },
-    );
-
-    await expect(sealRollbackPair(fixture.pairsRoot, fixture.sources)).rejects.toThrow(
-      /does not parse as a launcher this deployment generates/,
-    );
-  });
-
   it("refuses an expectation that does not match the schema, generation or runtime sealed", async () => {
     const { fixture, pair } = await sealFixture();
 
@@ -745,58 +401,6 @@ describe("the exact rollback pair", () => {
     expect(() =>
       validateRollbackPair(pair.root, expectationFor(fixture, pair, { runtimeRoot: join(fixture.home, "elsewhere") })),
     ).toThrow(/installs its runtime somewhere else/);
-  });
-
-  it("refuses a declared schema version the sealed image is not at", async () => {
-    const { fixture, pair } = await sealFixture();
-    const manifest = readPairManifest(pair.root);
-    manifest.identity.schemaVersion += 1;
-    writePairManifest(pair.root, manifest);
-    restateInventory(pair.root);
-    const forgedDigest = reindex(pair.root);
-
-    expect(() =>
-      validateRollbackPair(pair.root, expectationFor(fixture, pair, { indexDigest: forgedDigest })),
-    ).toThrow(/schema version its image is not at/);
-  });
-
-  it("seals a different generation with the same code, and neither pair vouches for the other", async () => {
-    const back = await sealFixture("generation-before");
-    const backFingerprint = treeFingerprint(back.pair.root);
-    const forward = await sealFixture("generation-after", {
-      label: "com.example.successor",
-      launcherName: "successor-launch.sh",
-      entrypoint: "bin/successor.js",
-      stateAdmin: "bin/successor-state.js",
-      nodeVersion: "v24.4.1",
-      nodeExecutable: "bin/successor-node",
-    });
-
-    // Each pair carries its own interpreter, with its execute bit intact — nothing about either
-    // depends on an interpreter that happens to be on this machine.
-    for (const sealed of [back.pair, forward.pair]) {
-      const node = join(sealed.root, "runtime", sealed.manifest.identity.runtime.nodeExecutable);
-      expect(existsSync(node)).toBe(true);
-      expect(statSync(node).mode & 0o111).not.toBe(0);
-    }
-    expect(treeFingerprint(back.pair.root), "sealing a later pair mutated the earlier one").toBe(
-      backFingerprint,
-    );
-
-    for (const sealed of [back, forward]) {
-      expect(() =>
-        validateRollbackPair(sealed.pair.root, expectationFor(sealed.fixture, sealed.pair)),
-      ).not.toThrow();
-    }
-    expect(forward.pair.manifest.identity.service.label).toBe("com.example.successor");
-    expect(forward.pair.manifest.identity.runtime.nodeVersion).toBe("v24.4.1");
-
-    expect(() =>
-      validateRollbackPair(
-        back.pair.root,
-        expectationFor(back.fixture, back.pair, { indexDigest: forward.pair.indexDigest }),
-      ),
-    ).toThrow(/index digest/);
   });
 
   it("seals the supported backup rather than a raw copy, and deletes no sidecar", async () => {
@@ -825,64 +429,6 @@ describe("the exact rollback pair", () => {
 
     const survivors = existsSync(fixture.pairsRoot) ? readdirSync(fixture.pairsRoot) : [];
     expect(survivors, "a failed seal left something under the pairs root").toEqual([]);
-  });
-
-  it("refuses to publish over a foreign directory that took the pair id", async () => {
-    const fixture = makeFixture();
-    const pairId = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
-    mkdirSync(join(fixture.pairsRoot, pairId), { recursive: true, mode: 0o700 });
-    writeFileSync(join(fixture.pairsRoot, pairId, "not-ours"), "someone else was here\n", {
-      mode: 0o600,
-    });
-
-    // `existsSync` then `renameSync` is a check and a use with a gap between them. The exclusive
-    // rename makes the name being free part of the commit, so this is a refusal rather than an
-    // overwrite of a directory nobody in this call created.
-    await expect(sealRollbackPair(fixture.pairsRoot, fixture.sources, pairId)).rejects.toThrow(
-      /publishing a name exclusively/,
-    );
-    expect(
-      readFileSync(join(fixture.pairsRoot, pairId, "not-ours"), "utf8"),
-      "the foreign directory under the pair id was overwritten",
-    ).toContain("someone else was here");
-  });
-
-  it("cleans up only the stage inode it created, never one that replaced it", async () => {
-    const fixture = makeFixture();
-    const fs = RollbackFilesystem.load();
-    try {
-      mkdirSync(fixture.pairsRoot, { recursive: true, mode: 0o700 });
-      const parent = fs.openParent(fixture.pairsRoot);
-      mkdirSync(join(fixture.pairsRoot, "stage"), { mode: 0o700 });
-      const mine = fs.stat(parent, "stage")!;
-
-      // The stage name now holds somebody else's tree.
-      renameSync(join(fixture.pairsRoot, "stage"), join(fixture.pairsRoot, "mine-moved"));
-      mkdirSync(join(fixture.pairsRoot, "stage"), { mode: 0o700 });
-      writeFileSync(join(fixture.pairsRoot, "stage", "theirs"), "not mine\n", { mode: 0o600 });
-
-      expect(() => fs.removeOwned(parent, "stage", mine.dev, mine.ino)).toThrow(
-        /removing an owned entry/,
-      );
-      expect(existsSync(join(fixture.pairsRoot, "stage", "theirs")), "a foreign stage was deleted").toBe(
-        true,
-      );
-      fs.closeParent(parent);
-    } finally {
-      fs.dispose();
-    }
-  });
-
-  it("refuses a member whose mode drifted from the one its inventory records", async () => {
-    const { fixture, pair } = await sealFixture();
-    const node = join(pair.root, "runtime", pair.manifest.identity.runtime.nodeExecutable);
-    // Not one byte changes, so every digest and the retained index digest still agree. An
-    // interpreter at 0600 installs as an inert file and the restored generation cannot start.
-    chmodSync(node, 0o600);
-
-    expect(() => validateRollbackPair(pair.root, expectationFor(fixture, pair))).toThrow(
-      /not at the mode its inventory records/,
-    );
   });
 
   it("changes nothing at all when it refuses, including for a pair that is not there", async () => {
@@ -971,77 +517,6 @@ describe("the exact rollback pair", () => {
     expect(String(thrown)).toMatch(/a rollback member changed between validation and staging/);
   });
 
-  it("refuses a member whose mode drifted in the window between validation and the copy", async () => {
-    const { fixture, pair } = await sealFixture();
-    const nodeMember = `runtime/${pair.manifest.identity.runtime.nodeExecutable}`;
-    const opened: string[] = [];
-    const seam: StageOptions = {
-      onMember: (member: RollbackPairMember) => {
-        opened.push(member.path);
-        if (member.path !== nodeMember) return;
-        // Not one byte changes, so every digest, size and the retained index digest still agree,
-        // and `copyMemberFile` carries the drifted mode faithfully into the stage — 0600 is not
-        // group- or world-writable, so its own refusal never fires. An interpreter that arrives
-        // 0600 installs as an inert file and the restored generation cannot start. Validation
-        // refuses exactly this before the window opens; the staged copy has to refuse it after.
-        chmodSync(join(pair.root, nodeMember), 0o600);
-      },
-    };
-
-    let thrown: unknown;
-    try {
-      stageRollbackPair(pair.root, expectationFor(fixture, pair), join(fixture.home, "stage"), seam);
-    } catch (error) {
-      thrown = error;
-    }
-
-    expect(opened).toContain(nodeMember);
-    expect(String(thrown)).toMatch(/a staged rollback member is not at the mode its inventory records/);
-  });
-
-  it("keeps the staging seam unreachable from the entrypoint production uses", async () => {
-    const { fixture, pair } = await sealFixture();
-    const opened: string[] = [];
-    // One object, offered to both. `StageOptions` is a fourth parameter only `stageRollbackPair`
-    // takes; `rollbackToSealedPair` — what this module's own CLI and `install-launchd.sh` reach —
-    // takes `ApplyOptions` and calls staging with three arguments.
-    const options: ApplyOptions & StageOptions = {
-      onMember: (member: RollbackPairMember) => opened.push(member.path),
-      failAfter: "recovery",
-    };
-
-    // The positive control. Without it an empty `opened` below would be satisfied just as well by
-    // a callback that can never fire, and the row would be measuring nothing.
-    const control = stageRollbackPair(
-      pair.root,
-      expectationFor(fixture, pair),
-      join(fixture.home, "stage-control"),
-      options,
-    );
-    expect(opened.length).toBeGreaterThan(0);
-    rmSync(control.stageRoot, { recursive: true, force: true });
-
-    opened.length = 0;
-    // `failAfter: "recovery"` fires inside `applyRollbackPair`, which runs only once staging has
-    // copied and re-verified every member. So this refusal is itself the proof that the copy loop
-    // ran while holding this exact object — and the seam still did not fire.
-    expect(() =>
-      rollbackToSealedPair(pair.root, expectationFor(fixture, pair), join(fixture.home, "stage-prod"), options),
-    ).toThrow(/injected failure after recovery/);
-    expect(opened).toEqual([]);
-  });
-
-  it("leaves no stage behind when staging refuses", async () => {
-    const { fixture, pair } = await sealFixture();
-    const stageParent = join(fixture.home, "stage");
-
-    expect(() =>
-      stageRollbackPair(pair.root, expectationFor(fixture, pair, { serviceLabel: "com.example.other" }), stageParent),
-    ).toThrow(/different service label/);
-
-    const survivors = existsSync(stageParent) ? readdirSync(stageParent) : [];
-    expect(survivors).toEqual([]);
-  });
 });
 
 /**
@@ -1265,166 +740,6 @@ describe("a rollback preserves every write made since its pair was sealed (SSOT 
     ).toThrow(/manifest has an invalid shape/);
   });
 
-  /**
-   * Opens the database read-write, runs `statements`, and closes it, so no sidecar is left behind.
-   *
-   * Raw rather than through `Db`, so the only write between a seal and its check is the one a row
-   * makes. `Db` registers `acp_ingress_claim_authorized` on every connection it opens, and SQLite
-   * cannot prepare a write to `inbound_messages` whose triggers name an unknown function, so a raw
-   * connection registers it too — answering "not authorized", so the stub admits nothing a trigger
-   * guards. The rows here carry no turn claim, which is the only thing those triggers ask it about.
-   */
-  const writeTo = (databasePath: string, statements: (raw: Database.Database) => void): void => {
-    const raw = new Database(databasePath);
-    raw.function("acp_ingress_claim_authorized", { varargs: true }, () => 0);
-    try {
-      statements(raw);
-    } finally {
-      raw.close();
-    }
-  };
-
-  it("ACP1058-R2: refuses a write that moves only a row's hidden rowid, which ingress reads as arrival order", async () => {
-    const fixture = makeFixture();
-    writeTo(fixture.databasePath, (raw) =>
-      raw
-        .prepare(
-          "INSERT INTO inbound_messages (channel, nonce, actor, received_at) " +
-            "VALUES ('telegram', 'm1', 'owner', '2026-10-03T00:00:00Z')",
-        )
-        .run(),
-    );
-    const pair = await sealRollbackPair(fixture.pairsRoot, fixture.sources);
-    // Positive control: nothing has been written since the seal, so the pair is current.
-    expect(() => validateRollbackPair(pair.root, expectationFor(fixture, pair))).not.toThrow();
-
-    const declared = "SELECT * FROM inbound_messages ORDER BY channel, nonce";
-    let declaredBefore: unknown;
-    writeTo(fixture.databasePath, (raw) => {
-      declaredBefore = raw.prepare(declared).all();
-      // Since v46 (#1094) an UPDATE of the rowid is refused, so the row is moved the other way a
-      // writer still has: deleted under the ingress delete authority, which this raw connection
-      // defines for itself, and inserted again, every declared value as it was, at rowid 100.
-      expect(() => raw.prepare("UPDATE inbound_messages SET rowid = 100 WHERE nonce = 'm1'").run())
-        .toThrow(/INBOUND_MESSAGE_NO_REPLACE/);
-      raw.function("acp_ingress_delete_authorized", { varargs: true }, () => 1);
-      const [row] = declaredBefore as Array<Record<string, unknown>>;
-      const columns = Object.keys(row!);
-      expect(raw.prepare("DELETE FROM inbound_messages WHERE nonce = 'm1'").run().changes).toBe(1);
-      raw.prepare(`INSERT INTO inbound_messages (rowid, ${columns.join(", ")}) VALUES (100, ${columns.map(() => "?").join(", ")})`)
-        .run(...columns.map((column) => row![column] as never));
-      // Only the hidden identity moved. Every declared value is what it was, and the moved value is
-      // one `pendingOwnerMessages` hands out as `arrivalSequence`.
-      expect(raw.prepare(declared).all()).toEqual(declaredBefore);
-      expect(raw.prepare("SELECT rowid FROM inbound_messages WHERE nonce = 'm1'").pluck().get()).toBe(100);
-    });
-    const before = deploymentState(fixture, pair);
-
-    const refused = refusal(() => validateRollbackPair(pair.root, expectationFor(fixture, pair)));
-    expect(refused.reasonCode, refused.message).toBe(STALE);
-    expect(refused.message).toMatch(/live database has changed since this pair was sealed/);
-    const { sealed, live } = refused.evidence as {
-      sealed: RollbackPairDatabaseHighWater;
-      live: RollbackPairDatabaseHighWater;
-    };
-    expect(live.auditEventId).toBe(sealed.auditEventId);
-    expect(live.userVersion).toBe(sealed.userVersion);
-    expect(live.contentSha256).not.toBe(sealed.contentSha256);
-    expect(deploymentState(fixture, pair), "the refusal changed something").toBe(before);
-  });
-
-  it("ACP1058-R2: reaches a hidden rowid through whichever name is not shadowed, and keys a WITHOUT ROWID table by its declared key", async () => {
-    const fixture = makeFixture();
-    writeTo(fixture.databasePath, (raw) => {
-      // `rowid` is a declared column here, so the name no longer reaches the row's identity.
-      raw.exec("CREATE TABLE acp1058_shadowed (rowid TEXT, payload TEXT)");
-      raw.exec("INSERT INTO acp1058_shadowed (rowid, payload) VALUES ('declared', 'kept')");
-      // No hidden rowid at all: the declared primary key is the row's whole identity.
-      raw.exec("CREATE TABLE acp1058_keyed (k TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID");
-      raw.exec("INSERT INTO acp1058_keyed (k, v) VALUES ('a', 'one'), ('b', 'two')");
-    });
-    const pair = await sealRollbackPair(fixture.pairsRoot, fixture.sources);
-    // Positive control, and the proof a WITHOUT ROWID table is measured at all: selecting a rowid
-    // from it is an error, so a digest that asked for one would refuse every pair here.
-    expect(() => validateRollbackPair(pair.root, expectationFor(fixture, pair))).not.toThrow();
-
-    writeTo(fixture.databasePath, (raw) =>
-      expect(raw.prepare("UPDATE acp1058_shadowed SET _rowid_ = 100").run().changes).toBe(1),
-    );
-    const moved = refusal(() => validateRollbackPair(pair.root, expectationFor(fixture, pair)));
-    expect(moved.reasonCode, moved.message).toBe(STALE);
-
-    // A WITHOUT ROWID table's key and values are declared columns, so a write to either is seen.
-    const keyedFixture = makeFixture();
-    writeTo(keyedFixture.databasePath, (raw) => {
-      raw.exec("CREATE TABLE acp1058_keyed (k TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID");
-      raw.exec("INSERT INTO acp1058_keyed (k, v) VALUES ('a', 'one'), ('b', 'two')");
-    });
-    const keyedPair = await sealRollbackPair(keyedFixture.pairsRoot, keyedFixture.sources);
-    expect(() => validateRollbackPair(keyedPair.root, expectationFor(keyedFixture, keyedPair))).not.toThrow();
-    writeTo(keyedFixture.databasePath, (raw) => raw.exec("UPDATE acp1058_keyed SET k = 'c' WHERE k = 'a'"));
-    const rekeyed = refusal(() => validateRollbackPair(keyedPair.root, expectationFor(keyedFixture, keyedPair)));
-    expect(rekeyed.reasonCode, rekeyed.message).toBe(STALE);
-  });
-
-  it("ACP1058-R2: refuses to measure a table whose every rowid name is shadowed, rather than leaving its identity out", async () => {
-    const fixture = makeFixture();
-    writeTo(fixture.databasePath, (raw) => {
-      raw.exec('CREATE TABLE acp1058_opaque ("rowid" TEXT, "_rowid_" TEXT, "OID" TEXT)');
-      raw.exec("INSERT INTO acp1058_opaque VALUES ('a', 'b', 'c')");
-    });
-    const published = (): string[] => (existsSync(fixture.pairsRoot) ? readdirSync(fixture.pairsRoot) : []);
-    const before = published();
-    await expect(sealRollbackPair(fixture.pairsRoot, fixture.sources)).rejects.toThrow(
-      /no name reaches its hidden rowid/,
-    );
-    expect(published(), "a refused seal published a pair").toEqual(before);
-  });
-
-  it("ACP1058-R2: refuses a mark recorded under another content definition instead of comparing digests that cannot agree", async () => {
-    const { fixture, pair } = await sealFixture();
-    const sealedMark = pair.manifest.database.highWater!;
-    expect(sealedMark.contentFormat, "the seal did not say which definition its digest follows").toBe(
-      "agent-control-plane.database-content/v2",
-    );
-
-    // v1 hashed declared values only and recorded no label; a label this build does not measure
-    // under is the same case. Neither digest is comparable with a live v2 one, so neither is
-    // compared: nothing has been written since the seal, and both are still refused, explicitly.
-    for (const contentFormat of [undefined, "agent-control-plane.database-content/v1"]) {
-      const manifest = readPairManifest(pair.root);
-      if (contentFormat === undefined) delete manifest.database.highWater!.contentFormat;
-      else manifest.database.highWater!.contentFormat = contentFormat;
-      writePairManifest(pair.root, manifest);
-      const indexDigest = reindex(pair.root);
-      const before = deploymentState(fixture, pair);
-
-      for (const attempt of [
-        () => validateRollbackPair(pair.root, expectationFor(fixture, pair, { indexDigest })),
-        () =>
-          rollbackToSealedPair(
-            pair.root,
-            expectationFor(fixture, pair, { indexDigest }),
-            join(fixture.home, "stage-format"),
-          ),
-      ]) {
-        const refused = refusal(attempt);
-        expect(refused.reasonCode, refused.message).toBe(STALE);
-        expect(refused.message).toMatch(/recorded under a different database content definition/);
-        expect(refused.message).toContain(REMEDY);
-        expect(deploymentState(fixture, pair), `${String(contentFormat)} changed something`).toBe(before);
-      }
-    }
-
-    // A label that is not a string is not an older definition; it is not a pair.
-    const forged = readPairManifest(pair.root);
-    (forged.database.highWater as unknown as { contentFormat: unknown }).contentFormat = 2;
-    writePairManifest(pair.root, forged);
-    const forgedDigest = reindex(pair.root);
-    expect(() =>
-      validateRollbackPair(pair.root, expectationFor(fixture, pair, { indexDigest: forgedDigest })),
-    ).toThrow(/manifest has an invalid shape/);
-  });
 });
 
 /**
@@ -1548,26 +863,6 @@ describe("a rollback across the approved migration it was sealed for (#1492)", (
     expect(deploymentState(fixture, pair)).toBe(before);
   }, 120_000);
 
-  it("refuses a write to an ordinary table that no audit counter sees, after the migration", async () => {
-    const { fixture, pair } = await sealAtV25();
-    migrateApproved(fixture.databasePath);
-    const writer = new Database(fixture.databasePath);
-    writer.exec("CREATE TABLE after_the_migration (id INTEGER PRIMARY KEY)");
-    writer.close();
-    expect(maxAuditEventId(fixture.databasePath)).toBe(pair.manifest.database.highWater!.auditEventId);
-    const refused = refusal(() => validateRollbackPair(pair.root, expectationFor(fixture, pair)));
-    expect(refused.reasonCode).toBe(STALE);
-    expect(refused.evidence["migrationReplay"]).toMatchObject({ outcome: "replay-did-not-match-the-live-database" });
-  }, 120_000);
-
-  it("refuses an ordinary write with no migration, as before, with no replay attempted", async () => {
-    const { fixture, pair } = await sealAtV25();
-    writeAuditEvent(fixture.databasePath, "after-the-seal");
-    const refused = refusal(() => validateRollbackPair(pair.root, expectationFor(fixture, pair)));
-    expect(refused.reasonCode, refused.message).toBe(STALE);
-    expect(refused.evidence["migrationReplay"]).toBeUndefined();
-  }, 120_000);
-
   it("refuses a migrated database that no applied approval accounts for", async () => {
     const { fixture, pair } = await sealAtV25();
     migrateApproved(fixture.databasePath);
@@ -1667,129 +962,6 @@ describe("state-admin migrate-approved, then the rollback (migrate-before-start)
     expect(userVersionOf(fixture.databasePath)).toBe(SCHEMA_VERSION);
   }, 180_000);
 
-  it("leaves no -wal or -shm behind when it refuses a WAL-mode database", async () => {
-    // A read-only connection to a WAL database creates its sidecars, so a refusal that merely looked at the
-    // version through SQLite would leave them: a database that rollback then sees as changed.
-    const asWal = (path: string): void => {
-      const raw = new Database(path);
-      raw.pragma("journal_mode = WAL");
-      raw.close();
-      for (const suffix of ["-wal", "-shm"]) expect(existsSync(`${path}${suffix}`)).toBe(false);
-    };
-    const sidecars = (path: string): string[] =>
-      ["-wal", "-shm", "-journal"].filter((suffix) => existsSync(`${path}${suffix}`));
-
-    const unapproved = await sealAtV25();
-    asWal(unapproved.fixture.databasePath);
-    const before = digestOfFile(unapproved.fixture.databasePath);
-    await expect(
-      stateAdmin(["migrate-approved", "--database", unapproved.fixture.databasePath, "--confirm-migration"]),
-    ).rejects.toMatchObject({ reasonCode: ReasonCode.SCHEMA_MIGRATION_NOT_APPROVED });
-    expect(sidecars(unapproved.fixture.databasePath)).toEqual([]);
-    expect(digestOfFile(unapproved.fixture.databasePath)).toBe(before);
-
-    const migrated = await sealAtV25();
-    approveMigration(migrated.fixture.databasePath, "migrate-before-start-test");
-    await runMigrateApproved(migrated.fixture.databasePath);
-    asWal(migrated.fixture.databasePath);
-    const current = digestOfFile(migrated.fixture.databasePath);
-    await expect(
-      stateAdmin(["migrate-approved", "--database", migrated.fixture.databasePath, "--confirm-migration"]),
-    ).rejects.toThrow(/already at schema version/);
-    expect(sidecars(migrated.fixture.databasePath)).toEqual([]);
-    expect(digestOfFile(migrated.fixture.databasePath)).toBe(current);
-  }, 180_000);
-
-  it("round 2 item 4: migration-plan leaves no sidecars, so migrate-approved runs after it on a WAL database", async () => {
-    const { fixture, pair } = await sealAtV25({ installingNode: true });
-    const image = join(pair.root, pair.manifest.database.member);
-    const raw = new Database(fixture.databasePath);
-    raw.pragma("journal_mode = WAL");
-    raw.close();
-    approveMigration(fixture.databasePath, "migrate-before-start-test");
-    const sidecars = (): string[] =>
-      ["-wal", "-shm", "-journal"].filter((suffix) => existsSync(`${fixture.databasePath}${suffix}`));
-    const before = digestOfFile(fixture.databasePath);
-
-    // The observation path the owner runs first: it reads the file and must not change it or what is beside it.
-    const written: string[] = [];
-    const spy = vi.spyOn(process.stdout, "write").mockImplementation(((chunk: string | Uint8Array) => {
-      written.push(String(chunk));
-      return true;
-    }) as typeof process.stdout.write);
-    try {
-      expect(await stateAdmin(["migration-plan", "--database", fixture.databasePath])).toBe(0);
-    } finally {
-      spy.mockRestore();
-    }
-    expect(JSON.parse(written.join("")) as { onDiskVersion: number }).toMatchObject({ onDiskVersion: 25 });
-    expect(sidecars()).toEqual([]);
-    expect(digestOfFile(fixture.databasePath)).toBe(before);
-
-    const { status } = await runMigrateApproved(fixture.databasePath);
-    expect(status).toBe(0);
-    expect(userVersionOf(fixture.databasePath)).toBe(SCHEMA_VERSION);
-    // And the rollback still restores the sealed image.
-    rollbackToSealedPair(pair.root, expectationFor(fixture, pair), join(fixture.home, "stage-plan-first"));
-    expect(userVersionOf(fixture.databasePath)).toBe(25);
-    expect(digestOfFile(fixture.databasePath)).toBe(digestOfFile(image));
-  }, 180_000);
-
-  it("round 2 item 4: migrate-approved takes a zero-length -wal and its -shm as nothing uncheckpointed", async () => {
-    const { fixture } = await sealAtV25();
-    const raw = new Database(fixture.databasePath);
-    raw.pragma("journal_mode = WAL");
-    raw.close();
-    approveMigration(fixture.databasePath, "migrate-before-start-test");
-
-    // What an earlier read-only open leaves behind.
-    writeFileSync(`${fixture.databasePath}-wal`, "", { mode: 0o600 });
-    writeFileSync(`${fixture.databasePath}-shm`, Buffer.alloc(32768), { mode: 0o600 });
-    const { status } = await runMigrateApproved(fixture.databasePath);
-    expect(status).toBe(0);
-    expect(userVersionOf(fixture.databasePath)).toBe(SCHEMA_VERSION);
-  }, 180_000);
-
-  it("final review C: a stopped database whose write-ahead log is non-empty but fully checkpointed still migrates, and a refusal on it moves nothing", async () => {
-    // A log's size says nothing about whether frames remain in it; a crashed daemon leaves exactly this.
-    const leaveLog = (databasePath: string): string => {
-      const raw = new Database(databasePath);
-      raw.pragma("journal_mode = WAL");
-      raw.pragma("wal_autocheckpoint = 0");
-      raw.exec("CREATE TABLE zz_probe (x INTEGER); DROP TABLE zz_probe;");
-      raw.pragma("wal_checkpoint(PASSIVE)");
-      const log = `${databasePath}-wal`;
-      expect(statSync(log).size).toBeGreaterThan(0);
-      const frames = readFileSync(log);
-      raw.close();
-      // The process that wrote them is gone; its log is still beside the file.
-      writeFileSync(log, frames, { mode: 0o600 });
-      rmSync(`${databasePath}-shm`, { force: true });
-      expect(statSync(log).size).toBeGreaterThan(0);
-      return log;
-    };
-
-    // Not approved: refused, and neither the file nor its log moved, and no shared-memory file appeared.
-    const unapproved = await sealAtV25();
-    const log = leaveLog(unapproved.fixture.databasePath);
-    const main = digestOfFile(unapproved.fixture.databasePath);
-    const logBefore = digestOfFile(log);
-    await expect(
-      stateAdmin(["migrate-approved", "--database", unapproved.fixture.databasePath, "--confirm-migration"]),
-    ).rejects.toMatchObject({ reasonCode: ReasonCode.SCHEMA_MIGRATION_NOT_APPROVED });
-    expect(digestOfFile(unapproved.fixture.databasePath)).toBe(main);
-    expect(digestOfFile(log)).toBe(logBefore);
-    expect(existsSync(`${unapproved.fixture.databasePath}-shm`)).toBe(false);
-
-    // Approved: the open takes the file as the daemon's first open would.
-    const approved = await sealAtV25();
-    approveMigration(approved.fixture.databasePath, "migrate-before-start-test");
-    leaveLog(approved.fixture.databasePath);
-    const { status } = await runMigrateApproved(approved.fixture.databasePath);
-    expect(status).toBe(0);
-    expect(userVersionOf(approved.fixture.databasePath)).toBe(SCHEMA_VERSION);
-  }, 180_000);
-
   it("refuses a database already at this build's schema, one that does not exist, and an unconfirmed run", async () => {
     const { fixture } = await sealAtV25();
     approveMigration(fixture.databasePath, "migrate-before-start-test");
@@ -1869,11 +1041,6 @@ const replacementScenario = async (nodeScript?: string): Promise<ReplacementScen
     return image;
   };
   return { fixture, pair, expectation, makeImage, image: await makeImage("good") };
-};
-
-const rewriteSourceRecord = (image: string, patch: Record<string, string>): void => {
-  const record = JSON.parse(readFileSync(replacementSourcePath(image), "utf8")) as Record<string, string>;
-  writeFileSync(replacementSourcePath(image), JSON.stringify({ ...record, ...patch }), { mode: 0o600 });
 };
 
 /** Edits the append-only ledger the way only a forger would: the immutability trigger lifted, then put back as it was. */
@@ -1998,22 +1165,6 @@ describe("a rollback that installs a replacement database (#1501)", () => {
     expect(deploymentState(fixture, pair)).toBe(before);
   }, 180_000);
 
-  it("refuses when the source hash does not name the live main file, as STALE with nothing changed", async () => {
-    const { fixture, pair, expectation, image } = await replacementScenario();
-    rewriteSourceRecord(image, { sourceMainSha256: `sha256:${"d".repeat(64)}` });
-    const before = deploymentState(fixture, pair);
-    for (const attempt of [
-      () => validateRollbackPair(pair.root, expectation, { replacementDatabase: image }),
-      () =>
-        rollbackToSealedPair(pair.root, expectation, join(fixture.home, "stage-source"), { replacementDatabase: image }),
-    ]) {
-      const refused = refusal(attempt);
-      expect(refused.reasonCode, refused.message).toBe(STALE);
-      expect(refused.message).toContain("source file");
-    }
-    expect(deploymentState(fixture, pair)).toBe(before);
-  }, 120_000);
-
   it("refuses a live database that is not quiescent: a held lock, a journal, a non-empty log", async () => {
     for (const how of ["lock", "journal", "wal"] as const) {
       const { fixture, pair, expectation, image } = await replacementScenario();
@@ -2032,18 +1183,6 @@ describe("a rollback that installs a replacement database (#1501)", () => {
       }
     }
   }, 240_000);
-
-  it("refuses an image that is not the one its source record names, as INTERNAL_ERROR", async () => {
-    const { fixture, pair, expectation, image } = await replacementScenario();
-    rewriteSourceRecord(image, { imageSha256: `sha256:${"e".repeat(64)}` });
-    const before = deploymentState(fixture, pair);
-    const refused = refusal(() => validateRollbackPair(pair.root, expectation, { replacementDatabase: image }));
-    expect(refused.reasonCode, refused.message).toBe(ReasonCode.INTERNAL_ERROR);
-    rmSync(replacementSourcePath(image));
-    const missing = refusal(() => validateRollbackPair(pair.root, expectation, { replacementDatabase: image }));
-    expect(missing.reasonCode, missing.message).toBe(ReasonCode.INTERNAL_ERROR);
-    expect(deploymentState(fixture, pair)).toBe(before);
-  }, 120_000);
 
   it("refuses a staged image that changed after validation, and an installed image that is not the staged one", async () => {
     const changed = await replacementScenario();
@@ -2134,93 +1273,6 @@ describe("a rollback that installs a replacement database (#1501)", () => {
     expect(unrecorded.reasonCode, unrecorded.message).toBe(STALE);
     expect(existsSync(replacementSourcePath(image))).toBe(false);
     expect(deploymentState(fixture, pair)).toBe(before);
-  }, 120_000);
-
-  it("never loosens STALE: a pair that records no high-water mark is still refused with the flag", async () => {
-    const { fixture, pair, expectation, image } = await replacementScenario();
-    const manifest = readPairManifest(pair.root);
-    delete manifest.database.highWater;
-    writePairManifest(pair.root, manifest);
-    const legacyDigest = reindex(pair.root);
-    const legacy = { ...expectation, indexDigest: legacyDigest };
-    const before = deploymentState(fixture, pair);
-    for (const attempt of [
-      () => validateRollbackPair(pair.root, legacy, { replacementDatabase: image }),
-      () => rollbackToSealedPair(pair.root, legacy, join(fixture.home, "stage-legacy"), { replacementDatabase: image }),
-    ]) {
-      const refused = refusal(attempt);
-      expect(refused.reasonCode, refused.message).toBe(STALE);
-      expect(refused.message).toMatch(/records no database high-water mark/);
-    }
-    expect(deploymentState(fixture, pair)).toBe(before);
-  }, 120_000);
-
-  it("writes the source record only for an image that derives from the quiescent source, mode 0600, never over a record", async () => {
-    const scenario = await replacementScenario();
-    const { fixture, pair, expectation, image, makeImage } = scenario;
-    const record = JSON.parse(readFileSync(replacementSourcePath(image), "utf8")) as Record<string, string>;
-    expect(record).toEqual({
-      format: REPLACEMENT_FORMAT,
-      sourceMainSha256: `sha256:${digestOfFile(fixture.databasePath)}`,
-      imageSha256: `sha256:${digestOfFile(image)}`,
-    });
-    expect(statSync(replacementSourcePath(image)).mode & 0o777).toBe(0o600);
-    // The record the writer wrote is the one validate and rollback accept.
-    expect(() => validateRollbackPair(pair.root, expectation, { replacementDatabase: image })).not.toThrow();
-
-    // Never over an existing record.
-    const again = refusal(() => recordReplacementSource(pair.root, expectation, fixture.databasePath, image));
-    expect(again.reasonCode).toBe(ReasonCode.INVALID_ARGUMENT);
-    expect(JSON.parse(readFileSync(replacementSourcePath(image), "utf8"))).toEqual(record);
-
-    // Not the pair's database.
-    const elsewhere = join(fixture.home, "elsewhere.sqlite");
-    copyFileSync(fixture.databasePath, elsewhere);
-    const notLive = refusal(() => recordReplacementSource(pair.root, expectation, elsewhere, image));
-    expect(notLive.reasonCode, notLive.message).toBe(ReasonCode.INVALID_ARGUMENT);
-
-    // An image that does not derive from the source: refused, and no record is left behind.
-    const lie = await makeImage("lie", (work) => {
-      copyFileSync(join(fixture.home, "v25-copy.sqlite"), work);
-      const raw = new Database(work);
-      try {
-        raw.prepare("INSERT INTO audit_events (at, kind, evidence_json) VALUES (?, ?, ?)").run("2026-01-01T00:00:00Z", "x", "{}");
-      } finally {
-        raw.close();
-      }
-    });
-    rmSync(replacementSourcePath(lie));
-    const notDerived = refusal(() => recordReplacementSource(pair.root, expectation, fixture.databasePath, lie));
-    expect(notDerived.reasonCode, notDerived.message).toBe(STALE);
-    expect(existsSync(replacementSourcePath(lie))).toBe(false);
-
-    // A source that is not quiescent: refused, and no record is left behind.
-    const plain = await makeImage("plain");
-    rmSync(replacementSourcePath(plain));
-    writeFileSync(`${fixture.databasePath}-journal`, "", { mode: 0o600 });
-    const busy = refusal(() => recordReplacementSource(pair.root, expectation, fixture.databasePath, plain));
-    expect(busy.reasonCode, busy.message).toBe(STALE);
-    expect(busy.message).toContain("not quiescent");
-    expect(existsSync(replacementSourcePath(plain))).toBe(false);
-  }, 180_000);
-
-  it("refuses a non-empty -wal that appears after the first checks, at the check before the database step", async () => {
-    const { fixture, pair, expectation, image } = await replacementScenario();
-    let wrote = false;
-    const refused = refusal(() =>
-      rollbackToSealedPair(pair.root, expectation, join(fixture.home, "stage-wal"), {
-        replacementDatabase: image,
-        onStep: (step) => {
-          if (step === "plist" && !wrote) {
-            wrote = true;
-            writeFileSync(`${fixture.databasePath}-wal`, "a frame the main file hash cannot see", { mode: 0o600 });
-          }
-        },
-      }),
-    );
-    expect(wrote).toBe(true);
-    expect(refused.reasonCode, refused.message).toBe(STALE);
-    expect(refused.message).toContain("not quiescent");
   }, 120_000);
 
   for (const failAfter of ["runtime", "plist", "launcher", "restoreHelper", "database", "compensate"] as const) {

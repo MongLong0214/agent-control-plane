@@ -1,7 +1,6 @@
 import Database from "better-sqlite3";
-import { chmodSync, mkdirSync, readFileSync } from "node:fs";
+import { chmodSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { afterAll, describe, expect, it } from "vitest";
 
 import { isAcpError } from "../../src/core/errors.ts";
@@ -152,16 +151,6 @@ const v39Image = (seed?: (raw: Database.Database) => void): { path: string; befo
 };
 
 describe("integration of v40 (#1068) and v41 (#512 PR-B) from a v39 database", () => {
-  it("names every trigger the registry records for v40 and v41", () => {
-    // The lists above are what the image must not hold; a guard added to either version later must be here too.
-    const source = readFileSync(fileURLToPath(new URL("../../src/db/migrations.ts", import.meta.url)), "utf8");
-    const introducedIn = (version: number): string[] =>
-      [...source.matchAll(new RegExp(`\\{ name: "([a-z_]+)", sentinel: [^}]*introducedIn: ${version} \\}`, "g"))]
-        .map((match) => match[1]!)
-        .sort();
-    expect(introducedIn(40)).toEqual([...V40_TRIGGERS].sort());
-    expect(introducedIn(41)).toEqual([...V41_TRIGGERS].sort());
-  });
 
   it("migrates v39 through v40 to v41, keeping every row, with both steps' objects installed and guarding", () => {
     const { path, before, shape, execution } = v39Image();

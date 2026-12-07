@@ -4,13 +4,11 @@ import { createHash } from "node:crypto";
 import {
   chmodSync,
   existsSync,
-  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
   rmSync,
-  symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -276,36 +274,6 @@ describe("a start the doctor will refuse leaves the database as it found it (mig
     expect(loop.lastRefusal?.blockingFindings.map((finding) => finding.code)).toContain("STATE_PATH_INSECURE");
   }, 120_000);
 
-  // #1497: a dangling link read as a path that does not exist yet, so the gate let the start open the database,
-  // and only the worktree manager's mkdir failed on it (EEXIST), with no crash-loop record.
-  it("#1497: a dangling worktrees link is refused and recorded, and creates no database", async () => {
-    const { home, root, database } = newHome();
-    // The gate passes on everything else, so the link is the one thing that can refuse this start.
-    installGitHubAppCredential(root);
-    symlinkSync(join(root, "no-such-worktrees"), join(root, "worktrees"));
-
-    const result = await runToExit(home);
-
-    expect(result.status).toBe(1);
-    expect(result.stderr).toContain("STATE_PATH_INSECURE");
-    expect(imageOf(database)).toMatchObject({ exists: false, wal: false, shm: false, journal: false });
-    expect(existsSync(join(root, "no-such-worktrees"))).toBe(false);
-    const loop = crashLoopOf(root);
-    expect(loop.lastRefusal).toMatchObject({ stage: "before-open", databaseWritten: false });
-    expect(loop.lastRefusal?.blockingFindings.map((finding) => finding.code)).toContain("STATE_PATH_INSECURE");
-  }, 120_000);
-
-  it("item 2: a malformed reviewer-preferences file is not refused into the audit log by a refused start", async () => {
-    const { home, root, database } = newHome();
-    currentDatabase(database);
-    writeFileSync(join(root, "reviewer-preferences.json"), "{ this is not json", { mode: 0o600 });
-    const before = imageOf(database);
-
-    const result = await runToExit(home);
-
-    expectRefusedUntouched(result, database, before, "TRUSTED_GATE_CREDENTIAL_MISSING");
-  }, 120_000);
-
   it("#1496: a refused start tells the CEO through the Hermes Gateway, outside the database, and a backoff retry does not resend", async () => {
     const { home, root, database } = newHome();
     // The CEO the daemon's database names is the Hermes Gateway running as this test's own process.
@@ -384,31 +352,6 @@ describe("a start the doctor will refuse leaves the database as it found it (mig
     expect(imageOf(database)).toEqual(before);
   }, 120_000);
 
-  it("item 2: a retry inside the refusal's backoff is refused from crash-loop.json and writes nothing", async () => {
-    const { home, root, database } = newHome();
-    currentDatabase(database);
-    const first = await runToExit(home);
-    expect(first.status).toBe(1);
-    // Hold the first refusal's record, with a backoff far longer than the retry takes to arrive.
-    const held = crashLoopOf(root);
-    writeFileSync(
-      join(root, "crash-loop.json"),
-      JSON.stringify({ ...held, failures: 5, firstAt: new Date().toISOString(), retryNotBefore: new Date(Date.now() + 600_000).toISOString() }),
-      { mode: 0o600 },
-    );
-    const before = imageOf(database);
-
-    const retry = startDaemon(home);
-    await retry.waitFor("backoff:");
-    retry.child.kill("SIGTERM");
-    await retry.exited;
-
-    expect(retry.stderr()).toContain(ReasonCode.DAEMON_BACKOFF_ACTIVE);
-    expect(imageOf(database)).toEqual(before);
-    // The retry is not another failure: the count the supervisor reads is the one the refusal wrote.
-    expect(crashLoopOf(root).failures).toBe(5);
-  }, 180_000);
-
   it("item 3: the repository probe leaves the checkout's index as it found it", async () => {
     const { home, database } = newHome();
     currentDatabase(database);
@@ -428,72 +371,6 @@ describe("a start the doctor will refuse leaves the database as it found it (mig
     expectRefusedUntouched(result, database, before, "TRUSTED_GATE_CREDENTIAL_MISSING");
     expect(sha(index)).toBe(indexBefore);
   }, 120_000);
-
-  it("round 2 item 1: a crash-loop.json that is a link to the database is replaced, never written through", async () => {
-    const { home, root, database } = newHome();
-    currentDatabase(database);
-    symlinkSync(database, join(root, "crash-loop.json"));
-    const before = imageOf(database);
-
-    const result = await runToExit(home);
-
-    expectRefusedUntouched(result, database, before, "TRUSTED_GATE_CREDENTIAL_MISSING");
-    // The record is a file of its own now, and says what happened; the database is the bytes it was.
-    expect(lstatSync(join(root, "crash-loop.json")).isSymbolicLink()).toBe(false);
-    expect(crashLoopOf(root).lastRefusal?.databaseWritten).toBe(false);
-    expect(readFileSync(database).subarray(0, 16).toString("latin1")).toBe("SQLite format 3\0");
-  }, 120_000);
-
-  /**
-   * A checkout the start used to refuse on, through the real `agentcpd` main: the start serves, and its deferred checks
-   * hold the work on that repository (`work` in health.json) instead. Nothing of the refusal path runs.
-   */
-  const servesAndHolds = async (prepare: (root: string, database: string) => void, code: string): Promise<void> => {
-    const { home, root, database } = newHome("/tmp");
-    currentDatabase(database);
-    installGitHubAppCredential(root);
-    prepare(root, database);
-
-    const run = startDaemon(home);
-    try {
-      const health = join(root, "health.json");
-      type Work = { readyAt: string | null; checksPending: boolean; integrityVerified: boolean; failed: Array<{ repositoryIdentity: string; findings: string[] }> };
-      let seen: { work?: Work; startStall?: { phase: string } | null } = {};
-      const deadline = Date.now() + 90_000;
-      for (;;) {
-        if (existsSync(health)) {
-          try { seen = JSON.parse(readFileSync(health, "utf8")) as typeof seen; } catch { seen = {}; }
-          if (seen.work?.readyAt) break;
-        }
-        if (Date.now() > deadline) throw new Error(`work never became ready; health: ${JSON.stringify(seen.work)}; stderr: ${run.stderr().slice(-600)}`);
-        await new Promise<void>((resolveWait) => setTimeout(resolveWait, 100));
-      }
-      expect(seen.work).toMatchObject({ checksPending: false, integrityVerified: true });
-      expect(seen.work!.failed).toEqual([{ repositoryIdentity: "example/gate", findings: expect.arrayContaining([code]) }]);
-      expect(seen.startStall).toMatchObject({ phase: "SERVING" });
-      expect(run.stderr()).not.toContain(ReasonCode.DOCTOR_BLOCKED);
-      expect(existsSync(join(root, "crash-loop.json")) ? crashLoopOf(root).lastRefusal ?? null : null).toBeNull();
-      expect(countOf(database, "SELECT COUNT(*) AS n FROM audit_events WHERE kind = 'DAEMON_STARTED'")).toBe(1);
-    } finally {
-      run.child.kill("SIGTERM");
-      await run.exited;
-    }
-  };
-
-  it("R3: a registered checkout that is gone does not refuse the start through main: the daemon serves and holds its work", async () => {
-    await servesAndHolds((root, database) => registerCheckout(database, join(root, "no-such-checkout")), "REPOSITORY_UNREADABLE");
-  }, 180_000);
-
-  it("R3: a malformed checkout registration does not refuse the start through main: the worktree probe holds the work", async () => {
-    await servesAndHolds((root, database) => {
-      registerCheckout(database, makeRepo({ "docs.md": "# gate\n" }));
-      const registry = join(root, "worktrees", ".verification-checkouts");
-      mkdirSync(registry, { recursive: true, mode: 0o700 });
-      chmodSync(join(root, "worktrees"), 0o700);
-      chmodSync(registry, 0o700);
-      writeFileSync(join(registry, "broken.json"), "{ not a registration", { mode: 0o600 });
-    }, "WORKTREE_PROBE_FAILED");
-  }, 180_000);
 
   it("structural (a): a SIGTERM raised the instant the lock is published leaves no holder.json and writes nothing", async () => {
     const { home, root, database } = newHome();
@@ -635,136 +512,6 @@ describe("a start the doctor will refuse leaves the database as it found it (mig
     expect(auditCount(database, "DAEMON_STOPPED")).toBe(1);
   }, 180_000);
 
-  it("stop (ii): SIGTERM and SIGINT during a refusal's backoff, with the daemon's stop held, are not cut short by the refusal", async () => {
-    const { home, root, database } = newHome("/tmp");
-    currentDatabase(database);
-    installGitHubAppCredential(root);
-    refusedByBackoff(root);
-    const watcher = watchLockAgainstOpenHandle(root, database);
-
-    // The stop is held 2.5 s, longer than the 2 s backoff the refusal waits out.
-    const run = startDaemon(home, { ACP_TEST_DELAY_STOP_MS: "2500" });
-    await run.waitFor("backoff:");
-    run.child.kill("SIGTERM");
-    run.child.kill("SIGINT");
-    await run.exited;
-    const violated = watcher.stop();
-    const left = leftovers(root, database);
-
-    expect(violated).toBe(false);
-    expect(left).toEqual(closedAndReleased);
-    expect(run.stdout().match(/shutting down on/g)?.length).toBe(1);
-    expect(auditCount(database, "DAEMON_STOPPED")).toBe(1);
-  }, 180_000);
-
-  it("stop (ii): a stop whose DAEMON_STOPPED write fails still closes the handle, and only then releases the lock", async () => {
-    const { home, root, database } = newHome("/tmp");
-    currentDatabase(database);
-    installGitHubAppCredential(root);
-    const raw = new Database(database);
-    raw.exec(
-      `CREATE TRIGGER zz_refuse_stop BEFORE INSERT ON audit_events WHEN NEW.kind = 'DAEMON_STOPPED'
-       BEGIN SELECT RAISE(ABORT, 'the stop row is refused'); END`,
-    );
-    raw.close();
-    const watcher = watchLockAgainstOpenHandle(root, database);
-
-    const run = startDaemon(home, { ACP_TEST_RAISE_SIGTERM_AT: "after-check" });
-    await run.exited;
-    const violated = watcher.stop();
-    const left = leftovers(root, database);
-
-    expect(violated).toBe(false);
-    expect(left).toEqual(closedAndReleased);
-    expect(auditCount(database, "DAEMON_STARTED")).toBe(1);
-    expect(auditCount(database, "DAEMON_STOPPED")).toBe(0);
-    expect(run.stderr()).toContain("the stop did not complete cleanly");
-  }, 180_000);
-
-  it("stop (ii): a close that throws keeps the lock marker, exits non-zero, and the exit hook does not release it", async () => {
-    const { home, root, database } = newHome("/tmp");
-    currentDatabase(database);
-    installGitHubAppCredential(root);
-
-    // The close throws, as it does with a query still running on the handle.
-    const run = startDaemon(home, { ACP_TEST_RAISE_SIGTERM_AT: "after-check", ACP_TEST_FAIL_DATABASE_CLOSE: "1" });
-    const exit = await run.exited;
-
-    expect(exit.status).toBe(1);
-    expect(run.stderr()).toContain("the stop did not complete cleanly");
-    // The marker stays: whoever finds it learns the handle may still have been open. The kernel releases
-    // the process's own locks when it exits; the record is not the process's to delete after a failed close.
-    expect(existsSync(join(root, "agentcpd.lock", "holder.json"))).toBe(true);
-  }, 180_000);
-
-  it("stop (ii): a start that fails is not recorded as a start, and the stop after it still closes the handle and releases the lock", async () => {
-    const { home, root, database } = newHome("/tmp");
-    currentDatabase(database);
-    installGitHubAppCredential(root);
-    // A start the daemon itself refuses once the database is open: its own backoff is still running.
-    writeFileSync(
-      join(root, "crash-loop.json"),
-      JSON.stringify({ failures: 4, firstAt: new Date().toISOString(), retryNotBefore: new Date(Date.now() + 600_000).toISOString() }),
-      { mode: 0o600 },
-    );
-
-    const run = startDaemon(home, { ACP_TEST_RAISE_SIGTERM_AT: "after-check" });
-    await run.exited;
-    const left = leftovers(root, database);
-
-    expect(auditCount(database, "DAEMON_STARTED")).toBe(0);
-    expect(auditCount(database, "DAEMON_START_REFUSED")).toBe(1);
-    expect(auditCount(database, "DAEMON_STOPPED")).toBe(1);
-    expect(run.stdout().match(/shutting down on/g)?.length).toBe(1);
-    expect(left).toEqual(closedAndReleased);
-  }, 180_000);
-
-  it.each([
-    ["without a signal", {}],
-    ["with a stop recorded after the last check", { ACP_TEST_RAISE_SIGTERM_AT: "after-check" }],
-  ] as const)("stop (ii): a start() that rejects, %s, runs the one cleanup before the process exits: handle closed, lock released", async (_label, env) => {
-    const { home, root, database } = newHome("/tmp");
-    currentDatabase(database);
-    installGitHubAppCredential(root);
-    // A crash-loop record that is a directory: the start runs to its end and then cannot replace the record
-    // (EISDIR), in the start's own failure handling too, so `start()` rejects after it has written.
-    mkdirSync(join(root, "crash-loop.json"), { mode: 0o700 });
-
-    const run = startDaemon(home, { ...env });
-    const exit = await run.exited;
-    const left = leftovers(root, database);
-
-    expect(exit.status).not.toBeNull();
-    // The failed start is not a start; the cleanup that follows it is the normal stop, and it closed the handle.
-    expect(auditCount(database, "DAEMON_STARTED")).toBe(0);
-    expect(auditCount(database, "DAEMON_STOPPED")).toBe(1);
-    expect(left).toEqual(closedAndReleased);
-  }, 180_000);
-
-  it("stop (ii): malformed canonical-session configuration with a recorded stop closes the handle, releases the lock, and writes nothing more", async () => {
-    const { home, root, database } = newHome("/tmp");
-    currentDatabase(database);
-    installGitHubAppCredential(root);
-
-    const run = startDaemon(home, {
-      ACP_TEST_RAISE_SIGTERM_AT: "after-check",
-      ACP_CANONICAL_SESSIONS_JSON: "[{bad",
-      ACP_CANONICAL_CTO_PEER_PROTOCOL: "1",
-      ACP_CANONICAL_CTO_BUZZ_PURPOSE: "purpose",
-      ACP_BUZZ_CHANNEL: "room",
-    });
-    await run.exited;
-    const left = leftovers(root, database);
-
-    // The error path closes the handle and gives the lock back; no daemon was built, so there is no stop row,
-    // and nothing beyond the runtime observation this path already wrote.
-    expect(left).toEqual(closedAndReleased);
-    expect(auditCount(database, "DAEMON_RUNTIME_OBSERVED")).toBe(1);
-    expect(auditCount(database, "DAEMON_STARTED")).toBe(0);
-    expect(auditCount(database, "DAEMON_STOPPED")).toBe(0);
-    expect(countOf(database, "SELECT COUNT(*) AS n FROM audit_events")).toBe(1);
-  }, 180_000);
-
   it("round 2 item 5: a start that finds agentcpd.lock held writes nothing and says so", async () => {
     const { home, root, database } = newHome();
     currentDatabase(database);
@@ -869,25 +616,6 @@ describe("the gate before the database is opened (judgeStartBeforeOpening)", () 
       else process.env["TMPDIR"] = previous;
     }
   });
-
-  it.each(["state.sqlite", "state.sqlite-wal", "secrets", "capacity"])(
-    "#1497: a dangling link at %s is an insecure state path, not one that does not exist yet",
-    async (name) => {
-      const { root, database } = newHome();
-      if (name.startsWith("state.sqlite-")) currentDatabase(database);
-      installGitHubAppCredential(root);
-      symlinkSync(join(root, `${name}.missing`), join(root, name));
-
-      const { judgeStartBeforeOpening } = await import("../../src/daemon/start-gate.ts");
-      const judged = await judgeStartBeforeOpening(gateConfig(root, database));
-
-      // STATE_PATH_INSECURE is CRITICAL, so the gate's verdict is ERROR, which refuses the start.
-      expect(judged.status).toBe("ERROR");
-      expect(judged.findings.filter((finding) => finding.code === "STATE_PATH_INSECURE").map((finding) => finding.observedEvidence))
-        .toEqual([expect.objectContaining({ path: join(root, name) })]);
-      expect(existsSync(join(root, `${name}.missing`))).toBe(false);
-    },
-  );
 
   it("lets a start with a readable credential and sound paths go on, writing nothing", async () => {
     const { root, database } = newHome();

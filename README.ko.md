@@ -224,7 +224,7 @@ pnpm gates           # CI 검증 순서를 로컬에서 실행
 
 | 스크립트 | 용도 |
 |---|---|
-| `pnpm test` | 전체 vitest 실행 (`test:unit`, `test:scenarios`, `test:e2e`는 일부만 실행) |
+| `pnpm test` | 전체 vitest 실행 (`test:unit`, `test:scenarios`는 일부만 실행) |
 | `pnpm typecheck` | `tsc --noEmit` |
 | `pnpm lint` | `eslint .` |
 | `pnpm ci:preflight` | 워크플로의 `pnpm` 명령이 존재하는지, `run:` 단계가 파싱되는지 확인 |

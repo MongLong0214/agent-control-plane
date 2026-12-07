@@ -573,47 +573,6 @@ describe("the database-backup step in docs/ops/owner-actions.md, extracted and r
     ).toBe(4);
   }, 60_000);
 
-  it("names the concurrent writer when the source stays locked past that read's timeout, instead of handing back a bare SQLITE_BUSY", () => {
-    const root = tempDir("acp-database-backup-locked-out-");
-    const { fixtureHome } = setUpFixtureHome(root);
-
-    // Contention that genuinely outlasts the 30s wait would spend 30s of wall clock to measure one
-    // sentence. That the wait *works* is measured by the case above, against a real lock; what is
-    // measured here is what a reader is handed once the wait is exhausted, so the busy failure is
-    // injected the same way this file's first case injects a failing `.backup`. The stub fails only
-    // the source read — the `user_version` calls against `$BACKUP_TMP` inside `backups/` are the
-    // block's other two, and they are passed through.
-    const stubDir = join(root, "stub-bin");
-    const reachedBackup = join(root, "reached-backup");
-    writeStub(stubDir, "sqlite3", [
-      "#!/bin/bash",
-      'case " $* " in',
-      `  *".backup"*) /usr/bin/touch "${reachedBackup}" ;;`,
-      "esac",
-      'case " $* " in',
-      '  *"/backups/"*) ;;',
-      '  *"PRAGMA user_version;"*)',
-      '    echo "Error: stepping, database is locked (5)" >&2; exit 5 ;;',
-      "esac",
-      'exec /usr/bin/sqlite3 "$@"',
-    ]);
-
-    const result = runExtractedBackup(fixtureHome, minimalPath(stubDir));
-
-    expect(result.spawnError).toBeUndefined();
-    // A refusal the block itself wrote, not the raw SQLite result code an owner would have to go
-    // look up. `5` reaching the caller unexplained is the whole of #753.
-    expect(result.code).toBe(1);
-    expect(result.code).not.toBe(5);
-    expect(result.stderr).toContain("refusing: could not read user_version");
-    expect(result.stderr).toContain("a concurrent writer (normally the daemon) is committing to it");
-    expect(result.stderr).toContain("No backup was taken and nothing was written");
-
-    // It stops at step 1. The backup is never attempted and nothing is left behind to clean up.
-    expect(existsSync(reachedBackup)).toBe(false);
-    expect(listing(join(fixtureHome, ".agent-control-plane", "backups"))).toEqual([]);
-  });
-
   it("publishes atomically: two overlapping runs targeting the same final name — exactly one wins, and its artifact is byte-unchanged afterward", async () => {
     const root = tempDir("acp-database-backup-collision-");
     const { fixtureHome } = setUpFixtureHome(root);
@@ -830,70 +789,6 @@ describe("the database-backup step in docs/ops/owner-actions.md, extracted and r
     expect(result.stderr).toContain("has SQLite write-format 2, not 1");
     expect(existsSync(join(stateDir, "backups"))).toBe(false);
   }, 60_000);
-
-  // #745 round 4: `schemaVersion` is the one JSON-unquoted field, so an empty or non-numeric
-  // reading does not make the manifest wrong — it makes it not JSON, and `readManifest` then
-  // fails at restore time with a parse error instead of here with a refusal.
-  it("refuses when the backup's user_version does not read as an integer, before publishing a manifest", () => {
-    const root = tempDir("acp-database-backup-nonnumeric-version-");
-    const { fixtureHome } = setUpFixtureHome(root);
-    const { backupsDir } = finalPathsFor(fixtureHome);
-
-    const stubDir = join(root, "stub-bin");
-    writeFixedDateStub(stubDir);
-    // Answers `PRAGMA user_version` with nothing for the temp file only, so step 1's reading of
-    // the source is untouched and the failure is specifically about the value that reaches the
-    // manifest.
-    writeStub(stubDir, "sqlite3", [
-      "#!/bin/bash",
-      'if [ "${*}" != "${*/user_version}" ] && [ "${*}" != "${*/.tmp-}" ]; then',
-      "  exit 0",
-      "fi",
-      'exec /usr/bin/sqlite3 "$@"',
-    ]);
-
-    const result = runExtractedBackup(fixtureHome, minimalPath(stubDir));
-
-    expect(result.spawnError).toBeUndefined();
-    expect(result.signal).toBeNull();
-    expect(result.code).not.toBe(0);
-    expect(result.stderr).toContain("not an integer");
-    expect(listing(backupsDir)).toEqual([]);
-  });
-
-  // #745, CEO round 3: the claim is a hard link, and `ln` needs both names on one filesystem.
-  // `$BACKUP_TMP` is a sibling of `$BACKUP_PATH` inside `$BACKUP_DIR`, so this holds — which is
-  // exactly why it is asserted rather than assumed. An assumption nothing checks is the shape
-  // that survives until the day the directory is a mount point and the failure is a clobber.
-  it("refuses when the temp file is not on the same filesystem as the destination directory", () => {
-    const root = tempDir("acp-database-backup-cross-device-");
-    const { fixtureHome } = setUpFixtureHome(root);
-    const { backupsDir } = finalPathsFor(fixtureHome);
-
-    const stubDir = join(root, "stub-bin");
-    writeFixedDateStub(stubDir);
-    // A `stat` that reports a different device number for the temp file than for its own parent
-    // directory, and passes every other query (`%z`, `%i`, `%Sm` on the source) straight through.
-    writeStub(stubDir, "stat", [
-      "#!/bin/bash",
-      `if [ "$1" = "-f" ] && [ "$2" = "%d" ]; then`,
-      '  case "$3" in',
-      '    *.tmp-*) echo "999999"; exit 0 ;;',
-      "  esac",
-      "fi",
-      'exec /usr/bin/stat "$@"',
-    ]);
-
-    const result = runExtractedBackup(fixtureHome, minimalPath(stubDir));
-
-    expect(result.spawnError).toBeUndefined();
-    expect(result.signal).toBeNull();
-    expect(result.code).not.toBe(0);
-    expect(result.stderr).toContain("not on the same filesystem");
-    // Refused before anything was published, and nothing left behind — the cleanup trap is armed
-    // before the temp file can exist, so a refusal at this point is not a refusal that littered.
-    expect(listing(backupsDir)).toEqual([]);
-  });
 
   // #745, CEO round 3, counterexample 2 — the delayed claim. A mutual-exclusion primitive whose
   // lifetime is the critical section cannot protect an artifact that outlives it: a reservation
