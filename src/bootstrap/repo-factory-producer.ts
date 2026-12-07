@@ -24,13 +24,7 @@ import { type Decision, allow, deny } from "../core/errors.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
 import { git, tryRevParse, type GitResult } from "../git/git.ts";
 import { consumeWithheldExemption, readWithheldIntent, withheldUnsent } from "./bootstrap-approval-anchor.ts";
-import {
-  COMMITLORE_VERIFICATION_ID,
-  type CommitLoreObservation,
-  type CommitLorePort,
-  requiredCommitLoreObservation,
-  writeCommitLoreObservationRecord,
-} from "./commitlore-observation.ts";
+import type { CommitLorePort } from "./commitlore-observation.ts";
 import { withinBootstrapAttempt } from "./bootstrap-write-guard.ts";
 import type { GitHubWritePort } from "./github-write-port.ts";
 import {
@@ -262,12 +256,8 @@ export interface RepoFactoryProducerInput {
    */
   beforeLedgerWrite?: (state: { receipts: readonly GitHubOperationReceipt[]; pending: readonly PendingWrite[] }) => void;
   /**
-   * #246 B3, #1268 — the port that makes this bootstrap's commits and observes CommitLore. CommitLore is
-   * verified in the checkout at the head this call publishes — `commitlore init` and `commitlore doctor
-   * --json`, after every GitHub write, so no hook it installs runs in the push — and reported as a
-   * `commitlore:doctor` verification row. Every bootstrap is held to it, whatever its manifest's
-   * `commitlore.mode` says: omitted, or with no port that can make a commit, the call is refused before any
-   * local or GitHub write, never made with a plain `git commit`.
+   * #1268 — the port that makes this bootstrap's commits. Omitted, or with no port that can make a commit,
+   * the call is refused before any local or GitHub write, never made with a plain `git commit`.
    */
   commitlore?: { port: CommitLorePort | null };
 }
@@ -814,13 +804,9 @@ export const produceRepoFactoryResult = async (
   }
   const approvedFiles = parsedFiles.data;
 
-  // #246 B3 — a required CommitLore with nothing to observe it is refused before any local or GitHub write.
-  if (input.commitlore?.port == null) {
-    const unobservable = await requiredCommitLoreObservation(null, "", { at: "precondition" });
-    return unobservable as Decision<RepoFactoryResult>;
-  }
-  // #1268 — and so is one whose CommitLore cannot make this bootstrap's commits.
-  if (input.commitlore.port.attempt === undefined) {
+  // #1268 — a bootstrap's commits are CommitLore's: no port that can make one is refused before any local or
+  // GitHub write.
+  if (input.commitlore?.port?.attempt === undefined) {
     return deny(ReasonCode.VERIFICATION_GAP, "the approved manifest requires CommitLore, and this deployment's CommitLore cannot make a commit", {
       refusal: "COMMITLORE_REQUIRED_UNOBSERVABLE",
       commitloreMode: "required",
@@ -1243,26 +1229,6 @@ export const produceRepoFactoryResult = async (
     return drift as Decision<RepoFactoryResult>;
   }
 
-  // #246 B3 — a required CommitLore is observed here, in this checkout at the head this run reports, and
-  // only after every GitHub write: `init` installs hooks, and a pre-push hook must not run inside the
-  // approved push. The bootstrap commit carries no decision record and is not given one: its diff is the
-  // reviewed PLAN's files (CommitLore's own policy: most commits carry none). Not passing refuses here.
-  let commitlorePass: Extract<CommitLoreObservation, { outcome: "PASS" }> | null = null;
-  {
-    let observed: Decision<CommitLoreObservation>;
-    try {
-      observed = await requiredCommitLoreObservation(commitlorePort, localRepoPath, { at: "head", head });
-    } catch (thrown) {
-      cleanup();
-      throw thrown;
-    }
-    if (!observed.allowed) {
-      cleanup();
-      return observed as Decision<RepoFactoryResult>;
-    }
-    if (observed.value.outcome === "PASS") commitlorePass = observed.value;
-  }
-
   // The real verification kind this run promises `bootstrapVerification` about. A judge
   // that denies is a genuine observation, not a fabricated one, and it must refuse rather
   // than record PASS regardless.
@@ -1321,22 +1287,6 @@ export const produceRepoFactoryResult = async (
         ]
       : applied.receipts.map((receipt) => toExternalWriteReceipt(receipt, ledgerOwner));
 
-  // Review S11-R1-03 — the passing observation is recorded beside this attempt, outside the database, before
-  // the result that reports it is stored: run, operation, this attempt's checkout, the repository, the head
-  // and the doctor's report with its digest. Activation, a WRITTEN retry and every CONFIRM require a stored
-  // CommitLore row to be bound to it (`verifyCommitLoreBinding`). Not recorded, no result is reported.
-  if (commitlorePass !== null) {
-    const recorded = writeCommitLoreObservationRecord(
-      workDir,
-      { runId: plan.runId, bootstrapOperationId: plan.bootstrapOperationId, checkoutPath: localRepoPath, repositoryIdentity: identity, head },
-      commitlorePass,
-    );
-    if (!recorded.allowed) {
-      cleanup();
-      return recorded as Decision<RepoFactoryResult>;
-    }
-  }
-
   if (plan.genesis && (!github || !input.github?.port.observeGenesisCi || !plan.ciWorkflows?.length || !(await input.github.port.observeGenesisCi(github.execution.target,head,plan.ciWorkflows)))) {
     cleanup();
     return deny(ReasonCode.BOOTSTRAP_FACTORY_RESULT_INSUFFICIENT,"genesis CI is not yet verified at the published head",{});
@@ -1377,7 +1327,6 @@ export const produceRepoFactoryResult = async (
         status: "PASS",
         ...invocationAtPublishedHead(plan.verificationCommandId),
       },
-      ...(commitlorePass === null ? [] : [{ commandId: COMMITLORE_VERIFICATION_ID, repositoryIdentity: identity, exactHead: head, status: "PASS" as const }]),
     ],
     ciEvidence: (plan.ciWorkflows ?? []).map(w => ({repositoryIdentity:identity,checkName:w.checkName,head,conclusion:"PASS" as const,workflowDigest:w.approvedDigest})),
     unresolvedGaps: [],

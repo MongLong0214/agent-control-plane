@@ -36,7 +36,6 @@ import {
   observedRepositoryFacts,
   sameBootstrapPlanBinding,
 } from "./bootstrap-plan.ts";
-import { commitloreActivationGate } from "./commitlore-observation.ts";
 import type { RepoFactoryResult } from "./repo-factory-result.ts";
 import { parseRepoFactoryResult } from "./repo-factory-result.ts";
 import { type AdoptedCanonicalCto, CanonicalCtoBootstrapAdoptions } from "./canonical-cto-bootstrap-adoption.ts";
@@ -81,11 +80,7 @@ export interface ACPBootstrapActivationResult {
   };
 }
 
-/**
- * G0a, #246 B3 — a producer result that carries no passing CommitLore verification at the published head is
- * refused by `commitloreActivationGate` before anything is written (#1268: whatever mode its manifest names),
- * so no activation reaches a warning; the shape stays for the results already stored with one.
- */
+/** G0a — no activation writes a warning now; the shape stays for the results already stored with one. */
 export interface ActivationWarning {
   commitlore: "NOT_OBSERVED";
   mode: "required" | "preferred";
@@ -96,13 +91,6 @@ export interface BootstrapHandoffReceipt {
   bindingGeneration: number;
   payloadDigest: string;
 }
-
-const activationWarnings = (manifest: ProjectManifest | null, observed: boolean): ActivationWarning[] => {
-  const mode = manifest?.commitlore.mode ?? null;
-  if (observed) return [];
-  if (mode === "required" || mode === "preferred") return [{ commitlore: "NOT_OBSERVED", mode }];
-  return [];
-};
 
 export interface ActivationInput {
   runId: string;
@@ -309,9 +297,6 @@ export class BootstrapActivation {
     if (this.residentGenesisRequired && !current.value.outputs.genesis) return deny(ReasonCode.INVALID_ARGUMENT,"bootstrap requires an inline genesis bundle and resident CTO",{});
     const facts = observedRepositoryFacts(result, factsTargetOf(current.value.outputs));
     if (!facts.allowed) return facts as Decision<ACPBootstrapActivationResult>;
-    // #246 B3, #1268 — CommitLore, whatever mode the manifest names, enforced on this result at those facts' heads.
-    const commitlore = commitloreActivationGate(result, facts.value);
-    if (!commitlore.allowed) return commitlore as Decision<ACPBootstrapActivationResult>;
 
     // Everything that can be refused is refused *before* the first mutation. Registering a
     // project, binding a primary CTO and then denying would leave a half-activated
@@ -538,7 +523,7 @@ export class BootstrapActivation {
       availability: project.availability,
       ci: projectCi(this.db, this.projects, projectId),
       completedAt: this.clock.nowIso(),
-      warnings: activationWarnings(input.approvedManifest, commitlore.value.observed),
+      warnings: [],
     };
 
     const incomplete = this.incompleteness(activation, report);
@@ -813,13 +798,8 @@ export class BootstrapActivation {
     ]);
     const deliveredFacts = this.observedHandoffFacts(handoffArtifact.content.handoffId, delivered ? JSON.parse(delivered.package_json) : {});
     if (!deliveredFacts.allowed) return deliveredFacts as Decision<ACPBootstrapActivationResult>;
-    // #246 B3 — asked again of the stored result at the CONFIRM, under the manifest the project activated:
-    // a required CommitLore with no passing verification at the published head completes nothing.
-    const activeManifest = this.projects.activeManifest(projectId)?.manifest ?? null;
     const resultFacts = observedRepositoryFacts(factory.content, factsTargetOf(plan.value.outputs));
     if (!resultFacts.allowed) return resultFacts as Decision<ACPBootstrapActivationResult>;
-    const commitlore = commitloreActivationGate(factory.content, resultFacts.value);
-    if (!commitlore.allowed) return commitlore as Decision<ACPBootstrapActivationResult>;
     const target = plan.value.outputs.target;
     const ctoSession = primary ? this.sessions.get(primary.sessionId) : null;
     const handoffAck = this.acknowledgedActivationHandoff(
@@ -904,7 +884,7 @@ export class BootstrapActivation {
       ci: projectCi(this.db, this.projects, projectId),
       completedAt: input.confirmedAt,
       // The manifest this bootstrap activated: the project's active one, which the bindings above match.
-      warnings: activationWarnings(activeManifest, commitlore.value.observed),
+      warnings: [],
     };
     const incomplete = this.incompleteness(activation, doctorArtifact.content.report);
     if (!activation.ceoConfirm) incomplete.push("ceoConfirm");

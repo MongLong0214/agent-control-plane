@@ -16,23 +16,14 @@ import { isRetiredModel } from "../domain/fixed-role-runtime.ts";
 import type { Db } from "../db/database.ts";
 import type { SupersessionBinding } from "./candidate-integration.ts";
 import { isNormalRelativePath, recordedWriteTarget } from "./task-write-target.ts";
-import type { WorkScopeTracking } from "./work-scope-tracking.ts";
 import {
   type FailureClass,
   Role,
   RunKind,
   RunState,
   type TaskCategory,
-  type TaskClass,
   TaskState,
 } from "../domain/types.ts";
-import {
-  BaselineRecordKind,
-  isTaskClass,
-  taskClassForCategory,
-  type UsageEvidenceInput,
-} from "../export/baseline-contract.ts";
-import { BaselineRecorder } from "../export/baseline-recorder.ts";
 import type { Telemetry } from "../telemetry/telemetry.ts";
 import type { WorkerProcessAuthority } from "./worker-turn.ts";
 
@@ -41,9 +32,6 @@ export interface TaskSpec {
   key: string;
   title: string;
   category: TaskCategory;
-  /** Stable baseline label; omitted values use the documented transparent category mapping. */
-  taskClass?: TaskClass;
-  taskClassConfidence?: number | null;
   dependsOn?: readonly string[];
   spec?: Record<string, unknown>;
 }
@@ -73,17 +61,6 @@ export interface ExecutionStart {
   repositoryId?: string | null;
   worktreeId?: string | null;
   concurrencyWidth?: number | null;
-  /** Provider-returned identity fields. Omit rather than copying requested values when unavailable. */
-  observedProvider?: string | null;
-  observedModel?: string | null;
-  observedModelVersion?: string | null;
-  providerSessionId?: string | null;
-  reasoningEffort?: string | null;
-  adapterVersion?: string | null;
-  toolPolicyDigest?: string | null;
-  contextPacketDigest?: string | null;
-  /** Must match the immutable run harness when the caller knows it. */
-  harnessDigest?: string | null;
   /**
    * #512 — the control plane launches and owns this execution (`task_worker_run`). Its receipts
    * are the runtime's; the CTO's task_receipt_submit may neither open nor close it.
@@ -104,9 +81,6 @@ export interface ExecutionOutcome {
   status: "SUCCEEDED" | "FAILED" | "ABANDONED" | "TIMEOUT";
   resultDigest?: string | null;
   failureClass?: FailureClass | null;
-  /** A final baseline label may refine the transparent proposal without erasing history. */
-  finalTaskClass?: TaskClass;
-  finalTaskClassConfidence?: number | null;
 }
 
 export interface ExecutionRecord {
@@ -195,7 +169,6 @@ export interface TaskCorrection {
   eventId: number;
   originalTaskId: string;
   correctionTaskId: string;
-  workUnit: string;
   acceptanceDigest: string;
   /** CEO msg_8f666e55 — for a SUCCEEDED task, the receipts the relation is bound to; the freeze honours only these. */
   supersedes?: SupersessionBinding;
@@ -317,38 +290,20 @@ export const receiptProcessIsRunning = (
 export class TaskGraph {
   #capacity: WorkerCapacityGate | null = null;
   #workerBindings: WorkerExecutionBindingGate | null = null;
-  #workScope: WorkScopeTracking | null = null;
   #supersession: SupersessionReader | null = null;
-  readonly #baseline: BaselineRecorder;
 
   constructor(
     private readonly db: Db,
     private readonly clock: Clock,
     private readonly audit: AuditLog,
     private readonly telemetry: Telemetry,
-  ) {
-    this.#baseline = new BaselineRecorder(db, clock, audit);
-  }
+  ) {}
 
   /** Closed by the composition root after the capacity monitor exists. */
-  attach(ports: { capacity?: WorkerCapacityGate; workerBindings?: WorkerExecutionBindingGate; workScope?: WorkScopeTracking; supersession?: SupersessionReader }): void {
+  attach(ports: { capacity?: WorkerCapacityGate; workerBindings?: WorkerExecutionBindingGate; supersession?: SupersessionReader }): void {
     if (ports.capacity) this.#capacity = ports.capacity;
     if (ports.workerBindings) this.#workerBindings = ports.workerBindings;
-    if (ports.workScope) this.#workScope = ports.workScope;
     if (ports.supersession) this.#supersession = ports.supersession;
-  }
-
-  /**
-   * #1240 — a Repo Factory project's STANDARD_WORK task is admitted once its PLAN unit's GitHub link is
-   * verified; the run's units not yet verified are synchronized and read back first.
-   */
-  ensureWorkScopeTracked(runId: string, taskId: string): Promise<Decision<unknown>> {
-    return this.#workScope ? this.#workScope.ensure(runId, taskId) : Promise.resolve(allow(ReasonCode.OK, null));
-  }
-
-  /** #1240 — the work-unit tracking plan acceptance and CEO confirmation ask, when composed. */
-  get workScope(): WorkScopeTracking | null {
-    return this.#workScope;
   }
 
   /**
@@ -466,17 +421,6 @@ export class TaskGraph {
 
       for (const spec of specs) {
         const taskId = idByKey.get(spec.key)!;
-        const classification = this.#baseline.recordTaskClassification(runId, {
-          taskId,
-          classification: spec.taskClass ?? taskClassForCategory(spec.category),
-          confidence: spec.taskClassConfidence ?? null,
-          stage: "PROPOSED",
-          source: "TASK_GRAPH",
-          replacesPayloadDigest: null,
-        });
-        if (!classification.allowed) {
-          fail(classification.reasonCode, classification.message, classification.evidence);
-        }
         this.db.run(
           `INSERT INTO tasks (task_id, run_id, title, category, state, spec_json, created_at, updated_at, plan_key)
            VALUES (?, ?, ?, ?, 'PENDING', ?, ?, ?, ?)`,
@@ -495,15 +439,6 @@ export class TaskGraph {
 
       this.refreshReadiness(runId);
       const created = specs.map((s) => this.require(idByKey.get(s.key)!));
-      const graphBaseline = this.#baseline.record(
-        runId,
-        BaselineRecordKind.GRAPH_SNAPSHOT,
-        this.graphSnapshot(runId),
-      );
-      if (!graphBaseline.allowed) {
-        fail(graphBaseline.reasonCode, graphBaseline.message, graphBaseline.evidence);
-      }
-
       this.audit.record({
         kind: "TASK_GRAPH_SUBMITTED",
         runId,
@@ -593,9 +528,6 @@ export class TaskGraph {
           requestedRunId: input.runId,
         });
       }
-      // #1240 — every execution start ends here: none opens for a unit whose GitHub link is not recorded.
-      const tracked = this.#workScope?.assertTracked(input.runId, input.taskId);
-      if (tracked && !tracked.allowed) return tracked as Decision<ExecutionRecord>;
       const workerBinding = this.assertLiveWorkerBinding(input);
       if (!workerBinding.allowed) return workerBinding as Decision<ExecutionRecord>;
       if (admitted) {
@@ -626,76 +558,6 @@ export class TaskGraph {
       const attempt = task.attemptCount + 1;
       const executionId = `${input.taskId}#${attempt}`;
       const now = this.clock.nowIso();
-      const pinnedHarness = this.#baseline.harness(input.runId);
-      if (
-        input.harnessDigest != null &&
-        pinnedHarness != null &&
-        input.harnessDigest !== pinnedHarness.digest
-      ) {
-        return deny(ReasonCode.CONFLICT, "execution harness differs from the run's immutable harness", {
-          runId: input.runId,
-          executionId,
-          pinnedHarnessDigest: pinnedHarness.digest,
-          suppliedHarnessDigest: input.harnessDigest,
-        });
-      }
-      const session = this.db.get<{
-        incarnation: string;
-        effort: string | null;
-      }>(`SELECT incarnation, effort FROM sessions WHERE session_id = ?`, [input.workerSessionId]);
-      const workerBindingIdentity = this.db.get<{ binding_generation: number }>(
-        `SELECT binding_generation FROM assignments
-          WHERE role = 'WORKER' AND task_id = ? AND session_id = ? AND status = 'ACTIVE'`,
-        [input.taskId, input.workerSessionId],
-      );
-      const contract = this.db.get<{ contract_digest: string }>(
-        `SELECT contract_digest FROM runs WHERE run_id = ?`,
-        [input.runId],
-      );
-      const contextPacketDigest = input.contextPacketDigest ?? digestOf({
-        schema: "agent-control-plane.task-invocation-packet.v1",
-        runId: input.runId,
-        taskId: input.taskId,
-        taskSpecDigest: digestOf(task.spec),
-        dependencyTaskIds: [...task.dependsOn].sort(),
-        contractDigest: contract?.contract_digest ?? null,
-      });
-      const observedProvider = input.observedProvider ?? null;
-      const observedModel = input.observedModel ?? null;
-      const suppliedHarnessDigest = input.harnessDigest ?? null;
-      const harnessMatches = pinnedHarness !== null && suppliedHarnessDigest === pinnedHarness.digest;
-      const invocationBaseline = this.#baseline.recordInvocationStarted(input.runId, {
-        executionId,
-        taskId: input.taskId,
-        logicalRole: "WORKER",
-        provider: input.provider,
-        requestedModel: input.model,
-        observedProvider,
-        observedModel,
-        observedModelVersion: input.observedModelVersion ?? null,
-        reasoningEffort: input.reasoningEffort ?? session?.effort ?? null,
-        sessionId: input.workerSessionId,
-        sessionIncarnation: session?.incarnation ?? null,
-        providerSessionId: input.providerSessionId ?? null,
-        workerBindingGeneration: workerBindingIdentity?.binding_generation ?? null,
-        ownerBindingGeneration: input.ownerBindingGeneration,
-        // Do not inherit the run pin when the invocation did not supply an attestation.
-        // An omitted digest is an unknown/mixed-harness fact, not proof of compatibility.
-        harnessDigest: suppliedHarnessDigest,
-        adapterVersion: input.adapterVersion ?? null,
-        toolPolicyDigest: input.toolPolicyDigest ?? null,
-        contextPacketDigest,
-        startedAt: now,
-        providerDriftObserved: observedProvider === null ? null : observedProvider !== input.provider,
-        modelDriftObserved: observedModel === null ? null : observedModel !== input.model,
-        qualificationEligible:
-          harnessMatches &&
-          observedModel !== null &&
-          observedModel === input.model &&
-          (observedProvider === null || observedProvider === input.provider),
-      });
-      if (!invocationBaseline.allowed) return invocationBaseline as Decision<ExecutionRecord>;
-
       this.db.run(
         `INSERT INTO task_executions (execution_id, run_id, task_id, attempt, owner_binding_generation,
                                       worker_session_id, worker_process_id, provider, model,
@@ -761,9 +623,6 @@ export class TaskGraph {
     // that was probed, on this worker.
     const identity = this.workerIdentity(input);
     if (!identity.allowed) return identity as Decision<ExecutionRecord>;
-    // #1240 — before capacity is asked for it: the unit's GitHub link is recorded, or synchronized now.
-    const tracked = await this.ensureWorkScopeTracked(input.runId, input.taskId);
-    if (!tracked.allowed) return tracked as Decision<ExecutionRecord>;
     const capacity = await this.admitWorkerFanout(identity.value.provider, identity.value.model, {
       runId: input.runId,
       taskId: input.taskId,
@@ -945,42 +804,8 @@ export class TaskGraph {
 
       const now = this.clock.nowIso();
       const durationMs = new Date(now).getTime() - new Date(execution.startedAt).getTime();
-      const invocationBaseline = this.#baseline.recordInvocationFinished(execution.runId, {
-        executionId,
-        endedAt: now,
-        durationMs: Number.isFinite(durationMs) && durationMs >= 0 ? durationMs : null,
-        outcome: outcome.status,
-        failureClass: outcome.failureClass ?? null,
-        resultDigest: outcome.resultDigest ?? null,
-      });
-      if (!invocationBaseline.allowed) return invocationBaseline as Decision<ExecutionRecord>;
       const task = this.get(execution.taskId);
       if (!task) return deny(ReasonCode.NOT_FOUND, "execution's task is missing", { executionId });
-      const priorClassification = this.#baseline
-        .records(execution.runId)
-        .filter(
-          (record) =>
-            record.kind === BaselineRecordKind.TASK_CLASSIFICATION &&
-            record.payload["taskId"] === execution.taskId,
-        )
-        .at(-1);
-      const classificationBaseline = this.#baseline.recordTaskClassification(execution.runId, {
-        taskId: execution.taskId,
-        classification:
-          outcome.finalTaskClass ??
-          (isTaskClass(priorClassification?.payload["classification"])
-            ? priorClassification.payload["classification"]
-            : taskClassForCategory(task.category)),
-        confidence:
-          outcome.finalTaskClassConfidence ??
-          (typeof priorClassification?.payload["confidence"] === "number"
-            ? priorClassification.payload["confidence"]
-            : null),
-        stage: "FINAL",
-        source: "TASK_GRAPH",
-        replacesPayloadDigest: priorClassification?.payloadDigest ?? null,
-      });
-      if (!classificationBaseline.allowed) return classificationBaseline as Decision<ExecutionRecord>;
       this.db.run(
         `UPDATE task_executions SET status = ?, ended_at = ?, result_digest = ?, failure_class = ?
           WHERE execution_id = ?`,
@@ -1111,98 +936,6 @@ export class TaskGraph {
     return allow(ReasonCode.OK, undefined);
   }
 
-  /**
-   * V1-BR-02 recording boundary. Runtime adapters may report provider, CLI, quota, or
-   * estimated usage here; missing information is explicitly `UNAVAILABLE`, never zeroed.
-   */
-  recordUsage(input: UsageEvidenceInput): Decision<void> {
-    if (input.executionId) {
-      const execution = this.execution(input.executionId);
-      if (!execution) return deny(ReasonCode.NOT_FOUND, "unknown execution", { executionId: input.executionId });
-      if (execution.runId !== input.runId) {
-        return deny(ReasonCode.WRITE_TARGET_OUTSIDE_RUN_SCOPE, "usage receipt belongs to another run", {
-          executionId: input.executionId,
-          executionRunId: execution.runId,
-          requestedRunId: input.runId,
-        });
-      }
-    }
-    const recorded = this.#baseline.recordUsage(input);
-    if (!recorded.allowed) return recorded as Decision<void>;
-    this.telemetry.record({
-      scope: "run",
-      name: "usage_evidence",
-      runId: input.runId,
-      text: input.source,
-      dims: { executionId: input.executionId ?? null, confidence: input.confidence ?? null },
-    });
-    return allow(ReasonCode.OK, undefined);
-  }
-
-  /** Structural graph facts only — no scheduling or topology-selection policy is applied. */
-  private graphSnapshot(runId: string): Record<string, unknown> {
-    const tasks = this.db.all<{ task_id: string }>(
-      `SELECT task_id FROM tasks WHERE run_id = ? ORDER BY task_id`,
-      [runId],
-    );
-    const dependencies = this.db.all<{ task_id: string; depends_on: string }>(
-      `SELECT d.task_id, d.depends_on
-         FROM task_dependencies d JOIN tasks t ON t.task_id = d.task_id
-        WHERE t.run_id = ? ORDER BY d.task_id, d.depends_on`,
-      [runId],
-    );
-    const parents = new Map(tasks.map((task) => [task.task_id, [] as string[]]));
-    const children = new Map(tasks.map((task) => [task.task_id, [] as string[]]));
-    for (const dependency of dependencies) {
-      parents.get(dependency.task_id)?.push(dependency.depends_on);
-      children.get(dependency.depends_on)?.push(dependency.task_id);
-    }
-    const depthMemo = new Map<string, number>();
-    const depth = (taskId: string): number => {
-      const known = depthMemo.get(taskId);
-      if (known !== undefined) return known;
-      const value = 1 + Math.max(0, ...(parents.get(taskId) ?? []).map(depth));
-      depthMemo.set(taskId, value);
-      return value;
-    };
-    const indegree = new Map(tasks.map((task) => [task.task_id, (parents.get(task.task_id) ?? []).length]));
-    let frontier = tasks
-      .map((task) => task.task_id)
-      .filter((taskId) => indegree.get(taskId) === 0)
-      .sort();
-    let maxStructuralReadyWidth = frontier.length;
-    while (frontier.length > 0) {
-      const next = new Set<string>();
-      for (const taskId of frontier) {
-        for (const child of children.get(taskId) ?? []) {
-          const remaining = (indegree.get(child) ?? 0) - 1;
-          indegree.set(child, remaining);
-          if (remaining === 0) next.add(child);
-        }
-      }
-      frontier = [...next].sort();
-      maxStructuralReadyWidth = Math.max(maxStructuralReadyWidth, frontier.length);
-    }
-    const planRevisionCount = this.db.get<{ n: number }>(
-      `SELECT COUNT(*) AS n FROM run_artifacts WHERE run_id = ? AND kind = 'PLAN'`,
-      [runId],
-    )?.n ?? 0;
-    const priorGraphRevisions = this.#baseline
-      .records(runId)
-      .filter((record) => record.kind === BaselineRecordKind.GRAPH_SNAPSHOT).length;
-    return {
-      nodeCount: tasks.length,
-      edgeCount: dependencies.length,
-      graphDepth: tasks.length === 0 ? 0 : Math.max(...tasks.map((task) => depth(task.task_id))),
-      maxStructuralReadyWidth,
-      planRevisionCount,
-      graphRevisionCount: priorGraphRevisions + 1,
-      serializedVsParallelDecision:
-        maxStructuralReadyWidth > 1 ? "PARALLEL_ELIGIBLE" : "SERIALIZED_BY_DEPENDENCIES",
-      claimConflictCount: null,
-    };
-  }
-
   /** Luna has its own disposable-capacity bucket; all other worker models use worker. */
   private workerCapability(model: string): "worker" | "luna-worker" {
     return /luna/i.test(model) ? "luna-worker" : "worker";
@@ -1306,8 +1039,7 @@ export class TaskGraph {
    * Refused, each with its refusal named: a sealed run; a task correcting itself; an unknown task or one
    * of another run; a task another correction already replaces, or a correction already registered for
    * another task; a relation that would close a cycle; a correction whose PLAN spec does not name the
-   * task in `correctionOf.taskId`; two tasks that are not in one work unit of the run's current approved
-   * scope; an acceptance digest that is not the task's (`taskAcceptanceDigest`); a task that is neither
+   * task in `correctionOf.taskId`; an acceptance digest that is not the task's (`taskAcceptanceDigest`); a task that is neither
    * FAILED nor SUCCEEDED; and a correction that is not SUCCEEDED with a SUCCEEDED execution. The same
    * relation again is answered as registered, with no second record.
    *
@@ -1360,14 +1092,6 @@ export class TaskGraph {
           declaredTaskId: typeof declaredTaskId === "string" ? declaredTaskId : null,
         });
       }
-      const workUnit = this.#unitOf(runId, originalTaskId);
-      const correctionUnit = this.#unitOf(runId, correctionTaskId);
-      if (workUnit === null || correctionUnit === null) {
-        return refuse(ReasonCode.INVALID_ARGUMENT, "CORRECTION_WORK_UNIT_UNPROVEN", "both tasks must be in a work unit of the run's current approved PLAN", { workUnit, correctionWorkUnit: correctionUnit });
-      }
-      if (workUnit !== correctionUnit) {
-        return refuse(ReasonCode.INVALID_ARGUMENT, "CORRECTION_ACROSS_WORK_UNITS", "a correction is in the work unit of the task it corrects", { workUnit, correctionWorkUnit: correctionUnit });
-      }
       if (input.corrects.acceptanceDigest !== taskAcceptanceDigest(original)) {
         return refuse(ReasonCode.INVALID_ARGUMENT, "CORRECTION_ACCEPTANCE_MISMATCH", "the acceptance named is not the corrected task's; read its acceptanceDigest with contract_get", {
           namedAcceptanceDigest: input.corrects.acceptanceDigest,
@@ -1389,7 +1113,7 @@ export class TaskGraph {
         supersedes = bound.value;
       }
       const acceptanceDigest = input.corrects.acceptanceDigest;
-      const same = registered.find((r) => r.originalTaskId === originalTaskId && r.correctionTaskId === correctionTaskId && r.acceptanceDigest === acceptanceDigest && r.workUnit === workUnit &&
+      const same = registered.find((r) => r.originalTaskId === originalTaskId && r.correctionTaskId === correctionTaskId && r.acceptanceDigest === acceptanceDigest &&
         digestOf(r.supersedes ?? null) === digestOf(supersedes ?? null));
       // Review r3 — a relation already registered is acknowledged; a dependent planned since is the freeze's to refuse.
       if (same) return allow(ReasonCode.OK, { correction: same, registered: false });
@@ -1415,7 +1139,6 @@ export class TaskGraph {
         evidence: {
           originalTaskId,
           correctionTaskId,
-          workUnit,
           acceptanceDigest,
           bindingGeneration: input.owner.bindingGeneration,
           correctionOfDigest: digestOf(declared),
@@ -1430,7 +1153,7 @@ export class TaskGraph {
       });
       if (!recorded.allowed) return fail(recorded.reasonCode, recorded.message, recorded.evidence);
       return allow(ReasonCode.OK, {
-        correction: { eventId: recorded.value, originalTaskId, correctionTaskId, workUnit, acceptanceDigest, ...(supersedes === undefined ? {} : { supersedes }) },
+        correction: { eventId: recorded.value, originalTaskId, correctionTaskId, acceptanceDigest, ...(supersedes === undefined ? {} : { supersedes }) },
         registered: true,
       });
     });
@@ -1445,9 +1168,9 @@ export class TaskGraph {
       )
       .flatMap((row) => {
         const e = JSON.parse(row.evidence_json) as Record<string, unknown>;
-        const { originalTaskId, correctionTaskId, workUnit, acceptanceDigest, supersedes } = e;
-        return typeof originalTaskId === "string" && typeof correctionTaskId === "string" && typeof workUnit === "string" && typeof acceptanceDigest === "string"
-          ? [{ eventId: row.event_id, originalTaskId, correctionTaskId, workUnit, acceptanceDigest, ...(supersedes === undefined ? {} : { supersedes: supersedes as SupersessionBinding }) }]
+        const { originalTaskId, correctionTaskId, acceptanceDigest, supersedes } = e;
+        return typeof originalTaskId === "string" && typeof correctionTaskId === "string" && typeof acceptanceDigest === "string"
+          ? [{ eventId: row.event_id, originalTaskId, correctionTaskId, acceptanceDigest, ...(supersedes === undefined ? {} : { supersedes: supersedes as SupersessionBinding }) }]
           : [];
       });
   }
@@ -1487,14 +1210,10 @@ export class TaskGraph {
     return false;
   }
 
-  #unitOf(runId: string, taskId: string): string | null {
-    return this.#workScope?.unitOf(runId, taskId) ?? null;
-  }
-
   /**
    * #1368 — the run's FAILED tasks a registered correction settles for completeness, each with its
    * correction, read again from the tasks as they are now: exactly one correction claims the task and
-   * claims no other, the correction is SUCCEEDED, both are in the work unit the relation names, and the
+   * claims no other, the correction is SUCCEEDED, and the
    * task's acceptance digest is still the one named. Anything else leaves the task blocking.
    */
   #settledByCorrection(runId: string, tasks: readonly TaskRecord[]): Map<string, string> {
@@ -1511,8 +1230,6 @@ export class TaskGraph {
       if (registered.some((r) => r.correctionTaskId === claim.correctionTaskId && r.originalTaskId !== original.taskId)) continue;
       const correction = byId.get(claim.correctionTaskId);
       if (correction?.state !== TaskState.SUCCEEDED) continue;
-      const unit = this.#unitOf(runId, original.taskId);
-      if (unit === null || unit !== claim.workUnit || this.#unitOf(runId, correction.taskId) !== unit) continue;
       if (taskAcceptanceDigest(original) !== claim.acceptanceDigest) continue;
       settled.set(original.taskId, correction.taskId);
     }

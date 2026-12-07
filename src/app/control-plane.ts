@@ -38,7 +38,6 @@ import { ManifestActivationGrants } from "../registry/manifest-activation-grants
 import { RepositoryRegistry } from "../registry/repository-registry.ts";
 import { WorkerCheckouts } from "../registry/worker-checkout.ts";
 import { ConversationalActorRegistry } from "../registry/conversational-actor-registry.ts";
-import { DogfoodFindingStore } from "../quality/upstream-dogfood.ts";
 import {
   BlindReviewGate, PROJECT_REVIEWER_FILE, resolveProjectReviewerPreferences, type ProjectReviewerFile, type ReviewerPreference,
 } from "../review/blind-review.ts";
@@ -46,7 +45,6 @@ import { supersessionBinding } from "../run/candidate-integration.ts";
 import { CandidatePipeline } from "../run/candidate-pipeline.ts";
 import { type CompletionAuthority, type CompletionAuthoritySet, RunEngine } from "../run/run-engine.ts";
 import { TaskGraph } from "../run/task-graph.ts";
-import { WorkScopeTracking } from "../run/work-scope-tracking.ts";
 import { BootstrapCtoStaffing } from "../run/bootstrap-cto-staffing.ts";
 import { WorkerTurnRunner } from "../run/worker-turn.ts";
 import { WorkerRetirement } from "../run/worker-retirement.ts";
@@ -392,8 +390,6 @@ export class ControlPlane {
   readonly bootstrap: BootstrapActivation;
   /** Issue #246 — performs a bootstrap plan's GitHub writes, then hands the result to `bootstrap`. */
   readonly bootstrapProducer: RepoFactoryBootstrapRunner;
-  /** #1271 — upstream dogfood findings, on the audit log. Nothing publishes them while publishing is off. */
-  readonly dogfoodFindings: DogfoodFindingStore;
   /** Issue #246 PR-C slice C3 — the durable record of each bootstrap run's application. */
   readonly bootstrapApplications: BootstrapApplications;
 
@@ -564,7 +560,6 @@ export class ControlPlane {
       // Claimed immediately: issuance succeeds once per database, so claiming here is what
       // makes every later claim — by any component that reaches this store — fail.
       this.#evidenceWriters = this.artifacts.issueEvidenceWriters();
-      this.dogfoodFindings = new DogfoodFindingStore({ db: this.db, audit: this.audit, artifacts: this.artifacts, clock: this.clock });
       this.telemetry = new Telemetry(this.db, this.clock);
       this.outbox = new Outbox(this.db, this.clock, this.audit);
 
@@ -918,13 +913,9 @@ export class ControlPlane {
       });
       this.ownerAuthority = new OwnerAuthority(this.db, config.ownerIdentities ?? [], this.clock);
       // #246 C3, review 1076-R2 — the production port asks the attempt's authority at the moment each
-      // write request starts, after any read the port method makes first. #1240 — a Repo Factory
-      // project's STANDARD_WORK issues go through the same port, under their own write guard.
+      // write request starts, after any read the port method makes first.
       const repoFactoryGitHub = config.repoFactory?.githubPort ?? createBootstrapGitHubWritePort();
       this.repositoryRenames = new RepositoryRenames({ db: this.db, clock: this.clock, audit: this.audit, github: repoFactoryGitHub });
-      this.tasks.attach({
-        workScope: new WorkScopeTracking({ db: this.db, audit: this.audit, artifacts: this.artifacts, runs: this.runs, tasks: this.tasks, github: repoFactoryGitHub }),
-      });
       this.bootstrapProducer = new RepoFactoryBootstrapRunner({
         residentProjects: this.residentProjects,
         runs: this.runs,
@@ -941,10 +932,8 @@ export class ControlPlane {
         projects: this.projects,
         repositories: this.repositories,
         adoptions: this.bootstrapAdoptions,
-        // #246 B3 — runs only for a manifest whose CommitLore mode is required.
+        // #1268 — makes the bootstrap's commits.
         commitlore: config.repoFactory?.commitlore ?? createCommitLoreCliPort(),
-        // #1271 — a CommitLore observation that did not pass is recorded as an upstream dogfood finding.
-        dogfood: this.dogfoodFindings,
       });
       // FIX-FINALIZER-DIGEST — the GitHub kernel compares its payload with the production gate's one
       // human-gate resolution: the status and the binding the daemon finalizer names, resolved again at

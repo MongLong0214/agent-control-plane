@@ -1135,7 +1135,6 @@ export class ApprovedRunFinalizer {
     const humanGate = this.cp.ceo.currentHumanGateDecisionDigest(runId);
     if (!humanGate.allowed) return humanGate as Decision<ConfirmedMergePlan[]>;
 
-    const tracked = this.cp.tasks.workScope?.trackedIssues(runId) ?? null;
     const plans: ConfirmedMergePlan[] = [];
     for (const participant of this.cp.runs.repositoriesOf(runId)) {
       const snapshotRepository = snapshotArtifact.content.repositories.find(
@@ -1147,7 +1146,6 @@ export class ApprovedRunFinalizer {
           repositoryIdentity: participant.identity,
         });
       }
-      const closes = tracked?.repositoryIdentity === participant.identity ? tracked.issues : [];
       let head = participant.workBranch;
       if (!head) {
         head = await currentBranch(participant.checkoutPath);
@@ -1166,10 +1164,6 @@ export class ApprovedRunFinalizer {
         body: `Automated daemon finalization for run ${runId}.`,
         declaredParent: snapshotRepository.sourceBranch ?? null,
         humanGateDigest: humanGate.value,
-        // #1345 — the issues the run tracks on this PR's own repository, never another's (a bare `#N` names an
-        // issue of the PR's repository). The kernel writes one `Closes #N` line each and refuses a PR that does
-        // not carry them. GitHub closes them on merge only when the PR's base is the repository's default branch.
-        ...(closes.length > 0 ? { linkedIssues: closes, requireLinkage: true } : {}),
       });
       if (!plan.allowed) return plan as Decision<ConfirmedMergePlan[]>;
       plans.push(plan.value);

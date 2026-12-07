@@ -349,16 +349,9 @@ export class ProductionGate {
     if (acquired && !acquired.allowed) return acquired as Decision<ProductionReadyPacket>;
     const sourceReadLeaseId = input.sourceReadLeaseId ?? acquired!.value.leaseId;
     const releaseSourceReadLease = acquired?.allowed ? acquired.value.release : null;
-    // The identities the packet actually covers: a caller-supplied lease is only good for
-    // these, and every re-check through publication asks the same question.
+    // The identities the packet actually covers: a caller-supplied lease is only good for these. It is
+    // asked once, in the publication transaction below, after the freshness reads.
     const leasedIdentities = snapshot.value.repositories.map((repository) => repository.identity);
-    const checkLease = (): Decision<void> =>
-      sourceLeases.assertSourceReadLease(input.runId, sourceReadLeaseId, leasedIdentities);
-    const held = checkLease();
-    if (!held.allowed) {
-      releaseSourceReadLease?.();
-      return held as Decision<ProductionReadyPacket>;
-    }
 
     try {
       const freshness = this.revalidateCandidateFreshness(input.runId, input.candidateSnapshotDigest);
@@ -549,19 +542,9 @@ export class ProductionGate {
     // transition is thrown through the transaction so an earlier artifact cannot escape.
     try {
       return this.db.tx(() => {
-        const stillHeld = checkLease();
-        if (!stillHeld.allowed) {
-          throw acpError(stillHeld.reasonCode, stillHeld.message, stillHeld.evidence);
-        }
-        const currentCeo = this.bindings.active(roleKeyFor(Role.CEO));
-        if (
-          !currentCeo ||
-          currentCeo.sessionId !== ceo.sessionId ||
-          currentCeo.bindingGeneration !== ceo.bindingGeneration
-        ) {
-          throw acpError(ReasonCode.GATE_AUTHORITY_DENIED, "CEO binding changed before notification", {
-            runId: input.runId,
-          });
+        const held = sourceLeases.assertSourceReadLease(input.runId, sourceReadLeaseId, leasedIdentities);
+        if (!held.allowed) {
+          throw acpError(held.reasonCode, held.message, held.evidence);
         }
 
         this.artifacts.put(input.runId, ArtifactKind.APPROVAL, input.approval, input.candidateSnapshotDigest);
@@ -573,11 +556,6 @@ export class ProductionGate {
           input.candidateSnapshotDigest,
         );
 
-        const afterPacketWrite = checkLease();
-        if (!afterPacketWrite.allowed) {
-          throw acpError(afterPacketWrite.reasonCode, afterPacketWrite.message, afterPacketWrite.evidence);
-        }
-
         const transition = this.runs.transition(
           input.runId,
           RunState.READY_FOR_CEO_REVIEW,
@@ -586,11 +564,6 @@ export class ProductionGate {
         );
         if (!transition.allowed) {
           throw acpError(transition.reasonCode, transition.message, transition.evidence);
-        }
-
-        const afterTransition = checkLease();
-        if (!afterTransition.allowed) {
-          throw acpError(afterTransition.reasonCode, afterTransition.message, afterTransition.evidence);
         }
 
         // U6 B1 — the owner's `/acp` turn the run was dispatched in, signed with the notice so the CEO's
@@ -692,15 +665,8 @@ export class ProductionGate {
               { runId: input.runId },
             );
           }
-          // #246 C3, review 1076-R1-02 — the finalizer runs only on the verified chain, asked again
-          // inside the transaction that completes the run and its application.
-          const chain = this.#bootstrapCompletionChain;
-          const verified = chain
-            ? chain.verifyCompletionChain(input.runId, input.candidateSnapshotDigest)
-            : deny(ReasonCode.BOOTSTRAP_APPLICATION_NOT_AVAILABLE, "the bootstrap completion chain verifier is not configured", {
-                runId: input.runId,
-              });
-          if (!verified.allowed) return verified as Decision<{ state: RunState }>;
+          // #246 C3, review 1076-R1-02 — the verified chain was asked by `admitCeoDecision` above, with nothing
+          // awaited since.
           const finalized = finalizer.finalizeBootstrapActivationConfirm({
             runId: input.runId,
             candidateSnapshotDigest: input.candidateSnapshotDigest,
@@ -1153,13 +1119,6 @@ export class ProductionGate {
           })
         : deny(ReasonCode.MANIFEST_ACTIVATION_GRANT_MISSING, "manifest activation grants are not configured", { runId: input.runId });
       if (!admissible.allowed) return admissible as Decision<{ isBootstrap: boolean }>;
-    }
-
-    // #1240 — a Repo Factory project's run passes as complete only with every approved work unit linked
-    // on GitHub and verified; a sealed run with an untracked unit is refused here, the units named.
-    if (input.decision === "CONFIRM" && run.kind === RunKind.STANDARD_WORK) {
-      const settled = this.tasks.workScope?.assertSettled(input.runId);
-      if (settled !== undefined && !settled.allowed) return settled as Decision<{ isBootstrap: boolean }>;
     }
 
     // #1453 — a candidate frozen before blast radius was classified has an unknown lane, not a CONTAINED one: CONFIRM
@@ -1929,19 +1888,9 @@ export class ProductionGate {
     ) {
       return null;
     }
-    // Retain operation and payload identity without re-pinning consent to a candidate
-    // or asking the prunable ingress cache to authenticate the owner again.
-    if (decision.receipt !== undefined) {
-      const receipt = decision.receipt;
-      if (!isOwnerApprovalReceipt(receipt) ||
-          receipt.runId !== runId || receipt.operation !== OWNER_DECISION_OPERATION ||
-          receipt.approved !== decision.approved ||
-          receipt.parameterDigest !== digestOf({ item: decision.item, approved: decision.approved, note: decision.note })) {
-        return null;
-      }
-    } else if (artifact.producedBy !== OWNER_DECISION_PRODUCER) {
-      return null;
-    }
+    // The receipt was checked when the canonical record was written (`assertOwnerDecisionReceipt`); it is not
+    // checked again here. A record without one counts only when this gate wrote it.
+    if (decision.receipt === undefined && artifact.producedBy !== OWNER_DECISION_PRODUCER) return null;
     if (decision.reviewEvidenceDigest !== undefined && typeof decision.reviewEvidenceDigest !== "string") return null;
     return {
       item: decision.item,

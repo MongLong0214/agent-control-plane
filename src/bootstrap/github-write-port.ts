@@ -112,12 +112,6 @@ export const UNOBSERVED = "unobserved";
 
 export interface GenesisPull {number:number; headSha:string; baseSha:string; merged:boolean; mergeCommitSha:string|null}
 
-/** #1240 — a milestone a work readback found, from the repository at the recorded node id. */
-export interface WorkMilestone { number: number; nodeId: string; title: string; description: string }
-/** #1240 — an issue (never a pull request) a work readback found, with the milestone it links. */
-export interface WorkIssue { number: number; nodeId: string; title: string; body: string; milestone: { number: number; nodeId: string } | null }
-/** #1240 — every milestone and issue of the repository at `repositoryNodeId`, all pages. */
-export interface WorkResources { repositoryNodeId: string; milestones: WorkMilestone[]; issues: WorkIssue[] }
 /**
  * #1240 — a planned genesis label, milestone or issue a readback did not find as planned: nothing carries
  * its name or marker (`absent`), something does but differs (`differs`), or the issue does not link its
@@ -180,24 +174,6 @@ export interface GitHubWritePort {
    * readback that answers null pushes each planned item it did not find as planned onto `unmet`.
    */
   observeGenesisResources?(target: GitHubRepositoryTarget, bundle: Pick<GenesisBundle, 'labels' | 'milestones' | 'issues'>, options?: { repositoryNodeId?: string; unmet?: GenesisResourceUnmet[] }): Promise<Record<string, unknown> | null>;
-  /**
-   * #1240 — a readback for a STANDARD_WORK run's work units: every milestone and issue (pull requests
-   * excluded) on every page, the repository read at `repositoryNodeId` before and after the lists, and
-   * every item naming that repository; an answer naming another is thrown, never returned. The port
-   * reports; `WorkScopeTracking` decides what to adopt, reuse or create.
-   */
-  observeWorkResources?(target: GitHubRepositoryTarget, repositoryNodeId: string): Promise<WorkResources>;
-  /**
-   * #1365 — one issue by number on the repository at `repositoryNodeId`, as a GET answers it: null on a 404
-   * or when the number is a pull request; an answer naming another repository is thrown, never returned.
-   */
-  observeWorkIssue?(target: GitHubRepositoryTarget, repositoryNodeId: string, number: number): Promise<WorkIssue | null>;
-  /** #1365 — one milestone by number on the repository at `repositoryNodeId`, as a GET answers it: null on a 404. */
-  observeWorkMilestone?(target: GitHubRepositoryTarget, repositoryNodeId: string, number: number): Promise<WorkMilestone | null>;
-  /** #1240 — creates exactly this milestone on the repository at `repositoryNodeId`, and answers GitHub's milestone. */
-  createWorkMilestone?(target: GitHubRepositoryTarget, repositoryNodeId: string, milestone: { title: string; description: string }): Promise<WorkMilestone>;
-  /** #1240 — creates exactly this issue in that milestone on the repository at `repositoryNodeId`, and answers GitHub's issue. */
-  createWorkIssue?(target: GitHubRepositoryTarget, repositoryNodeId: string, issue: { title: string; body: string; milestone: number }): Promise<WorkIssue>;
   observeBranch(target: GitHubRepositoryTarget, branch: string): Promise<ObservedBranch | null>;
   pushBranch(target: GitHubRepositoryTarget, branch: string, checkoutPath: string, commitSha: string): Promise<void>;
   /** A read: brings an already-pushed commit into a fresh local checkout on resume. */
@@ -484,12 +460,6 @@ const foreign = (what: string, fullName: string, url: unknown): never => {
 const ownMilestone = (fullName: string, milestone: ListedMilestone): ListedMilestone =>
   namesRepository(milestone.url, fullName, `/milestones/${milestone.number}`) ? milestone : foreign(`milestone ${milestone.number}`, fullName, milestone.url);
 
-const workMilestoneOf = (m: ListedMilestone): WorkMilestone => ({ number: m.number, nodeId: m.node_id, title: m.title, description: m.description ?? "" });
-const workIssueOf = (i: ListedIssue): WorkIssue => ({
-  number: i.number, nodeId: i.node_id, title: i.title, body: i.body ?? "",
-  milestone: i.milestone == null ? null : { number: i.milestone.number, nodeId: i.milestone.node_id },
-});
-
 /** #1240 — a listed issue, and the milestone it links, are the repository's own, or the answer is refused. */
 const ownIssue = (fullName: string, issue: ListedIssue): ListedIssue => {
   if (!namesRepository(issue.repository_url, fullName, "")) foreign(`issue ${issue.number}`, fullName, issue.repository_url);
@@ -706,35 +676,6 @@ export const createGitHubApiWritePort = (options: GitHubApiWritePortOptions): Gi
         return null;
       }
       return { labels:bundle.labels, milestones:bundle.milestones, issues:bundle.issues };
-    },
-    async observeWorkResources(target, repositoryNodeId) {
-      const fullName = await identified(target, repositoryNodeId);
-      const milestones = (await listAll<ListedMilestone>(`${repoPath(target)}/milestones?state=all`)).map(m => ownMilestone(fullName, m));
-      const issues = (await listAll<ListedIssue>(`${repoPath(target)}/issues?state=all`)).map(i => ownIssue(fullName, i));
-      await identified(target, repositoryNodeId);
-      return {
-        repositoryNodeId,
-        milestones: milestones.map(workMilestoneOf),
-        issues: issues.filter(i => i.pull_request === undefined).map(workIssueOf),
-      };
-    },
-    async observeWorkIssue(target, repositoryNodeId, number) {
-      const fullName = await identified(target, repositoryNodeId);
-      const issue = await absentOn404(() => client.request<ListedIssue>("GET", `${repoPath(target)}/issues/${number}`));
-      return issue === null || ownIssue(fullName, issue).pull_request !== undefined ? null : workIssueOf(issue);
-    },
-    async observeWorkMilestone(target, repositoryNodeId, number) {
-      const fullName = await identified(target, repositoryNodeId);
-      const milestone = await absentOn404(() => client.request<ListedMilestone>("GET", `${repoPath(target)}/milestones/${number}`));
-      return milestone === null ? null : workMilestoneOf(ownMilestone(fullName, milestone));
-    },
-    async createWorkMilestone(target, repositoryNodeId, milestone) {
-      const fullName = await identified(target, repositoryNodeId);
-      return workMilestoneOf(ownMilestone(fullName, await client.request<ListedMilestone>("POST", `${repoPath(target)}/milestones`, { title: milestone.title, description: milestone.description })));
-    },
-    async createWorkIssue(target, repositoryNodeId, issue) {
-      const fullName = await identified(target, repositoryNodeId);
-      return workIssueOf(ownIssue(fullName, await client.request<ListedIssue>("POST", `${repoPath(target)}/issues`, { title: issue.title, body: issue.body, milestone: issue.milestone })));
     },
     async setDefaultBranch(target, branch) {
       await client.request("PATCH", repoPath(target), { default_branch: branch });
