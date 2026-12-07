@@ -16,6 +16,7 @@ import { isRetiredModel } from "../domain/fixed-role-runtime.ts";
 import type { Db } from "../db/database.ts";
 import type { SupersessionBinding } from "./candidate-integration.ts";
 import { isNormalRelativePath, recordedWriteTarget } from "./task-write-target.ts";
+import type { WorkScopeTracking } from "./work-scope-tracking.ts";
 import {
   type FailureClass,
   Role,
@@ -169,6 +170,7 @@ export interface TaskCorrection {
   eventId: number;
   originalTaskId: string;
   correctionTaskId: string;
+  workUnit: string;
   acceptanceDigest: string;
   /** CEO msg_8f666e55 — for a SUCCEEDED task, the receipts the relation is bound to; the freeze honours only these. */
   supersedes?: SupersessionBinding;
@@ -290,6 +292,7 @@ export const receiptProcessIsRunning = (
 export class TaskGraph {
   #capacity: WorkerCapacityGate | null = null;
   #workerBindings: WorkerExecutionBindingGate | null = null;
+  #workScope: WorkScopeTracking | null = null;
   #supersession: SupersessionReader | null = null;
 
   constructor(
@@ -300,10 +303,24 @@ export class TaskGraph {
   ) {}
 
   /** Closed by the composition root after the capacity monitor exists. */
-  attach(ports: { capacity?: WorkerCapacityGate; workerBindings?: WorkerExecutionBindingGate; supersession?: SupersessionReader }): void {
+  attach(ports: { capacity?: WorkerCapacityGate; workerBindings?: WorkerExecutionBindingGate; workScope?: WorkScopeTracking; supersession?: SupersessionReader }): void {
     if (ports.capacity) this.#capacity = ports.capacity;
     if (ports.workerBindings) this.#workerBindings = ports.workerBindings;
+    if (ports.workScope) this.#workScope = ports.workScope;
     if (ports.supersession) this.#supersession = ports.supersession;
+  }
+
+  /**
+   * #1240 — a Repo Factory project's STANDARD_WORK task is admitted once its PLAN unit's GitHub link is
+   * verified; the run's units not yet verified are synchronized and read back first.
+   */
+  ensureWorkScopeTracked(runId: string, taskId: string): Promise<Decision<unknown>> {
+    return this.#workScope ? this.#workScope.ensure(runId, taskId) : Promise.resolve(allow(ReasonCode.OK, null));
+  }
+
+  /** #1240 — the work-unit tracking plan acceptance and CEO confirmation ask, when composed. */
+  get workScope(): WorkScopeTracking | null {
+    return this.#workScope;
   }
 
   /**
@@ -528,6 +545,9 @@ export class TaskGraph {
           requestedRunId: input.runId,
         });
       }
+      // #1240 — every execution start ends here: none opens for a unit whose GitHub link is not recorded.
+      const tracked = this.#workScope?.assertTracked(input.runId, input.taskId);
+      if (tracked && !tracked.allowed) return tracked as Decision<ExecutionRecord>;
       const workerBinding = this.assertLiveWorkerBinding(input);
       if (!workerBinding.allowed) return workerBinding as Decision<ExecutionRecord>;
       if (admitted) {
@@ -623,6 +643,9 @@ export class TaskGraph {
     // that was probed, on this worker.
     const identity = this.workerIdentity(input);
     if (!identity.allowed) return identity as Decision<ExecutionRecord>;
+    // #1240 — before capacity is asked for it: the unit's GitHub link is recorded, or synchronized now.
+    const tracked = await this.ensureWorkScopeTracked(input.runId, input.taskId);
+    if (!tracked.allowed) return tracked as Decision<ExecutionRecord>;
     const capacity = await this.admitWorkerFanout(identity.value.provider, identity.value.model, {
       runId: input.runId,
       taskId: input.taskId,
@@ -1039,7 +1062,8 @@ export class TaskGraph {
    * Refused, each with its refusal named: a sealed run; a task correcting itself; an unknown task or one
    * of another run; a task another correction already replaces, or a correction already registered for
    * another task; a relation that would close a cycle; a correction whose PLAN spec does not name the
-   * task in `correctionOf.taskId`; an acceptance digest that is not the task's (`taskAcceptanceDigest`); a task that is neither
+   * task in `correctionOf.taskId`; two tasks that are not in one work unit of the run's current approved
+   * scope; an acceptance digest that is not the task's (`taskAcceptanceDigest`); a task that is neither
    * FAILED nor SUCCEEDED; and a correction that is not SUCCEEDED with a SUCCEEDED execution. The same
    * relation again is answered as registered, with no second record.
    *
@@ -1092,6 +1116,14 @@ export class TaskGraph {
           declaredTaskId: typeof declaredTaskId === "string" ? declaredTaskId : null,
         });
       }
+      const workUnit = this.#unitOf(runId, originalTaskId);
+      const correctionUnit = this.#unitOf(runId, correctionTaskId);
+      if (workUnit === null || correctionUnit === null) {
+        return refuse(ReasonCode.INVALID_ARGUMENT, "CORRECTION_WORK_UNIT_UNPROVEN", "both tasks must be in a work unit of the run's current approved PLAN", { workUnit, correctionWorkUnit: correctionUnit });
+      }
+      if (workUnit !== correctionUnit) {
+        return refuse(ReasonCode.INVALID_ARGUMENT, "CORRECTION_ACROSS_WORK_UNITS", "a correction is in the work unit of the task it corrects", { workUnit, correctionWorkUnit: correctionUnit });
+      }
       if (input.corrects.acceptanceDigest !== taskAcceptanceDigest(original)) {
         return refuse(ReasonCode.INVALID_ARGUMENT, "CORRECTION_ACCEPTANCE_MISMATCH", "the acceptance named is not the corrected task's; read its acceptanceDigest with contract_get", {
           namedAcceptanceDigest: input.corrects.acceptanceDigest,
@@ -1113,7 +1145,7 @@ export class TaskGraph {
         supersedes = bound.value;
       }
       const acceptanceDigest = input.corrects.acceptanceDigest;
-      const same = registered.find((r) => r.originalTaskId === originalTaskId && r.correctionTaskId === correctionTaskId && r.acceptanceDigest === acceptanceDigest &&
+      const same = registered.find((r) => r.originalTaskId === originalTaskId && r.correctionTaskId === correctionTaskId && r.acceptanceDigest === acceptanceDigest && r.workUnit === workUnit &&
         digestOf(r.supersedes ?? null) === digestOf(supersedes ?? null));
       // Review r3 — a relation already registered is acknowledged; a dependent planned since is the freeze's to refuse.
       if (same) return allow(ReasonCode.OK, { correction: same, registered: false });
@@ -1139,6 +1171,7 @@ export class TaskGraph {
         evidence: {
           originalTaskId,
           correctionTaskId,
+          workUnit,
           acceptanceDigest,
           bindingGeneration: input.owner.bindingGeneration,
           correctionOfDigest: digestOf(declared),
@@ -1153,7 +1186,7 @@ export class TaskGraph {
       });
       if (!recorded.allowed) return fail(recorded.reasonCode, recorded.message, recorded.evidence);
       return allow(ReasonCode.OK, {
-        correction: { eventId: recorded.value, originalTaskId, correctionTaskId, acceptanceDigest, ...(supersedes === undefined ? {} : { supersedes }) },
+        correction: { eventId: recorded.value, originalTaskId, correctionTaskId, workUnit, acceptanceDigest, ...(supersedes === undefined ? {} : { supersedes }) },
         registered: true,
       });
     });
@@ -1168,9 +1201,9 @@ export class TaskGraph {
       )
       .flatMap((row) => {
         const e = JSON.parse(row.evidence_json) as Record<string, unknown>;
-        const { originalTaskId, correctionTaskId, acceptanceDigest, supersedes } = e;
-        return typeof originalTaskId === "string" && typeof correctionTaskId === "string" && typeof acceptanceDigest === "string"
-          ? [{ eventId: row.event_id, originalTaskId, correctionTaskId, acceptanceDigest, ...(supersedes === undefined ? {} : { supersedes: supersedes as SupersessionBinding }) }]
+        const { originalTaskId, correctionTaskId, workUnit, acceptanceDigest, supersedes } = e;
+        return typeof originalTaskId === "string" && typeof correctionTaskId === "string" && typeof workUnit === "string" && typeof acceptanceDigest === "string"
+          ? [{ eventId: row.event_id, originalTaskId, correctionTaskId, workUnit, acceptanceDigest, ...(supersedes === undefined ? {} : { supersedes: supersedes as SupersessionBinding }) }]
           : [];
       });
   }
@@ -1210,10 +1243,14 @@ export class TaskGraph {
     return false;
   }
 
+  #unitOf(runId: string, taskId: string): string | null {
+    return this.#workScope?.unitOf(runId, taskId) ?? null;
+  }
+
   /**
    * #1368 — the run's FAILED tasks a registered correction settles for completeness, each with its
    * correction, read again from the tasks as they are now: exactly one correction claims the task and
-   * claims no other, the correction is SUCCEEDED, and the
+   * claims no other, the correction is SUCCEEDED, both are in the work unit the relation names, and the
    * task's acceptance digest is still the one named. Anything else leaves the task blocking.
    */
   #settledByCorrection(runId: string, tasks: readonly TaskRecord[]): Map<string, string> {
@@ -1230,6 +1267,8 @@ export class TaskGraph {
       if (registered.some((r) => r.correctionTaskId === claim.correctionTaskId && r.originalTaskId !== original.taskId)) continue;
       const correction = byId.get(claim.correctionTaskId);
       if (correction?.state !== TaskState.SUCCEEDED) continue;
+      const unit = this.#unitOf(runId, original.taskId);
+      if (unit === null || unit !== claim.workUnit || this.#unitOf(runId, correction.taskId) !== unit) continue;
       if (taskAcceptanceDigest(original) !== claim.acceptanceDigest) continue;
       settled.set(original.taskId, correction.taskId);
     }

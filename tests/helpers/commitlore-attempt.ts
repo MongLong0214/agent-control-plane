@@ -26,10 +26,17 @@ export const gitCommitAttempt =
     });
 
 /**
- * #1268 — a CommitLore for bootstrap witnesses whose subject is something else: a bootstrap's commits go
- * through CommitLore, so a bootstrap needs one. It commits with `gitCommitAttempt`.
+ * #1268 — a CommitLore that passes, for bootstrap witnesses whose subject is something else: a new project
+ * requires CommitLore, so a bootstrap needs one. It observes PASS and commits with `gitCommitAttempt`.
  */
 export const passingCommitLore = (messages: string[] = []): CommitLorePort => ({
+  observe: async () => ({
+    outcome: "PASS",
+    reportStatus: "ok",
+    warnings: [],
+    detail: "commitlore doctor passed",
+    report: JSON.stringify({ schema: "commitlore_doctor.v2", status: "ok", exitCode: 0, checks: [] }),
+  }),
   attempt: gitCommitAttempt(messages),
 });
 

@@ -1,13 +1,17 @@
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
-import { closeSync, existsSync, mkdtempSync, openSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { type Stats, closeSync, existsSync, fsyncSync, lstatSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 
+import { z } from "zod";
 
 import type { ProjectManifest } from "../contracts/manifest.ts";
+import { sha256 } from "../core/digest.ts";
 import { type Decision, allow, deny } from "../core/errors.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
+import { ensurePrivateDirectory } from "../db/state-preflight.ts";
+import { git } from "../git/git.ts";
 import { runtimeEnvironment } from "../runtime/cli-adapters.ts";
 import { gitHardeningEnvironment, pinnedGitEnvironment } from "../run/worker-git.ts";
 import {
@@ -27,15 +31,64 @@ import {
   gitIgnoresAttrSource,
   snapshotCommitLorePackage,
 } from "./commitlore-snapshot.ts";
+import type { RepoFactoryResult } from "./repo-factory-result.ts";
+import { frameRecord, unframeRecord, writeWholeSync } from "./whole-write.ts";
 
 /**
- * CommitLore's CLI port: the pre-edit lookup a worker turn is given (`beforeChange`), the drafting contract
- * (`contract`) and the commit attempt (`attempt`), each run from a checked copy of the package the pin loads.
+ * #246 B3 — the bootstrap producer enforces the approved manifest's CommitLore mode (CEO c07863f8).
+ *
+ * What "a valid CommitLore verification" is here is the integration PRD's own CommitLore rule (§18): an
+ * enabled repository runs `commitlore init` and `commitlore doctor`, and a failure is never shortened to
+ * PASS. The producer runs both in the checkout at the head it publishes and judges the doctor's report the
+ * way the Python Repo Factory producer judges it (`publish.py observe_commitlore`).
+ *
+ * What it is not is a decision record on the bootstrap commit. CommitLore's own policy is that most commits
+ * carry no record, and the commit hook validates a record when one is present and never invents one: the
+ * bootstrap commit is the reviewed PLAN's files, its diff is the whole of it, and it needs none. Demanding
+ * one would demand a fabricated record, so nothing here asks for one and the producer never writes one.
+ *
+ * Every bootstrap is held to it: no passing observation at the published head refuses the gate. The manifest's
+ * `commitlore.mode` is not read here (#1268): `preferred` and `off` are still parsed and mean nothing.
  */
+
 export type CommitLoreMode = ProjectManifest["commitlore"]["mode"];
+
+/**
+ * The `bootstrapVerification` row a passing observation is reported as. A manifest command id is
+ * kebab-case (`verification-command.ts`), so this id can never be mistaken for, or collide with, one.
+ */
+export const COMMITLORE_VERIFICATION_ID = "commitlore:doctor";
+
+/**
+ * The fixed argv this producer runs, in this order. Nothing in a plan or manifest reaches it.
+ *
+ * `--no-agent-hooks` (CEO c3c052bf): without it `init` writes its Claude Code injection hook, a PreToolUse
+ * hook in `.claude/settings.json`, into the working tree, and the checkout it is verifying is no longer the
+ * approved one (`COMMITLORE_CHANGED_CHECKOUT`). It skips only that hook: `init` still installs its git hooks,
+ * writes its git config, builds the record index, handles the directive author string and gives its own
+ * readiness verdict, and `doctor --json` is judged as before. The pin's checks refuse a CLI whose `init`
+ * does not offer the option (`NO_INIT_OPTION`) before `init` runs; there is no fallback to an argv without it.
+ *
+ * `--json` (#1268): `init` prints its report as JSON, which is how an exit 1 whose one finding is its final
+ * check is told from any other (`judgeCommitLoreRuns`). The pin refuses an `init` without it the same way.
+ */
+export const COMMITLORE_OBSERVATION_ARGV: ReadonlyArray<readonly string[]> = Object.freeze([
+  Object.freeze(["init", "--mcp-scope", "none", "--no-unattended", "--no-agent-hooks", "--json"]),
+  Object.freeze(["doctor", "--json"]),
+]);
+
+/**
+ * A PASS carries the doctor's report exactly as it printed it: the producer records that report, and its
+ * digest, beside the attempt that observed it (`writeCommitLoreObservationRecord`).
+ */
+export type CommitLoreObservation =
+  | { outcome: "PASS"; reportStatus: "ok" | "degraded"; warnings: string[]; detail: string; report: string }
+  | { outcome: "FAIL"; reportStatus: string | null; warnings: string[]; detail: string };
 
 /** Runs CommitLore in a checkout. Production uses `createCommitLoreCliPort()`; tests pass a double. */
 export interface CommitLorePort {
+  /** `commitlore init --mcp-scope none --no-unattended --no-agent-hooks --json`, then `commitlore doctor --json`, in `checkoutPath`. */
+  observe(checkoutPath: string): Promise<CommitLoreObservation>;
   /**
    * #1268 — CommitLore's drafting contract for a session that has no transcript or diff yet
    * (`harvest --prompt-only`), read in `checkoutPath`. A port without it cannot put a worker's commit
@@ -190,7 +243,153 @@ export interface CommitLoreRun {
   stderr: string;
 }
 
+const DOCTOR_SCHEMA = "commitlore_doctor.v2";
+const REPORT_STATUSES = new Set(["ok", "degraded", "failed"]);
+const CHECK_STATUSES = new Set(["ok", "warn", "fail", "skipped"]);
+
 const tail = (text: string, size = 300): string => text.trim().slice(-size);
+
+const fail = (detail: string, warnings: string[] = [], reportStatus: string | null = null): CommitLoreObservation => ({
+  outcome: "FAIL",
+  reportStatus,
+  warnings,
+  detail,
+});
+
+/**
+ * #1268 (CEO msg_db4e1cc1) — the steps `commitlore init --json` reports, by their `step` name, as CommitLore
+ * 1.7.5's `runInit` runs them. Its exit code is 2 when a step could not run, 1 when one needs attention, and
+ * 0 otherwise; the one step whose code 1 says only "the final check has findings" is `doctor` (its
+ * `doctor --fix` run, code 1 when any check needs attention, a warning included).
+ */
+const INIT_STEPS: ReadonlySet<string> = new Set(["release", "hooks", "trust", "index", "claude-hook", "mcp-registration", "policy", "doctor"]);
+const INIT_FINAL_STEP = "doctor";
+
+/**
+ * #1268 — why an `init` that exited 1 is not "set up, final check needs attention", or null when it is: its
+ * stdout is one JSON object whose `exitCode` is 1, whose `steps` are exactly `INIT_STEPS` (none missing,
+ * unknown or repeated), every step but `doctor` with code 0 and `doctor` with code 1 and its lines. Then the
+ * doctor run after it decides, judged as after an exit 0. A registration or policy step that needs attention,
+ * a step that could not run, or a report that does not say all of that is a failed `init`, as before.
+ */
+const initAttentionRefusal = (report: Record<string, unknown> | null): string | null => {
+  if (report === null) return "its output is not one JSON report";
+  if (report["exitCode"] !== 1) return `its report's exitCode is ${JSON.stringify(report["exitCode"])}, not the process's 1`;
+  const steps = report["steps"];
+  if (!Array.isArray(steps)) return "its report has no steps";
+  const names = steps.map((step) => (typeof step === "object" && step !== null ? (step as Record<string, unknown>)["step"] : undefined));
+  const unknown = names.filter((name) => typeof name !== "string" || !INIT_STEPS.has(name));
+  if (unknown.length > 0) return `its report has an unknown step ${JSON.stringify(unknown[0])}`;
+  if (new Set(names).size !== names.length) return "its report repeats a step";
+  if (names.length !== INIT_STEPS.size) return "its report is missing a step";
+  for (const step of steps as Array<Record<string, unknown>>) {
+    const expected = step["step"] === INIT_FINAL_STEP ? 1 : 0;
+    if (step["code"] !== expected) return `its ${String(step["step"])} step has code ${JSON.stringify(step["code"])}`;
+  }
+  return null;
+};
+
+/** #1268 — the accepted report's `doctor` step lines, or null when there are none or they are not all text. */
+const initFinalCheckLines = (report: Record<string, unknown>): string[] | null => {
+  const final = (report["steps"] as Array<Record<string, unknown>>).find((step) => step["step"] === INIT_FINAL_STEP);
+  const lines = final?.["lines"];
+  return Array.isArray(lines) && lines.length > 0 && lines.every((line) => typeof line === "string") ? (lines as string[]) : null;
+};
+
+/**
+ * #1268 — the verdict on `init` alone: `READY` with the warnings it adds, or the FAIL. Exit 0 is ready, as
+ * before, unless its output is a JSON report naming another exitCode. Exit 1 is ready only as
+ * `initAttentionRefusal` says, its final check's lines carried, verbatim and each its own warning. Any other
+ * exit fails.
+ */
+const judgeCommitLoreInit = (init: CommitLoreRun): { outcome: "READY"; attention: boolean; warnings: string[] } | CommitLoreObservation => {
+  const diagnostic = tail(init.stderr) || tail(init.stdout) || "no diagnostic output";
+  if (init.exitCode === 0) {
+    const report = parsedObject(init.stdout);
+    if (report !== null && "exitCode" in report && report["exitCode"] !== 0) {
+      return fail(`commitlore init report exitCode is ${JSON.stringify(report["exitCode"])} while the process exited 0`);
+    }
+    return { outcome: "READY", attention: false, warnings: [] };
+  }
+  if (init.exitCode !== 1) return fail(`commitlore init failed (${init.exitCode}): ${diagnostic}`);
+  const report = parsedObject(init.stdout);
+  const refusal = initAttentionRefusal(report);
+  const lines = refusal === null && report !== null ? initFinalCheckLines(report) : null;
+  if (lines === null) return fail(`commitlore init failed (1): ${refusal ?? "its doctor step has no lines of text"}: ${diagnostic}`);
+  return { outcome: "READY", attention: true, warnings: lines.map((line) => `init ${INIT_FINAL_STEP} --fix: ${line}`) };
+};
+
+/** The verdict on `doctor --json` after a ready `init` (`judgeCommitLoreRuns`), unchanged by #1268. */
+const judgeCommitLoreDoctor = (doctor: CommitLoreRun | null): CommitLoreObservation => {
+  if (doctor === null) return fail("commitlore doctor could not be run");
+  let report: unknown;
+  try {
+    report = JSON.parse(doctor.stdout);
+  } catch (error) {
+    return fail(`commitlore doctor returned an invalid JSON report: ${(error as Error).message}`);
+  }
+  if (typeof report !== "object" || report === null || Array.isArray(report)) {
+    return fail("commitlore doctor returned an invalid JSON report: not an object");
+  }
+  const document = report as Record<string, unknown>;
+  if (document["schema"] !== DOCTOR_SCHEMA) return fail("commitlore doctor returned an invalid JSON report: invalid schema");
+  const status = document["status"];
+  if (typeof status !== "string" || !REPORT_STATUSES.has(status)) {
+    return fail("commitlore doctor returned an invalid JSON report: invalid status");
+  }
+  const checks = document["checks"];
+  if (
+    !Array.isArray(checks) ||
+    !checks.every(
+      (check) =>
+        typeof check === "object" && check !== null && CHECK_STATUSES.has((check as Record<string, unknown>)["status"] as string),
+    )
+  ) {
+    return fail("commitlore doctor returned an invalid JSON report: invalid checks", [], status);
+  }
+  const warnings = (checks as Array<Record<string, unknown>>)
+    .filter((check) => check["status"] !== "ok")
+    .map((check) => {
+      const label = [check["detail"], check["skipReason"], check["title"]].find((value) => typeof value === "string") as string | undefined;
+      const message = check["status"] === "skipped" ? `skipped${label ? ` (${label})` : ""}` : (label ?? String(check["status"]));
+      return typeof check["id"] === "string" ? `${check["id"]}: ${message}` : message;
+    });
+  if (doctor.exitCode !== 0) {
+    return fail(
+      `commitlore doctor failed (${doctor.exitCode}): ${tail(doctor.stderr) || tail(doctor.stdout) || "no diagnostic output"}`,
+      warnings,
+      status,
+    );
+  }
+  const contradictions: string[] = [];
+  if (status === "failed") contradictions.push("report status is failed");
+  if (checks.some((check) => (check as Record<string, unknown>)["status"] === "fail")) contradictions.push("a check has status fail");
+  if ("exitCode" in document && document["exitCode"] !== 0) contradictions.push(`report exitCode is ${JSON.stringify(document["exitCode"])}`);
+  if (contradictions.length > 0) {
+    return fail(`commitlore doctor ${contradictions.join("; ")} while the process exited 0`, warnings, status);
+  }
+  return { outcome: "PASS", reportStatus: status as "ok" | "degraded", warnings, detail: "commitlore doctor passed", report: doctor.stdout };
+};
+
+/**
+ * The verdict on one `init` + `doctor --json` pair, as `publish.py observe_commitlore` gives it: PASS only
+ * when both exit 0 and the doctor's report is a well-formed `commitlore_doctor.v2` report that does not
+ * contradict its exit code (status `failed`, a `fail` check, or a non-zero `exitCode` field). Every check
+ * that is not `ok` is carried as a warning. `run` is `null` for a step that could not be run at all.
+ *
+ * #1268 — or `init` exited 1 with a report saying only its final check needs attention
+ * (`judgeCommitLoreInit`): the doctor after it is judged exactly as after an exit 0, and the final check's
+ * lines come first among the warnings, on a PASS and on a FAIL alike.
+ */
+export const judgeCommitLoreRuns = (init: CommitLoreRun | null, doctor: CommitLoreRun | null): CommitLoreObservation => {
+  if (init === null) return fail("commitlore init could not be run");
+  const ready = judgeCommitLoreInit(init);
+  if (ready.outcome !== "READY") return ready;
+  const judged = judgeCommitLoreDoctor(doctor);
+  const warnings = [...ready.warnings, ...judged.warnings];
+  if (judged.outcome !== "PASS" || !ready.attention) return { ...judged, warnings };
+  return { ...judged, warnings, detail: "commitlore doctor passed; commitlore init exited 1: its final check needs attention" };
+};
 
 /**
  * Runs one `commitlore` command in `cwd`. A runner whose CLI must be checked before it is used carries
@@ -220,7 +419,46 @@ export interface CommitLoreGitTarget {
   workTree: string;
   /** The repository's object format, which names its empty tree (`GIT_ATTR_SOURCE`); sha1 when not given. */
   objectFormat?: "sha1" | "sha256";
+  /**
+   * The bootstrap observation's `init`, whose job is to install CommitLore's hooks into the repository:
+   * the one hardening setting left out is `core.hooksPath` (`OBSERVATION_HARDENING_EXCEPTION`).
+   */
+  installsHooks?: boolean;
 }
+
+/**
+ * #1268 — the one worker hardening setting the bootstrap observation leaves out: `core.hooksPath=/dev/null`.
+ * Under it `commitlore init` answers `init: 1/7 step(s) could not run — hooks install` and exits 2, because
+ * the hooks path it installs into is /dev/null. Every other setting stays: fsmonitor, the untracked cache,
+ * signing, gc and maintenance, credential helpers and askpass are off, and no system or global config is
+ * read. The checkout is ACP's own, made before any worker turn; a worker never runs in it.
+ */
+export const OBSERVATION_HARDENING_EXCEPTION = "core.hooksPath";
+
+/** #1268 — the git target of a checkout ACP made itself for a bootstrap, its git dir at `.git`. */
+export const observationGitTarget = (checkoutPath: string, objectFormat: "sha1" | "sha256" = "sha1"): CommitLoreGitTarget => ({
+  gitDir: join(checkoutPath, ".git"),
+  workTree: checkoutPath,
+  installsHooks: true,
+  objectFormat,
+});
+
+/**
+ * #1268 — the object format of the repository at `gitDir`, as git reports it, which names the empty tree its
+ * CommitLore children read attributes from. Rejects when git cannot say, so no run guesses.
+ */
+export const repositoryObjectFormat = async (gitDir: string): Promise<"sha1" | "sha256"> => {
+  // No git dir is no repository: no object store, no tree an attribute source could name, nothing to read.
+  if (!existsSync(gitDir)) return "sha1";
+  const { stdout } = await execFileAsync("git", ["rev-parse", "--show-object-format"], {
+    env: { PATH: commitloreChildEnvironment(tmpdir())["PATH"] ?? "/usr/bin:/bin", GIT_DIR: gitDir, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", LC_ALL: "C" },
+    encoding: "utf8",
+    timeout: 10_000,
+  });
+  const format = stdout.trim();
+  if (format !== "sha1" && format !== "sha256") throw new Error(`the repository's object format is ${JSON.stringify(format.slice(0, 40))}, which no empty tree here names`);
+  return format;
+};
 
 export interface PreparedCommitLore {
   readonly run: CommitLoreRunner;
@@ -335,7 +573,7 @@ export const commitloreChildEnvironment = (home: string, git?: CommitLoreGitTarg
       ? {}
       : {
           ...pinnedGitEnvironment({ gitDir: git.gitDir, workTree: git.workTree }),
-          ...gitHardeningEnvironment(),
+          ...gitHardeningEnvironment(git.installsHooks === true ? { except: [OBSERVATION_HARDENING_EXCEPTION] } : {}),
         }),
   };
   return configured;
@@ -678,6 +916,45 @@ export const createCommitLoreCliPort = (run: CommitLoreRunner = commitloreRunner
       });
     }
   },
+  async observe(checkoutPath) {
+    const [initArgv, doctorArgv] = COMMITLORE_OBSERVATION_ARGV as [readonly string[], readonly string[]];
+    // #1268 — every child of the observation runs from a checked copy of the package the pin loads, its git
+    // under the worker's hardening bar the hooks path `init` installs into (`OBSERVATION_HARDENING_EXCEPTION`).
+    let git = observationGitTarget(checkoutPath);
+    let command: CommitLoreRunner = run;
+    let prepared: PreparedCommitLore | null = null;
+    if (run.prepare !== undefined) {
+      try {
+        // The empty tree of the repository's own object format (sha1 or sha256).
+        git = observationGitTarget(checkoutPath, await repositoryObjectFormat(git.gitDir));
+        prepared = await run.prepare(checkoutPath, git, { checked: true });
+        command = prepared.run;
+      } catch (error) {
+        return fail(`commitlore could not be run: ${(error as Error).message.slice(0, 300)}`);
+      }
+    }
+    try {
+      let init: CommitLoreRun;
+      try {
+        init = await command(initArgv, checkoutPath, { git });
+      } catch (error) {
+        return fail(`commitlore init could not be run: ${(error as Error).message.slice(0, 300)}`);
+      }
+      // #1268 — doctor runs only after a ready init: exit 0, or an exit 1 whose one finding is its final check.
+      const ready = judgeCommitLoreInit(init);
+      if (ready.outcome !== "READY") return ready;
+      let doctor: CommitLoreRun;
+      try {
+        doctor = await command(doctorArgv, checkoutPath, { git });
+      } catch (error) {
+        // #1268 — an accepted exit 1's final-check lines stay on this FAIL too, as on every FAIL after the init gate.
+        return fail(`commitlore doctor could not be run: ${(error as Error).message.slice(0, 300)}`, ready.warnings);
+      }
+      return judgeCommitLoreRuns(init, doctor);
+    } finally {
+      prepared?.dispose();
+    }
+  },
 });
 
 /** #1268 — a runner that cannot copy and check a package runs no commit attempt. */
@@ -955,4 +1232,308 @@ export const commitloreBeforeChange = async (
   } finally {
     prepared.dispose();
   }
+};
+
+const refuse = (refusal: string, message: string, evidence: Record<string, unknown>): Decision<CommitLoreObservation> =>
+  deny(ReasonCode.VERIFICATION_GAP, message, { refusal, ...evidence });
+
+/**
+ * A required CommitLore observation in `checkoutPath`: the port's PASS, and the checkout's status unchanged
+ * by it — `init` may place hooks under `.git`, but a file it leaves in the working tree is not the approved
+ * tree and is refused rather than published, ignored or removed. A port that throws has observed nothing.
+ * `--no-agent-hooks` asks `init` to write nothing there; this check does not rely on it, and still refuses
+ * any change in the working tree after the observation, a user's change made before it included.
+ */
+export const requiredCommitLoreObservation = async (
+  port: CommitLorePort | null,
+  checkoutPath: string,
+  evidence: Record<string, unknown> = {},
+): Promise<Decision<CommitLoreObservation>> => {
+  if (port === null) {
+    return refuse(
+      "COMMITLORE_REQUIRED_UNOBSERVABLE",
+      "the approved manifest requires CommitLore, and this deployment has no CommitLore observer to verify it with",
+      { commitloreMode: "required", ...evidence },
+    );
+  }
+  let observation: CommitLoreObservation;
+  try {
+    observation = await port.observe(checkoutPath);
+  } catch (error) {
+    observation = fail(`the CommitLore observation did not complete: ${(error as Error).message.slice(0, 300)}`);
+  }
+  if (observation.outcome !== "PASS") {
+    return refuse(
+      "COMMITLORE_REQUIRED_NOT_OBSERVED",
+      `the approved manifest requires CommitLore, and its verification did not pass: ${observation.detail}`,
+      { commitloreMode: "required", observation, ...evidence },
+    );
+  }
+  const status = await git(checkoutPath, ["status", "--porcelain", "--untracked-files=all"], { allowFailure: true });
+  if (status.exitCode !== 0 || status.stdout.trim() !== "") {
+    return refuse(
+      "COMMITLORE_CHANGED_CHECKOUT",
+      "CommitLore changed the checkout's working tree, or its state could not be read, so the tree is no longer the approved one",
+      { commitloreMode: "required", status: tail(status.stdout || status.stderr), ...evidence },
+    );
+  }
+  return allow(ReasonCode.OK, observation);
+};
+
+/**
+ * Before anything is consumed or written: whether CommitLore can be observed on this host at all, in a
+ * scratch repository of its own under the system temporary directory, removed afterwards. It proves the
+ * CLI runs and passes and leaves the working tree alone; the observation the result reports is made again
+ * in the real checkout, at the head that is published.
+ */
+export const probeCommitLore = async (port: CommitLorePort | null): Promise<Decision<CommitLoreObservation>> => {
+  if (port === null) return requiredCommitLoreObservation(null, "", { at: "probe" });
+  // #1268 — a required CommitLore also makes the bootstrap's own commits: one that cannot is no CommitLore here.
+  if (port.attempt === undefined) {
+    return refuse("COMMITLORE_REQUIRED_UNOBSERVABLE", "the approved manifest requires CommitLore, and this deployment's CommitLore cannot make a commit", {
+      commitloreMode: "required",
+      at: "probe",
+    });
+  }
+  const scratch = mkdtempSync(join(tmpdir(), "acp-commitlore-probe-"));
+  try {
+    const init = await git(scratch, ["init", "-q"], { allowFailure: true });
+    if (init.exitCode !== 0) {
+      return refuse("COMMITLORE_REQUIRED_NOT_OBSERVED", "a scratch repository to probe CommitLore in could not be created", {
+        commitloreMode: "required",
+        at: "probe",
+        stderr: tail(init.stderr),
+      });
+    }
+    return await requiredCommitLoreObservation(port, scratch, { at: "probe" });
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+};
+
+/** Whether `result` reports a passing CommitLore verification for `repositoryIdentity` at exactly `head`. */
+export const commitloreObserved = (result: RepoFactoryResult, repositoryIdentity: string, head: string): boolean =>
+  result.bootstrapVerification.some(
+    (row) =>
+      row.commandId === COMMITLORE_VERIFICATION_ID &&
+      row.repositoryIdentity === repositoryIdentity &&
+      row.exactHead === head &&
+      row.status === "PASS",
+  );
+
+/**
+ * The activation gate on a producer result whose repository facts are `facts`: refused unless every repository
+ * carries a passing CommitLore row at the fact's head, whatever its manifest's `commitlore.mode` says (#1268).
+ */
+export const commitloreActivationGate = (
+  result: RepoFactoryResult,
+  facts: ReadonlyArray<{ identity: string; head: string | null }>,
+): Decision<{ observed: boolean }> => {
+  const observed = facts.length > 0 && facts.every((fact) => fact.head !== null && commitloreObserved(result, fact.identity, fact.head));
+  if (observed) return allow(ReasonCode.OK, { observed });
+  return deny(
+    ReasonCode.VERIFICATION_GAP,
+    "the approved manifest requires CommitLore, and the producer result carries no passing CommitLore verification at the published head",
+    {
+      refusal: "COMMITLORE_REQUIRED_NOT_OBSERVED",
+      commitloreMode: "required",
+      expected: { commandId: COMMITLORE_VERIFICATION_ID, repositories: facts.map(({ identity, head }) => ({ identity, head })) },
+    },
+  );
+};
+
+/**
+ * Review S11-R1-03 (CEO 49883a25) — the record of a passing CommitLore observation, kept beside the attempt
+ * that made it: in the run's work directory, next to the attempt ledger, never in the database. The
+ * producer creates it once, exclusively, in the attempt's own checkout's name, when the observation at
+ * the published head passes and before the result is stored. It binds that PASS to the run and operation,
+ * the attempt (its checkout), the repository identity, the published head and the doctor's report, which
+ * it holds whole together with that report's digest.
+ */
+export const COMMITLORE_OBSERVATION_RECORD_SCHEMA_ID = "acp.bootstrap.commitlore-observation.v1";
+
+const observationRecordSchema = z
+  .object({
+    schema: z.literal(COMMITLORE_OBSERVATION_RECORD_SCHEMA_ID),
+    runId: z.string().min(1),
+    bootstrapOperationId: z.string().min(1),
+    checkoutPath: z.string().min(1),
+    repositoryIdentity: z.string().min(1),
+    head: z.string().min(1),
+    argv: z.array(z.array(z.string())),
+    reportStatus: z.enum(["ok", "degraded"]),
+    reportDigest: z.string().min(1),
+    report: z.string(),
+  })
+  .strict();
+
+export type CommitLoreObservationRecord = z.infer<typeof observationRecordSchema>;
+
+/** The attempt whose checkout is `checkoutPath` keeps its record here: one file per attempt, never shared. */
+export const commitloreObservationPath = (workDir: string, checkoutPath: string): string =>
+  join(resolve(workDir), "commitlore-observation", `${basename(checkoutPath)}.json`);
+
+/** The bound values a record must carry exactly. */
+export interface CommitLoreBinding {
+  runId: string;
+  bootstrapOperationId: string;
+  checkoutPath: string;
+  repositoryIdentity: string;
+  head: string | null;
+}
+
+const unrecorded = <T>(refusal: string, message: string, evidence: Record<string, unknown>): Decision<T> =>
+  deny(ReasonCode.VERIFICATION_GAP, message, { refusal, commitloreMode: "required", ...evidence });
+
+/**
+ * Writes the record of `observation` for `binding`, once and whole: created exclusively (a record already
+ * there for this attempt's checkout is not this observation's, and is refused rather than replaced), its
+ * bytes the framed record, then the file and its directory synced. Anything short of that refuses, and the
+ * producer then reports no result.
+ */
+export const writeCommitLoreObservationRecord = (
+  workDir: string,
+  binding: CommitLoreBinding & { head: string },
+  observation: Extract<CommitLoreObservation, { outcome: "PASS" }>,
+): Decision<CommitLoreObservationRecord> => {
+  const path = commitloreObservationPath(workDir, binding.checkoutPath);
+  const record: CommitLoreObservationRecord = {
+    schema: COMMITLORE_OBSERVATION_RECORD_SCHEMA_ID,
+    ...binding,
+    argv: COMMITLORE_OBSERVATION_ARGV.map((argv) => [...argv]),
+    reportStatus: observation.reportStatus,
+    reportDigest: sha256(observation.report),
+    report: observation.report,
+  };
+  const directory = join(resolve(workDir), "commitlore-observation");
+  try {
+    ensurePrivateDirectory(resolve(workDir));
+    ensurePrivateDirectory(directory);
+    let descriptor: number;
+    try {
+      descriptor = openSync(path, "wx", 0o600);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      return unrecorded("COMMITLORE_OBSERVATION_CONFLICT", "a CommitLore observation record already exists for this attempt's checkout", { path });
+    }
+    try {
+      writeWholeSync(descriptor, frameRecord(record));
+      fsyncSync(descriptor);
+    } finally {
+      closeSync(descriptor);
+    }
+    const handle = openSync(directory, "r");
+    try {
+      fsyncSync(handle);
+    } finally {
+      closeSync(handle);
+    }
+  } catch (error) {
+    return unrecorded("COMMITLORE_OBSERVATION_UNRECORDED", "the CommitLore observation could not be recorded beside its attempt", {
+      path,
+      message: (error as Error).message,
+    });
+  }
+  return allow(ReasonCode.OK, record);
+};
+
+/**
+ * The record at `path`, or null when there is none. A symlink, a non-file, another account's file, one
+ * writable by others, bytes that are not the whole framed record, or a record of another shape refuse.
+ */
+const readCommitLoreObservationRecord = (path: string): Decision<CommitLoreObservationRecord | null> => {
+  const unreadable = (message: string, evidence: Record<string, unknown> = {}) =>
+    unrecorded<CommitLoreObservationRecord | null>("COMMITLORE_OBSERVATION_UNREADABLE", message, { path, ...evidence });
+  let stat: Stats;
+  try {
+    stat = lstatSync(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return allow(ReasonCode.OK, null);
+    return unreadable("the CommitLore observation record could not be inspected", { message: (error as Error).message });
+  }
+  if (
+    stat.isSymbolicLink() ||
+    !stat.isFile() ||
+    typeof process.getuid !== "function" ||
+    stat.uid !== process.getuid() ||
+    (stat.mode & 0o022) !== 0
+  ) {
+    return unreadable("the CommitLore observation record is not a private regular file of this account");
+  }
+  let content: unknown;
+  try {
+    content = unframeRecord(readFileSync(path));
+  } catch (error) {
+    return unreadable("the CommitLore observation record could not be read", { message: (error as Error).message });
+  }
+  const parsed = content === null ? null : observationRecordSchema.safeParse(content);
+  if (parsed === null || !parsed.success) return unreadable("the CommitLore observation record is not a whole record of its schema");
+  return allow(ReasonCode.OK, parsed.data);
+};
+
+/**
+ * Review S11-R1-03 (CEO 49883a25) — the binding a CommitLore verification row in a stored result must
+ * hold before anything is activated or completed on it: asked by the runner on activation after
+ * production, and by the completion chain a WRITTEN retry and every CONFIRM run on (`writtenChain`), with
+ * the same `expected` values — the application's run, operation and repository identity, its last
+ * attempt's checkout, and the head that chain reads back from the attempt ledger.
+ *
+ * Under a mode that requires CommitLore, and whenever the result carries a CommitLore row at all (the
+ * producer writes one only when it required and observed CommitLore), every such row must be a PASS for
+ * exactly that repository and head, and the attempt's record must exist, be this account's own whole
+ * record, name exactly the expected run, operation, checkout, identity and head, state the digest of the
+ * report it holds, and that report must still be judged a PASS. Anything missing or different refuses.
+ *
+ * The boundary: the record and the attempt ledger live outside the database, and that is the whole of
+ * their independence — nothing compared here inside the database is evidence of anything else in it. This
+ * refuses what a database writer alone can do: a PASS row put in a stored result after a refused
+ * observation, a result moved to another attempt or head, or a row whose record is missing or differs. It
+ * does not stand against a writer of this account's files as well: one who also writes the work directory
+ * can write a record, a ledger and a checkout marker that agree with forged rows, every bound value
+ * together, and this check then passes. Nothing here re-runs CommitLore; the report it holds is the
+ * producer's, judged again only as text.
+ */
+export const verifyCommitLoreBinding = (input: {
+  result: RepoFactoryResult;
+  workDir: string;
+  expected: CommitLoreBinding;
+}): Decision<void> => {
+  const { result, workDir, expected } = input;
+  const rows = result.bootstrapVerification.filter((row) => row.commandId === COMMITLORE_VERIFICATION_ID);
+  const path = commitloreObservationPath(workDir, expected.checkoutPath);
+  const unbound = (message: string, evidence: Record<string, unknown> = {}): Decision<void> =>
+    deny(ReasonCode.VERIFICATION_GAP, message, {
+      refusal: "COMMITLORE_OBSERVATION_UNBOUND",
+      commitloreMode: "required",
+      recordPath: path,
+      expected,
+      ...evidence,
+    });
+  if (rows.length === 0) return unbound("the approved manifest requires CommitLore, and the result carries no CommitLore verification");
+  const stray = rows.filter(
+    (row) => row.status !== "PASS" || row.repositoryIdentity !== expected.repositoryIdentity || row.exactHead !== expected.head,
+  );
+  if (expected.head === null || stray.length > 0) {
+    return unbound("a CommitLore verification row is not a PASS for this repository at the published head", { rows });
+  }
+  const read = readCommitLoreObservationRecord(path);
+  if (!read.allowed) return read as Decision<void>;
+  const record = read.value;
+  if (record === null) {
+    return unbound("no CommitLore observation was recorded for this attempt, so the CommitLore verification the result carries is not one it made");
+  }
+  const differing = (["runId", "bootstrapOperationId", "checkoutPath", "repositoryIdentity", "head"] as const).filter(
+    (field) => record[field] !== expected[field],
+  );
+  if (differing.length > 0) {
+    return unbound("the CommitLore observation record names another run, operation, attempt, repository or head", { differing });
+  }
+  if (sha256(record.report) !== record.reportDigest) {
+    return unbound("the CommitLore observation record's report is not the one its digest names");
+  }
+  const judged = judgeCommitLoreRuns({ exitCode: 0, stdout: "", stderr: "" }, { exitCode: 0, stdout: record.report, stderr: "" });
+  if (judged.outcome !== "PASS" || judged.reportStatus !== record.reportStatus) {
+    return unbound("the report the CommitLore observation record holds is not a passing one", { judged: judged.detail });
+  }
+  return allow(ReasonCode.OK, undefined);
 };

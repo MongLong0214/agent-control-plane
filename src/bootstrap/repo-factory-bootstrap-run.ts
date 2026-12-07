@@ -22,7 +22,7 @@ import type { BindingRegistry } from "../session/binding-registry.ts";
 import { type ACPBootstrapActivationResult, type BootstrapActivation } from "./activation.ts";
 import { type GroupMember, processGroupEmpty, processGroupMembership } from "./attempt-writer-group.ts";
 import { type BootstrapWriteRequest, runUnderWriteGuard } from "./bootstrap-write-guard.ts";
-import type { CommitLorePort } from "./commitlore-observation.ts";
+import { type CommitLorePort, probeCommitLore, verifyCommitLoreBinding } from "./commitlore-observation.ts";
 import {
   consumeWithheldExemption,
   readWithheldIntent,
@@ -168,8 +168,9 @@ export interface RepoFactoryBootstrapRunnerDeps {
   projects: Pick<ProjectRegistry, "get">;
   repositories: Pick<RepositoryRegistry, "byIdentity">;
   /**
-   * #1268 — what makes the bootstrap's commits. The production composition passes `createCommitLoreCliPort()`;
-   * tests pass a double. Absent, the producer refuses before any local or GitHub write.
+   * #246 B3 — what observes CommitLore for a manifest that requires it. The production composition passes
+   * `createCommitLoreCliPort()`; tests pass a double. Absent, a manifest that requires CommitLore is
+   * refused before anything is consumed or written, and one that prefers it or turns it off is unaffected.
    */
   commitlore?: CommitLorePort | null;
   /**
@@ -553,7 +554,7 @@ export class RepoFactoryBootstrapRunner {
     const outputs = planned.value;
     const operations = outputs.githubOperations;
     const executable = executablePlanOf(outputs, planArtifact.digest);
-    // #1268 — what makes the bootstrap's commits.
+    // #246 B3 — the approved manifest's CommitLore mode, as the PLAN carries it, and what observes it.
     const commitlore = { port: this.deps.commitlore ?? null };
 
     // Readiness is asked about the candidate the CEO confirms: a passing review of that candidate,
@@ -693,6 +694,16 @@ export class RepoFactoryBootstrapRunner {
     let pendingAtStart: ReadonlyMap<string, PendingWrite> = new Map();
     let exemptAtStart: ReadonlyMap<string, PendingWrite> = new Map();
     if (existing?.phase !== "WRITTEN") {
+      // #246 B3 — a manifest that requires CommitLore needs CommitLore observable on this host before the
+      // owner's approval is consumed or GitHub is read or written: no observer, or a probe that does not
+      // pass, refuses here, and a new run reserves nothing. The PLAN stays as approved; nothing lowers its
+      // mode. The observation the result reports is made again in the checkout, at the published head.
+      // #1268 — whatever mode the manifest names: the mode is not read.
+      const probed = await probeCommitLore(commitlore.port);
+      if (!probed.allowed) {
+        if (existing !== null) this.deps.applications.recordRefusal(runId, refusalRecord(probed, "precondition"));
+        return atStage(probed as Decision<ACPBootstrapActivationResult>, "precondition");
+      }
       if (existing !== null) {
         const ended = this.earlierAttemptsEnded(existing, workDir, executable.repositoryRole);
         if (!ended.allowed) {
@@ -924,6 +935,24 @@ export class RepoFactoryBootstrapRunner {
       }
       this.deps.applications.recordRefusal(runId, refusalRecord(produced, "production"));
       return atStage(produced as Decision<ACPBootstrapActivationResult>, "production");
+    }
+    // Review S11-R1-03 — activation asks the binding the completion chain asks on a WRITTEN retry and at
+    // every CONFIRM, of the result this attempt just produced, at the head it published.
+    const producedFacts = observedRepositoryFacts(produced.value, factsTargetOf(outputs));
+    const commitloreBound = verifyCommitLoreBinding({
+      result: produced.value,
+      workDir,
+      expected: {
+        runId,
+        bootstrapOperationId: executable.bootstrapOperationId,
+        checkoutPath: attemptCheckoutPath(workDir, executable.repositoryRole, attempt),
+        repositoryIdentity: outputs.target.repositoryIdentity,
+        head: producedFacts.allowed && producedFacts.value.length === 1 ? producedFacts.value[0]!.head : null,
+      },
+    });
+    if (!commitloreBound.allowed) {
+      this.deps.applications.recordRefusal(runId, refusalRecord(commitloreBound, "activation"));
+      return atStage(commitloreBound as Decision<ACPBootstrapActivationResult>, "activation");
     }
     return this.activate(input, produced.value);
   }
@@ -1225,6 +1254,21 @@ export class RepoFactoryBootstrapRunner {
         readback,
       });
     }
+    // Review S11-R1-03 — a CommitLore verification the stored result carries, bound to the record the
+    // producer made beside this attempt at the head the ledger reads back: a row a database writer put
+    // there after a refused observation, or one from another attempt or head, completes nothing.
+    const commitlore = verifyCommitLoreBinding({
+      result,
+      workDir,
+      expected: {
+        runId,
+        bootstrapOperationId: application.bootstrapOperationId,
+        checkoutPath,
+        repositoryIdentity: application.repositoryIdentity,
+        head: readback.head,
+      },
+    });
+    if (!commitlore.allowed) return atStage(commitlore as Decision<RepoFactoryResult>, "precondition");
     return allow(ReasonCode.OK, result);
   }
 

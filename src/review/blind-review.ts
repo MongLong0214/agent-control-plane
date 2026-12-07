@@ -100,7 +100,7 @@ import type { TaskContract } from "../run/run-engine.ts";
 import { bootstrapPlanTaskRecorded } from "../run/task-graph.ts";
 import {
   candidateEvidenceSection, type OutputPart, type OutputStreamDelivery, outputStreamParts, outputStreamsInParts, readExecutionEvidence, type ExecutionEvidence,
-  readTrackedTree, type TrackedTreeEvidence,
+  readTrackedTree, type ReceiptEvidence, type TrackedTreeEvidence,
 } from "./candidate-review-evidence.ts";
 import { redactCredentialValues } from "../core/credential-shapes.ts";
 import {
@@ -705,20 +705,30 @@ const REFUSAL_CLASS = /^[a-z0-9_-]{1,32}$/;
 /**
  * #1307 — the digests ACP computed for this candidate review's packet, read from its own typed fields
  * for this run and candidate, never from the prompt's text: the packet digest, the frozen snapshot's
- * diffDigests and the verification results' outputDigests. A reviewer that quotes one is not quoting a credential
+ * diffDigests, the verification results' outputDigests, and the diffDigest and resultDigest of each
+ * receipt linked to this candidate. A reviewer that quotes one is not quoting a credential
  * (`WriteSite.packetDigests`). The workflow digests a manifest approves are not among them: those are
  * bound only once ACP has read the workflow's bytes (db/registry-view.ts).
  */
 const reviewPacketDigests = (
+  db: Db,
   request: BlindReviewRequest,
   snapshotDigest: string,
   packetDigest: string,
+  receipts: readonly ReceiptEvidence[],
   reviewEvidenceDigests: readonly string[] = [],
 ): ReviewPacketDigests => {
+  const linked = receipts.filter((receipt) => receipt.linked);
+  const resultDigests = linked.length === 0 ? [] : db.all<{ result_digest: string | null }>(
+    `SELECT result_digest FROM task_executions WHERE run_id = ? AND execution_id IN (${linked.map(() => "?").join(", ")})`,
+    [request.runId, ...linked.map((receipt) => receipt.executionId)],
+  ).map((row) => row.result_digest);
   const digests = [
     packetDigest,
     ...request.snapshot.repositories.map((repo) => repo.diffDigest),
     ...request.verification.results.map((result) => result.outputDigest),
+    ...linked.map((receipt) => receipt.diffDigest),
+    ...resultDigests,
     ...reviewEvidenceDigests,
   ].filter(isDigest);
   return { runId: request.runId, candidateSnapshotDigest: snapshotDigest, digests: new Set(digests) };
@@ -906,7 +916,7 @@ export class BlindReviewGate {
   /**
    * #1421 — asks, for the stage and the attach, what the review would do with a private evidence section in this
    * run's prompt (`ReviewPromptProbe.check`). With the run's current candidate it runs the review's own sizing
-   * (`planCandidatePrompt`, then `chunkedReview`'s refusal rule) on that candidate's diffs, listings and
+   * (`planCandidatePrompt`, then `chunkedReview`'s refusal rule) on that candidate's diffs, receipts, listings and
    * verification, with the candidate as it would be frozen with a bundle attached, so the answer is the review's
    * answer for it now. A run with no candidate that can be read yet gets the fixed prompt around its pinned contract:
    * a lower bound, refused only where even that exceeds the bound, so it never refuses what a review would take.
@@ -994,8 +1004,8 @@ export class BlindReviewGate {
       const policies = await this.collectReviewPolicies(request.snapshot);
       if (!policies.allowed) return policies as Decision<ReviewPacket>;
       const reviewPolicies = policies.value;
-      // E2E-02 — the approved commands with the config files they read and the official output, read after the
-      // diffs proved the frozen objects are the candidate.
+      // E2E-02 — the approved commands with the config files they read, the official output and the
+      // execution -> commit receipts, read after the diffs proved the frozen objects are the candidate.
       const execution = await readExecutionEvidence(this.db, {
         runId: request.runId, snapshot: request.snapshot, snapshotDigest, contractDigest: request.contractDigest,
         verification: request.verification, checkoutOf: (identity) => this.repositories.byIdentity(identity)?.checkoutPath ?? null,
@@ -1040,8 +1050,8 @@ export class BlindReviewGate {
         planReview: false,
         attemptId: request.attemptId,
         progress: request.progress,
-        packetDigests: reviewPacketDigests(request, snapshotDigest,
-          reviewPacketDigest(request, change, reviewPolicies),
+        packetDigests: reviewPacketDigests(this.db, request, snapshotDigest,
+          reviewPacketDigest(request, change, reviewPolicies), execution.receipts,
           reviewEvidence === null ? [] : standardReviewEvidenceDigests(reviewEvidence)),
         ...(request.snapshot.reviewEvidence === undefined ? {} : { reviewEvidence: request.snapshot.reviewEvidence }),
       });
@@ -2407,7 +2417,7 @@ export class BlindReviewGate {
       "- Chunk coverage that is missing or unreadable, and required evidence that is missing, remain omitted items.",
       "- The original chunk review texts are not in this packet; the reduction is their attributed summary. Not receiving them",
       "  is outside your scope; do not list it as an omitted item.",
-      "- Verification output that the chunk reviewers saw in full and the reduction attributes is in scope by",
+      "- Verification output and receipts that the chunk reviewers saw in full and the reduction attributes are in scope by",
       "  attribution; do not list their abbreviation here as an omitted item. Skipped tests visible in verification output are",
       "  a finding to weigh, not an omitted item by themselves; when a skip leaves evidence the contract requires unavailable,",
       "  that evidence remains an omitted item.",
