@@ -10,7 +10,7 @@ import { afterAll, describe, expect, it, vi } from "vitest";
 import { ControlPlane, defaultConfig } from "../../src/app/control-plane.ts";
 import { systemClock } from "../../src/core/clock.ts";
 import { main } from "../../src/daemon/agentcpd.ts";
-import { ScriptedAdapter } from "../../src/runtime/scripted-adapter.ts";
+import { ScriptedAdapter } from "../helpers/scripted-adapter.ts";
 import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
 
 afterAll(cleanupTempDirs);

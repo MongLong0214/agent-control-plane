@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 
-import type { Clock } from "../core/clock.ts";
-import { reviewerTransportInput } from "./cli-adapters.ts";
+import type { Clock } from "../../src/core/clock.ts";
+import { reviewerTransportInput } from "../../src/runtime/cli-adapters.ts";
 import type {
   CapacityReading,
   InvocationRequest,
@@ -10,8 +10,8 @@ import type {
   SessionHandle,
   SessionSpec,
   TransmittedInput,
-} from "./provider.ts";
-import { extractJson } from "./provider.ts";
+} from "../../src/runtime/provider.ts";
+import { extractJson } from "../../src/runtime/provider.ts";
 
 export interface ScriptedResponse {
   /** Matches against the invocation prompt; first match wins and is consumed once. */
