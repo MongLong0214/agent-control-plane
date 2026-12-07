@@ -9,7 +9,6 @@ Use these sources together:
 - [Open P0 work](https://github.com/MongLong0214/agent-control-plane/issues?q=is%3Aissue%20state%3Aopen%20label%3AP0)
 - [Open live-evidence work](https://github.com/MongLong0214/agent-control-plane/issues?q=is%3Aissue%20state%3Aopen%20label%3Alive-evidence)
 - [Tracker index](https://github.com/MongLong0214/agent-control-plane/issues/306)
-- `node scripts/ssot-report.mjs`, which fails when a tracked review finding or declared work item has no current issue
 - [Deliberate trade-offs](design-decisions.md) — why parts of the system are the way they are, each with the condition that would reopen it
 
 The closeout review is vendored at
@@ -147,9 +146,7 @@ useful than guessing.
 ## What the automated checks mean
 
 The test suite does not prove live provider, GitHub, Buzz, Telegram,
-launchd, or operator behavior. `node scripts/ssot-report.mjs` checks tracker linkage and
-recorded disposition consistency; it cannot determine from arbitrary code text that a semantic
-defect has truly been fixed. Run it, then read the linked evidence before making a status claim.
+launchd, or operator behavior. Read the linked evidence before making a status claim.
 
 `pnpm terminology` checks the vocabulary contract in [docs/TERMINOLOGY.md](TERMINOLOGY.md), which
 is the SSOT for what the contested words mean — most importantly that `session` is a *replaceable

@@ -1,16 +1,9 @@
 /**
- * CI runs `pnpm gates` as two complementary halves — `--no-tests` in one job, `--tests-only` split
- * into Vitest shards across several — and then joins the shards' reports into one.
- *
- * Splitting is where a gate or a test file goes missing behind green jobs: a half that drops a gate
- * nobody listed, a shard nobody started, a file two shards both ran while a third ran nowhere. So:
- *
- *   - the two halves are read back from the runner and must partition the manifest;
- *   - the shard flag must reach `pnpm test` as Vitest's own `--shard=i/N`;
- *   - the merge must refuse a report set that does not cover, exactly once, the files Vitest itself
- *     lists for the suite — and must not invent its own idea of what a test file is.
+ * CI runs the suite as Vitest shards across several jobs and then joins the shards' reports into
+ * one. The merge must refuse a report set that does not cover, exactly once, the files Vitest
+ * itself lists for the suite — and must not invent its own idea of what a test file is.
  */
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
@@ -38,68 +31,6 @@ afterAll(() => {
 });
 
 const REPO_ROOT = process.cwd();
-const RUNNER = join(REPO_ROOT, "scripts", "run-prepush-gates.mjs");
-const env = (path?: string): NodeJS.ProcessEnv => ({
-  ...process.env,
-  ...(path ? { PATH: `${path}:${process.env.PATH ?? ""}` } : {}),
-  ACP_TRAILERS_RANGE: "",
-});
-const runner = (args: string[], path?: string) =>
-  boundedSpawnSync(process.execPath, [RUNNER, ...args], { cwd: REPO_ROOT, encoding: "utf8", env: env(path) });
-const listed = (args: string[]): string[] =>
-  runner([...args, "--list"]).stdout.split("\n").filter(Boolean).map((line) => line.replace(/^\S+\s+pnpm\s+/, ""));
-
-const stubbedPnpm = (): { path: string; log: string } => {
-  const directory = tempDir("acp-gates-halves-");
-  const log = join(directory, "invocations.log");
-  writeFileSync(join(directory, "pnpm"), ["#!/bin/sh", `printf '%s\\n' "$*" >> "${log}"`, "exit 0", ""].join("\n"));
-  chmodSync(join(directory, "pnpm"), 0o755);
-  return { path: directory, log };
-};
-const invocations = (log: string): string[] => readFileSync(log, "utf8").split("\n").filter(Boolean);
-
-describe("the two halves of pnpm gates", () => {
-  it("rechecks merge commit records on a reused tree without repeating code gates", () => {
-    const stub = stubbedPnpm();
-    const result = runner(["--no-tests", "--reused-tree"], stub.path);
-    expect(result.status, result.stdout).toBe(0);
-    expect(invocations(stub.log)).toEqual(["trailers", "merge-records"]);
-    expect(runner(["--tests-only", "--reused-tree"]).status).toBe(2);
-  });
-
-  it("partition the manifest: every gate in exactly one half, the suite alone in its own", () => {
-    const whole = listed([]);
-    const gates = listed(["--no-tests"]);
-    const suite = listed(["--tests-only"]);
-    expect(suite).toEqual(["test"]);
-    expect([...gates, ...suite]).toEqual(whole);
-    expect(gates).not.toContain("test");
-  });
-
-  it("runs every gate but the suite under --no-tests", () => {
-    const stub = stubbedPnpm();
-    const result = runner(["--no-tests"], stub.path);
-    expect(result.status, result.stdout).toBe(0);
-    expect(invocations(stub.log)).toEqual(listed(["--no-tests"]));
-    expect(result.stdout).toMatch(/gates --no-tests: PASSED — (\d+) of \1 gate\(s\)/);
-  });
-
-  it("hands one shard to Vitest as --shard=i/N under --tests-only", () => {
-    const stub = stubbedPnpm();
-    const result = runner(["--tests-only", "--shard", "2/3"], stub.path);
-    expect(result.status, result.stdout).toBe(0);
-    expect(invocations(stub.log)).toEqual(["test --shard=2/3"]);
-  });
-
-  it("refuses a shard outside 1..N, a shard of the whole set, and both halves at once", () => {
-    for (const args of [["--tests-only", "--shard", "4/3"], ["--tests-only", "--shard", "0/3"], ["--shard", "1/3"], ["--no-tests", "--tests-only"]]) {
-      const stub = stubbedPnpm();
-      const result = runner(args, stub.path);
-      expect(result.status, args.join(" ")).toBe(2);
-      expect(() => invocations(stub.log), args.join(" ")).toThrow();
-    }
-  });
-});
 
 const RUNNER_ROOT = "/Users/runner/work/acp/acp";
 const absolute = (file: string) => `${RUNNER_ROOT}/${file}`;

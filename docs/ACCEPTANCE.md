@@ -4,9 +4,7 @@
 > the pinned index, [issue #306](https://github.com/MongLong0214/agent-control-plane/issues/306).
 > This file
 > explains the state; the issues *are* the state. Nothing outstanding lives only here, in a
-> transcript or in a commit message. `node scripts/ssot-report.mjs` reconciles the tracker
-> against every review finding and every declared work item and fails if one is missing. It
-> currently reports 252 findings and 9 declared work items with **0 missing**.
+> transcript or in a commit message.
 >
 > | Query | Returns today | What it is |
 > |---|---|---|
@@ -210,8 +208,7 @@ dependency lookup and download, and the named toolchain caches under `HOME` are 
 install what it needs; under the default `network: "deny"` a command cannot download anything. A
 dependency-free command or `TRUSTED_CI` evidence needs no fetch. `network: "allowlist"`
 is deliberately rejected until a proxy/firewall backend can enforce destination policy; a manifest
-must not advertise an allowlist that seatbelt cannot apply. This repository uses a dependency-free
-command for local verification (`scripts/verify-reason-codes.mjs`) and CI for its typecheck.
+must not advertise an allowlist that seatbelt cannot apply.
 
 **P1-15's execution boundary is confinement, not argv inspection.** Verification commands are
 candidate-supplied code by design. Since 2026-10-31 there is no executable allowlist: `sh`, `env`,
@@ -365,10 +362,8 @@ approval. The `evidence/review*` directories above predate this and carry no man
 `test-integrity`, 16 `edge-case` and 6 `grok-audit` issues on top — 8 of those being reopened
 closures, and 112 issues open in total.
 
-Those five figures describe that moment and are not maintained here. The current position is
-whatever `node scripts/ssot-report.mjs` prints, which reconciles every finding against its issue
-and reports what is missing; a number typed into this document cannot do that and should not
-pretend to (#448).
+Those five figures describe that moment and are not maintained here; the tracker is the current
+position (#448).
 
 The eight reopened ones matter more than their count suggests. Each had been closed against a
 named regression test, which is this project's own bar — and the audit showed the test would pass
