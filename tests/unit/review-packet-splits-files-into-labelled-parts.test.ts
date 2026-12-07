@@ -228,7 +228,7 @@ describe("witness 4: coverage stays honest for range parts", () => {
       const result = await setup.invoke();
 
       expect(result.allowed).toBe(false);
-      expect(result.reasonCode).toBe(ReasonCode.REVIEW_REVISE);
+      expect(result.reasonCode).toBe(ReasonCode.REVIEW_EVIDENCE_INSUFFICIENT);
       const packet = setup.harness.cp.review.latestPacket(setup.run.runId, candidateSnapshotDigest(setup.snapshot));
       expect(packet?.verdict).toBe("REVISE");
       expect(packet?.omittedItems).toContain(setup.key("data/episodes.py"));
@@ -251,7 +251,7 @@ describe("witness 4: coverage stays honest for range parts", () => {
       const result = await setup.invoke();
 
       expect(result.allowed).toBe(false);
-      expect(result.reasonCode).toBe(ReasonCode.REVIEW_REVISE);
+      expect(result.reasonCode).toBe(ReasonCode.REVIEW_EVIDENCE_INSUFFICIENT);
       const packet = setup.harness.cp.review.latestPacket(setup.run.runId, candidateSnapshotDigest(setup.snapshot));
       expect(packet?.verdict).toBe("REVISE");
       expect(packet?.omittedItems).toContain(omission);

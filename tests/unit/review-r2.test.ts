@@ -841,7 +841,7 @@ describe("round-2 blind-review regressions", () => {
     expect(ok.value).toMatchObject({ verdict: "PASS", omittedItems: [] });
   });
 
-  it("a final PASS with a non-empty omittedItems is REVISE even with full chunk coverage", async () => {
+  it("a final PASS with a non-empty omittedItems is no PASS even with full chunk coverage: an evidence gap", async () => {
     const setup = await prepareLargeReviewedInputs();
     setup.harness.scripted.script(
       { match: /Review chunk/, text: reviewerPass([`${setup.identity}:src/app.js`]), once: false },
@@ -849,7 +849,7 @@ describe("round-2 blind-review regressions", () => {
     );
     const result = await invokePreparedReview(setup);
     expect(result.allowed).toBe(false);
-    expect(result.reasonCode).toBe(ReasonCode.REVIEW_REVISE);
+    expect(result.reasonCode).toBe(ReasonCode.REVIEW_EVIDENCE_INSUFFICIENT);
   });
 
   it("a final PASS with empty omittedItems and full chunk coverage is PASS", async () => {
@@ -863,7 +863,7 @@ describe("round-2 blind-review regressions", () => {
     expect(result.value).toMatchObject({ verdict: "PASS", omittedItems: [] });
   });
 
-  it.each(["chunk coverage missing", "required verification stdout missing"])("final reviewer omission (%s) still yields REVISE", async (item) => {
+  it.each(["chunk coverage missing", "required verification stdout missing"])("final reviewer omission (%s) still withholds PASS as an evidence gap", async (item) => {
     const setup = await prepareLargeReviewedInputs();
     setup.harness.scripted.script(
       { match: /Review chunk/, text: reviewerPass([`${setup.identity}:src/app.js`]), once: false },
@@ -871,7 +871,7 @@ describe("round-2 blind-review regressions", () => {
     );
     const result = await invokePreparedReview(setup);
     expect(result.allowed).toBe(false);
-    expect(result.reasonCode).toBe(ReasonCode.REVIEW_REVISE);
+    expect(result.reasonCode).toBe(ReasonCode.REVIEW_EVIDENCE_INSUFFICIENT);
   });
 
   it("#1259 keeps a chunked review whose reviewer also claims a file outside its chunk, recording that claim uncredited", async () => {
@@ -909,7 +909,7 @@ describe("round-2 blind-review regressions", () => {
     const result = await invokePreparedReview(setup);
 
     expect(result.allowed).toBe(false);
-    expect(result.reasonCode).toBe(ReasonCode.REVIEW_REVISE);
+    expect(result.reasonCode).toBe(ReasonCode.REVIEW_EVIDENCE_INSUFFICIENT);
     const stored = setup.harness.cp.review.latestPacket(setup.run.runId, candidateSnapshotDigest(setup.snapshot));
     expect(stored?.verdict).toBe("REVISE");
     expect(stored?.omittedItems).toContain(assigned);
@@ -1037,7 +1037,7 @@ describe("round-2 blind-review regressions", () => {
     expect(chunks[1]).not.toMatch(/^GIT binary patch$/m);
     expect(chunks[1]).toContain("+// inert comment line 1 ");
     expect(chunks[1]).toContain("+// inert comment line 900 ");
-    expect(result.allowed ? "PASS" : result.reasonCode).toBe(textChunkClaims ? "PASS" : ReasonCode.REVIEW_REVISE);
+    expect(result.allowed ? "PASS" : result.reasonCode).toBe(textChunkClaims ? "PASS" : ReasonCode.REVIEW_EVIDENCE_INSUFFICIENT);
     const packet = setup.harness.cp.review.latestPacket(setup.run.runId, candidateSnapshotDigest(frozen.value));
     expect(packet).toMatchObject({ verdict, omittedItems: textChunkClaims ? [] : [key("src/zflip.js")] });
   }, 120_000);
@@ -1118,7 +1118,7 @@ describe("round-2 blind-review regressions", () => {
     );
 
     expect(result.allowed).toBe(false);
-    expect(result.reasonCode).toBe(ReasonCode.REVIEW_REVISE);
+    expect(result.reasonCode).toBe(ReasonCode.REVIEW_EVIDENCE_INSUFFICIENT);
     expect(packet).toMatchObject({ verdict: "REVISE" });
     expect(packet?.omittedItems).toContain(covered);
   });
@@ -1871,10 +1871,10 @@ describe("round-2 blind-review regressions", () => {
     });
     const result = await directReview(setup, response);
     expect(result.allowed).toBe(false);
-    expect(result.reasonCode).toBe(ReasonCode.REVIEW_REVISE);
+    expect(result.reasonCode).toBe(ReasonCode.REVIEW_EVIDENCE_INSUFFICIENT);
     const packet = setup.harness.cp.review.latestPacket(setup.run.runId, candidateSnapshotDigest(setup.snapshot));
     expect(packet?.verdict).toBe("REVISE");
-    expect(setup.harness.cp.audit.byKind("BLIND_REVIEW_COMPLETED")[0]?.reasonCode).toBe(ReasonCode.REVIEW_REVISE);
+    expect(setup.harness.cp.audit.byKind("BLIND_REVIEW_COMPLETED")[0]?.reasonCode).toBe(ReasonCode.REVIEW_EVIDENCE_INSUFFICIENT);
   });
 
   it("#220 refuses a diff whose digest no longer matches the frozen candidate", async () => {
