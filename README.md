@@ -194,7 +194,7 @@ For health, run `agentctl doctor`, or read the latest report the daemon wrote to
 ## Security model
 
 - **Credentials.** The GitHub authority credential is held in a local secret store outside every project repository and is read only by the daemon. It is never placed in the environment of a CTO, worker, reviewer or verification subprocess. The MCP and operator tokens are distinct and not stored in the plist.
-- **Verification commands.** Only the pinned manifest's declared commands run, against a disposable worktree, in their own process group, with a constructed environment and time, memory and output limits.
+- **Verification commands.** Only the pinned manifest's declared commands run, against a disposable worktree, in their own process group, with a constructed environment and time, memory and output limits. A command whose contract says `network: "deny"` (the default) runs under a seatbelt profile that denies the network, and is refused if that profile cannot be applied.
 - **Blind reviewers.** Review is packet-only, with network egress limited to the selected provider through a loopback proxy. A failed isolation probe is `ISOLATION_LOST` ([reviewer egress](docs/reviewer-egress.md)).
 - **Merge gate.** A gate is trusted by creator identity, payload digest and exact head, not by its name ([ADR-0005](docs/adr/ADR-0005-trusted-github-credential-and-gate-provenance.md)).
 - **Local surfaces and ingress.** Sockets sit in an owner-only directory. Owner and actor messages are admitted by `IngressGuard` against declared identities, with replay protection ([ADR-0009](docs/adr/ADR-0009-owner-ingress-is-the-front-door.md)).

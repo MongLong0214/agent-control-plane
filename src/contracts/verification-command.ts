@@ -16,9 +16,10 @@ const verificationCommandShape = z
     cwd: z.string().default("."),
     timeoutSeconds: z.number().int().positive().max(24 * 3600).default(1200),
     envAllowlist: z.array(z.string()).default([]),
-    // Declared intent only: a verification command runs with the host's network either way. The
-    // field and its default stay so every existing manifest keeps its digest. `allowlist` is retained
-    // in the wire union solely to return an explicit migration error for old manifests.
+    // `deny`, the default, runs under a seatbelt profile that denies the network (unix sockets in the
+    // run's own worktree and scratch excepted) and is refused when that cannot be applied; `allow` runs
+    // with the host's network (verify/run-command.ts). `allowlist` is retained in the wire union solely
+    // to return an explicit migration error for old manifests.
     network: z.enum(["deny", "allowlist", "allow"]).default("deny"),
     networkAllowlist: z.array(z.string()).default([]),
     // §17.7's authoritative input count has no optional-evidence counterpart at the
