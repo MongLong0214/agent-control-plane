@@ -104,7 +104,9 @@ import {
   readTrackedTree, type ReceiptEvidence, type TrackedTreeEvidence,
 } from "./candidate-review-evidence.ts";
 import { redactCredentialValues } from "../core/credential-shapes.ts";
-import { contractChangeReadbackFor, type ContractChangeReadback } from "./contract-change-review-context.ts";
+import {
+  contractChangeReadbackFor, type ContractChangeReadback, type ProjectManifestRead, readProjectManifestAtBoundCommits,
+} from "./contract-change-review-context.ts";
 
 /**
  * How a path without a textual diff reached the reviewer: git's binary patch, immutable and
@@ -565,6 +567,8 @@ interface TrustedContractChange {
   plan: Record<string, unknown>;
   /** #1255 — ACP's readback captured at the candidate's latest freeze, or why there is none (G-6). */
   readback: ContractChangeReadback;
+  /** run_8955fd4a — a first activation's project.json as ACP read it at the bound commits, for its packet. */
+  manifestReads?: ProjectManifestRead[];
 }
 
 /** A CONTRACT_CHANGE request once its run, candidate, contract and change have been reloaded. */
@@ -1154,6 +1158,13 @@ export class BlindReviewGate {
     const trusted = this.trustedContractChangeInputs(request, snapshotDigest);
     if (!trusted.allowed) return trusted as Decision<ReviewPacket>;
     const inputs = trusted.value;
+    if (inputs.change.workflowRevisions !== undefined) {
+      inputs.change.manifestReads = await readProjectManifestAtBoundCommits(this.repositories, {
+        projectId: inputs.change.projectId, workflowRevisions: inputs.change.workflowRevisions, submittedDigest: inputs.change.binding.manifestDigest,
+      });
+    }
+    // The manifest digests ACP computed for this packet: a reviewer that quotes one is not quoting a credential.
+    const computedManifestDigests = (inputs.change.manifestReads ?? []).flatMap((read) => (read.status === "READ" ? [read.computedDigest] : []));
     const expected = [inputs.change.target];
     if (request.progress?.("FINAL_REVIEW_STARTED") === false) return attemptLeaseLost(request.runId, request.attemptId);
     const subject = { ...inputs, ...(request.signal === undefined ? {} : { signal: request.signal }) };
@@ -1191,10 +1202,17 @@ export class BlindReviewGate {
         progress: request.progress,
         // As for a candidate review: the evidence digests the reviewer was shown are not credentials, and the
         // packet names the evidence it was frozen with. A review without evidence is stored exactly as before.
-        ...(inputs.reviewEvidence === null || request.snapshot.reviewEvidence === undefined ? {} : {
-          packetDigests: { runId: inputs.runId, candidateSnapshotDigest: snapshotDigest, digests: new Set(standardReviewEvidenceDigests(inputs.reviewEvidence)) },
-          reviewEvidence: request.snapshot.reviewEvidence,
-        }),
+        ...(inputs.reviewEvidence === null || request.snapshot.reviewEvidence === undefined
+          ? computedManifestDigests.length === 0 ? {} : {
+            packetDigests: { runId: inputs.runId, candidateSnapshotDigest: snapshotDigest, digests: new Set(computedManifestDigests) },
+          }
+          : {
+            packetDigests: {
+              runId: inputs.runId, candidateSnapshotDigest: snapshotDigest,
+              digests: new Set([...standardReviewEvidenceDigests(inputs.reviewEvidence), ...computedManifestDigests]),
+            },
+            reviewEvidence: request.snapshot.reviewEvidence,
+          }),
       });
     } finally {
       this.release(reviewers);
@@ -3411,6 +3429,19 @@ const contractChangeSection = (change: TrustedContractChange): string[] => [
         "",
       ]
     : []),
+  ...(change.manifestReads === undefined
+    ? []
+    : [
+        "### Manifest file at the bound commits, as ACP read it",
+        "ACP read .agent-control-plane/project.json from the registered primary checkout at each commit the workflow",
+        "revisions above are bound to, by the same exact local read, and digested it as plan_submit digests the carried",
+        "manifest. blobSha is the file's blob in that commit's tree, computedDigest its manifest digest, and match whether",
+        "that is the PLAN's projectManifestDigest (submittedDigest). The CTO wrote none of it.",
+        "```json",
+        JSON.stringify(change.manifestReads, null, 2),
+        "```",
+        "",
+      ]),
   ...contractChangeRevertSection(change),
   ...contractChangePlanSection(change),
   ...contractChangeReadbackSection(change),

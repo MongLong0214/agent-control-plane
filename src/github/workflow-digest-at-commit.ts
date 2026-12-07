@@ -307,7 +307,7 @@ export type LocalWorkflowRead =
   | { status: "ABSENT" }
   | { status: "REFUSED"; reasonCode: string; refusal: string | null };
 
-const refusalOf = (decision: Decision<unknown>): LocalWorkflowRead => {
+const refusalOf = (decision: Decision<unknown>): Extract<LocalWorkflowRead, { status: "REFUSED" }> => {
   const refusal = decision.allowed ? undefined : decision.evidence?.["refusal"];
   return { status: "REFUSED", reasonCode: decision.reasonCode, refusal: typeof refusal === "string" ? refusal : null };
 };
@@ -321,12 +321,22 @@ export const workflowDigestAtCommitLocal = async (
   repositories: ExactCommitReaderPorts["repositories"],
   request: Omit<ExactCommitReadRequest, "defaultBranch">,
 ): Promise<LocalWorkflowRead> => {
+  const file = await fileAtCommitLocal(repositories, request);
+  if (file.status !== "READ") return file;
+  return { status: "READ", observedDigest: sha256(file.content), blobSha: file.blobSha, readVia: "LOCAL" };
+};
+
+/** The same exact local read, with the file's bytes: for a reader that digests them another way. */
+export const fileAtCommitLocal = async (
+  repositories: ExactCommitReaderPorts["repositories"],
+  request: Omit<ExactCommitReadRequest, "defaultBranch">,
+): Promise<{ status: "READ"; content: string; blobSha: string } | Exclude<LocalWorkflowRead, { status: "READ" }>> => {
   const target = exactReadTarget(repositories, request);
   if (!target.allowed) return refusalOf(target);
   const local = await readLocal(target.value.checkoutPath, request);
   if (local.kind === "ABSENT") return { status: "ABSENT" };
   if (local.kind === "REFUSED") return refusalOf(local.decision);
-  return { status: "READ", observedDigest: sha256(local.content), blobSha: local.blobSha, readVia: "LOCAL" };
+  return { status: "READ", content: local.content, blobSha: local.blobSha };
 };
 
 export const workflowDigestAtCommit = async (
