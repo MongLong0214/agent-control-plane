@@ -53,6 +53,7 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
       - run: pnpm ci:commitlore
+      - run: pnpm notes:fetch
       - run: pnpm build
       - run: node_modules/.bin/vitest list --filesOnly --json=evidence/local/ci-vitest-files.json
       - run: pnpm test --shard=${{ matrix.shard }}/${{ strategy.job-total }}
