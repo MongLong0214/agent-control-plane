@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:net";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
@@ -40,6 +40,10 @@ const probeWorktree = (): string => {
       "s.on('error', (e) => { console.error(e.code); process.exit(3); });\n",
   );
   writeFileSync(join(worktree, "marker.js"), "require('node:fs').writeFileSync('started', 'yes');\n");
+  writeFileSync(
+    join(worktree, "write.js"),
+    "try { require('node:fs').writeFileSync(process.argv[2], 'written'); } catch (e) { console.error(e.code); process.exit(3); }\n",
+  );
   return worktree;
 };
 
@@ -49,7 +53,7 @@ const listen = (): Promise<{ server: Server; port: string }> =>
     server.listen(0, "127.0.0.1", () => resolveListen({ server, port: String((server.address() as { port: number }).port) }));
   });
 
-describe("a verification command whose contract says network: deny", () => {
+describe("a verification command under the verification sandbox", () => {
   it("cannot open a loopback TCP connection, while the same command under allow can, and its own unix socket still works", async (ctx) => {
     requireSeatbelt(ctx);
     const worktree = probeWorktree();
@@ -111,7 +115,37 @@ describe("a verification command whose contract says network: deny", () => {
     }
   });
 
-  it("is refused before it starts when the network denial cannot be applied", async () => {
+  /**
+   * Writes reach the run's worktree, scratch and the system temporary roots, not a directory standing in
+   * for the daemon's state root. The stand-in lives under /private/var/tmp because the test HOME is under
+   * /private/tmp, which the profile leaves writable.
+   */
+  it("cannot write outside its worktree, scratch and temporary roots, under deny or allow", async (ctx) => {
+    requireSeatbelt(ctx);
+    const worktree = probeWorktree();
+    const stateRoot = mkdtempSync(join(realpathSync("/var/tmp"), "acp-state-standin-"));
+    try {
+      for (const network of ["deny", "allow"] as const) {
+        const run = (id: string, target: string) =>
+          runVerificationCommand({
+            command: parseVerificationCommand({ id, argv: ["node", "write.js", target], network }),
+            worktreePath: worktree,
+          });
+        const outside = await run(`${network}-state`, join(stateRoot, "state.sqlite"));
+        expect(outside.status).toBe("FAIL");
+        expect(outside.stderr).toContain("EPERM");
+        expect(existsSync(join(stateRoot, "state.sqlite"))).toBe(false);
+
+        const inside = await run(`${network}-worktree`, join(worktree, `${network}.txt`));
+        expect(inside.status, inside.stderr).toBe("PASS");
+        expect(readFileSync(join(worktree, `${network}.txt`), "utf8")).toBe("written");
+      }
+    } finally {
+      rmSync(stateRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("is refused before it starts when the sandbox cannot be applied", async () => {
     const worktree = probeWorktree();
     const refusing = join(tempDir("acp-network-deny-refusing-"), "sandbox-exec");
     writeFileSync(refusing, "#!/bin/sh\necho 'sandbox-exec: sandbox_apply: Operation not permitted' >&2\nexit 71\n");
@@ -122,7 +156,7 @@ describe("a verification command whose contract says network: deny", () => {
       const outcome = await runVerificationCommand({ command, worktreePath: worktree }, { sandboxExec });
       expect(outcome.status).toBe("ERROR");
       expect(outcome.reasonCode).toBe(ReasonCode.SANDBOX_NETWORK_DENIED);
-      expect(outcome.stderr).toMatch(/network=deny cannot be enforced, so the command was not started/u);
+      expect(outcome.stderr).toMatch(/the verification sandbox cannot be applied, so the command was not started/u);
       expect(existsSync(join(worktree, "started")), "the command ran although its denial was not in force").toBe(false);
     }
   });

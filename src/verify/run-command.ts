@@ -63,24 +63,34 @@ export const SANDBOX_EXEC = "/usr/bin/sandbox-exec";
 const quote = (value: string): string => `"${value.replace(/(["\\])/g, "\\$1")}"`;
 
 /**
- * The seatbelt profile a `network: "deny"` command runs under: everything allowed except the network.
- * A unix socket inside the run's own worktree or scratch can still be bound and connected, so a tool's
- * local IPC (tsx's socket, a test server on a socket path) keeps working. Both paths are resolved,
- * because seatbelt matches resolved paths.
+ * The seatbelt profile every verification command runs under. Writes reach only the run's own
+ * worktree and scratch, the system temporary roots and `/dev`, so a test that defaults to a path
+ * under HOME (the daemon's state root among them) cannot write live state. A `network: "deny"`
+ * command also has the network denied, except a unix socket inside its worktree or scratch, so a
+ * tool's local IPC (tsx's socket, a test server on a socket path) keeps working. The worktree and
+ * scratch are resolved, because seatbelt matches resolved paths.
  */
-export const networkDenyProfile = (worktree: string, scratch: string): string =>
+export const verificationProfile = (worktree: string, scratch: string, denyNetwork: boolean): string =>
   [
     "(version 1)",
     "(allow default)",
-    "(deny network*)",
-    ...[worktree, scratch].flatMap((root) => [
-      `(allow network-bind (local unix-socket (subpath ${quote(root)})))`,
-      `(allow network-outbound (remote unix-socket (subpath ${quote(root)})))`,
-    ]),
+    "(deny file-write*)",
+    ...[worktree, scratch, "/private/tmp", "/private/var/folders", "/dev"].map(
+      (root) => `(allow file-write* (subpath ${quote(root)}))`,
+    ),
+    ...(denyNetwork
+      ? [
+        "(deny network*)",
+        ...[worktree, scratch].flatMap((root) => [
+          `(allow network-bind (local unix-socket (subpath ${quote(root)})))`,
+          `(allow network-outbound (remote unix-socket (subpath ${quote(root)})))`,
+        ]),
+      ]
+      : []),
   ].join("\n");
 
 /** Null when `profile` applies here; otherwise why it cannot (absent, or refused, as inside another sandbox). */
-const networkDenyUnavailable = async (sandboxExec: string, profile: string): Promise<string | null> => {
+const sandboxUnavailable = async (sandboxExec: string, profile: string): Promise<string | null> => {
   if (process.platform !== "darwin") return `platform ${process.platform} has no sandbox-exec`;
   if (!executableFileAt(sandboxExec)) return `${sandboxExec} is not available`;
   try {
@@ -200,10 +210,10 @@ const refused = (startedMs: number, startedAt: string, reasonCode: ReasonCode, r
  * Runs one declared verification command in its disposable worktree, in its own process group, with
  * a constructed environment, its timeout (SIGTERM, then SIGKILL after 5s), its output cap and its
  * memory cap (polled RSS of the group). Anything still in the group once the command exits is killed,
- * and the command does not pass: its exit status cannot speak for a process still running. A command
- * whose contract says `network: "deny"` runs under `networkDenyProfile`, or is refused with
- * SANDBOX_NETWORK_DENIED when that profile cannot be applied here. `options.sandboxExec` exists so a
- * test can name a sandbox-exec that is absent or refuses.
+ * and the command does not pass: its exit status cannot speak for a process still running. Every
+ * command runs under `verificationProfile`, or is refused with SANDBOX_NETWORK_DENIED when that
+ * profile cannot be applied here. `options.sandboxExec` exists so a test can name a sandbox-exec that
+ * is absent or refuses.
  */
 export const runVerificationCommand = async (
   request: VerificationRunRequest,
@@ -223,22 +233,17 @@ export const runVerificationCommand = async (
   }
 
   const scratch = acpScratchDir("acp-verify-");
-  // `deny` is enforced, never assumed: the profile is applied to a probe first, and a command whose
-  // denial cannot be put in force is refused before it starts.
-  const denyNetwork = command.network === "deny";
+  // The profile is enforced, never assumed: it is applied to a probe first, and a command it cannot
+  // be put in force for is refused before it starts.
   const sandboxExec = options.sandboxExec ?? SANDBOX_EXEC;
-  let launch: { file: string; args: string[] } = { file: executable, args: command.argv.slice(1) };
-  if (denyNetwork) {
-    const profile = networkDenyProfile(realpathSync(worktreePath), realpathSync(scratch));
-    const unavailable = await networkDenyUnavailable(sandboxExec, profile);
-    if (unavailable !== null) {
-      rmSync(scratch, { recursive: true, force: true });
-      return refused(startedMs, startedAt, ReasonCode.SANDBOX_NETWORK_DENIED,
-        `network=deny cannot be enforced, so the command was not started: ${unavailable}`);
-    }
-    launch = { file: sandboxExec, args: ["-p", profile, executable, ...command.argv.slice(1)] };
+  const profile = verificationProfile(realpathSync(worktreePath), realpathSync(scratch), command.network === "deny");
+  const unavailable = await sandboxUnavailable(sandboxExec, profile);
+  if (unavailable !== null) {
+    rmSync(scratch, { recursive: true, force: true });
+    return refused(startedMs, startedAt, ReasonCode.SANDBOX_NETWORK_DENIED,
+      `the verification sandbox cannot be applied, so the command was not started: ${unavailable}`);
   }
-  const child = spawn(launch.file, launch.args, {
+  const child = spawn(sandboxExec, ["-p", profile, executable, ...command.argv.slice(1)], {
     cwd,
     env: buildVerificationEnvironment(command, scratch, request.env, worktreePath),
     detached: true, // its own process group, so the timeout and the caps reach the whole tree
@@ -353,9 +358,9 @@ export const runVerificationCommand = async (
   const stdout = stdoutChunks.join("");
   const stderr = stderrChunks.join("") + spawnError;
   // sandbox-exec refusing its profile at launch (65: does not compile, 71: not applied) starts nothing.
-  if (denyNetwork && (exit.code === 65 || exit.code === 71) && stderr.startsWith("sandbox-exec:")) {
+  if ((exit.code === 65 || exit.code === 71) && stderr.startsWith("sandbox-exec:")) {
     return refused(startedMs, startedAt, ReasonCode.SANDBOX_NETWORK_DENIED,
-      `network=deny cannot be enforced, so the command was not started: ${stderr.trim().slice(0, 500)}`);
+      `the verification sandbox cannot be applied, so the command was not started: ${stderr.trim().slice(0, 500)}`);
   }
   const status: VerificationRunOutcome["status"] = memoryLimitExceeded
     ? "ERROR"
