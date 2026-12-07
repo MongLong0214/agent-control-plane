@@ -1207,6 +1207,11 @@ export const ReasonCode = {
    * label other than exactly "service". v47 refuses to install its guard over it; nothing is changed.
    */
   OWNER_DECISION_LABEL_PREDATES_GUARD: "OWNER_DECISION_LABEL_PREDATES_GUARD",
+  /**
+   * #1551. The database is older than the oldest schema version this build opens (v61). Nothing is
+   * changed; there is no upgrade path from it, and the way back is a v61 backup.
+   */
+  SCHEMA_VERSION_UNSUPPORTED: "SCHEMA_VERSION_UNSUPPORTED",
   FINALIZATION_ATTEMPT_STALE: "FINALIZATION_ATTEMPT_STALE",
   FINALIZATION_COMPENSATION_REQUIRED: "FINALIZATION_COMPENSATION_REQUIRED",
   /**

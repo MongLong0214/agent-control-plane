@@ -225,7 +225,6 @@ pnpm gates           # typecheck, lint, build, test — CI가 실행하는 것
 | `pnpm test` | 전체 vitest 실행 (`test:unit`, `test:scenarios`는 일부만 실행) |
 | `pnpm typecheck` | `tsc --noEmit` |
 | `pnpm lint` | `eslint .` |
-| `pnpm migrations:check` | 한 번 작성된 데이터베이스 마이그레이션은 바뀌면 안 됨 |
 
 CI는 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)입니다. 한 job이 typecheck, lint, build를 실행하고, 네 샤드가 테스트를 실행하며, 마지막 `verify` job이 이 모두의 성공을 요구합니다.
 

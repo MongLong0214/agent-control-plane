@@ -223,7 +223,6 @@ Individual checks:
 | `pnpm test` | Full vitest run (`test:unit` and `test:scenarios` run the parts) |
 | `pnpm typecheck` | `tsc --noEmit` |
 | `pnpm lint` | `eslint .` |
-| `pnpm migrations:check` | A written database migration must not change |
 
 CI is [`.github/workflows/ci.yml`](.github/workflows/ci.yml): one job runs typecheck, lint and build, four shards run the suite, and a final `verify` job requires all of them.
 
