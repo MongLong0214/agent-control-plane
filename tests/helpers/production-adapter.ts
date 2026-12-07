@@ -11,7 +11,7 @@ import type {
 } from "../../src/runtime/provider.ts";
 import { CODEX_REVIEWER_INPUT_MAX_BYTES } from "../../src/runtime/cli-adapters.ts";
 import { REVIEWER_PROVIDER_ENDPOINTS } from "../../src/runtime/provider.ts";
-import { ScriptedAdapter } from "../../src/runtime/scripted-adapter.ts";
+import { ScriptedAdapter } from "./scripted-adapter.ts";
 
 /**
  * A scripted adapter the *test suite* routes production work to.

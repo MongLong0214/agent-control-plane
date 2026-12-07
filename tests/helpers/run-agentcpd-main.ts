@@ -5,7 +5,7 @@ import { digestOf } from "../../src/core/digest.ts";
 import { isAcpError } from "../../src/core/errors.ts";
 import { systemClock } from "../../src/core/clock.ts";
 import { ExecutionMode, Role, RunKind, RunState, SessionLifecycle, roleKeyFor } from "../../src/domain/types.ts";
-import { ScriptedAdapter } from "../../src/runtime/scripted-adapter.ts";
+import { ScriptedAdapter } from "./scripted-adapter.ts";
 import { HeadlessRuntimeDouble } from "./headless-runtime.ts";
 import type { TelegramBotTransport } from "../../src/ingress/telegram-polling.ts";
 import type { TelegramUpdate } from "../../src/ingress/telegram.ts";
