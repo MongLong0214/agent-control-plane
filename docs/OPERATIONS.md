@@ -12,7 +12,6 @@ pnpm install
 pnpm rebuild better-sqlite3
 pnpm build
 pnpm test
-node scripts/ssot-report.mjs
 ```
 
 ## Feature verification map

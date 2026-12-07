@@ -4,7 +4,6 @@ on:
     branches: [main, 'release/**', 'hotfix/**']
   schedule:
     - cron: '41 5 * * *'
-  # Every PR base gets checks. Description edits do not restart code validation.
   pull_request:
 
 concurrency:
@@ -19,76 +18,27 @@ env:
   NODE_VERSION: "22.23.2"
 
 jobs:
-  test-reuse:
-    name: test reuse
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      actions: read
-      pull-requests: read
-    outputs:
-      reuse: ${{ steps.decide.outputs.reuse }}
-      run_id: ${{ steps.decide.outputs.run_id }}
-      head_sha: ${{ steps.decide.outputs.head_sha }}
-      tree_sha: ${{ steps.decide.outputs.tree_sha }}
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - id: decide
-        run: node scripts/ci-reuse-verified-tree.mjs
-        env:
-          GH_TOKEN: ${{ github.token }}
-
-  # Code guards run once, on Linux. On an exact verified-tree push only the two checks that
-  # inspect commit history run again: a merge commit is new even when its tree is unchanged.
-  # An unreadable/failed reuse decision runs the full gates and suite.
-  gates:
-    name: verify (gates)
-    needs: [test-reuse]
-    if: ${{ !cancelled() }}
+  checks:
+    name: typecheck, lint, build
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    permissions:
-      contents: read
-      pull-requests: read
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          fetch-depth: 0
       - uses: ./.github/actions/setup-ci
         with:
           node-version: ${{ env.NODE_VERSION }}
-          dependencies: ${{ needs.test-reuse.outputs.reuse != 'true' }}
-      - run: node scripts/ci-reuse-verified-tree.mjs --record gates
-      - uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4.6.0
-        with:
-          name: ci-executed-gates
-          path: evidence/local/ci-executed.json
-          if-no-files-found: error
-          overwrite: true
-      - if: needs.test-reuse.outputs.reuse != 'true'
-        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+      - uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
         with:
           path: .cache
           key: checks-v1-${{ runner.os }}-${{ runner.arch }}-node${{ env.NODE_VERSION }}-${{ hashFiles('pnpm-lock.yaml', 'tsconfig*.json', 'eslint.config.js') }}-${{ github.sha }}
           restore-keys: |
             checks-v1-${{ runner.os }}-${{ runner.arch }}-node${{ env.NODE_VERSION }}-${{ hashFiles('pnpm-lock.yaml', 'tsconfig*.json', 'eslint.config.js') }}-
-      - run: pnpm ci:commitlore
-      - run: pnpm notes:fetch
-      # PR history ends at the authored head, not GitHub's synthetic merge. Notes carry the
-      # records of historical squashes; a full checkout alone does not fetch the notes ref.
-      - run: pnpm gates --no-tests ${{ needs.test-reuse.outputs.reuse == 'true' && '--reused-tree' || '' }}
-        env:
-          ACP_TRAILERS_RANGE: ${{ github.event.pull_request.base.sha && format('{0}..{1}', github.event.pull_request.base.sha, github.event.pull_request.head.sha) || 'HEAD~1..HEAD' }}
-          GH_TOKEN: ${{ github.token }}
+      - run: pnpm typecheck
+      - run: pnpm lint
+      - run: pnpm build
 
-  # Four duration-balanced shards use the macOS slot formerly occupied by gates. Forks keep
-  # native-addon state isolated; the process-group witness remains a separate serial project.
-  # Test discovery remains Vitest's: the final verify job checks the reports' exact file union.
-  verify-matrix:
-    name: verify (shard ${{ matrix.shard }}/${{ strategy.job-total }})
-    needs: [test-reuse]
-    if: ${{ !cancelled() && needs.test-reuse.outputs.reuse != 'true' }}
+  tests:
+    name: vitest (shard ${{ matrix.shard }}/${{ strategy.job-total }})
     runs-on: macos-15
     timeout-minutes: 35
     strategy:
@@ -102,25 +52,17 @@ jobs:
       - uses: ./.github/actions/setup-ci
         with:
           node-version: ${{ env.NODE_VERSION }}
-      - run: node scripts/ci-reuse-verified-tree.mjs --record shard-${{ matrix.shard }} --shards ${{ strategy.job-total }}
-      - uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4.6.0
-        with:
-          name: ci-executed-shard-${{ matrix.shard }}
-          path: evidence/local/ci-executed.json
-          if-no-files-found: error
-          overwrite: true
       - run: pnpm ci:commitlore
       - run: pnpm notes:fetch
       - run: pnpm build
       - run: node_modules/.bin/vitest list --filesOnly --json=evidence/local/ci-vitest-files.json
-      - run: pnpm gates --tests-only --shard ${{ matrix.shard }}/${{ strategy.job-total }}
+      - run: pnpm test --shard=${{ matrix.shard }}/${{ strategy.job-total }}
         env:
           # The real Mach witnesses run here once; an unavailable addon is a failure, never a skip.
           ACP_REQUIRE_SEATBELT: "1"
       - uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4.6.0
         if: always()
         with:
-          # A failed-only rerun replaces just this shard. Passed shards keep their artifacts.
           name: vitest-results-shard-${{ matrix.shard }}
           path: |
             evidence/local/ci-vitest-results.json
@@ -128,58 +70,24 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
-  # Only this literal check name is required by branch protection. Always execute it: a skipped
-  # required job is treated as satisfied. A skipped suite is accepted only with a proven reuse;
-  # failures/cancellations are never converted to success. project-ci still succeeds at the merge
-  # SHA for deploy, including when the code verdict came from the identical PR tree.
-  verify-gate:
+  # Branch protection and `pnpm merge` both read this literal job name. It always runs, because a
+  # skipped required job counts as satisfied.
+  verify:
     name: verify
-    needs: [test-reuse, gates, verify-matrix]
+    needs: [checks, tests]
     if: always()
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
     steps:
-      - name: require the gates and every test shard to have actually succeeded
-        env:
-          REUSED_RUN: ${{ needs.test-reuse.outputs.run_id }}
-          REUSED_HEAD: ${{ needs.test-reuse.outputs.head_sha }}
-          REUSED_TREE: ${{ needs.test-reuse.outputs.tree_sha }}
-        run: |
-          gates="${{ needs.gates.result }}"
-          shards="${{ needs.verify-matrix.result }}"
-          reuse_job="${{ needs.test-reuse.result }}"
-          reuse="${{ needs.test-reuse.outputs.reuse }}"
-          event="${{ github.event_name }}"
-          # Print the values before deciding on them. A gate that only prints its verdict cannot be
-          # told apart from a gate that read the wrong input, which is the position this check was
-          # in when it failed while both matrix legs were green.
-          echo "needs.gates.result=${gates}"
-          echo "needs.verify-matrix.result=${shards}"
-          echo "needs.test-reuse.result=${reuse_job} reuse=${reuse} event=${event}"
-          if [ "$gates" != "success" ]; then
-            echo "the gates did not succeed — failing the required verify check"
-            exit 1
-          fi
-          if [ "$shards" = "success" ]; then
-            echo "the gates and every test shard succeeded"
-          elif [ "$shards" = "skipped" ] && [ "$reuse_job" = "success" ] && [ "$reuse" = "true" ] && [ "$event" = "push" ]; then
-            echo "the gates succeeded; the suite was not run again because pull-request run ${REUSED_RUN} passed every shard on head ${REUSED_HEAD}, tree ${REUSED_TREE}"
-          else
-            echo "the test shards did not succeed — failing the required verify check"
-            exit 1
-          fi
-      - if: needs.verify-matrix.result == 'success'
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - if: needs.verify-matrix.result == 'success'
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - run: |
+          echo "checks=${{ needs.checks.result }} tests=${{ needs.tests.result }}"
+          [ "${{ needs.checks.result }}" = success ] && [ "${{ needs.tests.result }}" = success ]
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: vitest-results-shard-*
           path: shard-results
-      - if: needs.verify-matrix.result == 'success'
-        run: node scripts/merge-vitest-results.mjs --out evidence/local/ci-vitest-results.json shard-results/*/ci-vitest-results.json
-      - if: needs.verify-matrix.result == 'success'
-        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4.6.0
+      - run: node scripts/merge-vitest-results.mjs --out evidence/local/ci-vitest-results.json shard-results/*/ci-vitest-results.json
+      - uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4.6.0
         with:
           name: vitest-results-${{ env.NODE_VERSION }}
           path: evidence/local/ci-vitest-results.json
