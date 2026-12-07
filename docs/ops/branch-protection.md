@@ -10,30 +10,12 @@ that the repository protect itself before any later wave's "green" means anythin
 
 The CI workflow is `project-ci` (`.github/workflows/ci.yml`), and **the bare `verify` check is the
 required status check context** — that is a job check name GitHub reports, not the workflow name.
-Its jobs, and what each contributes to that check:
-
-- `test-reuse`, displayed as `test reuse`, decides whether a `push` may skip the suite because the
-  same-repository pull-request run on the squash's `Merged-Head` already passed every shard, and the
-  `ci-executed-*` record each of its jobs wrote from its own checkout names this push's tree, parent
-  and workflow blob (`scripts/ci-reuse-verified-tree.mjs`). Every other event, and every unproven
-  case, runs the suite;
-- `gates`, displayed as `verify (gates)`, runs every gate in the pre-push manifest except the suite
-  (`pnpm gates --no-tests`), once, on every event;
-- `verify-matrix`, displayed as `verify (shard 1/3)` through `verify (shard 3/3)`, runs the suite
-  as Vitest's `--shard=i/N` (`pnpm gates --tests-only --shard i/N`) on Node 22.23.2, the runtime the
-  daemon is deployed on; it is skipped only when `test-reuse` answered `true`; and
-- `verify-gate`, displayed as bare `verify`, needs all three and runs under `if: always()`. It
-  passes only when `gates` succeeded and either every shard succeeded or the shards were skipped on
-  a `push` that `test-reuse` proved; when the shards ran, it joins their reports into the
-  `vitest-results-22.23.2` artifact and refuses unless every test file ran exactly once.
-
-`gates` and `verify-matrix` are therefore both transitively required by the bare `verify` gate —
-read `ci.yml`, not this list, for what any job gates today. The component checks are not
-branch-protection contexts. The required context remains `verify` with GitHub Actions App id
-`15368`. Existing protection that already requires that pinned context needs no settings change
-for this workflow split, and the commands below remain current. Registering the component checks
-separately would be a repository-owner policy change and is not part of this document or the
-workflow change.
+`checks` runs typecheck, lint and build; `tests` runs the suite in four Vitest shards on Node
+22.23.2, the runtime the daemon is deployed on; `verify` needs both, runs under `if: always()`,
+passes only when both succeeded, and joins the shards' reports into the `vitest-results-22.23.2`
+artifact, refusing unless every test file ran exactly once. The component checks are not
+branch-protection contexts; the required context remains `verify` with GitHub Actions App id
+`15368`.
 
 Applying this is an owner action: it changes repository settings.
 
@@ -160,9 +142,7 @@ active that stops working by design, and every subsequent merge goes through a p
 `verify` check must pass — roughly one CI run per merge on a `macos-15` runner.
 
 That is the contract the closeout asks for, and it is also the exit evidence Wave 0 wants ("fresh PR
-에서 모든 required CI green"). It is worth applying **after** the in-flight CI token fix lands, because
-`node scripts/ssot-report.mjs` needs `GH_TOKEN` in Actions and fails without it — a required check
-that cannot pass blocks every merge, including the one that would fix it.
+에서 모든 required CI green").
 
 ## Pinning the check to its App, and why `verify` goes first
 

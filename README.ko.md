@@ -215,9 +215,7 @@ upgrade는 스키마 마이그레이션 전에 일관된 데이터베이스 백�
 ## 개발
 
 ```bash
-pnpm hooks:install   # 이 저장소의 git 훅 연결
-pnpm hooks:check     # 각 훅이 이름이 가리키는 경우를 실제로 거부하는지 확인
-pnpm gates           # CI 검증 순서를 로컬에서 실행
+pnpm gates           # typecheck, lint, build, test — CI가 실행하는 것
 ```
 
 개별 검사:
@@ -227,11 +225,9 @@ pnpm gates           # CI 검증 순서를 로컬에서 실행
 | `pnpm test` | 전체 vitest 실행 (`test:unit`, `test:scenarios`는 일부만 실행) |
 | `pnpm typecheck` | `tsc --noEmit` |
 | `pnpm lint` | `eslint .` |
-| `pnpm ci:preflight` | 워크플로의 `pnpm` 명령이 존재하는지, `run:` 단계가 파싱되는지 확인 |
-| `pnpm reason-codes` | reason code는 외부 계약이므로 이름 변경이나 삭제를 거부 |
 | `pnpm migrations:check` | 한 번 작성된 데이터베이스 마이그레이션은 바뀌면 안 됨 |
 
-CI는 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)입니다. `gates` job이 `pnpm gates --no-tests`를 실행하고, 테스트 샤드가 `pnpm gates --tests-only`를 실행하며, 마지막 `verify` job이 이 모두의 성공을 요구합니다. 게이트 목록은 CI와 `pnpm gates`가 함께 쓰는 단일 매니페스트 [`scripts/lib/prepush-gates.mjs`](scripts/lib/prepush-gates.mjs)입니다.
+CI는 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)입니다. 한 job이 typecheck, lint, build를 실행하고, 네 샤드가 테스트를 실행하며, 마지막 `verify` job이 이 모두의 성공을 요구합니다.
 
 변경하기 전에 [CONTRIBUTING](docs/CONTRIBUTING.md)을 읽으세요. 강제 로직을 바꾸는 변경에는 그 강제를 제거하면 테스트가 실패한다는 증명을 붙이고, 픽스처나 로컬 테스트를 실제 GitHub, Buzz, Telegram, launchd, 프로바이더 증거로 제시하지 마세요. Pull request는 `pnpm merge <number> --subject <text> --body-file <path>`로 머지합니다.
 

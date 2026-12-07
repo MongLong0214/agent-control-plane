@@ -1,17 +1,10 @@
 #!/usr/bin/env node
 /**
- * Brings `refs/notes/commitlore` into this checkout, so the gates that read records can see both
- * places a record is stored.
+ * Brings `refs/notes/commitlore` into this checkout, so a reader of records can see both places a
+ * record is stored.
  *
  * `actions/checkout` does not fetch notes refs — `fetch-depth: 0` deepens the commit history and
- * brings nothing under `refs/notes/`. Without this, `pnpm trailers` runs against a checkout that
- * cannot tell a record preserved as a note from one the squash merge lost, and it refuses rather
- * than guess. That refusal is correct and it is also unactionable, which is how `8b38c9d6` left
- * `main` red over records that were never lost.
- *
- * This is setup, not a gate: it makes the evidence available and says what it found. A remote with
- * no notes ref yet is not a failure to report here — the gate is what decides whether the absence
- * matters for the commits it is asked about.
+ * brings nothing under `refs/notes/`. A remote with no notes ref yet is not a failure.
  */
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";

@@ -92,9 +92,7 @@ This repository's native addons are built and consumed the way `better-sqlite3` 
   `src/core/peercred.ts` never attempts to load the addon off Darwin. A Linux checkout or CI
   runner never compiles or requires anything under `native/`.
 - **The addon does not become a live call site by existing.** Landing `native/peercred` and
-  `src/core/peercred.ts` is #539's whole deliverable; wiring a caller is explicitly out of scope
-  and enforced by `scripts/verify-peercred-is-unreachable.mjs`, which fails on any reference to
-  `getPeerCredentials`/`PeerCredentials` outside `src/core/peercred.ts`.
+  `src/core/peercred.ts` is #539's whole deliverable; wiring a caller is explicitly out of scope.
 
 This convention is scoped to addons this repository writes, builds, and owns the source of. It
 does not authorize consuming a third-party native package beyond what `better-sqlite3` already

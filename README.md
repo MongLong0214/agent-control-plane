@@ -213,9 +213,7 @@ Stated residuals and private vulnerability reporting are in [docs/SECURITY.md](d
 ## Development
 
 ```bash
-pnpm hooks:install   # chain this repository's git hooks
-pnpm hooks:check     # prove each hook refuses the case it names
-pnpm gates           # the CI verification sequence, locally
+pnpm gates           # typecheck, lint, build and test — what CI runs
 ```
 
 Individual checks:
@@ -225,11 +223,9 @@ Individual checks:
 | `pnpm test` | Full vitest run (`test:unit` and `test:scenarios` run the parts) |
 | `pnpm typecheck` | `tsc --noEmit` |
 | `pnpm lint` | `eslint .` |
-| `pnpm ci:preflight` | Checks workflow `pnpm` commands exist and `run:` steps parse |
-| `pnpm reason-codes` | Reason codes are an external contract; refuses renamed or removed ones |
 | `pnpm migrations:check` | A written database migration must not change |
 
-CI is [`.github/workflows/ci.yml`](.github/workflows/ci.yml). A `gates` job runs `pnpm gates --no-tests`, test shards run `pnpm gates --tests-only`, and a final `verify` job requires all of them. The gate list is the single manifest [`scripts/lib/prepush-gates.mjs`](scripts/lib/prepush-gates.mjs), shared by CI and `pnpm gates`.
+CI is [`.github/workflows/ci.yml`](.github/workflows/ci.yml): one job runs typecheck, lint and build, four shards run the suite, and a final `verify` job requires all of them.
 
 Before a change, read [CONTRIBUTING](docs/CONTRIBUTING.md). Give an enforcement change a proof that its test fails when the enforcement is removed, and never present a fixture or local test as live GitHub, Buzz, Telegram, launchd or provider evidence. Pull requests are merged with `pnpm merge <number> --subject <text> --body-file <path>`.
 
