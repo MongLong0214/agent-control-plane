@@ -8,7 +8,6 @@ import type { ControlPlane } from "../app/control-plane.ts";
 import { retryDeferredNotices } from "../ceo/ceo-incident-notices.ts";
 import { routeOwnerlessStalls, routePostMergeStall } from "../ceo/ownerless-stalls.ts";
 import { outboxDeliveryReadback } from "../outbox/outbox.ts";
-import { readReviewRoundSources, summarizeReviewRounds, type ReviewRoundSummary } from "../review/review-round-summary.ts";
 import { AGENTCTL_CAPACITY_OBSERVATION_SOURCE, RefreshTrigger } from "../capacity/capacity-monitor.ts";
 import { COLLECTOR_TIMEOUT_MS } from "../capacity/usage-collectors.ts";
 import { RECONCILE_SWEEP_BUDGET_MS } from "../conversation/turn-coordinator.ts";
@@ -96,8 +95,6 @@ import {
   TaskState,
   roleKeyFor,
 } from "../domain/types.ts";
-import { buildAcceptanceReport } from "../export/acceptance-report.ts";
-import { RunEvidenceExporter } from "../export/run-evidence.ts";
 import {
   acknowledgeTerminalTelegramReply,
   IngressGuard,
@@ -501,8 +498,6 @@ export const OPERATOR_METHOD = {
   DOCTOR_RUN: "doctor.run",
   RUN_SHOW: "run.show",
   RUN_LIST: "run.list",
-  RUN_EXPORT: "run.export",
-  BASELINE_EXPORT: "baseline.export",
   RUN_CANCEL: "run.cancel",
   CONTINUITY_STATUS: "continuity.status",
   OUTBOX_RETRY: "outbox.retry",
@@ -534,7 +529,6 @@ export const OPERATOR_METHOD = {
   CONVERSATION_RESOLVE: "conversation.resolve",
   TELEGRAM_REPLY_ACKNOWLEDGE: "telegram.reply.acknowledge",
   DAEMON_STATUS: "daemon.status",
-  ACCEPTANCE_REPORT: "acceptance.report",
 } as const;
 
 export type OperatorMethod = (typeof OPERATOR_METHOD)[keyof typeof OPERATOR_METHOD];
@@ -793,19 +787,6 @@ export interface TelegramIngressController {
 }
 
 /**
- * #1422 — the review-round projection shown by `run show`: a read of records that already exist,
- * for the operator and the host. No gate, reviewer packet, merge decision or CEO verdict reads it.
- * A failed read is reported as unavailable rather than hiding the run the operator asked about.
- */
-const reviewRoundsFor = (cp: ControlPlane, runId: string): ReviewRoundSummary | { unavailable: true; error: string } => {
-  try {
-    return summarizeReviewRounds(readReviewRoundSources(cp, runId));
-  } catch (error) {
-    return { unavailable: true, error: error instanceof Error ? error.message : String(error) };
-  }
-};
-
-/**
  * PRD §33.1 and §34.5.
  *
  * The single-instance lock is taken before any state is touched, and restart
@@ -905,7 +886,6 @@ export class Daemon {
   readonly #operatorInFlight = new Map<string, Promise<Decision<unknown>>>();
   readonly #operatorResults = new Map<string, { fingerprint: string; result: Decision<unknown> }>();
   readonly #finalizer: ApprovedRunFinalizer;
-  readonly #evidenceExporter: RunEvidenceExporter;
   /**
    * #512 S-TB — a task whose target derivation was refused for a reason only a change to its spec or
    * run could lift, keyed by the task and the spec it was refused for, so a tick does not derive it
@@ -930,7 +910,6 @@ export class Daemon {
     this.attachments = new RoleAttachmentCredentials(cp.sessions, cp.bindings, cp.clock, (sessionId) =>
       cp.sessionRuntime.drivesSession(sessionId, Role.PRIMARY_CTO) && !cp.sessionRuntime.holds(sessionId));
     this.#finalizer = new ApprovedRunFinalizer(cp, undefined, authorities);
-    this.#evidenceExporter = new RunEvidenceExporter(cp.db, cp.artifacts, cp.clock, cp.audit);
     this.#agentWaits = new AgentOwnedWaits(
       {
         db: cp.db, clock: cp.clock, audit: cp.audit, runs: cp.runs, bindings: cp.bindings,
@@ -1093,7 +1072,6 @@ export class Daemon {
               ...outboxDeliveryReadback(message),
               bindingGeneration: message.bindingGeneration,
             })),
-            reviewRounds: reviewRoundsFor(this.cp, runId.value),
             revisions: this.cp.pipeline.revisions(runId.value),
           });
         }
@@ -1107,20 +1085,6 @@ export class Daemon {
             ReasonCode.OK,
             this.cp.runs.list(state ? { state } : {}),
           );
-        }
-
-        case OPERATOR_METHOD.RUN_EXPORT: {
-          const runId = requiredOperatorString(request.params, "runId");
-          if (!runId.allowed) return runId;
-          return this.#evidenceExporter.exportRun(runId.value);
-        }
-
-        case OPERATOR_METHOD.BASELINE_EXPORT: {
-          const from = requiredOperatorString(request.params, "from");
-          if (!from.allowed) return from;
-          const to = requiredOperatorString(request.params, "to");
-          if (!to.allowed) return to;
-          return this.#evidenceExporter.exportBaseline({ from: from.value, to: to.value });
         }
 
         case OPERATOR_METHOD.RUN_CANCEL: {
@@ -1331,15 +1295,6 @@ export class Daemon {
 
         case OPERATOR_METHOD.DAEMON_STATUS:
           return allow(ReasonCode.OK, this.daemonHealthSnapshot());
-
-        case OPERATOR_METHOD.ACCEPTANCE_REPORT:
-          // #241 — the acceptance readout. Its own reads (window, lifecycle outcomes, anomaly
-          // counts) come from `buildAcceptanceReport`; daemon health is reused rather than
-          // reimplemented, exactly as `daemon status` reports it.
-          return allow(ReasonCode.OK, {
-            ...buildAcceptanceReport(this.cp.db, this.cp.clock),
-            daemonHealth: this.daemonHealthSnapshot(),
-          });
       }
     } catch (error) {
       return deny(ReasonCode.INTERNAL_ERROR, "operator request failed", {
@@ -1349,10 +1304,7 @@ export class Daemon {
     }
   }
 
-  /**
-   * The object `daemon.status` reports, extracted so `acceptance.report` (#241) can embed the
-   * same daemon health rather than reimplementing it.
-   */
+  /** The object `daemon.status` reports. */
   private daemonHealthSnapshot(): {
     lock: unknown;
     databasePath: string;

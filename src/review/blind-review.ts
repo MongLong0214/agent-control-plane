@@ -1,5 +1,4 @@
 import { FRONTIER_SIMPLIFY_SOURCE, frontierReviewPolicy, type FrontierSimplifySource } from "./frontier-simplify-policy.ts";
-import { DogfoodFindingStore } from "../quality/upstream-dogfood.ts";
 import { frozenBootstrapReviewEvidence, originalReviewRecords, type FrozenReviewEvidence, type ReviewEvidenceFile } from "../bootstrap/bootstrap-review-evidence.ts";
 import { genesisDigest } from "../bootstrap/genesis-bundle.ts";
 import { isBootstrapPlanAttachment } from "../bootstrap/bootstrap-plan-artifact.ts";
@@ -275,8 +274,7 @@ export interface ReviewPacket {
   findings: ReviewFinding[];
   /**
    * #1271 — present only when the reviewer returned `method` findings: gaps in the frontier-simplify
-   * method, not in the candidate. Kept apart so they never weigh on the candidate; they are recorded
-   * as frontier-simplify dogfood findings bound to this review, and nothing else reads them.
+   * method, not in the candidate. Kept apart so they never weigh on the candidate.
    */
   methodFindings?: ReviewFinding[];
   chunked: boolean;
@@ -1449,19 +1447,12 @@ export class BlindReviewGate {
     progress?: ReviewProgress,
   ): Decision<void> {
     try {
-      // #1271 — the review and the frontier-simplify findings its reviewer returned are kept in one
-      // transaction, bound to this review: a method finding exists exactly when the review carrying it does.
-      // Recording one never fails the review; a finding the store refuses is left out.
       const kept = this.db.tx(() => {
         // The final review ending renews the submission's lease in this same transaction, a compare-and-set
         // on its attempt and deadline: an attempt released or capped while the reviewer worked stores nothing.
         if (progress !== undefined && !progress("FINAL_REVIEW_ENDED")) return false;
-        const stored = this.artifacts.putEvidence(this.evidenceWriter, packet.runId, ArtifactKind.BLIND_REVIEW, packet, packet.candidateSnapshotDigest,
+        this.artifacts.putEvidence(this.evidenceWriter, packet.runId, ArtifactKind.BLIND_REVIEW, packet, packet.candidateSnapshotDigest,
           packetDigests);
-        if (packet.methodFindings !== undefined) {
-          new DogfoodFindingStore({ db: this.db, audit: this.audit, artifacts: this.artifacts, clock: this.clock })
-            .recordReviewMethodFindings(packet.runId, stored.artifactId);
-        }
         return true;
       });
       if (!kept) {
@@ -3225,12 +3216,12 @@ export class BlindReviewGate {
     execution: ExecutionEvidence,
     reviewPolicies: readonly RepositoryReviewPolicy[],
   ): { evidenceSection: string[]; outputStreams: OutputStreamDelivery[]; prompt: string; chunked: boolean } {
-    const bareEvidence = [...privateEvidence, ...candidateEvidenceSection(this.db, request.runId, trees, execution, 0)];
+    const bareEvidence = [...privateEvidence, ...candidateEvidenceSection(trees, execution, 0)];
     const bareOverhead = this.promptOverhead(request, change, bareEvidence, reviewPolicies);
     // The change's real share of a prompt, repository and file fences included.
     const diffShare = this.buildPrompt(request, diffs, undefined, change, bareEvidence, reviewPolicies).length + REVIEWER_TRANSPORT_OVERHEAD_CHARS - bareOverhead;
     const evidenceRoom = CHUNK_THRESHOLD_CHARS - REVIEW_CHUNK_ENVELOPE_CHARS - Math.min(diffShare, EVIDENCE_DIFF_RESERVE_CHARS) - bareOverhead;
-    const evidenceSection = [...privateEvidence, ...candidateEvidenceSection(this.db, request.runId, trees, execution, evidenceRoom)];
+    const evidenceSection = [...privateEvidence, ...candidateEvidenceSection(trees, execution, evidenceRoom)];
     const outputStreams = outputStreamsInParts(execution, evidenceRoom);
     const prompt = this.buildPrompt(request, [...diffs, ...outputStreams.flatMap((stream) => outputStreamParts(stream, Infinity)).map(outputChunkPart)],
       undefined, change, evidenceSection, reviewPolicies);

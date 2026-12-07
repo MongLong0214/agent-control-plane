@@ -15,13 +15,6 @@ import { deriveHumanGate } from "../snapshot/blast-radius.ts";
 import type { AuditLog } from "../db/audit.ts";
 import type { ArtifactStore } from "../db/artifacts.ts";
 import type { Db, RunStateTransitionAuthority } from "../db/database.ts";
-import {
-  normalizeHarnessIdentity,
-  type BaselineHarnessInput,
-  BaselineRecordKind,
-  type QualityObservationInput,
-} from "../export/baseline-contract.ts";
-import { BaselineRecorder } from "../export/baseline-recorder.ts";
 import { canTransition, isTerminal } from "../domain/run-state.ts";
 import { admitPostApprovalCancel, admitReviewedBootstrapCancel } from "./post-approval-cancel.ts";
 import {
@@ -146,8 +139,6 @@ export interface CreateRunInput {
   executionMode: ExecutionMode;
   priority?: RunPriority;
   contract: TaskContract;
-  /** Optional exact harness identity for an ACP 2.0 baseline; missing values remain null. */
-  baselineHarness?: BaselineHarnessInput;
   repositories?: ReadonlyArray<{
     repositoryId: string;
     repositoryRole: string;
@@ -431,9 +422,6 @@ const CONTINUITY_HOLD_MUTATING_KINDS: readonly string[] = [
   "FINALIZATION_BLOCKED_POST_MERGE", "FINALIZATION_POST_MERGE_RESUMED", "FINALIZATION_COMPLETED", "FINALIZATION_COMPLETION_RECONCILED",
   "PRODUCTION_GATE_PUBLISHED", "MERGE_EXECUTED", "MERGE_REPLAY", "MERGE_BASE_DRIFT", "POST_MERGE_FAILED", "POST_MERGE_NO_CHECKS_DECLARED",
   "HOTFIX_PROPAGATION", "REPAIR_EXECUTED",
-  "BASELINE_HARNESS_PINNED", "BASELINE_HARNESS_DISPATCH_CONTEXT", "BASELINE_ROLE_SESSION",
-  "BASELINE_INVOCATION_STARTED", "BASELINE_INVOCATION_FINISHED", "BASELINE_USAGE_RECORDED",
-  "BASELINE_GRAPH_SNAPSHOT", "BASELINE_TASK_CLASSIFICATION", "BASELINE_QUALITY_OBSERVATION", "BASELINE_RUN_OUTCOME",
 ];
 
 /**
@@ -497,7 +485,6 @@ export class RunEngine {
   #continuity: ContinuityGate | null = null;
   #ceoReview: CeoReviewGate | null = null;
   #workReadiness: WorkReadiness | null = null;
-  readonly #baseline: BaselineRecorder;
 
   constructor(
     private readonly db: Db,
@@ -515,7 +502,6 @@ export class RunEngine {
     private readonly providerScope?: AdmissionProviderScope,
   ) {
     this.#stateTransitions = db.claimRunStateTransitionAuthority();
-    this.#baseline = new BaselineRecorder(db, clock, audit);
   }
 
   /** Wired after construction because the CTO lifecycle also needs the run engine. */
@@ -663,12 +649,6 @@ export class RunEngine {
       }
 
       this.artifacts.put(runId, ArtifactKind.TASK_CONTRACT, input.contract);
-      const schemaVersion = Number(this.db.raw.pragma("user_version", { simple: true }));
-      const harness = this.#baseline.pinHarness(
-        runId,
-        normalizeHarnessIdentity(input.baselineHarness, Number.isInteger(schemaVersion) ? schemaVersion : null),
-      );
-      if (!harness.allowed) fail(harness.reasonCode, harness.message, harness.evidence);
       const recorded = this.audit.record({
         kind: "RUN_CREATED",
         runId,
@@ -905,8 +885,6 @@ export class RunEngine {
         runId,
         toState: RunState.ACTIVE,
         recordTransitionEvidence: () => {
-          const baseline = this.recordDispatchBaseline(runId, fresh, binding, effectiveManifest);
-          if (!baseline.allowed) return baseline;
           this.audit.record({
             kind: "DISPATCHED",
             runId,
@@ -1037,55 +1015,6 @@ export class RunEngine {
       productionGate: daemonFinalizer,
       bootstrapActivation: new CompletionAuthorityToken(COMPLETION_MINT, "bootstrap-activation"),
     };
-  }
-
-  /**
-   * V1-BR-01/07 recording only: this captures the role session and the immutable harness
-   * context at dispatch. It never chooses a provider or substitutes a model.
-   */
-  private recordDispatchBaseline(
-    runId: string,
-    run: RunRow,
-    binding: RoleBinding | null,
-    effectiveManifest: string | null,
-  ): Decision<void> {
-    const harness = this.#baseline.harness(runId);
-    const context = this.#baseline.record(runId, BaselineRecordKind.HARNESS_DISPATCH_CONTEXT, {
-      harnessDigest: harness?.digest ?? null,
-      projectManifestDigest: effectiveManifest,
-      contractDigest: run.contractDigest,
-      ownerSessionId: binding?.sessionId ?? null,
-      ownerBindingGeneration: binding?.bindingGeneration ?? null,
-    });
-    if (!context.allowed) return context as Decision<void>;
-
-    if (!binding) return allow(ReasonCode.OK, undefined);
-    const session = this.db.get<{
-      provider: string;
-      model: string;
-      effort: string | null;
-      incarnation: string;
-    }>(
-      `SELECT provider, model, effort, incarnation FROM sessions WHERE session_id = ?`,
-      [binding.sessionId],
-    );
-    const role = this.#baseline.record(runId, BaselineRecordKind.ROLE_SESSION, {
-      logicalRole: binding.role,
-      provider: session?.provider ?? null,
-      requestedModel: session?.model ?? null,
-      observedModel: null,
-      observedModelVersion: null,
-      reasoningEffort: session?.effort ?? null,
-      sessionId: binding.sessionId,
-      sessionIncarnation: session?.incarnation ?? binding.sessionIncarnation,
-      providerSessionId: null,
-      bindingGeneration: binding.bindingGeneration,
-      harnessDigest: harness?.digest ?? null,
-      adapterVersion: harness?.identity.adapterVersion ?? null,
-      toolPolicyDigest: harness?.identity.toolPolicyDigest ?? null,
-      qualificationEligible: false,
-    });
-    return role.allowed ? allow(ReasonCode.OK, undefined) : (role as Decision<void>);
   }
 
   /**
@@ -1378,14 +1307,6 @@ export class RunEngine {
         runId,
         toState: to,
         recordTransitionEvidence: () => {
-          if (terminal) {
-            const baseline = this.#baseline.record(runId, BaselineRecordKind.RUN_OUTCOME, {
-              state: to,
-              terminal: true,
-              revisionCount: run.revisionCount,
-            });
-            if (!baseline.allowed) return baseline;
-          }
           this.audit.record({
             kind: "RUN_TRANSITION",
             runId,
@@ -1467,18 +1388,6 @@ export class RunEngine {
       }
       return cancelled;
     });
-  }
-
-  /**
-   * V1-BR-04 recording boundary for facts that may arrive after review or merge. This
-   * records an immutable observation only; finalization remains owned by the production
-   * gate and is intentionally not changed here.
-   */
-  recordQualityObservation(runId: string, input: QualityObservationInput): Decision<void> {
-    if (!this.get(runId)) return deny(ReasonCode.NOT_FOUND, "unknown run", { runId });
-    const recorded = this.#baseline.recordQualityObservation(runId, input);
-    if (!recorded.allowed) return recorded as Decision<void>;
-    return allow(ReasonCode.OK, undefined);
   }
 
   setPriority(runId: string, priority: RunPriority): Decision<RunRow> {
