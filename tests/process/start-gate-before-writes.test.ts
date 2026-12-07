@@ -214,21 +214,6 @@ describe("a start the doctor will refuse leaves the database as it found it (mig
     expect(imageOf(database).header).toBe("0101");
   }, 120_000);
 
-  it("item 1: an insecure worktree directory is refused and recorded, and creates no database", async () => {
-    const { home, root, database } = newHome();
-    mkdirSync(join(root, "worktrees"), { mode: 0o755 });
-    chmodSync(join(root, "worktrees"), 0o755);
-
-    const result = await runToExit(home);
-
-    expect(result.status).toBe(1);
-    expect(result.stderr).toContain("STATE_PATH_INSECURE");
-    expect(imageOf(database)).toMatchObject({ exists: false, wal: false, shm: false });
-    const loop = crashLoopOf(root);
-    expect(loop.lastRefusal?.databaseWritten).toBe(false);
-    expect(loop.lastRefusal?.blockingFindings.map((finding) => finding.code)).toContain("STATE_PATH_INSECURE");
-  }, 120_000);
-
   it("#1496: a refused start tells the CEO through the Hermes Gateway, outside the database, and a backoff retry does not resend", async () => {
     const { home, root, database } = newHome();
     // The CEO the daemon's database names is the Hermes Gateway running as this test's own process.

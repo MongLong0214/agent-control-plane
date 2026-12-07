@@ -25,16 +25,13 @@ import { pathToFileURL } from "node:url";
  * Any other load throws `ACP_GATE_RESOLUTION_REFUSED` inside the gate, so the gate errors and its
  * verdict is a failure, never a pass. What a specifier loads is then a function of the pinned bytes
  * alone. That also means a gate cannot load candidate code or dependencies in-process: it reads
- * candidate files as data. (Spawning a process does not escape the hook in production either: the
- * verification engine runs every command that runs a gate entry in the sandbox's `no-spawn` mode,
- * under RLIMIT_NPROC 1. Other declared commands may spawn, under a supervised process budget, but
- * they run no gate entry and no hook.)
+ * candidate files as data. A process the gate itself spawns runs without the hook.
  *
  * The preload is a `data:` URL ACP builds from this file, not a file it points at: nothing is read
- * from the candidate, the sandbox needs no read rule for ACP's own install, and the declared paths
- * travel inside it. A node without `registerHooks` fails the preload before the entry starts, so a
- * gate is never run unhooked. The candidate cannot add or remove it: the manifest refuses any node
- * option before a gate entry, and the sandbox environment drops NODE_OPTIONS.
+ * from the candidate, and the declared paths travel inside it. A node without `registerHooks` fails
+ * the preload before the entry starts, so a gate is never run unhooked. The candidate cannot add or
+ * remove it: the manifest refuses any node option before a gate entry, and the command environment
+ * drops NODE_OPTIONS.
  */
 export const GATE_RESOLUTION_REFUSED = "ACP_GATE_RESOLUTION_REFUSED";
 

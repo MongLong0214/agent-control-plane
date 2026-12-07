@@ -54,7 +54,7 @@ Agent Control Plane(ACP)은 로컬 데몬 `agentcpd`와 운영자용 CLI `agentc
 
 1. CEO가 run을 만들고(`run_create`) 디스패치합니다(`run_dispatch`). run의 실행 모드는 `SIMPLE`, `STANDARD`, `GUARDED` 중 하나입니다.
 2. CTO가 계획을 제출합니다(`plan_submit`). 워커는 리소스 claim 아래 일회용 worktree에서 작업합니다.
-3. 후보가 동결됩니다. 검증 명령은 그 스냅샷과 승인된 계약 digest를 대상으로 seatbelt 샌드박스에서 실행됩니다.
+3. 후보가 동결됩니다. 검증 명령은 그 스냅샷과 승인된 계약 digest를 대상으로 일회용 worktree에서 실행됩니다.
 4. 검증이 통과하면 컨트롤 플레인이 직접 블라인드 리뷰를 시작합니다. CTO나 CEO가 이를 요청하거나 건너뛸 수 있는 오퍼레이션은 없습니다.
 5. CTO의 최종 승인이 있고 blocker 발견 사항이 없으면 데몬이 production-ready 패킷을 만듭니다. CEO가 `CONFIRM`하면 데몬이 `acp-production-gate`를 게시하고 머지한 뒤 머지 후 검증을 실행합니다.
 
@@ -90,7 +90,7 @@ run 상태와 허용되는 전이는 [`src/db/schema.sql`](src/db/schema.sql)의
 
 ## 요구 사항
 
-- macOS. 검증과 리뷰어 샌드박스는 `sandbox-exec` seatbelt 프로파일을 사용하며, CI의 주요 job은 `macos-15`에서 돌아갑니다.
+- macOS. 워커와 리뷰어 샌드박스는 `sandbox-exec` seatbelt 프로파일을 사용하며, CI의 주요 job은 `macos-15`에서 돌아갑니다.
 - Node `^22.18.0 || >=24` ([`package.json`](package.json)의 `engines`). CI는 `22.23.2`를 사용합니다.
 - [pnpm](https://pnpm.io/). 설치할 때 `postinstall`이 이 프로젝트의 네이티브 애드온도 빌드하므로([ADR-0010](docs/adr/ADR-0010-native-addon-build-and-load-convention.md)) C/C++ 툴체인이 필요합니다.
 
@@ -196,7 +196,7 @@ upgrade는 스키마 마이그레이션 전에 일관된 데이터베이스 백�
 ## 보안 모델
 
 - **자격 증명.** GitHub 권한 자격 증명은 모든 프로젝트 저장소 밖의 로컬 시크릿 저장소에 있고 데몬만 읽습니다. CTO, 워커, 리뷰어, 검증 서브프로세스의 환경에는 절대 들어가지 않습니다. MCP 토큰과 operator 토큰은 서로 다르며 plist에 저장되지 않습니다.
-- **검증 샌드박스.** 고정된 매니페스트에 선언된 명령만 일회용 worktree에서, 새로 구성한 환경과 시간, 메모리, 출력 제한 아래 실행됩니다. seatbelt 프로파일이 쓰기를 제한하고 기본적으로 네트워크를 막습니다. 격리를 적용할 수 없으면 명령은 실행되지 않습니다 ([ADR-0004](docs/adr/ADR-0004-verification-sandbox-isolation.md)).
+- **검증 명령.** 고정된 매니페스트에 선언된 명령만 일회용 worktree에서, 자체 프로세스 그룹으로, 새로 구성한 환경과 시간, 메모리, 출력 제한 아래 실행됩니다.
 - **블라인드 리뷰어.** 리뷰는 패킷만 사용하며, 네트워크 egress는 루프백 프록시를 통해 선택된 프로바이더로만 제한됩니다. 격리 프로브가 실패하면 `ISOLATION_LOST`입니다 ([리뷰어 egress](docs/reviewer-egress.md)).
 - **머지 게이트.** 게이트는 이름이 아니라 생성자 신원, payload digest, 정확한 head로 신뢰합니다 ([ADR-0005](docs/adr/ADR-0005-trusted-github-credential-and-gate-provenance.md)).
 - **로컬 인터페이스와 ingress.** 소켓은 오너 전용 디렉터리에 있습니다. 오너와 액터의 메시지는 `IngressGuard`가 선언된 신원과 대조해 받아들이며, 재전송 방지가 적용됩니다 ([ADR-0009](docs/adr/ADR-0009-owner-ingress-is-the-front-door.md)).

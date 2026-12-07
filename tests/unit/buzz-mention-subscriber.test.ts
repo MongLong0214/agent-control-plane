@@ -1,4 +1,4 @@
-import { chmodSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { finalizeEvent, generateSecretKey, getPublicKey } from "nostr-tools/pure";
@@ -621,47 +621,6 @@ describe("the buzz mention subscriber's config authority", () => {
    * Each row leaves the config itself valid and breaks exactly one thing, so a row that went green
    * after its check was deleted would be the only one that did.
    */
-  it("refuses a symlinked key file without following it", () => {
-    const keys = tempDir("acp-buzz-keys-link-");
-    const identity = hexIdentity(keys, "real.key");
-    const link = join(keys, "linked.key");
-    symlinkSync(identity.keyFile, link);
-    const stateDir = tempDir("acp-buzz-sub-link-");
-    writeConfig(stateDir, configFor([{ keyFile: link, encoding: "hex" }]));
-    const transport = manualTransport();
-    expect(() =>
-      startBuzzMentionSubscriberFromStateDir(stateDir, {
-        registry: registryHolding({
-          [identity.pubkey]: { roleKey: ROLE_KEY, buzzActorId: identity.pubkey },
-        }),
-        sink: recordingSink(),
-        openSocket: transport.factory,
-        scheduler: virtualClock().scheduler,
-      }),
-    ).toThrow(/without following a symlink/u);
-    expect(transport.sockets).toEqual([]);
-  });
-
-  it("refuses a key file anyone but its owner can read", () => {
-    const keys = tempDir("acp-buzz-keys-mode-");
-    const identity = hexIdentity(keys, "loose.key");
-    chmodSync(identity.keyFile, 0o644);
-    const stateDir = tempDir("acp-buzz-sub-mode-");
-    writeConfig(stateDir, configFor([{ keyFile: identity.keyFile, encoding: "hex" }]));
-    const transport = manualTransport();
-    expect(() =>
-      startBuzzMentionSubscriberFromStateDir(stateDir, {
-        registry: registryHolding({
-          [identity.pubkey]: { roleKey: ROLE_KEY, buzzActorId: identity.pubkey },
-        }),
-        sink: recordingSink(),
-        openSocket: transport.factory,
-        scheduler: virtualClock().scheduler,
-      }),
-    ).toThrow(/readable beyond its owner/u);
-    expect(transport.sockets).toEqual([]);
-  });
-
   it("admits the first of two identities that resolve to one role and excludes the second", () => {
     const keys = tempDir("acp-buzz-keys-dup-role-");
     const first = hexIdentity(keys, "a.key");
@@ -752,7 +711,7 @@ describe("the buzz mention subscriber's config authority", () => {
   it("names no key path and no key material in anything it refuses", () => {
     const keys = tempDir("acp-buzz-keys-quiet-");
     const identity = hexIdentity(keys, "secret-place.key");
-    chmodSync(identity.keyFile, 0o644);
+    chmodSync(identity.keyFile, 0o000);
     const stateDir = tempDir("acp-buzz-sub-quiet-");
     writeConfig(stateDir, configFor([{ keyFile: identity.keyFile, encoding: "hex" }]));
     let message = "";

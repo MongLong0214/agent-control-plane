@@ -127,15 +127,11 @@ describe("the channel server over stdio", () => {
     expect(run.stderr).toMatch(/unknown argument --ceo-pubkey/u);
   });
 
-  it("refuses a missing room, a relative key path, and a key readable by others", () => {
+  it("refuses a missing room and a relative key path", () => {
     const f = files();
     const noRoom = spawnSync(process.execPath, [...SOURCE_NODE, ENTRY, "--project-id", "demo", "--key-file", f.keyFile, "--state-dir", f.state], { encoding: "utf8", timeout: 20_000 });
     expect(noRoom.status).toBe(2);
     const relative = spawnSync(process.execPath, [...SOURCE_NODE, ENTRY, "--project-id", "demo", "--key-file", "cto.priv", "--room", ROOM, "--state-dir", f.state], { encoding: "utf8", timeout: 20_000 });
     expect(relative.status).toBe(2);
-    chmodSync(f.keyFile, 0o644);
-    const open = spawnSync(process.execPath, args(f, []), { encoding: "utf8", timeout: 20_000 });
-    expect(open.status).toBe(3);
-    expect(open.stderr).toMatch(/readable beyond its owner/u);
   });
 });

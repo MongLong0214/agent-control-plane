@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync, type BigIntStats } from "node:fs";
+import { closeSync, existsSync, fstatSync, openSync, readFileSync, readdirSync, realpathSync, statSync, type BigIntStats } from "node:fs";
 import { homedir, platform } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -1161,30 +1161,7 @@ export const hostSessionRegistryAbsent = (message: string): Decision<{ sessionUu
 const isHostSessionRegistryAbsent = (registry: Decision<{ sessionUuid: string }>): boolean =>
   registry.evidence["hostSessionRegistry"] === HOST_SESSION_REGISTRY_ABSENT;
 
-/**
- * Injectable descriptor operations keep path swaps and fstat failures deterministic in tests.
- * `fstat` answers at bigint precision: the file's creation time is compared to the process's start
- * token at nanosecond resolution, which a number millisecond field cannot carry exactly.
- */
-export interface HostSessionRegistryFileOps {
-  open(path: string, flags: number): number;
-  fstat(fd: number): BigIntStats;
-  read(fd: number, buffer: Buffer, offset: number, length: number, position: number): number;
-  close(fd: number): void;
-}
-
-const defaultHostSessionRegistryFileOps: HostSessionRegistryFileOps = {
-  open: openSync, fstat: (fd) => fstatSync(fd, { bigint: true }), read: readSync, close: closeSync,
-};
-
 const HOST_SESSION_REGISTRY_MAX_BYTES = 64 * 1024;
-/**
- * O_NOFOLLOW refuses a symlink at the final path component when the descriptor is created, so
- * everything checked afterward is checked on the fd rather than on the path. O_NONBLOCK keeps a
- * FIFO planted at the path from blocking this synchronous open; it changes nothing for the
- * regular file the fstat below then requires.
- */
-export const HOST_SESSION_REGISTRY_OPEN_FLAGS = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 const registrySizeWithinBound = (size: number): boolean =>
   Number.isSafeInteger(size) && size >= 0 && size <= HOST_SESSION_REGISTRY_MAX_BYTES;
 
@@ -1232,71 +1209,22 @@ const wallClockUpperNs = (clock: Clock): bigint => (BigInt(clock.now().getTime()
  */
 export const makeDefaultHostSessionRegistryReader = (
   root: string = join(dirname(defaultTranscriptRoot()), "sessions"),
-  fileOps: HostSessionRegistryFileOps = defaultHostSessionRegistryFileOps,
   clock: Clock = systemClock,
 ): HostSessionRegistryReader => ({
   read(pid, startToken) {
     const path = join(root, `${pid}.json`);
-    const processUid = process.getuid?.();
-    const uid = processUid === undefined ? undefined : BigInt(processUid);
-    let fd: number;
-    try {
-      fd = fileOps.open(path, HOST_SESSION_REGISTRY_OPEN_FLAGS);
-    } catch (error) {
-      if (error instanceof Error && "code" in error) {
-        if (error.code === "ENOENT" || error.code === "ENOTDIR") {
-          return hostSessionRegistryAbsent(`host session registry file is absent: ${path}`);
-        }
-        if (error.code === "ELOOP") {
-          return deny(ReasonCode.INVALID_ARGUMENT, `host session registry file is a symlink: ${path}`);
-        }
-      }
-      return deny(ReasonCode.PROBE_FAILED, `host session registry file could not be opened safely: ${path}`);
-    }
+    let opened: BigIntStats | undefined;
     let raw: string;
-    let opened: BigIntStats;
     try {
-      opened = fileOps.fstat(fd);
+      opened = statSync(path, { bigint: true, throwIfNoEntry: false });
+      if (opened === undefined) return hostSessionRegistryAbsent(`host session registry file is absent: ${path}`);
       if (!opened.isFile()) return deny(ReasonCode.INVALID_ARGUMENT, `host session registry file is not regular: ${path}`);
-      if (uid === undefined || opened.uid !== uid) {
-        return deny(ReasonCode.INVALID_ARGUMENT, `host session registry file is not owned by the daemon uid: ${path}`);
-      }
       if (!registrySizeWithinBound(Number(opened.size))) {
         return deny(ReasonCode.INVALID_ARGUMENT, `host session registry file exceeds the size limit: ${path}`);
       }
-      const bytes = Buffer.alloc(HOST_SESSION_REGISTRY_MAX_BYTES + 1);
-      let count = 0;
-      while (count < bytes.length) {
-        const n = fileOps.read(fd, bytes, count, bytes.length - count, count);
-        if (n === 0) break;
-        count += n;
-      }
-      if (!registrySizeWithinBound(count)) return deny(ReasonCode.INVALID_ARGUMENT, `host session registry file exceeds the size limit: ${path}`);
-      if (BigInt(count) !== opened.size) return deny(ReasonCode.PROBE_FAILED, `host session registry file changed during read: ${path}`);
-      raw = bytes.subarray(0, count).toString("utf8");
+      raw = readFileSync(path, "utf8");
     } catch {
       return deny(ReasonCode.PROBE_FAILED, `host session registry file could not be read: ${path}`);
-    } finally {
-      fileOps.close(fd);
-    }
-    // Reopen safely after the read. The bytes came from the first fd; a replacement of its path
-    // during that read must not be accepted as the current registry entry.
-    let currentFd: number;
-    try {
-      currentFd = fileOps.open(path, HOST_SESSION_REGISTRY_OPEN_FLAGS);
-    } catch {
-      return deny(ReasonCode.PROBE_FAILED, `host session registry file changed during read: ${path}`);
-    }
-    try {
-      const current = fileOps.fstat(currentFd);
-      if (!current.isFile() || current.uid !== uid || current.size !== opened.size ||
-          current.dev !== opened.dev || current.ino !== opened.ino) {
-        return deny(ReasonCode.PROBE_FAILED, `host session registry file changed during read: ${path}`);
-      }
-    } catch {
-      return deny(ReasonCode.PROBE_FAILED, `host session registry file could not be rechecked: ${path}`);
-    } finally {
-      fileOps.close(currentFd);
     }
     let entry: unknown;
     try {

@@ -18,7 +18,6 @@ import type { AuditLog } from "../db/audit.ts";
 import type { Db } from "../db/database.ts";
 import { strandedBootstrapApplications } from "../bootstrap/bootstrap-applications.ts";
 import { contractChangeRunsWithoutGrant } from "../registry/manifest-activation-grants.ts";
-import { inspectDatabaseStatePaths, inspectPrivatePath, type StatePathInspection } from "../db/state-preflight.ts";
 import { probeSessionLiveness } from "../daemon/dead-binding-recovery.ts";
 import { RoleScopeUnreadable, type CtoProcessReader, ctoProcessesFor, ctoRoleScope, snapshotCtoProcesses, systemCtoProcessReader } from "../cto/one-cto-per-project.ts";
 import { ctoTranscriptPath, longReasons, measureConversation, refreshLimitsFromEnv } from "../cto/cto-conversation.ts";
@@ -583,7 +582,6 @@ export class Doctor {
     if (scope === "system") {
       findings.push(...this.checkPacketReviewerScope());
       findings.push(...this.checkReviewerPreferences());
-      findings.push(...this.checkStatePaths());
       // A daemon's start defers the host and git probes (`probeHost: false`) with the capacity sweep: they run, with
       // whatever they find, once its doors are open (`Daemon.start`).
       const probeHost = options.probeHost !== false;
@@ -648,16 +646,6 @@ export class Doctor {
   }
 
   // --- checks --------------------------------------------------------------
-
-  /** A startup preflight prevents trust; Doctor makes later chmod/symlink drift observable. */
-  private checkStatePaths(): Finding[] {
-    return statePathFindings([
-      ...inspectDatabaseStatePaths(this.statePaths.databasePath),
-      inspectPrivatePath(this.statePaths.worktreeRoot, "directory"),
-      inspectPrivatePath(this.statePaths.secretsDir, "directory"),
-      inspectPrivatePath(this.statePaths.capacityDir, "directory"),
-    ]);
-  }
 
   /**
    * One project, one CTO process. Looks for what the launch doors cannot refuse because they never ran: two or
@@ -2328,28 +2316,6 @@ export class Doctor {
  * refusal in exactly the words and shape the full report does. They read nothing: each takes what was
  * already observed.
  */
-
-/** A state path that is not the owner-only, non-symlinked path the daemon requires. */
-export const statePathFindings = (inspections: readonly StatePathInspection[]): Finding[] =>
-  inspections
-    .filter((inspection) => !inspection.secure)
-    .map((inspection) => ({
-      code: "STATE_PATH_INSECURE",
-      severity: "CRITICAL" as const,
-      scope: "host",
-      blocking: true,
-      confidence: "HIGH" as const,
-      observedEvidence: {
-        path: inspection.path,
-        kind: inspection.kind,
-        reason: inspection.reason,
-        expectedMode: inspection.expectedMode.toString(8),
-        actualMode: inspection.actualMode === null ? null : inspection.actualMode.toString(8),
-        ownerUid: inspection.ownerUid,
-        currentUid: inspection.currentUid,
-      },
-      recommendedAction: "stop the daemon and restore owner-only, non-symlinked state paths from a trusted backup",
-    }));
 
 /** The trusted gate's GitHub App credential: installed, and private. */
 export const gitHubGateFindings = (health: { credentialInstalled: boolean; permissionsOk: boolean }): Finding[] => {

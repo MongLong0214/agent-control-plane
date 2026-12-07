@@ -77,11 +77,10 @@ import {
   realpathSync,
   renameSync,
   rmSync,
-  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import Database from "better-sqlite3";
@@ -99,7 +98,6 @@ import {
 } from "../db/migration-approval.ts";
 import { SCHEMA_VERSION } from "../db/migrations.ts";
 import { isSameTarget, targetIdentityOf } from "../db/target-identity.ts";
-import { RollbackFilesystem, type RollbackEntry, type RollbackParent } from "../db/fd-vfs.ts";
 import { PRIVATE_FILE_MODE } from "../db/state-preflight.ts";
 
 export const ROLLBACK_PAIR_FORMAT = "agent-control-plane.rollback-pair/v1";
@@ -380,9 +378,8 @@ const walkTree = (root: string, prefix = ""): Tree => {
  *
  * Forcing every member to 0600 was fine while a pair held only data. It is not fine once the pair
  * holds the interpreter: an executable installed without its execute bit is an inert file, and the
- * rollback would put back a generation that cannot start. So the source mode is carried across,
- * refused if it is group- or world-writable, and recorded in the inventory so validation can see a
- * mode that drifted.
+ * rollback would put back a generation that cannot start. So the source mode is carried across and
+ * recorded in the inventory so validation can see a mode that drifted.
  *
  * `COPYFILE_FICLONE` asks APFS for a copy-on-write clone and falls back to a real copy elsewhere,
  * which is what makes sealing a 100MB interpreter cost almost nothing on this filesystem.
@@ -393,12 +390,6 @@ const copyMemberFile = (from: string, to: string): void => {
     throw acpError(ReasonCode.STATE_PATH_INSECURE, "a sealed pair member source must be a regular file", { from });
   }
   const mode = source.mode & 0o7777;
-  if ((mode & 0o022) !== 0) {
-    throw acpError(ReasonCode.STATE_PATH_INSECURE, "a sealed pair member source is group- or world-writable", {
-      from,
-      mode: mode.toString(8),
-    });
-  }
   mkdirSync(dirname(to), { recursive: true, mode: 0o700 });
   copyFileSync(from, to, fsConstants.COPYFILE_FICLONE);
   chmodSync(to, mode);
@@ -1570,20 +1561,6 @@ export const sealRollbackPair = async (
   chmodSync(stage, 0o700);
   const building = join(stage, pairId);
 
-  // Publication and cleanup are anchored on held descriptors and inode identity, not pathnames.
-  // `existsSync(root)` then `renameSync` was a check and a use with a gap between them, and the
-  // gap is where a foreign directory takes the final name; a pathname-only cleanup then removes
-  // whatever is under the stage name when it runs, which after a swap is somebody else's tree.
-  const rollbackFs = RollbackFilesystem.load();
-  const pairsParent = rollbackFs.openParent(pairsRoot);
-  const stageIdentity = rollbackFs.stat(pairsParent, stageName);
-  if (stageIdentity === null || stageIdentity.type !== "dir") {
-    rollbackFs.dispose();
-    throw acpError(ReasonCode.STATE_PATH_INSECURE, "the staging directory vanished as it was created", {
-      stage,
-    });
-  }
-
   try {
     mkdirSync(building, { mode: 0o700 });
     chmodSync(building, 0o700);
@@ -1718,27 +1695,15 @@ export const sealRollbackPair = async (
       nodeVersion: identity.runtime.nodeVersion,
     });
 
-    // One syscall decides both that the name was free and that it is now ours. A pair id already
-    // taken — by a real pair or by a foreign empty directory that appeared a moment ago — is an
-    // EEXIST refusal, never an overwrite of what is there.
-    const stageParent = rollbackFs.openParent(stage);
-    try {
-      rollbackFs.renameExclusive(stageParent, pairId, pairsParent, pairId);
-    } finally {
-      rollbackFs.closeParent(stageParent);
+    // A pair id already taken is a refusal, never an overwrite of what is there: `rename(2)` would
+    // replace an empty directory at the final name.
+    if (existsSync(root)) {
+      throw acpError(ReasonCode.CONFLICT, "a sealed pair with this id already exists", { pairId });
     }
+    renameSync(building, root);
     return { pairId, root: realpathSync(root), indexPath: join(root, ROLLBACK_PAIR_INDEX_FILE), indexDigest, manifest };
   } finally {
-    // Only the exact directory this call created, identified by the inode it had when it was
-    // created. If the stage was replaced in the meantime this refuses and leaves the intruder
-    // alone rather than deleting it on somebody else's behalf.
-    try {
-      rollbackFs.removeOwned(pairsParent, stageName, stageIdentity.dev, stageIdentity.ino);
-    } catch {
-      /* A cleanup that refuses must not replace the reason the seal failed. The stage is
-         owner-private and named as a dotfile; leaving it is the safe half of this trade. */
-    }
-    rollbackFs.dispose();
+    rmSync(stage, { recursive: true, force: true });
   }
 };
 
@@ -1903,11 +1868,6 @@ const validateSealedPair = (
 
   // The externally retained digest, first, because everything below is read out of files this
   // digest is the only evidence about.
-  // The index is held to every rule a member is held to. It is the file the whole chain hangs
-  // from, and for a while it was the one file exempt from the checks it makes possible: a
-  // hard-linked or link-reached index can be rewritten by whoever holds the other name, and then
-  // every digest below is measured against text an outsider chose.
-  const containedIn = `${root}${sep}`;
   const indexPath = join(root, ROLLBACK_PAIR_INDEX_FILE);
   const indexStat = lstatSync(indexPath);
   if (!indexStat.isFile() || indexStat.isSymbolicLink()) {
@@ -1915,19 +1875,7 @@ const validateSealedPair = (
       indexPath,
     });
   }
-  if (indexStat.nlink !== 1) {
-    throw acpError(ReasonCode.STATE_PATH_INSECURE, "the sealed pair index is hard-linked from outside the pair", {
-      indexPath,
-      links: indexStat.nlink,
-    });
-  }
   const resolvedIndexPath = realpathSync(indexPath);
-  if (!resolvedIndexPath.startsWith(containedIn)) {
-    throw acpError(ReasonCode.STATE_PATH_INSECURE, "the sealed pair index escapes the sealed pair root once resolved", {
-      indexPath,
-      resolved: resolvedIndexPath,
-    });
-  }
   const indexIdentity = `${indexStat.dev}:${indexStat.ino}`;
   const indexBytes = readFileSync(resolvedIndexPath);
   const indexDigest = hashBytes(indexBytes);
@@ -1966,9 +1914,7 @@ const validateSealedPair = (
     }
   }
 
-  // Every member is a regular, unaliased, non-symlink file, and the path that gets *opened* — the
-  // resolved one — is inside this pair. The unresolved string is never used again below.
-  const contained = containedIn;
+  // Every member is a regular, non-symlink file.
   const resolvedByMember = new Map<string, string>();
   const identityByMember = new Map<string, string>();
   const sizeByMember = new Map<string, number>();
@@ -1990,24 +1936,7 @@ const validateSealedPair = (
         member: entry.path,
       });
     }
-    // A hard link is a second name for the same inode, outside the pair and not covered by it.
-    // Whoever holds the other name can rewrite these bytes after this validation and before the
-    // install, and no digest taken here would notice.
-    if (stat.nlink !== 1) {
-      throw acpError(ReasonCode.STATE_PATH_INSECURE, "a sealed pair member is hard-linked from outside the pair", {
-        root,
-        member: entry.path,
-        links: stat.nlink,
-      });
-    }
     const resolved = realpathSync(declared);
-    if (!resolved.startsWith(contained)) {
-      throw acpError(ReasonCode.STATE_PATH_INSECURE, "a sealed pair member escapes the sealed pair root once resolved", {
-        root,
-        member: entry.path,
-        resolved,
-      });
-    }
     const actual = hashFile(resolved);
     if (actual !== entry.sha256) {
       throw acpError(ReasonCode.INTERNAL_ERROR, "a sealed pair member does not match the digest the index gives it", {
@@ -2116,13 +2045,6 @@ const validateSealedPair = (
         member: member.path,
         declared: member.mode.toString(8),
         actual: modeByMember.get(member.path)?.toString(8),
-      });
-    }
-    if ((member.mode & 0o022) !== 0) {
-      throw acpError(ReasonCode.STATE_PATH_INSECURE, "a sealed pair member is group- or world-writable", {
-        root,
-        member: member.path,
-        mode: member.mode.toString(8),
       });
     }
   }
@@ -2534,85 +2456,17 @@ export const stageRollbackPair = (
 
 
 
-/**
- * A destination frozen on a held descriptor and an inode, not on a pathname.
- *
- * Verifying `dirname(dest)` and then writing to `dest` walks the directory twice. Renaming the
- * parent between the two, or replacing a component with a symlink, steers the second walk
- * somewhere the first never saw — and every pathname-based re-check agrees, because it walks the
- * new path too. So the parent is held open no-follow for the whole operation and its identity is
- * recorded; before each mutation the pathname is resolved again and required to still name that
- * exact object, and the leaf is required to still be the exact object planned.
- *
- * The remaining limit is stated rather than hidden: the copy itself still goes through the
- * pathname, because creating a file through a held descriptor would need a create-capable
- * `openat` on the primitive's surface and that surface is deliberately five operations wide. What
- * this closes is the steering *window*: a swap is detected immediately before and immediately
- * after each mutation and fails closed, rather than being installed silently.
- */
-interface FrozenDestination {
-  path: string;
-  parent: RollbackParent;
-  parentDev: bigint;
-  parentIno: bigint;
-  name: string;
-  /** The leaf as it was at plan time, or null when it was absent. */
-  identity: RollbackEntry | null;
-}
+/** What sits at one install destination before the first mutation: its kind, or null when absent. */
+type DestinationKind = "dir" | "file" | "other" | null;
 
-const freezeDestination = (fs: RollbackFilesystem, path: string, what: string): FrozenDestination => {
+const destinationKind = (path: string, what: string): DestinationKind => {
   assertAbsolute(path, what);
-  const parentPath = dirname(path);
-  if (!existsSync(parentPath)) {
+  if (!existsSync(dirname(path))) {
     throw acpError(ReasonCode.NOT_FOUND, `${what} has no directory to be installed into`, { path });
   }
-  const parent = fs.openParent(parentPath);
-  const name = basename(path);
-  return { path, parent, parentDev: parent.dev, parentIno: parent.ino, name, identity: fs.stat(parent, name) };
-};
-
-/** Refuses unless the pathname still names the held parent and the leaf is still the same object. */
-const assertDestinationIntact = (
-  fs: RollbackFilesystem,
-  destination: FrozenDestination,
-  what: string,
-): void => {
-  const parentPath = dirname(destination.path);
-  let live;
-  try {
-    // `bigint: true` because the default `stat` returns `dev`/`ino` as JavaScript numbers, which
-    // are already collided above 53 bits — converting one to BigInt afterwards preserves the
-    // collision rather than the identity.
-    live = statSync(parentPath, { bigint: true });
-  } catch {
-    throw acpError(ReasonCode.STATE_PATH_INSECURE, `${what} no longer has the directory it was planned in`, {
-      path: destination.path,
-    });
-  }
-  if (BigInt(live.dev) !== destination.parentDev || BigInt(live.ino) !== destination.parentIno) {
-    throw acpError(ReasonCode.STATE_PATH_INSECURE, `${what} now resolves to a different directory than the one verified`, {
-      path: destination.path,
-      planned: { dev: String(destination.parentDev), ino: String(destination.parentIno) },
-      found: { dev: String(live.dev), ino: String(live.ino) },
-    });
-  }
-  const now = fs.stat(destination.parent, destination.name);
-  const planned = destination.identity;
-  if (planned === null) {
-    if (now !== null) {
-      throw acpError(ReasonCode.STATE_PATH_INSECURE, `${what} was created by something else after it was planned`, {
-        path: destination.path,
-      });
-    }
-    return;
-  }
-  if (now === null || now.dev !== planned.dev || now.ino !== planned.ino || now.type !== planned.type) {
-    throw acpError(ReasonCode.STATE_PATH_INSECURE, `${what} is no longer the object that was verified`, {
-      path: destination.path,
-      planned: { dev: String(planned.dev), ino: String(planned.ino), type: planned.type },
-      found: now === null ? null : { dev: String(now.dev), ino: String(now.ino), type: now.type },
-    });
-  }
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (stat === undefined) return null;
+  return stat.isDirectory() ? "dir" : stat.isFile() ? "file" : "other";
 };
 
 export interface AppliedRollbackPair {
@@ -2645,14 +2499,6 @@ export interface ApplyOptions {
    * compensation's own failure path rather than the failure that triggers it.
    */
   failAfter?: "recovery" | "runtime" | "plist" | "launcher" | "restoreHelper" | "database" | "cleanup" | "compensate";
-  /**
-   * Test-only seam, fired immediately before a step re-verifies its destination.
-   *
-   * The window this exists to measure cannot be reached from outside: it opens after the plan is
-   * frozen and closes when the step runs. Without a way to act inside it, the re-verification
-   * before each mutation would be code nothing can fail.
-   */
-  onStep?: (step: "runtime" | "plist" | "launcher" | "database") => void;
 }
 
 /**
@@ -2674,277 +2520,253 @@ export const applyRollbackPair = (
   const launcherDestination = identity.service.launcherDestination;
   const databaseDestination = identity.database.targetPath;
 
-  const fs = RollbackFilesystem.load();
-  try {
-    // Every destination frozen on a held descriptor and an inode before the first mutation, so a
-    // wrong type is a refusal rather than a discovery made halfway through replacing a
-    // generation — and so a rename or symlink swap afterwards is detected instead of followed.
-    const plan = {
-      runtime: freezeDestination(fs, runtimeDestination, "the runtime install root"),
-      plist: freezeDestination(fs, plistDestination, "the plist destination"),
-      launcher: freezeDestination(fs, launcherDestination, "the launcher destination"),
-      database: freezeDestination(fs, databaseDestination, "the database destination"),
-    };
-    if (plan.runtime.identity !== null && plan.runtime.identity.type !== "dir") {
-      throw acpError(ReasonCode.STATE_PATH_INSECURE, "the runtime install root is not a direct directory", {
-        path: runtimeDestination,
+  // Every destination's kind before the first mutation, so a wrong type is a refusal rather than
+  // a discovery made halfway through replacing a generation.
+  const plan = {
+    runtime: destinationKind(runtimeDestination, "the runtime install root"),
+    plist: destinationKind(plistDestination, "the plist destination"),
+    launcher: destinationKind(launcherDestination, "the launcher destination"),
+    database: destinationKind(databaseDestination, "the database destination"),
+  };
+  if (plan.runtime !== null && plan.runtime !== "dir") {
+    throw acpError(ReasonCode.STATE_PATH_INSECURE, "the runtime install root is not a direct directory", {
+      path: runtimeDestination,
+    });
+  }
+  for (const [what, kind, path] of [
+    ["the plist destination", plan.plist, plistDestination],
+    ["the launcher destination", plan.launcher, launcherDestination],
+    ["the database destination", plan.database, databaseDestination],
+  ] as const) {
+    if (kind !== null && kind !== "file") {
+      throw acpError(ReasonCode.STATE_PATH_INSECURE, `${what} is not a regular, non-symlink file`, { path });
+    }
+  }
+  /**
+   * The live-database check, the same one at every call. With a replacement image it also holds
+   * the staged copy to the bytes that passed validation, and the live file to the source the image
+   * was converted from.
+   */
+  const checkLiveDatabase = (): ApprovedMigrationSinceSeal | null => {
+    if (staged.replacement === undefined) {
+      return assertLiveDatabaseAtSealOrApprovedMigration(staged.manifest, staged.stageRoot, staged.databasePath);
+    }
+    const stagedSha256 = hashFile(staged.databasePath);
+    if (stagedSha256 !== staged.replacement.imageSha256) {
+      throw acpError(ReasonCode.INTERNAL_ERROR, "the staged replacement database is not the image that was validated", {
+        expected: staged.replacement.imageSha256,
+        actual: stagedSha256,
       });
     }
-    for (const [what, frozen] of [
-      ["the plist destination", plan.plist],
-      ["the launcher destination", plan.launcher],
-      ["the database destination", plan.database],
-    ] as const) {
-      if (frozen.identity !== null && frozen.identity.type !== "file") {
-        throw acpError(ReasonCode.STATE_PATH_INSECURE, `${what} is not a regular, non-symlink file`, {
-          path: frozen.path,
-        });
-      }
+    return assertLiveDatabaseAtReplacement(staged.manifest, staged.stageRoot, staged.databasePath, staged.replacement);
+  };
+  // Again, immediately before the first mutation. The validation staging ran is not enough on its
+  // own: staging copies the whole closure, and a write that lands in that window is still a write
+  // this rollback would discard. A refusal here has changed nothing.
+  const approvedMigration = checkLiveDatabase();
+
+  // A sibling of the stage parent, deliberately not nested under `staged.stageRoot`: the stage is
+  // exactly what `rollbackToSealedPair`'s own `finally` removes once this call returns *or*
+  // throws, and it is exactly what a caller's own failure handling (`install-launchd.sh`'s
+  // `rollback` branch) `rm -rf`s wholesale when this call fails. A recovery copy nested under
+  // either is deleted by the same cleanup its own failure is supposed to survive — measured: with
+  // it nested there, a compensation that itself throws (full disk, a refused restore) leaves no
+  // copy of the previous generation anywhere, which is not a smaller failure than the rollback it
+  // was protecting against. `staged.stageRoot` is always `join(stageParent, ".rollback-stage-…")`
+  // (see `stageRollbackPair`), so its grandparent is the directory the caller passed as
+  // `stageParent` — one level above the whole staging tree either cleanup removes.
+  const recoveryParent = dirname(dirname(staged.stageRoot));
+  mkdirSync(recoveryParent, { recursive: true, mode: 0o700 });
+  const recoveryRoot = join(recoveryParent, `.rollback-recovery-${staged.pairId}-${process.pid}-${randomUUID()}`);
+  mkdirSync(recoveryRoot, { mode: 0o700 });
+  chmodSync(recoveryRoot, 0o700);
+  const hadRuntime = plan.runtime !== null;
+  const hadPlist = plan.plist !== null;
+  const hadLauncher = plan.launcher !== null;
+  const hadDatabase = plan.database !== null;
+
+  // The prior database is secured through the supported WAL-complete path, not copied. A file
+  // copy of a live SQLite database is older than its last commit, so compensating from one
+  // would put back a database that never existed — the same defect the sealed image avoids.
+  const recoveryDatabase = join(recoveryRoot, `${basename(databaseDestination)}`);
+  if (hadDatabase) captureRollbackPointSync(databaseDestination, recoveryDatabase);
+  if (hadRuntime) copyPrivateTree(runtimeDestination, join(recoveryRoot, "runtime"));
+  if (hadPlist) copyPrivateFile(plistDestination, join(recoveryRoot, "plist"));
+  if (hadLauncher) copyPrivateFile(launcherDestination, join(recoveryRoot, "launcher"));
+
+  /** Puts back every half of the previous generation, including its database. */
+  const compensate = (): void => {
+    // Test-only: the fault this row exists for is compensation itself failing (a full disk
+    // during `copyPrivateTree`, a `restoreDatabase` refusal) — not the failure that triggered
+    // compensation, which every other `failAfter` value already exercises. Thrown here, before
+    // any of the puts-back below run, so the recovery copy this call would have consumed is still
+    // exactly what was captured above.
+    if (options.failAfter === "compensate") {
+      throw acpError(ReasonCode.INTERNAL_ERROR, "injected failure inside compensate", {});
     }
-    const intact = (what: string): void => {
-      assertDestinationIntact(fs, plan.runtime, "the runtime install root");
-      assertDestinationIntact(fs, plan.plist, "the plist destination");
-      assertDestinationIntact(fs, plan.launcher, "the launcher destination");
-      assertDestinationIntact(fs, plan.database, "the database destination");
-      void what;
-    };
-    intact("before securing recovery");
-    /**
-     * The live-database check, the same one at every call. With a replacement image it also holds
-     * the staged copy to the bytes that passed validation, and the live file to the source the image
-     * was converted from.
-     */
-    const checkLiveDatabase = (): ApprovedMigrationSinceSeal | null => {
-      if (staged.replacement === undefined) {
-        return assertLiveDatabaseAtSealOrApprovedMigration(staged.manifest, staged.stageRoot, staged.databasePath);
-      }
-      const stagedSha256 = hashFile(staged.databasePath);
-      if (stagedSha256 !== staged.replacement.imageSha256) {
-        throw acpError(ReasonCode.INTERNAL_ERROR, "the staged replacement database is not the image that was validated", {
-          expected: staged.replacement.imageSha256,
-          actual: stagedSha256,
-        });
-      }
-      return assertLiveDatabaseAtReplacement(staged.manifest, staged.stageRoot, staged.databasePath, staged.replacement);
-    };
-    // Again, immediately before the first mutation. The validation staging ran is not enough on its
-    // own: staging copies the whole closure, and a write that lands in that window is still a write
-    // this rollback would discard. A refusal here has changed nothing.
-    const approvedMigration = checkLiveDatabase();
-
-    // A sibling of the stage parent, deliberately not nested under `staged.stageRoot`: the stage is
-    // exactly what `rollbackToSealedPair`'s own `finally` removes once this call returns *or*
-    // throws, and it is exactly what a caller's own failure handling (`install-launchd.sh`'s
-    // `rollback` branch) `rm -rf`s wholesale when this call fails. A recovery copy nested under
-    // either is deleted by the same cleanup its own failure is supposed to survive — measured: with
-    // it nested there, a compensation that itself throws (full disk, a refused restore) leaves no
-    // copy of the previous generation anywhere, which is not a smaller failure than the rollback it
-    // was protecting against. `staged.stageRoot` is always `join(stageParent, ".rollback-stage-…")`
-    // (see `stageRollbackPair`), so its grandparent is the directory the caller passed as
-    // `stageParent` — one level above the whole staging tree either cleanup removes.
-    const recoveryParent = dirname(dirname(staged.stageRoot));
-    mkdirSync(recoveryParent, { recursive: true, mode: 0o700 });
-    const recoveryRoot = join(recoveryParent, `.rollback-recovery-${staged.pairId}-${process.pid}-${randomUUID()}`);
-    mkdirSync(recoveryRoot, { mode: 0o700 });
-    chmodSync(recoveryRoot, 0o700);
-    const hadRuntime = plan.runtime.identity !== null;
-    const hadPlist = plan.plist.identity !== null;
-    const hadLauncher = plan.launcher.identity !== null;
-    const hadDatabase = plan.database.identity !== null;
-
-    // The prior database is secured through the supported WAL-complete path, not copied. A file
-    // copy of a live SQLite database is older than its last commit, so compensating from one
-    // would put back a database that never existed — the same defect the sealed image avoids.
-    const recoveryDatabase = join(recoveryRoot, `${basename(databaseDestination)}`);
-    if (hadDatabase) captureRollbackPointSync(databaseDestination, recoveryDatabase);
-    if (hadRuntime) copyPrivateTree(runtimeDestination, join(recoveryRoot, "runtime"));
-    if (hadPlist) copyPrivateFile(plistDestination, join(recoveryRoot, "plist"));
-    if (hadLauncher) copyPrivateFile(launcherDestination, join(recoveryRoot, "launcher"));
-
-    /** Puts back every half of the previous generation, including its database. */
-    const compensate = (): void => {
-      // Test-only: the fault this row exists for is compensation itself failing (a full disk
-      // during `copyPrivateTree`, a `restoreDatabase` refusal) — not the failure that triggered
-      // compensation, which every other `failAfter` value already exercises. Thrown here, before
-      // any of the puts-back below run, so the recovery copy this call would have consumed is still
-      // exactly what was captured above.
-      if (options.failAfter === "compensate") {
-        throw acpError(ReasonCode.INTERNAL_ERROR, "injected failure inside compensate", {});
-      }
-      if (hadRuntime) {
-        rmSync(runtimeDestination, { recursive: true, force: true });
-        copyPrivateTree(join(recoveryRoot, "runtime"), runtimeDestination);
-      } else rmSync(runtimeDestination, { recursive: true, force: true });
-      // Unlink first, always. `copyFileSync` onto an existing name *follows* a symbolic link, so
-      // a compensation that copied straight over the destination would write the recovered plist
-      // through whatever link had replaced it — measured: the attacker's file received the old
-      // plist while the deployment kept the intruder. Removing the name first unlinks the link
-      // itself and never the thing it points at.
-      rmSync(plistDestination, { force: true });
-      if (hadPlist) {
-        copyFileSync(join(recoveryRoot, "plist"), plistDestination);
-        chmodSync(plistDestination, PRIVATE_FILE_MODE);
-      }
-      rmSync(launcherDestination, { force: true });
-      if (hadLauncher) {
-        copyFileSync(join(recoveryRoot, "launcher"), launcherDestination);
-        chmodSync(launcherDestination, 0o700);
-      }
-      // The database last, and only when this call actually replaced it: restoring an image over
-      // a database nothing touched would be a mutation performed by the compensation itself.
-      if (hadDatabase && databaseReplaced) {
-        restoreDatabase(databaseDestination, recoveryDatabase);
-      }
-    };
-
-    let databaseReplaced = false;
-    try {
-      if (options.failAfter === "recovery") {
-        throw acpError(ReasonCode.INTERNAL_ERROR, "injected failure after recovery", {});
-      }
-
-      options.onStep?.("runtime");
-      intact("before installing the runtime");
+    if (hadRuntime) {
       rmSync(runtimeDestination, { recursive: true, force: true });
-      copyPrivateTree(staged.runtimeRoot, runtimeDestination);
-      // `"compensate"` needs a real failure to reach `compensate()` at all — this point works
-      // equally well for that, since compensation runs identically no matter which step triggered
-      // it. The fault under test is inside `compensate()` itself, checked at its own top.
-      if (options.failAfter === "runtime" || options.failAfter === "compensate") {
-        throw acpError(ReasonCode.INTERNAL_ERROR, "injected failure after runtime", {});
-      }
-
-      options.onStep?.("plist");
-      assertDestinationIntact(fs, plan.plist, "the plist destination");
-      rmSync(plistDestination, { force: true });
-      copyFileSync(staged.plistPath, plistDestination);
+      copyPrivateTree(join(recoveryRoot, "runtime"), runtimeDestination);
+    } else rmSync(runtimeDestination, { recursive: true, force: true });
+    // Unlink first, always. `copyFileSync` onto an existing name *follows* a symbolic link, so
+    // a compensation that copied straight over the destination would write the recovered plist
+    // through whatever link had replaced it — measured: the attacker's file received the old
+    // plist while the deployment kept the intruder. Removing the name first unlinks the link
+    // itself and never the thing it points at.
+    rmSync(plistDestination, { force: true });
+    if (hadPlist) {
+      copyFileSync(join(recoveryRoot, "plist"), plistDestination);
       chmodSync(plistDestination, PRIVATE_FILE_MODE);
-      if (options.failAfter === "plist") {
-        throw acpError(ReasonCode.INTERNAL_ERROR, "injected failure after plist", {});
-      }
-
-      options.onStep?.("launcher");
-      assertDestinationIntact(fs, plan.launcher, "the launcher destination");
-      rmSync(launcherDestination, { force: true });
-      copyFileSync(staged.launcherPath, launcherDestination);
-      chmodSync(launcherDestination, 0o700);
-      if (options.failAfter === "launcher") {
-        throw acpError(ReasonCode.INTERNAL_ERROR, "injected failure after launcher", {});
-      }
-
-      // The sealed generation restores its own database: its state-admin, under its Node. Running
-      // the current build's restore here would be the defect this pair exists to prevent, one
-      // layer down — pair A's image installed by generation B's code.
-      //
-      // The *resolved* path, and this is not tidiness. A Node entrypoint decides whether it is the
-      // program being run by comparing `import.meta.url` — which is always the real path — against
-      // `process.argv[1]` as given. Hand it a path that traverses a symlink and the comparison
-      // fails, the CLI's main guard never fires, and the process exits 0 having done nothing.
-      // Measured: `/var/...` versus `/private/var/...` on macOS produced a rollback that reported
-      // success and restored no database at all.
-      options.onStep?.("database");
-      assertDestinationIntact(fs, plan.database, "the database destination");
-      const installedRuntime = realpathSync(runtimeDestination);
-      const installedStateAdmin = join(installedRuntime, identity.runtime.stateAdmin);
-      const installedNode = join(installedRuntime, identity.runtime.nodeExecutable);
-      if (options.failAfter === "restoreHelper") {
-        throw acpError(ReasonCode.INTERNAL_ERROR, "injected failure after restoreHelper", {});
-      }
-      // A write during the runtime, plist and launcher copies is a write this database step would
-      // discard. Only a replacement install repeats the check here: it is what has to show that no
-      // write lies between the last comparison and the replacement. Nothing is replaced yet, so a
-      // refusal compensates the three steps above and leaves the database as it is.
-      //
-      // Limit, stated rather than hidden: nothing is held from here to the rename inside the restore
-      // child, so a write in that interval is not excluded by this process. The state lock cannot be
-      // held across it, because the sealed state-admin restore refuses while any live process holds
-      // `agentcpd.lock` (this one included), and that code is the sealed generation's, not ours to
-      // change. What narrows the interval is outside this process: the installer has stopped the job,
-      // and the restore re-checks the lock itself before it validates, copies and renames. The check
-      // below includes a non-empty `-wal`, which the main-file hash alone cannot see.
-      if (staged.replacement !== undefined) checkLiveDatabase();
-      databaseReplaced = true;
-      try {
-        execFileSync(
-          installedNode,
-          [installedStateAdmin, "restore", staged.databasePath, "--database", databaseDestination, "--confirm-restore"],
-          { encoding: "utf8", stdio: "pipe", timeout: RESTORE_TIMEOUT_MS, killSignal: "SIGKILL" },
-        );
-      } catch (restoreError) {
-        // A restore that outlives its bound is a refusal, not a wait: the install ends here and the
-        // handler below puts the previous generation back, the database from the recovery point.
-        if ((restoreError as { code?: string }).code === "ETIMEDOUT") {
-          throw acpError(
-            ReasonCode.INTERNAL_ERROR,
-            `the sealed state-admin restore did not finish within ${RESTORE_TIMEOUT_MS / 1000} seconds`,
-            { databaseDestination, timeoutMs: RESTORE_TIMEOUT_MS },
-          );
-        }
-        throw restoreError;
-      }
-      // Exit zero is a claim, not a result. Whatever the sealed state-admin did, the destination
-      // now has to be the image that was staged, byte for byte, or this rollback did not happen.
-      const restoredDigest = hashFile(databaseDestination);
-      const stagedDigest = hashFile(staged.databasePath);
-      if (restoredDigest !== stagedDigest || (staged.replacement !== undefined && restoredDigest !== staged.replacement.imageSha256)) {
-        throw acpError(ReasonCode.INTERNAL_ERROR, "the restore reported success without installing the sealed image", {
-          databaseDestination,
-          expected: stagedDigest,
-          actual: restoredDigest,
-        });
-      }
-      if (options.failAfter === "database") {
-        throw acpError(ReasonCode.INTERNAL_ERROR, "injected failure after database", {});
-      }
-
-      if (options.failAfter === "cleanup") {
-        throw acpError(ReasonCode.INTERNAL_ERROR, "injected failure after cleanup", {});
-      }
-
-      // The recovery copy's only job was to let a *failed* compensation put the previous
-      // generation back. It succeeded without needing to, so the copy is now redundant with the
-      // sealed pair still sitting under `pair_root` — and, unlike that pair, it has no bound and no
-      // owner once this call returns. Removed here, on the one path that reaches this line, rather
-      // than left for a caller that was never told it existed.
-      rmSync(recoveryRoot, { recursive: true, force: true });
-
-      return {
-        pairId: staged.pairId,
-        generation: identity.service.generation,
-        runtimeRoot: runtimeDestination,
-        plistPath: plistDestination,
-        launcherPath: launcherDestination,
-        databasePath: databaseDestination,
-        ...(approvedMigration === null ? {} : { approvedMigration }),
-        ...(staged.replacement === undefined ? {} : { replacementImageSha256: staged.replacement.imageSha256 }),
-        recoveryRoot: null,
-      };
-    } catch (error) {
-      try {
-        compensate();
-      } catch (compensationError) {
-        // The original error must not be replaced: whatever caused the rollback to fail is still
-        // the reason a human needs, and losing it behind a generic "compensation also failed"
-        // rethrow is how "behaving correctly while failing" — this module's whole justification —
-        // stops being true right when it matters most. So the thrown error keeps the original's
-        // reason code and message, and gains evidence naming the compensation failure and the
-        // surviving recovery copy — moved outside the stage above specifically so it is still there
-        // to name.
-        const evidence: Record<string, unknown> = isAcpError(error) ? { ...error.evidence } : {};
-        evidence["compensationFailed"] = true;
-        evidence["recoveryRoot"] = recoveryRoot;
-        evidence["compensationError"] = isAcpError(compensationError)
-          ? { reasonCode: compensationError.reasonCode, message: compensationError.message, evidence: compensationError.evidence }
-          : { message: compensationError instanceof Error ? compensationError.message : String(compensationError) };
-        if (isAcpError(error)) {
-          throw acpError(error.reasonCode, error.message, evidence);
-        }
-        throw acpError(ReasonCode.INTERNAL_ERROR, error instanceof Error ? error.message : String(error), evidence);
-      }
-      throw error;
     }
-  } finally {
-    fs.dispose();
+    rmSync(launcherDestination, { force: true });
+    if (hadLauncher) {
+      copyFileSync(join(recoveryRoot, "launcher"), launcherDestination);
+      chmodSync(launcherDestination, 0o700);
+    }
+    // The database last, and only when this call actually replaced it: restoring an image over
+    // a database nothing touched would be a mutation performed by the compensation itself.
+    if (hadDatabase && databaseReplaced) {
+      restoreDatabase(databaseDestination, recoveryDatabase);
+    }
+  };
+
+  let databaseReplaced = false;
+  try {
+    if (options.failAfter === "recovery") {
+      throw acpError(ReasonCode.INTERNAL_ERROR, "injected failure after recovery", {});
+    }
+
+    rmSync(runtimeDestination, { recursive: true, force: true });
+    copyPrivateTree(staged.runtimeRoot, runtimeDestination);
+    // `"compensate"` needs a real failure to reach `compensate()` at all — this point works
+    // equally well for that, since compensation runs identically no matter which step triggered
+    // it. The fault under test is inside `compensate()` itself, checked at its own top.
+    if (options.failAfter === "runtime" || options.failAfter === "compensate") {
+      throw acpError(ReasonCode.INTERNAL_ERROR, "injected failure after runtime", {});
+    }
+
+    rmSync(plistDestination, { force: true });
+    copyFileSync(staged.plistPath, plistDestination);
+    chmodSync(plistDestination, PRIVATE_FILE_MODE);
+    if (options.failAfter === "plist") {
+      throw acpError(ReasonCode.INTERNAL_ERROR, "injected failure after plist", {});
+    }
+
+    rmSync(launcherDestination, { force: true });
+    copyFileSync(staged.launcherPath, launcherDestination);
+    chmodSync(launcherDestination, 0o700);
+    if (options.failAfter === "launcher") {
+      throw acpError(ReasonCode.INTERNAL_ERROR, "injected failure after launcher", {});
+    }
+
+    // The sealed generation restores its own database: its state-admin, under its Node. Running
+    // the current build's restore here would be the defect this pair exists to prevent, one
+    // layer down — pair A's image installed by generation B's code.
+    //
+    // The *resolved* path, and this is not tidiness. A Node entrypoint decides whether it is the
+    // program being run by comparing `import.meta.url` — which is always the real path — against
+    // `process.argv[1]` as given. Hand it a path that traverses a symlink and the comparison
+    // fails, the CLI's main guard never fires, and the process exits 0 having done nothing.
+    // Measured: `/var/...` versus `/private/var/...` on macOS produced a rollback that reported
+    // success and restored no database at all.
+    const installedRuntime = realpathSync(runtimeDestination);
+    const installedStateAdmin = join(installedRuntime, identity.runtime.stateAdmin);
+    const installedNode = join(installedRuntime, identity.runtime.nodeExecutable);
+    if (options.failAfter === "restoreHelper") {
+      throw acpError(ReasonCode.INTERNAL_ERROR, "injected failure after restoreHelper", {});
+    }
+    // A write during the runtime, plist and launcher copies is a write this database step would
+    // discard. Only a replacement install repeats the check here: it is what has to show that no
+    // write lies between the last comparison and the replacement. Nothing is replaced yet, so a
+    // refusal compensates the three steps above and leaves the database as it is.
+    //
+    // Limit, stated rather than hidden: nothing is held from here to the rename inside the restore
+    // child, so a write in that interval is not excluded by this process. The state lock cannot be
+    // held across it, because the sealed state-admin restore refuses while any live process holds
+    // `agentcpd.lock` (this one included), and that code is the sealed generation's, not ours to
+    // change. What narrows the interval is outside this process: the installer has stopped the job,
+    // and the restore re-checks the lock itself before it validates, copies and renames. The check
+    // below includes a non-empty `-wal`, which the main-file hash alone cannot see.
+    if (staged.replacement !== undefined) checkLiveDatabase();
+    databaseReplaced = true;
+    try {
+      execFileSync(
+        installedNode,
+        [installedStateAdmin, "restore", staged.databasePath, "--database", databaseDestination, "--confirm-restore"],
+        { encoding: "utf8", stdio: "pipe", timeout: RESTORE_TIMEOUT_MS, killSignal: "SIGKILL" },
+      );
+    } catch (restoreError) {
+      // A restore that outlives its bound is a refusal, not a wait: the install ends here and the
+      // handler below puts the previous generation back, the database from the recovery point.
+      if ((restoreError as { code?: string }).code === "ETIMEDOUT") {
+        throw acpError(
+          ReasonCode.INTERNAL_ERROR,
+          `the sealed state-admin restore did not finish within ${RESTORE_TIMEOUT_MS / 1000} seconds`,
+          { databaseDestination, timeoutMs: RESTORE_TIMEOUT_MS },
+        );
+      }
+      throw restoreError;
+    }
+    // Exit zero is a claim, not a result. Whatever the sealed state-admin did, the destination
+    // now has to be the image that was staged, byte for byte, or this rollback did not happen.
+    const restoredDigest = hashFile(databaseDestination);
+    const stagedDigest = hashFile(staged.databasePath);
+    if (restoredDigest !== stagedDigest || (staged.replacement !== undefined && restoredDigest !== staged.replacement.imageSha256)) {
+      throw acpError(ReasonCode.INTERNAL_ERROR, "the restore reported success without installing the sealed image", {
+        databaseDestination,
+        expected: stagedDigest,
+        actual: restoredDigest,
+      });
+    }
+    if (options.failAfter === "database") {
+      throw acpError(ReasonCode.INTERNAL_ERROR, "injected failure after database", {});
+    }
+
+    if (options.failAfter === "cleanup") {
+      throw acpError(ReasonCode.INTERNAL_ERROR, "injected failure after cleanup", {});
+    }
+
+    // The recovery copy's only job was to let a *failed* compensation put the previous
+    // generation back. It succeeded without needing to, so the copy is now redundant with the
+    // sealed pair still sitting under `pair_root` — and, unlike that pair, it has no bound and no
+    // owner once this call returns. Removed here, on the one path that reaches this line, rather
+    // than left for a caller that was never told it existed.
+    rmSync(recoveryRoot, { recursive: true, force: true });
+
+    return {
+      pairId: staged.pairId,
+      generation: identity.service.generation,
+      runtimeRoot: runtimeDestination,
+      plistPath: plistDestination,
+      launcherPath: launcherDestination,
+      databasePath: databaseDestination,
+      ...(approvedMigration === null ? {} : { approvedMigration }),
+      ...(staged.replacement === undefined ? {} : { replacementImageSha256: staged.replacement.imageSha256 }),
+      recoveryRoot: null,
+    };
+  } catch (error) {
+    try {
+      compensate();
+    } catch (compensationError) {
+      // The original error must not be replaced: whatever caused the rollback to fail is still
+      // the reason a human needs, and losing it behind a generic "compensation also failed"
+      // rethrow is how "behaving correctly while failing" — this module's whole justification —
+      // stops being true right when it matters most. So the thrown error keeps the original's
+      // reason code and message, and gains evidence naming the compensation failure and the
+      // surviving recovery copy — moved outside the stage above specifically so it is still there
+      // to name.
+      const evidence: Record<string, unknown> = isAcpError(error) ? { ...error.evidence } : {};
+      evidence["compensationFailed"] = true;
+      evidence["recoveryRoot"] = recoveryRoot;
+      evidence["compensationError"] = isAcpError(compensationError)
+        ? { reasonCode: compensationError.reasonCode, message: compensationError.message, evidence: compensationError.evidence }
+        : { message: compensationError instanceof Error ? compensationError.message : String(compensationError) };
+      if (isAcpError(error)) {
+        throw acpError(error.reasonCode, error.message, evidence);
+      }
+      throw acpError(ReasonCode.INTERNAL_ERROR, error instanceof Error ? error.message : String(error), evidence);
+    }
+    throw error;
   }
 };
 

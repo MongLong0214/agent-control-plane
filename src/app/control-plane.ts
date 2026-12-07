@@ -22,7 +22,7 @@ import { WorkReadiness } from "../core/work-readiness.ts";
 import { ArtifactStore, type EvidenceWriterSet } from "../db/artifacts.ts";
 import { Db } from "../db/database.ts";
 import type { SingleInstanceLock } from "../daemon/single-instance.ts";
-import { databaseSidecarPaths, ensurePrivateDirectory } from "../db/state-preflight.ts";
+import { ensurePrivateDirectory } from "../db/state-preflight.ts";
 import { ArtifactKind, Role, SessionLifecycle, roleKeyFor } from "../domain/types.ts";
 import {
   ManagedWriteGuard,
@@ -275,24 +275,6 @@ export const readOwnerIdentities = (file: string): OwnerIdentity[] => {
       return [{ channel: line.slice(0, at), actor: line.slice(at + 1) }];
     });
 };
-
-/**
- * Paths below the production state root that verification must not read.
- *
- * The state root is derived from the database location, so backups, manifests, capacity
- * readings, secrets, locks and runtime files are covered without a hand-maintained filename
- * list. The database family is also named explicitly: SQLite's WAL, shared-memory and
- * rollback-journal files are siblings of the database rather than children of it.
- */
-export const controlPlaneStateDenyReadPaths = (
-  databasePath: string,
-  additionalRoots: readonly string[] = [],
-): string[] => [
-  dirname(databasePath),
-  databasePath,
-  ...databaseSidecarPaths(databasePath),
-  ...additionalRoots,
-];
 
 /**
  * Composition root.
@@ -787,22 +769,6 @@ export class ControlPlane {
       this.verification.attachCi(this.github.ciEvidenceSource());
       this.verification.attachManifests((digest) => this.projects.manifest(digest));
       this.verification.attachRuns((runId) => this.runs.get(runId));
-      // Production lays the disposable worktrees below the state root. The sandbox denies
-      // that encompassing root and then explicitly re-allows only the current worktree, so
-      // the root's other children remain unreadable. The database family is derived from the
-      // same path for SQLite's WAL, shared-memory and rollback-journal siblings.
-      this.verification.setDenyReadPaths(controlPlaneStateDenyReadPaths(config.databasePath, [
-        // The production defaults are already below dirname(databasePath). Keep explicit
-        // non-default roots denied as well, so customizing a deployment cannot weaken the
-        // previous secret/capacity boundary or leave a sibling managed worktree readable.
-        config.worktreeRoot,
-        config.capacityDir,
-        config.secretsDir,
-        runtimeRoot,
-        // The App private key and its env file: added after this lane was branched.
-        ...this.credentials.sensitivePaths(),
-      ]));
-
       this.repair = new RepairService(
         this.db, this.clock, this.audit, this.artifacts, this.claims, this.worktrees,
         this.repositories, this.guard, this.#repairWorktreeAuthority,

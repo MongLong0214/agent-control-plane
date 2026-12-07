@@ -589,18 +589,11 @@ describe("a rollback installs one whole generation", () => {
     const closure = buildRealClosure(fixture.root);
     const sealed = await sealRollbackPair(fixture.pairsRoot, fixture.sourcesFor("generation-a", closure));
 
-    // The pair carries the interpreter and the native addon, with the bits that let them run.
+    // The pair carries the interpreter, with the bits that let it run.
     const inventory = new Map(sealed.manifest.inventory.map((m) => [m.path, m]));
     const sealedNode = inventory.get("runtime/bin/node");
     expect(sealedNode, "the pair does not carry a Node executable").toBeDefined();
     expect(sealedNode!.mode & 0o111, "the sealed interpreter lost its execute bit").not.toBe(0);
-    // Specifically `acp_fd_vfs.{dylib,so}` — better-sqlite3's own bundled `.node` addon is also in
-    // this inventory and would satisfy a bare `.node`/generic-addon check without proving anything
-    // about the extension `src/db/fd-vfs.ts` itself loads, which is the one B2 was about.
-    expect(
-      [...inventory.keys()].some((path) => path.endsWith("acp_fd_vfs.dylib") || path.endsWith("acp_fd_vfs.so")),
-      "the pair does not carry the acp_fd_vfs extension its runtime loads",
-    ).toBe(true);
 
     // Generation B is live. Its database has not moved past the seal: a pair it had moved past is
     // refused before anything here could run (SSOT U5). The live file is still not the sealed
@@ -941,46 +934,5 @@ describe("a rollback installs one whole generation", () => {
       /the restore reported success without installing the sealed image/,
     );
   });
-
-  it("refuses a destination swapped between the plan and the step that uses it", async () => {
-    const fixture = makeGenerationFixture("acp-rollback-toctou-");
-    new Db(fixture.databasePath).close();
-    probeDatabase(fixture.databasePath, "generation-a");
-    const sealed = await sealRollbackPair(
-      fixture.pairsRoot,
-      fixture.sourcesFor("generation-a", runtimeClosureFor(fixture.root, "generation-a")),
-    );
-    cpSync(runtimeClosureFor(fixture.root, "generation-b"), fixture.installRoot, { recursive: true });
-    writeFileSync(fixture.plistDestination, "<!-- generation-b plist -->\n", { mode: 0o600 });
-    writeFileSync(fixture.launcherDestination, "#!/bin/bash\n# generation-b\n", { mode: 0o700 });
-    const launcherBefore = readFileSync(fixture.launcherDestination, "utf8");
-
-    const staged = stageRollbackPair(
-      sealed.root,
-      fixture.expectation(sealed.pairId, sealed.indexDigest),
-      join(fixture.root, "stage"),
-    );
-
-    // The window a pathname-based rollback cannot see: the plan is frozen, and the plist is
-    // replaced by a symlink pointing somewhere else before the step that writes it runs. A
-    // re-check that walked the path again would follow the link and agree.
-    const elsewhere = join(fixture.root, "attacker-target");
-    writeFileSync(elsewhere, "not the deployment\n", { mode: 0o600 });
-    expect(() =>
-      applyRollbackPair(staged, {
-        onStep: (step) => {
-          if (step !== "plist") return;
-          rmSync(fixture.plistDestination, { force: true });
-          symlinkSync(elsewhere, fixture.plistDestination);
-        },
-      }),
-    ).toThrow(/no longer the object that was verified/);
-
-    // The attacker's file was not written through, and the previous generation is whole again.
-    expect(readFileSync(elsewhere, "utf8")).toBe("not the deployment\n");
-    expect(installedGeneration(fixture.installRoot)).toBe("generation-b");
-    expect(readFileSync(fixture.launcherDestination, "utf8")).toBe(launcherBefore);
-    expect(databaseMarkers(fixture.databasePath)).toEqual(["generation-a"]);
-  }, 120_000);
 
 });

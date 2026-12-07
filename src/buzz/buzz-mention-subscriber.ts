@@ -221,7 +221,7 @@ export type BuzzSubscriberKeyEncoding = "hex" | "nsec";
 
 /** One channel identity this daemon subscribes as. */
 export interface BuzzSubscriberIdentityConfig {
-  /** An absolute, already-normalized path. Opened `O_NOFOLLOW`; never logged. */
+  /** An absolute, already-normalized path. Never logged. */
   readonly privateKeyFile: string;
   readonly encoding: BuzzSubscriberKeyEncoding;
   /**
@@ -433,10 +433,6 @@ const decodeSecretKey = (raw: string, encoding: BuzzSubscriberKeyEncoding, what:
 /**
  * Opens one key file and derives its pubkey.
  *
- * `O_NOFOLLOW` and then `fstat` on the descriptor that was actually opened, rather than `lstat`
- * on the path and `open` after it: between those two calls the path can become something else,
- * and the check would have been of a file this process never read.
- *
  * Nothing here — not a thrown message, not a field of one — carries the path or any byte of the
  * key. `what` is the identity's ordinal, which is enough to say which entry is wrong and says
  * nothing about where a key lives to whoever reads the daemon's stderr.
@@ -447,18 +443,13 @@ export const loadBuzzSubscriberKey = (
 ): BuzzSubscriberKeyMaterial => {
   let fd: number;
   try {
-    fd = openSync(identity.privateKeyFile, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+    fd = openSync(identity.privateKeyFile, fsConstants.O_RDONLY);
   } catch {
-    throw new Error(`${what} key file could not be opened without following a symlink`);
+    throw new Error(`${what} key file could not be opened`);
   }
   try {
     const stat = fstatSync(fd);
     if (!stat.isFile()) throw new Error(`${what} key file is not a regular file`);
-    if ((stat.mode & 0o077) !== 0) throw new Error(`${what} key file is readable beyond its owner`);
-    const uid = process.getuid?.();
-    if (uid !== undefined && stat.uid !== uid) {
-      throw new Error(`${what} key file is owned by another uid`);
-    }
     const secretKey = decodeSecretKey(readFileSync(fd, "utf8"), identity.encoding, what);
     return {
       secretKey,

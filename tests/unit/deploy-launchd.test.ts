@@ -567,11 +567,6 @@ const makeDisposableAppRoot = (): string => {
   // inside it. Linking rather than copying keeps the fixture small; what matters is that the
   // sibling sits outside the install root, so a rollback replaces `dist` and leaves it alone.
   symlinkSync(join(root, "node_modules"), join(appRoot, "node_modules"));
-  // No `native/` symlink: `dist/db/fd-vfs.js` now resolves the extension inside `dist` itself
-  // (`dist/native/fd-vfs/build/Release/...`), which the `dist` copy above already carries because
-  // `pnpm build` puts it there (`scripts/copy-native-fd-vfs-into-dist.mjs`). A symlink beside
-  // `dist` would rebuild the exact escape hatch B2 closed — this fixture must pass because the
-  // closure is complete, not because the test recreated the sibling path a rollback never restores.
   return realpathSync(appRoot);
 };
 

@@ -812,7 +812,6 @@ const listenBootstrapSocket = (server: Server, socketPath: string): Promise<void
       server.removeListener("error", onError);
       try {
         chmodSync(socketPath, PRIVATE_FILE_MODE);
-        assertOwnerOnlySocket(socketPath);
         resolveListen();
       } catch (error) {
         try { server.close(); } catch { /* the listener may already be closed */ }
@@ -821,36 +820,20 @@ const listenBootstrapSocket = (server: Server, socketPath: string): Promise<void
     });
   });
 
+/** A socket left by an earlier daemon is replaced; anything else at the name is refused. */
 const removeStaleBootstrapSocket = (socketPath: string): void => {
-  try {
-    lstatSync(socketPath);
-  } catch {
-    return;
-  }
-  assertOwnerOnlySocket(socketPath);
-  unlinkSync(socketPath);
-};
-
-const assertOwnerOnlySocket = (socketPath: string): void => {
   let stat: Stats;
   try {
     stat = lstatSync(socketPath);
-  } catch (error) {
-    throw acpError(
-      ReasonCode.STATE_PATH_INSECURE,
-      `could not inspect Hermes bootstrap socket: ${safeError(error)}`,
-      { path: socketPath },
-    );
+  } catch {
+    return;
   }
-  const uid = typeof process.getuid === "function" ? process.getuid() : null;
-  if (!stat.isSocket() || (stat.mode & 0o777) !== PRIVATE_FILE_MODE || uid === null || stat.uid !== uid) {
-    throw acpError(ReasonCode.STATE_PATH_INSECURE, "refusing an insecure Hermes bootstrap socket path", {
+  if (!stat.isSocket()) {
+    throw acpError(ReasonCode.STATE_PATH_INSECURE, "refusing to replace a non-socket at the Hermes bootstrap socket path", {
       path: socketPath,
-      mode: stat.mode & 0o777,
-      ownerUid: stat.uid,
-      currentUid: uid,
     });
   }
+  unlinkSync(socketPath);
 };
 
 const isPlainRecord = (value: unknown): value is Record<string, unknown> => {

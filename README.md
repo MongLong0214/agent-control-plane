@@ -54,7 +54,7 @@ The owner is not a role. Owner decisions arrive through authenticated ingress, a
 
 1. The CEO creates a run (`run_create`) and dispatches it (`run_dispatch`). A run has an execution mode of `SIMPLE`, `STANDARD` or `GUARDED`.
 2. The CTO submits a plan (`plan_submit`). Workers build in disposable worktrees under resource claims.
-3. The candidate is frozen. Verification commands run against that snapshot and the approved contract digest in a seatbelt sandbox.
+3. The candidate is frozen. Verification commands run against that snapshot and the approved contract digest in a disposable worktree.
 4. After verification passes, the control plane starts a blind review itself. No CTO or CEO operation requests or skips it.
 5. With the CTO's final approval and no blocker findings, the daemon assembles the production-ready packet. On the CEO's `CONFIRM`, the daemon publishes `acp-production-gate`, merges, and runs post-merge verification.
 
@@ -90,7 +90,7 @@ Each invariant is enforced at the lowest layer that can see the violation, in ty
 
 ## Requirements
 
-- macOS. The verification and reviewer sandboxes use `sandbox-exec` seatbelt profiles, and CI runs the main job on `macos-15`.
+- macOS. The worker and reviewer sandboxes use `sandbox-exec` seatbelt profiles, and CI runs the main job on `macos-15`.
 - Node `^22.18.0 || >=24` (`engines` in [`package.json`](package.json)). CI uses `22.23.2`.
 - [pnpm](https://pnpm.io/). Installing also builds this project's native addons through `postinstall` ([ADR-0010](docs/adr/ADR-0010-native-addon-build-and-load-convention.md)), so a C/C++ toolchain is needed.
 
@@ -194,7 +194,7 @@ For health, run `agentctl doctor`, or read the latest report the daemon wrote to
 ## Security model
 
 - **Credentials.** The GitHub authority credential is held in a local secret store outside every project repository and is read only by the daemon. It is never placed in the environment of a CTO, worker, reviewer or verification subprocess. The MCP and operator tokens are distinct and not stored in the plist.
-- **Verification sandbox.** Only the pinned manifest's declared commands run, against a disposable worktree, with a constructed environment and time, memory and output limits. A seatbelt profile confines writes and, by default, denies network access. If confinement is unavailable, the command does not run ([ADR-0004](docs/adr/ADR-0004-verification-sandbox-isolation.md)).
+- **Verification commands.** Only the pinned manifest's declared commands run, against a disposable worktree, in their own process group, with a constructed environment and time, memory and output limits.
 - **Blind reviewers.** Review is packet-only, with network egress limited to the selected provider through a loopback proxy. A failed isolation probe is `ISOLATION_LOST` ([reviewer egress](docs/reviewer-egress.md)).
 - **Merge gate.** A gate is trusted by creator identity, payload digest and exact head, not by its name ([ADR-0005](docs/adr/ADR-0005-trusted-github-credential-and-gate-provenance.md)).
 - **Local surfaces and ingress.** Sockets sit in an owner-only directory. Owner and actor messages are admitted by `IngressGuard` against declared identities, with replay protection ([ADR-0009](docs/adr/ADR-0009-owner-ingress-is-the-front-door.md)).
