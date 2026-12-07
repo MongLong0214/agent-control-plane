@@ -269,7 +269,7 @@ restart declares. The refusal exits 0, so `KeepAlive { SuccessfulExit = false }`
 stopped rather than retrying every `ThrottleInterval`; it leaves `migration-refusal.json` in the
 state directory and `agentctl daemon status` reports it with no daemon running. The installer
 therefore reports a failed start even though launchd retains the job. A database this build refuses
-as it stands (`MIGRATION_RECEIPT_MISMATCH`, `OWNER_DECISION_LABEL_PREDATES_GUARD`) uses the same record
+as it stands (`SCHEMA_VERSION_UNSUPPORTED`: older than v61, restore a v61 backup) uses the same record
 and status, and exits 0 only under the rendered plist, which sets `ACP_DAEMON_SUPERVISOR=launchd`; that 0
 is the stop signal, not a successful start. Run any other way, the same refusal exits 78 every time.
 Nothing reads an earlier record to choose the exit. `migration-plan`

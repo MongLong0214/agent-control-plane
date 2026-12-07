@@ -24,7 +24,7 @@ import {
   migrationRefusalPath,
   readMigrationApproval,
 } from "./migration-approval.ts";
-import { SCHEMA_VERSION, v51AnchorFallbackRoles } from "./migrations.ts";
+import { SCHEMA_VERSION } from "./migrations.ts";
 import { targetIdentityOf } from "./target-identity.ts";
 import { assertPrivateDatabaseFiles, assertPrivatePath, databaseSidecarPaths, ensurePrivateDirectory } from "./state-preflight.ts";
 
@@ -63,10 +63,7 @@ replaced database under <state-dir>/backups/ before installing the checked snaps
 migration-plan reads the database read-only and reports what a start with these bytes
 would do to it — the version it is at, the version this build declares, the ordered
 migrations between them, any approval already on file, and the last refusal report. It
-is the observation path that still answers when the daemon will not start. At v50 it also
-lists v51AnchorFallback: the roles v51 can anchor only at the migration itself, whose mail
-signed while the daemon is stopped for the upgrade will be refused; a deployment should not
-proceed while that list is non-empty.
+is the observation path that still answers when the daemon will not start.
 
 approve-migration is the owner's decision to let that happen. It refuses a live agentcpd
 lock, takes the recovery point the approval will rest on, and writes an approval naming
@@ -337,10 +334,6 @@ const offlineSchemaVersion = (databasePath: string): number => {
   }
 };
 
-/** `v51AnchorFallbackRoles` over a read-only handle: the plan never opens a writable one. */
-const readV51AnchorFallback = (databasePath: string): Array<{ roleKey: string; reason: string }> =>
-  withDatabaseSnapshot(databasePath, (copy) => v51AnchorFallbackRoles(copy));
-
 /**
  * The migration a daemon's first open would perform, performed alone (migrate-before-start).
  *
@@ -451,10 +444,6 @@ export const main = async (argv: string[]): Promise<number> => {
           approvalOnFile: readApprovalForReport(parsed.databasePath),
           approvalIsStale: version === SCHEMA_VERSION && existsSync(migrationApprovalPath(parsed.databasePath)),
           lastRefusal: readJsonIfPresent(migrationRefusalPath(parsed.databasePath)),
-          // FCR-11 — the roles v51 could anchor only at the migration itself, whose stop-window mail
-          // it will refuse; a deployment should not proceed while this is non-empty. Read from the
-          // database's own records at v50, the version that step runs on; null at any other.
-          v51AnchorFallback: version === 50 ? readV51AnchorFallback(parsed.databasePath) : null,
         },
         null,
         2,

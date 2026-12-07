@@ -7070,12 +7070,11 @@ export interface StartupDisposition {
  * Nothing else changes: a crash, a doctor block, a bad token still exit 1 and are still
  * retried.
  *
- * SEC-OD1 (FIX-SEC-R3 R3-01, CEO 80492af7; FIX-SEC-EXIT, CEO e620fb48 and e66caea6) — a database this
- * build refuses as it stands: a migration receipt another step wrote (MIGRATION_RECEIPT_MISMATCH), or an
- * owner decision claimed before the v47 guard (OWNER_DECISION_LABEL_PREDATES_GUARD). Both are refused
- * read-only, so the file is unchanged and the next start would refuse the same way. The refusal is
- * reported under its own code and written to the #738 refusal record, and the exit is decided from the
- * refusal this run confirmed and nothing else — never from a refusal already on record:
+ * A database this build refuses as it stands: one older than the oldest schema version it opens
+ * (SCHEMA_VERSION_UNSUPPORTED, #1551). It is refused read-only, so the file is unchanged and the next start
+ * would refuse the same way. The refusal is reported under its own code and written to the #738 refusal
+ * record, and the exit is decided from the refusal this run confirmed and nothing else — never from a
+ * refusal already on record:
  *
  * - Run directly, the process exits `DATABASE_REFUSED_EXIT_CODE` every time, so a manual run, or any
  *   supervisor other than this job's launchd, reads the start as failed.
@@ -7092,10 +7091,7 @@ export interface StartupDisposition {
  */
 export const DATABASE_REFUSED_EXIT_CODE = 78;
 
-const STANDING_DATABASE_REFUSALS: ReadonlySet<string> = new Set([
-  ReasonCode.MIGRATION_RECEIPT_MISMATCH,
-  ReasonCode.OWNER_DECISION_LABEL_PREDATES_GUARD,
-]);
+const STANDING_DATABASE_REFUSALS: ReadonlySet<string> = new Set([ReasonCode.SCHEMA_VERSION_UNSUPPORTED]);
 
 /** Whether the rendered launchd plist started this process (deploy/com.agentcontrolplane.agentcpd.plist.template). */
 const supervisedByLaunchd = (env: NodeJS.ProcessEnv): boolean => env["ACP_DAEMON_SUPERVISOR"] === "launchd";
@@ -7165,8 +7161,8 @@ if (isMainModule()) {
     process.stderr.write(`${JSON.stringify(disposition.body, null, 2)}\n`);
     if (isAcpError(err) && STANDING_DATABASE_REFUSALS.has(err.reasonCode)) {
       process.stderr.write(
-        `agentcpd refused to open the database as it stands (${err.reasonCode}). Nothing in it was changed ` +
-          "and no receipt is rewritten; it is not a released database to repair automatically. " +
+        `agentcpd refused to open the database as it stands (${err.reasonCode}). Nothing in it was changed; ` +
+          "restore a backup this build supports. " +
           (disposition.exitCode === 0
             ? "Exit 0 is the launchd stop signal (#738), not a successful start: the job stays stopped until it is started again.\n"
             : `Exit ${disposition.exitCode}: this start failed, and every start refuses the same way until the database changes.\n`) +

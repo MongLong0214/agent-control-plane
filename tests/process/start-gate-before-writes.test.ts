@@ -24,7 +24,6 @@ import { Daemon } from "../../src/daemon/daemon.ts";
 import type { StartGateConfig } from "../../src/daemon/start-gate.ts";
 import { SingleInstanceLock } from "../../src/daemon/single-instance.ts";
 import { Db } from "../../src/db/database.ts";
-import { approveMigration, migrationApprovalPath } from "../../src/db/migration-approval.ts";
 import { cleanupTempDirs, gitSync, makeRepo, tempDir } from "../helpers/fixtures.ts";
 import { DIGEST, LIVE, adoptedFixture } from "../helpers/adopted-ceo.ts";
 import { installGitHubAppCredential } from "../helpers/github-app-credential.ts";
@@ -160,31 +159,6 @@ const countOf = (path: string, sql: string): number => {
   }
 };
 
-const V25_LINEAGE = readFileSync(new URL("../fixtures/schema-v25-lineage.sql", import.meta.url), "utf8");
-const seedV25Database = (path: string): void => {
-  const raw = new Database(path);
-  try {
-    raw.function("acp_schema_migration_authorized", () => 1);
-    raw.exec(V25_LINEAGE);
-    for (const [version, id] of [
-      [20, "bootstrap-v20"],
-      [21, "v21-canonical-turns"],
-      [22, "v22-canonical-turn-ledger"],
-      [23, "v23-turn-claimed-at"],
-      [24, "v24-observation-ledger"],
-      [25, "v25-sources-name-admitted-messages"],
-    ] as const) {
-      raw
-        .prepare("INSERT INTO schema_migrations (version, migration_id, checksum, applied_at) VALUES (?, ?, ?, ?)")
-        .run(version, id, `sha256:${"b".repeat(64)}`, "2026-08-23T02:39:31.318Z");
-    }
-    raw.pragma("user_version = 25");
-  } finally {
-    raw.close();
-    chmodSync(path, 0o600);
-  }
-};
-
 const registerCheckout = (database: string, checkoutPath: string): void => {
   const raw = new Database(database);
   try {
@@ -238,25 +212,6 @@ describe("a start the doctor will refuse leaves the database as it found it (mig
 
     expectRefusedUntouched(result, database, before, "TRUSTED_GATE_CREDENTIAL_MISSING");
     expect(imageOf(database).header).toBe("0101");
-  }, 120_000);
-
-  it("item 1: an approved migration is neither applied nor its approval spent by a refused start", async () => {
-    const { home, root, database } = newHome();
-    seedV25Database(database);
-    const approval = approveMigration(database, "gate-before-open");
-    const before = imageOf(database);
-    expect(readFileSync(database).readUInt32BE(60)).toBe(25);
-
-    const result = await runToExit(home);
-
-    expectRefusedUntouched(result, database, before, "TRUSTED_GATE_CREDENTIAL_MISSING");
-    expect(readFileSync(database).readUInt32BE(60)).toBe(25);
-    // The approval is still the approval, spendable by the migration the owner chose to run.
-    expect(existsSync(migrationApprovalPath(database))).toBe(true);
-    expect(JSON.parse(readFileSync(migrationApprovalPath(database), "utf8")) as { approvedBy: string }).toMatchObject({
-      approvedBy: approval.approvedBy,
-    });
-    expect(crashLoopOf(root).lastRefusal?.databaseWritten).toBe(false);
   }, 120_000);
 
   it("item 1: an insecure worktree directory is refused and recorded, and creates no database", async () => {

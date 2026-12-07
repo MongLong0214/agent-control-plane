@@ -232,6 +232,6 @@ issue numbers and the review ids go in the commit message or the issue. A commen
 defect, fixed in the pull request that finds it. Apply this to the comment hunks a change touches;
 do not sweep beyond them.
 
-Three places are never edited for wording: comments inside `CREATE TRIGGER … END` bodies
+Two places are never edited for wording: comments inside `CREATE TRIGGER … END` bodies
 (`assertLoadBearingInvariants` compares the stored trigger SQL, comments included, with
-`schema.sql`), the frozen `schema-v*.sql` files, and SQL strings in `src/db/migrations.ts`.
+`schema.sql`), and SQL strings in `src/db/migrations.ts`.
