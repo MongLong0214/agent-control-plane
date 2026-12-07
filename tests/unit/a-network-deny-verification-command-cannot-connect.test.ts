@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:net";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
@@ -12,8 +12,9 @@ import { requireSeatbelt } from "../helpers/seatbelt.ts";
 afterAll(() => cleanupTempDirs());
 
 /**
- * A worktree holding the three probe scripts: a loopback TCP connect, a unix socket in the worktree
- * (named relatively, since an absolute temp path can exceed the 103-byte `sun_path`), and a start marker.
+ * A worktree holding the probe scripts: a loopback TCP connect, a unix socket in the worktree (named
+ * relatively, since an absolute temp path can exceed the 103-byte `sun_path`), a connect to a unix
+ * socket named by its argument, and a start marker.
  */
 const probeWorktree = (): string => {
   const worktree = tempDir("acp-network-deny-");
@@ -31,6 +32,12 @@ const probeWorktree = (): string => {
       "server.on('error', (e) => { console.error(e.code); process.exit(5); });\n" +
       "server.listen(path, () => net.connect(path).on('data', (d) => { console.log(String(d)); process.exit(0); })\n" +
       "  .on('error', (e) => { console.error(e.code); process.exit(4); }));\n",
+  );
+  writeFileSync(
+    join(worktree, "connect-unix.js"),
+    "const s = require('node:net').connect(process.argv[2]);\n" +
+      "s.on('data', (d) => { console.log(String(d)); process.exit(0); });\n" +
+      "s.on('error', (e) => { console.error(e.code); process.exit(3); });\n",
   );
   writeFileSync(join(worktree, "marker.js"), "require('node:fs').writeFileSync('started', 'yes');\n");
   return worktree;
@@ -62,6 +69,43 @@ describe("a verification command whose contract says network: deny", () => {
       const ipc = await run("deny-unix", "deny", ["node", "unix.js"]);
       expect(ipc.status, `${String(ipc.exitCode)} ${ipc.stderr}`).toBe("PASS");
       expect(ipc.stdout.trim()).toBe("ok");
+    } finally {
+      server.close();
+    }
+  });
+
+  /**
+   * The unix-socket exception covers the run's own worktree and scratch only. A listener elsewhere
+   * stands in for the daemon's and Hermes's sockets, which sit directly in the state root, outside
+   * every verification worktree and scratch. A symlink to it from inside the worktree does not bring
+   * it in: seatbelt judges the socket by where it was bound.
+   */
+  it("cannot connect to a unix socket outside its worktree and scratch, even through a link in its worktree", async (ctx) => {
+    requireSeatbelt(ctx);
+    const worktree = probeWorktree();
+    const outside = join(tempDir("acp-network-deny-outside-"), "daemon.sock");
+    const server = createServer((socket) => socket.end("daemon"));
+    await new Promise<void>((resolveListen) => server.listen(outside, () => resolveListen()));
+    symlinkSync(outside, join(worktree, "linked.sock"));
+    try {
+      const run = (id: string, network: "deny" | "allow", argv: string[]) =>
+        runVerificationCommand({ command: parseVerificationCommand({ id, argv, network }), worktreePath: worktree });
+
+      const direct = await run("deny-outside", "deny", ["node", "connect-unix.js", outside]);
+      expect(direct.status).toBe("FAIL");
+      expect(direct.stderr).toContain("EPERM");
+
+      const linked = await run("deny-linked", "deny", ["node", "connect-unix.js", "linked.sock"]);
+      expect(linked.status).toBe("FAIL");
+      expect(linked.stderr).toContain("EPERM");
+
+      // The listener is live: the same connect under allow reaches it.
+      const allowed = await run("allow-outside", "allow", ["node", "connect-unix.js", outside]);
+      expect(allowed.status, allowed.stderr).toBe("PASS");
+      expect(allowed.stdout.trim()).toBe("daemon");
+
+      const inside = await run("deny-inside", "deny", ["node", "unix.js"]);
+      expect(inside.status, inside.stderr).toBe("PASS");
     } finally {
       server.close();
     }
