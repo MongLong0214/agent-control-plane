@@ -1,4 +1,3 @@
-import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 
@@ -7,14 +6,12 @@ import { join } from "node:path";
  * whitespace-joined text, which cannot preserve the boundary between a real argv element and text
  * that merely sits inside one quoted positional argument.
  *
- * - Linux: reads `/proc/<pid>/cmdline`, the kernel's own NUL-separated argv buffer, unreinterpreted
- *   by any shell.
  * - Darwin: no procfs exists, and `sysctl(8)` has no named OID for `KERN_PROCARGS2` — that MIB
  *   takes a raw numeric array that includes the target pid, reachable only via the `sysctl(3)` C
  *   function. This loads the native addon at `native/peercred/src/peercred.cc`'s `processArgv`
  *   export, which calls it directly and returns each argv element as a raw `Buffer` (no encoding
  *   claim made in C++).
- * - Every other platform, and any failure on either path (process gone, permission denied, a
+ * - Every other platform, and any failure (process gone, permission denied, a
  *   native/kernel error, an argc/NUL-vector mismatch, or an argv element that is not valid UTF-8),
  *   returns `null`. "Unavailable" is one outcome here, not several a caller must distinguish —
  *   every caller of this treats `null` as fail-closed, never as a reason to fall back to rendered
@@ -87,28 +84,6 @@ const readDarwinArgv = (pid: number): readonly string[] | null => {
   return decodeElements(raw);
 };
 
-const readLinuxArgv = (pid: number): readonly string[] | null => {
-  let raw: Buffer;
-  try {
-    raw = readFileSync(`/proc/${pid}/cmdline`);
-  } catch {
-    return null;
-  }
-  // Empty (process gone, or a read that raced an exit) or not NUL-terminated at the end (a
-  // truncated read) both fail closed rather than being treated as a zero-or-partial-element argv.
-  if (raw.length === 0 || raw[raw.length - 1] !== 0) return null;
-  const elements: Buffer[] = [];
-  let start = 0;
-  for (let i = 0; i < raw.length; i += 1) {
-    if (raw[i] === 0) {
-      elements.push(raw.subarray(start, i));
-      start = i + 1;
-    }
-  }
-  if (elements.length === 0) return null;
-  return decodeElements(elements);
-};
-
 /**
  * Reads the real, OS-observed argv vector for `pid`. Returns `null` on any form of
  * unavailability — an unsupported platform, the process being gone, permission denied, a
@@ -117,9 +92,7 @@ const readLinuxArgv = (pid: number): readonly string[] | null => {
  */
 export const readProcessArgv = (pid: number): readonly string[] | null => {
   if (!Number.isSafeInteger(pid) || pid <= 0) return null;
-  if (process.platform === "linux") return readLinuxArgv(pid);
-  if (process.platform === "darwin") return readDarwinArgv(pid);
-  return null;
+  return readDarwinArgv(pid);
 };
 
 const readDarwinStartToken = (pid: number): string | null => {
@@ -135,27 +108,6 @@ const readDarwinStartToken = (pid: number): string | null => {
 };
 
 /**
- * `/proc/<pid>/stat`'s `comm` field (position 2) is parenthesized and may itself contain spaces or
- * parentheses, so the only reliable split point is the *last* `)` in the line — everything after
- * it is whitespace-separated fields starting at `state` (field 3). `starttime` is field 22, so
- * counted from `state` (index 0 in that remainder) it sits at index 19.
- */
-const readLinuxStartToken = (pid: number): string | null => {
-  let raw: string;
-  try {
-    raw = readFileSync(`/proc/${pid}/stat`, "utf8");
-  } catch {
-    return null;
-  }
-  const lastParen = raw.lastIndexOf(")");
-  if (lastParen === -1) return null;
-  const fields = raw.slice(lastParen + 1).trim().split(/\s+/);
-  const starttime = fields[19];
-  if (starttime === undefined || !/^\d+$/.test(starttime)) return null;
-  return `linux-clk:${starttime}`;
-};
-
-/**
  * An opaque, kernel-tracked process-start token at native resolution — never `ps -o lstart=`'s
  * rendered, whole-second, locale-dependent text, which cannot distinguish two processes started
  * within the same rendered second (a pid-reuse race can produce exactly that). Two calls for the
@@ -163,16 +115,12 @@ const readLinuxStartToken = (pid: number): string | null => {
  * one. `null` means unavailable — process gone, permission denied, or a native/kernel error — and
  * every caller treats that as fail-closed, never as a reason to fall back to rendered time.
  *
- * - Linux: `/proc/<pid>/stat`'s `starttime` field — clock ticks since boot, an opaque boot-local
- *   value never interpreted as a wall-clock time.
- * - Darwin: `proc_pidinfo(PROC_PIDTBSDINFO)`'s `pbi_start_tvsec`/`pbi_start_tvusec`, via the same
+ * Darwin: `proc_pidinfo(PROC_PIDTBSDINFO)`'s `pbi_start_tvsec`/`pbi_start_tvusec`, via the same
  *   native addon `readProcessArgv` loads.
  */
 export const readProcessStartToken = (pid: number): string | null => {
   if (!Number.isSafeInteger(pid) || pid <= 0) return null;
-  if (process.platform === "linux") return readLinuxStartToken(pid);
-  if (process.platform === "darwin") return readDarwinStartToken(pid);
-  return null;
+  return readDarwinStartToken(pid);
 };
 
 /**

@@ -190,45 +190,6 @@ export interface HermesGatewayDaemonNoticeOptions {
   path?: string;
 }
 
-/**
- * Whether the Gateway at `port` serves the signed daemon-notice route, without sending it anything: one `HEAD` to
- * the route, no body and no credential. The route is `POST`-only, so a Gateway that has it answers 405 with
- * `Allow: POST` and a Gateway that has not answers 404. `OPTIONS` cannot say: the Gateway's CORS middleware
- * answers it 403 for every path. Any other answer, or none, is "not confirmed", and the caller sends nothing.
- */
-export const probeDaemonNoticeRoute = (options: { port?: number; signal?: AbortSignal; timeoutMs?: number }):
-  Promise<{ supported: boolean; detail: string }> => new Promise((resolve) => {
-  const port = options.port ?? DEFAULT_HERMES_GATEWAY_PORT;
-  let done = false;
-  const cleanups: Array<() => void> = [];
-  const finish = (supported: boolean, detail: string, req?: ReturnType<typeof request>) => {
-    if (done) return;
-    done = true;
-    for (const cleanup of cleanups) cleanup();
-    resolve({ supported, detail });
-    req?.destroy();
-  };
-  if (!Number.isSafeInteger(port) || port < 1 || port > 65535 || options.signal?.aborted) {
-    return finish(false, "probe not made");
-  }
-  const req = request({ hostname: HERMES_GATEWAY_HOST, family: 4, port, path: DAEMON_NOTICES_PATH, method: "HEAD",
-    agent: false }, (res) => {
-    const status = res.statusCode ?? 0;
-    // Method names are case-sensitive, and the only whitespace around a list element is HTTP's optional
-    // whitespace, SP and HTAB: `.trim()` would also strip a no-break space, so `Allow: POST\u00a0` would name POST.
-    const allow = String(res.headers["allow"] ?? "").split(",").map((method) => method.replace(/^[ \t]+|[ \t]+$/g, ""));
-    res.resume();
-    // Only the POST-only route refusing a HEAD names this route: 405 with `Allow: POST`. A 2xx (204 included),
-    // a 404, a 405 without POST in `Allow` and anything else is no route, and nothing is sent.
-    finish(status === 405 && allow.includes("POST"),
-      `HEAD answered ${status}${allow.includes("POST") ? " with Allow: POST" : ""}`, req);
-  });
-  req.on("error", () => finish(false, "HEAD failed"));
-  const timer = setTimeout(() => finish(false, "HEAD timed out", req), options.timeoutMs ?? 1_500);
-  cleanups.push(() => clearTimeout(timer));
-  options.signal?.addEventListener("abort", () => finish(false, "HEAD aborted", req), { once: true });
-  req.end();
-});
 
 /**
  * `acp-daemon-notice/v1`: one signed daemon notice to the CEO's existing canonical conversation, with

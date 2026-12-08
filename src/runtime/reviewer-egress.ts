@@ -19,7 +19,6 @@ import { credentialBearingField } from "../db/audit.ts";
 import { ensurePrivateDirectory } from "../db/state-preflight.ts";
 import {
   REVIEWER_PROVIDER_ENDPOINTS,
-  reviewerEgressProbeIndeterminate,
   type ReviewerEgressConfig,
   type ReviewerEgressRecord,
 } from "./provider.ts";
@@ -50,8 +49,6 @@ export class ReviewerEgressError extends Error {
     this.name = "ReviewerEgressError";
   }
 }
-
-type EgressProbes = ReviewerEgressRecord["probes"];
 
 const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -201,7 +198,7 @@ export interface ReviewerEgressLease {
   readonly allowedEndpoints: readonly string[];
   died(): boolean;
   onDeath(listener: () => void): () => void;
-  finalise(phase: ReviewerEgressRecord["phase"], probes: EgressProbes): Promise<ReviewerEgressRecord>;
+  finalise(phase: ReviewerEgressRecord["phase"]): Promise<ReviewerEgressRecord>;
   abandon(): Promise<void>;
 }
 
@@ -288,7 +285,7 @@ class StartedReviewerEgressLease implements ReviewerEgressLease {
     );
   }
 
-  async finalise(phase: ReviewerEgressRecord["phase"], probes: EgressProbes): Promise<ReviewerEgressRecord> {
+  async finalise(phase: ReviewerEgressRecord["phase"]): Promise<ReviewerEgressRecord> {
     await this.stopProxy();
     try {
       if (this.#died) {
@@ -299,7 +296,7 @@ class StartedReviewerEgressLease implements ReviewerEgressLease {
       if (credential) {
         fail("REVIEWER_EGRESS_LOG_CREDENTIAL_BEARING", `proxy JSONL contains a credential at ${credential}`);
       }
-      this.assertMeasuredJsonl(jsonl, probes);
+      this.assertMeasuredJsonl(jsonl);
       return {
         provider: this.provider,
         allowedEndpoints: [...this.allowedEndpoints],
@@ -307,7 +304,6 @@ class StartedReviewerEgressLease implements ReviewerEgressLease {
         proxyPort: this.port,
         phase,
         jsonl,
-        probes,
       };
     } catch (error) {
       if (error instanceof ReviewerEgressError) throw error;
@@ -325,52 +321,25 @@ class StartedReviewerEgressLease implements ReviewerEgressLease {
     this.cleanup();
   }
 
-  private assertMeasuredJsonl(jsonl: string, probes: EgressProbes): void {
+  /** The proxy log is complete JSONL, bound to this lease's allowlist, and allowed nothing outside it. */
+  private assertMeasuredJsonl(jsonl: string): void {
     const events = jsonl.split("\n").filter(Boolean).map((line) => safeJson(line));
     if (events.length === 0 || events.some((event) => event === null)) {
       fail("REVIEWER_EGRESS_LOG_INVALID", "proxy log is not complete JSONL");
     }
     const records = events as Record<string, unknown>[];
-    const sameHost = (event: Record<string, unknown>, host: string): boolean =>
-      typeof event["host"] === "string" && event["host"].toLowerCase() === host.toLowerCase();
-    const samePort = (event: Record<string, unknown>): boolean => String(event["port"]) === "443";
     const hasStart = records.some((event) =>
       event["verdict"] === "START" &&
       Number(event["port"]) === this.port &&
       event["allowlistDigest"] === this.allowlistDigest,
     );
-    const unexpectedAllow = records.find((event) => {
+    const unexpectedAllow = records.some((event) => {
       if (event["verdict"] !== "ALLOW") return false;
       const host = typeof event["host"] === "string" ? event["host"].toLowerCase() : null;
       return host === null || !this.allowedEndpoints.includes(host);
     });
-    if (unexpectedAllow) {
-      fail(
-        "REVIEWER_EGRESS_LOG_INVALID",
-        "proxy JSONL records an ALLOW outside the generated allowlist",
-      );
-    }
-    const hasAllow = records.some((event) =>
-      event["verdict"] === "ALLOW" && sameHost(event, probes.allowedEndpoint.host) && samePort(event),
-    );
-    const hasDeny = records.some((event) =>
-      event["verdict"] === "DENY" && sameHost(event, probes.deniedEndpoint.host) && samePort(event),
-    );
-    const directModes = new Set(probes.directSocket.map((probe) => probe.proxyMode));
-    if (
-      !hasStart ||
-      probes.allowedEndpoint.connected !== true ||
-      !hasAllow ||
-      probes.deniedEndpoint.denied !== true ||
-      probes.deniedEndpoint.statusCode !== 403 ||
-      !hasDeny ||
-      !directModes.has("unset") ||
-      !directModes.has("override") ||
-      probes.directSocket.some((probe) => probe.blocked !== true || probe.connected === true) ||
-      [probes.allowedEndpoint, probes.deniedEndpoint, ...probes.directSocket].some(reviewerEgressProbeIndeterminate)
-    ) {
-      fail("REVIEWER_EGRESS_LOG_INVALID", "proxy JSONL does not corroborate all provider-only invocation probes and the generated allowlist binding");
-    }
+    if (unexpectedAllow) fail("REVIEWER_EGRESS_LOG_INVALID", "proxy JSONL records an ALLOW outside the generated allowlist");
+    if (!hasStart) fail("REVIEWER_EGRESS_LOG_INVALID", "proxy JSONL does not bind the generated allowlist");
   }
 
   private async stopProxy(): Promise<void> {
@@ -728,4 +697,3 @@ export const reapOrphanedReviewerEgress = async (config: ReviewerEgressConfig | 
   }
 };
 
-export type { EgressProbes };

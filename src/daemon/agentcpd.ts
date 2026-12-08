@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-import { frontierReviewPolicy } from "../review/frontier-simplify-policy.ts";
 import { MAX_MCP_LINE_BYTES } from "../core/mcp-limits.ts";
 import { recordBootstrapServingRuntime } from "../bootstrap/bootstrap-runtime-observation.ts";
 import { CanonicalSessionRegistry, transferCanonicalEntitlementAudited } from '../registry/canonical-session-registry.ts';
@@ -16,8 +15,6 @@ import { fileURLToPath } from "node:url";
 import type { Transport, TransportSendOptions } from "@modelcontextprotocol/sdk/shared/transport.js";
 import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import type { AttachmentCredential, RoleAttachmentCredentials } from "../session/role-attachment-credentials.ts";
 
 import { ControlPlane, defaultConfig, type ControlPlaneConfig } from "../app/control-plane.ts";
 import { COLLECTOR_TIMEOUT_MS } from "../capacity/usage-collectors.ts";
@@ -55,11 +52,9 @@ import {
 } from "../runtime/hermes-gateway-conversation.ts";
 import {
   type DaemonNoticeDeliveryReport,
-  type DaemonNoticeProbeReport,
   type DaemonNoticeTargetResolver,
   deliverOwedPeerMessageNotices,
   daemonNoticeCanonical, daemonNoticeEventId, daemonNoticeFields, daemonNoticeKey, daemonNoticeSettlement, sealDaemonNotice,
-  sendDaemonNoticeProbe,
 } from "../runtime/acp-daemon-notice.ts";
 import { SelfClaimRefusal, assertCanonicalSessionsValid, recordSelfClaimRefusal, type CanonicalAdoptableSession, type SubscribedBuzzRooms } from "../registry/canonical-self-claim.ts";
 import { readProcessStartToken } from "../core/process-argv.ts";
@@ -97,7 +92,6 @@ import type { AuthenticatedOperatorPeer, Daemon, StartStallNoticeRoute } from ".
 import { StartTracker, gracefulStop } from "./graceful-stop.ts";
 import type { SingleInstanceLock } from "../db/single-instance.ts";
 import { refuseStartBeforeOpening, takeStartLock } from "./start-gate.ts";
-import { refusalNoticeRouteFrom } from "./start-refusal-notice.ts";
 import { executeCanonicalSelfClaimOperator } from "./canonical-self-claim-operator.ts";
 import {
   startAdoptedCeoToolListener,
@@ -112,7 +106,6 @@ import {
 } from "../registry/canonical-cto-reattach.ts";
 import { recordedStartIsLive } from "../session/runtime-lineage.ts";
 import { readOneJsonLineRequest } from "./local-socket-framing.ts";
-import { daemonCtoBindingRuntime, type CtoBindingRuntime } from "./cto-binding-runtime.ts";
 import type { BuzzMessageIngressOptions, DaemonOwnerReplyConsumer, LocalBuzzMessageIngress } from "../buzz/buzz-daemon.ts";
 import {
   assertBuzzChannelMatchesSubscriberRooms,
@@ -277,12 +270,10 @@ export const startDaemonMcpListeners = async (
   token: string,
   daemon: {
     finalizeApprovedRun(runId: string): void | Promise<unknown>;
-    attachments?: RoleAttachmentCredentials;
   },
 ): Promise<LocalMcpListeners> => {
   const listeners = await startLocalMcpListeners(cp, stateDir, token, {
     onCeoApproved: (runId) => daemon.finalizeApprovedRun(runId),
-    ...(daemon.attachments ? { attachments: daemon.attachments } : {}),
   });
   // In-band delivery to an adopted canonical CTO: a row withheld from Buzz wakes the role through
   // the same port a role-addressed Buzz message wakes it through. Then one pass for rows that were
@@ -298,7 +289,6 @@ export const startDaemonMcpListeners = async (
 
 /** Tests shorten the deadline without weakening the daemon's production default. */
 export interface LocalMcpListenerOptions {
-  attachments?: RoleAttachmentCredentials;
   handshakeTimeoutMs?: number;
   /** Internal daemon notification after a successful ordinary CEO confirmation. */
   onCeoApproved?: (runId: string) => void | Promise<unknown>;
@@ -693,8 +683,6 @@ export interface LocalOperatorCredential {
 }
 
 export interface LocalOperatorSocketOptions {
-  ctoBinding?: CtoBindingRuntime;
-  approveCtoDelegate?: (params: Record<string, unknown>) => Decision<unknown>;
   handshakeTimeoutMs?: number;
   /** Execution budget for an authenticated method, distinct from the handshake budget. */
   requestTimeoutMs?: number;
@@ -929,7 +917,6 @@ export const startLocalMcpListeners = async (
   // transport still needs `cp` to authenticate a socket, but a tool cannot turn that into
   // raw database access or evidence-write authority (#352).
   const hermesPort = createHermesMcpPort(cp, { onCeoApproved: options.onCeoApproved });
-  const ctoBinding = daemonCtoBindingRuntime(cp);
   const ctoPort = createCtoMcpPort(cp);
   /*
    * The registry view the CTO port enumerates its slots from.
@@ -959,41 +946,7 @@ export const startLocalMcpListeners = async (
     cp,
     [Role.CEO],
     handshakeTimeoutMs,
-    (auth, _opening, credential) => {
-      const server = createHermesServer(hermesPort, auth);
-      // The description said "under an existing owner delegation. Restart revokes grants" until
-      // the grant was removed; it now names the authority that actually decides. A tool
-      // description is what the caller reads to know what it may ask for, so a stale one is a
-      // wrong answer to that question even though nothing dispatches on it.
-      // Both doors publish through one boundary rather than a copy each. The sanitization below
-      // is the only place a nested internal denial is closed, and a second copy of it would be a
-      // second authority on that one fact — and would leave the guard's anchor matching twice,
-      // so the row watching it would no longer name a unique site.
-      const publishCtoBinding = (ask: (request: unknown) => Decision<unknown>) =>
-        async ({ request }: { request: Record<string, unknown> }) => {
-          try {
-            const peer = auth();
-            const decision = peer.allowed ? ask(request) : peer;
-            // Internal composition may return an exception as a denial instead of throwing.
-            return respond(!decision.allowed && decision.reasonCode === ReasonCode.INTERNAL_ERROR
-              ? deny(ReasonCode.INTERNAL_ERROR, "CTO binding request failed", {})
-              : decision);
-          } catch {
-            // Do not inspect/log the exception: even its message, code or getters may
-            // contain private deployment data. Cover authentication and serialization too.
-            return respond(deny(ReasonCode.INTERNAL_ERROR, "CTO binding request failed", {}));
-          }
-        };
-      server.registerTool("cto_binding_bind", {
-        description: "Bind or replace a proven-dead CTO. The caller must hold the live CEO binding; stale retries are refused.",
-        inputSchema: { request: z.record(z.unknown()) },
-      }, publishCtoBinding((request) => ctoBinding.bind(credential, request)));
-      server.registerTool("cto_binding_release", {
-        description: "End the current CTO binding for a project, naming its generation. The caller must hold the live CEO binding; the incumbent need not be dead.",
-        inputSchema: { request: z.record(z.unknown()) },
-      }, publishCtoBinding((request) => ctoBinding.release(credential, request)));
-      return server;
-    },
+    (auth) => createHermesServer(hermesPort, auth),
   );
   /**
    * One CTO MCP server for one admitted connection, whichever door admitted it: `cto.mcp.sock` by
@@ -1200,7 +1153,6 @@ export const startLocalMcpListeners = async (
           "session-secret",
         ),
       { pendingHandoffAck: true },
-      options.attachments ? { authority: options.attachments, port: ctoConversation } : undefined,
     );
   } catch (err) {
     await closeSocketServer(hermes);
@@ -1555,7 +1507,7 @@ export const startDaemonOperatorSocket = (
   daemon: Pick<Daemon, "handleOperatorRequest" | "lock">,
   stateDir: string,
   credential: LocalOperatorCredential,
-  options: Omit<LocalOperatorSocketOptions, "ctoBinding"> = {},
+  options: LocalOperatorSocketOptions = {},
 ): Promise<LocalOperatorListener> => {
   // Possession of the deployment operator bearer is not owner authority. Restoring
   // an existing CEO actor transfers its identity and issues a new session secret,
@@ -1585,7 +1537,6 @@ export const startDaemonOperatorSocket = (
       }
       return adopt();
     }, adoptHermesIncumbentOwnerAllowed: () => cp.ownerAuthority.isAllowedActor("cli", operatorActor) } : {}),
-    ctoBinding: daemonCtoBindingRuntime(cp),
   });
 };
 
@@ -1633,7 +1584,7 @@ export const withConfiguredHermesGatewayReceipt = (
   environment: Readonly<Record<string, string | undefined>>,
 ): ControlPlaneConfig => {
   const apiKey = environment["ACP_HERMES_GATEWAY_API_KEY"];
-  if (config.hermesReceipt || config.hermesGatewayReceipt) return config;
+  if (config.hermesGatewayReceipt) return config;
   if (typeof apiKey !== "string" || !/^[\x21-\x7e]+$/.test(apiKey)) return config;
   const port = configuredHermesGatewayPort(environment);
   if (port === null) return config;
@@ -1969,7 +1920,7 @@ export const startDaemonPeerMessageNoticeDelivery = (
   cp: ControlPlane,
   resolveTarget: DaemonNoticeTargetResolver,
   laneSecret: string,
-  options: { intervalMs?: number; onError?: (error: unknown) => void; startImmediately?: boolean } = {},
+  options: { intervalMs?: number; onError?: (error: unknown) => void } = {},
 ): DaemonPeerMessageNoticeDelivery => {
   let running: Promise<DaemonNoticeDeliveryReport | null> | null = null;
   let closed = false;
@@ -1988,7 +1939,7 @@ export const startDaemonPeerMessageNoticeDelivery = (
   };
   const timer = setInterval(() => void tick(), options.intervalMs ?? PEER_MESSAGE_NOTICE_DELIVERY_INTERVAL_MS);
   timer.unref?.();
-  if (options.startImmediately !== false) void tick();
+  void tick();
   return { tick, close: () => { closed = true; clearInterval(timer); } };
 };
 
@@ -1997,8 +1948,6 @@ export interface ConfiguredPeerMessageNoticeDelivery {
   delivery: DaemonPeerMessageNoticeDelivery | null;
   /** Why no delivery runs; null when it does. */
   notStarted: string | null;
-  /** The live-acceptance probe, when `ACP_DAEMON_NOTICE_PROBE` asked for one; the first pass waits for it. */
-  probe: Promise<DaemonNoticeProbeReport> | null;
 }
 
 /**
@@ -2006,8 +1955,7 @@ export interface ConfiguredPeerMessageNoticeDelivery {
  *
  * Off unless `ACP_DAEMON_NOTICE_ENABLED` is exactly `1`, so ACP can deploy before Hermes enables the
  * daemon principal and fail no notice meanwhile. It also needs the pinned CEO Gateway target and the
- * U4 lane secret. With `ACP_DAEMON_NOTICE_PROBE=<nonce>` the synthetic probe is sent first, once per
- * nonce, and the first delivery pass follows it.
+ * U4 lane secret.
  */
 export const startConfiguredPeerMessageNoticeDelivery = (
   cp: ControlPlane,
@@ -2019,21 +1967,14 @@ export const startConfiguredPeerMessageNoticeDelivery = (
     intervalMs?: number;
   },
 ): ConfiguredPeerMessageNoticeDelivery => {
-  const off = (notStarted: string): ConfiguredPeerMessageNoticeDelivery => ({ delivery: null, notStarted, probe: null });
+  const off = (notStarted: string): ConfiguredPeerMessageNoticeDelivery => ({ delivery: null, notStarted });
   if (options.environment["ACP_DAEMON_NOTICE_ENABLED"] !== "1") return off("ACP_DAEMON_NOTICE_ENABLED is not 1");
   const target = createConfiguredHermesGatewayDaemonNoticeTarget(cp, options.hermesConfiguration, options.ports);
   if (target === undefined) return off("no Hermes Gateway CEO target is configured");
   if (!options.laneSecret) return off("the U4 lane secret is not configured");
-  const nonce = options.environment["ACP_DAEMON_NOTICE_PROBE"];
-  const probe = nonce === undefined || nonce === ""
-    ? null
-    : sendDaemonNoticeProbe(cp.outbox, target, options.laneSecret, nonce);
-  const delivery = startDaemonPeerMessageNoticeDelivery(cp, target, options.laneSecret, {
-    ...(options.intervalMs === undefined ? {} : { intervalMs: options.intervalMs }),
-    startImmediately: probe === null,
-  });
-  if (probe !== null) void probe.then(() => delivery.tick(), () => delivery.tick());
-  return { delivery, notStarted: null, probe };
+  const delivery = startDaemonPeerMessageNoticeDelivery(cp, target, options.laneSecret,
+    options.intervalMs === undefined ? {} : { intervalMs: options.intervalMs });
+  return { delivery, notStarted: null };
 };
 
 /**
@@ -2085,8 +2026,7 @@ export const createConfiguredAdoptedCeoToolAdmission = (
  * provenance guard compares each mutation's caller against the session and lineage it read. There
  * is no session secret on this path, so there is none to issue, rotate or lose.
  *
- * Only the Hermes server's own tools are served. `cto_binding_bind`/`cto_binding_release` take the
- * runtime's session secret as their principal, which this runtime does not hold.
+ * Only the Hermes server's own tools are served.
  *
  * One tool is added when Buzz channel identity binding is configured: `buzz_actor_bind`, the adopted CEO
  * binding its own Buzz channel identity. It reaches the one writer of `sessions.buzz_actor_id`
@@ -2349,7 +2289,6 @@ const startMcpSocket = async (
     credential: PeerCredential,
   ) => ReturnType<typeof createHermesServer>,
   admission: UnboundPeerAdmission = {},
-  attachments?: { authority: RoleAttachmentCredentials; port: RoleConversationPort },
 ): Promise<Server> => {
   removeStaleSocket(path);
   const server = createServer((socket) => {
@@ -2357,33 +2296,6 @@ const startMcpSocket = async (
     trackConnection(server, socket);
     void authenticateSocket(socket, token, handshakeTimeoutMs).then(async (accepted) => {
       if (!accepted) return;
-      if ("attachmentId" in accepted.credential) {
-        if (!attachments) {
-          endWithDecision(socket, deny(ReasonCode.MCP_PEER_UNAUTHENTICATED, "this socket does not admit attachments"));
-          return;
-        }
-        const mcp = new McpServer({ name: "role-attachment", version: "1" }, { instructions: frontierReviewPolicy() });
-        const attached = attachments.authority.connect(mcp, attachments.port, accepted.credential);
-        if (!attached.allowed) {
-          endWithDecision(socket, attached);
-          return;
-        }
-        // The ordinary CTO and CEO factories set server.server.onclose to their detach.
-        // The current SDK's Protocol.connect wires transport.onclose synchronously before
-        // SocketTransport.start resumes the paused socket. Fresh servers/transports cannot
-        // hit the already-connected/already-started rejections, so those routes rely on MCP
-        // close, including socket.destroy in catch. Attachments additionally cover SDK/mock
-        // orderings that close or reject before that wiring. Revisit both sibling routes if
-        // an SDK upgrade changes this ordering.
-        socket.once("close", attached.value);
-        try {
-          await mcp.connect(accepted.transport);
-        } catch (err) {
-          attached.value();
-          socket.destroy(err instanceof Error ? err : new Error(String(err)));
-        }
-        return;
-      }
       // One server per authenticated connection: the peer identity belongs to the
       // transport, so it can never be re-declared by a tool argument (§21, §27.3).
       const opening = authenticateSocketPeer(cp, accepted.credential, expectedRoles, admission);
@@ -2522,10 +2434,6 @@ const serveOperatorRequest = (
       // Leaving the handshake timer armed made every method slower than five seconds report that
       // the operator had not authenticated, which they had.
       beginRequest(method ?? "<none>");
-      // `ctoBinding.delegate` and `ctoBinding.revoke` used to live here: one minted a grant from
-      // an owner receipt, the other spent a second receipt to take it back. Both are gone with
-      // the grant itself — there is nothing to hand out, so there is nothing to withdraw, and
-      // `ctoBinding.bind` asks the only question left by reading the CEO's live binding.
       if (method === "bootstrap.hermes") {
         if (!options.bootstrapHermes) {
           return finish(deny(ReasonCode.OPERATOR_METHOD_NOT_ALLOWED, "Hermes bootstrap is not enabled on this socket", {}));
@@ -3212,7 +3120,7 @@ const presentedBuzzMessage = (value: unknown): BuzzMessageIngressInput | null =>
 
 interface AcceptedConnection {
   transport: SocketTransport;
-  credential: PeerCredential | AttachmentCredential;
+  credential: PeerCredential;
 }
 
 interface ActiveBoundSocketPeer {
@@ -3452,9 +3360,7 @@ export const authenticateSocket = (
         return reject();
       }
       if (!localMcpTokenMatches(presented, token)) return reject();
-      const credential = presented && typeof presented === "object" && "attachmentId" in presented
-        ? presented as AttachmentCredential
-        : presentedCredential(presented);
+      const credential = presentedCredential(presented);
       if (!credential) return reject();
       socket.pause();
       finish({ transport: new SocketTransport(socket, remainder), credential });
@@ -3997,22 +3903,10 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
   process.once("exit", () => {
     if (!cleanupStarted) startLock.release();
   });
-  // #1496 — the route a gate-refused start tells the CEO through, resolved from the environment the same way
-  // `startEnabledCeoNotificationRoute` resolves it, and never through the database or the outbox.
-  const adoptionValues = configuredHermesAdoptionValues(hermesAdoptionConfiguration);
-  const refusalNoticeRoute = refusalNoticeRouteFrom({
-    noticeEnabled: process.env["ACP_DAEMON_NOTICE_ENABLED"] === "1",
-    adoption: adoptionValues
-      ? { apiKey: adoptionValues.ACP_HERMES_GATEWAY_API_KEY!, port: adoptionValues.gatewayPort,
-          lineageRootDigest: adoptionValues.ACP_HERMES_LINEAGE_ROOT_DIGEST! }
-      : null,
-    laneSecret: process.env["ACP_TELEGRAM_EXTERNAL_SECRET"],
-    databasePath: config.databasePath,
-  });
   // A turn of the event loop first, so a stop that landed with the lock is dispatched (and leaves, exit 0) before the
   // gate judges: the gate reads only files, and its promises settle without the loop turning.
   await new Promise<void>((resolveYield) => setImmediate(resolveYield));
-  const refusedBeforeOpening = await refuseStartBeforeOpening(config, undefined, { route: refusalNoticeRoute });
+  const refusedBeforeOpening = await refuseStartBeforeOpening(config);
   if (refusedBeforeOpening !== null) {
     // Given back before the backoff is waited out: a daemon that refuses does not hold the lock while it sleeps.
     startLock.release();
@@ -4664,12 +4558,6 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
     process.stdout.write(notices.delivery !== null
       ? "peer-message notice delivery started\n"
       : `peer-message notice delivery not started: ${notices.notStarted}\n`);
-    void notices.probe?.then((probe) => {
-      // Ids and outcomes only: the probe's report carries no secret and no message content.
-      process.stdout.write(`daemon notice probe: ${JSON.stringify(probe)}\n`);
-    }, (error: unknown) => {
-      process.stderr.write(`daemon notice probe failed: ${error instanceof Error ? error.message : String(error)}\n`);
-    });
     if (telegramExternalConfig) {
       // U4: Hermes polls Telegram; ACP only admits, claims and dispatches what Hermes hands it.
       telegramExternal = await startTelegramExternalIngress(cp, stateDir, telegramExternalConfig);

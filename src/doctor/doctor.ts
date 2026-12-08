@@ -534,11 +534,6 @@ export class Doctor {
 
   #homeDir = homedir();
 
-  /** Where CTO transcripts are read from; the real home folder unless a test says otherwise. */
-  useHomeDir(home: string): void {
-    this.#homeDir = home;
-  }
-
   async run(
     scope: DoctorScope = "system",
     target?: string,

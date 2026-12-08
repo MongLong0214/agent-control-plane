@@ -385,16 +385,6 @@ export const CAPABILITIES: Readonly<Record<UsageProvider, readonly string[]>> = 
 };
 
 /**
- * The providers capacity has a vocabulary for, derived rather than maintained.
- *
- * `CAPABILITIES` is `Record<UsageProvider, …>`, so the compiler refuses an entry that is
- * missing — adding a member to the union forces it to appear here too. A hand-kept second list
- * would let a new provider drift onto the "capacity has nothing to say" side in silence, which
- * is the shape of every defect this file's neighbours were written against.
- */
-export const USAGE_PROVIDERS: readonly UsageProvider[] = Object.keys(CAPABILITIES) as UsageProvider[];
-
-/**
  * One exchange with the Codex app-server, which states the account's rate limits as fields.
  *
  * The app-server is a *server*, and that is the whole hazard. Measured on 0.146.0: the correct

@@ -31,28 +31,8 @@ export interface CrashLoopFile {
     doctorStatus: string;
     blockingFindings: Array<{ code: string; severity: string; scope: string }>;
     databaseWritten: false;
-    /** What became of the CEO notice for this refusal. Written after the refusal, by `recordRefusalNotice`. */
-    notice?: RefusalNoticeOutcome;
-    /**
-     * Set once, before the notice is sent, by `claimRefusalNoticeSend`: this refusalId's notice has been
-     * handed to a sender, and no start sends it again, whatever became of it (`unknown` included).
-     */
-    noticeSendClaimedAt?: string;
   };
 }
-
-/**
- * The outcome of the one CEO notice a gate-refused start sends. Kept here and nowhere else: the notice
- * never goes through the database or the outbox, so this file is the only record that it was tried.
- */
-export type RefusalNoticeOutcome =
-  | { outcome: "delivered"; at: string; eventId: string; receiptId: string }
-  | { outcome: "failed"; at: string; reason: string; detail?: string; eventId?: string }
-  /** The request was out when the bound expired: the receiver may or may not have it. Neither is claimed. */
-  | { outcome: "unknown"; at: string; reason: string; eventId: string }
-  | { outcome: "route-unconfigured"; at: string; reason: string }
-  /** The Gateway serves the CEO's conversation, but the binding has not confirmed its process: nothing was sent. */
-  | { outcome: "target-unconfirmed"; at: string; reason: string; detail?: string };
 
 export const crashLoopPath = (stateDir: string): string => join(stateDir, "crash-loop.json");
 
@@ -182,33 +162,6 @@ export const countStartupFailure = (
     return { next, backoffSeconds };
   });
 };
-
-/**
- * Adds the CEO notice's outcome to the refusal it belongs to and changes nothing else, so the count and
- * the backoff the supervisor reads are the ones the refusal wrote. A record that no longer names this
- * `refusalId` (another refusal replaced it) is left alone.
- */
-export const recordRefusalNotice = (stateDir: string, refusalId: string, notice: RefusalNoticeOutcome): boolean =>
-  withRecordLock(stateDir, () => {
-    const current = readJson<CrashLoopFile>(crashLoopPath(stateDir));
-    if (!current?.lastRefusal || current.lastRefusal.refusalId !== refusalId) return false;
-    replaceRecord(stateDir, JSON.stringify({ ...current, lastRefusal: { ...current.lastRefusal, notice } }));
-    return true;
-  });
-
-/**
- * Takes the one right to send this refusalId's notice. True exactly once per `refusalId`: the claim is kept in
- * the record before anything is sent, so a second start, a retry or a restart that reaches the same refusal
- * never sends it again, and a notice whose outcome is `unknown` is not re-POSTed either.
- */
-export const claimRefusalNoticeSend = (stateDir: string, refusalId: string, nowIso: string): boolean =>
-  withRecordLock(stateDir, () => {
-    const current = readJson<CrashLoopFile>(crashLoopPath(stateDir));
-    if (!current?.lastRefusal || current.lastRefusal.refusalId !== refusalId) return false;
-    if (current.lastRefusal.noticeSendClaimedAt !== undefined || current.lastRefusal.notice !== undefined) return false;
-    replaceRecord(stateDir, JSON.stringify({ ...current, lastRefusal: { ...current.lastRefusal, noticeSendClaimedAt: nowIso } }));
-    return true;
-  });
 
 /** A start that succeeded: the count and the refusal it answered are both over. */
 export const clearCrashLoopFile = (stateDir: string): void => {
