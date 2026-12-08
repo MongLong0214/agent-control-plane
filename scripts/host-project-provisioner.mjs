@@ -10,7 +10,7 @@ import { currentCanonicalCeoBuzzRoute, daemonBuzzSigner } from '../src/outbox/ce
 import { OwnRoleRefused, publishOwnRole } from '../src/buzz/own-role-change.ts';
 import { canonicalJson } from '../src/core/digest.ts';
 import { readProcessStartToken } from '../src/core/process-argv.ts';
-import { channelEmittedBy, channelLaunchArgs, confirmChannelStartup, launchFolderTrust, tmuxChannelDriver } from '../src/runtime/cto-channel-launch.ts';
+import { CTO_HANDOFF_MAX_BYTES, channelEmittedBy, channelLaunchArgs, confirmChannelStartup, ctoHandoffFile, freshConversationPrompt, launchFolderTrust, tmuxChannelDriver } from '../src/runtime/cto-channel-launch.ts';
 import { assertNoOtherCtoProcess, ctoRoleScope, unreadableScopeVerdict } from '../src/cto/one-cto-per-project.ts';
 import { formatHostProvisionerReason, hostProvisionerReason, hostReasonKind, hostRefusalText, recordedResidentExitStatus } from '../src/runtime/host-provisioner-reason.ts';
 const home = process.env.HOME;
@@ -707,7 +707,13 @@ try {
         const launch = randomUUID();
         const launcher = join(state,`resident-${a.projectId}.sh`);
         const quote = v => `'${String(v).replaceAll("'", "'\\''")}'`;
-        const args = [resolvedBinary('claude'),'--model','opus',...channelLaunchArgs({runtimeNode,runtimeCli,projectId:a.projectId,keyFile:a.privateKeyFile,roomId:a.roomId,stateDir:state,launchId:launch}),(existsSync(sessionFile) || existsSync(join(home,'.claude','projects',a.clonePath.replaceAll('/','-'),`${a.sessionUuid}.jsonl`))) ? '--resume' : '--session-id',a.sessionUuid,'--name',`${a.projectId} CTO`,'--remote-control',`${a.projectId} CTO`,'--messaging-socket-path',a.socketPath,'--permission-mode','bypassPermissions','--dangerously-skip-permissions',`You are ${a.projectId} CTO. Connect to acp-cto, read role_dispatch_pending, and acknowledge the bootstrap handoff with handoff_ack. The handoff contains the approved genesis bytes and product intent.`];
+        // Resumed when this conversation ran here before: the recorded resident names it, or its transcript exists. A new
+        // conversation `agentctl cto relaunch --fresh` moved the role to starts with the handoff its predecessor left.
+        let recorded = null; try {recorded = read(sessionFile).sessionUuid;} catch { /* none recorded yet */ }
+        const resumes = recorded === a.sessionUuid || existsSync(join(home,'.claude','projects',a.clonePath.replaceAll('/','-'),`${a.sessionUuid}.jsonl`));
+        let handoff = ''; try {handoff = resumes ? '' : readFileSync(ctoHandoffFile(home,a.projectId),'utf8').trim();} catch { /* a first start has none */ }
+        if (Buffer.byteLength(handoff) > CTO_HANDOFF_MAX_BYTES) handoff = '';
+        const args = [resolvedBinary('claude'),'--model','opus',...channelLaunchArgs({runtimeNode,runtimeCli,projectId:a.projectId,keyFile:a.privateKeyFile,roomId:a.roomId,stateDir:state,launchId:launch,...(handoff ? {historyBefore:Math.floor(Date.now()/1000)} : {})}),resumes ? '--resume' : '--session-id',a.sessionUuid,'--name',`${a.projectId} CTO`,'--remote-control',`${a.projectId} CTO`,'--messaging-socket-path',a.socketPath,'--permission-mode','bypassPermissions','--dangerously-skip-permissions',handoff ? freshConversationPrompt(a.projectId,handoff) : `You are ${a.projectId} CTO. Connect to acp-cto, read role_dispatch_pending, and acknowledge the bootstrap handoff with handoff_ack. The handoff contains the approved genesis bytes and product intent.`];
         atomic(launcher,`#!/bin/sh\nunset ACP_OPERATOR_TOKEN ACP_OPERATOR_TOKEN_FILE ACP_MCP_TOKEN ACP_BUZZ_INGRESS_SECRET GH_TOKEN GITHUB_TOKEN\nexport ACP_STATE_DIR=${quote(state)}\nBUZZ_PRIVATE_KEY=$(cat ${quote(a.privateKeyFile)}) || exit 1\nexport BUZZ_PRIVATE_KEY\ncd ${quote(a.clonePath)} || exit 1\nexport PATH="$PATH":${quote(join(home,'.local','bin'))}\n${args.map(quote).join(' ')}\n`+
           // Claude's exit status alone, bound to this launch and renamed into place whole; never its output or environment.
           `status=$?\numask 077\nrecord=$(mktemp ${quote(`${exitRecord}.XXXXXX`)}) && printf '{"launch":"%s","exitCode":%d}\\n' ${quote(launch)} "$status" > "$record" && mv -f "$record" ${quote(exitRecord)}\nexit "$status"\n`,0o700);

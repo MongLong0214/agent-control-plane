@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { MAX_MCP_LINE_BYTES } from "../core/mcp-limits.ts";
 import { recordBootstrapServingRuntime } from "../bootstrap/bootstrap-runtime-observation.ts";
-import { CanonicalSessionRegistry } from '../registry/canonical-session-registry.ts';
+import { CanonicalSessionRegistry, transferCanonicalEntitlementAudited } from '../registry/canonical-session-registry.ts';
 import { liveRunIdsOwnedBySession } from "../session/binding-registry.ts";
 import type { OutboxMessage } from "../outbox/outbox.ts";
 import { ProvisionedSessionRuntime } from "../runtime/provisioned-session-runtime.ts";
@@ -695,7 +695,7 @@ export interface LocalOperatorSocketOptions {
   /** Server-configured actor predicate; checked before reading request parameters. */
   adoptHermesIncumbentOwnerAllowed?: () => boolean;
   /**
-   * v58 — `canonicalCto.rotate` and `canonicalCto.status`. Composed by `startDaemonOperatorSocket` behind the
+   * `canonicalCto.status` and `canonicalCto.transfer`. Composed by `startDaemonOperatorSocket` behind the
    * server-configured CLI owner allowlist; absent on a parked daemon.
    */
   canonicalCto?: CanonicalCtoOperator;
@@ -1415,7 +1415,9 @@ export const startDaemonBuzzMessageIngress = (
   });
 
 export const CANONICAL_CTO_STATUS_METHOD = "canonicalCto.status";
-export type CanonicalCtoOperator = (method: "status", params: Record<string, unknown>, actor: string) => Decision<unknown>;
+/** `agentctl cto relaunch --fresh`: a PENDING transfer of the project's canonical entitlement to a new conversation. */
+export const CANONICAL_CTO_TRANSFER_METHOD = "canonicalCto.transfer";
+export type CanonicalCtoOperator = (method: "status" | "transfer", params: Record<string, unknown>, actor: string) => Decision<unknown>;
 
 /** `operator` for the server-configured CLI owner only; every other authenticated operator is refused before params are read. */
 export const ownerOnlyCanonicalCtoOperator = (
@@ -1425,7 +1427,7 @@ export const ownerOnlyCanonicalCtoOperator = (
 ): CanonicalCtoOperator => (method, params) =>
   cp.ownerAuthority.isAllowedActor("cli", operatorActor)
     ? operator(method, params, operatorActor)
-    : deny(ReasonCode.INGRESS_ACTOR_NOT_ALLOWLISTED, "canonical CTO status requires an allowlisted CLI owner", {});
+    : deny(ReasonCode.INGRESS_ACTOR_NOT_ALLOWLISTED, "canonical CTO methods require an allowlisted CLI owner", {});
 
 /** The daemon's running Buzz receivers, read when asked: either is null until it starts and stays as it was once closed. */
 export type CanonicalCtoReception = () => {
@@ -1446,10 +1448,21 @@ export const canonicalCtoOperator = (
   cp: ControlPlane,
   canonicalSessions: readonly CanonicalAdoptableSession[] | null,
   reception: CanonicalCtoReception = () => ({ subscriber: null, ingress: null }),
-): CanonicalCtoOperator => (_method, params) => {
+): CanonicalCtoOperator => (method, params, actor) => {
   const projectId = params["projectId"];
   if (typeof projectId !== "string" || projectId.length === 0) {
     return deny(ReasonCode.INVALID_ARGUMENT, "projectId is required", {});
+  }
+  if (method === "transfer") {
+    // The same v57 transfer the CEO's cto_entitlement_transfer records, at the role's current generation: the new
+    // conversation's own self-claim takes the role and its live runs; until then the old one keeps everything.
+    const { fromSessionUuid, toSessionUuid } = params;
+    if (Object.keys(params).length !== 3 || typeof fromSessionUuid !== "string" || typeof toSessionUuid !== "string") {
+      return deny(ReasonCode.INVALID_ARGUMENT, "transfer takes exactly projectId, fromSessionUuid and toSessionUuid", {});
+    }
+    const expectedBindingGeneration = cp.db.get<{ n: number | null }>(`SELECT MAX(binding_generation) AS n FROM assignments WHERE role_key = ?`,
+      [roleKeyFor(Role.PRIMARY_CTO, { projectId })])?.n ?? 0;
+    return transferCanonicalEntitlementAudited(cp, { projectId, fromSessionUuid, toSessionUuid, expectedBindingGeneration }, actor);
   }
   if (Object.keys(params).length !== 1) return deny(ReasonCode.INVALID_ARGUMENT, "status takes exactly projectId", {});
   const holder = new CanonicalSessionRegistry(cp.db).holder(projectId);
@@ -2457,17 +2470,17 @@ const serveOperatorRequest = (
         });
         return;
       }
-      if (method === CANONICAL_CTO_STATUS_METHOD) {
+      if (method === CANONICAL_CTO_STATUS_METHOD || method === CANONICAL_CTO_TRANSFER_METHOD) {
         if (!options.canonicalCto) {
-          return finish(deny(ReasonCode.OPERATOR_METHOD_NOT_ALLOWED, "canonical CTO status is not enabled on this socket", {}));
+          return finish(deny(ReasonCode.OPERATOR_METHOD_NOT_ALLOWED, "canonical CTO methods are not enabled on this socket", {}));
         }
         if (!daemon.lock.held()) {
-          return finish(deny(ReasonCode.DAEMON_LOCK_LOST, "daemon lock is not held for canonical CTO status", {}));
+          return finish(deny(ReasonCode.DAEMON_LOCK_LOST, "daemon lock is not held for canonical CTO methods", {}));
         }
         const params = operatorRequestParams(value);
         if (!params) return finish(deny(ReasonCode.INVALID_ARGUMENT, "canonical CTO parameters are invalid", {}));
         try {
-          return finish(options.canonicalCto("status", params, peer.value.actor));
+          return finish(options.canonicalCto(method === CANONICAL_CTO_STATUS_METHOD ? "status" : "transfer", params, peer.value.actor));
         } catch (error) {
           return finish(deny(ReasonCode.INTERNAL_ERROR, "canonical CTO request failed", {
             error: error instanceof Error ? error.message : String(error),
