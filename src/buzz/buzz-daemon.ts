@@ -3,10 +3,12 @@ import { CanonicalSessionRegistry } from "../registry/canonical-session-registry
 import { ProvisionedSessionRuntime } from "../runtime/provisioned-session-runtime.ts";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
+import { basename, dirname } from "node:path";
 import type { ControlPlane } from "../app/control-plane.ts";
 import { SELF_CLAIM_EXECUTOR_KIND, canonicalBuzzChannelFor, unsubscribedRoomRefusal, type CanonicalAdoptableSession, type SubscribedBuzzRooms } from "../registry/canonical-self-claim.ts";
 import { BuzzBindChallenges, buzzBindContentOf } from "./buzz-bind-challenge.ts";
 import { watchChannelReceipts, type ChannelQueueDeps } from "./buzz-channel-queue.ts";
+import { appendChannelInbox } from "./buzz-channel-files.ts";
 import { BUZZ_MENTION_ADDRESSED_TO, nativeStallReporter, startBuzzMentionSubscriberFromStateDir, type BuzzMentionAdmission, type BuzzMentionAdmissionReporter, type BuzzMentionAdmissionRequest, type BuzzMentionDeliveryBinding, type BuzzMentionIdentityJudgement, type BuzzMentionRegistry, type BuzzMentionSink, type BuzzMentionStallReport, type BuzzMentionStallReporter, type BuzzMentionStallRouter, type BuzzMentionSubscriberHandle, type BuzzMentionVerdict, type BuzzRelaySocketFactory, type BuzzSubscriberIdentityRooms, type BuzzSubscriberScheduler } from "./buzz-mention-subscriber.ts";
 import { NotificationKind } from "../ceo/production-gate.ts";
 import { type Decision, allow, deny } from "../core/errors.ts";
@@ -26,19 +28,22 @@ import { outboxDeliveryReadback } from "../outbox/outbox.ts";
 
 /**
  * #246 C1b — one wake, routed by who holds the role now: a provisioned session's headless runtime
- * runs (or coalesces) a turn of its conversation; anyone else is not written to at all and reads its
- * own mail. A wake names what it is for, so the runtime can refuse one it already ran; a wake that
- * names nothing (an owner message arrives as a role wake) is its own trigger.
+ * runs (or coalesces) a turn of its conversation; a PRIMARY_CTO's window has its channel rung
+ * (#1441); anyone else is not written to at all and reads its own mail. A wake names what it is
+ * for, so the runtime can refuse one it already ran; a wake that names nothing is its own trigger.
+ * `ring` names the rows to ring the window for when they are not `ids` (an owner message's wake
+ * names no runtime trigger, but its row).
  */
 export const wakeRoleHolder = async (
-  cp: Pick<ControlPlane, "bindings" | "sessionRuntime">,
+  cp: Pick<ControlPlane, "bindings" | "sessionRuntime" | "config">,
   roleKey: string,
-  cause: { kind: string; ids: readonly string[]; stillAdmissible?: () => boolean; served?: () => boolean },
+  cause: { kind: string; ids: readonly string[]; ring?: readonly string[]; stillAdmissible?: () => boolean; served?: () => boolean },
 ): Promise<Decision<void>> => {
   const holder = cp.bindings.active(roleKey);
-  // Only a run's BOOTSTRAP_CTO is driven here. Anyone else reads their mail themselves, over their own
-  // authenticated connection. Nothing is written to such a session; the message waits durably for its claim.
+  // Only a run's BOOTSTRAP_CTO is driven here. Nothing is written into any other session: a PRIMARY_CTO's channel is rung
+  // and reads the rows from the daemon's records itself (`windowBacklog`), and the row waits durably either way.
   if (!holder || !ProvisionedSessionRuntime.drives(holder.role)) {
+    if (holder?.role === Role.PRIMARY_CTO && holder.projectId !== null) ringWindow(cp.config.databasePath, holder.projectId, cause.ring ?? cause.ids);
     return allow(ReasonCode.OK, undefined);
   }
   const ids = cause.ids.length > 0 ? cause.ids : [`${cause.kind}:${randomUUID()}`];
@@ -50,6 +55,20 @@ export const wakeRoleHolder = async (
     ...(cause.served === undefined ? {} : { served: cause.served }),
   })));
   return woke.allowed ? allow(ReasonCode.OK, undefined) : (woke as Decision<void>);
+};
+
+/**
+ * Rings a CTO window's channel through the inbox beside the database it reads, `<stateDir>/state.sqlite`; a database kept
+ * anywhere else has no channel reading it. A ring that cannot be written loses nothing: the rows stay PENDING, and the
+ * channel drains them at its start and on the next ring.
+ */
+const ringWindow = (databasePath: string, projectId: string, messageIds: readonly string[]): void => {
+  if (basename(databasePath) !== "state.sqlite") return;
+  try {
+    appendChannelInbox(dirname(databasePath), projectId, messageIds);
+  } catch {
+    process.stderr.write("Buzz channel inbox: a ring could not be written; the rows stay pending\n");
+  }
 };
 
 /** A daemon-owned local hop from the authenticated Buzz relay to the CEO conversation port. */
@@ -376,9 +395,9 @@ export const createBuzzMessageIngress = (
       }
       return allow(enqueued.reasonCode, { messageId: enqueued.value.messageId });
     },
-    wakeRole: async (roleKey) =>
+    wakeRole: async (roleKey, messageId) =>
       roleConversation
-        ? await wakeRoleHolder(cp, roleKey, { kind: "owner message", ids: [] })
+        ? await wakeRoleHolder(cp, roleKey, { kind: "owner message", ids: [], ring: [messageId] })
         : deny(ReasonCode.ROLE_PEER_ABSENT, "no role conversation listener is configured", {
             roleKey,
           }),
@@ -849,7 +868,7 @@ export const createDaemonBuzzMentionSink = (
         messageIngress.seam.ingress,
         {
           ...messageIngress.seam.port,
-          wakeRole: (roleKey) => wakeForMention(cp, roleKey, mention),
+          wakeRole: (roleKey, messageId) => wakeForMention(cp, roleKey, mention, messageId),
         },
         buzzMentionInputFor(messageIngress.seam.ingress, secret, request),
       );
@@ -1220,6 +1239,7 @@ const wakeForMention = (
   cp: ControlPlane,
   roleKey: string,
   mention: MentionWakeContext,
+  messageId: string,
 ): Promise<Decision<void>> => {
   if (mention.roleKey !== roleKey || [mention.actorId, mention.room, mention.eventId].some((value) => value.length === 0)) {
     return Promise.resolve(deny(ReasonCode.ROLE_PEER_STALE, "a mention's wake carried no usable mention context", { roleKey }));
@@ -1247,6 +1267,7 @@ const wakeForMention = (
   return wakeRoleHolder(cp, roleKey, {
     kind: "owner message",
     ids: [],
+    ring: [messageId],
     stillAdmissible,
     served,
   });

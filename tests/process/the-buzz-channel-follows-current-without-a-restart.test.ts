@@ -9,15 +9,14 @@ import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { finalizeEvent, generateSecretKey, getPublicKey } from "nostr-tools/pure";
 
 import { MAX_THREAD_REPLIES } from "../../src/buzz/buzz-channel.ts";
+import { appendChannelInbox } from "../../src/buzz/buzz-channel-files.ts";
 import { ManualClock } from "../../src/core/clock.ts";
 import { AuditLog } from "../../src/db/audit.ts";
 import { Db } from "../../src/db/database.ts";
-import { Role, SessionLifecycle, roleKeyFor } from "../../src/domain/types.ts";
+import { buzzMessageNonce } from "../../src/ingress/buzz-message.ts";
 import { MessageKind } from "../../src/outbox/envelope.ts";
 import { Outbox } from "../../src/outbox/outbox.ts";
-import { BindingRegistry } from "../../src/session/binding-registry.ts";
-import { readCeoRecord } from "../../src/session/ceo-buzz-identity.ts";
-import { SessionRegistry } from "../../src/session/session-registry.ts";
+import { SELF_CLAIM_EXECUTOR_KIND } from "../../src/registry/canonical-self-claim.ts";
 import { cleanupTempDirs, seedRun, tempDir } from "../helpers/fixtures.ts";
 import { startLocalWebSocketRelay, type LocalWebSocketRelay } from "../helpers/local-websocket-relay.ts";
 
@@ -71,7 +70,6 @@ const point = (current: string, target: string): void => {
 const cto = generateSecretKey();
 const ctoPub = getPublicKey(cto);
 const ceo = generateSecretKey();
-const ceoPub = getPublicKey(ceo);
 
 const relays: LocalWebSocketRelay[] = [];
 const clients: Client[] = [];
@@ -82,36 +80,35 @@ afterEach(async () => {
   for (const db of databases.splice(0)) db.close();
 });
 
-/** The daemon's state directory: a bound CEO with this Buzz identity, and one in-band instruction waiting for the CTO; `enqueue` adds another. */
-const daemonState = (state: string): { projectId: string; inBandMessageId: string; enqueue: (key: string) => string } => {
+/**
+ * The daemon's state directory: an adopted canonical CTO with one in-band instruction waiting for it; `enqueue` adds another
+ * without ringing, and `say` admits a CEO message to the CTO and rings its window unless told not to (#1441).
+ */
+const daemonState = (state: string) => {
   const db = new Db(join(state, "state.sqlite"));
   databases.push(db);
   const clock = new ManualClock();
   const audit = new AuditLog(db, clock);
-  const sessions = new SessionRegistry(db, clock, audit);
   const outbox = new Outbox(db, clock, audit, () => false);
-  const bindings = new BindingRegistry(db, clock, audit, sessions, outbox);
-  const ceoSession = sessions.create({ provider: "scripted", model: "ceo" });
-  sessions.transition(ceoSession.sessionId, SessionLifecycle.READY, "test");
-  const bound = sessions.bindBuzzActor({ sessionId: ceoSession.sessionId, sessionSecret: ceoSession.sessionSecret!, buzzActorId: ceoPub }, { isAllowedActor: () => true });
-  if (!bound.allowed) throw new Error(bound.message);
-  expect(bindings.bind({ roleKey: roleKeyFor(Role.CEO), role: Role.CEO, sessionId: ceoSession.sessionId }).allowed).toBe(true);
-  expect(readCeoRecord(db)).toMatchObject({ identity: ceoPub, standing: "active" });
   const run = seedRun({ db, clock, repoPath: state });
+  db.run(`INSERT INTO actor_target_bindings (target_binding_id, target_actor_id, executor_kind, target_locator, target_locator_digest, bound_at)
+    SELECT 'target-cto', actor_id, ?, 'conversation', 'sha256:conversation', 't' FROM assignments WHERE role_key = ?`, [SELF_CLAIM_EXECUTOR_KIND, run.roleKey]);
+  const to = { roleKey: run.roleKey, bindingGeneration: run.generation, targetSessionId: run.sessionId };
   const enqueue = (key: string): string => {
-    const queued = outbox.enqueue({
-      idempotencyKey: key,
-      roleKey: run.roleKey,
-      bindingGeneration: run.generation,
-      targetSessionId: run.sessionId,
-      runId: run.runId,
-      kind: MessageKind.RESUME_REVIEW,
-      payload: { runId: run.runId },
-    });
+    const queued = outbox.enqueue({ ...to, idempotencyKey: key, runId: run.runId, kind: MessageKind.RESUME_REVIEW, payload: { runId: run.runId } });
     if (!queued.allowed) throw new Error(queued.message);
     return queued.value.messageId;
   };
-  return { projectId: run.projectId, inBandMessageId: enqueue("resume-review-1"), enqueue };
+  const say = (event: { id: string }, ring: boolean): void => {
+    db.run("INSERT INTO buzz_events (event_id, payload_json) VALUES (?, ?)", [event.id, JSON.stringify(event)]);
+    const queued = outbox.enqueue({
+      ...to, idempotencyKey: `peer:${event.id}`, runId: null, kind: MessageKind.PEER_MESSAGE,
+      payload: { sourceChannel: "buzz", sourceNonce: buzzMessageNonce(event.id, run.roleKey), sourcePayloadDigest: "sha256:digest" },
+    });
+    if (!queued.allowed) throw new Error(queued.message);
+    if (ring) appendChannelInbox(state, run.projectId, [queued.value.messageId]);
+  };
+  return { projectId: run.projectId, inBandMessageId: enqueue("resume-review-1"), enqueue, say };
 };
 
 /** The processes `pid` started: the front's workers. */
@@ -130,7 +127,7 @@ const world = async (generations: Record<string, (src: string) => void>) => {
   const state = join(root, "state");
   mkdirSync(state, { recursive: true, mode: 0o700 });
   chmodSync(state, 0o700);
-  const { projectId, inBandMessageId, enqueue } = daemonState(state);
+  const { projectId, inBandMessageId, enqueue, say: admit } = daemonState(state);
   const keyFile = join(root, "cto.priv");
   writeFileSync(keyFile, `${Buffer.from(cto).toString("hex")}\n`, { mode: 0o600 });
   chmodSync(keyFile, 0o600);
@@ -189,11 +186,12 @@ const world = async (generations: Record<string, (src: string) => void>) => {
   };
   const sendRaw = (id: string, method: string) => transport.send({ jsonrpc: "2.0", id, method });
 
-  /** A CEO message to this CTO; `tags` replaces the mention, and `push: false` stores it for the next subscription only. */
-  const say = (text: string, options: { tags?: string[][]; push?: boolean } = {}) => {
+  /** A CEO message to this CTO, on the relay and admitted by the daemon; `tags` replaces the mention, and `ring: false` leaves the window unrung. */
+  const say = (text: string, options: { tags?: string[][]; ring?: boolean } = {}) => {
     const tags = options.tags ?? [["h", ROOM], ["p", ctoPub]];
     const event = finalizeEvent({ kind: 9, created_at: Math.floor(Date.now() / 1000), tags, content: text }, ceo);
-    relay.publish(event, { push: options.push ?? true });
+    relay.publish(event, { push: false });
+    admit(event, options.ring ?? true);
     return event.id;
   };
   const timesShown = (eventId: string) => shown.filter((meta) => meta["event_id"] === eventId).length;
@@ -248,7 +246,7 @@ describe("a channel whose runtime's current link moves", () => {
     const last = w.say("after the deploy");
     await until("the mention sent after the deploy", () => w.timesShown(last) === 1);
     expect(await w.reply(last, "answered after the deploy")).toEqual({ isError: false, text: expect.stringMatching(/^posted [0-9a-f]{64}$/u) });
-    // Anything shown twice would have arrived by now: the relay and the queue are read again on every connect.
+    // Anything shown twice would have arrived by now: every worker drains the queue when it starts serving.
     await sleep(1_500);
 
     expect([before, ...around, last].map(w.timesShown)).toEqual([before, ...around, last].map(() => 1));
@@ -339,12 +337,12 @@ describe("a channel whose runtime's current link moves", () => {
 
   it("shows a notice once when the new worker announces it and dies before it takes over, and the old one serves again", async () => {
     const w = await world({
-      // The serving generation asks its queue once, when it starts serving, so only the new worker sees a row added after that.
-      A: (src) => edit(join(src, "buzz", "buzz-channel.ts"), "export const IN_BAND_POLL_MS = 15_000;", "export const IN_BAND_POLL_MS = 3_600_000;"),
-      // Starts, serves, announces what is waiting, and exits before it ever says it took the session over.
+      // Starts, serves, shows what is waiting, and exits before it ever says it took the session over. The serving generation
+      // drains when it starts and when the daemon rings, and the row added below is never rung, so only the new worker sees it.
       E: (src) => {
         edit(join(src, "cli", "buzz-channel.ts"), "      accepted();\n", "      void accepted;\n");
-        edit(join(src, "buzz", "buzz-channel.ts"), "      this.#announced.add(row.messageId);\n", "      this.#announced.add(row.messageId);\n      setTimeout(() => process.exit(5), 200);\n");
+        edit(join(src, "buzz", "buzz-channel.ts"), "      if (written !== false) this.#receipted.add(row.messageId);\n",
+          "      if (written !== false) this.#receipted.add(row.messageId);\n      setTimeout(() => process.exit(5), 200);\n");
       },
     });
     await until("the in-band notice", () => w.notices() === 1);
@@ -390,21 +388,21 @@ describe("a channel whose runtime's current link moves", () => {
       // anything about it, or says it took the session over.
       F: (src) => {
         edit(join(src, "cli", "buzz-channel.ts"), "      accepted();\n", "      void accepted;\n");
-        edit(join(src, "buzz", "buzz-channel.ts"), "await this.#o.onNotification(notification);\n",
-          "await this.#o.onNotification(notification);\n      await new Promise<void>((written) => process.stdout.write(\"\", () => written()));\n      process.exit(6);\n");
+        edit(join(src, "buzz", "buzz-channel.ts"), "await this.#o.onNotification(this.#notificationOf(row));\n",
+          "await this.#o.onNotification(this.#notificationOf(row));\n          await new Promise<void>((written) => process.stdout.write(\"\", () => written()));\n          process.exit(6);\n");
       },
     });
     const first = w.say("before the deploy");
     await until("the mention sent before the deploy", () => w.timesShown(first) === 1);
 
-    // Stored, not pushed: the serving worker never hears it, so the new worker is the first to show it.
-    const shownByTheDead = w.say("shown by a worker that died", { push: false });
+    // Admitted, not rung: the serving worker never drains it, so the new worker is the first to show it.
+    const shownByTheDead = w.say("shown by a worker that died", { ring: false });
     point(w.current, w.gens["F"]!);
     await until("the front to give up on generation F", () => /stays on .*generation-F/u.test(w.stderr()), 60_000);
     await until("the message the new worker showed", () => w.timesShown(shownByTheDead) >= 1);
 
     const replied = await w.reply(shownByTheDead, "answered after the recovery");
-    // The CEO answers in that thread without naming the CTO: heard only because the message it answers is this CTO's.
+    // The CEO answers in that thread without naming the CTO, and the daemon routes it here.
     const inThread = w.say("a follow-up in the thread", { tags: [["h", ROOM], ["e", shownByTheDead, "", "reply"]] });
     await until("the follow-up in the thread", () => w.timesShown(inThread) >= 1, 20_000).catch(() => undefined);
     await sleep(1_500);

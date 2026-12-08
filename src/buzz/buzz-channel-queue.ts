@@ -14,8 +14,10 @@ import { BUZZ_CHANNEL_RECEIPT_SUFFIX, channelDir, readChannelReceipts, replyRece
  * The queue stays the record, and the channel is the only way an owner or peer message reaches its CTO;
  * the message moves when the channel says what happened to it:
  *
- *   - `emitted`: the channel wrote the message into the session. The row moves `PENDING -> SENT` for the
- *     exact holder it is addressed to (`Outbox.deliverForHolder`).
+ *   - `emitted`: the channel wrote the row into the session. An owner or peer message moves `PENDING -> SENT`
+ *     for the exact holder it is addressed to (`Outbox.deliverForHolder`); an in-band row is settled as
+ *     `role_dispatch_pending` settles what it hands over (`Outbox.settleShownInBand`). A channel before #1441
+ *     names a Buzz message by its event and room instead of its row, and that is still applied.
  *   - `replied`: the CTO's reply was posted, by the reply tool or seen on the relay whatever sent it.
  *     It completes exactly one message: the one whose event the reply answers by its NIP-10 `reply`
  *     marker, when the reply is a signed kind-9 by the identity this session is bound to as its Buzz
@@ -49,6 +51,8 @@ export interface ChannelQueueDeps {
   /** Marks exactly this message delivered to its holder (`PENDING -> SENT`). */
   deliver(message: ChannelQueueMessage): Decision<unknown>;
   complete(message: ChannelQueueMessage): Decision<void>;
+  /** Settles an in-band row the channel showed its holder: `true` when it moved, `false` when nothing was left to move. */
+  settleInBand(messageId: string): Decision<boolean>;
 }
 
 export interface ChannelApplyResult {
@@ -61,7 +65,9 @@ export interface ChannelApplyResult {
 
 /** A receipt's identity: the same receipt read again from the file is the same key. */
 const receiptKey = (receipt: ChannelReceipt): string =>
-  receipt.type === "registered" ? `registered|${receipt.registeredAt}` : receipt.type === "emitted" ? `emitted|${receipt.room}|${receipt.eventId}` : `replied|${receipt.room}|${receipt.event.id}`;
+  receipt.type === "registered" ? `registered|${receipt.registeredAt}`
+    : receipt.type === "replied" ? `replied|${receipt.room}|${receipt.event.id}`
+      : "messageId" in receipt ? `emitted|${receipt.messageId}` : `emitted|${receipt.room}|${receipt.eventId}`;
 
 /** A reply is settled for the one message it completed: its key, then the message id after this separator. */
 const ROW = "\u0000";
@@ -113,7 +119,7 @@ export const applyChannelReceipts = (
         continue;
       }
       if (settled.has(key)) continue;
-      if (applyOne(deps, receipt, result, queued())) settled.add(key);
+      if ("messageId" in receipt ? applyShown(deps, receipt.messageId, result, queued()) : applyOne(deps, receipt, result, queued())) settled.add(key);
     } catch {
       result.invalid += 1;
     }
@@ -121,10 +127,24 @@ export const applyChannelReceipts = (
   return result;
 };
 
-/** Whether an `emitted` receipt's effect is now in the queue, so a later pass has nothing left to do for it. */
+/**
+ * Whether an `emitted{messageId}` receipt needs nothing more: an owner or peer message is delivered as `applyOne` delivers
+ * it, and any other row is the in-band one the daemon settles. An in-band row is tried once per watcher, whatever the
+ * outcome: a refusal is recorded where it is made, and asking again would only record it again.
+ */
+const applyShown = (deps: ChannelQueueDeps, messageId: string, result: ChannelApplyResult, queue: Map<string, ChannelQueueMessage>): boolean => {
+  const message = [...queue.values()].find((queued) => queued.messageId === messageId);
+  if (message !== undefined) return settleOne(deps, message, false, result, queue);
+  const settled = deps.settleInBand(messageId);
+  if (settled.allowed && settled.value) result.delivered.push(messageId);
+  else result.ignored += 1;
+  return true;
+};
+
+/** Whether a pre-#1441 `emitted{eventId,room}` receipt's effect is now in the queue, so a later pass has nothing left to do for it. */
 const applyOne = (
   deps: ChannelQueueDeps,
-  receipt: Extract<ChannelReceipt, { type: "emitted" }>,
+  receipt: Extract<ChannelReceipt, { type: "emitted"; eventId: string }>,
   result: ChannelApplyResult,
   queue: Map<string, ChannelQueueMessage>,
 ): boolean => {
@@ -348,7 +368,10 @@ export const watchChannelReceipts = (
   };
   let watcher: FSWatcher | null = null;
   try {
-    watcher = watch(dir, { persistent: false }, request);
+    // The inbox the daemon rings and the channel's own state are not receipts.
+    watcher = watch(dir, { persistent: false }, (_event, name) => {
+      if (name === null || name.endsWith(BUZZ_CHANNEL_RECEIPT_SUFFIX)) request();
+    });
     watcher.on("error", onError);
   } catch (error) {
     onError(error);

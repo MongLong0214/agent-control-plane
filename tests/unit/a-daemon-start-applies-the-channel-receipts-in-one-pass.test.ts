@@ -67,6 +67,7 @@ const queueOver = (initial: number, status: (i: number) => "PENDING" | "SENT" = 
   const deps: ChannelQueueDeps = {
     messages: channelQueueMessages(db, () => "incarnation"),
     boundActor: () => null,
+    settleInBand: () => allow(ReasonCode.OK, false),
     deliver: (message) => {
       delivered.push(message.messageId);
       states.set(message.messageId, "SENT");

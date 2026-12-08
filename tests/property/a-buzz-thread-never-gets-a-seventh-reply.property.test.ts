@@ -13,7 +13,7 @@
 import { finalizeEvent, generateSecretKey, getPublicKey } from "nostr-tools/pure";
 import { describe, expect, it } from "vitest";
 
-import { BuzzChannelRelay, MAX_THREAD_REPLIES, THREAD_CONTINUES_TAG, type ReplyOutcome } from "../../src/buzz/buzz-channel.ts";
+import { BuzzChannelRelay, MAX_THREAD_REPLIES, THREAD_CONTINUES_TAG, type ReplyOutcome, type WindowRow } from "../../src/buzz/buzz-channel.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
 import { FakeBuzzRelay, fakeScheduler, type RelayEvent } from "./fake-buzz-relay.ts";
 import { forAll, type Random } from "./random.ts";
@@ -50,11 +50,18 @@ describe("a Buzz thread never gets a seventh reply from the CTO channel", () => 
       const sign = (key: Uint8Array, tags: string[][], text: string, at: number): RelayEvent =>
         finalizeEvent({ kind: 9, created_at: at, tags: [["h", ROOM], ...tags], content: text }, key) as RelayEvent;
 
-      // The root may be older than the channel's first look back, so the channel meets it only through the daemon's queue,
-      // and the thread's early replies only through the relay.
+      // What the daemon routes to the window: a mention of this CTO by the CEO or the owner. The channel meets nothing else
+      // of the thread; the relay holds all of it.
+      const rows: WindowRow[] = [];
+      const route = (event: RelayEvent): void => {
+        relay.publish(event);
+        if (event.pubkey === ctoPub || !event.tags.some((tag) => tag[0] === "p" && tag[1] === ctoPub)) return;
+        const owned = event.pubkey === getPublicKey(owner);
+        rows.push({ messageId: `msg_${event.id.slice(0, 12)}`, kind: owned ? "OWNER_MESSAGE" : "PEER_MESSAGE", principal: owned ? "owner" : "ceo", runId: null, event });
+      };
       const rootAt = now() - rng.pick([20, 200, 900, 3_000]);
       const root = sign(ceo, [["p", ctoPub]], "the root", rootAt);
-      relay.publish(root);
+      route(root);
       const known: RelayEvent[] = [];
       for (let i = 0; i < rng.int(0, 8); i += 1) {
         const parent = known.length > 0 && rng.bool(0.4) ? rng.pick(known) : root;
@@ -64,7 +71,7 @@ describe("a Buzz thread never gets a seventh reply from the CTO channel", () => 
           : shape === 1 ? [["e", root.id]]
           : parent === root ? [["e", root.id, "", "reply"]] : [["e", root.id, "", "root"], ["e", parent.id, "", "reply"]];
         const event = sign(rng.pick([ceo, owner, cto]), [...tags, ...(rng.bool(0.5) ? [["p", ctoPub]] : [])], `earlier ${i}`, rootAt + i + 1);
-        relay.publish(event);
+        route(event);
         if (relayRootOf(event) === root.id) known.push(event);
       }
 
@@ -74,15 +81,14 @@ describe("a Buzz thread never gets a seventh reply from the CTO channel", () => 
         projectId: "demo",
         secretKey: cto,
         rooms: [ROOM],
-        ceoPubkeys: () => [getPublicKey(ceo)],
-        ownerPubkeys: [getPublicKey(owner)],
         onNotification: async (notification) => void shown.add(notification.meta["event_id"] ?? ""),
-        backlog: () => [{ eventId: root.id, event: root }],
+        backlog: () => rows,
         openSocket: relay.openSocket,
         scheduler,
       });
       channel.start();
       const settle = async (): Promise<void> => {
+        void channel.drain();
         for (let i = 0; i < 4; i += 1) {
           await channel.settled();
           await new Promise((resolve) => setImmediate(resolve));
@@ -113,7 +119,7 @@ describe("a Buzz thread never gets a seventh reply from the CTO channel", () => 
           // Someone else adds to the thread, live.
           const parent = rng.pick(targets());
           const tags = parent.id === root.id ? [["e", root.id, "", "reply"]] : [["e", root.id, "", "root"], ["e", parent.id, "", "reply"]];
-          relay.publish(sign(rng.pick([ceo, owner]), [...tags, ["p", ctoPub]], `live ${step}`, now()));
+          route(sign(rng.pick([ceo, owner]), [...tags, ["p", ctoPub]], `live ${step}`, now()));
           await settle();
         } else if (op < 4) {
           // Two replies race into the same thread. Now and then it is the same reply twice: signed in the same second, the

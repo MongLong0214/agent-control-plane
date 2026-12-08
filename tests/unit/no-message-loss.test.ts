@@ -7,7 +7,7 @@ import {
   createBuzzMessageIngress,
   buzzMentionInputFor,
 } from "../../src/buzz/buzz-daemon.ts";
-import { queuedBuzzBacklog } from "../../src/buzz/buzz-channel-daemon-reads.ts";
+import { windowBacklog } from "../../src/buzz/buzz-channel-daemon-reads.ts";
 import { buzzMessageSigningRequest, deliverBuzzMessage } from "../../src/ingress/buzz-message.ts";
 import { ingressSignature } from "../../src/ingress/ingress-guard.ts";
 import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
@@ -65,13 +65,13 @@ it("#4 stores one signed room broadcast and independently delivers, dedupes and 
     const ids: string[] = [];
     for (const [index, role] of roles.entries()) {
       // What each CTO's channel shows: the one retained signed event, read from the role's own queue.
-      expect(queuedBuzzBacklog(h.cp.db, `broadcast-${index}`).map((item) => item.event.content)).toEqual([event.content]);
+      expect(windowBacklog(h.cp.db, `broadcast-${index}`).map((item) => item.event?.content)).toEqual([event.content]);
       const id = h.cp.db.get<{ message_id: string }>("SELECT message_id FROM outbox WHERE role_key = ?", [role])!.message_id;
       ids.push(id);
       expect(h.cp.outbox.deliverForHolder(id, holder(h, role)).allowed).toBe(true);
       expect(h.cp.outbox.completeForHolder(id, holder(h, role)).allowed).toBe(true);
       expect(h.cp.outbox.get(id)?.status).toBe("ACKED");
-      expect(queuedBuzzBacklog(h.cp.db, `broadcast-${index}`)).toEqual([]);
+      expect(windowBacklog(h.cp.db, `broadcast-${index}`)).toEqual([]);
     }
     expect(new Set(ids).size).toBe(2);
   } finally { h.cp.close(); }

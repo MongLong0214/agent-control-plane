@@ -4,7 +4,7 @@ import { finalizeEvent, generateSecretKey, getPublicKey, verifyEvent } from "nos
 import type * as NostrPure from "nostr-tools/pure";
 import { describe, expect, it, vi } from "vitest";
 
-import { BuzzChannelRelay, type ChannelReceipt, type ChannelScheduler, type ReplyInput, type ReplyOutcome } from "../../src/buzz/buzz-channel.ts";
+import { BuzzChannelRelay, type ChannelReceipt, type ChannelScheduler, type ReplyInput, type ReplyOutcome, type WindowRow } from "../../src/buzz/buzz-channel.ts";
 import { buildChannelMcpServer, CHANNEL_INSTRUCTIONS } from "../../src/buzz/buzz-channel-mcp.ts";
 import { applyChannelReceipts, type ChannelQueueDeps, type ChannelQueueMessage } from "../../src/buzz/buzz-channel-queue.ts";
 import type { BuzzRelaySocketFactory } from "../../src/buzz/buzz-mention-subscriber.ts";
@@ -73,6 +73,7 @@ const harness = async () => {
   const notified: string[] = [];
   const stored = new Map<string, Signed>();
   const relayer = { autoAck: true, threads: "answer" as "answer" | "close" | "silent" };
+  const rows: WindowRow[] = [];
   const scheduler = clock();
   let push: (frame: unknown[]) => void = () => undefined;
   const openSocket: BuzzRelaySocketFactory = (_url, handlers) => {
@@ -105,8 +106,7 @@ const harness = async () => {
     projectId: "demo",
     secretKey: cto,
     rooms: [ROOM],
-    ceoPubkeys: () => [ceoPub],
-    ownerPubkeys: [],
+    backlog: () => rows,
     onNotification: async (n) => void notified.push(n.meta["event_id"] ?? ""),
     onReceipt: (r) => {
       receipts.push(r);
@@ -138,9 +138,11 @@ const harness = async () => {
     seed: (...events: Signed[]) => {
       for (const event of events) stored.set(event.id, event);
     },
+    /** The relay holds it, and the daemon routes it to the window and rings it (the CTO's own posts are never routed). */
     deliver: async (event: Signed) => {
       stored.set(event.id, event);
-      push(["EVENT", `acp-channel-${ctoPub.slice(0, 12)}`, event]);
+      if (event.pubkey !== ctoPub) rows.push({ messageId: `msg_${event.id.slice(0, 8)}`, kind: "PEER_MESSAGE", principal: "ceo", runId: null, event });
+      await relay.drain();
       await relay.settled();
     },
     ack: async (id: string) => {
@@ -323,6 +325,7 @@ describe("a full thread is continued as a new top-level message", () => {
       messages: (): ChannelQueueMessage[] =>
         status === "ACKED" ? [] : [{ messageId: "m1", delivery: outboxDeliveryReadback({ status, failureClass: null }), holder, eventId: last.id, room: ROOM }],
       boundActor: () => ctoPub,
+      settleInBand: () => allow(ReasonCode.OK, false),
       deliver: () => ok,
       complete: () => {
         status = "ACKED";

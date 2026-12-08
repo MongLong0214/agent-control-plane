@@ -13,7 +13,7 @@ import {
 } from "../../src/buzz/buzz-mention-subscriber.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
 import { channelQueueDepsFor } from "../../src/ingress/owner-message-ledger.ts";
-import { queuedBuzzBacklog } from "../../src/buzz/buzz-channel-daemon-reads.ts";
+import { windowBacklog } from "../../src/buzz/buzz-channel-daemon-reads.ts";
 import { createBuzzMessageIngress, startDaemonBuzzMentionSubscriber } from "../../src/buzz/buzz-daemon.ts";
 import { Daemon, OPERATOR_METHOD, type AuthenticatedOperatorPeer } from "../../src/daemon/daemon.ts";
 import { Role, SessionLifecycle, roleKeyFor } from "../../src/domain/types.ts";
@@ -202,13 +202,13 @@ const start = async (ctos: readonly CtoSpec[] = ONE_CTO, options: { readonly ceo
         sessionIncarnation: binding.sessionIncarnation,
       };
       // What the holder's channel shows next, and the row it then settles: the oldest queued message.
-      const [next] = queuedBuzzBacklog(h.cp.db, ROLE_KEY.split(":")[1]!);
+      const [next] = windowBacklog(h.cp.db, ROLE_KEY.split(":")[1]!);
       const row = h.cp.db.get<{ message_id: string }>(
         `SELECT message_id FROM outbox WHERE role_key = ? AND status = 'PENDING' ORDER BY created_at, rowid LIMIT 1`, [ROLE_KEY]);
       if (next === undefined || row === undefined) return null;
       expect(h.cp.outbox.deliverForHolder(row.message_id, holder).allowed).toBe(true);
       expect(h.cp.outbox.completeForHolder(row.message_id, holder).allowed).toBe(true);
-      return next.event.content;
+      return next.event?.content ?? null;
     },
     ownerMessages: () =>
       h.cp.db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM outbox WHERE kind = ?`, [MessageKind.OWNER_MESSAGE])!.n,

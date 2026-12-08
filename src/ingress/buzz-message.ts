@@ -857,7 +857,7 @@ export interface BuzzMessageTurnPort {
    * unsupported or failed wake leaves the message exactly where it is, queued for whoever attaches
    * next, which is why no polling path is needed.
    */
-  wakeRole(roleKey: string): Promise<Decision<void>>;
+  wakeRole(roleKey: string, messageId: string): Promise<Decision<void>>;
 }
 
 /** What the relay gets back when a message became a turn. */
@@ -1108,7 +1108,7 @@ const queuedForRole = async (
 ): Promise<Decision<BuzzMessageAnswer>> => {
   // Events have one durable admission per recipient. A replay has already passed
   // the authority checks above, but cannot emit another wake, including while the first awaits IO.
-  const woken = admission.duplicate ? null : await port.wakeRole(admission.roleKey);
+  const woken = admission.duplicate ? null : await port.wakeRole(admission.roleKey, admission.messageId);
   return allow(
     // Not `OK`. `OK` on this surface has always meant "the addressed peer answered", and nobody
     // has answered — the envelope was taken as durable data, which is precisely what `admit`

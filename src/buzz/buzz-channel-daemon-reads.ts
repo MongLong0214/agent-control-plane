@@ -3,9 +3,9 @@ import { join } from "node:path";
 
 import { Role, roleKeyFor } from "../domain/types.ts";
 import { buzzMessageEventId, ownerMessagePointerOf } from "../ingress/buzz-message.ts";
-import { readCeoRecord, type CeoRecord, type CeoStanding } from "../session/ceo-buzz-identity.ts";
 import { MessageKind } from "../outbox/envelope.ts";
-import type { PendingInBandRow, QueuedBuzzMessage, SignedEvent } from "./buzz-channel.ts";
+import { HOLDER_CLAIMED_KIND_SQL, endedRunInstruction, inBandRow } from "../outbox/outbox.ts";
+import type { ChannelPrincipal, SignedEvent, WindowRow } from "./buzz-channel.ts";
 
 /**
  * What a CTO's channel reads from the daemon's own database, read the way the daemon reads it. The channel server holds
@@ -68,114 +68,36 @@ export const readDaemonDb = <T>(stateDir: string, read: (db: DaemonReads) => T, 
   }
 };
 
-/**
- * Who the CEO is and whether it may be delivered to now, read fresh from the daemon's one CEO record for each decision
- * and never cached: the database is opened for that one read and closed again. `null` when there is no CEO record. An
- * unreadable database answers a CEO that is not named and not decided (`runtime-lost`, no identity): nothing is
- * delivered, and what was already held stays held.
- */
-export const ceoRecordReader = (stateDir: string, open?: DaemonDbOpener): (() => { identity: string | null; standing: CeoStanding; generation: number; sameIdentitySince: number } | null) =>
-  () => {
-    let record: CeoRecord | null;
-    try {
-      const read = readDaemonDb(stateDir, (db) => ({ record: readCeoRecord(db) }), open);
-      if (read === null) return { identity: null, standing: "runtime-lost", generation: 0, sameIdentitySince: 0 };
-      record = read.record;
-    } catch {
-      return { identity: null, standing: "runtime-lost", generation: 0, sameIdentitySince: 0 };
-    }
-    return record === null ? null : { identity: record.identity !== null && /^[0-9a-f]{64}$/u.test(record.identity) ? record.identity : null, standing: record.standing, generation: record.generation, sameIdentitySince: record.sameIdentitySince };
-  };
+/** The rows routed to this project's CTO window, read with the database opened for that one read; none when it cannot be opened. */
+export const windowReader = (stateDir: string, projectId: string, open?: DaemonDbOpener): (() => WindowRow[]) =>
+  () => readDaemonDb(stateDir, (db) => windowBacklog(db, projectId), open) ?? [];
 
-/** The queue's pending messages for this project's CTO, read with the database opened for that one read. */
-export const backlogReader = (stateDir: string, projectId: string, open?: DaemonDbOpener): (() => QueuedBuzzMessage[]) =>
-  () => readDaemonDb(stateDir, (db) => queuedBuzzBacklog(db, projectId), open) ?? [];
+/** Who a row is from, by its kind alone: the owner's message, the CEO's, or the control plane's own work. */
+export const windowPrincipalOf = (kind: string): ChannelPrincipal =>
+  kind === MessageKind.OWNER_MESSAGE ? "owner" : kind === MessageKind.PEER_MESSAGE ? "ceo" : "acp";
 
 /**
- * The kinds the daemon hands a CTO in band, read with `role_dispatch_pending` and never sent as Buzz messages: this is
- * `IN_BAND_KINDS` of the outbox, spelled here so the channel does not load the outbox. A test holds the two equal.
+ * Every row the daemon routes to this project's CTO window and still holds PENDING at the role's current binding, oldest
+ * first: an owner or CEO message (`OWNER_MESSAGE`, `PEER_MESSAGE`), or an in-band row (`inBandRow`) of a run that has not
+ * ended. Each carries its principal by kind (`windowPrincipalOf`). A Buzz message carries the signed event it was admitted
+ * from (`buzz_events`), and is left out when no signed event is retained for it or when its event was signed before the
+ * role's known history in its room (the floor the daemon refuses an older mention by: `role_room_memberships.joined_at`,
+ * rounded up to the next whole second because Buzz signs whole seconds, else the binding's own creation). An in-band row
+ * carries its payload.
  */
-export const IN_BAND_WAKE_KINDS: readonly MessageKind[] = [
-  MessageKind.RUN_DISPATCH,
-  MessageKind.REVISION_REQUEST,
-  MessageKind.ESCALATION_REPLY,
-  MessageKind.RESUME_REVIEW,
-  MessageKind.DRAIN_REQUEST,
-];
-
-/**
- * The in-band instructions PENDING for this project's CTO, read with the database opened for that one read. A database that
- * cannot be opened throws: "nothing is pending" is an answer, and this is not one.
- */
-export const inBandPendingReader = (stateDir: string, projectId: string, open?: DaemonDbOpener): (() => PendingInBandRow[]) =>
-  () => {
-    const rows = readDaemonDb(stateDir, (db) => pendingInBandRows(db, projectId), open);
-    if (rows === null) throw new Error("the daemon's database could not be opened");
-    return rows;
-  };
-
-/**
- * What the CTO would be handed in band at its current binding: the PENDING in-band rows of the role's active generation,
- * oldest first. It only says that something is waiting; what `role_dispatch_pending` serves (a superseded or ended run's
- * row is not) is decided there, so a row about to be superseded may be announced and then found to hold nothing.
- */
-export const pendingInBandRows = (db: DaemonReads, projectId: string): PendingInBandRow[] => {
-  const roleKey = roleKeyFor(Role.PRIMARY_CTO, { projectId });
-  const binding = db.get<{ binding_generation: number }>(
-    "SELECT binding_generation FROM assignments WHERE role_key = ? AND status = 'ACTIVE' ORDER BY binding_generation DESC LIMIT 1",
-    [roleKey],
-  );
-  if (!binding) return [];
-  const kinds = IN_BAND_WAKE_KINDS.map((kind) => `'${kind}'`).join(", ");
-  // Role, generation and status all by equality, and no ORDER BY: one that `outbox_pending (status, created_at)` could serve
-  // makes the planner scan every project's pending rows instead of using `outbox_role`. The few rows found are put in order here.
-  return db.all<{ message_id: string; kind: string; created_at: string; seq: number }>(
-    `SELECT message_id, kind, created_at, rowid AS seq FROM outbox
-      WHERE role_key = ? AND binding_generation = ? AND status = 'PENDING' AND kind IN (${kinds})`,
-    [roleKey, binding.binding_generation],
-  )
-    .sort((a, b) => (a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : a.seq - b.seq))
-    .map((row) => ({ messageId: row.message_id, kind: row.kind }));
-};
-
-/**
- * When the oldest Buzz message still queued for this project's CTO (PENDING, or SENT and never completed) was admitted, in
- * whole seconds less an hour, since its event may have been signed before the daemon admitted it; `null` when none is. The
- * channel asks for the CTO's own replies from there, so a reply posted while no channel ran still completes what it answered.
- */
-export const answeredSinceReader = (stateDir: string, projectId: string, open?: DaemonDbOpener): (() => number | null) =>
-  () => readDaemonDb(stateDir, (db) => {
-    const oldest = db.get<{ at: string | null }>(
-      `SELECT MIN(created_at) AS at FROM outbox WHERE role_key = ? AND kind IN ('PEER_MESSAGE','OWNER_MESSAGE') AND status IN ('PENDING','SENT')`,
-      [roleKeyFor(Role.PRIMARY_CTO, { projectId })],
-    )?.at;
-    const ms = oldest ? Date.parse(oldest) : Number.NaN;
-    return Number.isFinite(ms) ? Math.max(0, Math.floor(ms / 1000) - 3600) : null;
-  }, open) ?? null;
-
-interface OutboxRow {
-  payload_json: string;
-}
-
-/**
- * The Buzz messages still PENDING in the queue for this project's CTO at its current binding, oldest first, each with the
- * signed event it was admitted from (`buzz_events`). A message is left out when its event was signed before the role's
- * known history in its room (the floor the daemon refuses an older mention by: `role_room_memberships.joined_at`, rounded up
- * to the next whole second because Buzz signs whole seconds, else the binding's own creation), when no signed event is
- * retained for it, or when it is not this binding's.
- */
-export const queuedBuzzBacklog = (db: DaemonReads, projectId: string): QueuedBuzzMessage[] => {
+export const windowBacklog = (db: DaemonReads, projectId: string): WindowRow[] => {
   const roleKey = roleKeyFor(Role.PRIMARY_CTO, { projectId });
   const binding = db.get<{ binding_generation: number; created_at: string }>(
     "SELECT binding_generation, created_at FROM assignments WHERE role_key = ? AND status = 'ACTIVE' ORDER BY binding_generation DESC LIMIT 1",
     [roleKey],
   );
   if (!binding) return [];
-  // The channel asks this on every poll, so it is read like `pendingInBandRows`: by equality and with no ORDER BY, through
-  // `outbox_role`, never through `outbox_pending` and every project's pending rows. The few rows found are put in order here.
-  const rows = db.all<OutboxRow & { created_at: string; seq: number }>(
-    `SELECT payload_json, created_at, rowid AS seq FROM outbox
-      WHERE role_key = ? AND kind IN ('PEER_MESSAGE','OWNER_MESSAGE') AND status = 'PENDING' AND binding_generation = ?`,
+  // Read on every ring: role, generation and status by equality and no ORDER BY, through `outbox_role` and never through
+  // `outbox_pending` and every project's pending rows. The few rows found are put in order here.
+  const rows = db.all<{ message_id: string; kind: string; run_id: string | null; payload_json: string; created_at: string; seq: number }>(
+    `SELECT o.message_id, o.kind, o.run_id, o.payload_json, o.created_at, o.rowid AS seq FROM outbox o
+      WHERE o.role_key = ? AND o.binding_generation = ? AND o.status = 'PENDING'
+        AND (o.kind IN (${HOLDER_CLAIMED_KIND_SQL}) OR (${inBandRow("o")} AND NOT ${endedRunInstruction("o")}))`,
     [roleKey, binding.binding_generation],
   ).sort((a, b) => (a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : a.seq - b.seq));
   const floors = new Map<string, number>();
@@ -190,15 +112,21 @@ export const queuedBuzzBacklog = (db: DaemonReads, projectId: string): QueuedBuz
     floors.set(room, Number.isFinite(floor) ? floor : Number.POSITIVE_INFINITY);
     return floors.get(room)!;
   };
-  const out: QueuedBuzzMessage[] = [];
+  const out: WindowRow[] = [];
   const seen = new Set<string>();
   for (const row of rows) {
-    let pointer: ReturnType<typeof ownerMessagePointerOf>;
+    const principal = windowPrincipalOf(row.kind);
+    let payload: unknown;
     try {
-      pointer = ownerMessagePointerOf(JSON.parse(row.payload_json) as unknown);
+      payload = JSON.parse(row.payload_json) as unknown;
     } catch {
       continue;
     }
+    if (principal === "acp") {
+      out.push({ messageId: row.message_id, kind: row.kind, principal, runId: row.run_id, payload });
+      continue;
+    }
+    const pointer = ownerMessagePointerOf(payload);
     if (pointer === null) continue;
     const eventId = buzzMessageEventId(pointer.sourceNonce);
     if (seen.has(eventId)) continue;
@@ -214,7 +142,7 @@ export const queuedBuzzBacklog = (db: DaemonReads, projectId: string): QueuedBuz
     const room = rooms.length === 1 ? rooms[0]! : "";
     if (room === "" || typeof event.created_at !== "number" || event.created_at < floorOf(room)) continue;
     seen.add(eventId);
-    out.push({ eventId, event });
+    out.push({ messageId: row.message_id, kind: row.kind, principal, runId: null, event });
   }
   return out;
 };
