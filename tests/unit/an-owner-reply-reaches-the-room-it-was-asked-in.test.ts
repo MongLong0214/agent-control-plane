@@ -362,26 +362,6 @@ const admitBuzz = (
   return { channel: "buzz", nonce, payload };
 };
 
-/** Admits an owner's Telegram message the way the retired `TelegramIngress` did (#1444), and claims it. */
-const admitTelegram = (w: World, nonce: string): Admitted => {
-  const chat = "chat-9";
-  const payload = { text: "what is the status?", messageId: 71, chatId: chat, messageThreadId: null };
-  const guard = new IngressGuard(w.db, w.clock, w.audit, {
-    telegram: { allowedActors: ["owner"], allowedConversations: [chat] },
-  }, { claimProcessIncarnation: PREVIOUS_PROCESS });
-  const admitted = guard.admit({ channel: "telegram", actor: "owner", conversation: chat, nonce, payload });
-  if (!admitted.allowed) throw new Error(`fixture could not admit ${nonce}: ${admitted.reasonCode}`);
-  const claimed = guard.claimTurn("telegram", nonce, {
-    turnRequestId: `ingress:${nonce}`,
-    sessionDigest: digestOf({ projectId: null, chatId: chat, message_thread_id: null, replyRootMessageId: null }),
-    legacySessionDigest: digestOf({ channel: "telegram", conversation: chat }),
-    promptDigest: digestOf("hello"),
-    bindingDigest: digestOf({ bindingGeneration: 1 }),
-  });
-  if (!claimed.allowed) throw new Error(`fixture could not claim ${nonce}: ${claimed.reasonCode}`);
-  return { channel: "telegram", nonce, payload };
-};
-
 /** Claims the canonical turn, has the target answer `COMPLETED`, and runs the sweep that settles it. */
 const settle = async (
   w: World,
@@ -626,32 +606,6 @@ describe("an owner reply on Buzz", () => {
 });
 
 describe("an owner reply the consumer cannot deliver", () => {
-  it("stays PENDING for a Telegram item with exactly one audit row, and is never sent through Buzz", async () => {
-    const w = openWorld();
-    await w.relay.connect();
-    await w.consumer.start();
-    const turn = await settle(w, admitTelegram(w, "tg-1036"));
-    await quiesce(w);
-    await w.consumer.wake("ALL");
-    w.clock.advance(3_600_000);
-    await w.consumer.wake("DUE");
-    await w.consumer.start();
-    await quiesce(w);
-
-    expect(ownerReplyFor(w.db, turn)?.status).toBe("PENDING");
-    expect(ownerReplyFor(w.db, turn)?.address.channel).toBe("telegram");
-    expect(ownerReplyDeliveryState(w.db, turn)?.blocked).toMatchObject({
-      reasonCode: ReasonCode.OWNER_REPLY_UNDELIVERABLE_NO_TRANSPORT,
-      transient: false,
-    });
-    expect(auditRows(w, "OWNER_REPLY_UNDELIVERED", turn).map((row) => row.reason_code)).toEqual([
-      ReasonCode.OWNER_REPLY_UNDELIVERABLE_NO_TRANSPORT,
-    ]);
-    expect(w.relay.received).toEqual([]);
-    // Parked, not polled: nothing a timer could change, so no timer is armed for it.
-    expect(w.consumerTimers.pending()).toEqual([]);
-  });
-
   it("refuses an address with no identity to sign as, an identity this daemon does not hold, or a room it does not hold", async () => {
     const w = openWorld();
     await w.relay.connect();

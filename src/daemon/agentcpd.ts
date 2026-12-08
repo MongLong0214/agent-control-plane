@@ -1511,27 +1511,6 @@ const configuredHermesAdoptionValues = (configuration: Readonly<Record<string, s
     /^[\x21-\x7e]+$/.test(values.ACP_HERMES_GATEWAY_API_KEY ?? "") ? { ...values, gatewayPort } : null;
 };
 
-/**
- * The daemon's receipt port (U4, A2): the Hermes Gateway's own receipt store for Telegram turns,
- * read with the Gateway key the daemon already holds for the identity readback.
- *
- * Only the key decides. Without it the coordinator keeps `NEVER_FOUND_RECEIPT_PORT`, the dark
- * default, and a configuration that already names a receipt port keeps the one it names. The port
- * is not asked for anything until a turn is in doubt. It asks the configured Gateway endpoint, and
- * an endpoint set to anything but `127.0.0.1:<port>` keeps the dark default too.
- */
-export const withConfiguredHermesGatewayReceipt = (
-  config: ControlPlaneConfig,
-  environment: Readonly<Record<string, string | undefined>>,
-): ControlPlaneConfig => {
-  const apiKey = environment["ACP_HERMES_GATEWAY_API_KEY"];
-  if (config.hermesGatewayReceipt) return config;
-  if (typeof apiKey !== "string" || !/^[\x21-\x7e]+$/.test(apiKey)) return config;
-  const port = configuredHermesGatewayPort(environment);
-  if (port === null) return config;
-  return { ...config, hermesGatewayReceipt: { apiKey, port } };
-};
-
 /** The ports the pinned CEO Gateway target reads through; every one is a test seam. */
 interface HermesCeoPinPorts {
   identityReader?: typeof createHermesGatewayIdentityReader;
@@ -3709,9 +3688,7 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
   if (hermesGatewayPort === null) {
     throw new Error(`${HERMES_GATEWAY_ENDPOINT_VAR} must be 127.0.0.1:<port> when it is set`);
   }
-  // A2: the Gateway key the daemon holds for identity reads also reads the Gateway's Telegram turn
-  // receipts. Without it the coordinator keeps its dark default.
-  const config = withConfiguredHermesGatewayReceipt(options.config ?? defaultConfig(), process.env);
+  const config = options.config ?? defaultConfig();
   const stateDir = dirname(config.databasePath);
   const buzzActorIngressPolicy = configuredBuzzActorIngressPolicy();
   if (process.env["BUZZ_PRIVATE_KEY"] && !buzzActorIngressPolicy) {

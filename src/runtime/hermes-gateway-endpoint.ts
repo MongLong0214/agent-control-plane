@@ -1,6 +1,6 @@
 /**
- * Where ACP reaches the Hermes Gateway's loopback API: the identity readback, the Telegram turn
- * receipts, the canonical CEO turn and the daemon notice all go to this one endpoint, and the
+ * Where ACP reaches the Hermes Gateway's loopback API: the identity readback, the canonical CEO
+ * turn and the daemon notice all go to this one endpoint, and the
  * Hermes runtime `agentctl bootstrap hermes` launches is told the same one. One reader, so no
  * caller can name a different Gateway than another.
  *
