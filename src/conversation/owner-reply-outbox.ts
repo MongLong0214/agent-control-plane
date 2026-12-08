@@ -216,17 +216,6 @@ export interface EnqueueOwnerReplyInput {
 }
 
 /**
- * How an ingress claim records that a target receipt proved its turn `COMPLETED` and the answer is
- * owed through this lane (#1036): `settledAt` with this settlement, because that is the terminal
- * fact meaning "the outcome is no longer unknown" without claiming a transport accepted anything.
- * Named here because both the ingress guard (which writes it) and the coordinator (which checks it
- * before committing) need the one spelling.
- */
-export const REPLY_OUTBOX_SETTLEMENT = "REPLY_OUTBOX";
-/** The finished-result marker written beside that settlement; neither claimable nor recoverable. */
-export const REPLY_OUTBOX_RESULT_KIND = "TELEGRAM_REPLY_OUTBOX";
-
-/**
  * The right to write this lane for one database. Opaque; only `claimOwnerReplyAuthority` makes one.
  *
  * Claimed once per database identity, the way `Db.claimTurnMaterializationAuthority` is, and the
@@ -261,35 +250,6 @@ export const claimOwnerReplyAuthority = (db: Db): OwnerReplyAuthority => {
   });
   return authority;
 };
-
-/**
- * The right to settle one ingress claim from one receipt the turn coordinator verified (#1041
- * review, R1041-03).
- *
- * Minted only by `issueIngressReceiptSettlement`, which demands the database's owner-reply
- * authority — so only the coordinator holding it can mint one, and only after its sealed port
- * matched every identity field of the receipt. The ingress guard accepts nothing else.
- */
-export interface IngressReceiptSettlement {
-  readonly channel: string;
-  readonly nonce: string;
-  readonly query: {
-    readonly turnRequestId: string;
-    readonly targetActorId: string;
-    readonly promptDigest: string;
-    readonly bindingGeneration: number;
-    readonly targetBindingId: string;
-    readonly targetAttestationId: string;
-    readonly executorSessionId: string;
-    readonly executorSessionIncarnation: string;
-  };
-  readonly receipt: {
-    readonly outcome: "COMPLETED" | "ABORTED";
-    readonly receiptId: string;
-    readonly evidenceDigest: string;
-    readonly reasonCode: string;
-  };
-}
 
 const assertAuthority = (authority: OwnerReplyAuthority, db: Db, turnRequestId: string): void => {
   if (ISSUED_OWNER_REPLY_AUTHORITIES.get(db.identity) !== authority) {

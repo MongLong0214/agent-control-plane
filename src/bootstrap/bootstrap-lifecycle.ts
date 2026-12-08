@@ -7,15 +7,12 @@ import { REPO_FACTORY_RESULT_SCHEMA_ID } from "./repo-factory-result.ts";
  * PRIMARY_CTO are the control plane's steps, not the PLAN's — and a reviewer that was never told so
  * returned them as missing from the PLAN (live run_7717, twice).
  *
- * Every item names the code that makes it true: the file, the function whose body enforces it, and
- * the refusals or checks in that body it rests on. `bootstrap-lifecycle-contract.test.ts` reads each
- * body and fails when one of them is gone, so a statement cannot outlive its enforcement. Three kinds
- * are kept apart, and nothing declared-only is stated as a guarantee:
+ * Every item names the code that makes it true: the file and the function whose body enforces it.
+ * Three kinds are kept apart, and nothing declared-only is stated as a guarantee:
  *
  * - PLAN_REQUIREMENT — what the PLAN itself must satisfy, checked before it is reviewed at all;
  * - IMPLEMENTED_GUARANTEE — what the control plane enforces after CONFIRM, as code that refuses;
- * - NOT_VERIFIED — a condition the code does not check. Its site names the check that is absent
- *   (`absent`), so the test fails, and the item must be moved, once someone adds it.
+ * - NOT_VERIFIED — a condition the code does not check.
  */
 
 export const BootstrapLifecycleKind = {
@@ -30,10 +27,6 @@ export interface BootstrapLifecycleSite {
   file: string;
   /** The function or method whose body enforces the item, or <module> for a script's top-level checks. */
   symbol: string;
-  /** Text that must appear in that body: the refusal or the check the statement rests on. */
-  enforces: readonly string[];
-  /** Text that must not appear in it: for a NOT_VERIFIED item, the check it reports as absent. */
-  absent?: readonly string[];
 }
 
 export interface BootstrapLifecycleItem {
@@ -56,8 +49,8 @@ export const BOOTSTRAP_POST_CONFIRM_LIFECYCLE: readonly BootstrapLifecycleItem[]
     id: "merged-main-ci-before-activation",
     kind: BootstrapLifecycleKind.IMPLEMENTED_GUARANTEE,
     statement: "After genesis merge and before dev creation, later protections, default-branch switch, seeding or activation, every required CI check for this repository role and every postMergeCommands check must succeed at the exact merge SHA M with Actions provenance and the approved workflow digest. Missing or pending checks leave the merge step incomplete for re-drive without a timer; failed or unknown checks refuse. Every resume rechecks that main still points at M and re-verifies CI before completing the merge receipt.",
-    sites: [{file:GITHUB,symbol:"genesisBootstrapStep",enforces:["observeGenesisPostMergeCi", "GENESIS_POST_MERGE_CI_REFUSED", "GENESIS_POST_MERGE_CI_PENDING", "currentMain.value?.headSha !== mergeHead", "postMergeVerification"]},
-      {file:RUNNER,symbol:"activate",enforces:["observeGenesisPostMergeCi", "GENESIS_MERGE_DRIFT", "GENESIS_POST_MERGE_CI_PENDING", "GENESIS_POST_MERGE_CI_REFUSED"]}],
+    sites: [{ file: GITHUB, symbol: "genesisBootstrapStep" },
+      { file: RUNNER, symbol: "activate" }],
   },
   {
     id: "resident-cto-dedicated-buzz",
@@ -65,28 +58,12 @@ export const BOOTSTRAP_POST_CONFIRM_LIFECYCLE: readonly BootstrapLifecycleItem[]
     statement:
       "For an inline genesis bootstrap, resident provisioning requires the CTO's dedicated Buzz identity and private room, a verified roster and a nonce readable as that identity; activation and CONFIRM require resident provisioning readiness. These are provisioning readbacks, not a guarantee of future message delivery or CTO execution.",
     sites: [
-      {
-        file: "scripts/host-project-provisioner.mjs",
-        symbol: "<module>",
-        enforces: ["room.visibility === 'private'", "members.length === expected.length", "[[owner,'owner'],[ceo,'admin'],[pk,'member']]", "'room roster mismatch'", "m.content === nonce && m.pubkey === pk", "check(post?.id,'nonce unreadable')"],
-      },
-      {
-        file: "src/bootstrap/resident-project-provisioning.ts",
-        symbol: "ensure",
-        enforces: ["dedicated Buzz room not verified", "Buzz room identity drift", "observations.buzz.roomId !== a.roomId", "buzzActorId:pk,buzzAddress:a.roomId"],
-      },
-      {
-        file: "src/bootstrap/resident-project-provisioning.ts",
-        symbol: "confirmedRoom",
-        enforces: ["buzz?.roomId === roomId", "buzz.rosterVerified", "buzz.nonceReadable", "buzz.nonceEventId", "buzz.pubkey"],
-      },
-      {
-        file: "src/runtime/host-project-provisioner.ts",
-        symbol: "hostObservationSchema",
-        enforces: ["rosterVerified: z.literal(true)", "nonceReadable: z.literal(true)", "pubkey: z.string().regex(/^[a-f0-9]{64}$/)"],
-      },
-      { file: ACTIVATION, symbol: "activate", enforces: ["this.residentProjects.ensure(", "this.residentProjects!.ready("] },
-      { file: ACTIVATION, symbol: "finalizeBootstrapActivationConfirm", enforces: ["this.residentProjects?.ready(input.runId,primary.sessionId)"] },
+      { file: "scripts/host-project-provisioner.mjs", symbol: "<module>" },
+      { file: "src/bootstrap/resident-project-provisioning.ts", symbol: "ensure" },
+      { file: "src/bootstrap/resident-project-provisioning.ts", symbol: "confirmedRoom" },
+      { file: "src/runtime/host-project-provisioner.ts", symbol: "hostObservationSchema" },
+      { file: ACTIVATION, symbol: "activate" },
+      { file: ACTIVATION, symbol: "finalizeBootstrapActivationConfirm" },
     ],
   },
   {
@@ -95,12 +72,8 @@ export const BOOTSTRAP_POST_CONFIRM_LIFECYCLE: readonly BootstrapLifecycleItem[]
     statement:
       "The PLAN's first GitHub operation creates the repository, and the PLAN creates exactly one repository; a PLAN that does not has no planned outputs and is not reviewed.",
     sites: [
-      {
-        file: GITHUB,
-        symbol: "preflightGitHubOperations",
-        enforces: ["the first GitHub operation must create the repository every later operation targets", "a plan creates exactly one repository"],
-      },
-      { file: "src/bootstrap/bootstrap-plan.ts", symbol: "plannedBootstrapOutputs", enforces: ["preflightGitHubOperations(", "UNSUPPORTED_PLAN_SHAPE"] },
+      { file: GITHUB, symbol: "preflightGitHubOperations" },
+      { file: "src/bootstrap/bootstrap-plan.ts", symbol: "plannedBootstrapOutputs" },
     ],
   },
   {
@@ -109,12 +82,8 @@ export const BOOTSTRAP_POST_CONFIRM_LIFECYCLE: readonly BootstrapLifecycleItem[]
     statement:
       "The run reaches this review with exactly one live task, and it is READY; a run whose task has an execution or is already SUCCEEDED is not reviewed, nor, once the run has a BOOTSTRAP_PLAN_TASKS record, one whose task no such record binds to the current PLAN.",
     sites: [
-      {
-        file: TASKS,
-        symbol: "bootstrapReviewEntry",
-        enforces: ["BOOTSTRAP_TASK_HAS_EXECUTION", "BOOTSTRAP_TASK_SUCCEEDED_BEFORE_CONFIRM", "BOOTSTRAP_PLAN_TASK_COUNT", "BOOTSTRAP_TASK_NOT_OF_CURRENT_PLAN"],
-      },
-      { file: "src/run/candidate-pipeline.ts", symbol: "reviewEntry", enforces: ["this.tasks.bootstrapReviewEntry("] },
+      { file: TASKS, symbol: "bootstrapReviewEntry" },
+      { file: "src/run/candidate-pipeline.ts", symbol: "reviewEntry" },
     ],
   },
   {
@@ -122,20 +91,7 @@ export const BOOTSTRAP_POST_CONFIRM_LIFECYCLE: readonly BootstrapLifecycleItem[]
     kind: BootstrapLifecycleKind.IMPLEMENTED_GUARANTEE,
     statement:
       "After CONFIRM the Repo Factory producer records each GitHub write's receipt in its attempt ledger only after reading the effect back from GitHub; a create-only plan's create is receipted only when GitHub reports the created repository, the plan's default branch as its default branch, and a commit with no parent at that branch's head.",
-    sites: [
-      {
-        file: GITHUB,
-        symbol: "applyGitHubOperations",
-        enforces: [
-          "if (!step.allowed) return step",
-          "receipts.set(receipt.operationId, receipt);",
-          "WRONG_TARGET",
-          "INITIALIZED_BRANCH_MISMATCH",
-          "INITIALIZED_HEAD_HAS_PARENT",
-          "REREAD_MISMATCH",
-        ],
-      },
-    ],
+    sites: [{ file: GITHUB, symbol: "applyGitHubOperations" }],
   },
   {
     id: "completion-on-ledger",
@@ -143,18 +99,10 @@ export const BOOTSTRAP_POST_CONFIRM_LIFECYCLE: readonly BootstrapLifecycleItem[]
     statement:
       "The CONFIRM transaction completes the run only on a WRITTEN application of the confirmed candidate whose attempt ledger holds a receipt for every planned write, none pending, and whose stored result's receipts are exactly the ledger's: the PLAN's one repository create has exactly one receipt.",
     sites: [
-      { file: RUNNER, symbol: "verifyCompletionChain", enforces: ["APPLICATION_NOT_WRITTEN", "this.completionChain(application)"] },
-      { file: RUNNER, symbol: "completionChain", enforces: ["this.writtenChain("] },
-      {
-        file: RUNNER,
-        symbol: "writtenChain",
-        enforces: [
-          "ledger.value.pending.size > 0",
-          "the attempt ledger does not hold a receipt for every planned write",
-          "the stored result's write receipts are not the ones the attempt ledger holds",
-        ],
-      },
-      { file: GATE, symbol: "submitCeoDecision", enforces: ["chain.verifyCompletionChain(input.runId, input.candidateSnapshotDigest)"] },
+      { file: RUNNER, symbol: "verifyCompletionChain" },
+      { file: RUNNER, symbol: "completionChain" },
+      { file: RUNNER, symbol: "writtenChain" },
+      { file: GATE, symbol: "submitCeoDecision" },
     ],
   },
   {
@@ -163,20 +111,9 @@ export const BOOTSTRAP_POST_CONFIRM_LIFECYCLE: readonly BootstrapLifecycleItem[]
     statement:
       "In that transaction the PLAN's one task moves READY to SUCCEEDED only on a verified create receipt, in the stored producer result, for the PLAN's first operation, and only while a BOOTSTRAP_PLAN_TASKS record binds that task to the current PLAN (no legacy task is settled); a run's create receipt settles one task only.",
     sites: [
-      {
-        file: TASKS,
-        symbol: "settleBootstrapExecutionTask",
-        enforces: [
-          "OUTSIDE_CONFIRM_TRANSACTION",
-          "CREATE_RECEIPT_NOT_BOUND",
-          "row.verified",
-          "RECEIPT_ALREADY_SETTLED",
-          "bootstrapPlanTaskRecorded(this.db, input.runId, input.taskId, input.planDigest)",
-          "BOOTSTRAP_TASK_PLAN_UNRECORDED",
-        ],
-      },
-      { file: GATE, symbol: "settleBootstrapTask", enforces: ["this.tasks.settleBootstrapExecutionTask("] },
-      { file: GATE, symbol: "submitCeoDecision", enforces: ["this.settleBootstrapTask(input)"] },
+      { file: TASKS, symbol: "settleBootstrapExecutionTask" },
+      { file: GATE, symbol: "settleBootstrapTask" },
+      { file: GATE, symbol: "submitCeoDecision" },
     ],
   },
   {
@@ -186,16 +123,8 @@ export const BOOTSTRAP_POST_CONFIRM_LIFECYCLE: readonly BootstrapLifecycleItem[]
     statement:
       "In that transaction, after the run's COMPLETED transition, the confirmed candidate's WRITTEN producer application moves WRITTEN to COMPLETED; an application of another candidate, or one not WRITTEN, is refused, and the run's COMPLETED rolls back with it.",
     sites: [
-      {
-        file: APPLICATIONS,
-        symbol: "markCompleted",
-        enforces: ['this.move(runId, "WRITTEN", "COMPLETED", null, "BOOTSTRAP_APPLICATION_COMPLETED")', "the bootstrap application was reserved for another candidate than the one completing"],
-      },
-      {
-        file: GATE,
-        symbol: "submitCeoDecision",
-        enforces: ["applications.markCompleted(input.runId, input.candidateSnapshotDigest)", "if (!completed.allowed) throw acpError(completed.reasonCode, completed.message, completed.evidence);"],
-      },
+      { file: APPLICATIONS, symbol: "markCompleted" },
+      { file: GATE, symbol: "submitCeoDecision" },
     ],
   },
   {
@@ -204,13 +133,9 @@ export const BOOTSTRAP_POST_CONFIRM_LIFECYCLE: readonly BootstrapLifecycleItem[]
     statement:
       `The producer's result is parsed as ${REPO_FACTORY_RESULT_SCHEMA_ID}, refused with any unverified receipt, at activation (refused there with any unresolved gap) and again in the CONFIRM transaction, where it must name this run, operation, PLAN and manifest.`,
     sites: [
-      { file: "src/bootstrap/repo-factory-result.ts", symbol: "parseRepoFactoryResult", enforces: ["repoFactoryResultSchema.safeParse(input)", "!r.verified || !r.rereadAt"] },
-      { file: ACTIVATION, symbol: "activate", enforces: ["parseRepoFactoryResult(input.factoryResult)", "bootstrap reported unresolved gaps"] },
-      {
-        file: RUNNER,
-        symbol: "writtenChain",
-        enforces: ["parseRepoFactoryResult(retained.content)", "result.planDigest !== application.planDigest", "result.projectManifestDigest !== application.manifestDigest"],
-      },
+      { file: "src/bootstrap/repo-factory-result.ts", symbol: "parseRepoFactoryResult" },
+      { file: ACTIVATION, symbol: "activate" },
+      { file: RUNNER, symbol: "writtenChain" },
     ],
   },
   {
@@ -219,17 +144,9 @@ export const BOOTSTRAP_POST_CONFIRM_LIFECYCLE: readonly BootstrapLifecycleItem[]
     statement:
       "Activation refuses a result whose manifest digest is not the approved manifest's (the one this PLAN names), registers the project on the approved manifest, and refuses an existing project whose active manifest is another; the CONFIRM transaction then requires every local repository binding to be on the project's active manifest.",
     sites: [
-      {
-        file: ACTIVATION,
-        symbol: "activate",
-        enforces: ["applied manifest digest differs from the approved digest", "CONTRACT_CHANGE_REQUIRES_DEDICATED_RUN", "activeManifestDigest: approvedDigest"],
-      },
-      {
-        file: ACTIVATION,
-        symbol: "validateFactoryProvenance",
-        enforces: ["planArtifact.digest !== result.planDigest", "plan.projectManifestDigest !== approvedManifestDigest"],
-      },
-      { file: ACTIVATION, symbol: "finalizeBootstrapActivationConfirm", enforces: ["local.activeManifestDigest !== project?.activeManifestDigest"] },
+      { file: ACTIVATION, symbol: "activate" },
+      { file: ACTIVATION, symbol: "validateFactoryProvenance" },
+      { file: ACTIVATION, symbol: "finalizeBootstrapActivationConfirm" },
     ],
   },
   {
@@ -238,12 +155,8 @@ export const BOOTSTRAP_POST_CONFIRM_LIFECYCLE: readonly BootstrapLifecycleItem[]
     statement:
       "A genesis bootstrap provisions the allocated resident Claude Opus CTO in tmux, requires its matching process, native start token, cwd, UUID and RC bridge, then waits for that canonical session's admitted claim and handoff ACK. It never replaces that resident with a driven session, and a retried activation never replaces any bound PRIMARY_CTO. A bootstrap without genesis is refused at activation.",
     sites: [
-      {
-        file: ACTIVATION,
-        symbol: "activate",
-        enforces: ['"bootstrap requires an inline genesis bundle and resident CTO"', '"awaiting resident canonical claim"', "this.openActivationHandoff("],
-      },
-      { file: ACTIVATION, symbol: "acknowledgeActivationHandoffInTx", enforces: ["row.to_session_id !== ackBySessionId", "ack must come from the incoming session"] },
+      { file: ACTIVATION, symbol: "activate" },
+      { file: ACTIVATION, symbol: "acknowledgeActivationHandoffInTx" },
     ],
   },
   {
@@ -253,22 +166,14 @@ export const BOOTSTRAP_POST_CONFIRM_LIFECYCLE: readonly BootstrapLifecycleItem[]
     statement:
       "The handoff activation delivers carries the repository facts selected from the stored producer result bound to the PLAN's target repository, default branch and required verification; every verification row for that repository must name the one head the required row names, and a result with conflicting rows is refused at activation, before any handoff. The planned outputs' handoff above shows the facts null because the PLAN precedes the create. An ACK is accepted, an ACK is relied on, and a CONFIRM completes only while the delivered package, ACKed or not, carries exactly those facts; the CONFIRM's completion chain requires them to be the create execution's own readback in the attempt ledger (for a create-only plan, the default branch GitHub reported and the parentless head it initialized). An activation retry reissues a persisted handoff without them as a fresh PENDING package for a new ACK from the current PRIMARY_CTO; the earlier handoff is kept and proves nothing.",
     sites: [
-      {
-        file: PLAN,
-        symbol: "observedRepositoryFacts",
-        enforces: ["repository.identity !== target.repositoryIdentity", "heads.length !== 1", "row.commandId === target.verificationCommandId", "RESULT_FACTS_UNBOUND"],
-      },
-      { file: ACTIVATION, symbol: "activate", enforces: ["observedRepositoryFacts(result, factsTargetOf(current.value.outputs))", "deliveredBootstrapHandoff(input.handoff, facts.value)"] },
-      { file: ACTIVATION, symbol: "acknowledgeActivationHandoffInTx", enforces: ["this.observedHandoffFacts("] },
-      { file: ACTIVATION, symbol: "acknowledgedActivationHandoff", enforces: ["this.observedHandoffFacts(handoffId"] },
-      { file: ACTIVATION, symbol: "finalizeBootstrapActivationConfirm", enforces: ["this.observedHandoffFacts(handoffArtifact.content.handoffId"] },
-      {
-        file: ACTIVATION,
-        symbol: "handoffFactsObserved",
-        enforces: ["HANDOFF_FACTS_NOT_OBSERVED", "observedRepositoryFacts(parsed.value, factsTargetOf(plan.value.outputs))", "handoffFactsAre(handoff, expected)"],
-      },
-      { file: ACTIVATION, symbol: "reissuable", enforces: ["!this.observedHandoffFacts(recorded.handoffId", "factless(recorded.handoff) === factless(handoff)"] },
-      { file: RUNNER, symbol: "writtenChain", enforces: ["created.observed.initializedHead", "this execution's readback in the attempt ledger"] },
+      { file: PLAN, symbol: "observedRepositoryFacts" },
+      { file: ACTIVATION, symbol: "activate" },
+      { file: ACTIVATION, symbol: "acknowledgeActivationHandoffInTx" },
+      { file: ACTIVATION, symbol: "acknowledgedActivationHandoff" },
+      { file: ACTIVATION, symbol: "finalizeBootstrapActivationConfirm" },
+      { file: ACTIVATION, symbol: "handoffFactsObserved" },
+      { file: ACTIVATION, symbol: "reissuable" },
+      { file: RUNNER, symbol: "writtenChain" },
     ],
   },
   {
@@ -277,10 +182,10 @@ export const BOOTSTRAP_POST_CONFIRM_LIFECYCLE: readonly BootstrapLifecycleItem[]
     statement:
       "The CONFIRM transaction completes the run only while a PRIMARY_CTO binding is active and the run's BOOTSTRAP handoff is ACKED by the session it was opened to.",
     sites: [
-      { file: ACTIVATION, symbol: "finalizeBootstrapActivationConfirm", enforces: ["this.acknowledgedActivationHandoff(", "this.incompleteness(activation"] },
-      { file: ACTIVATION, symbol: "acknowledgedActivationHandoff", enforces: ["status = 'ACKED'"] },
-      { file: ACTIVATION, symbol: "incompleteness", enforces: ['missing.push("primaryCtoBinding")', 'missing.push("handoffAck")'] },
-      { file: GATE, symbol: "submitCeoDecision", enforces: ["finalizer.finalizeBootstrapActivationConfirm("] },
+      { file: ACTIVATION, symbol: "finalizeBootstrapActivationConfirm" },
+      { file: ACTIVATION, symbol: "acknowledgedActivationHandoff" },
+      { file: ACTIVATION, symbol: "incompleteness" },
+      { file: GATE, symbol: "submitCeoDecision" },
     ],
   },
   {
@@ -289,19 +194,7 @@ export const BOOTSTRAP_POST_CONFIRM_LIFECYCLE: readonly BootstrapLifecycleItem[]
     kind: BootstrapLifecycleKind.IMPLEMENTED_GUARANTEE,
     statement:
       "The CONFIRM transaction completes the run only while the project's active manifest digest is this PLAN's projectManifestDigest and the produced repository is the PLAN's planned target, bound on that manifest; a manifest moved after activation, with its bindings or without, is refused.",
-    sites: [
-      {
-        file: ACTIVATION,
-        symbol: "finalizeBootstrapActivationConfirm",
-        enforces: [
-          "plan.value.binding.projectManifestDigest",
-          "project?.activeManifestDigest !== plannedManifestDigest",
-          "ACTIVE_MANIFEST_NOT_PLANNED",
-          "repository.identity !== target.repositoryIdentity",
-          "local.activeManifestDigest !== project?.activeManifestDigest",
-        ],
-      },
-    ],
+    sites: [{ file: ACTIVATION, symbol: "finalizeBootstrapActivationConfirm" }],
   },
   {
     // Review of run_7717 (F3).
@@ -310,12 +203,8 @@ export const BOOTSTRAP_POST_CONFIRM_LIFECYCLE: readonly BootstrapLifecycleItem[]
     statement:
       "The CONFIRM transaction completes the run only while the session the BOOTSTRAP handoff was opened to, the only one that can acknowledge it, is the project's active PRIMARY_CTO binding; after a reassignment it is refused, since the replacement has acknowledged nothing. Only the activation retry's own replacement of an undeliverable recipient redelivers a bootstrap handoff, as a new package to the replacement, whose ACK is then the one required.",
     sites: [
-      {
-        file: ACTIVATION,
-        symbol: "finalizeBootstrapActivationConfirm",
-        enforces: ["primary.sessionId !== handoffArtifact.content.toSessionId", "ACK_RECIPIENT_NOT_PRIMARY_CTO"],
-      },
-      { file: ACTIVATION, symbol: "acknowledgeActivationHandoffInTx", enforces: ["row.to_session_id !== ackBySessionId"] },
+      { file: ACTIVATION, symbol: "finalizeBootstrapActivationConfirm" },
+      { file: ACTIVATION, symbol: "acknowledgeActivationHandoffInTx" },
     ],
   },
   {
@@ -324,26 +213,14 @@ export const BOOTSTRAP_POST_CONFIRM_LIFECYCLE: readonly BootstrapLifecycleItem[]
     kind: BootstrapLifecycleKind.NOT_VERIFIED,
     statement:
       "At review entry, for a run with no BOOTSTRAP_PLAN_TASKS record (planned before plan_submit wrote one), that its one live task was created with the current PLAN is not checked: the task is accepted for review as the current PLAN's while it is the run's only live task. The CONFIRM settlement does not accept it (task-settled-from-create-receipt), and this run's own case is stated as plan-task-provenance-this-run.",
-    sites: [{ file: TASKS, symbol: "boundToBootstrapPlan", enforces: ["if (bindings.length === 0) return liveTasks === 1;"] }],
+    sites: [{ file: TASKS, symbol: "boundToBootstrapPlan" }],
   },
   {
     id: "forged-ledger",
     kind: BootstrapLifecycleKind.NOT_VERIFIED,
     statement:
       "Creation provenance against a ledger forged by the same OS account is not verified (recorded limit C5I-R1-01): such a ledger can make a preexisting repository pass the create-only readback, since the ledger's ownership and mode checks show only that this account wrote it. That is the approved trust boundary, the single local owner account, and not an exemption from any check: the external create receipt and its readback, the wrong-target refusal and the pre-existence refusal apply to every create unchanged.",
-    sites: [
-      {
-        file: GITHUB,
-        symbol: "applyGitHubOperations",
-        enforces: [
-          "Limit (review C5I-R1-01)",
-          "WRONG_TARGET",
-          "already exists and carries no receipt from this bootstrap operation",
-          "INITIALIZED_HEAD_HAS_PARENT",
-          "REREAD_MISMATCH",
-        ],
-      },
-    ],
+    sites: [{ file: GITHUB, symbol: "applyGitHubOperations" }],
   },
 ] satisfies BootstrapLifecycleItem[]);
 

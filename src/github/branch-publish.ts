@@ -10,7 +10,6 @@ import type { BranchObjects, BranchPublishLimits } from "../git/branch-objects.t
  * spawns a process or sends a request.
  */
 
-
 /** D5 — a publication never changes a workflow: the App holds no workflows permission, and none is added. */
 export const workflowChanges = (paths: readonly string[]): string[] =>
   paths.filter((path) => {
@@ -45,13 +44,6 @@ const SCAN_RULES: ReadonlyArray<readonly [RegExp, string]> = [
   [/\$\{?HOME\}?\/\.(?:hermes|agent-control-plane)(?![A-Za-z0-9_-])/, "home state path"],
   [/(?:^|[^A-Za-z0-9._~-])\/(?:Users|home)\/[A-Za-z0-9._-]+\//im, "absolute home path"],
 ];
-
-/**
- * #1271 — the same rules over one text another public surface sends (an upstream issue or comment): the
- * names of the rules it matches, never the text. Empty means none matched, which is all it can say.
- */
-export const publicTextRefusals = (text: string): string[] =>
-  [...new Set(SCAN_RULES.filter(([pattern]) => pattern.test(text)).map(([, rule]) => rule))];
 
 export const BRANCH_PUBLISH_SCANNER = "acp.branch-publish-scan.v2";
 

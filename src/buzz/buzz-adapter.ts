@@ -13,7 +13,6 @@ import { type Decision, acpError, allow, deny, isAcpError } from "../core/errors
 import { ReasonCode } from "../core/reason-codes.ts";
 import type { AuditLog } from "../db/audit.ts";
 import type { Db } from "../db/database.ts";
-import type { RoleBinding } from "../domain/types.ts";
 import type { OutboxMessage } from "../outbox/outbox.ts";
 import { hermesCanonicalRuntimeSql, liveDeliveryTarget, type Outbox } from "../outbox/outbox.ts";
 import type { BindingRegistry } from "../session/binding-registry.ts";
@@ -752,25 +751,6 @@ export class BuzzAdapter {
   }
 
   /**
-   * §27.2 — resolve an inbound Buzz channel identity to the role it currently holds.
-   *
-   * Resolution goes through `sessions.buzz_actor_id`, which only an authenticated writer can
-   * set (`SessionRegistry.bindBuzzActor`). A delivery channel or display name is never
-   * consulted: it is a shared routing address, not proof of a sender's identity. An actor
-   * with no such binding, whose session is not live, or whose session holds no active role
-   * resolves to null — granting nothing is the only safe default.
-   */
-  resolveActor(buzzActorId: string): RoleBinding | null {
-    const session = this.db.get<{ session_id: string }>(
-      `SELECT session_id FROM sessions
-        WHERE buzz_actor_id = ? AND lifecycle IN ('READY','DRAINING')`,
-      [buzzActorId],
-    );
-    if (!session) return null;
-    return this.bindings.bySession(session.session_id).find((b) => b.status === "ACTIVE") ?? null;
-  }
-
-  /**
    * Where a message goes on Buzz: its target session's own room and key, and for a CEO notification the CEO's route,
    * which may be a key inherited by a re-adoption of the same CEO (`ceoNotificationBuzzDestination`).
    */
@@ -842,8 +822,8 @@ export class BuzzAdapter {
         failed.push(message.messageId);
         continue;
       }
-      // #760 — the recipient is not new information. `sessions.buzz_actor_id` is the same
-      // column `resolveActor` reads inbound, written only by an authenticated
+      // #760 — the recipient is not new information. `sessions.buzz_actor_id` is the column the
+      // mention ingress reads inbound, written only by an authenticated
       // `bindBuzzActor`; the channel says which room, and this says who in it. A target with
       // no bound identity cannot be addressed, and the answer to that is to refuse the
       // delivery rather than to send an unaddressed message into the room and call it sent.

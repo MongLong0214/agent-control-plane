@@ -5,7 +5,6 @@ import {
   asUntrustedData,
   type IngressGuard,
   type IngressRequest,
-  type OwnerApprovalIngress,
 } from "./ingress-guard.ts";
 
 /** The subset of a Telegram update the control plane needs. */
@@ -45,9 +44,6 @@ export interface AdmittedTelegramMessage {
   forwarded: boolean;
   nonce: string;
 }
-
-/** The operation envelope that Telegram is allowed to turn into an owner receipt. */
-export type TelegramOwnerApproval = OwnerApprovalIngress;
 
 /**
  * PRD §27.1.

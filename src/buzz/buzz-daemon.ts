@@ -91,18 +91,14 @@ const MENTIONABLE_ROLES: readonly Role[] = [Role.CEO, Role.PRIMARY_CTO, Role.BOO
 /**
  * `p` tag → role, through the two things that already know the answer.
  *
- * `sessions.buzz_actor_id` is the mapping, and it is the same column `BuzzAdapter.resolveActor`
- * reads inbound — written only by an authenticated `bindBuzzActor`, unique across live sessions,
- * and never a display name or a room address. `currentBindingsForRoles` is the registry's answer
+ * `sessions.buzz_actor_id` is the mapping — written only by an authenticated `bindBuzzActor`,
+ * unique across live sessions, and never a display name or a room address. `currentBindingsForRoles` is the registry's answer
  * to "who holds which role right now", resolved through the actor rather than through the
  * assignment's own session column, so a conversation that survived a failover is found on the
  * runtime it is on rather than the one it was created on.
  *
- * `resolveActor` itself is not called here for one reason: it answers with a single binding, via
- * a `find` over the session's ACTIVE assignments. One session legitimately holds several roles —
- * the CTO of two projects, or a bootstrap binding beside a primary one — and collapsing that to
- * whichever row came back first is delivery by accident. This returns all of them and lets the
- * ingress refuse.
+ * One session legitimately holds several roles — the CTO of two projects, or a bootstrap binding
+ * beside a primary one — so this returns all of them and lets the ingress refuse.
  */
 const buzzMentionRouter = (cp: ControlPlane): BuzzMentionRouter => ({
   rolesFor: (mention) => {

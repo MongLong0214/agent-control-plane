@@ -95,15 +95,6 @@ export class GuardedInvocationWriteBroker implements ManagedInvocationWriteBroke
   }
 }
 
-/** Provider ids are deployment config, not architecture (PRD §14.1). */
-export const ProviderId = {
-  gpt: "gpt",
-  claude: "claude",
-  /** Deterministic adapter for tests. Never selectable by a production routing path. */
-  scripted: "scripted",
-} as const;
-export type ProviderId = (typeof ProviderId)[keyof typeof ProviderId];
-
 /**
  * The only provider hostnames a packet-only reviewer may ask the daemon to route.
  *
@@ -119,20 +110,6 @@ export const REVIEWER_PROVIDER_ENDPOINTS: Readonly<Record<string, readonly strin
   gpt: Object.freeze(["api.openai.com", "chatgpt.com", "ab.chatgpt.com", "auth.openai.com"]),
   claude: Object.freeze(["api.anthropic.com"]),
 });
-
-/**
- * Real public endpoints used only to prove that the proxy refuses a destination outside
- * the selected provider policy. The runtime chooses one not present in that invocation's
- * generated allowlist; `.invalid` is deliberately not an attestation target because a
- * resolver can reject it without the proxy applying the allowlist at all.
- */
-export const REVIEWER_EGRESS_DENY_PROBE_ENDPOINTS: readonly string[] = Object.freeze([
-  "api.openai.com",
-  "api.anthropic.com",
-  "api.x.ai",
-  "example.com",
-  "www.iana.org",
-]);
 
 /**
  * Owner-provided egress infrastructure. These are paths, not policy: the daemon writes a
@@ -154,31 +131,6 @@ export interface ReviewerEgressConfig {
   providerEndpoints?: Readonly<Record<string, readonly string[]>>;
 }
 
-export interface ReviewerEgressProbe {
-  host: string;
-  /** Whether the direct socket stripped or replaced HTTPS_PROXY before it connected. */
-  proxyMode?: "unset" | "override";
-  connected?: boolean;
-  denied?: boolean;
-  blocked?: boolean;
-  /**
-   * The socket neither connected nor was refused by the sandbox — it timed out, or the name
-   * never resolved. Distinct from `blocked: false`, which used to carry this case and made a
-   * probe that could not tell indistinguishable from one that watched the socket open.
-   */
-  indeterminate?: boolean;
-  statusCode?: number | null;
-  errorCode?: string | null;
-}
-
-/**
- * A probe that could not tell what happened proves nothing, whatever `blocked`, `connected`
- * or `statusCode` claim beside it. Every check that accepts returned or stored probes refuses
- * it; `indeterminate: false` and a legacy probe without the field are judged as before.
- */
-export const reviewerEgressProbeIndeterminate = (probe: ReviewerEgressProbe): boolean =>
-  probe.indeterminate === true;
-
 /**
  * Verbatim proxy evidence for one confined provider process. `jsonl` is copied only after
  * the daemon has stopped its proxy, so the bytes in a BLIND_REVIEW artifact are immutable
@@ -192,11 +144,6 @@ export interface ReviewerEgressRecord {
   proxyPort: number;
   phase: "session-bootstrap" | "reviewer-invocation";
   jsonl: string;
-  probes: {
-    allowedEndpoint: ReviewerEgressProbe;
-    deniedEndpoint: ReviewerEgressProbe;
-    directSocket: ReviewerEgressProbe[];
-  };
 }
 
 export interface InvocationRequest {

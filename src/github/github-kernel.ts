@@ -1966,13 +1966,7 @@ export class GitHubKernel {
   // merge_evaluate
   // -------------------------------------------------------------------------
 
-  /** PRD §24.5 — every predicate, evaluated against live GitHub state. */
-  async mergeEvaluate(input: MergeInput): Promise<Decision<{ predicates: Record<string, boolean> }>> {
-    const evaluated = await this.evaluateMerge(input);
-    return evaluated.allowed ? allow(evaluated.reasonCode, { predicates: evaluated.value.predicates }) : evaluated;
-  }
-
-  /** `mergeEvaluate`, also naming the gate payload it selected, which `mergeExecute` re-verifies before it writes. */
+  /** PRD §24.5 — every predicate, evaluated against live GitHub state, and the gate payload it selected, which `mergeExecute` re-verifies before it writes. */
   private async evaluateMerge(
     input: MergeInput,
   ): Promise<Decision<{ predicates: Record<string, boolean>; gate?: GatePayload; notes?: CandidateNote[] | null }>> {

@@ -6,7 +6,6 @@ import { basename, join, resolve } from "node:path";
 
 import { z } from "zod";
 
-import type { ProjectManifest } from "../contracts/manifest.ts";
 import { sha256 } from "../core/digest.ts";
 import { type Decision, allow, deny } from "../core/errors.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
@@ -33,25 +32,6 @@ import {
 } from "./commitlore-snapshot.ts";
 import type { RepoFactoryResult } from "./repo-factory-result.ts";
 import { frameRecord, unframeRecord, writeWholeSync } from "./whole-write.ts";
-
-/**
- * #246 B3 — the bootstrap producer enforces the approved manifest's CommitLore mode (CEO c07863f8).
- *
- * What "a valid CommitLore verification" is here is the integration PRD's own CommitLore rule (§18): an
- * enabled repository runs `commitlore init` and `commitlore doctor`, and a failure is never shortened to
- * PASS. The producer runs both in the checkout at the head it publishes and judges the doctor's report the
- * way the Python Repo Factory producer judges it (`publish.py observe_commitlore`).
- *
- * What it is not is a decision record on the bootstrap commit. CommitLore's own policy is that most commits
- * carry no record, and the commit hook validates a record when one is present and never invents one: the
- * bootstrap commit is the reviewed PLAN's files, its diff is the whole of it, and it needs none. Demanding
- * one would demand a fabricated record, so nothing here asks for one and the producer never writes one.
- *
- * Every bootstrap is held to it: no passing observation at the published head refuses the gate. The manifest's
- * `commitlore.mode` is not read here (#1268): `preferred` and `off` are still parsed and mean nothing.
- */
-
-export type CommitLoreMode = ProjectManifest["commitlore"]["mode"];
 
 /**
  * The `bootstrapVerification` row a passing observation is reported as. A manifest command id is
