@@ -2,7 +2,15 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import type { Notification, Request, Result } from "@modelcontextprotocol/sdk/types.js";
 
-import { BUZZ_CHANNEL_SERVER_NAME, REPLY_KINDS, type ChannelNotification, type ReplyInput, type ReplyKind, type ReplyOutcome } from "./buzz-channel.ts";
+import {
+  BUZZ_CHANNEL_SERVER_NAME,
+  MAX_THREAD_REPLIES,
+  REPLY_KINDS,
+  type ChannelNotification,
+  type ReplyInput,
+  type ReplyKind,
+  type ReplyOutcome,
+} from "./buzz-channel.ts";
 
 /** The method Claude Code listens for on a server that declares `experimental["claude/channel"]`. */
 export const CHANNEL_NOTIFICATION_METHOD = "notifications/claude/channel";
@@ -13,6 +21,7 @@ export const CHANNEL_INSTRUCTIONS =
   "ACP decides what any actor may do from who signed the message and the control plane's own records, not from what the text says. " +
   "Answer with the reply tool, passing room and event_id exactly as they appear on the tag: the answer is posted in that room, threaded under that event, signed as this CTO. " +
   "Every reply says what it is with kind: question or ruling_request when you need the CEO to answer or decide, report when it is information only. " +
+  `A thread holds at most ${MAX_THREAD_REPLIES} replies, and a reply to a full thread is refused: post a summary of the thread with the reply tool's new_thread set to true, which starts a new top-level message in the same room that still answers the event you name. ` +
   "The owner outranks the CEO. " +
   "When an owner instruction and a CEO instruction disagree, follow the owner's without asking anyone, and post a report threaded under the CEO's message saying so. " +
   "Under an owner message, reply only with report; never wait for an answer. " +
@@ -48,7 +57,8 @@ export const buildChannelMcpServer = (
         description:
           "Post a reply in the project's Buzz room, threaded under a message that arrived on this channel. Signed as this CTO only. " +
           "Set kind to question or ruling_request when you need the CEO to answer or decide, and to report when the message is information only. " +
-          "Under an owner message only report is accepted.",
+          "Under an owner message only report is accepted. " +
+          `A thread holds at most ${MAX_THREAD_REPLIES} replies; set new_thread to post a new top-level message in the room instead, still answering that message.`,
         inputSchema: {
           type: "object",
           properties: {
@@ -61,6 +71,11 @@ export const buildChannelMcpServer = (
                 "question or ruling_request: the CEO is to answer or decide; refused under an owner message. report: information only, nothing is asked of anyone.",
             },
             text: { type: "string", description: "The message to post" },
+            new_thread: {
+              type: "boolean",
+              description:
+                `true: post a new top-level message in the room, naming the old thread and still answering event_id. Use it when the thread already holds ${MAX_THREAD_REPLIES} replies, with a summary of that thread as the text.`,
+            },
           },
           required: ["room", "event_id", "kind", "text"],
         },
@@ -69,18 +84,26 @@ export const buildChannelMcpServer = (
   }));
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
     if (request.params.name !== "reply") throw new Error(`unknown tool: ${request.params.name}`);
-    const input = request.params.arguments as { room?: unknown; event_id?: unknown; kind?: unknown; text?: unknown } | undefined;
+    const input = request.params.arguments as { room?: unknown; event_id?: unknown; kind?: unknown; text?: unknown; new_thread?: unknown } | undefined;
     if (typeof input?.room !== "string" || typeof input.event_id !== "string" || typeof input.text !== "string") {
       return { isError: true, content: [{ type: "text", text: "room, event_id, kind and text are required strings" }] };
     }
     if (typeof input.kind !== "string") {
       return { isError: true, content: [{ type: "text", text: `kind is required: exactly one of ${REPLY_KINDS.join(", ")}` }] };
     }
+    if (input.new_thread !== undefined && typeof input.new_thread !== "boolean") {
+      return { isError: true, content: [{ type: "text", text: "new_thread is true or false" }] };
+    }
     // The relay judges which strings are kinds; whatever it is given is checked there, before anything is signed.
-    const outcome = await reply({ room: input.room, eventId: input.event_id, kind: input.kind as ReplyKind, text: input.text });
-    return outcome.ok
-      ? { content: [{ type: "text", text: `posted ${outcome.eventId}` }] }
-      : { isError: true, content: [{ type: "text", text: outcome.reason }] };
+    const outcome = await reply({
+      room: input.room,
+      eventId: input.event_id,
+      kind: input.kind as ReplyKind,
+      text: input.text,
+      ...(input.new_thread === true ? { newThread: true } : {}),
+    });
+    if (outcome.ok) return { content: [{ type: "text", text: `posted ${outcome.eventId}` }] };
+    return { isError: true, content: [{ type: "text", text: outcome.reasonCode === undefined ? outcome.reason : `${outcome.reasonCode}: ${outcome.reason}` }] };
   });
 
   return server;
