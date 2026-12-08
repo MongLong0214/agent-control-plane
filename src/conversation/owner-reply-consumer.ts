@@ -42,12 +42,10 @@ import {
  *
  * **Fail closed.** An item this consumer cannot deliver stays `PENDING` and is never dropped. It
  * gets one `OWNER_REPLY_UNDELIVERED` audit row per distinct cause, and a bounded backoff before
- * its next attempt. That covers no transport (every Telegram item on a deployment without ACP
- * Telegram ingress), a missing or conflicting address, no identity to sign as, a room that
- * identity is not subscribed to, a missing or mismatched body, and a relay refusal or timeout. A
- * Telegram item is never sent through Buzz instead. Hermes sends a Telegram reply itself, and the
- * turn coordinator records the item `DELIVERED` from Hermes' receipt evidence (A3); an item still
- * here has no such evidence yet, or evidence that was refused.
+ * its next attempt. That covers no transport (an item addressed to any channel but Buzz), a
+ * missing or conflicting address, no identity to sign as, a room that identity is not subscribed
+ * to, a missing or mismatched body, and a relay refusal or timeout. An item addressed elsewhere is
+ * never sent through Buzz instead.
  *
  * **Woken, not polled.** The consumer runs when the coordinator announces a new item, when an
  * identity's relay connection authenticates (startup and every reconnect), and once at startup.
@@ -238,13 +236,6 @@ export class OwnerReplyConsumer {
   }
 
   async #attempt(item: OwnerReplyItem): Promise<Decision<AttemptOutcome>> {
-    if (item.address.channel === "telegram") {
-      return deny(
-        ReasonCode.OWNER_REPLY_UNDELIVERABLE_NO_TRANSPORT,
-        "this daemon has no Telegram reply transport; the reply stays owed and is not sent another way",
-        parked("telegram-transport-not-configured"),
-      );
-    }
     if (item.address.channel !== "buzz") {
       return deny(
         ReasonCode.OWNER_REPLY_UNDELIVERABLE_NO_TRANSPORT,
