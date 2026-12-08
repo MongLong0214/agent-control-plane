@@ -276,6 +276,9 @@ const RETRIED_REFUSALS: ReadonlySet<string> = new Set([
 const CHANNEL_NOT_LOADED = "BUZZ_CHANNEL_NOT_LOADED";
 const CHANNEL_NOT_LOADED_HINT = `relaunch claude with ${CHANNEL_DEV_FLAG} server:${BUZZ_CHANNEL_SERVER}`;
 
+const reattachRefusalLine = (reasonCode: string): string =>
+  `attach: reattach refused ${reasonCode}${reasonCode === CHANNEL_NOT_LOADED ? `: ${CHANNEL_NOT_LOADED_HINT}` : ""}\n`;
+
 /** Reason codes that say the daemon could not decide this time, whatever the branch: it is restarting or busy. */
 const RETRIED_REASON_CODES: ReadonlySet<string> = new Set(["DAEMON_LOCK_LOST", "OPERATOR_REQUEST_TIMEOUT", "PROBE_FAILED"]);
 
@@ -778,7 +781,7 @@ const reattachFirst = async (
     );
   }
   if (reattached.kind === "refused") {
-    io.stderr.write(`attach: reattach refused ${reattached.reasonCode}\n`);
+    io.stderr.write(reattachRefusalLine(reattached.reasonCode));
     return ATTACH_EXIT.HANDSHAKE_REFUSED;
   }
   if (reattached.kind === "malformed") {
@@ -1810,7 +1813,7 @@ const relayWithReattach = (
         // A daemon that is starting or busy refuses for a reason that clears by itself, and is asked again like one
         // that is not listening yet or has not answered: neither is its answer about this process.
         if (outcome.kind === "refused" && !RETRIED_REASON_CODES.has(outcome.reasonCode)) {
-          io.stderr.write(`attach: reattach refused ${outcome.reasonCode}\n`);
+          io.stderr.write(reattachRefusalLine(outcome.reasonCode));
           return end(ATTACH_EXIT.HANDSHAKE_REFUSED);
         }
         if (outcome.kind === "malformed") return protocolFailure("reattach reply");

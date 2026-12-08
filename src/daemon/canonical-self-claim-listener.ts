@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { type Decision, allow, deny } from "../core/errors.ts";
 import { getPeerCredentials, type PeerCredentials } from "../core/peercred.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
-import { type SelfClaimRefusal, selfClaimRefusalOf } from "../registry/canonical-self-claim.ts";
+import { SelfClaimRefusal, selfClaimRefusalOf } from "../registry/canonical-self-claim.ts";
 import { readOneJsonLineRequest } from "./local-socket-framing.ts";
 
 /**
@@ -313,8 +313,11 @@ export type AdoptedCeoToolAdmit<T> = (peer: AuthenticatedClaimPeer) => Promise<D
 export type AdoptedCeoToolServe<T> = (admitted: T, socket: Socket) => void;
 
 /** Only the reason code reaches the wire, in the `{ok:false}` shape the attach relay reads. */
-const publicToolRefusal = (decision: Decision<unknown>): string =>
-  `${JSON.stringify({ ok: false, reasonCode: decision.reasonCode })}\n`;
+const publicToolRefusal = (decision: Decision<unknown>): string => {
+  const reason = selfClaimRefusalOf(decision);
+  const reasonCode = reason === SelfClaimRefusal.BUZZ_CHANNEL_NOT_LOADED ? reason : decision.reasonCode;
+  return `${JSON.stringify({ ok: false, reasonCode })}\n`;
+};
 
 /**
  * The closed set of kernel-peer MCP doors. Both answer an admitted peer with one `{ok:true,admitted}`
