@@ -14,7 +14,7 @@ import { ManagedWriteGuard } from "../guard/managed-write-guard.ts";
 import { ProjectRegistry } from "../registry/project-registry.ts";
 import { AuditLog } from "./audit.ts";
 import { backupDatabase, pruneAutomaticBackups, restoreDatabase } from "./backup.ts";
-import { Db, migrateApprovedCopy } from "./database.ts";
+import { Db } from "./database.ts";
 import { withDatabaseSnapshot } from "./database-snapshot.ts";
 import {
   approveMigration,
@@ -80,16 +80,6 @@ opens the database exactly as the daemon's first open does (the approval check, 
 internal backup, the approval retired), holds agentcpd.lock for the whole command, and refuses a held
 lock, a missing approval, a database at no migratable version, and a missing database. It has no
 default --database. It starts nothing and writes nothing but the migration's own rows.
-
-migrate-approved-copy runs the approved chain against one disposable copy and exits. It takes
---database-copy and has no default: the default is the one database it must never touch. It
-refuses a symbolic link, a non-regular file, a file with more than one link, a copy with a
-non-empty write-ahead log or shared-memory file beside it, and anything that resolves to the
-deployment's own database. It opens that pathname exactly once, and every later decision is about
-the descriptor rather than the name; the migration runs in the approved file itself through a
-handle that cannot be redirected. Nothing is started; there is no daemon, listener or surviving
-child. This is the supported form of the dry run the reconciliation packet spelled out as an
-inline node evaluation.
 `;
 
 const COMMANDS = [
@@ -98,7 +88,6 @@ const COMMANDS = [
   "migration-plan",
   "approve-migration",
   "suspend-project",
-  "migrate-approved-copy",
   "migrate-approved",
 ] as const;
 type Command = (typeof COMMANDS)[number];
@@ -116,8 +105,6 @@ interface Parsed {
   confirmedMigration: boolean;
   projectId: string | null;
   confirmedSuspend: boolean;
-  /** The disposable copy `migrate-approved-copy` names. Never defaulted, and never `--database`. */
-  databaseCopy: string | null;
 }
 
 const parse = (argv: string[]): Parsed => {
@@ -131,7 +118,6 @@ const parse = (argv: string[]): Parsed => {
   let confirmedMigration = false;
   let projectId: string | null = null;
   let confirmedSuspend = false;
-  let databaseCopy: string | null = null;
   for (let index = 0; index < tokens.length; index += 1) {
     const token = tokens[index];
     if (token === undefined) continue;
@@ -146,9 +132,6 @@ const parse = (argv: string[]): Parsed => {
       index += 1;
     } else if (token === "--project-id") {
       projectId = tokens[index + 1] ?? "";
-      index += 1;
-    } else if (token === "--database-copy") {
-      databaseCopy = tokens[index + 1] ?? "";
       index += 1;
     } else if (token === "--confirm-migration") {
       confirmedMigration = true;
@@ -193,8 +176,8 @@ const parse = (argv: string[]): Parsed => {
     throw new Error(`--project-id and --confirm-suspend belong to suspend-project\n\n${USAGE}`);
   }
   if (command === "migrate-approved") {
-    // The same closed grammar as the copy form, with the database named rather than a copy: a command
-    // that rewrites the live database does not get a default for which one, and does not run unconfirmed.
+    // A closed grammar: a command that rewrites the live database does not get a default for which
+    // one, and does not run unconfirmed.
     const allowed = new Set(["--database", "--confirm-migration"]);
     const seen = new Map<string, number>();
     for (const token of tokens) {
@@ -213,43 +196,6 @@ const parse = (argv: string[]): Parsed => {
       throw new Error(`migrate-approved requires --confirm-migration\n\n${USAGE}`);
     }
   }
-  if (command === "migrate-approved-copy") {
-    // A closed grammar for this one command: exactly `--database-copy <path>` once and
-    // `--confirm-migration` once, and nothing else. Every other command's flags are refused rather
-    // than ignored — `--database` in particular, because its default is the one database this
-    // command exists never to touch, and accepting it beside `--database-copy` would leave two
-    // answers to "which file" in one invocation.
-    const allowed = new Set(["--database-copy", "--confirm-migration"]);
-    const seen = new Map<string, number>();
-    for (const token of tokens) {
-      if (!token.startsWith("--")) continue;
-      seen.set(token, (seen.get(token) ?? 0) + 1);
-      if (!allowed.has(token)) {
-        throw new Error(`migrate-approved-copy does not take ${token}\n\n${USAGE}`);
-      }
-    }
-    const repeated = [...seen.entries()].filter(([, count]) => count > 1).map(([flag]) => flag);
-    if (repeated.length > 0) {
-      // A repeat is not a typo to absorb: the later value silently won, so the operator's first
-      // answer and the one that ran were different.
-      throw new Error(
-        `migrate-approved-copy takes each of ${repeated.sort().join(", ")} once\n\n${USAGE}`,
-      );
-    }
-    // Two separate refusals with two separate messages. "Which database" and "are you sure" are
-    // different questions, and collapsing them makes the operator guess which half they missed.
-    if (databaseCopy === null) {
-      throw new Error(`migrate-approved-copy requires --database-copy <absolute path>\n\n${USAGE}`);
-    }
-    if (!confirmedMigration) {
-      throw new Error(`migrate-approved-copy requires --confirm-migration\n\n${USAGE}`);
-    }
-    if (!isAbsolute(databaseCopy)) {
-      throw new Error("database, output and backup paths must be absolute");
-    }
-  } else if (databaseCopy !== null) {
-    throw new Error(`--database-copy belongs to migrate-approved-copy\n\n${USAGE}`);
-  }
   if (command === "backup" && backupPath !== null) throw new Error(USAGE);
   return {
     command,
@@ -261,7 +207,6 @@ const parse = (argv: string[]): Parsed => {
     confirmedMigration,
     projectId,
     confirmedSuspend,
-    databaseCopy,
   };
 };
 
@@ -560,13 +505,6 @@ export const main = async (argv: string[]): Promise<number> => {
     return 0;
   }
 
-  if (parsed.command === "migrate-approved-copy") {
-    // Thin on purpose: the command is one call, and everything it is allowed to do lives behind
-    // that call rather than being re-decided here where the argv already is.
-    const report = migrateApprovedCopy(parsed.databaseCopy!);
-    process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
-    return 0;
-  }
 
   const live = daemonIsLive(parsed.databasePath);
   if (live) {

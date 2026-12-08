@@ -155,6 +155,8 @@ export interface RepoFactoryBootstrapRunnerDeps {
   githubPort: GitHubWritePort;
   /** Each run produces under `<workRoot>/<runId>`. Null means this deployment never configured one. */
   workRoot: string | null;
+  /** What a genesis verification command may not write below (`verificationProtectedRoots`). */
+  protectedRoots?: readonly string[];
   clock: Clock;
   /**
    * The reservation and its attempt share one transaction.
@@ -852,6 +854,7 @@ export class RepoFactoryBootstrapRunner {
     const produced = await runUnderWriteGuard(writeGuard, () => produceRepoFactoryResult({
       plan: executable,
       workDir,
+      ...(this.deps.protectedRoots === undefined ? {} : { protectedRoots: this.deps.protectedRoots }),
       checkoutPath: attemptCheckoutPath(workDir, executable.repositoryRole, attempt),
       keepCheckoutOnFailure: true,
       // CEO decision (b): durably, before the attempt's first ledger write and so before any request.

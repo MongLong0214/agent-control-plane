@@ -21,9 +21,7 @@ import { join } from "node:path";
  *   text.
  *
  * This loads the same compiled addon independently of `src/core/peercred.ts`'s own peer-credential
- * wrapper: it does not import that module, re-export it, or name either of its exported symbols,
- * so `scripts/verify-peercred-is-unreachable.mjs`'s one-entry allowlist for that separate
- * primitive is untouched by this file existing.
+ * wrapper.
  */
 interface ProcessIntrospectionAddon {
   processArgv(pid: number): readonly Buffer[];

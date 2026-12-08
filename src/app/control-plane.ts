@@ -22,7 +22,7 @@ import { WorkReadiness } from "../core/work-readiness.ts";
 import { ArtifactStore, type EvidenceWriterSet } from "../db/artifacts.ts";
 import { Db } from "../db/database.ts";
 import type { SingleInstanceLock } from "../daemon/single-instance.ts";
-import { databaseSidecarPaths, ensurePrivateDirectory } from "../db/state-preflight.ts";
+import { ensurePrivateDirectory } from "../db/state-preflight.ts";
 import { ArtifactKind, Role, SessionLifecycle, roleKeyFor } from "../domain/types.ts";
 import {
   ManagedWriteGuard,
@@ -277,21 +277,13 @@ export const readOwnerIdentities = (file: string): OwnerIdentity[] => {
 };
 
 /**
- * Paths below the production state root that verification must not read.
- *
- * The state root is derived from the database location, so backups, manifests, capacity
- * readings, secrets, locks and runtime files are covered without a hand-maintained filename
- * list. The database family is also named explicitly: SQLite's WAL, shared-memory and
- * rollback-journal files are siblings of the database rather than children of it.
+ * What a verification command may not write below: the daemon's state root (its database, sockets,
+ * secrets, backups and rollback pairs) and Hermes's home. A run's worktree and scratch inside the
+ * state root stay writable (`verificationProfile`, verify/run-command.ts).
  */
-export const controlPlaneStateDenyReadPaths = (
-  databasePath: string,
-  additionalRoots: readonly string[] = [],
-): string[] => [
-  dirname(databasePath),
-  databasePath,
-  ...databaseSidecarPaths(databasePath),
-  ...additionalRoots,
+export const verificationProtectedRoots = (config: Pick<ControlPlaneConfig, "databasePath">): string[] => [
+  dirname(config.databasePath),
+  join(homedir(), ".hermes"),
 ];
 
 /**
@@ -787,22 +779,7 @@ export class ControlPlane {
       this.verification.attachCi(this.github.ciEvidenceSource());
       this.verification.attachManifests((digest) => this.projects.manifest(digest));
       this.verification.attachRuns((runId) => this.runs.get(runId));
-      // Production lays the disposable worktrees below the state root. The sandbox denies
-      // that encompassing root and then explicitly re-allows only the current worktree, so
-      // the root's other children remain unreadable. The database family is derived from the
-      // same path for SQLite's WAL, shared-memory and rollback-journal siblings.
-      this.verification.setDenyReadPaths(controlPlaneStateDenyReadPaths(config.databasePath, [
-        // The production defaults are already below dirname(databasePath). Keep explicit
-        // non-default roots denied as well, so customizing a deployment cannot weaken the
-        // previous secret/capacity boundary or leave a sibling managed worktree readable.
-        config.worktreeRoot,
-        config.capacityDir,
-        config.secretsDir,
-        runtimeRoot,
-        // The App private key and its env file: added after this lane was branched.
-        ...this.credentials.sensitivePaths(),
-      ]));
-
+      this.verification.setProtectedRoots(verificationProtectedRoots(config));
       this.repair = new RepairService(
         this.db, this.clock, this.audit, this.artifacts, this.claims, this.worktrees,
         this.repositories, this.guard, this.#repairWorktreeAuthority,
@@ -928,6 +905,7 @@ export class ControlPlane {
         bootstrap: this.bootstrap,
         githubPort: repoFactoryGitHub,
         workRoot: config.repoFactory?.workRoot ?? null,
+        protectedRoots: verificationProtectedRoots(config),
         clock: this.clock,
         // #246 C3 — the application record and the pre-write checks' sources.
         db: this.db,

@@ -17,7 +17,7 @@ import { join } from "node:path";
 import type { ClaimRegistry } from "../claims/claim-registry.ts";
 import { WorktreeAction, WriteOperation, type ManagedWriteGuard } from "../guard/managed-write-guard.ts";
 import type { RepositoryRegistry } from "../registry/repository-registry.ts";
-import { residentBaseClone, residentClonePaths } from "../registry/resident-repositories.ts";
+import { residentBaseClone } from "../registry/resident-repositories.ts";
 import {
   type CandidateSnapshot,
   candidateSnapshotDigest,
@@ -28,7 +28,7 @@ import {
 import type { Telemetry } from "../telemetry/telemetry.ts";
 import { CI_FAILED_CONCLUSIONS } from "./ci-verification-records.ts";
 import { gateResolutionPreload } from "./gate-resolution-hook.ts";
-import { type SandboxEnforcement, runSandboxed } from "./sandbox.ts";
+import { runVerificationCommand } from "./run-command.ts";
 import type { WorktreeAuthorization, WorktreeManager } from "./worktree.ts";
 
 export interface CiCheck {
@@ -76,9 +76,8 @@ export interface VerificationResultRecord {
   outputTruncated: boolean;
   status: "PASS" | "FAIL" | "TIMEOUT" | "ERROR" | "SKIPPED";
   reasonCode: string | null;
-  /** Local sandbox measurement; CI evidence has no host-process RSS. */
+  /** Local measurement; CI evidence has no host-process RSS. */
   peakRssMb?: number | null;
-  enforcement?: SandboxEnforcement;
   /**
    * What a reviewer may read of a local command's captured output: bounded and credential-redacted.
    * Absent on CI evidence (ACP captures no CI log) and on every result recorded before it existed:
@@ -286,8 +285,8 @@ const memoryEvidenceReason = (
   peakRssMb: number | null | undefined,
   maxMemoryMb: number,
 ): ReasonCode | null => {
-  if (peakRssMb == null) return ReasonCode.SANDBOX_RESOURCE_LIMIT_UNAVAILABLE;
-  return peakRssMb > maxMemoryMb ? ReasonCode.SANDBOX_RESOURCE_LIMIT_EXCEEDED : null;
+  // Null is a command that ended before the first RSS sample, not one over its cap.
+  return peakRssMb != null && peakRssMb > maxMemoryMb ? ReasonCode.SANDBOX_RESOURCE_LIMIT_EXCEEDED : null;
 };
 
 /** What a declared gate entry is at a candidate head (RF-S22). */
@@ -412,7 +411,8 @@ const gateEntryRefusal = (
  */
 export class VerificationEngine {
   #ci: CiEvidenceSource | null = null;
-  private extraDenyReadPaths: string[] = [];
+  /** What a verification command may not write below; set by the composition root. */
+  #protectedRoots: readonly string[] = [];
   /** Injected manifest loader; kept as a function so the engine owns no registry. */
   private manifests: ((digest: string) => ProjectManifest | null) | null = null;
   /** Run lookup makes the dispatch-time pin the only command-selection authority. */
@@ -1061,14 +1061,12 @@ export class VerificationEngine {
     });
 
     let worktree: Awaited<ReturnType<WorktreeManager["create"]>> | null = null;
-    let outcome: Awaited<ReturnType<typeof runSandboxed>> | null = null;
+    let outcome: Awaited<ReturnType<typeof runVerificationCommand>> | null = null;
     let gateRefusal: Decision<never> | null = null;
     try {
       worktree = await this.worktrees.create(checkoutPath, head, worktreeId, authorization, {
-        // #246 C2v: a command that is one of Repo Factory's fixed git invocations runs git in the
-        // checkout, and a linked worktree's git metadata lives in the original checkout, which the
-        // sandbox denies below. Only those commands get a checkout with its own metadata; every
-        // other command keeps the linked worktree it had.
+        // #246 C2v: a command that is one of Repo Factory's fixed git invocations runs git in a
+        // checkout with its own metadata; every other command keeps the linked worktree it had.
         selfContained: verificationKindRunning(command.argv) !== null,
         // The tree the snapshot froze, which the self-contained copy must hold (RF-REVIEW-03).
         frozenTree,
@@ -1077,10 +1075,7 @@ export class VerificationEngine {
       this.updateVerificationWorktree(worktreeId, "ACTIVE", "active_at");
       // RF-S22 (#1082 R1-01) — the bytes this command is about to execute, read in its own
       // worktree after preparation and immediately before it runs. Every command gets a fresh
-      // worktree, so nothing an earlier command ran can stand between this read and this run
-      // except a writer that reaches this worktree from outside its own confinement. Such a
-      // writer -- on a host without write confinement, or anything outside the sandbox -- can
-      // still change the file between this read and the exec: the window is narrowed, not closed.
+      // worktree, so nothing an earlier command ran can stand between this read and this run.
       for (const entry of gateEntries) {
         gateRefusal = gateEntryRefusal(
           materializedGateEntryAt(worktree.path, entry.path),
@@ -1092,7 +1087,7 @@ export class VerificationEngine {
       }
       if (gateRefusal) return gateRefusal;
       const worktreeRoot = realpathSync(worktree.path);
-      outcome = await runSandboxed({
+      outcome = await runVerificationCommand({
         // RF-S22 (#1082 R1-02, round 5) -- a command that runs a gate entry runs under ACP's loader,
         // which lets it load only its declared gate files, by the relative paths that name them,
         // and node builtins. The manifest admitted no option before the entry, so ACP's is the only
@@ -1106,16 +1101,7 @@ export class VerificationEngine {
           ],
         },
         worktreePath: worktree.path,
-        // §33.3 — the control plane's own secret store and state must be unreadable and unwritable
-        // to a candidate, and unreachable by a unix socket, as must every other checkout here.
-        denyReadPaths: this.denyReadPaths(checkoutPath),
-        // A gate command cannot spawn at all (RLIMIT_NPROC 1): the loader above binds what it
-        // loads in-process only, and a spawned process would run outside it. Every other declared
-        // command -- `npm test`, a test runner -- needs children, and runs under the supervisor's
-        // polled process budget instead. See `ProcessLimitMode` in sandbox.ts. The choice follows
-        // `gateEntries`, this command's obligations under the run's pinned manifest, which the
-        // candidate cannot change; neither the command nor its environment carries a mode.
-        processLimit: gateEntries.length > 0 ? "no-spawn" : "supervised-budget",
+        protectedRoots: this.#protectedRoots,
         ...(signal === undefined ? {} : { signal }),
       });
     } finally {
@@ -1134,7 +1120,7 @@ export class VerificationEngine {
       }
     }
     if (!outcome) {
-      throw new Error("verification sandbox did not produce an outcome");
+      throw new Error("verification command did not produce an outcome");
     }
     const memoryFailure = memoryEvidenceReason(outcome.peakRssMb, command.maxMemoryMb);
     const passingMemoryFailure = outcome.status === "PASS" ? memoryFailure : null;
@@ -1156,7 +1142,6 @@ export class VerificationEngine {
           : outcome.status,
       reasonCode: passingMemoryFailure ?? outcome.reasonCode,
       peakRssMb: outcome.peakRssMb,
-      enforcement: outcome.enforcement,
       output: verificationOutputExcerpt(
         { candidateSnapshotDigest: snapshotDigest, contractDigest: run.contractDigest, commandId: command.id,
           repositoryIdentity: identity, exactHead: head },
@@ -1381,8 +1366,7 @@ export class VerificationEngine {
       return command ? memoryEvidenceReason(record.peakRssMb, command.maxMemoryMb) : null;
     };
 
-    // This is a second fail-closed gate over the sandbox result. A future sandbox regression
-    // must not turn a missing RSS observation into authoritative PASS evidence.
+    // A second gate over the command result: a recorded RSS over the command's cap is not a pass.
     const failed = results.filter(
       (record) =>
         requiredIds.has(record.commandId) &&
@@ -1491,22 +1475,9 @@ export class VerificationEngine {
     );
   }
 
-  /**
-   * Absolute paths a candidate command must not read (§33.3). #1227 — a resident's clone too: once its
-   * repository is registered at the worker checkout no registry row names the clone, and it is still
-   * the resident's own tree.
-   */
-  private denyReadPaths(ownCheckout: string): string[] {
-    const others = this.repositories
-      .list()
-      .map((r) => r.checkoutPath)
-      .filter(Boolean);
-    return [...new Set([ownCheckout, ...others, ...residentClonePaths(this.db), ...this.extraDenyReadPaths])];
-  }
-
-  /** Wired by the composition root: the secret store and state directory. */
-  setDenyReadPaths(paths: readonly string[]): void {
-    this.extraDenyReadPaths = [...paths];
+  /** Wired by the composition root: `verificationProtectedRoots` (app/control-plane.ts). */
+  setProtectedRoots(roots: readonly string[]): void {
+    this.#protectedRoots = [...roots];
   }
 
   latestReport(runId: string, snapshotDigest: string): VerificationReport | null {

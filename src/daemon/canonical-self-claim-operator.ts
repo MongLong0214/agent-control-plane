@@ -18,10 +18,9 @@ import type { BuzzActorAuthenticator, SessionRegistry } from "../session/session
  * The claim orchestration behind `actor.claimCanonicalCto`: compose `CanonicalSelfClaim.claim()`.
  *
  * This module has no peer-credential logic of its own (#760), and imports nothing from
- * `../core/peercred.ts`. That authority lives entirely in `canonical-self-claim-listener.ts` —
- * the one file `scripts/verify-peercred-is-unreachable.mjs` allowlists for it — which
- * authenticates the connecting process by kernel credential *before* this function is ever
- * called, and hands the result in as a plain, already-verified `{ peerPid, uid }` tuple. A
+ * `../core/peercred.ts`. `canonical-self-claim-listener.ts` reads the connecting process's kernel
+ * credential *before* this function is ever called, and hands the result in as a plain
+ * `{ peerPid, uid }` tuple. A
  * process may prove who it is, but it cannot approve itself: that is a statement about which
  * *socket* a caller may reach, not an extra check layered onto a shared one — so the
  * kernel-identity check belongs to the listener that owns the socket, not to the orchestration
@@ -116,10 +115,9 @@ export const parseCanonicalSelfClaimOperatorRequest = (
  * `PRIMARY_CTO` assignment, target binding, attestation, `buzz_actor_id` and `buzz_address` —
  * or none of it.
  *
- * `peer` is a plain `{ peerPid, uid }` tuple the caller (`canonical-self-claim-listener.ts`) has
- * already authenticated against the kernel and this deployment's own effective uid, and against
- * `peerPid === effectivePid`, before this function is ever invoked — this orchestration performs
- * no kernel-credential check of its own and has no way to.
+ * `peer` is a plain `{ peerPid, uid }` tuple the caller (`canonical-self-claim-listener.ts`) read
+ * from the kernel before this function is ever invoked — this orchestration performs no
+ * kernel-credential read of its own.
  */
 export const executeCanonicalSelfClaimOperator = async (
   peer: { peerPid: number; uid: number },

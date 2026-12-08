@@ -81,9 +81,8 @@ const transient = (basis: string, recoveryAction: string): StartFindingClass =>
  * 200-character free-text bound, or the stall's records lose their evidence.
  */
 const START_FINDING_CLASSES: Readonly<Record<string, StartFindingClass>> = {
-  // Integrity findings (STATE_PATH_INSECURE, CANONICAL_TURN_CONTRADICTED, the trusted-gate credential)
-  // block on purpose, and nothing here weakens that; it only says who is told and who can clear them.
-  STATE_PATH_INSECURE: permanent("OWNER", "SECURITY", "restore owner-only, non-symlinked state paths, then restart the daemon"),
+  // Integrity findings (CANONICAL_TURN_CONTRADICTED, the trusted-gate credential) block on purpose,
+  // and nothing here weakens that; it only says who is told and who can clear them.
   TRUSTED_GATE_CREDENTIAL_MISSING: permanent("CEO", "CREDENTIAL", "nothing is requested of anyone: this start failed without the trusted gate's GitHub App credential, and each later start fails the same way until the daemon can read it"),
   TRUSTED_GATE_CREDENTIAL_PERMISSIONS: permanent("OWNER", "SECURITY", "restrict the secret directory to owner-only access, then restart the daemon"),
   CANONICAL_TURN_CONTRADICTED: permanent("CEO", "SECURITY", "nothing is requested of anyone: two records disagree on how a conversation turn ended, so this start stays refused; resolution is an operator-socket action (agentctl conversation adjudicate)"),

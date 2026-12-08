@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 
 import { type Decision, allow, deny } from "../core/errors.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
-import { ensurePrivateDirectory, inspectPrivatePath } from "../db/state-preflight.ts";
+import { ensurePrivateDirectory, statePathProblem } from "../db/state-preflight.ts";
 
 /**
  * Fixture-only compatibility shape. `token` is deliberately never persisted or used to
@@ -421,12 +421,11 @@ export class TrustedCredentialStore {
   }
 
   #fixtureMetadataOk(): Decision<void> {
-    const directory = inspectPrivatePath(this.#directory, "directory");
-    return directory.secure
+    return statePathProblem(this.#directory, "directory") === null
       ? allow(ReasonCode.OK, undefined)
       : deny(
         ReasonCode.TRUSTED_CREDENTIAL_LEAK_BLOCKED,
-        "fixture credential directory is not a daemon-owned private directory",
+        "fixture credential directory is not a directory",
         { directory: this.#directory },
       );
   }
@@ -743,8 +742,7 @@ export class TrustedCredentialStore {
         ? deny(missingCode, `${label} is missing`, {})
         : deny(unreadableCode, `${label} is not readable by the daemon`, {});
     }
-    const file = inspectPrivatePath(path, "file");
-    if (!file.secure) return deny(insecureCode, `${label} is not daemon-owned and mode 0600`, {});
+    if (statePathProblem(path, "file") !== null) return deny(insecureCode, `${label} is not a regular file`, {});
     return allow(ReasonCode.OK, undefined);
   }
 

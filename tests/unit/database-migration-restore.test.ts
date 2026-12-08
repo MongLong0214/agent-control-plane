@@ -2,7 +2,6 @@ import Database from "better-sqlite3";
 import { createHash } from "node:crypto";
 import { afterAll, describe, expect, it } from "vitest";
 import {
-  chmodSync,
   existsSync,
   lstatSync,
   readFileSync,
@@ -278,17 +277,6 @@ describe("backup and restore drill", () => {
     } finally {
       survived.close();
     }
-  });
-
-  it("refuses a permissive backup rather than treating it as trusted restore input", async () => {
-    const root = tempDir("acp-restore-permissions-");
-    const path = join(root, "state.sqlite");
-    const source = new Db(path);
-    const backup = await source.backup();
-    source.close();
-    chmodSync(backup.path, 0o644);
-
-    expect(codeOf(() => restoreDatabase(path, backup.path))).toBe(ReasonCode.STATE_PATH_INSECURE);
   });
 
   it("refuses a physically corrupted backup even when its manifest is updated", async () => {

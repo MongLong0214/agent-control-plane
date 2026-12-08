@@ -1,4 +1,4 @@
-import { runSandboxed, type SandboxOutcome } from '../verify/sandbox.ts';
+import { runVerificationCommand, type VerificationRunOutcome } from '../verify/run-command.ts';
 import { verificationCommandSchema } from '../contracts/verification-command.ts';
 import { parseGenesis, genesisBundleSchema, genesisPath } from './genesis-bundle.ts';
 import {
@@ -226,6 +226,8 @@ export interface RepoFactoryProducerInput {
   plan: RepoFactoryPlanFixture;
   /** Directory the producer may write inside. Nothing local is written outside it. */
   workDir: string;
+  /** What a genesis verification command may not write below (`verificationProtectedRoots`). */
+  protectedRoots?: readonly string[];
   clock?: Clock;
   /** Required for a plan with GitHub operations; unused for one without. */
   github?: RepoFactoryGitHubInput;
@@ -965,7 +967,7 @@ export const produceRepoFactoryResult = async (
     cwd: string;
     approvedArgv: string[];
     executedArgv: string[];
-    outcome: SandboxOutcome;
+    outcome: VerificationRunOutcome;
   }> = [];
   const genesisEvidence = () => genesisVerification.length ? { genesisVerification } : {};
   const approvedGenesisCheckout = async (head: string): Promise<Decision<void>> => {
@@ -1010,10 +1012,7 @@ export const produceRepoFactoryResult = async (
   };
   // The two RF genesis verification steps run each approved command exactly as declared,
   // rather than an in-process `node --test --experimental-test-isolation=none` in its place,
-  // with all its limits and the sandbox's executable resolution. Like every declared
-  // verification command that runs no gate entry (verification-engine.ts), it may spawn children
-  // under the supervisor's process budget, which is polled, not a kernel limit: `npm test`
-  // running `node --test` needs them, and RLIMIT_NPROC 1 refuses every fork.
+  // with all its limits and the same executable resolution as every declared verification command.
   const verifyGenesisCommands = async (
     head: string,
     phase: "verifyGenesis" | "GENESIS_TEST",
@@ -1023,8 +1022,7 @@ export const produceRepoFactoryResult = async (
     for (const command of plan.verificationCommands) {
       const before = await approvedGenesisCheckout(head);
       if (!before.allowed) return before;
-      const outcome = await runSandboxed({ command, worktreePath: localRepoPath, denyReadPaths: [dirname(dirname(input.workDir))],
-        processLimit: "supervised-budget" });
+      const outcome = await runVerificationCommand({ command, worktreePath: localRepoPath, protectedRoots: input.protectedRoots ?? [] });
       genesisVerification.push({ phase, head, commandId: command.id, cwd: command.cwd,
         approvedArgv: [...command.argv], executedArgv: [...command.argv], outcome });
       const after = await approvedGenesisCheckout(head);

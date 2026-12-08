@@ -5,9 +5,9 @@ import { dirname, join } from "node:path";
 import { systemClock } from "../core/clock.ts";
 import { type Decision, deny } from "../core/errors.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
-import { aggregate, gitHubGateFindings, statePathFindings, type DoctorStatus, type Finding } from "../doctor/doctor.ts";
+import { aggregate, gitHubGateFindings, type DoctorStatus, type Finding } from "../doctor/doctor.ts";
 import { TrustedCredentialStore } from "../github/credential-store.ts";
-import { ensurePrivateDirectory, inspectDatabaseStatePaths, inspectPrivatePath } from "../db/state-preflight.ts";
+import { ensurePrivateDirectory } from "../db/state-preflight.ts";
 import { backoffSecondsFor, claimRefusalNoticeSend, countStartupFailure, readCrashLoopFile, recordRefusalNotice, type RefusalNoticeOutcome } from "./crash-loop.ts";
 import { type RefusalNoticeOptions, deliverRefusalNotice, refusalHost } from "./start-refusal-notice.ts";
 import { SingleInstanceLock } from "./single-instance.ts";
@@ -48,10 +48,7 @@ const safeErrorMessage = (err: unknown): string =>
   (err instanceof Error ? err.message : String(err)).replace(/[\r\n\t]/g, " ").slice(0, 500);
 
 /**
- * Every check whose answer is a fact about files or credentials, taken before the database is opened.
- *
- * A path that does not exist yet is not insecure: the control plane creates it privately, so a first start
- * has nothing to refuse there. A path that exists is held to the same rule the doctor holds it to.
+ * Every check whose answer is a fact about credentials, taken before the database is opened.
  *
  * What it leaves to the full report, because the answer is in rows the start itself settles or in
  * measurements it takes by writing: bindings, runs, workers and sessions, claims, the outbox, turns, and
@@ -60,17 +57,6 @@ const safeErrorMessage = (err: unknown): string =>
 export const judgeStartBeforeOpening = async (config: StartGateConfig): Promise<StartGateJudgement> => {
   const findings: Finding[] = [];
   const notJudged: string[] = [];
-
-  findings.push(
-    ...statePathFindings(
-      [
-        ...inspectDatabaseStatePaths(config.databasePath),
-        inspectPrivatePath(config.worktreeRoot, "directory"),
-        inspectPrivatePath(config.secretsDir, "directory"),
-        inspectPrivatePath(config.capacityDir, "directory"),
-      ].filter((inspection) => inspection.secure || inspection.reason !== "path does not exist"),
-    ),
-  );
 
   const credentials = new TrustedCredentialStore(config.secretsDir, {
     ...(config.githubAppEnvFile ? { appEnvFile: config.githubAppEnvFile } : {}),
