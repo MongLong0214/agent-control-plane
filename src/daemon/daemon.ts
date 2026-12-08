@@ -55,11 +55,7 @@ import {
   SessionLifecycle,
   roleKeyFor,
 } from "../domain/types.ts";
-import {
-  acknowledgeTerminalTelegramReply,
-  IngressGuard,
-  ownerApprovalPayload,
-} from "../ingress/ingress-guard.ts";
+import { IngressGuard, ownerApprovalPayload } from "../ingress/ingress-guard.ts";
 import type { OwnerApprovalReceipt } from "../ceo/owner-authority.ts";
 import {
   AgentOwnedWaits,
@@ -431,7 +427,6 @@ export const OPERATOR_METHOD = {
   CONVERSATION_ADJUDICATE: "conversation.adjudicate",
   CONVERSATION_UNRESOLVED: "conversation.unresolved",
   CONVERSATION_RESOLVE: "conversation.resolve",
-  TELEGRAM_REPLY_ACKNOWLEDGE: "telegram.reply.acknowledge",
   DAEMON_STATUS: "daemon.status",
 } as const;
 
@@ -450,7 +445,6 @@ export const OPERATOR_MUTATION_METHODS: ReadonlySet<OperatorMethod> = new Set([
   OPERATOR_METHOD.PROJECT_RETIRE,
   OPERATOR_METHOD.CONVERSATION_ADJUDICATE,
   OPERATOR_METHOD.CONVERSATION_RESOLVE,
-  OPERATOR_METHOD.TELEGRAM_REPLY_ACKNOWLEDGE,
 ]);
 
 /**
@@ -578,14 +572,10 @@ interface TimerFailure {
 }
 
 /**
- * The `telegram` field of `health.json`. ACP no longer polls Telegram (Hermes is the only consumer),
- * so it is always written as not configured; the field stays so the health shape does not move.
+ * The `telegram` field of `health.json`. ACP has no Telegram ingress (#1444), so it is always disabled;
+ * the field stays so the health shape does not move for its readers.
  */
-export interface IngressChannelStatus {
-  configured: boolean;
-  running: boolean;
-  disabledReason: string | null;
-}
+const TELEGRAM_HEALTH = Object.freeze({ configured: false, running: false, disabledReason: null });
 
 /**
  * PRD §33.1 and §34.5.
@@ -640,9 +630,6 @@ export class Daemon {
   #timerFailures = new Map<string, TimerFailure>();
   /** The last failure message recorded for each role whose dead-holder release threw, until it succeeds. */
   #sweepReleaseFailures = new Map<string, string>();
-  // Unset until `main`'s composition root reports Telegram's outcome — `null` renders in
-  // `health.json` as "this daemon has no opinion yet", distinct from `configured: false`.
-  #telegramIngress: IngressChannelStatus | null = null;
   /**
    * The mention subscriber's receipt, and when it started counting.
    *
@@ -982,22 +969,6 @@ export class Daemon {
           // interval. A denied resolution must not consume the wake-up — nothing changed to see.
           if (resolved.allowed && this.#mode === "BOOTSTRAP") this.wakeBootstrap("OBSERVED");
           return resolved;
-        }
-
-        case OPERATOR_METHOD.TELEGRAM_REPLY_ACKNOWLEDGE: {
-          const nonce = requiredOperatorString(request.params, "nonce");
-          if (!nonce.allowed) return nonce;
-          const reasonCode = requiredOperatorString(request.params, "reasonCode");
-          if (!reasonCode.allowed) return reasonCode;
-          const evidenceDigest = requiredOperatorString(request.params, "evidenceDigest");
-          if (!evidenceDigest.allowed) return evidenceDigest;
-          const acknowledged = acknowledgeTerminalTelegramReply(this.cp.db, this.cp.clock, this.cp.audit, {
-            nonce: nonce.value,
-            resolvedBy: peer.actor,
-            reasonCode: reasonCode.value,
-            evidenceDigest: evidenceDigest.value,
-          });
-          return acknowledged;
         }
 
         case OPERATOR_METHOD.CONVERSATION_ADJUDICATE: {
@@ -2444,13 +2415,8 @@ export class Daemon {
    */
   setBuzzMentionReceipt(receipt: { configuredIdentities: number; counters(): BuzzMentionCounters }): void {
     this.#buzzMentionReceipt = { startedAtMs: Date.now(), ...receipt };
-    // Written immediately, as `setTelegramIngressStatus` does: an operator reading `health.json`
-    // after startup must see that a subscriber exists, without waiting for whatever writes next.
-    this.writeHealth(null);
-  }
-
-  setTelegramIngressStatus(status: IngressChannelStatus): void {
-    this.#telegramIngress = status;
+    // Written immediately: an operator reading `health.json` after startup must see that a
+    // subscriber exists, without waiting for whatever writes next.
     this.writeHealth(null);
   }
 
@@ -2669,9 +2635,7 @@ export class Daemon {
         status: this.#timerFailures.size === 0 ? "HEALTHY" : "DEGRADED",
         failures: Object.fromEntries(this.#timerFailures),
       },
-      // `null` until `main` reports an outcome — a daemon whose composition root has not
-      // gotten there yet, as opposed to one that checked and found nothing configured.
-      telegram: this.#telegramIngress,
+      telegram: TELEGRAM_HEALTH,
     };
     writeFileSync(join(this.options.stateDir, "health.json"), JSON.stringify(health, null, 2), {
       mode: 0o600,

@@ -231,13 +231,7 @@ case "$account" in
       *,"$account",*) ;;
       *) exit 44 ;;
     esac
-    case "$account" in
-      ACP_TELEGRAM_BOT_TOKEN) printf 'telegram-bot-token\\n' ;;
-      ACP_TELEGRAM_OWNER_ID) printf '424242\\n' ;;
-      ACP_TELEGRAM_CHAT_ID) printf -- '-100999\\n' ;;
-      ACP_TELEGRAM_WEBHOOK_SECRET) printf 'telegram-webhook-secret\\n' ;;
-      *) printf 'telegram-test-value\\n' ;;
-    esac
+    printf 'keychain-%s\\n' "$account"
     ;;
   *) printf 'fake-keychain-value\\n' ;;
 esac
@@ -308,8 +302,8 @@ if [[ "$target" == *"agentcpd.js" ]]; then
   # put lsof at 25-26 when it is 23-24, and gave Hermes an overlapping 26-33. A comment restating a
   # derived position is the second authority the derivation was introduced to remove.
   printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\\n' "$ACP_MCP_TOKEN" "$ACP_OPERATOR_TOKEN" \\
-    "\${ACP_TELEGRAM_BOT_TOKEN-}" "\${ACP_TELEGRAM_OWNER_ID-}" \\
-    "\${ACP_TELEGRAM_CHAT_ID-}" "\${ACP_TELEGRAM_WEBHOOK_SECRET-}" \\
+    "\${ACP_TELEGRAM_EXTERNAL_SECRET-}" "\${ACP_TELEGRAM_BOT_TOKEN-}" \\
+    "\${ACP_TELEGRAM_OWNER_ID-}" "\${ACP_TELEGRAM_CHAT_ID-}" \\
     "\${BUZZ_PRIVATE_KEY:-<unset>}" "\${ACP_BUZZ_BINARY:-<unset>}" \\
     "\${ACP_CLAUDE_BINARY:-<unset>}" "\${ACP_CODEX_BINARY:-<unset>}" \\
     "$(command -v claude || printf '<unresolvable>')" \\
@@ -1035,7 +1029,7 @@ exec /bin/cp "$@"
       ...harness.env,
       BASH_ENV: launcherSecurity,
       ACP_TELEGRAM_KEYCHAIN_ACCOUNTS:
-        "ACP_TELEGRAM_BOT_TOKEN,ACP_TELEGRAM_OWNER_ID,ACP_TELEGRAM_CHAT_ID,ACP_TELEGRAM_WEBHOOK_SECRET",
+        "ACP_TELEGRAM_EXTERNAL_SECRET,ACP_TELEGRAM_BOT_TOKEN,ACP_TELEGRAM_OWNER_ID,ACP_TELEGRAM_CHAT_ID",
     };
     delete launcherEnv["ACP_MCP_TOKEN"];
     delete launcherEnv["ACP_OPERATOR_TOKEN"];
@@ -1045,15 +1039,15 @@ exec /bin/cp "$@"
     });
 
     expect(launched.status).toBe(0);
-    const [mcpToken, operatorToken, telegramToken, telegramOwner, telegramChat, telegramSecret] =
+    const [mcpToken, operatorToken, noticeSecret, ...retiredTelegram] =
       readFileSync(harness.launcherEnvLog, "utf8").trim().split("|");
     expect(mcpToken).toBe("mcp-provisioned-token");
     expect(operatorToken).toBe("operator-provisioned-token");
     expect(operatorToken).not.toBe(mcpToken);
-    expect(telegramToken).toBe("telegram-bot-token");
-    expect(telegramOwner).toBe("424242");
-    expect(telegramChat).toBe("-100999");
-    expect(telegramSecret).toBe("telegram-webhook-secret");
+    // The ACP-Hermes notice secret is still loaded; the retired Telegram lane's variables are not,
+    // even when the Keychain holds them (#1444).
+    expect(noticeSecret).toBe("keychain-ACP_TELEGRAM_EXTERNAL_SECRET");
+    expect(retiredTelegram.slice(0, 3)).toEqual(["", "", ""]);
   });
 
   it("#785 pins each provider CLI absolutely and puts no provider directory on the daemon's PATH", () => {

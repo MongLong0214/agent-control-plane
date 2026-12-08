@@ -9,9 +9,10 @@ import type { ControlPlane } from "../app/control-plane.ts";
  * The canonical turn's target, resolved the way `claim()` itself resolves one -- by binding and
  * current attestation, with no executor kind and no attestation protocol in the question.
  *
- * `receiptIdentityForCurrentHermesCeo` below cannot answer this. It asks for `Role.CEO` bound to
- * `executor_kind = 'hermes'` with a `hermes.target-bind/v1` attestation carrying a receipt, and
- * that is correct for what it feeds: reconciling an authenticated Hermes receipt. It is not the
+ * The retired Telegram lane's `receiptIdentityForCurrentHermesCeo` (#1444) could not answer this.
+ * It asked for `Role.CEO` bound to `executor_kind = 'hermes'` with a `hermes.target-bind/v1`
+ * attestation carrying a receipt, which was correct for what it fed: reconciling an authenticated
+ * Hermes receipt. It is not the
  * question `canonical_turns` asks. Measured against the live deployment on 2026-09-15, all three
  * of its conditions are empty there -- the only `CEO` assignment was revoked at generation 1, the
  * one active assignment is a `PRIMARY_CTO` bound to `claude-cli`, and all six attestations carry

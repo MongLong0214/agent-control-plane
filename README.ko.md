@@ -163,7 +163,7 @@ wake를 받아야 하는 클라이언트는 `--messaging-socket-path`를 상태 
 | `ACP_STATE_DIR` | 상태 루트 재지정. `agentctl`이 읽음 |
 | `ACP_BUZZ_SEND_POLICY_FILE` | Buzz 전송 정책 파일의 절대 경로. launchd install과 upgrade에 필요 |
 
-데몬은 오너, 프로바이더, Buzz, Telegram, ingress 설정을 추측하지 않습니다. 선택적 연동은 [`deploy/README.md`](deploy/README.md)에 나열된 launchd Keychain 계정으로 설정합니다.
+데몬은 오너, 프로바이더, Buzz, ingress 설정을 추측하지 않습니다. 선택적 연동은 [`deploy/README.md`](deploy/README.md)에 나열된 launchd Keychain 계정으로 설정합니다.
 
 ## 운영
 

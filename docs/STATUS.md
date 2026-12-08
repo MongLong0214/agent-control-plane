@@ -32,10 +32,8 @@ is delegated, like the counts above:
   going stale is a fact about the tree moving, not a fault to be fixed by editing the file.
 
 **A closed prerequisite is not a live observation.** The issues that opened a path are closed once
-the path exists; whether it has been *exercised* is a separate question with its own issue. The
-Telegram round-trip is the clearest case — its two prerequisite issues are closed, and
-[#510](https://github.com/MongLong0214/agent-control-plane/issues/510) records that the round-trip
-has still never been observed. Read the freshness report before treating any live claim as current.
+the path exists; whether it has been *exercised* is a separate question with its own issue. Read the
+freshness report before treating any live claim as current.
 
 The runtime now has a fail-closed provider-egress path: each isolated reviewer receives a
 daemon-generated provider allowlist, a kernel-enforced loopback proxy route, and fresh
@@ -107,7 +105,7 @@ useful than guessing.
 
 ## What the automated checks mean
 
-The test suite does not prove live provider, GitHub, Buzz, Telegram,
+The test suite does not prove live provider, GitHub, Buzz,
 launchd, or operator behavior. Read the linked evidence before making a status claim.
 
 `pnpm terminology` checks the vocabulary contract in [docs/TERMINOLOGY.md](TERMINOLOGY.md), which

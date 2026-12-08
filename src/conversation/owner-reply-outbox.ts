@@ -305,7 +305,7 @@ const textOf = (value: unknown): string | null => {
 /**
  * A Telegram chat id in exactly the domain Telegram admission accepts one in: any safe integer,
  * negative included, because a group or supergroup chat id is negative and may be allowlisted
- * (`TelegramIngress.authenticatedRequest` admits `Number.isSafeInteger(message.chat.id)`). The
+ * (the retired `TelegramIngress` admitted `Number.isSafeInteger(message.chat.id)`, #1444). The
  * receipt port and the stored-record reader both read a chat id through this, so neither can refuse
  * a chat admission let in. A message id stays a positive safe integer (`positiveIdOf`).
  */

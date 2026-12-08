@@ -362,7 +362,7 @@ const admitBuzz = (
   return { channel: "buzz", nonce, payload };
 };
 
-/** Admits an owner's Telegram message the way `TelegramIngress` does, and claims it. */
+/** Admits an owner's Telegram message the way the retired `TelegramIngress` did (#1444), and claims it. */
 const admitTelegram = (w: World, nonce: string): Admitted => {
   const chat = "chat-9";
   const payload = { text: "what is the status?", messageId: 71, chatId: chat, messageThreadId: null };

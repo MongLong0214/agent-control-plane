@@ -177,7 +177,6 @@ The daemon also refuses to fabricate the following configuration:
 - an owner identity and owner-only decision route;
 - an MCP token;
 - live Buzz credentials and authenticated actor ingress configuration;
-- a working Telegram ingress and owner route;
 - a GitHub App credential with the required gate authority; and
 - fresh provider-capacity input.
 

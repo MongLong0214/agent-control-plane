@@ -1,6 +1,6 @@
 # ADR-0009 — The owner's channel enters through the control plane, not through the CEO
 
-- **Status:** Accepted
+- **Status:** Accepted; its Telegram half superseded 2026-12-08 (#1444, see the amendment at the end)
 - **Date:** 2026-08-19
 - **Drivers:** CP-HI-07 (non-delegable owner authority), §21 owner identities, §6.1 Telegram DIRECT
 
@@ -91,3 +91,10 @@ neither the SSOT property nor #510 is obtained.
 **Rejected — a second bot for the control plane.** It avoids the poller exchange but splits
 the owner's single counterpart into two chats, which is the thing the deployment is trying
 not to have.
+
+## Amendment — 2026-12-08: ACP has no Telegram ingress (#1444)
+
+The Telegram lane carried one owner message in its lifetime (2026-10-09). ACP's Telegram ingress is
+removed: the Hermes external-consumer socket, `ingress/telegram.ts`, its configuration and its
+installer variables. Hermes keeps its own Telegram bot as a system outside ACP. The owner's door into
+ACP is the Buzz room, and the decision above holds for it unchanged.

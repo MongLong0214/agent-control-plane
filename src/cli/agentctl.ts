@@ -58,8 +58,6 @@ const USAGE = `agentctl — Agent Control Plane operator CLI
                                            one command per CTO lifecycle step, composed from the ones
                                            below; prints its plan and changes nothing without --apply
                                            (operator only). agentctl cto help for the arguments
-  agentctl telegram reply acknowledge <nonce> <reason-code> <evidence-digest>
-                                           record that a terminal reply was reviewed and will not retry
   agentctl conversation contradictions     turns whose records disagree, with the ids to cite
   agentctl conversation adjudicate <actor> <turn> <reason-code> <evidence-digest> <id>...
   agentctl conversation unresolved         turns waiting on a person, with what each already holds
@@ -124,7 +122,6 @@ const OPERATOR_MUTATION_METHOD_NAMES = new Set([
   "project.retire",
   "conversation.adjudicate",
   "conversation.resolve",
-  "telegram.reply.acknowledge",
 ]);
 
 /** Creates a daemon-only operator client. It never opens SQLite or constructs a service. */
@@ -566,18 +563,6 @@ export const dispatch = async (
       });
     }
     return fail(`unknown project subcommand: ${args[0] ?? ""}`);
-  }
-
-  if (command === "telegram") {
-    const [subject, sub, nonce, reasonCode, evidenceDigest] = args;
-    if (subject !== "reply" || sub !== "acknowledge") {
-      return fail(`unknown telegram subcommand: ${[subject, sub].filter(Boolean).join(" ")}`);
-    }
-    return call("telegram.reply.acknowledge", {
-      nonce: required(nonce, "nonce"),
-      reasonCode: required(reasonCode, "reasonCode"),
-      evidenceDigest: required(evidenceDigest, "evidenceDigest"),
-    });
   }
 
   if (command === "conversation") {

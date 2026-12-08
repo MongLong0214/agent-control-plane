@@ -161,7 +161,7 @@ Environment variables you will meet first:
 | `ACP_STATE_DIR` | State root override, read by `agentctl` |
 | `ACP_BUZZ_SEND_POLICY_FILE` | Absolute path of the Buzz send policy; required by launchd install and upgrade |
 
-The daemon does not guess its owner, provider, Buzz, Telegram or ingress configuration. Optional integrations are configured through the launchd Keychain accounts listed in [`deploy/README.md`](deploy/README.md).
+The daemon does not guess its owner, provider, Buzz or ingress configuration. Optional integrations are configured through the launchd Keychain accounts listed in [`deploy/README.md`](deploy/README.md).
 
 ## Operations
 
