@@ -425,9 +425,9 @@ export class Doctor {
    * The findings a report must carry that this class cannot read for itself, registered once.
    *
    * Some of what "is the system healthy" means is only visible to the process that owns the
-   * listeners: whether the Telegram ingress is running, whether anything has arrived on the Buzz
-   * mention path, and which active bindings have a holder no wake can reach. None of that is in the
-   * database, so the doctor cannot read it, and it used to travel as `run()`'s third argument.
+   * listeners: whether anything has arrived on the Buzz mention path, and which active bindings have
+   * a holder no wake can reach. None of that is in the database, so the doctor cannot read it, and
+   * it used to travel as `run()`'s third argument.
    *
    * A third argument is a guarantee every door has to remember, and two doors did not: the CTO and
    * Hermes MCP `doctor_run` tools call `run(scope, target)` — the door an agent actually asks — so an
@@ -588,7 +588,6 @@ export class Doctor {
       else findings.push(HOST_PROBES_DEFERRED);
       findings.push(...this.checkClaims());
       findings.push(...this.checkOutbox());
-      findings.push(...this.checkTerminalTelegramReplies());
       findings.push(...this.checkUnresolvedTurns());
       findings.push(...this.checkCanonicalTurns());
       if (probeHost) {
@@ -1755,80 +1754,6 @@ export class Doctor {
       },
       recommendedAction: "expire the claim if the holder is gone",
     }));
-  }
-
-  /** Telegram replies whose terminal delivery failure requires operator visibility. */
-  private checkTerminalTelegramReplies(): Finding[] {
-    const rows = this.db.all<{
-      nonce: string;
-      received_at: string;
-      correlation_id: string | null;
-      reply_to_message_id: number | null;
-      delivery_status: "UNANSWERABLE" | "UNRESOLVED";
-      unknown_delivery_attempts: number | null;
-      status_code: number | null;
-      description: string | null;
-      migrate_to_chat_id: string | null;
-    }>(
-      `SELECT nonce,
-              received_at,
-              json_extract(result_json, '$.reply.correlationId') AS correlation_id,
-              json_extract(result_json, '$.reply.replyToMessageId') AS reply_to_message_id,
-              json_extract(result_json, '$.deliveryStatus') AS delivery_status,
-              json_extract(result_json, '$.unknownDeliveryAttempts') AS unknown_delivery_attempts,
-              json_extract(result_json, '$.deliveryFailure.statusCode') AS status_code,
-              json_extract(result_json, '$.deliveryFailure.description') AS description,
-              json_extract(result_json, '$.deliveryFailure.migrateToChatId') AS migrate_to_chat_id
-         FROM inbound_messages
-        WHERE channel = 'telegram'
-          AND json_valid(result_json) = 1
-          AND json_type(result_json, '$.reply') = 'object'
-          AND json_extract(result_json, '$.deliveryStatus') IN ('UNANSWERABLE', 'UNRESOLVED')
-          AND json_type(result_json, '$.operatorResolution') IS NULL
-        ORDER BY received_at ASC, channel ASC, nonce ASC`,
-    );
-    if (rows.length === 0) return [];
-
-    const findings: Finding[] = [];
-    for (const deliveryStatus of ["UNANSWERABLE", "UNRESOLVED"] as const) {
-      const matching = rows.filter((row) => row.delivery_status === deliveryStatus);
-      if (matching.length === 0) continue;
-      const oldest = matching[0]!;
-      const ageMs = Date.parse(this.clock.nowIso()) - Date.parse(oldest.received_at);
-      const ageMinutes = Math.max(0, Math.round(ageMs / 60_000));
-      findings.push({
-        code: deliveryStatus === "UNANSWERABLE"
-          ? "TELEGRAM_REPLY_UNANSWERABLE"
-          : "TELEGRAM_REPLY_DELIVERY_UNKNOWN",
-        severity: ageMinutes >= UNRESOLVED_TURN_ESCALATION_MINUTES ? "ERROR" : "WARN",
-        scope: "telegram",
-        blocking: false,
-        confidence: "HIGH",
-        observedEvidence: {
-          outstanding: matching.length,
-          oldestAgeMinutes: ageMinutes,
-          oldest: {
-            nonce: oldest.nonce,
-            receivedAt: oldest.received_at,
-            correlationId: oldest.correlation_id,
-            replyToMessageId: oldest.reply_to_message_id,
-            deliveryStatus,
-            ...(oldest.unknown_delivery_attempts === null
-              ? {}
-              : { unknownDeliveryAttempts: oldest.unknown_delivery_attempts }),
-            ...(oldest.status_code === null ? {} : { statusCode: oldest.status_code }),
-            ...(oldest.description === null ? {} : { description: oldest.description }),
-            ...(oldest.migrate_to_chat_id === null
-              ? {}
-              : { migrateToChatId: oldest.migrate_to_chat_id }),
-          },
-        },
-        recommendedAction: deliveryStatus === "UNANSWERABLE"
-          ? `inspect the Telegram rejection and correct the reply content or migrated chat configuration; then run agentctl telegram reply acknowledge ${oldest.nonce} <reason-code> <evidence-digest>`
-          : `inspect whether Telegram received the attempt; ACP stopped automatic resend; then run agentctl telegram reply acknowledge ${oldest.nonce} <reason-code> <evidence-digest>`,
-      });
-    }
-    return findings;
   }
 
   /**

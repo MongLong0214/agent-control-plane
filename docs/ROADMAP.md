@@ -20,8 +20,8 @@ not create a second program authority.
 
 ## 2. Current terminal outcome
 
-The owner reaches one long-lived **CEO conversational actor** from Telegram or Buzz. Both surfaces
-share the same transcript root, pending-work authority, ordering fence, and durable turn state. A
+The owner reaches one long-lived **CEO conversational actor** from Buzz, the one owner door ACP keeps
+(its Telegram ingress was removed, #1444). Every surface shares the same transcript root, pending-work authority, ordering fence, and durable turn state. A
 transport may own channel-specific delivery metadata, but it may not create a CEO clone, resume an
 independent CEO, or accumulate a separate conversation history.
 

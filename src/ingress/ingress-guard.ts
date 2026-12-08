@@ -156,34 +156,6 @@ export interface IngressPolicy {
   allowedConversations?: readonly string[];
   /** Shared secret for signature verification, when the channel supports it. */
   secret?: string | null;
-  nonceTtlMs?: number;
-  /** Telegram may resume a durable in-flight update after a process crash. */
-  recoverInFlight?: boolean;
-  /**
-   * How long, in milliseconds, the transport actually backing this channel may still redeliver
-   * an update whose receipt was never confirmed — supplied by the caller who chose that
-   * transport, not looked up from the channel's name.
-   *
-   * Found missing by review (#682, round 8): `TRANSPORT_RETENTION_MS` below is keyed by
-   * `"telegram"` alone, so any transport that answers to that channel name — the measured
-   * `api.telegram.org` client, a self-hosted Bot API server reached through
-   * `ACP_TELEGRAM_API_BASE_URL`, or a test double — got the same 24h floor whether or not it
-   * actually redelivers for that long. A transport that genuinely retains longer reopens #673's
-   * duplicate-turn window: the nonce is pruned on the assumption redelivery has stopped, the
-   * transport redelivers anyway, and a fresh admission runs the handler a second time.
-   *
-   * `undefined` (the field omitted entirely) keeps this guard's original behaviour — the
-   * channel-keyed default in `TRANSPORT_RETENTION_MS` — for construction sites that have not
-   * been threaded through to a real transport instance; every unit test that only exercises
-   * unrelated ingress mechanics falls here and is unaffected. `null` is a caller stating
-   * explicitly that the transport's retention is *not* known — a self-hosted endpoint nobody has
-   * measured, or a test double standing in for one — and construction is refused rather than
-   * silently reusing a number that described a different server. A concrete number is the real
-   * fix: it overrides the channel-keyed default with the actual transport's own fact, so a
-   * longer-retaining transport carries a correspondingly longer floor rather than the same fixed
-   * one every "telegram" policy used to get regardless of what backed it.
-   */
-  transportRetentionMs?: number | null;
 }
 export interface OwnerApprovalIngress {
   runId: string | null;
@@ -252,46 +224,6 @@ export const buzzActorBindingSigningRequest = (
 const DEFAULT_NONCE_TTL_MS = 24 * 60 * 60 * 1000;
 
 /**
- * How long each transport itself may still redeliver an update whose receipt was never
- * confirmed — not a guess, and not the same thing as `nonceTtlMs`.
- *
- * Telegram queues an update whose receipt was never confirmed for up to 24 hours from creation
- * before dropping it.
- *
- * `received_at + nonceTtlMs >= created_at + retention` whenever `nonceTtlMs >= retention` — but
- * that inequality assumes `received_at` and the `now` `prune` later compares it against come from
- * a clock that only ever moves forward at the rate real time passes. It does not (found by
- * review, #682): `received_at` is `clock.nowIso()`, which in production is `new Date()`
- * (`clock.ts`) — the local wall clock, which NTP, a manual change, or a suspended VM can step
- * forward by some δ between admission and the later prune that reads `now()` again. A forward
- * step shortens the effective window by exactly δ, so a redelivery landing inside that δ, at the
- * very edge of the 24h retention, could find the row already pruned.
- *
- * Not fixed with a monotonic clock, because a monotonic source cannot do this job: `received_at`
- * has to survive a process restart — the daemon may crash and restart at any point inside the 24h
- * window, and `prune` compares a timestamp one process incarnation wrote against `now()` another
- * reads, potentially days apart. A monotonic clock's value means nothing outside the process that
- * produced it; it is not a fact `inbound_messages` can store and read back across a restart the
- * way an ISO wall-clock string is. `Clock` (`clock.ts`) exposes no monotonic source today, and
- * adding one would not close this gap — only a wall-clock timestamp survives the restart this
- * comparison has to survive.
- *
- * So the residual is real and is exactly this: bounded by whatever forward step the host clock
- * is adjusted by during the pruning window, not by the unbounded gap a genuinely unmeasured
- * retention number would leave, and not zero either. `nonce-clock-adjustment-residual.test.ts`
- * demonstrates the mechanism directly, since a unit test cannot drive a real NTP step.
- *
- * `buzz`, `mcp` and `cli` have no entry: there is no equivalent measurement for any of them —
- * they are not Telegram's queue, and inventing a number for "how long could a redelivery still
- * arrive" would be exactly the guess this file's own history warns against. A transport added
- * here later without a measured entry is simply not checked, and carries this issue's original
- * defect until one is added.
- */
-const TRANSPORT_RETENTION_MS: Readonly<Partial<Record<string, number>>> = {
-  telegram: 24 * 60 * 60 * 1000,
-};
-
-/**
  * PRD §27.
  *
  * One place decides whether an inbound message may act. Allowlist, authenticity and
@@ -330,38 +262,7 @@ export const ingressSignature = (
   request: Parameters<typeof ingressSigningInput>[0],
 ): string => createHmac("sha256", secret).update(ingressSigningInput(request)).digest("hex");
 
-/**
- * Marker on the `Error` `IngressGuard`'s constructor throws when a channel's
- * `transportRetentionMs` is explicitly `null` — a caller stating its transport's redelivery
- * retention is not known.
- *
- * A property, not a subclass: this constructor throws several plain `Error`s already (an
- * empty allowlist, a missing conversation list), and this reason needs to be told apart from
- * those by whoever catches it, not renamed into its own hierarchy. `isTransportRetentionUnknown`
- * below is the narrow, structural way to ask "is this that reason" — `startDaemonTelegramListener`'s
- * caller (`agentcpd.ts`) checks it specifically so an operator running a *supported*,
- * deliberately-configured self-hosted transport gets "Telegram ingress refused, here is why,
- * everything else is running" rather than the whole daemon going down (#682, round 8's follow-up).
- */
-const TRANSPORT_RETENTION_UNKNOWN = "TRANSPORT_RETENTION_UNKNOWN";
-
 export class IngressGuard {
-  /**
-   * The nonce TTL this guard actually uses, per channel — copied out of the caller's
-   * `IngressPolicy` at construction, not read from it again.
-   *
-   * `policies` is typed `Readonly<Record<string, IngressPolicy>>`, and that readonly is shallow:
-   * it stops `this.policies["telegram"] = …`, not `somePolicy.nonceTtlMs = 1`. The object each
-   * entry points at is the caller's own, and ordinary TypeScript can still write to it after this
-   * constructor returns — the constructor validated `nonceTtlMs` against the transport's
-   * retention floor (#673) exactly once, and `admit` used to re-read `policy.nonceTtlMs` from
-   * that same object on every call. A check that runs once on a value someone else still owns is
-   * not a guarantee; it is a check that ran once. Copying the validated number into a field this
-   * class alone holds closes that — the floor now holds for the object's whole lifetime, not
-   * only at the instant it was constructed.
-   */
-  readonly #nonceTtlMsByChannel: Readonly<Record<string, number>>;
-
   /**
    * This is supplied only by the production composition root after it has read the live verified
    * Hermes target. It may decline to bind a receipt identity for legacy/unattested traffic; such a
@@ -390,70 +291,11 @@ export class IngressGuard {
     this.#receiptIdentityForClaim = options.receiptIdentityForClaim ?? null;
     this.#canonicalTargetForClaim = options.canonicalTargetForClaim ?? null;
     this.#processIncarnation = options.claimProcessIncarnation ?? processIncarnationForClaims();
-    const nonceTtlMsByChannel: Record<string, number> = {};
     for (const [channel, policy] of Object.entries(policies)) {
       if (policy.allowedActors.length === 0) {
         throw new Error(`ingress policy for '${channel}' has no allowed actors`);
       }
-      if (channel === "telegram" && (!policy.allowedConversations || policy.allowedConversations.length === 0)) {
-        throw new Error("Telegram ingress requires a non-empty conversation allowlist");
-      }
-      // The transport's own declared fact overrides the channel-keyed default (#682, round 8):
-      // a policy that threads through a real transport instance's `redeliveryRetentionMs` gets
-      // a floor derived from what that transport actually does, not from what channel it is
-      // named. `undefined` (the field left out) falls back to the old per-channel default, for
-      // construction sites that do not yet know their transport's retention.
-      const retention = policy.transportRetentionMs !== undefined
-        ? policy.transportRetentionMs
-        : TRANSPORT_RETENTION_MS[channel];
-      if (retention === null) {
-        // The caller stated explicitly that this channel's transport retention is not known —
-        // a self-hosted endpoint nobody has measured, or a stand-in for one. Assuming the
-        // measured `api.telegram.org` figure applies anyway would be this issue's original
-        // mistake in a new place, so this refuses rather than guesses. Marked with `code` and
-        // `channel` (see `isTransportRetentionUnknown` above) so a caller can tell this refusal
-        // apart from every other reason this constructor throws.
-        throw Object.assign(
-          new Error(
-            `ingress policy for '${channel}' does not know its transport's redelivery retention ` +
-              `(transportRetentionMs is null); refusing to assume a measured default applies to a ` +
-              `transport that has not stated its own (#682)`,
-          ),
-          { code: TRANSPORT_RETENTION_UNKNOWN, channel },
-        );
-      }
-      let ttl: number;
-      if (policy.nonceTtlMs !== undefined) {
-        // An explicit choice, kept literal rather than silently raised. Refusing a too-short
-        // explicit value (#673) still matters here — Sol's review (#682, round 8's third pass):
-        // an operator who explicitly configured a short `nonceTtlMs` alongside a transport (or an
-        // operator-asserted `transportRetentionMs`) that turns out to need a longer one must be
-        // told, not have their choice silently overridden into a floor they never asked for.
-        ttl = policy.nonceTtlMs;
-        if (retention !== undefined && ttl < retention) {
-          // The relationship, not the number, is the property (#673): a nonce pruned before the
-          // transport itself stops redelivering reopens the exact duplicate-turn window the
-          // claim mechanism exists to close. Refusing construction makes that relationship hold
-          // by construction instead of by two constants that happen to agree today.
-          throw new Error(
-            `ingress policy for '${channel}' sets nonceTtlMs (${ttl}ms) shorter than the transport's own ` +
-              `redelivery retention (${retention}ms); a nonce could be pruned before a late redelivery stops ` +
-              `arriving, which would let its turn be claimed and run a second time (#673)`,
-          );
-        }
-      } else {
-        // No explicit choice — the effective floor tracks whichever is larger: the system
-        // default, or the transport's own (possibly longer) retention. Found by review (#682,
-        // round 8's second follow-up): refusing construction outright for a transport that
-        // genuinely retains *longer* than the default, exactly as it does for one whose retention
-        // is *unknown*, conflated two different situations under one refusal — a known, longer
-        // window is a fact this guard can act on by raising the floor to match, not a reason to
-        // make the feature unreachable for anyone who did not also hand-tune `nonceTtlMs`.
-        ttl = retention !== undefined ? Math.max(DEFAULT_NONCE_TTL_MS, retention) : DEFAULT_NONCE_TTL_MS;
-      }
-      nonceTtlMsByChannel[channel] = ttl;
     }
-    this.#nonceTtlMsByChannel = Object.freeze(nonceTtlMsByChannel);
   }
 
   /**
@@ -544,33 +386,12 @@ export class IngressGuard {
       }
     }
 
-    const seen = this.db.get<{
-      received_at: string;
-      result_json: string | null;
-      turn_claim_json: string | null;
-    }>(
-      `SELECT received_at, result_json, turn_claim_json FROM inbound_messages
+    const seen = this.db.get<{ received_at: string; turn_claim_json: string | null }>(
+      `SELECT received_at, turn_claim_json FROM inbound_messages
         WHERE channel = ? AND nonce = ?`,
       [request.channel, request.nonce],
     );
     if (seen) {
-      // The claim is read first, and from its own column. Re-admitting a message whose turn was
-      // claimed would re-run a handler that may already have spoken to the CEO, and the claim used
-      // to live in `result_json` — where an ordinary timeout's reply reservation erased it, so
-      // this branch was reached only after a crash (#646).
-      if (!unresolvedClaim(seen.turn_claim_json) && policy.recoverInFlight && isRecoverableIngressResult(seen.result_json)) {
-        this.audit.record({
-          kind: "INGRESS_RECOVERY",
-          actor: request.actor,
-          reasonCode: ReasonCode.INGRESS_REPLAY_IGNORED,
-          evidence: { channel: request.channel, nonce: request.nonce },
-        });
-        return allow(
-          ReasonCode.UNTRUSTED_CONTENT_IS_DATA,
-          { payload: request.payload, untrusted: true },
-          { recovered: true },
-        );
-      }
       // A claimed turn whose outcome was never recorded is not an ordinary replay. Both are
       // "this message came back", but a replay means the work was done and this copy is
       // redundant, while this means nobody knows whether it was. Reporting them with one code
@@ -618,11 +439,7 @@ export class IngressGuard {
         JSON.stringify(request.payload ?? null),
       ],
     );
-    // From the field this constructor populated, not `policy.nonceTtlMs` — the caller's own
-    // `IngressPolicy` object can still be mutated after construction, and the transport-retention
-    // floor (#673) was only ever checked once, at construction. Reading the copy is what makes
-    // that check still true here.
-    this.prune(request.channel, this.#nonceTtlMsByChannel[request.channel] ?? DEFAULT_NONCE_TTL_MS);
+    this.prune(request.channel, DEFAULT_NONCE_TTL_MS);
 
     this.audit.record({
       kind: "INGRESS_ADMITTED",
@@ -914,18 +731,10 @@ export class IngressGuard {
    * a claim's resolution matters: `unresolvedClaim`, `unresolvedTurns`, and `prune`.
    *
    * `resolveTurn` alone is not enough either way: it never reserves or completes anything, so
-   * `result_json` stays exactly what it was the moment the turn was claimed — usually null.
-   * `isRecoverableIngressResult(null)` reads that as "never ran", which is true for an ordinary
-   * crash and false here — this handler ran and finished. Left that way, a later replay would see
-   * a *resolved* claim and a *recoverable* result and take the recovery branch, re-admitting and
-   * re-running a turn that already happened — worse than #672's original bug, which at least
-   * refused the redelivery outright.
-   *
-   * So this writes a result marker `isRecoverableIngressResult` reads as finished, in the same
-   * transaction as the resolution, for the reason `completeReplyAndResolveTurn`'s docstring
-   * already gives: any ordering of two separate commits has a window where a crash lands between
-   * them, and here that window would leave the claim resolved but the result still recoverable —
-   * the exact state that reopens the duplicate.
+   * `result_json` stays exactly what it was the moment the turn was claimed — usually null, which
+   * reads as "never ran". So this writes a finished result marker in the same transaction as the
+   * resolution, for the reason `completeReplyAndResolveTurn`'s docstring already gives: any
+   * ordering of two separate commits has a window where a crash lands between them.
    *
    * Refuses to move a claim that already carries either terminal fact — most importantly, this
    * must never write `noReplyAt` over a claim that already has a real `repliedAt`.
@@ -1212,130 +1021,6 @@ export class IngressGuard {
   }
 }
 
-export interface TelegramReplyOperatorResolution {
-  disposition: "NO_RETRY";
-  resolvedAt: string;
-  resolvedBy: string;
-  reasonCode: string;
-  evidenceDigest: string;
-  auditEventId: number;
-}
-
-export interface TelegramReplyAcknowledgement {
-  nonce: string;
-  deliveryStatus: "UNANSWERABLE" | "UNRESOLVED";
-  operatorResolution: TelegramReplyOperatorResolution;
-}
-
-/**
- * Records that an authenticated operator reviewed a terminal Telegram reply and chose no retry.
- *
- * The terminal status is retained: acknowledgement does not prove whether Telegram accepted an
- * unknown send, and it does not pretend a rejected reply was delivered. The audit row and the
- * result update share one transaction, so a crash produces either both facts or neither.
- */
-export const acknowledgeTerminalTelegramReply = (
-  db: Db,
-  clock: Clock,
-  audit: AuditLog,
-  input: {
-    nonce: string;
-    resolvedBy: string;
-    reasonCode: string;
-    evidenceDigest: string;
-  },
-): Decision<TelegramReplyAcknowledgement> => db.txDecision(() => {
-  const row = db.get<{ result_json: string | null }>(
-    `SELECT result_json FROM inbound_messages WHERE channel = 'telegram' AND nonce = ?`,
-    [input.nonce],
-  );
-  if (!row?.result_json) {
-    return deny(ReasonCode.NOT_FOUND, "no Telegram reply exists for this nonce", { nonce: input.nonce });
-  }
-
-  let state: Record<string, unknown>;
-  try {
-    const parsed = JSON.parse(row.result_json) as unknown;
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-      return deny(ReasonCode.CONFLICT, "the Telegram reply state is not an object", { nonce: input.nonce });
-    }
-    state = parsed as Record<string, unknown>;
-  } catch {
-    return deny(ReasonCode.CONFLICT, "the Telegram reply state is not valid JSON", { nonce: input.nonce });
-  }
-
-  const deliveryStatus = state["deliveryStatus"];
-  if (deliveryStatus !== "UNANSWERABLE" && deliveryStatus !== "UNRESOLVED") {
-    return deny(
-      ReasonCode.CONFLICT,
-      "only an unanswerable or unresolved Telegram reply can be acknowledged",
-      { nonce: input.nonce, status: typeof deliveryStatus === "string" ? deliveryStatus : null },
-    );
-  }
-
-  const existing = state["operatorResolution"];
-  if (typeof existing === "object" && existing !== null && !Array.isArray(existing)) {
-    const resolution = existing as Partial<TelegramReplyOperatorResolution>;
-    if (
-      resolution.disposition === "NO_RETRY"
-      && typeof resolution.resolvedAt === "string"
-      && typeof resolution.resolvedBy === "string"
-      && typeof resolution.reasonCode === "string"
-      && typeof resolution.evidenceDigest === "string"
-      && typeof resolution.auditEventId === "number"
-    ) {
-      return allow(ReasonCode.INGRESS_REPLAY_IGNORED, {
-        nonce: input.nonce,
-        deliveryStatus,
-        operatorResolution: resolution as TelegramReplyOperatorResolution,
-      });
-    }
-    return deny(ReasonCode.CONFLICT, "the Telegram reply has an invalid operator resolution", {
-      nonce: input.nonce,
-    });
-  }
-
-  const resolvedAt = clock.nowIso();
-  const audited = audit.record({
-    kind: "TELEGRAM_REPLY_NO_RETRY_ACKNOWLEDGED",
-    actor: input.resolvedBy,
-    reasonCode: ReasonCode.OK,
-    evidence: {
-      channel: "telegram",
-      nonce: input.nonce,
-      status: deliveryStatus,
-      resolution: "NO_RETRY",
-      reasonCode: input.reasonCode,
-      evidenceDigest: input.evidenceDigest,
-    },
-  });
-  if (!audited.allowed) return deny(audited.reasonCode, audited.message, audited.evidence);
-
-  const operatorResolution: TelegramReplyOperatorResolution = {
-    disposition: "NO_RETRY",
-    resolvedAt,
-    resolvedBy: input.resolvedBy,
-    reasonCode: input.reasonCode,
-    evidenceDigest: input.evidenceDigest,
-    auditEventId: audited.value,
-  };
-  const updated = db.run(
-    `UPDATE inbound_messages SET result_json = ?
-      WHERE channel = 'telegram' AND nonce = ? AND result_json = ?`,
-    [JSON.stringify({ ...state, operatorResolution }), input.nonce, row.result_json],
-  );
-  return updated.changes === 1
-    ? allow(ReasonCode.OK, { nonce: input.nonce, deliveryStatus, operatorResolution })
-    : deny(ReasonCode.RESOURCE_COLLISION, "the Telegram reply changed during acknowledgement", {
-        nonce: input.nonce,
-      });
-});
-
-/**
- * A Telegram row with no terminal response is an unfinished workflow, not a completed replay.
- * The marker is deliberately narrow: a malformed or already-sent result remains a replay and
- * cannot be promoted back into an executable request.
- */
 /**
  * The delivery status written when a handler's right to run is taken.
  *
@@ -1535,17 +1220,9 @@ export interface TurnClaim extends TurnIdentity {
 }
 
 /**
- * The states a turn may be claimed from: nothing recorded, or admitted and not yet run.
- *
- * `TelegramIngress.admit` writes `phase: "ADMITTED"` as soon as a message is let in, so the
- * column is never actually null on that path — a first draft of `claimTurn` compared against
- * null and refused every real message. The tests caught it, which is the reason to keep the
- * condition named here rather than inline in the SQL where it cannot be read against the
- * writers that produce these values.
- *
- * These are exactly the states `isRecoverableIngressResult` would re-admit. Claiming what
- * recovery would otherwise re-run is the whole mechanism: after the claim the same reader sees
- * a state it will not re-run, so the handler cannot execute twice.
+ * The states a turn may be claimed from: nothing recorded, or admitted and not yet run. The
+ * `TELEGRAM_WORKFLOW`/`ADMITTED` marker is what the retired Telegram admission wrote (#1444); rows
+ * it admitted keep it.
  */
 const isClaimable = (resultJson: string | null): boolean => {
   if (!resultJson) return true;
@@ -1612,29 +1289,6 @@ const isBoundCanonicalTarget = (
     && typeof query.executorSessionId === "string" && query.executorSessionId.trim().length > 0
     && typeof query.executorSessionIncarnation === "string"
     && query.executorSessionIncarnation.trim().length > 0;
-};
-
-const isRecoverableIngressResult = (resultJson: string | null): boolean => {
-  if (!resultJson) return true;
-  try {
-    const value = JSON.parse(resultJson) as {
-      kind?: unknown;
-      phase?: unknown;
-      sent?: unknown;
-      deliveryStatus?: unknown;
-    };
-    // A claimed turn is not recoverable at any phase. It is checked before the workflow
-    // branch because a claim carries no `kind`, and falling through would reach the
-    // `value.sent === false` default and re-admit it.
-    if (value.deliveryStatus === TURN_CLAIMED) return false;
-    if (value.deliveryStatus === "UNANSWERABLE" || value.deliveryStatus === "UNRESOLVED") return false;
-    if (value.kind === "TELEGRAM_WORKFLOW") {
-      return value.phase === "ADMITTED" || value.phase === "CREATED" || value.phase === "DISPATCHED" || value.sent === false;
-    }
-    return value.sent === false;
-  } catch {
-    return false;
-  }
 };
 
 const unresolvedClaim = (turnClaimJson: string | null): boolean => {

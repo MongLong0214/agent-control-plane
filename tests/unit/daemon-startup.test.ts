@@ -11,25 +11,10 @@ afterAll(cleanupTempDirs);
 
 const repositoryRoot = fileURLToPath(new URL("../..", import.meta.url)).replace(/\/$/u, "");
 const mainRunner = join(repositoryRoot, "tests/helpers/run-agentcpd-main.ts");
-const OWNER_ID = "424242";
-const TELEGRAM_VARIABLES = [
-  "ACP_TELEGRAM_BOT_TOKEN",
-  "ACP_TELEGRAM_OWNER_ID",
-  "ACP_TELEGRAM_ALLOWED_OWNER_IDS",
-  "ACP_TELEGRAM_CHAT_ID",
-  "ACP_TELEGRAM_ALLOWED_CHAT_IDS",
-  "ACP_TELEGRAM_WEBHOOK_SECRET",
-  "ACP_TELEGRAM_POLL_TIMEOUT_SECONDS",
-  "ACP_TELEGRAM_RETRY_DELAY_MS",
-  "ACP_TELEGRAM_DEFAULT_PROJECT_ID",
-  "ACP_TELEGRAM_API_BASE_URL",
-  "ACP_TELEGRAM_TRANSPORT_RETENTION_MS",
-] as const;
 /**
- * Deleted from the child's environment unless a case asks for them, for the same reason the
- * Telegram list is: a developer with these exported would otherwise start the Buzz listeners in
- * every scenario here, and the one case that is about them would stop being the one that
- * decides whether they run.
+ * Deleted from the child's environment unless a case asks for them: a developer with these
+ * exported would otherwise start the Buzz listeners in every scenario here, and the one case that
+ * is about them would stop being the one that decides whether they run.
  */
 const BUZZ_VARIABLES = ["ACP_BUZZ_INGRESS_SECRET", "ACP_BUZZ_ALLOWED_ACTORS", "BUZZ_PRIVATE_KEY"] as const;
 const BUZZ_SECRET = "startup-test-buzz-secret";
@@ -38,7 +23,7 @@ const BUZZ_ACTOR = "npub-startup-owner";
  * The exact three-variable canonical self-claim activation group, separate from the pre-existing
  * shared `ACP_BUZZ_CHANNEL` transport setting this group also reads once fully configured.
  * Deleted from the child's environment unless a case asks for them, for the same reason
- * `TELEGRAM_VARIABLES` is: an inherited value from the parent process's own environment would
+ * `BUZZ_VARIABLES` is: an inherited value from the parent process's own environment would
  * otherwise silently activate or partially activate the feature in every scenario here, and a
  * green "disabled" row would then be measuring the environment it happened to run in, not the
  * code.
@@ -100,8 +85,6 @@ interface MainResult {
 }
 
 const runMain = async (input: {
-  telegram?: NodeJS.ProcessEnv;
-  ownerIdentity?: boolean;
   seedState?: boolean;
   /** Configures the Buzz relay credential, which is what opens both Buzz ingress sockets. */
   buzz?: boolean;
@@ -134,7 +117,6 @@ const runMain = async (input: {
   // inputs on purpose — `buzz: true, buzzOwnerIdentity: false` is the deployment where every
   // ACTIVE relay actor could speak as the owner, and it is a case below rather than a default.
   const declaredIdentities = [
-    ...(input.ownerIdentity ? [`telegram:${OWNER_ID}`] : []),
     ...(input.buzzOwnerIdentity ? [`buzz:${BUZZ_ACTOR}`] : []),
   ];
   if (declaredIdentities.length > 0) {
@@ -158,12 +140,8 @@ const runMain = async (input: {
     ...(input.reportSockets ? { ACP_STARTUP_TEST_REPORT_SOCKETS: "1" } : {}),
     ...(input.seedState ? { ACP_STARTUP_TEST_SEED: "1" } : {}),
     ...(input.expectBuzzMessage ? { ACP_STARTUP_TEST_EXPECT_BUZZ_MESSAGE: "1" } : {}),
-    ...(input.telegram ?? {}),
     ...(input.canonical ?? {}),
   };
-  for (const name of TELEGRAM_VARIABLES) {
-    if (!(name in (input.telegram ?? {}))) delete environment[name];
-  }
   for (const name of BUZZ_VARIABLES) delete environment[name];
   for (const name of CANONICAL_ENVIRONMENT_VARIABLES) {
     if (!(name in (input.canonical ?? {}))) delete environment[name];
@@ -420,9 +398,6 @@ describe("#568: a parked daemon still answers a supervisor's stop", () => {
       ACP_STARTUP_TEST_SEED: "1",
       ACP_STARTUP_TEST_PARK: "1",
     };
-    // An inherited partial Telegram config takes the exit-1 path, and this test would then
-    // time out waiting for a door that is never bound — for a reason unrelated to what it asks.
-    for (const name of TELEGRAM_VARIABLES) delete environment[name];
 
     const child = spawn(process.execPath, ["--import", "tsx", mainRunner], {
       cwd: repositoryRoot,

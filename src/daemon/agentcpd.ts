@@ -74,14 +74,6 @@ import { recordMigrationRefusal } from "../db/migration-approval.ts";
 import { BuzzActorIngress, IngressGuard, type IngressPolicy } from "../ingress/ingress-guard.ts";
 import type { BuzzMessageIngress} from "../ingress/buzz-message.ts";
 import { deliverBuzzMessage, type BuzzMessageIngressInput, type BuzzMessageTurnPort } from "../ingress/buzz-message.ts";
-import {
-  TELEGRAM_EXTERNAL_MAX_REQUEST_BYTES,
-  TELEGRAM_EXTERNAL_SOCKET_NAME,
-  TelegramExternalUpdateLane,
-  configuredTelegramExternalConsumerConfig,
-  type TelegramExternalAnswer,
-  type TelegramExternalConsumerConfig,
-} from "../ingress/telegram-external.ts";
 import { Role, SessionLifecycle, roleKeyFor, type RoleBinding } from "../domain/types.ts";
 import type { SessionLaunchCredential, SessionLaunchPin } from "../cto/cto-lifecycle.ts";
 import type { SessionRegistry } from "../session/session-registry.ts";
@@ -664,13 +656,6 @@ export const admitMachLaunchGrandchild = (
 /** A daemon-owned local hop from the authenticated Buzz relay to SessionRegistry. */
 export interface LocalBuzzActorIngress {
   socketPath: string;
-  close(): Promise<void>;
-}
-
-/** Hermes' local hop into the Telegram external-consumer lane (U4). */
-export interface LocalTelegramExternalIngress {
-  socketPath: string;
-  lane: TelegramExternalUpdateLane;
   close(): Promise<void>;
 }
 
@@ -1328,50 +1313,6 @@ export const startBuzzActorIngressListener = async (
 };
 
 /**
- * Hermes' door into the Telegram external-consumer lane (U4): `telegram-update.ingress.sock` in the
- * daemon's owner-only state directory, created and permissioned like the Buzz ingress sockets.
- *
- * The socket is authenticated by the shared secret inside each envelope, which
- * `TelegramIngress.admit` compares; the file mode keeps every other uid off it. One envelope per
- * connection, bounded in size and time, one answer, then the connection is closed.
- */
-export const startTelegramExternalIngress = async (
-  cp: ControlPlane,
-  stateDir: string,
-  config: TelegramExternalConsumerConfig,
-  options: { reconcileBudgetMs?: number } = {},
-): Promise<LocalTelegramExternalIngress> => {
-  const lane = new TelegramExternalUpdateLane(cp, config, options);
-  const socketPath = join(stateDir, TELEGRAM_EXTERNAL_SOCKET_NAME);
-  removeStaleSocket(socketPath);
-  const server = createServer((socket) => {
-    ignorePeerSocketErrors(socket);
-    trackConnection(server, socket);
-    serveTelegramExternalUpdate(socket, lane);
-  });
-
-  try {
-    await listenSocket(server, socketPath);
-  } catch (err) {
-    if (existsSync(socketPath)) unlinkSync(socketPath);
-    throw err;
-  }
-
-  return {
-    socketPath,
-    lane,
-    close: async () => {
-      await closeSocketServer(server);
-      try {
-        if (existsSync(socketPath)) unlinkSync(socketPath);
-      } catch {
-        /* closing the server already releases its socket; this is only cleanup */
-      }
-    },
-  };
-};
-
-/**
  * §6.1 DIRECT for the Buzz surface: an owner's message becomes one turn for the session that
  * currently holds the CEO binding, and the CEO's answer goes back to the relay that sent it.
  *
@@ -1861,11 +1802,11 @@ export const createCeoNotificationSender = (resolveTarget: DaemonNoticeTargetRes
  * actually needs, and nothing else: the pinned Hermes CEO target (the `ACP_HERMES_*` adoption
  * configuration, whose Gateway API key authenticates the channel) and the ACP-Hermes lane secret,
  * from which every `acp-daemon-notice/v1` body's HMAC key is derived — the Hermes side verifies that
- * signature with its own copy of the secret, so no notice can be authenticated without it. Whether the
- * Telegram external consumer is enabled is not asked: the lane secret is the ACP-Hermes secret, read
- * directly. Attaching drains what is queued, and every CEO adoption (`adoptHolderMessages`) and active
- * CEO binding switch drains again. Not started, it says exactly why; the outbox then records each
- * notification withheld for want of a route (`CEO_NOTIFICATION_ROUTE_UNAVAILABLE`).
+ * signature with its own copy of the secret, so no notice can be authenticated without it. The variable
+ * keeps the name of the retired Telegram lane it was first issued for. Attaching drains what is queued,
+ * and every CEO adoption (`adoptHolderMessages`) and active CEO binding switch drains again. Not
+ * started, it says exactly why; the outbox then records each notification withheld for want of a
+ * route (`CEO_NOTIFICATION_ROUTE_UNAVAILABLE`).
  */
 export const startConfiguredCeoNotificationRoute = (
   cp: ControlPlane,
@@ -2954,55 +2895,6 @@ const launchExternalSessionId = (value: unknown): string | null => {
     : null;
 };
 
-/**
- * One Telegram update envelope per connection, answered once.
- *
- * The answer to a new turn is written by the lane from inside the coordinator's dispatch, after the
- * turn and its dispatch row are committed; `respond` is idempotent so a late error after that write
- * cannot add a second line. A peer that sends nothing complete within the handshake budget, more
- * than the request bound, more than one line or something that is not JSON is refused without
- * reaching the lane.
- */
-const serveTelegramExternalUpdate = (socket: Socket, lane: TelegramExternalUpdateLane): void => {
-  let answered = false;
-  let frame: { dispose(): void } | null = null;
-  const respond = (answer: TelegramExternalAnswer): void => {
-    if (answered) return;
-    answered = true;
-    clearTimeout(deadline);
-    frame?.dispose();
-    if (!socket.destroyed) socket.end(`${JSON.stringify(answer)}\n`);
-  };
-  const refuse = (decision: Decision<unknown>): void => {
-    if (!decision.allowed) respond({ allowed: false, reasonCode: decision.reasonCode, message: decision.message });
-  };
-  const deadline = setTimeout(() => {
-    refuse(deny(ReasonCode.INVALID_ARGUMENT, "Telegram update ingress received no complete envelope"));
-  }, DEFAULT_MCP_HANDSHAKE_TIMEOUT_MS);
-  deadline.unref();
-  socket.on("error", () => {
-    answered = true;
-    clearTimeout(deadline);
-    frame?.dispose();
-  });
-  frame = readOneJsonLineRequest(
-    socket,
-    {
-      tooLarge: "Telegram update envelope exceeds the request bound",
-      multipleRequests: "Telegram update ingress accepts one envelope per connection",
-      notJson: "Telegram update envelope is not JSON",
-    },
-    (value) => {
-      clearTimeout(deadline);
-      void lane.handle(value, respond).catch((error: unknown) => {
-        refuse(deny(ReasonCode.INTERNAL_ERROR, error instanceof Error ? error.message : String(error)));
-      });
-    },
-    refuse,
-    TELEGRAM_EXTERNAL_MAX_REQUEST_BYTES,
-  );
-};
-
 const serveBuzzActorBinding = (socket: Socket, ingress: BuzzActorIngress): void => {
   let buffer = Buffer.alloc(0);
   let settled = false;
@@ -3769,8 +3661,7 @@ export const configuredBuzzActorIngressPolicy = (): IngressPolicy | null => {
  * two answer different questions. The environment allowlist is the relay credential's: it says
  * which channel identities may present an envelope at all, and every ACTIVE Buzz channel
  * identity the deployment talks to is on it. Owner authority is declared once, on the host, for every
- * channel — Telegram already refuses to start on an owner id missing from that file — and the
- * message path takes its owners from the same place.
+ * channel, and the message path takes its owners from the same place.
  *
  * An empty result is not a permissive default: `main` leaves the message socket closed and says
  * so, which is the fail-closed half of the same separation.
@@ -3942,7 +3833,6 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
   const hermesAdoptionConfiguration = Object.fromEntries(
     [...HERMES_ADOPTION_VARS, HERMES_GATEWAY_ENDPOINT_VAR].map((key) => [key, process.env[key]]),
   ) as Record<(typeof HERMES_ADOPTION_VARS)[number] | typeof HERMES_GATEWAY_ENDPOINT_VAR, string | undefined>;
-  const telegramExternalConfig = configuredTelegramExternalConsumerConfig(config.ownerIdentities ?? []);
   // migrate-before-start — the lock first, then everything the doctor can already judge from files,
   // credentials and the registered checkouts, all before the control plane opens the database. Opening it
   // creates a missing file, switches a rollback-journal file to WAL, applies an approved migration and
@@ -4209,7 +4099,6 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
   let adoptedCeoTools: CanonicalSelfClaimListener | null = null;
   let hermesAutoAdoptionTimer: NodeJS.Timeout | null = null;
   let hermesBootstrap: HermesBootstrapAuthority | null = null;
-  let telegramExternal: LocalTelegramExternalIngress | null = null;
   // The in-flight `daemon.start()`, seen from every exit after the database is open. A stop (a signal after
   // the handlers exist, one recorded before they did, a start that failed, or one that threw) must not take
   // the process out from under a start that is still writing, and must not leave the live handle open. Every
@@ -4233,7 +4122,6 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
           if (hermesAutoAdoptionTimer) clearInterval(hermesAutoAdoptionTimer);
           ownerReplies?.close();
           peerMessageNotices?.close();
-          await telegramExternal?.close();
           buzzMentionSubscriber?.close();
           await buzzMessageIngress?.close();
           await buzzActorIngress?.close();
@@ -4643,12 +4531,13 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
     process.stdout.write("owner-reply consumer started\n");
     // #1068 finding 04 (acp-daemon-notice/v1): the CEO is told of each refused peer message by the
     // daemon itself, through its existing canonical conversation, whether or not a CTO holds the role.
-    // The HMAC key is derived from the U4 lane secret; without the lane or the Gateway pin, the
-    // notices stay owed to the role's next holder as before.
+    // The HMAC key is derived from the ACP-Hermes secret (`ACP_TELEGRAM_EXTERNAL_SECRET`, named for the
+    // retired Telegram lane); without it or the Gateway pin, the notices stay owed to the role's next
+    // holder as before.
     const notices = startConfiguredPeerMessageNoticeDelivery(cp, {
       environment: process.env,
       hermesConfiguration: hermesAdoptionConfiguration,
-      laneSecret: telegramExternalConfig?.sharedSecret ?? null,
+      laneSecret: process.env["ACP_TELEGRAM_EXTERNAL_SECRET"]?.trim() || null,
       ports: { authorityHeld: () => daemon.lock.held() },
     });
     const ceoRoute = startEnabledCeoNotificationRoute(cp, {
@@ -4670,16 +4559,6 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
     }, (error: unknown) => {
       process.stderr.write(`daemon notice probe failed: ${error instanceof Error ? error.message : String(error)}\n`);
     });
-    if (telegramExternalConfig) {
-      // U4: Hermes polls Telegram; ACP only admits, claims and dispatches what Hermes hands it.
-      telegramExternal = await startTelegramExternalIngress(cp, stateDir, telegramExternalConfig);
-      process.stdout.write("Telegram external consumer lane started for hermes\n");
-    } else if (process.env["ACP_TELEGRAM_EXTERNAL_CONSUMER"]?.trim()) {
-      process.stdout.write(
-        "Telegram external consumer lane not started: ACP_TELEGRAM_EXTERNAL_SECRET is not configured\n",
-      );
-    }
-    daemon.setTelegramIngressStatus({ configured: false, running: false, disabledReason: null });
     // The last statement of startup, after every step that can still refuse it (PR1060-FU-01): the
     // subscriber is decided, its rooms are checked, and only now may a claim or correction open a room.
     settleCanonicalRooms();

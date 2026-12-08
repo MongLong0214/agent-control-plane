@@ -66,45 +66,11 @@ check.
 
 ---
 
-## 2. Telegram bot token — #392
+## 2. Telegram bot token — retired
 
-### Why
-
-The production ingress server exists as of `8461d82` — long-poll owner channel, allowlist,
-replay defence, prompt-bound receipts. What #392 requires and does not have is a real Telegram
-message creating a run and leaving Buzz dispatch evidence. Every path that touches
-`getUpdates`/`sendMessage` currently injects a test transport.
-
-### Command
-
-    security add-generic-password -U -s acp -a ACP_TELEGRAM_BOT_TOKEN -w '<token from @BotFather>'
-    security add-generic-password -U -s acp -a ACP_TELEGRAM_OWNER_ID   -w '<numeric telegram user id>'
-    security add-generic-password -U -s acp -a ACP_TELEGRAM_CHAT_ID    -w '<numeric chat id, may be negative>'
-    security add-generic-password -U -s acp -a ACP_TELEGRAM_WEBHOOK_SECRET -w "$(openssl rand -hex 32)"
-
-`-s acp` must match the `--keychain-service` the launcher was installed with.
-
-### What it creates
-
-Four Keychain items the launcher reads at start — the `required_keychain_value` /
-`optional_keychain_value` block in `deploy/install-launchd.sh`. Telegram stays disabled when none
-are present and **refuses a partial set**, so all four are needed together.
-
-### Which identity
-
-The owner's own Telegram account. `ACP_TELEGRAM_OWNER_ID` must also appear in
-`~/.agent-control-plane/owner-identities` as a `telegram:` line, or the gate cannot be cleared —
-`readOwnerIdentities` is the authority, not the token.
-
-### Where it applies
-
-The Keychain, under the launcher's service name. Restart the daemon afterwards.
-
-### Verification — exits 0 when done
-
-    security find-generic-password -s acp -a ACP_TELEGRAM_BOT_TOKEN -w >/dev/null \
-      && grep -q '^telegram:' "$HOME/.agent-control-plane/owner-identities" \
-      && echo "telegram ingress configured"
+ACP has no Telegram ingress (#1444); the owner's door into ACP is the Buzz room. There is nothing to
+store. `ACP_TELEGRAM_EXTERNAL_SECRET` is still read, only as the ACP-Hermes secret the CEO notices are
+signed with.
 
 ---
 
@@ -1192,7 +1158,7 @@ The start reads these, and `env -i` drops every one it is not given:
 Everything else the daemon reads is optional or defaults to the duplicate's own state directory, and
 is left unset on purpose: `ACP_GITHUB_APP_ENV_FILE` and `ACP_GITHUB_APP_PRIVATE_KEY_PATH` default to
 `credentials/github-app.env` in the state directory (an inherited override would send the gate to
-the live credential); the Buzz, Telegram and Hermes variables leave those routes unconfigured,
+the live credential); the Buzz and Hermes variables leave those routes unconfigured,
 which the start reports and continues; `ACP_CLAUDE_BINARY` and `ACP_CODEX_BINARY` unset gives at
 most a provider finding that does not block the start; `LANG`, `LC_ALL`, `SHELL`, `DEVELOPER_DIR`,
 `GNUPGHOME`, `SSH_AUTH_SOCK` and the proxy variables are read only for optional behaviour or carry a

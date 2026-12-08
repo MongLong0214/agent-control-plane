@@ -722,8 +722,8 @@ export class ConversationTurnCoordinator {
    * Claims the right to run one turn for an actor, consuming one or more inbound messages.
    *
    * Refuses rather than queues: ordering belongs where the message is durable. This is the only
-   * writer of `canonical_turns` rows; the Hermes Telegram lane (`telegram-external.ts`) and the Buzz
-   * mention path (`agentcpd.ts`) call it. A conversation with a turn whose outcome is unknown
+   * writer of `canonical_turns` rows; the Buzz mention path (`agentcpd.ts`) calls it, as the retired
+   * Hermes Telegram lane did (#1444). A conversation with a turn whose outcome is unknown
    * (`IN_DOUBT`) refuses a new claim (`CONVERSATION_TURN_IN_DOUBT`), and a later message is never
    * coalesced into a turn already claimed: `prompt_digest` is fixed at claim time and the receipt
    * match compares against it.
@@ -1278,8 +1278,8 @@ export class ConversationTurnCoordinator {
    * second review found that difference used to be invisible, which made a port that fails on
    * every call indistinguishable from one with nothing to report.
    *
-   * The turns it sweeps are the ones `claim()` wrote for the Hermes lane (`telegram-external.ts`)
-   * and the Buzz mention path (`agentcpd.ts`). A
+   * The turns it sweeps are the ones `claim()` wrote for the Buzz mention path (`agentcpd.ts`) and
+   * the retired Hermes Telegram lane (#1444). A
    * matched `COMPLETED` receipt settles the turn and writes its owner-reply item
    * (`owner-reply-outbox.ts`), addressed to the turn's own ingress conversation, in one
    * transaction; a turn whose reply cannot be addressed stays `IN_DOUBT`. The item carries the

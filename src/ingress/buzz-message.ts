@@ -575,8 +575,8 @@ export interface AdmittedBuzzMessage {
  * Nothing on that path takes an owner's *message* anywhere, which is what #627 measured — the
  * socket was open and served bindings only.
  *
- * Shaped after `TelegramIngress` deliberately: the channel string is fixed here, beside the
- * nonce, so no caller can pass the two inconsistently.
+ * The channel string is fixed here, beside the nonce, so no caller can pass the two
+ * inconsistently.
  */
 export class BuzzMessageIngress {
   readonly #ownerActors: ReadonlySet<string>;
@@ -922,7 +922,7 @@ export class BuzzMessageIngress {
   }
 
   /**
-   * What this message's turn is, fixed before anyone is asked. See `TelegramIngress`.
+   * What this message's turn is, fixed before anyone is asked.
    *
    * `turnRequestId` is a parameter rather than a fresh UUID minted here, and that is the whole of
    * §2's "the outbox messageId *is* the turn request identity". A role-addressed message's turn is
