@@ -1,6 +1,7 @@
 import { getEventHash, verifyEvent } from "nostr-tools/pure";
 
 import { ReasonCode } from "../core/reason-codes.ts";
+import { answeredEventOf } from "../buzz/buzz-channel.ts";
 import { incidentOfNotice, resolutionOf } from "../ceo/ceo-incident-notices.ts";
 import { OUTBOX_LIFECYCLE, transition } from "../domain/lifecycles.ts";
 import type { AuditLog } from "../db/audit.ts";
@@ -11,10 +12,10 @@ import type { Db } from "../db/database.ts";
  * CEO ruled on 2026-12-08:
  *
  * - QUEUED_OWNER_MAIL: a `PEER_MESSAGE` still PENDING that was queued before 2026-12-01. Approved for expiry as a set.
- * - SENT_OWNER_MAIL: a `PEER_MESSAGE` SENT to the repo-factory CTO at binding generation 27 or earlier, or carried in
- *   flight by a past canonical CTO rotation. Expired only with proof it was received: a Buzz event signed by the CTO
- *   the row was addressed to, in the message's room and thread, at or after it (`answered`), or a later event the
- *   operator names as superseding it (`superseded`). Every other row stays as it is.
+ * - SENT_OWNER_MAIL: an owner or peer message SENT to its CTO and never settled. Expired only with proof it was received,
+ *   row by row (CEO 2026-12-08: SENT alone is not proof): a Buzz event signed by the CTO the row was addressed to, in the
+ *   message's room, replying to that exact event (`answeredEventOf`, the rule the live receipt path settles by), or a
+ *   later event the operator names as superseding it (`superseded`). Every other row stays as it is.
  * - CEO_NOTICE: a `CEO_NOTIFICATION` still PENDING that was written before 2026-12-02. Expired only when its incident is
  *   resolved (`resolutionOf`) or a later notice with the same content was delivered over the Buzz route; the rest stay.
  *
@@ -24,8 +25,6 @@ import type { Db } from "../db/database.ts";
 
 export const QUEUED_OWNER_MAIL_BEFORE = "2026-12-01T00:00:00.000Z";
 export const CEO_NOTICE_BEFORE = "2026-12-02T00:00:00.000Z";
-export const OLD_CTO_ROLE_KEY = "PRIMARY_CTO:prj_ce75bb8671a64a348507d85a";
-export const OLD_CTO_GENERATION_MAX = 27;
 export const STALE_ROWS_EXPIRED = "OUTBOX_STALE_ROWS_EXPIRED";
 
 export type StaleBatch = "QUEUED_OWNER_MAIL" | "SENT_OWNER_MAIL" | "CEO_NOTICE";
@@ -109,10 +108,6 @@ const roomOf = (event: Pick<BuzzEvent, "tags">): string | null => {
   return rooms.length === 1 ? rooms[0] ?? null : null;
 };
 
-/** NIP-10: the thread an event is in is its `root` marker, or the event itself when it starts one. */
-const threadOf = (event: Pick<BuzzEvent, "id" | "tags">): string =>
-  event.tags.find((tag) => tag[0] === "e" && tag[3] === "root")?.[1] ?? event.id;
-
 const verified = (event: BuzzEvent): boolean => {
   try {
     const fields = { pubkey: event.pubkey, created_at: event.created_at, kind: event.kind, tags: event.tags.map((tag) => [...tag]), content: event.content };
@@ -130,17 +125,10 @@ const ownerMailRows = (db: Reads): { queued: OutboxRead[]; sent: OutboxRead[] } 
       ORDER BY created_at, message_id`,
     [QUEUED_OWNER_MAIL_BEFORE],
   );
-  const rotations = db.get<{ n: number }>(
-    `SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name = 'canonical_cto_rotations'`,
-  )?.n === 1;
   const sent = db.all<OutboxRead>(
-    `SELECT ${COLUMNS} FROM outbox o
-      WHERE o.kind = 'PEER_MESSAGE' AND o.status = 'SENT'
-        AND ((o.role_key = ? AND o.binding_generation <= ?)${rotations ? `
-          OR EXISTS (SELECT 1 FROM canonical_cto_rotations r, json_each(r.carried_json, '$.inFlightMessageIds') j
-                      WHERE r.carried_json IS NOT NULL AND j.value = o.message_id)` : ""})
-      ORDER BY o.created_at, o.message_id`,
-    [OLD_CTO_ROLE_KEY, OLD_CTO_GENERATION_MAX],
+    `SELECT ${COLUMNS} FROM outbox
+      WHERE kind IN ('OWNER_MESSAGE','PEER_MESSAGE') AND status = 'SENT'
+      ORDER BY created_at, message_id`,
   );
   return { queued, sent };
 };
@@ -154,7 +142,6 @@ const classifySent = (db: Reads, read: OutboxRead, evidence: StaleEvidence, even
     return row(read, "SENT_OWNER_MAIL", "KEEP", "SOURCE_EVENT_NOT_RETAINED");
   }
   const room = roomOf(source);
-  const thread = threadOf(source);
   const named = evidence.superseded.get(read.message_id);
   if (named !== undefined) {
     const by = events.find((event) => event.id === named);
@@ -167,10 +154,8 @@ const classifySent = (db: Reads, read: OutboxRead, evidence: StaleEvidence, even
   if (cto === null || !EVENT_ID.test(cto)) return row(read, "SENT_OWNER_MAIL", "KEEP", "NO_BOUND_CTO_IDENTITY");
   const answers = events.filter((event) => event.pubkey === cto && event.kind === 9 && roomOf(event) === room &&
     event.created_at >= source.created_at && event.id !== sourceId);
-  const direct = answers.find((event) => event.tags.some((tag) => tag[0] === "e" && tag[1] === sourceId));
+  const direct = answers.find((event) => answeredEventOf(event) === sourceId);
   if (direct) return row(read, "SENT_OWNER_MAIL", "EXPIRE", "ANSWERED_BY_REPLY", { sourceEventId: sourceId, answeredBy: direct.id });
-  const inThread = answers.find((event) => threadOf(event) === thread);
-  if (inThread) return row(read, "SENT_OWNER_MAIL", "EXPIRE", "ANSWERED_IN_THREAD", { sourceEventId: sourceId, answeredBy: inThread.id });
   return row(read, "SENT_OWNER_MAIL", "KEEP", "NO_PROOF_OF_RECEIPT", { sourceEventId: sourceId });
 };
 
@@ -223,14 +208,17 @@ export const classifyStaleRows = (db: Reads, evidence: StaleEvidence): StaleRow[
   ];
 };
 
-/** How many candidate rows remain, whatever their verdict: what a daemon start reports and leaves alone. */
+/**
+ * How many leftover rows remain, whatever their verdict: what a daemon start reports and leaves alone. A SENT message
+ * awaiting its CTO's reply is the ordinary state of a delivered one, so it is not counted.
+ */
 export const staleRowCount = (db: Reads): number => {
-  const { queued, sent } = ownerMailRows(db);
+  const { queued } = ownerMailRows(db);
   const notices = db.get<{ n: number }>(
     `SELECT COUNT(*) AS n FROM outbox WHERE kind = 'CEO_NOTIFICATION' AND status = 'PENDING' AND created_at < ?`,
     [CEO_NOTICE_BEFORE],
   )?.n ?? 0;
-  return queued.length + sent.length + notices;
+  return queued.length + notices;
 };
 
 /**

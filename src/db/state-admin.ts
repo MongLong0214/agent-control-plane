@@ -83,8 +83,8 @@ internal backup, the approval retired), holds agentcpd.lock for the whole comman
 lock, a missing approval, a database at no migratable version, and a missing database. It has no
 default --database. It starts nothing and writes nothing but the migration's own rows.
 
-expire-stale classifies, row by row, the outbox rows the removed CEO notice route and the old canonical CTO
-conversation left behind (src/outbox/expire-stale.ts) and prints each id with its verdict and reason. It reads a
+expire-stale classifies, row by row, the outbox rows the removed CEO notice route left behind and the owner and
+peer messages SENT to a CTO and never settled (src/outbox/expire-stale.ts) and prints each id with its verdict and reason. It reads a
 private copy and changes nothing unless --apply is given; --apply refuses a live agentcpd, moves the EXPIRE rows
 to EXPIRED and writes one audit record per batch. --buzz-events is the relay events of the rooms those messages
 came from (the output of \`buzz messages get\`, as an array or one per line); an event counts only when its id

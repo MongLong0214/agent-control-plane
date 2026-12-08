@@ -951,7 +951,7 @@ const checked = (precondition: string, satisfied: boolean, evidence: unknown): R
 
 /**
  * #1442 — why `retry_outbox` cannot deliver an outbox row, or null when it can: a holder-claimed kind is
- * delivered by its holder's claim, never by the delivery pass; an expired row is never resent; and a row
+ * delivered by its holder's Buzz channel, never by the delivery pass; an expired row is never resent; and a row
  * with no failed attempt is the delivery pass's to send.
  */
 export const retryOutboxRefusal = (
@@ -961,7 +961,7 @@ export const retryOutboxRefusal = (
   if ((HOLDER_CLAIMED_KINDS as ReadonlySet<string>).has(row.kind)) {
     return {
       refusal: "HOLDER_CLAIMED",
-      reason: `a ${row.kind} is delivered by its holder's claim (role_owner_message_claim), and a retry cannot deliver it`,
+      reason: `a ${row.kind} is delivered by its holder's Buzz channel, and a retry cannot deliver it`,
     };
   }
   if (row.status === "EXPIRED" || (row.status === "PENDING" && row.expires_at <= now)) {

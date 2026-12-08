@@ -11,13 +11,11 @@ import { BUZZ_CHANNEL_RECEIPT_SUFFIX, channelDir, readChannelReceipts, replyRece
 /**
  * The daemon's half of a CTO's Buzz channel: what the durable queue does with a channel's receipts.
  *
- * The queue stays the record. A CTO session that has the channel never calls `role_owner_message_claim`
- * in the ordinary path; the message moves instead when the channel says what happened to it:
+ * The queue stays the record, and the channel is the only way an owner or peer message reaches its CTO;
+ * the message moves when the channel says what happened to it:
  *
- *   - `emitted`: the channel wrote the message into the session. The row leaves `PENDING` through the
- *     same claim every holder-claimed message leaves it by, restricted to that one message, so every
- *     gate a claim applies (the peer proof, the mention gate, the source digest) still applies and a
- *     message those gates refuse is not delivered however the session came to see it.
+ *   - `emitted`: the channel wrote the message into the session. The row moves `PENDING -> SENT` for the
+ *     exact holder it is addressed to (`Outbox.deliverForHolder`).
  *   - `replied`: the CTO's reply was posted, by the reply tool or seen on the relay whatever sent it.
  *     It completes exactly one message: the one whose event the reply answers by its NIP-10 `reply`
  *     marker, when the reply is a signed kind-9 by the identity this session is bound to as its Buzz
@@ -48,7 +46,7 @@ export interface ChannelQueueDeps {
   messages(roleKey: string): readonly ChannelQueueMessage[];
   /** The Buzz identity this holder's session is bound to, or `null`. */
   boundActor(holder: HolderIdentity): string | null;
-  /** Claims exactly this message for its holder, through every gate the holder's own claim passes. */
+  /** Marks exactly this message delivered to its holder (`PENDING -> SENT`). */
   deliver(message: ChannelQueueMessage): Decision<unknown>;
   complete(message: ChannelQueueMessage): Decision<void>;
 }
@@ -182,7 +180,7 @@ const settleOne = (
       return false;
     }
     result.delivered.push(current.messageId);
-    // The claim moved the row to SENT, with no failure class: read the same way it will be next time.
+    // The row is SENT now, with no failure class: read the same way it will be next time.
     current = { ...current, delivery: outboxDeliveryReadback({ status: "SENT", failureClass: null }) };
     queue.set(current.eventId, current);
   }

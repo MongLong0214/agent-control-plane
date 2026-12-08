@@ -2,7 +2,6 @@ import { afterAll, describe, expect, it } from "vitest";
 import { finalizeEvent, generateSecretKey, getPublicKey } from "nostr-tools/pure";
 
 import {
-  OLD_CTO_ROLE_KEY,
   STALE_ROWS_EXPIRED,
   classifyStaleRows,
   expireStaleRows,
@@ -39,7 +38,7 @@ const setup = () => {
       `INSERT INTO outbox (message_id, idempotency_key, role_key, binding_generation, target_session_id, run_id, kind,
          payload_json, payload_digest, request_fingerprint, expires_at, created_at, status)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'sha256:x', 'fp', '2099-01-01T00:00:00.000Z', ?, ?)`,
-      [messageId, `key-${n}`, row.roleKey ?? OLD_CTO_ROLE_KEY, row.generation ?? 27, seeded.sessionId, row.runId ?? null,
+      [messageId, `key-${n}`, row.roleKey ?? "PRIMARY_CTO:prj_ce75bb8671a64a348507d85a", row.generation ?? 28, seeded.sessionId, row.runId ?? null,
         row.kind, JSON.stringify(row.payload), row.createdAt, row.status],
     );
     return messageId;
@@ -65,7 +64,7 @@ describe("agentcpd-state expire-stale", () => {
     expect(byId(rows, recent)).toBeUndefined();
   });
 
-  it("expires handed-over mail only with proof the CTO received it", () => {
+  it("expires handed-over mail, in any project, only with a CTO reply to that exact event or a named superseding event", () => {
     const { core, ownerMail } = setup();
     const root = event(ceoKey, 1_795_000_000, []);
     const replied = event(ceoKey, 1_795_000_100, [["e", root.id, "", "root"]]);
@@ -79,7 +78,7 @@ describe("agentcpd-state expire-stale", () => {
       unanswered: ownerMail("SENT", "2026-11-22T01:00:57.947Z", unanswered),
       forged: ownerMail("SENT", "2026-11-22T02:00:00.000Z", forgedFor),
       superseded: ownerMail("SENT", "2026-11-22T03:00:00.000Z", supersededSource),
-      // Another project's handed-over mail is not this expiry's.
+      // Another project's handed-over mail is classified by the same rule.
       elsewhere: ownerMail("SENT", "2026-11-22T04:00:00.000Z", event(ceoKey, 1_795_000_600, []), "PRIMARY_CTO:other"),
     };
     const reply = event(ctoKey, 1_795_000_150, [["e", root.id, "", "root"], ["e", replied.id, "", "reply"]]);
@@ -93,11 +92,12 @@ describe("agentcpd-state expire-stale", () => {
       superseded: new Map([[ids.superseded, decision.id]]),
     });
     expect(byId(rows, ids.replied)).toMatchObject({ verdict: "EXPIRE", reason: "ANSWERED_BY_REPLY", proof: { answeredBy: reply.id } });
-    expect(byId(rows, ids.inThread)).toMatchObject({ verdict: "EXPIRE", reason: "ANSWERED_IN_THREAD", proof: { answeredBy: threadAnswer.id } });
+    // A reply in the same thread to another event is not proof this one was received (CEO 2026-12-08).
+    expect(byId(rows, ids.inThread)).toMatchObject({ verdict: "KEEP", reason: "NO_PROOF_OF_RECEIPT" });
     expect(byId(rows, ids.unanswered)).toMatchObject({ verdict: "KEEP", reason: "NO_PROOF_OF_RECEIPT" });
     expect(byId(rows, ids.forged)).toMatchObject({ verdict: "KEEP", reason: "NO_PROOF_OF_RECEIPT" });
     expect(byId(rows, ids.superseded)).toMatchObject({ verdict: "EXPIRE", reason: "SUPERSEDED", proof: { supersededBy: decision.id } });
-    expect(byId(rows, ids.elsewhere)).toBeUndefined();
+    expect(byId(rows, ids.elsewhere)).toMatchObject({ verdict: "KEEP", reason: "NO_PROOF_OF_RECEIPT" });
   });
 
   it("expires a CEO notice whose incident is resolved or whose content was delivered later, and keeps the rest", () => {
@@ -132,7 +132,8 @@ describe("agentcpd-state expire-stale", () => {
     const notice = insert({ kind: "CEO_NOTIFICATION", status: "PENDING", createdAt: "2026-11-15T03:02:55.600Z",
       roleKey: "CEO", generation: 26, payload: { notification: "CRITICAL_SYSTEM_FAILURE", code: "X" } });
     const answer = event(ctoKey, 1_795_000_100, [["e", source.id, "", "reply"]]);
-    expect(staleRowCount(core.db)).toBe(4);
+    // A SENT message awaiting its reply is not a leftover a daemon start reports.
+    expect(staleRowCount(core.db)).toBe(2);
     const rows = classifyStaleRows(core.db, { events: [answer], superseded: new Map() });
     // A row that moved after it was classified is left alone.
     core.db.run(`UPDATE outbox SET status = 'ACKED' WHERE message_id = ?`, [queued]);

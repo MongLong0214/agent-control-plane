@@ -99,8 +99,7 @@ export const HOLDER_CLAIMED_KINDS: ReadonlySet<MessageKind> = new Set<MessageKin
  * successor, and to the runtime a surviving conversation moved to. A peer message may not: its
  * admission bound it to one CEO generation and one receiving CTO session, and carrying it would
  * hand the CEO's instruction to a session it was never admitted for. So a takeover or a runtime
- * move rejects it, and `Outbox.claimForHolder` withholds it unless the caller proves, before the
- * hand-over writes anything, that its proof is still current.
+ * move rejects it.
  *
  * A subset of `HOLDER_CLAIMED_KINDS`, and disjoint from `RETARGETABLE_KINDS` for the same reason.
  */

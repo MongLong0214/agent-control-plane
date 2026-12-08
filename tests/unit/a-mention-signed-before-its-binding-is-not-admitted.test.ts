@@ -12,12 +12,9 @@ import {
   type BuzzRelaySocketHandlers,
   type BuzzSubscriberScheduler,
 } from "../../src/buzz/buzz-mention-subscriber.ts";
-import type { Decision } from "../../src/core/errors.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
-import {
-  channelQueueDepsFor,
-  ownerMessageLedger,
-} from "../../src/ingress/owner-message-ledger.ts";
+import { channelQueueDepsFor } from "../../src/ingress/owner-message-ledger.ts";
+import { queuedBuzzBacklog } from "../../src/buzz/buzz-channel-daemon-reads.ts";
 import {
   startBuzzMessageIngressListener,
 } from "../../src/daemon/agentcpd.ts";
@@ -32,7 +29,6 @@ import {
   deliverBuzzMessage,
 } from "../../src/ingress/buzz-message.ts";
 import { ingressSignature } from "../../src/ingress/ingress-guard.ts";
-import type { OwnerMessageHandover } from "../../src/mcp/role-conversation.ts";
 import { MessageKind } from "../../src/outbox/envelope.ts";
 import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
 import { makeHarness, registerFixtureProject } from "../helpers/harness.ts";
@@ -339,9 +335,6 @@ const start = async (options: { ceoBoundBeforeCtoMs?: number } = {}) => {
   };
 };
 
-const claimedText = (taken: Decision<OwnerMessageHandover>): string | null =>
-  taken.allowed ? (taken.value.claimed?.text ?? null) : null;
-
 describe("a Buzz mention signed before its role's binding generation", () => {
   it("is refused on a newly bound identity's first subscription, writing nothing, while what follows the binding is admitted", async () => {
     const f = await start();
@@ -381,7 +374,7 @@ describe("a Buzz mention signed before its role's binding generation", () => {
     }
   });
 
-  it("does not hold back a message signed after the binding while nothing was attached: it is admitted on reconnect and is what the holder claims", async () => {
+  it("does not hold back a message signed after the binding while nothing was attached: it is admitted on reconnect and is what the holder's channel shows", async () => {
     const f = await start();
     try {
       // The subscriber's connection drops, and no CTO peer is attached either.
@@ -403,9 +396,9 @@ describe("a Buzz mention signed before its role's binding generation", () => {
       expect(rest).toEqual([]);
       expect(row?.status).toBe("PENDING");
 
-      // The holder attaches and takes its queue: the message sent while it was away, and only that.
-      const taken = ownerMessageLedger(f.h.cp).claim(f.holder());
-      expect(claimedText(taken)).toBe("자리 비운 동안 보낸 지시");
+      // The holder's channel reads its queue: the message sent while it was away, and only that.
+      const projectId = f.holder().roleKey.split(":")[1]!;
+      expect(queuedBuzzBacklog(f.h.cp.db, projectId).map((item) => item.event.content)).toEqual(["자리 비운 동안 보낸 지시"]);
     } finally {
       await f.close();
     }
@@ -498,10 +491,10 @@ describe("a mention admitted under an earlier binding generation, redelivered af
         expect(f.subscriber.counters().admitted).toBe(1);
 
         if (claim === "settled") {
-          const ledger = ownerMessageLedger(f.h.cp);
-          const taken = ledger.claim(f.holder());
-          if (!taken.allowed || !taken.value.claimed) throw new Error("fixture message was not claimed");
-          expect(ledger.complete(taken.value.claimed.messageId, f.holder()).allowed).toBe(true);
+          const id = f.h.cp.db.get<{ message_id: string }>(
+            "SELECT message_id FROM outbox WHERE kind IN ('OWNER_MESSAGE','PEER_MESSAGE')")!.message_id;
+          expect(f.h.cp.outbox.deliverForHolder(id, f.holder()).allowed).toBe(true);
+          expect(f.h.cp.outbox.completeForHolder(id, f.holder()).allowed).toBe(true);
         }
         const takenOverAt = f.takeOverCto(60_000);
         expect(event.created_at).toBeLessThan(takenOverAt);

@@ -212,9 +212,6 @@ export const createCtoMcpPort = (source: CtoMcpSource) => {
     // as they are handed over (a HANDOFF_PACKAGE excepted: handoff_ack settles it).
     takeInBandDispatch: (sessionId: string, sessionIncarnation: string) =>
       source.outbox.takeInBandFor(sessionId, sessionIncarnation),
-    // Read-only: the roles this session holds Buzz (owner and peer) mail for, which it claims rather than lists.
-    pendingHolderMessageRoles: (sessionId: string, sessionIncarnation: string) =>
-      source.outbox.pendingHolderMessageRolesFor(sessionId, sessionIncarnation),
     // The connection authenticates as its own current session.
     attestSession: (peer: AttestingPeer) => source.sessionAttestations.attest(peer),
     contractForRun: (runId: string) => {
@@ -614,7 +611,7 @@ const createCtoServerFromPort = (
     "role_dispatch_pending",
     {
       description:
-        "The pending control-plane messages (dispatch, revision, resume review, escalation reply, drain, cancel, bootstrap handoff) addressed in band to this exact session at its active generation. Returned messages are settled; act on each by its kind. A HANDOFF_PACKAGE is settled with handoff_ack, and a DRAIN_REQUEST to a draining session stays listed until its replacement. Buzz messages (owner and peer) are not listed here: when one is waiting, `buzzMessages` names the roleKeys, and each is read with role_owner_message_claim (roleKey) and acknowledged with role_owner_message_complete (roleKey, messageId), which also stops it being delivered again. " +
+        "The pending control-plane messages (dispatch, revision, resume review, escalation reply, drain, cancel, bootstrap handoff) addressed in band to this exact session at its active generation. Returned messages are settled; act on each by its kind. A HANDOFF_PACKAGE is settled with handoff_ack, and a DRAIN_REQUEST to a draining session stays listed until its replacement. Buzz messages (owner and peer) are not listed here: they arrive on the acp-buzz-channel. " +
         "A REVISION_REQUEST whose payload stage is review-unavailable is a notice, never a revision: its review did not judge the product, so change no PLAN, task or code for it, and take only its nextStep (RESUBMIT: one new result_submit once the attempt it names has answered, while unjudgedAttempts is below unjudgedAttemptLimit; ESCALATE: escalation_open for that run, no resubmit; DETERMINISTIC: the review was refused before any reviewer ran and will be refused again, so no unchanged resubmit: ask for smaller review evidence as the notice says, or escalation_open). " +
         "A REVISION_REQUEST whose reasonCode is REVIEW_EVIDENCE_INSUFFICIENT names no defect and spends no revision budget: supply every item in its missingEvidence, then one new result_submit. It is the run's one supplement round; if the next review still cannot judge, the run stops and is escalated to the CEO.",
       inputSchema: {},
@@ -632,20 +629,8 @@ const createCtoServerFromPort = (
           sessionId: peer.sessionId,
         }));
       }
-      const roleKeys = port.pendingHolderMessageRoles(peer.sessionId, peer.sessionIncarnation);
-      // Buzz owner and peer messages are claimed by their holder, not listed here, so a wake for one
-      // finds this list empty. Named only when there is mail, so the answer keeps its shape otherwise.
-      return ok({
-        messages: port.takeInBandDispatch(peer.sessionId, peer.sessionIncarnation),
-        ...(roleKeys.length === 0 ? {} : {
-          buzzMessages: {
-            roleKeys,
-            read: "role_owner_message_claim",
-            acknowledge: "role_owner_message_complete",
-            reject: "role_owner_message_reject",
-          },
-        }),
-      });
+      // Buzz owner and peer messages arrive on the session's Buzz channel, not here.
+      return ok({ messages: port.takeInBandDispatch(peer.sessionId, peer.sessionIncarnation) });
     }),
   );
   server.registerTool(

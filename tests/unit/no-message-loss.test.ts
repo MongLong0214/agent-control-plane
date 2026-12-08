@@ -7,9 +7,7 @@ import {
   createBuzzMessageIngress,
   buzzMentionInputFor,
 } from "../../src/buzz/buzz-daemon.ts";
-import {
-  ownerMessageLedger,
-} from "../../src/ingress/owner-message-ledger.ts";
+import { queuedBuzzBacklog } from "../../src/buzz/buzz-channel-daemon-reads.ts";
 import { buzzMessageSigningRequest, deliverBuzzMessage } from "../../src/ingress/buzz-message.ts";
 import { ingressSignature } from "../../src/ingress/ingress-guard.ts";
 import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
@@ -33,7 +31,7 @@ const holder = (h: ReturnType<typeof makeHarness>, roleKey: string) => {
     sessionIncarnation: binding.sessionIncarnation };
 };
 
-it("#4 stores one signed room broadcast and independently delivers, dedupes, claims and ACKs both intended recipients", async () => {
+it("#4 stores one signed room broadcast and independently delivers, dedupes and ACKs both intended recipients", async () => {
   const dir = tempDir("acp-fanout-");
   const owner = channelKey(dir, "owner");
   const h = makeHarness({ ownerIdentities: [{ channel: "buzz", actor: owner.pubkey }] });
@@ -64,17 +62,18 @@ it("#4 stores one signed room broadcast and independently delivers, dedupes, cla
     expect(h.cp.db.all("SELECT * FROM buzz_events")).toHaveLength(1);
     expect(h.cp.db.all("SELECT * FROM inbound_messages WHERE channel = 'buzz'")).toHaveLength(2);
     expect(JSON.stringify(h.cp.db.all("SELECT payload_json FROM inbound_messages"))).not.toContain(event.content);
-    const ledger = ownerMessageLedger(h.cp);
     const ids: string[] = [];
-    for (const role of roles) {
-      const claimed = ledger.claim(holder(h, role));
-      if (!claimed.allowed) throw new Error(claimed.message);
-      expect(claimed.value.claimed?.text).toBe(event.content);
-      ids.push(claimed.value.claimed!.messageId);
-      expect(ledger.complete(ids.at(-1)!, holder(h, role)).allowed).toBe(true);
+    for (const [index, role] of roles.entries()) {
+      // What each CTO's channel shows: the one retained signed event, read from the role's own queue.
+      expect(queuedBuzzBacklog(h.cp.db, `broadcast-${index}`).map((item) => item.event.content)).toEqual([event.content]);
+      const id = h.cp.db.get<{ message_id: string }>("SELECT message_id FROM outbox WHERE role_key = ?", [role])!.message_id;
+      ids.push(id);
+      expect(h.cp.outbox.deliverForHolder(id, holder(h, role)).allowed).toBe(true);
+      expect(h.cp.outbox.completeForHolder(id, holder(h, role)).allowed).toBe(true);
+      expect(h.cp.outbox.get(id)?.status).toBe("ACKED");
+      expect(queuedBuzzBacklog(h.cp.db, `broadcast-${index}`)).toEqual([]);
     }
     expect(new Set(ids).size).toBe(2);
-    for (const role of roles) expect(ledger.claim(holder(h, role))).toMatchObject({ allowed: true, value: { claimed: null } });
   } finally { h.cp.close(); }
 });
 
@@ -109,14 +108,12 @@ it("#5 admits offline mail against the stable role floor and retains the same ID
     const id = admitted.value.turnRequestId;
     takeover(3); takeover(4);
     expect(h.cp.outbox.get(id)).toMatchObject({ status: "PENDING", targetSessionId: holder(h, roleKey).targetSessionId });
-    const ledger = ownerMessageLedger(h.cp);
-    const claimed = ledger.claim(holder(h, roleKey));
-    expect(claimed).toMatchObject({ allowed: true, value: { claimed: { messageId: id, text: input.text } } });
+    expect(h.cp.outbox.deliverForHolder(id, holder(h, roleKey)).allowed).toBe(true);
     takeover(5); // Receiver crashed after getting the bytes, before its ACK.
-    expect(ledger.claim(holder(h, roleKey))).toMatchObject({ allowed: true, value: { claimed: { messageId: id, text: input.text } } });
-    expect(ledger.complete(id, { roleKey, bindingGeneration: 2, targetSessionId: next.sessionId, sessionIncarnation: next.incarnation }).allowed).toBe(false);
-    expect(ledger.complete(id, holder(h, roleKey)).allowed).toBe(true);
-    expect(ledger.claim(holder(h, roleKey))).toMatchObject({ allowed: true, value: { claimed: null } });
+    expect(h.cp.outbox.get(id)).toMatchObject({ status: "SENT", targetSessionId: holder(h, roleKey).targetSessionId });
+    expect(h.cp.outbox.completeForHolder(id, { roleKey, bindingGeneration: 2, targetSessionId: next.sessionId, sessionIncarnation: next.incarnation }).allowed).toBe(false);
+    expect(h.cp.outbox.completeForHolder(id, holder(h, roleKey)).allowed).toBe(true);
+    expect(h.cp.outbox.get(id)?.status).toBe("ACKED");
   } finally { h.cp.close(); }
 });
 

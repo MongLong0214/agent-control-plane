@@ -75,7 +75,7 @@ try {
   const req = JSON.parse(readFileSync(0,'utf8'));
   operation = req.operation;
   check(req.version === 1 && home && state, 'protocol');
-  // The allocation as provisioned; `a` becomes its current conversation below (v58), and only `a` is used after that.
+  // The allocation as provisioned; `a` becomes its current conversation below, and only `a` is used after that.
   let a = req.allocation;
   ceoSigner = req.operation === 'ensure-buzz' && a?.mode === 'ceo-route-signer';
   const match = ceoSigner ? null : /^github:([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+)$/.exec(a.repositoryIdentity);
@@ -101,28 +101,23 @@ try {
     check(a.socketPath === join(state,`cc-session-${a.projectId}.sock`) && a.tmuxName === `acp-${Buffer.from(a.projectId).toString("hex")}`, 'runtime path');
     check(/^[a-f0-9-]{36}$/.test(a.sessionUuid) && /^[a-f0-9-]{36}$/.test(a.roomId) && /^[a-f0-9]{40}$/.test(a.head), 'allocation identity');
   }
-  // v58 — a canonical CTO switchover moves the project's CTO to a new conversation as the same actor, and its record
-  // in the daemon's database is the one source of which conversation that is now: the acknowledged switchovers are
-  // followed from the allocation's conversation. The allocation and the watcher's request keep what was provisioned;
-  // nothing else stores the target. While a switchover is pending its outgoing conversation is fenced and the rotation
-  // launcher starts the new one, so ensure-resident starts nobody; a conversation switched over from is never named
-  // again, neither in acp-cto nor in a launch.
+  // The claimed entitlement transfers (v57) are the one record of which conversation the project's CTO moved to: they
+  // are followed from the allocation's conversation. The allocation and the watcher's request keep what was provisioned;
+  // a conversation transferred from is never named again, neither in acp-cto nor in a launch.
   const switchedFrom = new Set();
-  let switchoverPending = null;
   let oneCtoScope = null;
-  const rotationDb = ceoSigner ? null : process.env.ACP_HOST_DATABASE_PATH || join(state,'state.sqlite');
-  if (rotationDb && existsSync(rotationDb)) {
-    const db = new Database(rotationDb,{readonly:true,fileMustExist:true});
+  const stateDb = ceoSigner ? null : process.env.ACP_HOST_DATABASE_PATH || join(state,'state.sqlite');
+  if (stateDb && existsSync(stateDb)) {
+    const db = new Database(stateDb,{readonly:true,fileMustExist:true});
     try {
-      if (db.prepare(`SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name IN ('canonical_entitlement_transfers','canonical_cto_rotations')`).get().n === 2) {
-        const from = when => `SELECT t.transfer_id, t.to_session_uuid FROM canonical_entitlement_transfers t JOIN canonical_cto_rotations r ON r.transfer_id = t.transfer_id
-          WHERE t.project_id = ? AND t.from_session_uuid = ? AND ${when}`;
+      if (db.prepare(`SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name = 'canonical_entitlement_transfers'`).get().n === 1) {
+        const claimed = db.prepare(`SELECT t.to_session_uuid FROM canonical_entitlement_transfers t
+          WHERE t.project_id = ? AND t.from_session_uuid = ? AND t.claimed_at IS NOT NULL`);
         let current = a.sessionUuid;
-        for (let next; (next = db.prepare(from('t.claimed_at IS NOT NULL')).get(a.projectId,current));) {
-          check(/^[a-f0-9-]{36}$/.test(next.to_session_uuid) && next.to_session_uuid !== a.sessionUuid && !switchedFrom.has(next.to_session_uuid),'canonical CTO switchover record');
+        for (let next; (next = claimed.get(a.projectId,current));) {
+          check(/^[a-f0-9-]{36}$/.test(next.to_session_uuid) && next.to_session_uuid !== a.sessionUuid && !switchedFrom.has(next.to_session_uuid),'canonical CTO transfer record');
           switchedFrom.add(current);current = next.to_session_uuid;
         }
-        switchoverPending = db.prepare(from('t.claimed_at IS NULL AND t.revoked_at IS NULL')).get(a.projectId,current) ?? null;
         if (current !== a.sessionUuid) a = {...a,sessionUuid:current};
       }
       // The role's conversations, checkouts and bound process, for the one-CTO check at launch: only ensure-resident launches.
@@ -661,7 +656,6 @@ try {
     }
     case 'ensure-resident': {
       // Also the fleet watcher's recovery path after a CTO dies: it relaunches over unfinished work.
-      check(!switchoverPending,`canonical CTO switchover ${switchoverPending?.transfer_id} is pending: its launcher starts the new conversation, and the outgoing one is never relaunched`);
       const observedCheckout = checkout(checkoutRequirement);
       run(join(home,'.claude','scripts','claude-trust-dir.sh'),[a.clonePath]);
       const runtimeNode = join(state,'current','dist','bin','node');
@@ -687,7 +681,7 @@ try {
       const line = [a.fleetName,a.clonePath,`${a.projectId} CTO`,a.bootPacket,a.sessionUuid].join('\t');
       const lines = existsSync(fleetFile) ? readFileSync(fleetFile,'utf8').trimEnd().split('\n').filter(Boolean) : [];
       const existing = lines.find(l => l.split('\t')[0] === a.fleetName);
-      // The same entry naming a conversation the switchover record moved this CTO from is that entry, moved on.
+      // The same entry naming a conversation a claimed transfer moved this CTO from is that entry, moved on.
       const superseded = existing !== undefined && existing.split('\t').slice(0,4).join('\t') === line.split('\t').slice(0,4).join('\t') && switchedFrom.has(existing.split('\t')[4]);
       check(!existing || existing === line || superseded,'fleet entry conflict');
       if (!existing) atomic(fleetFile,[...lines,line].join('\n')+'\n');

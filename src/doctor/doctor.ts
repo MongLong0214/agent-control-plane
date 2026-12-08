@@ -1872,7 +1872,7 @@ export class Doctor {
       });
     }
     // A CTO session's Buzz channel moves a Buzz message out of PENDING when it writes the message into the
-    // session, and the session no longer claims it. A message still PENDING and never handed over after
+    // session. A message still PENDING and never handed over after
     // this long therefore has no channel delivering it: the CTO session was started without the channel,
     // its channel server is not connected to the relay, or the receipt it wrote was not applied. The
     // message is kept, not lost; this is where it becomes visible.
@@ -1899,7 +1899,7 @@ export class Doctor {
         },
         recommendedAction:
           "a Buzz message has waited for its CTO session without being delivered: check that the session was started with the acp-buzz-channel channel " +
-          "(--dangerously-load-development-channels server:acp-buzz-channel) and that its server is connected (/mcp in the session); the message stays queued and is delivered when it is, or the CTO can still read it with role_owner_message_claim",
+          "(--dangerously-load-development-channels server:acp-buzz-channel) and that its server is connected (/mcp in the session); the message stays queued and is delivered when it is",
       });
     }
     // A CTO launch whose Buzz channel did not come up: the launcher confirms Claude Code's development-channels
