@@ -178,16 +178,6 @@ export type Availability = (typeof Availability)[keyof typeof Availability];
 export const Activity = { ACTIVE: "ACTIVE", INACTIVE: "INACTIVE" } as const;
 export type Activity = (typeof Activity)[keyof typeof Activity];
 
-export const EvidenceMode = {
-  LOCAL_COMMAND: "LOCAL_COMMAND",
-  TRUSTED_CI: "TRUSTED_CI",
-  BOTH_REQUIRED: "BOTH_REQUIRED",
-} as const;
-export type EvidenceMode = (typeof EvidenceMode)[keyof typeof EvidenceMode];
-
-export const NetworkPolicy = { deny: "deny", allowlist: "allowlist", allow: "allow" } as const;
-export type NetworkPolicy = (typeof NetworkPolicy)[keyof typeof NetworkPolicy];
-
 export const ArtifactKind = {
   TASK_CONTRACT: "TASK_CONTRACT",
   PLAN: "PLAN",
@@ -205,19 +195,6 @@ export const ArtifactKind = {
   REPAIR_RECEIPT: "REPAIR_RECEIPT",
 } as const;
 export type ArtifactKind = (typeof ArtifactKind)[keyof typeof ArtifactKind];
-
-/** PRD §29.3 — recorded as events only, never as run states. */
-export const RunEventKind = {
-  DISPATCHED: "DISPATCHED",
-  PLAN_REJECTED: "PLAN_REJECTED",
-  CEO_REVIEWING: "CEO_REVIEWING",
-  PARTIAL_FAILURE: "PARTIAL_FAILURE",
-  CTO_ESCALATION: "CTO_ESCALATION",
-  CEO_DECISION: "CEO_DECISION",
-  RECOVERY_TAKEOVER: "RECOVERY_TAKEOVER",
-  CONTINUITY_ACTIVATED: "CONTINUITY_ACTIVATED",
-} as const;
-export type RunEventKind = (typeof RunEventKind)[keyof typeof RunEventKind];
 
 export interface RoleBinding {
   assignmentId: string;

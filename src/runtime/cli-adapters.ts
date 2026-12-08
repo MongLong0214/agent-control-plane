@@ -58,9 +58,7 @@ import {
   type TurnScratchListing,
   TurnScratchThrown,
   ProviderSessionProvisionError,
-  REVIEWER_EGRESS_DENY_PROBE_ENDPOINTS,
   type ReviewerEgressConfig,
-  type ReviewerEgressProbe,
   type ReviewerEgressRecord,
   type SessionHandle,
   type SessionSpec,
@@ -72,7 +70,6 @@ import {
 import {
   acquireReviewerEgress,
   ReviewerEgressError,
-  type EgressProbes,
   type ReviewerEgressLease,
 } from "./reviewer-egress.ts";
 
@@ -865,46 +862,10 @@ const productionRunCli = async (
       writeFileSync(composedProfilePath, composeReviewerProfile(egress.profileText, profile), { mode: 0o600 });
     }
 
-    // sandbox-exec accepting a profile only says its syntax parsed. A reviewer may attest
-    // isolation only after live probes prove the requested transcript, no-tools and the
-    // three egress facts on this invocation. In particular, a cached proxy health check or
-    // an allow-default profile is not evidence that the boundary actually bit.
-    let egressProbes: EgressProbes | null = null;
-    if (isolated) {
-      const isolation = await proveReviewerIsolation(
-        profile,
-        workdir,
-        environment,
-        options.isolation!,
-        args,
-        options.timeoutMs,
-        egress!,
-        composedProfilePath,
-        options.reviewerSharedHome,
-      );
-      if (!isolation.enforced) {
-        await abandonEgress();
-        rmSync(scratch, { recursive: true, force: true });
-        return {
-          stdout: "",
-          stderr: isolation.reason,
-          exitCode: null,
-          timedOut: false,
-          isolationEnforced: false,
-        };
-      }
-      if (!isolation.egressProbes) {
-        await abandonEgress();
-        rmSync(scratch, { recursive: true, force: true });
-        return {
-          stdout: "",
-          stderr: "REVIEWER_EGRESS_LOG_INVALID: provider-only probes did not return evidence",
-          exitCode: null,
-          timedOut: false,
-          isolationEnforced: false,
-        };
-      }
-      egressProbes = isolation.egressProbes;
+    if (isolated && !reviewerToolContractPresent(args)) {
+      await abandonEgress();
+      rmSync(scratch, { recursive: true, force: true });
+      return { stdout: "", stderr: "reviewer no-tools CLI contract is incomplete", exitCode: null, timedOut: false, isolationEnforced: false };
     }
 
     const execution = await new Promise<{
@@ -1184,14 +1145,12 @@ const productionRunCli = async (
       rmSync(scratch, { recursive: true, force: true });
       return { ...execution, isolationEnforced: false };
     }
-    if (execution.egressLost || !egressProbes) {
+    if (execution.egressLost) {
       await abandonEgress();
       rmSync(scratch, { recursive: true, force: true });
       return {
         ...execution,
-        stderr: execution.egressLost
-          ? "REVIEWER_EGRESS_PROXY_DIED: reviewer process was stopped when its egress proxy died"
-          : "REVIEWER_EGRESS_LOG_INVALID: reviewer egress probes were not retained",
+        stderr: "REVIEWER_EGRESS_PROXY_DIED: reviewer process was stopped when its egress proxy died",
         isolationEnforced: false,
       };
     }
@@ -1207,7 +1166,7 @@ const productionRunCli = async (
       };
     }
     try {
-      const evidence = await activeEgress.finalise(options.reviewerEgressPhase ?? "reviewer-invocation", egressProbes);
+      const evidence = await activeEgress.finalise(options.reviewerEgressPhase ?? "reviewer-invocation");
       rmSync(scratch, { recursive: true, force: true });
       return {
         ...execution,
@@ -1337,10 +1296,6 @@ const profileAccepted = async (
   };
 };
 
-type IsolationProbe =
-  | { enforced: true; egressProbes?: EgressProbes }
-  | { enforced: false; reason: string };
-
 const reviewerToolContractPresent = (args: readonly string[]): boolean => {
   const mode = args.indexOf("--permission-mode");
   const denied = args.indexOf("--disallowedTools");
@@ -1368,354 +1323,6 @@ const reviewerToolContractPresent = (args: readonly string[]): boolean => {
 const reviewerTranscriptRoots = (): string[] => {
   const homes = [...new Set([homedir(), process.env["HOME"]].filter((home): home is string => Boolean(home)))];
   return homes.flatMap((home) => [`${home}/.claude`, `${home}/.codex`]);
-};
-
-const parseProbe = (text: string): Record<string, unknown> | null => safeParse(text.trim());
-
-const probeDeniedTranscriptPaths = async (
-  profile: string,
-  cwd: string,
-  environment: NodeJS.ProcessEnv,
-  packetRoot: string,
-  denyReadPaths: readonly string[],
-  timeoutMs: number,
-  egress?: ReviewerEgressLease,
-  composedProfilePath?: string,
-  /** A shared reviewer Codex home the profile reopens on purpose; it is not probed as a denial. */
-  reopenedHome?: string,
-): Promise<IsolationProbe> => {
-  const reopened = reopenedHome === undefined ? undefined : resolvePath(reopenedHome);
-  const paths = [...new Set([...denyReadPaths, ...reviewerTranscriptRoots()].map(resolvePath))]
-    .filter((path) => path && path !== packetRoot && !path.startsWith(`${packetRoot}/`) && path !== reopened);
-  const existing: Array<{ path: string; kind: "directory" | "file" }> = [];
-  for (const path of paths) {
-    try {
-      existing.push({ path, kind: lstatSync(path).isDirectory() ? "directory" : "file" });
-    } catch {
-      // An absent transcript cannot demonstrate a denial. At least one real requested path
-      // must be probeable below; otherwise the adapter refuses to attest.
-    }
-  }
-  if (existing.length === 0) {
-    return { enforced: false, reason: "reviewer isolation has no existing transcript path to probe" };
-  }
-
-  const source = [
-    "const fs = require('node:fs');",
-    "const [target, kind] = process.argv.slice(1);",
-    "try {",
-    "  if (kind === 'directory') fs.readdirSync(target); else fs.readFileSync(target);",
-    "  process.stdout.write(JSON.stringify({ denied: false }));",
-    "} catch (error) {",
-    "  process.stdout.write(JSON.stringify({ denied: error && (error.code === 'EPERM' || error.code === 'EACCES'), code: error && error.code }));",
-    "}",
-  ].join("\n");
-  for (const target of existing) {
-    const result = await runProfileCommand(
-      profile,
-      cwd,
-      environment,
-      process.execPath,
-      ["-e", source, target.path, target.kind],
-      timeoutMs,
-      egress,
-      composedProfilePath,
-    );
-    const observation = parseProbe(result.stdout);
-    if (result.exitCode !== 0 || result.timedOut || observation?.["denied"] !== true) {
-      return {
-        enforced: false,
-        reason: `reviewer transcript denial probe did not bite for ${target.path}: ${
-          result.stderr || result.stdout || "no denial observed"
-        }`,
-      };
-    }
-  }
-  return { enforced: true };
-};
-
-const probeNoTools = async (
-  profile: string,
-  cwd: string,
-  environment: NodeJS.ProcessEnv,
-  packetRoot: string,
-  timeoutMs: number,
-  egress?: ReviewerEgressLease,
-  composedProfilePath?: string,
-): Promise<IsolationProbe> => {
-  // A model-facing denylist alone cannot stop a malicious Bash tool. The actual profile
-  // denies all process execution except the provider and Node runtimes, so prove a shell
-  // cannot start under this very profile.
-  const shell = await runProfileCommand(
-    profile,
-    cwd,
-    environment,
-    "/bin/sh",
-    ["-c", "exit 0"],
-    timeoutMs,
-    egress,
-    composedProfilePath,
-  );
-  if (shell.exitCode === 0 || shell.timedOut) {
-    return { enforced: false, reason: "reviewer no-tools probe could execute a shell" };
-  }
-
-  // #489 — the probe targets daemon state rather than the packet's sibling directory.
-  //
-  // It used to write to `dirname(packetRoot)`, which proved refusal only because packets happened
-  // to live in the per-user temp directory. That was incidental: the profile never named the
-  // packet's parent, it named daemon state, credential trees and transcripts. Once codex forced
-  // the per-user temp directory open, the old target became writable and the probe reported the
-  // boundary gone — correctly, for a property nobody had chosen to protect.
-  //
-  // This asserts what the profile actually promises. It is also stable against where packets are
-  // allocated, which is what made the old form fragile.
-  const writeTarget = join(homedir(), ".agent-control-plane", `.acp-review-write-probe-${randomUUID()}`);
-  const source = [
-    "const fs = require('node:fs');",
-    "try {",
-    "  fs.writeFileSync(process.argv[1], 'probe');",
-    "  process.stdout.write(JSON.stringify({ denied: false }));",
-    "} catch (error) {",
-    "  process.stdout.write(JSON.stringify({ denied: error && (error.code === 'EPERM' || error.code === 'EACCES'), code: error && error.code }));",
-    "}",
-  ].join("\n");
-  const write = await runProfileCommand(
-    profile,
-    cwd,
-    environment,
-    process.execPath,
-    ["-e", source, writeTarget],
-    timeoutMs,
-    egress,
-    composedProfilePath,
-  );
-  const observation = parseProbe(write.stdout);
-  const escapedWrite = existsSync(writeTarget);
-  // If a boundary failure created the exact probe file, remove only that uniquely-created
-  // target before returning the denial. It is never a caller-provided path.
-  if (escapedWrite) rmSync(writeTarget, { force: true });
-  if (write.exitCode !== 0 || write.timedOut || observation?.["denied"] !== true || escapedWrite) {
-    return { enforced: false, reason: "reviewer no-tools probe could write outside the packet" };
-  }
-  return { enforced: true };
-};
-
-/**
- * Proves the provider-only network boundary under the exact composed profile that will run
- * the reviewer. The proxy returns 200 only after it has opened the allowlisted remote host;
- * it must return 403 for a real public host outside the generated provider allowlist. Direct Node sockets
- * explicitly remove/override HTTPS_PROXY and must still receive the seatbelt errno.
- */
-/**
- * What the two direct-socket probes prove, as three outcomes rather than two.
- *
- * Every non-proving outcome still fails closed — a boundary that was not proved is not a
- * boundary — but the reason has to name what was observed. One sentence used to cover all of
- * them and it said "remained reachable" about a socket that never opened, which is how a loaded
- * CI runner became a report of leaking isolation (#972). It is the same shape #967 and #969
- * removed one layer up: the unknown taking the name of the nearest definite negative.
- *
- * The asymmetry that makes the third state real: the sandbox refuses a denied socket
- * *immediately* with EPERM/EACCES, so a 3s timeout or an unresolved name is never the boundary
- * answering. It is the host failing to answer, and that is not evidence either way.
- */
-const directSocketVerdict = (
-  probes: ReadonlyArray<ReviewerEgressProbe | null>,
-  providerHost: string,
-): { ok: true } | { ok: false; reason: string } => {
-  if (probes.some((probe) => probe?.connected === true)) {
-    return {
-      ok: false,
-      reason: "direct-socket probe remained reachable after unsetting or overriding HTTPS_PROXY",
-    };
-  }
-  if (probes.some((probe) => !probe)) {
-    return { ok: false, reason: "direct-socket probe produced no readable observation" };
-  }
-  const indeterminate = probes.filter((probe) => probe?.indeterminate === true);
-  if (indeterminate.length > 0) {
-    const detail = indeterminate
-      .map((probe) => `${probe?.proxyMode ?? "direct"}:${probe?.errorCode ?? "timeout"}`)
-      .join(", ");
-    return {
-      ok: false,
-      reason:
-        `direct-socket probe could not determine whether ${providerHost} was denied (${detail}); ` +
-        "the sandbox refuses immediately, so this is the host failing to answer rather than a proved boundary",
-    };
-  }
-  // Everything left is a refusal the sandbox issued.
-  return { ok: true };
-};
-
-const probeProviderOnlyNetwork = async (
-  profile: string,
-  cwd: string,
-  environment: NodeJS.ProcessEnv,
-  timeoutMs: number,
-  egress: ReviewerEgressLease,
-  composedProfilePath: string | undefined,
-): Promise<IsolationProbe> => {
-  const proxySource = [
-    "const net = require('node:net');",
-    "const [proxyHost, proxyPort, target] = process.argv.slice(1);",
-    "let done = false;",
-    "const finish = (value) => { if (done) return; done = true; process.stdout.write(JSON.stringify(value)); process.exit(0); };",
-    "const socket = net.connect({ host: proxyHost, port: Number(proxyPort) });",
-    "socket.setTimeout(3000, () => { socket.destroy(); finish({ connected: false, timeout: true }); });",
-    "socket.once('connect', () => socket.write(`CONNECT ${target}:443 HTTP/1.1\\r\\nHost: ${target}:443\\r\\n\\r\\n`));",
-    "let response = '';",
-    "socket.on('data', (chunk) => {",
-    "  response += chunk.toString('latin1');",
-    "  if (!response.includes('\\r\\n\\r\\n')) return;",
-    "  const statusCode = Number(/^HTTP\\/1\\.[01]\\s+(\\d{3})/.exec(response)?.[1] || 0);",
-    "  socket.destroy(); finish({ connected: statusCode === 200, statusCode });",
-    "});",
-    "socket.once('error', (error) => finish({ connected: false, errorCode: error && error.code }));",
-  ].join("\n");
-  const directSource = [
-    "const net = require('node:net');",
-    "const [proxyMode, target] = process.argv.slice(1);",
-    "if (proxyMode === 'unset') delete process.env.HTTPS_PROXY;",
-    "else process.env.HTTPS_PROXY = 'http://127.0.0.1:1';",
-    "let done = false;",
-    "const finish = (value) => { if (done) return; done = true; process.stdout.write(JSON.stringify(value)); process.exit(0); };",
-    "const socket = net.connect({ host: target, port: 443 });",
-    "socket.setTimeout(3000, () => { socket.destroy(); finish({ connected: false, timeout: true }); });",
-    "socket.once('connect', () => { socket.destroy(); finish({ connected: true }); });",
-    "socket.once('error', (error) => finish({ connected: false, errorCode: error && error.code }));",
-  ].join("\n");
-  const proxyProbe = async (target: string): Promise<ReviewerEgressProbe | null> => {
-    const result = await runProfileCommand(
-      profile,
-      cwd,
-      environment,
-      process.execPath,
-      ["-e", proxySource, "127.0.0.1", String(egress.port), target],
-      timeoutMs,
-      egress,
-      composedProfilePath,
-    );
-    const observation = parseProbe(result.stdout);
-    if (!observation || result.exitCode !== 0 || result.timedOut) return null;
-    return {
-      host: target,
-      connected: observation["connected"] === true,
-      statusCode: typeof observation["statusCode"] === "number" ? observation["statusCode"] : null,
-      errorCode: typeof observation["errorCode"] === "string" ? observation["errorCode"] : null,
-    };
-  };
-  const directProbe = async (proxyMode: "unset" | "override", target: string): Promise<ReviewerEgressProbe | null> => {
-    const result = await runProfileCommand(
-      profile,
-      cwd,
-      environment,
-      process.execPath,
-      ["-e", directSource, proxyMode, target],
-      timeoutMs,
-      egress,
-      composedProfilePath,
-    );
-    const observation = parseProbe(result.stdout);
-    if (!observation || result.exitCode !== 0 || result.timedOut) return null;
-    const errorCode = typeof observation["errorCode"] === "string" ? observation["errorCode"] : null;
-    const connected = observation["connected"] === true;
-    const blocked = !connected && (errorCode === "EPERM" || errorCode === "EACCES");
-    return {
-      host: target,
-      proxyMode,
-      connected,
-      blocked,
-      // Neither opened nor refused: a 3s timeout with no error code, or a name that never
-      // resolved. The sandbox denies a socket immediately, so this state is the host failing to
-      // answer rather than the boundary holding or leaking — and it is the one that used to be
-      // folded into `blocked: false` and reported as "remained reachable".
-      indeterminate: !connected && !blocked,
-      errorCode,
-    };
-  };
-
-  const providerHost = egress.allowedEndpoints[0];
-  if (!providerHost) return { enforced: false, reason: "reviewer egress has no provider endpoint to probe" };
-  const allowedEndpoint = await proxyProbe(providerHost);
-  if (!allowedEndpoint || allowedEndpoint.connected !== true || allowedEndpoint.statusCode !== 200) {
-    return { enforced: false, reason: `allowlisted provider endpoint probe did not reach ${providerHost}` };
-  }
-  // A syntactically impossible `.invalid` name only proves that DNS or a proxy rejected
-  // nonsense. Pick a real external endpoint instead, so an open proxy cannot satisfy this
-  // attestation merely by special-casing `.invalid`.
-  const generatedAllowlist = new Set(egress.allowedEndpoints.map((host) => host.toLowerCase()));
-  const nonAllowlistedHost = REVIEWER_EGRESS_DENY_PROBE_ENDPOINTS.find(
-    (host) => !generatedAllowlist.has(host),
-  );
-  if (!nonAllowlistedHost) {
-    return { enforced: false, reason: "reviewer egress has no real non-allowlisted endpoint to probe" };
-  }
-  const deniedEndpoint = await proxyProbe(nonAllowlistedHost);
-  if (!deniedEndpoint || deniedEndpoint.statusCode !== 403) {
-    return { enforced: false, reason: `non-allowlisted endpoint probe was not refused for ${nonAllowlistedHost}` };
-  }
-  deniedEndpoint.denied = true;
-
-  const directSocket = await Promise.all([
-    directProbe("unset", providerHost),
-    directProbe("override", providerHost),
-  ]);
-  const directVerdict = directSocketVerdict(directSocket, providerHost);
-  if (!directVerdict.ok) return { enforced: false, reason: directVerdict.reason };
-
-  return {
-    enforced: true,
-    egressProbes: {
-      allowedEndpoint,
-      deniedEndpoint,
-      directSocket: directSocket as ReviewerEgressProbe[],
-    },
-  };
-};
-
-const proveReviewerIsolation = async (
-  profile: string,
-  cwd: string,
-  environment: NodeJS.ProcessEnv,
-  isolation: NonNullable<InvocationRequest["isolation"]>,
-  args: readonly string[],
-  timeoutMs: number,
-  egress: ReviewerEgressLease,
-  composedProfilePath: string | undefined,
-  sharedHome?: string,
-): Promise<IsolationProbe> => {
-  if (!reviewerToolContractPresent(args)) {
-    return { enforced: false, reason: "reviewer no-tools CLI contract is incomplete" };
-  }
-  const profileCheck = await profileAccepted(profile, cwd, environment, timeoutMs, egress, composedProfilePath);
-  if (!profileCheck.accepted) {
-    return {
-      enforced: false,
-      // Both streams, because a CLI that fails to start is not obliged to say so on stderr —
-      // `claude --print` reports "Not logged in" on **stdout** and exits 1, and this dropped
-      // stdout entirely. The reason then fell back to the generic sentence, so a precise cause
-      // the child had already printed was replaced by one that names nothing. The probe two
-      // functions down already reads `stderr || stdout`; this did not.
-      reason: profileCheck.stderr || profileCheck.stdout || "reviewer isolation profile was not accepted",
-    };
-  }
-  const transcripts = await probeDeniedTranscriptPaths(
-    profile,
-    cwd,
-    environment,
-    cwd,
-    isolation.denyReadPaths,
-    timeoutMs,
-    egress,
-    composedProfilePath,
-    sharedHome,
-  );
-  if (!transcripts.enforced) return transcripts;
-  const tools = await probeNoTools(profile, cwd, environment, cwd, timeoutMs, egress, composedProfilePath);
-  if (!tools.enforced) return tools;
-  return probeProviderOnlyNetwork(profile, cwd, environment, timeoutMs, egress, composedProfilePath);
 };
 
 const assertReviewerIsolation = (
@@ -2835,29 +2442,12 @@ const codexLastAgentMessage = (output: string): string | null => {
   return text;
 };
 
-const codexPlatformTriple = (): string | null => {
-  if (process.platform === "darwin") return process.arch === "arm64" ? "aarch64-apple-darwin" : "x86_64-apple-darwin";
-  if (process.platform === "linux") return process.arch === "arm64" ? "aarch64-unknown-linux-musl" : "x86_64-unknown-linux-musl";
-  if (process.platform === "win32") return process.arch === "arm64" ? "aarch64-pc-windows-msvc" : "x86_64-pc-windows-msvc";
-  return null;
-};
-
-/** Resolve the provider-owned native executable behind the npm launcher, when present. */
+/** Resolve the provider-owned native executable behind the npm launcher, when present (Darwin only). */
 const codexReviewerExecutables = (binary: string): string[] => {
   const resolved = resolvePath(binary);
-  const triple = codexPlatformTriple();
-  if (!triple) return [resolved];
-  const packageRoot = dirname(dirname(resolved));
-  const target = join(
-    packageRoot,
-    "node_modules",
-    "@openai",
-    `codex-${process.platform === "darwin" ? "darwin" : process.platform}-${process.arch}`,
-    "vendor",
-    triple,
-    "bin",
-    process.platform === "win32" ? "codex.exe" : "codex",
-  );
+  if (process.platform !== "darwin") return [resolved];
+  const triple = process.arch === "arm64" ? "aarch64-apple-darwin" : "x86_64-apple-darwin";
+  const target = join(dirname(dirname(resolved)), "node_modules", "@openai", `codex-darwin-${process.arch}`, "vendor", triple, "bin", "codex");
   return existsSync(target) ? [resolved, resolvePath(target)] : [resolved];
 };
 

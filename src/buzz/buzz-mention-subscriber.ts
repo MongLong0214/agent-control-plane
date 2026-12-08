@@ -1749,10 +1749,6 @@ class BuzzMentionSubscription {
     return this.#since;
   }
 
-  get subscriptionId(): string {
-    return this.#subscriptionId;
-  }
-
   get pubkey(): string {
     return this.#pubkey;
   }

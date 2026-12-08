@@ -39,11 +39,6 @@ export const ORPHAN_UNIDENTIFIED_EVENT = "TASK_WORKER_ORPHAN_UNIDENTIFIED";
 /** What the release repair writes; it counts only as `orphanResolutionVerified` checks it. */
 export const ORPHAN_RESOLVED_EVENT = "TASK_WORKER_ORPHAN_RESOLVED";
 /**
- * The ingress operation every owner-authorised repair receipt names. It is `REPAIR_OWNER_APPROVAL_OPERATION`,
- * written out because the repair module imports this one; `repair.ts` fails to compile if they differ.
- */
-export const ORPHAN_RELEASE_APPROVAL_OPERATION = "repair_execute";
-/**
  * The evidence key a release record carries its authorization digest under. It names authorization on
  * purpose: `redact` stores any value under such a key as `[redacted]`, so `AuditLog.record` cannot write it.
  */

@@ -63,7 +63,6 @@ import {
   type AgentWaitSweepReport,
   DEFAULT_AGENT_WAIT_DEADLINES,
 } from "../ceo/agent-owned-waits.ts";
-import { ROLE_ATTACHMENT_OPERATION, RoleAttachmentCredentials } from "../session/role-attachment-credentials.ts";
 import type { BuzzAdapter } from "../buzz/buzz-adapter.ts";
 import {
   ApprovedRunFinalizer,
@@ -114,19 +113,6 @@ import { readProcessGroup } from "../bootstrap/attempt-writer-group.ts";
 const BUZZ_MENTION_SILENCE_GRACE_MS = 600_000;
 
 const STARTUP_CAPACITY_REFRESH_BUDGET_MS = 15_000;
-
-/**
- * #954 — how long a live incumbent keeps its binding while the coverage plan cannot staff its role.
- *
- * A revocation is durable and only a claim can undo it, while the cause is often momentary: measured
- * on the live deployment, coverage was whole again 2m29s after the revocation it caused. So an
- * incumbent whose exact process is still running keeps its binding, and its work, through this
- * window. New work is not dispatched meanwhile, because dispatch reads the target's capacity itself
- * (`RunEngine.dispatch`). If the role is still unstaffable when the window ends, affected work is
- * paused and the binding revoked exactly as before. A dead or unidentified incumbent is revoked at
- * once. The window is dated from the hold's own audit row, so a daemon restart does not renew it.
- */
-export const COVERAGE_REVOCATION_GRACE_MS = 10 * 60_000;
 
 /**
  * What a full sweep may take, derived from the work rather than from a healthy day.
@@ -421,8 +407,6 @@ export const OPERATOR_METHOD = {
   CONTINUITY_STATUS: "continuity.status",
   OUTBOX_RETRY: "outbox.retry",
   OWNER_APPROVE: "owner.approve",
-  ROLE_ATTACHMENT_ISSUE: ROLE_ATTACHMENT_OPERATION,
-  ROLE_ATTACHMENT_REVOKE: "roleAttachment.revoke",
   REPAIR_LIST: "repair.list",
   REPAIR_DRY_RUN: "repair.dry-run",
   REPAIR_EXECUTE: "repair.execute",
@@ -439,9 +423,6 @@ export const OPERATOR_METHOD = {
    * where it stopped, so its answer is never replayed from the idempotency cache.
    */
   PROJECT_RENAME_REPOSITORY: "project.renameRepository",
-  ACTOR_LIST: "actor.list",
-  ACTOR_REGISTER: "actor.register",
-  ACTOR_UNREGISTER: "actor.unregister",
   CONVERSATION_CONTRADICTIONS: "conversation.contradictions",
   CONVERSATION_ADJUDICATE: "conversation.adjudicate",
   CONVERSATION_UNRESOLVED: "conversation.unresolved",
@@ -456,16 +437,12 @@ export const OPERATOR_MUTATION_METHODS: ReadonlySet<OperatorMethod> = new Set([
   OPERATOR_METHOD.RUN_CANCEL,
   OPERATOR_METHOD.OUTBOX_RETRY,
   OPERATOR_METHOD.OWNER_APPROVE,
-  OPERATOR_METHOD.ROLE_ATTACHMENT_ISSUE,
-  OPERATOR_METHOD.ROLE_ATTACHMENT_REVOKE,
   OPERATOR_METHOD.REPAIR_DRY_RUN,
   OPERATOR_METHOD.REPAIR_EXECUTE,
   OPERATOR_METHOD.CAPACITY_OBSERVE,
   OPERATOR_METHOD.PROJECT_REGISTER,
   OPERATOR_METHOD.PROJECT_BIND_REPOSITORY,
   OPERATOR_METHOD.PROJECT_RETIRE,
-  OPERATOR_METHOD.ACTOR_REGISTER,
-  OPERATOR_METHOD.ACTOR_UNREGISTER,
   OPERATOR_METHOD.CONVERSATION_ADJUDICATE,
   OPERATOR_METHOD.CONVERSATION_RESOLVE,
 ]);
@@ -612,7 +589,6 @@ const TELEGRAM_HEALTH = Object.freeze({ configured: false, running: false, disab
  */
 export class Daemon {
   readonly lock: SingleInstanceLock;
-  readonly attachments: RoleAttachmentCredentials;
   #timers: NodeJS.Timeout[] = [];
   #startedAt: string | null = null;
   /**
@@ -709,7 +685,6 @@ export class Daemon {
     this.lock = options.lock ?? new SingleInstanceLock(join(options.stateDir, "agentcpd.lock"));
     this.#lockHandedOver = options.lock?.held() === true;
     this.#lockIsTheCallers = options.lock !== undefined;
-    this.attachments = new RoleAttachmentCredentials(cp.sessions, cp.bindings, cp.clock);
     this.#finalizer = new ApprovedRunFinalizer(cp, undefined, authorities);
     this.#agentWaits = new AgentOwnedWaits(
       {
@@ -766,8 +741,7 @@ export class Daemon {
     // would silently skip the re-check the whole park is waiting for. It also stops a
     // DAEMON_BOOTSTRAP_MODE denial from being pinned to a key the operator retries after
     // promotion.
-    const key = request.method !== OPERATOR_METHOD.ROLE_ATTACHMENT_ISSUE &&
-      this.#mode !== "BOOTSTRAP" && OPERATOR_MUTATION_METHODS.has(request.method) && request.idempotencyKey
+    const key = this.#mode !== "BOOTSTRAP" && OPERATOR_MUTATION_METHODS.has(request.method) && request.idempotencyKey
       ? `${peer.value.peerId}:${peer.value.incarnation}:${request.idempotencyKey}`
       : undefined;
 
@@ -914,12 +888,6 @@ export class Daemon {
         case OPERATOR_METHOD.OWNER_APPROVE:
           return this.executeOwnerApproval(request, peer);
 
-        case OPERATOR_METHOD.ROLE_ATTACHMENT_ISSUE:
-          return this.attachments.issue(request.params);
-
-        case OPERATOR_METHOD.ROLE_ATTACHMENT_REVOKE:
-          return this.attachments.revoke(request.params);
-
         case OPERATOR_METHOD.REPAIR_LIST:
           return allow(ReasonCode.OK, this.cp.repair.catalog());
 
@@ -970,40 +938,6 @@ export class Daemon {
           const apply = request.params["apply"];
           if (typeof apply !== "boolean") return invalidOperatorParam("apply", apply);
           return this.cp.repositoryRenames.rename({ projectId: projectId.value, to: to.value, ...(role === undefined ? {} : { role }), apply });
-        }
-
-        case OPERATOR_METHOD.ACTOR_LIST:
-          return allow(ReasonCode.OK, this.cp.actors.activeSet());
-
-        case OPERATOR_METHOD.ACTOR_REGISTER: {
-          const actorId = requiredOperatorString(request.params, "actorId");
-          if (!actorId.allowed) return actorId;
-          const actorGeneration = requiredOperatorInteger(request.params, "actorGeneration", 1);
-          if (!actorGeneration.allowed) return actorGeneration;
-          const expected = requiredOperatorInteger(request.params, "expectedRegistrySetGeneration", 0);
-          if (!expected.allowed) return expected;
-          return this.cp.actors.register({
-            actorId: actorId.value,
-            actorGeneration: actorGeneration.value,
-            expectedRegistrySetGeneration: expected.value,
-          });
-        }
-
-        case OPERATOR_METHOD.ACTOR_UNREGISTER: {
-          const actorId = requiredOperatorString(request.params, "actorId");
-          if (!actorId.allowed) return actorId;
-          const actorGeneration = requiredOperatorInteger(request.params, "actorGeneration", 1);
-          if (!actorGeneration.allowed) return actorGeneration;
-          const expected = requiredOperatorInteger(request.params, "expectedRegistrySetGeneration", 0);
-          if (!expected.allowed) return expected;
-          const reason = requiredOperatorString(request.params, "reason");
-          if (!reason.allowed) return reason;
-          return this.cp.actors.unregister({
-            actorId: actorId.value,
-            actorGeneration: actorGeneration.value,
-            expectedRegistrySetGeneration: expected.value,
-            reason: reason.value,
-          });
         }
 
         case OPERATOR_METHOD.CONVERSATION_CONTRADICTIONS:
@@ -3296,17 +3230,6 @@ const requiredOperatorString = (
 ): Decision<string> => {
   const value = params[name];
   return typeof value === "string" && value.length > 0
-    ? allow(ReasonCode.OK, value)
-    : invalidOperatorParam(name, value);
-};
-
-const requiredOperatorInteger = (
-  params: Record<string, unknown>,
-  name: string,
-  minimum: number,
-): Decision<number> => {
-  const value = params[name];
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= minimum
     ? allow(ReasonCode.OK, value)
     : invalidOperatorParam(name, value);
 };

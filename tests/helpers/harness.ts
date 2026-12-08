@@ -21,7 +21,6 @@ import type { RunRow } from "../../src/domain/types.ts";
 import { IngressGuard, ownerApprovalPayload } from "../../src/ingress/ingress-guard.ts";
 import { digestOf } from "../../src/core/digest.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
-import type { HermesReceiptPortOptions } from "../../src/runtime/hermes-receipt-port.ts";
 import { createCtoMcpPort } from "../../src/mcp/cto-server.ts";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -62,7 +61,6 @@ export const makeHarness = (
     githubAppPrivateKeyPath?: string;
     ownerIdentities?: readonly OwnerIdentity[];
     /** Uses the production Hermes receipt adapter with a test-owned executor seam. */
-    hermesReceipt?: HermesReceiptPortOptions;
     allowTestEvidenceWriters?: boolean;
     /**
      * Replaces the in-memory route. Live acceptance captures pass the real CLI transport so
@@ -135,7 +133,6 @@ console.log('verification ok');`,
     },
     // §21 — the fixture deployment has exactly one owner identity.
     ownerIdentities: options.ownerIdentities ?? [TEST_OWNER],
-    ...(options.hermesReceipt ? { hermesReceipt: options.hermesReceipt } : {}),
     // A fixture writes evidence directly in a few places; the daemon never unlocks this.
     allowTestEvidenceWriters: options.allowTestEvidenceWriters ?? true,
     ctoPreference: { provider: "scripted", model: "scripted-cto", effort: null },

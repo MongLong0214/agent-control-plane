@@ -16,7 +16,6 @@ import {
   telegramRepliesAwaitingDeliveryEvidence,
   } from "./owner-reply-outbox.ts";
 
-export type { IngressReceiptSettlement } from "./owner-reply-outbox.ts";
 
 /**
  * One inbound message a turn is being asked to answer.

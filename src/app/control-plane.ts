@@ -37,7 +37,6 @@ import { ProjectRegistry, type ManagedManifestWrite } from "../registry/project-
 import { ManifestActivationGrants } from "../registry/manifest-activation-grants.ts";
 import { RepositoryRegistry } from "../registry/repository-registry.ts";
 import { WorkerCheckouts } from "../registry/worker-checkout.ts";
-import { ConversationalActorRegistry } from "../registry/conversational-actor-registry.ts";
 import {
   BlindReviewGate, PROJECT_REVIEWER_FILE, resolveProjectReviewerPreferences, type ProjectReviewerFile, type ReviewerPreference,
 } from "../review/blind-review.ts";
@@ -58,7 +57,6 @@ import {
   REVIEWER_PROVIDER_ENDPOINTS,
   type ReviewerEgressConfig,
 } from "../runtime/provider.ts";
-import { HermesReceiptPort, type HermesReceiptPortOptions } from "../runtime/hermes-receipt-port.ts";
 import {
   HermesGatewayReceiptPort,
   telegramTurnSource,
@@ -130,15 +128,10 @@ export interface ControlPlaneConfig {
   /** The serving daemon's own entrypoint, resolved once at startup; a stored observation of it is checked against it. */
   servingEntrypoint?: string;
   /**
-   * Explicit status-only Hermes receipt transport. Omitted is deliberately dark: reconciliation
-   * keeps returning `found: false` until a deployment names this bounded endpoint.
-   */
-  hermesReceipt?: HermesReceiptPortOptions;
-  /**
    * The Hermes Gateway's own receipt store for Telegram turns (U4), read over its loopback API with
    * the daemon's Gateway key. The daemon sets it when `ACP_HERMES_GATEWAY_API_KEY` is configured
-   * (`withConfiguredHermesGatewayReceipt`). One coordinator has one receipt port, so this and
-   * `hermesReceipt` together are refused.
+   * (`withConfiguredHermesGatewayReceipt`). Omitted is deliberately dark: reconciliation keeps
+   * returning `found: false`.
    */
   hermesGatewayReceipt?: HermesGatewayReceiptPortOptions;
   ctoPreference?: CtoPreference;
@@ -314,7 +307,6 @@ export class ControlPlane {
   readonly repositories: RepositoryRegistry;
   readonly sessions: SessionRegistry;
   readonly bindings: BindingRegistry;
-  readonly actors: ConversationalActorRegistry;
   readonly claims: ClaimRegistry;
   readonly providers: ProviderRegistry;
   readonly worktrees: WorktreeManager;
@@ -502,29 +494,17 @@ export class ControlPlane {
       const locations = { stateRoot: dirname(config.databasePath), residentHome, repoFactoryWorkRoot: config.repoFactory?.workRoot ?? null,
         servingEntrypoint: config.servingEntrypoint ?? null };
       this.audit = new AuditLog(this.db, this.clock, locations);
-      // A production deployment is dark unless it explicitly supplies a bounded Hermes receipt
-      // endpoint: the Gateway's loopback receipt store (U4) or the `hermes acp` status call. The
-      // resolvers are closures because this coordinator must claim its singular materialization
-      // authority before request-facing registries are assembled; neither is called until a later
-      // reconciliation, after `bindings` has been constructed below.
-      if (config.hermesReceipt && config.hermesGatewayReceipt) {
-        throw new Error("configure one Hermes receipt port: hermesReceipt or hermesGatewayReceipt, not both");
-      }
+      // A production deployment is dark unless it supplies the Gateway's loopback receipt store (U4).
+      // The resolver is a closure because this coordinator must claim its singular materialization
+      // authority before request-facing registries are assembled; it is not called until a later
+      // reconciliation.
       const db = this.db;
       const receiptPort = config.hermesGatewayReceipt
         ? new HermesGatewayReceiptPort(
             (turnRequestId) => telegramTurnSource(db, turnRequestId),
             config.hermesGatewayReceipt,
           )
-        : config.hermesReceipt
-          ? new HermesReceiptPort(
-              {
-                historicalHermesTargetBindReceipt: (input) =>
-                  this.bindings.historicalHermesTargetBindReceipt(input),
-              },
-              config.hermesReceipt,
-            )
-          : NEVER_FOUND_RECEIPT_PORT;
+        : NEVER_FOUND_RECEIPT_PORT;
       this.conversation = new ConversationTurnCoordinator(
         this.db,
         this.clock,
@@ -559,7 +539,6 @@ export class ControlPlane {
       this.repositories = new RepositoryRegistry(this.db, this.clock, this.audit, this.projects);
       this.sessions = new SessionRegistry(this.db, this.clock, this.audit);
       this.bindings = new BindingRegistry(this.db, this.clock, this.audit, this.sessions, this.outbox);
-      this.actors = new ConversationalActorRegistry(this.db, this.clock);
       // S2 — a run's claim on its checkout passes to its next claim only when the runner says nothing
       // a turn of that run started can still write the checkout.
       this.claims = new ClaimRegistry(this.db, this.clock, this.audit, this.bindings, {

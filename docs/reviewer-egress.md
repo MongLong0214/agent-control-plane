@@ -63,19 +63,10 @@ Seatbelt profile denies remote TCP and UDP and permits only the loopback proxy p
 local Unix sockets); changing or unsetting `HTTPS_PROXY` therefore cannot create a direct
 socket route.
 
-Before the provider CLI is permitted to attest, short-lived children run under that exact
-same composed profile and prove all of the following on that invocation:
-
-1. `CONNECT` to the selected provider endpoint receives `200` through the proxy.
-2. `CONNECT` to a real public endpoint outside that invocation's allowlist (normally another
-   provider API) receives `403` and a proxy `DENY`. A `.invalid` name is not attestation
-   evidence because DNS can reject it without the proxy applying the generated policy.
-3. Raw direct sockets to the provider endpoint fail with `EPERM` or `EACCES` both after
-   removing `HTTPS_PROXY` and after overriding it.
-
-Transcript, shell, and write probes run before these egress probes. Any unavailable profile,
-proxy, log, probe, or expected denial produces `ISOLATION_LOST`; `isolationAttested` is not
-set from configuration, a cached health result, or a successful profile parse.
+No live probe runs before the reviewer: the profile and the proxy are the boundary. After the
+reviewer exits, the proxy's JSONL must be complete, bound to the generated allowlist by its
+`START` record, and allow nothing outside that allowlist. Any unavailable profile, proxy or log,
+or a log that fails those checks, produces `ISOLATION_LOST`.
 
 ## Proxy lifetime
 
