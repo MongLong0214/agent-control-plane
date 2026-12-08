@@ -11,7 +11,7 @@ import {
   candidateSnapshotDigest as digestCandidateSnapshot,
   candidateSnapshotSchema,
   snapshotPathHistorySchema,
-} from "../snapshot/candidate-snapshot.ts";
+} from "../domain/candidate-snapshot.ts";
 import { credentialRefusal, prohibitedDurableField } from "./audit.ts";
 import { registryView } from "./registry-view.ts";
 import type { Db, EvidenceWritePort } from "./database.ts";

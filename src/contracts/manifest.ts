@@ -191,7 +191,7 @@ export const projectManifestSchema = z
       .min(1)
       .optional(),
     /**
-     * #1453 — what the blast-radius classifier reads beside the candidate's SQL (`snapshot/blast-radius.ts`). Each path
+     * #1453 — what the blast-radius classifier reads beside the candidate's SQL (`domain/blast-radius.ts`). Each path
      * is a repository-relative prefix in one repository role, matched as write targets are. `.optional()` with no
      * default, as `gateEntries` is, so every manifest written before it keeps its digest.
      */

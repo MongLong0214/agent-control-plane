@@ -41,7 +41,7 @@ const coreAt = (path?: string): CoreHarness => {
   const db = new Db(path);
   const clock = new ManualClock();
   const audit = new AuditLog(db, clock);
-  const outbox = new Outbox(db, clock, audit);
+  const outbox = new Outbox(db, clock, audit, () => false);
   const sessions = new SessionRegistry(db, clock, audit);
   return {
     db, clock, audit, outbox, sessions,

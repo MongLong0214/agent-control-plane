@@ -6,7 +6,7 @@ import { afterAll, afterEach, describe, expect, it } from "vitest";
 
 import { readProcessStartToken } from "../../src/core/process-argv.ts";
 import { Daemon } from "../../src/daemon/daemon.ts";
-import { SingleInstanceLock } from "../../src/daemon/single-instance.ts";
+import { SingleInstanceLock } from "../../src/db/single-instance.ts";
 import { cleanupTempDirs, commitAll, gitSync, makeRepo, tempDir } from "../helpers/fixtures.ts";
 import { makeHarness } from "../helpers/harness.ts";
 

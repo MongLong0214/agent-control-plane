@@ -4,7 +4,7 @@ import { ResidentProjectProvisioning } from '../bootstrap/resident-project-provi
 import { CanonicalCtoBootstrapAdoptions } from "../bootstrap/canonical-cto-bootstrap-adoption.ts";
 import { ExecFileHostProjectProvisioner, type HostProjectProvisioner } from '../runtime/host-project-provisioner.ts';
 import { dirname, join } from "node:path";
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 
 import { type Clock, systemClock } from "../core/clock.ts";
@@ -21,7 +21,7 @@ import { ReasonCode } from "../core/reason-codes.ts";
 import { WorkReadiness } from "../core/work-readiness.ts";
 import { ArtifactStore, type EvidenceWriterSet } from "../db/artifacts.ts";
 import { Db } from "../db/database.ts";
-import type { SingleInstanceLock } from "../daemon/single-instance.ts";
+import type { SingleInstanceLock } from "../db/single-instance.ts";
 import { ensurePrivateDirectory } from "../db/state-preflight.ts";
 import { ArtifactKind, Role, SessionLifecycle, roleKeyFor } from "../domain/types.ts";
 import {
@@ -31,7 +31,7 @@ import {
   type RepairWorktreeAuthority,
 } from "../guard/managed-write-guard.ts";
 import { type WorkspaceProbe, realWorkspaceProbe } from "../guard/workspace-probe.ts";
-import type { CandidateSnapshot } from "../snapshot/candidate-snapshot.ts";
+import type { CandidateSnapshot } from "../domain/candidate-snapshot.ts";
 import { Outbox } from "../outbox/outbox.ts";
 import { ProjectRegistry, type ManagedManifestWrite } from "../registry/project-registry.ts";
 import { ManifestActivationGrants } from "../registry/manifest-activation-grants.ts";
@@ -46,7 +46,7 @@ import { CandidatePipeline } from "../run/candidate-pipeline.ts";
 import { type CompletionAuthority, type CompletionAuthoritySet, RunEngine } from "../run/run-engine.ts";
 import { TaskGraph } from "../run/task-graph.ts";
 import { WorkScopeTracking } from "../run/work-scope-tracking.ts";
-import { BootstrapCtoStaffing } from "../run/bootstrap-cto-staffing.ts";
+import { BOOTSTRAP_CTO_RUNTIME, BootstrapCtoStaffing } from "../run/bootstrap-cto-staffing.ts";
 import { WorkerTurnRunner } from "../run/worker-turn.ts";
 import { WorkerRetirement } from "../run/worker-retirement.ts";
 import { WorkerStaffing } from "../run/worker-staffing.ts";
@@ -72,7 +72,7 @@ import { Telemetry } from "../telemetry/telemetry.ts";
 import { VerificationEngine } from "../verify/verification-engine.ts";
 import { WorktreeManager } from "../verify/worktree.ts";
 import { GitHubKernel, type GitHubClient, type GitHubKernelOptions } from "../github/github-kernel.ts";
-import { OwnerAuthority, type OwnerIdentity } from "../ceo/owner-authority.ts";
+import { OwnerAuthority, type OwnerIdentity, readOwnerIdentities } from "../ceo/owner-authority.ts";
 import { TrustedCredentialStore } from "../github/credential-store.ts";
 import { Doctor } from "../doctor/doctor.ts";
 import { Watchdog } from "../doctor/watchdog.ts";
@@ -256,24 +256,6 @@ export const readProjectReviewerFile = (path: string): ProjectReviewerFile => {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return { path, text: null };
     return { path, text: null, unreadable: (error as NodeJS.ErrnoException).code ?? "read failed" };
   }
-};
-
-/**
- * Reads the deployment's declared owner identities, one `channel:actor` per line. Exported
- * so an acceptance run can authorise against the host's real declaration rather than a
- * list the test invented for itself (§21, §42 #3).
- */
-export const readOwnerIdentities = (file: string): OwnerIdentity[] => {
-  if (!existsSync(file)) return [];
-  return readFileSync(file, "utf8")
-    .split("\n")
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0 && !line.startsWith("#"))
-    .flatMap((line) => {
-      const at = line.indexOf(":");
-      if (at <= 0) return [];
-      return [{ channel: line.slice(0, at), actor: line.slice(at + 1) }];
-    });
 };
 
 /**
@@ -554,7 +536,8 @@ export class ControlPlane {
       // makes every later claim — by any component that reaches this store — fail.
       this.#evidenceWriters = this.artifacts.issueEvidenceWriters();
       this.telemetry = new Telemetry(this.db, this.clock);
-      this.outbox = new Outbox(this.db, this.clock, this.audit);
+      // An ESCALATION_REPLY is held for an owner's renewal only while bootstrap CTO recovery can still renew it.
+      this.outbox = new Outbox(this.db, this.clock, this.audit, (roleKey, generation) => this.bootstrapCtos.renewalPossible(roleKey, generation));
 
       // Construct this before the default runtime adapters. A writable CLI process is never
       // handed an unconstrained checkout: the adapters receive this exact guard-backed broker
@@ -577,7 +560,12 @@ export class ControlPlane {
       this.sessions = new SessionRegistry(this.db, this.clock, this.audit);
       this.bindings = new BindingRegistry(this.db, this.clock, this.audit, this.sessions, this.outbox);
       this.actors = new ConversationalActorRegistry(this.db, this.clock);
-      this.claims = new ClaimRegistry(this.db, this.clock, this.audit, this.bindings);
+      // S2 — a run's claim on its checkout passes to its next claim only when the runner says nothing
+      // a turn of that run started can still write the checkout.
+      this.claims = new ClaimRegistry(this.db, this.clock, this.audit, this.bindings, {
+        checkoutWriter: (runId, worktreeId) => this.workerTurns.checkoutWriter(runId, worktreeId),
+        candidateBranches: (runId) => this.candidateBranches(runId, config.workspaceProbe ?? realWorkspaceProbe),
+      });
 
       this.providers = new ProviderRegistry();
       const registrations: RegisteredAdapter[] = config.adapters
@@ -596,8 +584,12 @@ export class ControlPlane {
       }
 
       this.worktrees = new WorktreeManager(config.worktreeRoot);
-      this.tasks = new TaskGraph(this.db, this.clock, this.audit, this.telemetry);
-      this.tasks.attach({
+      this.tasks = new TaskGraph(this.db, this.clock, this.audit, this.telemetry, {
+        capacity: {
+          refreshForWorkerFanout: (target) => this.capacity.refreshForWorkerFanout(target),
+          workerReserveDemand: (provider, role) => this.capacity.workerReserveDemand(provider, role),
+          hasRoleScoped: (provider) => this.providers.hasRoleScoped(provider),
+        },
         workerBindings: {
           hasLiveWorkerBinding: (taskId, sessionId) => {
             const binding = this.bindings.active(roleKeyFor(Role.WORKER, { taskId }));
@@ -615,17 +607,85 @@ export class ControlPlane {
         supersession: (runId, originalTaskId, correctionTaskId) => supersessionBinding(this.db, runId, originalTaskId, correctionTaskId),
       });
       this.bindings.attach({ tasks: this.tasks });
+      this.bootstrapAdoptions = new CanonicalCtoBootstrapAdoptions({
+        db: this.db, bindings: this.bindings, sessions: this.sessions, projects: this.projects,
+      });
+      this.workerRetirement = new WorkerRetirement(this.db, this.audit, {
+        bindings: this.bindings,
+        sessions: this.sessions,
+        providers: this.providers,
+      });
+      // The services built after the engine are reached through closures, so their cycles close here.
       this.runs = new RunEngine(
         this.db, this.clock, this.audit, this.artifacts, this.outbox,
         this.projects, this.repositories, this.tasks, this.claims, this.telemetry,
+        {
+          cto: {
+            ensurePrimaryCto: (projectId, runId) => this.cto.ensurePrimaryCto(projectId, runId),
+            isDraining: (projectId) => this.cto.isDraining(projectId),
+            replacesFailedPrimaryCto: (projectId, sessionId, generation) => this.cto.replacesFailedPrimaryCto(projectId, sessionId, generation),
+            plannedProvider: (projectId) => this.cto.plannedProvider(projectId),
+          },
+          bootstrapCto: {
+            provider: BOOTSTRAP_CTO_RUNTIME.provider,
+            admit: (run) => this.bootstrapCtos.admit(run),
+            ensure: (runId) => this.bootstrapCtos.ensure(runId),
+            bindForDispatch: (runId, staffed) => this.bootstrapCtos.bindForDispatch(runId, staffed),
+            discard: (staffed, reason) => this.bootstrapCtos.discard(staffed, reason),
+            release: (runId, reason) => this.bootstrapCtos.release(runId, reason),
+          },
+          bootstrapAdoption: this.bootstrapAdoptions,
+          workerRetirement: this.workerRetirement,
+          // #1189 B14 — a bootstrap at CEO review is not cancelled while its CONFIRM's application runs, and a
+          // cancelled one's reservation is released once its cancel commits, by that same proof.
+          cancelSettlement: {
+            applicationInFlight: (runId) => this.bootstrapProducer.applicationInFlight(runId),
+            afterBootstrapCancel: (runId) => {
+              releaseCancelledBootstrapReservation(
+                { runner: this.bootstrapProducer, applications: this.bootstrapApplications, audit: this.audit },
+                runId,
+              );
+            },
+          },
+          // The target has to survive the port: dropping it here is what made every dispatch
+          // ask "is any provider healthy?" instead of "is the one this run will use healthy?".
+          capacity: { refreshForDispatch: (target) => this.capacity.refreshForDispatch(target) },
+          // A run continuity paused at CEO review goes back to it only with its human gate satisfied.
+          ceoReview: { humanGateStatus: (runId) => this.ceo.humanGateStatus(runId) },
+          workReadiness: this.workReadiness,
+        },
         { hasRoleScoped: (provider) => this.providers.hasRoleScoped(provider) },
       );
       this.#completionAuthorities = this.runs.issueCompletionAuthorities();
       this.manifestGrants = new ManifestActivationGrants(this.db, this.clock, this.artifacts, this.runs, this.bindings);
       this.projects.attachManifestGrants(this.manifestGrants);
+      const githubKernelOptions = config.githubKernelOptions ?? (config.githubClient
+        ? {}
+        : {
+            // A successful merge starts GitHub Actions asynchronously. Fifteen minutes is
+            // enough for dispatch and a normal project-ci job, while remaining bounded.
+            postMergePollAttempts: 60,
+            postMergePollIntervalMs: 15_000,
+          });
+      this.github = new GitHubKernel(
+        this.db, this.clock, this.audit, this.artifacts, this.credentials,
+        this.repositories, this.runs, this.projects, this.guard,
+        // FIX-FINALIZER-DIGEST — the GitHub kernel compares its payload with the production gate's one
+        // human-gate resolution: the status and the binding the daemon finalizer names, resolved again at
+        // publish and at merge. It never reinterprets APPROVAL artifacts or ingress receipts itself.
+        { humanGateStatus: (runId) => this.ceo.humanGateBinding(runId) },
+        config.githubClient,
+        // #1268 — the merge commit GitHub creates is checked by the same CommitLore a worker turn commits through.
+        { checkMergeCommit: mergeCommitCheck(config.commitlore ?? createCommitLoreCliPort()), ...githubKernelOptions },
+      );
       this.verification = new VerificationEngine(
         this.db, this.clock, this.audit, this.artifacts, this.#evidenceWriters.VERIFICATION,
         this.repositories, this.worktrees, this.claims, this.guard, this.telemetry,
+        {
+          ci: this.github.ciEvidenceSource(),
+          manifests: (digest) => this.projects.manifest(digest),
+          runs: (runId) => this.runs.get(runId),
+        },
       );
       // CEO msg_e91da929 — the per-project reviewers apply only when the file is readable and well formed;
       // otherwise none applies and the refusal is recorded and reported. An entry naming a provider that is
@@ -671,6 +731,12 @@ export class ControlPlane {
           evidence: { path: reviewerFile.path, projectId, ...ignored, reviewerModel: globalReviewer.model },
         });
       }
+      // The shared packet-reviewer predicate, read from the raw reviewer adapter (the registry hands
+      // out only wrapped ones): the gate may pass over its preferred reviewer only when this says
+      // UNCONFIGURED. Only the Codex adapter has such a scope.
+      const reviewerAdapters = registrations
+        .filter(({ roles }) => roles === undefined || roles.includes(Role.BLIND_REVIEWER))
+        .map(({ adapter }) => adapter);
       this.review = new BlindReviewGate(
         this.clock, this.db, this.audit, this.artifacts, this.#evidenceWriters.BLIND_REVIEW,
         this.sessions, this.bindings, this.providers, this.repositories, this.telemetry,
@@ -680,21 +746,28 @@ export class ControlPlane {
           ...(projectReviewers.byProject.size === 0 ? {} : { projects: projectReviewers.byProject }),
           ...(projectReviewers.refusedProjects.size === 0 ? {} : { refusedProjects: projectReviewers.refusedProjects }),
         },
+        {
+          verifyOriginalRecord: file => {
+            const manifest = this.projects.list().map(project => this.projects.activeManifest(project.projectId)?.manifest)
+              .find(manifest => manifest?.repositories.some(repo => repo.remote.toLowerCase() === file.github?.repositoryIdentity.toLowerCase())) ?? null;
+            return verifyReviewGithubEntry(config.githubClient ?? new GhCliGitHubClient(), file, manifest);
+          },
+          capacity: { refreshForBlindReview: (target) => this.capacity.refreshForBlindReview(target) },
+          packetReviewerScope: (provider) => {
+            const adapter = reviewerAdapters.find((candidate) => candidate.provider === provider);
+            return adapter instanceof CodexCliAdapter ? adapter.packetReviewerScope() : null;
+          },
+        },
         config.reviewerEgress?.providerEndpoints ?? REVIEWER_PROVIDER_ENDPOINTS,
       );
       this.capacity = new CapacityMonitor(
-        this.db, this.clock, this.audit, this.providers, this.telemetry, config.capacity,
+        this.db, this.clock, this.audit, this.providers, this.telemetry,
+        { providerFailureContinuity: { evaluate: (reason) => this.continuity.evaluate(reason) } },
+        config.capacity,
       );
       // Provider operations must observe capacity through the same monitor that dispatch
       // uses; otherwise the runtime wrapper is present but no production adapter reaches it.
       this.providers.attachCapacity(this.capacity);
-      this.tasks.attach({
-        capacity: {
-          refreshForWorkerFanout: (target) => this.capacity.refreshForWorkerFanout(target),
-          workerReserveDemand: (provider, role) => this.capacity.workerReserveDemand(provider, role),
-          hasRoleScoped: (provider) => this.providers.hasRoleScoped(provider),
-        },
-      });
       this.commitlore = config.commitlore ?? createCommitLoreCliPort();
       // #512 — the worker turn launches through the WORKER role's adapter, whose writable invocation
       // passes the same guard-backed broker as every other runtime write.
@@ -708,82 +781,102 @@ export class ControlPlane {
         // #1242 — a dependent task's base, when its target is first recorded at its run; the pipeline is built below.
         predecessorBase: (input) => this.pipeline.predecessorBase(input),
       }, { ...(config.importRoot === undefined ? {} : { importRoot: config.importRoot }), ...(config.commitlore === undefined ? {} : { commitlore: config.commitlore }) });
-      // S2 — a run's claim on its checkout passes to its next claim only when the runner says nothing
-      // a turn of that run started can still write the checkout.
-      this.claims.attach({
-        checkoutWriter: (runId, worktreeId) => this.workerTurns.checkoutWriter(runId, worktreeId),
-        candidateBranches: (runId) => this.candidateBranches(runId, config.workspaceProbe ?? realWorkspaceProbe),
-      });
-      // The shared packet-reviewer predicate, read from the raw reviewer adapter (the registry hands
-      // out only wrapped ones): the gate may pass over its preferred reviewer only when this says
-      // UNCONFIGURED. Only the Codex adapter has such a scope.
-      const reviewerAdapters = registrations
-        .filter(({ roles }) => roles === undefined || roles.includes(Role.BLIND_REVIEWER))
-        .map(({ adapter }) => adapter);
-      this.review.attach({
-        verifyOriginalRecord: file => {
-          const manifest = this.projects.list().map(project => this.projects.activeManifest(project.projectId)?.manifest)
-            .find(manifest => manifest?.repositories.some(repo => repo.remote.toLowerCase() === file.github?.repositoryIdentity.toLowerCase())) ?? null;
-          return verifyReviewGithubEntry(config.githubClient ?? new GhCliGitHubClient(), file, manifest);
-        },
-        capacity: { refreshForBlindReview: (target) => this.capacity.refreshForBlindReview(target) },
-        packetReviewerScope: (provider) => {
-          const adapter = reviewerAdapters.find((candidate) => candidate.provider === provider);
-          return adapter instanceof CodexCliAdapter ? adapter.packetReviewerScope() : null;
-        },
-      });
       this.continuity = new ContinuityKernel(
         this.db, this.clock, this.audit, this.capacity, this.providers,
-        this.projects, this.runs, this.sessions, this.bindings, this.telemetry, runtimeRoot,
-      );
-      this.capacity.attach({
-        providerFailureContinuity: {
-          evaluate: (reason) => this.continuity.evaluate(reason),
+        this.projects, this.runs, this.sessions, this.bindings, this.telemetry,
+        {
+          readiness: { checkSession: (id) => this.doctor.sessionReadiness(id) },
+          bootstrapRecovery: {
+            recover: (roleKey) => this.bootstrapCtos.recover(roleKey),
+            backingOff: (roleKey) => this.bootstrapCtos.backingOff(roleKey),
+          },
         },
+        runtimeRoot,
+      );
+      this.ownerAuthority = new OwnerAuthority(this.db, config.ownerIdentities ?? [], this.clock);
+      this.sessionAttestations = new SessionAttestations(this.sessions, this.audit);
+      this.sessionRuntime = new ProvisionedSessionRuntime({
+        providers: this.providers,
+        sessions: this.sessions,
+        bindings: this.bindings,
+        attestations: this.sessionAttestations,
+        audit: this.audit,
+        outbox: this.outbox,
+        runs: this.runs,
       });
       this.cto = new CtoLifecycle(
         this.db, this.clock, this.audit, this.projects, this.sessions, this.bindings,
         this.providers, this.outbox, this.runs,
         config.ctoPreference ?? { provider: "claude", model: "opus", effort: null },
+        {
+          readiness: { checkSession: (id) => this.doctor.sessionReadiness(id) },
+          ownerAuthority: this.ownerAuthority,
+          // §10.1's recipient is intentionally unbound until this acknowledgement switches
+          // generations. The session secret is therefore the authentication proof here; the
+          // lifecycle validates the delivered envelope and incarnation before it switches.
+          handoffAuthentication: {
+            verifyHandoffAcknowledgement: (acknowledgement) => {
+              const session = this.sessions.verifySecret(
+                acknowledgement.sessionId,
+                acknowledgement.sessionSecret,
+              );
+              if (!session.allowed) {
+                return deny(
+                  ReasonCode.HANDOFF_ACK_AUTHENTICATION_FAILED,
+                  "handoff acknowledgement session secret did not authenticate its recipient",
+                  { sessionId: acknowledgement.sessionId, authenticationReason: session.reasonCode },
+                );
+              }
+              if (session.value.incarnation !== acknowledgement.sessionIncarnation) {
+                return deny(
+                  ReasonCode.HANDOFF_ACK_AUTHENTICATION_FAILED,
+                  "handoff acknowledgement belongs to a stale session incarnation",
+                  {
+                    sessionId: acknowledgement.sessionId,
+                    acknowledgementIncarnation: acknowledgement.sessionIncarnation,
+                    currentIncarnation: session.value.incarnation,
+                  },
+                );
+              }
+              return allow(ReasonCode.OK, undefined);
+            },
+          },
+          sessionRuntime: this.sessionRuntime,
+        },
         runtimeRoot,
       );
+      this.bootstrapApplications = new BootstrapApplications(this.db, this.clock, this.audit);
       this.ceo = new ProductionGate(
         this.db, this.clock, this.audit, this.artifacts,
         this.#evidenceWriters.PRODUCTION_READY_PACKET,
         this.#completionAuthorities,
         this.runs, this.tasks, this.bindings, this.outbox, this.telemetry,
+        {
+          continuity: this.continuity,
+          ownerAuthority: this.ownerAuthority,
+          bootstrapActivation: {
+            finalizeBootstrapActivationConfirm: (input) => this.bootstrap.finalizeBootstrapActivationConfirm(input),
+          },
+          bootstrapApplications: this.bootstrapApplications,
+          // #246 C3, review 1076-R1-02 — the chain the CEO decision completes on; its finalizer asks too.
+          bootstrapCompletionChain: {
+            verifyCompletionChain: (runId, digest) => this.bootstrapProducer.verifyCompletionChain(runId, digest),
+          },
+          // S10 (#246 b), S10-R1-01 — the predicate a human-gate item linked to the owner's T3 approval is judged on.
+          sourceReadLeases: this.guard,
+          // #246 B2-b — a CONTRACT_CHANGE CONFIRM admits against and issues its activation grant here.
+          manifestGrants: this.manifestGrants,
+        },
       );
 
       this.pipeline = new CandidatePipeline(
         this.db, this.clock, this.audit, this.artifacts, this.runs, this.tasks, this.projects,
         this.repositories, this.verification, this.review, this.review.controlPlaneInvoker(), this.ceo, this.bindings, this.outbox,
         this.telemetry, this.guard,
+        { continuity: this.continuity, commitlore: this.commitlore },
       );
-      if (config.commitlore !== undefined) this.pipeline.attach({ commitlore: config.commitlore });
 
-      const githubKernelOptions = config.githubKernelOptions ?? (config.githubClient
-        ? {}
-        : {
-            // A successful merge starts GitHub Actions asynchronously. Fifteen minutes is
-            // enough for dispatch and a normal project-ci job, while remaining bounded.
-            postMergePollAttempts: 60,
-            postMergePollIntervalMs: 15_000,
-          });
-      this.github = new GitHubKernel(
-        this.db, this.clock, this.audit, this.artifacts, this.credentials,
-        this.repositories, this.runs, this.projects, this.guard,
-        config.githubClient,
-        // #1268 — the merge commit GitHub creates is checked by the same CommitLore a worker turn commits through.
-        { checkMergeCommit: mergeCommitCheck(config.commitlore ?? createCommitLoreCliPort()), ...githubKernelOptions },
-      );
-      this.verification.attachCi(this.github.ciEvidenceSource());
-      this.verification.attachManifests((digest) => this.projects.manifest(digest));
-      this.verification.attachRuns((runId) => this.runs.get(runId));
       this.verification.setProtectedRoots(verificationProtectedRoots(config));
-      this.repair = new RepairService(
-        this.db, this.clock, this.audit, this.artifacts, this.claims, this.worktrees,
-        this.repositories, this.guard, this.#repairWorktreeAuthority,
-      );
       this.workerCheckouts = new WorkerCheckouts(this.db, this.clock, this.audit, this.guard, this.#repairWorktreeAuthority, (worktree) => this.workerTurns.holdForMaintenance(worktree));
       this.doctor = new Doctor(
         this.db, this.clock, this.audit, this.projects, this.repositories, this.sessions,
@@ -797,50 +890,34 @@ export class ControlPlane {
         projectReviewers.refused,
         refusedProjectReviewers,
       );
-      this.watchdog = new Watchdog(this.db, this.clock, this.audit, this.doctor, this.claims, this.outbox);
       // An attempt the watchdog releases has its reviewer and verification children stopped, and its run's owner CTO
       // is told (#1344 C1). A restart's reconcile releases only the attempts this process does not run.
-      this.watchdog.attach({
+      this.watchdog = new Watchdog(this.db, this.clock, this.audit, this.doctor, this.claims, this.outbox, {
         attemptReleased: (attemptId) => this.pipeline.abortAttempt(attemptId),
         attemptRunsHere: (attemptId) => this.pipeline.runsAttempt(attemptId),
         ownerNotice: (released) => this.pipeline.noticeAttemptReleased(released),
       });
-      this.bootstrapApplications = new BootstrapApplications(this.db, this.clock, this.audit);
       const hostScript = config.residentProvisioner?.script ?? process.env["ACP_HOST_PROJECT_PROVISIONER"];
       this.hostProjectProvisioner = config.residentProvisioner?.port ?? (hostScript
         ? new ExecFileHostProjectProvisioner(hostScript,residentHome,dirname(config.databasePath),120_000,config.databasePath) : null);
       this.residentProjects = new ResidentProjectProvisioning(this.db,this.clock,
         this.hostProjectProvisioner,residentHome,locations.stateRoot,this.audit);
-      this.bootstrapAdoptions = new CanonicalCtoBootstrapAdoptions({
-        db: this.db, bindings: this.bindings, sessions: this.sessions, projects: this.projects,
-      });
       this.bootstrap = new BootstrapActivation(
         this.db, this.clock, this.audit, this.artifacts, this.projects, this.repositories,
-        this.runs, this.bindings, this.sessions, this.cto, this.doctor, this.ceo, this.outbox, this.residentProjects, !config.allowTestEvidenceWriters,
+        this.runs, this.bindings, this.sessions, this.cto, this.doctor, this.ceo, this.outbox,
+        this.bootstrapAdoptions,
+        // #246 C3, review 1076-R1-02 — the activation finalizer completes only on the chain the runner verifies.
+        { verifyCompletionChain: (runId, digest) => this.bootstrapProducer.verifyCompletionChain(runId, digest) },
+        this.residentProjects, !config.allowTestEvidenceWriters,
       );
-      this.bootstrap.attachCanonicalAdoptions(this.bootstrapAdoptions);
-
-      this.sessionAttestations = new SessionAttestations(this.sessions, this.audit);
-      this.sessionRuntime = new ProvisionedSessionRuntime({
-        providers: this.providers,
-        sessions: this.sessions,
-        bindings: this.bindings,
-        attestations: this.sessionAttestations,
-        audit: this.audit,
-        outbox: this.outbox,
-        runs: this.runs,
-      });
-      this.cto.attach({ sessionRuntime: this.sessionRuntime });
 
       this.bootstrapCtos = new BootstrapCtoStaffing(this.db, this.audit, {
         bindings: this.bindings,
         sessions: this.sessions,
         lifecycle: this.cto,
         runs: this.runs,
-      });
-      // #246 C1b — a revoked bootstrap CTO is recovered on its own session, from continuity's
-      // restore pass only: capacity, a resume probe, rotation, delivery, attestation, then its run.
-      this.bootstrapCtos.attach({
+        // #246 C1b — a revoked bootstrap CTO is recovered on its own session, from continuity's
+        // restore pass only: capacity, a resume probe, rotation, delivery, attestation, then its run.
         recovery: {
           clock: this.clock,
           capacity: this.capacity,
@@ -852,37 +929,7 @@ export class ControlPlane {
           outbox: this.outbox,
         },
       });
-      // An ESCALATION_REPLY is held for an owner's renewal only while this recovery can still renew it.
-      this.outbox.attachRenewalCheck((roleKey, generation) => this.bootstrapCtos.renewalPossible(roleKey, generation));
-      this.continuity.attach({
-        bootstrapRecovery: {
-          recover: (roleKey) => this.bootstrapCtos.recover(roleKey),
-          backingOff: (roleKey) => this.bootstrapCtos.backingOff(roleKey),
-        },
-      });
 
-      this.workerRetirement = new WorkerRetirement(this.db, this.audit, {
-        bindings: this.bindings,
-        sessions: this.sessions,
-        providers: this.providers,
-      });
-
-      // Close the dependency cycles with narrow ports.
-      this.runs.attach({
-        cto: {
-          ensurePrimaryCto: (projectId, runId) => this.cto.ensurePrimaryCto(projectId, runId),
-          isDraining: (projectId) => this.cto.isDraining(projectId),
-          replacesFailedPrimaryCto: (projectId, sessionId, generation) => this.cto.replacesFailedPrimaryCto(projectId, sessionId, generation),
-          plannedProvider: (projectId) => this.cto.plannedProvider(projectId),
-        },
-        bootstrapCto: this.bootstrapCtos,
-        bootstrapAdoption: this.bootstrapAdoptions,
-        workerRetirement: this.workerRetirement,
-        // The target has to survive the port: dropping it here is what made every dispatch
-        // ask "is any provider healthy?" instead of "is the one this run will use healthy?".
-        capacity: { refreshForDispatch: (target) => this.capacity.refreshForDispatch(target) },
-      });
-      this.ownerAuthority = new OwnerAuthority(this.db, config.ownerIdentities ?? [], this.clock);
       // #246 C3, review 1076-R2 — the production port asks the attempt's authority at the moment each
       // write request starts, after any read the port method makes first. #1240 — a Repo Factory
       // project's STANDARD_WORK issues go through the same port, under their own write guard.
@@ -911,91 +958,12 @@ export class ControlPlane {
         // #246 B3 — runs only for a manifest whose CommitLore mode is required.
         commitlore: config.repoFactory?.commitlore ?? createCommitLoreCliPort(),
       });
-      // FIX-FINALIZER-DIGEST — the GitHub kernel compares its payload with the production gate's one
-      // human-gate resolution: the status and the binding the daemon finalizer names, resolved again at
-      // publish and at merge. It never reinterprets APPROVAL artifacts or ingress receipts itself.
-      this.github.attach({
-        humanGateStatus: { humanGateStatus: (runId) => this.ceo.humanGateBinding(runId) },
-      });
-      this.cto.attach({
-        ownerAuthority: this.ownerAuthority,
-        // §10.1's recipient is intentionally unbound until this acknowledgement switches
-        // generations. The session secret is therefore the authentication proof here; the
-        // lifecycle validates the delivered envelope and incarnation before it switches.
-        handoffAuthentication: {
-          verifyHandoffAcknowledgement: (acknowledgement) => {
-            const session = this.sessions.verifySecret(
-              acknowledgement.sessionId,
-              acknowledgement.sessionSecret,
-            );
-            if (!session.allowed) {
-              return deny(
-                ReasonCode.HANDOFF_ACK_AUTHENTICATION_FAILED,
-                "handoff acknowledgement session secret did not authenticate its recipient",
-                { sessionId: acknowledgement.sessionId, authenticationReason: session.reasonCode },
-              );
-            }
-            if (session.value.incarnation !== acknowledgement.sessionIncarnation) {
-              return deny(
-                ReasonCode.HANDOFF_ACK_AUTHENTICATION_FAILED,
-                "handoff acknowledgement belongs to a stale session incarnation",
-                {
-                  sessionId: acknowledgement.sessionId,
-                  acknowledgementIncarnation: acknowledgement.sessionIncarnation,
-                  currentIncarnation: session.value.incarnation,
-                },
-              );
-            }
-            return allow(ReasonCode.OK, undefined);
-          },
-        },
-      });
-      // #246 C3, review 1076-R1-02 — the activation finalizer completes only on the chain the runner verifies.
-      this.bootstrap.attachCompletionChain(this.bootstrapProducer);
       // #246 C3 — the reservation release is a repair the bootstrap runner verifies and performs.
-      this.repair.attach({ ownerAuthority: this.ownerAuthority, bootstrapRecovery: this.bootstrapProducer });
-      // #1189 B14 — a bootstrap at CEO review is not cancelled while its CONFIRM's application runs, and a
-      // cancelled one's reservation is released once its cancel commits, by that same proof.
-      this.runs.attach({
-        cancelSettlement: {
-          applicationInFlight: (runId) => this.bootstrapProducer.applicationInFlight(runId),
-          afterBootstrapCancel: (runId) => {
-            releaseCancelledBootstrapReservation(
-              { runner: this.bootstrapProducer, applications: this.bootstrapApplications, audit: this.audit },
-              runId,
-            );
-          },
-        },
-      });
-      this.ceo.attach({
-        ownerAuthority: this.ownerAuthority,
-        bootstrapActivation: {
-          finalizeBootstrapActivationConfirm: (input) => this.bootstrap.finalizeBootstrapActivationConfirm(input),
-        },
-        bootstrapApplications: this.bootstrapApplications,
-        // #246 C3, review 1076-R1-02 — the chain the CEO decision completes on; its finalizer asks too.
-        bootstrapCompletionChain: this.bootstrapProducer,
-        // S10 (#246 b), S10-R1-01 — the predicate a human-gate item linked to the owner's T3 approval is judged on.
-        sourceReadLeases: this.guard,
-        // #246 B2-b — a CONTRACT_CHANGE CONFIRM admits against and issues its activation grant here.
-        manifestGrants: this.manifestGrants,
-        continuity: {
-          mode: () => this.continuity.mode(),
-          modeAgeMs: () => this.continuity.modeAgeMs(),
-          assertCompletionAllowed: (runId) => this.continuity.assertCompletionAllowed(runId),
-          evaluate: (reason) => this.continuity.evaluate(reason),
-        },
-      });
-      this.pipeline.attach({
-        continuity: { evaluate: (reason) => this.continuity.evaluate(reason) },
-      });
-      // A run continuity paused at CEO review goes back to it only with its human gate satisfied.
-      this.runs.attach({
-        ceoReview: { humanGateStatus: (runId) => this.ceo.humanGateStatus(runId) },
-        workReadiness: this.workReadiness,
-      });
-      this.cto.attach({ readiness: { checkSession: (id) => this.doctor.sessionReadiness(id) } });
-      this.continuity.attach({ readiness: { checkSession: (id) => this.doctor.sessionReadiness(id) } });
+      this.repair = new RepairService(
+        this.db, this.clock, this.audit, this.artifacts, this.claims, this.worktrees,
+        this.repositories, this.guard, this.#repairWorktreeAuthority,
+        { ownerAuthority: this.ownerAuthority, bootstrapRecovery: this.bootstrapProducer },
+      );
       this.workers = new WorkerStaffing(this.db, this.clock, this.audit, {
         runs: this.runs,
         tasks: this.tasks,

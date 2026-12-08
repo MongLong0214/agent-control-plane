@@ -8,6 +8,7 @@ import { ReasonCode } from "../core/reason-codes.ts";
 import type { AuditLog } from "../db/audit.ts";
 import type { Db } from "../db/database.ts";
 import { RunState } from "../domain/types.ts";
+import { RESOURCE_CLAIM_LIFECYCLE, transition } from "../domain/lifecycles.ts";
 import { canonical } from "../guard/workspace-probe.ts";
 import { identityChainJson } from "../registry/repository-identity-chain.ts";
 import type { BindingRegistry } from "../session/binding-registry.ts";
@@ -80,9 +81,6 @@ export interface CheckoutWriterFact {
  * (`WorkerTurnRunner.checkoutWriter`): null only when nothing a turn of that run started can write it.
  */
 export type CheckoutWriter = (runId: string, worktreeId: string) => CheckoutWriterFact | null;
-
-/** A registry with no runner attached cannot tell that a writer is gone, so it never hands a claim over. */
-const NO_RUNNER: CheckoutWriterFact = { reason: "no worker runner answers for the checkout", evidence: {} };
 
 /** The run's own HELD worktree claim on a checkout, which a hand-over releases with its acquisition. */
 interface EarlierClaim {
@@ -212,19 +210,12 @@ export class ClaimRegistry {
     private readonly clock: Clock,
     private readonly audit: AuditLog,
     private readonly bindings: BindingRegistry,
+    private readonly ports: { checkoutWriter: CheckoutWriter; candidateBranches: CandidateBranches },
   ) {}
-
-  #checkoutWriter: CheckoutWriter | null = null;
-  #candidateBranches: CandidateBranches | null = null;
-
-  attach(ports: { checkoutWriter: CheckoutWriter; candidateBranches?: CandidateBranches }): void {
-    this.#checkoutWriter = ports.checkoutWriter;
-    this.#candidateBranches = ports.candidateBranches ?? null;
-  }
 
   /** The branches of `repositoryIdentity` the run's current frozen candidate merges; none without such a candidate. */
   private mergedBranches(runId: string, repositoryIdentity: string): readonly string[] {
-    return this.#candidateBranches?.(runId).get(repositoryIdentity) ?? [];
+    return this.ports.candidateBranches(runId).get(repositoryIdentity) ?? [];
   }
 
   /** Every claim read uses the same lease boundary as acquisition. */
@@ -426,7 +417,7 @@ export class ClaimRegistry {
       [request.repositoryIdentity, worktree, request.runId],
     );
     if (!held) return allow(ReasonCode.OK, null);
-    const writer = this.#checkoutWriter ? this.#checkoutWriter(request.runId, worktree) : NO_RUNNER;
+    const writer = this.ports.checkoutWriter(request.runId, worktree);
     if (writer) {
       return deny(
         ReasonCode.CLAIM_WORKTREE_CONFLICT,
@@ -466,11 +457,10 @@ export class ClaimRegistry {
    * millisecond, is not one of them.
    */
   private handOver(request: ClaimRequest, earlier: EarlierClaim, now: string): void {
-    const released = this.db.run(
-      `UPDATE resource_claims SET status = 'RELEASED', released_at = ?
-        WHERE status = 'HELD' AND run_id = ? AND claim_id >= ? AND claim_id < ?`,
-      [now, request.runId, `${earlier.acquisition}.`, `${earlier.acquisition}/`],
-    ).changes;
+    const released = transition(this.db, RESOURCE_CLAIM_LIFECYCLE, {
+      from: ["HELD"], to: "RELEASED", set: "released_at = ?", setParams: [now],
+      where: "run_id = ? AND claim_id >= ? AND claim_id < ?", params: [request.runId, `${earlier.acquisition}.`, `${earlier.acquisition}/`],
+    });
     this.audit.record({
       kind: "CLAIM_RELEASED",
       runId: request.runId,
@@ -572,10 +562,9 @@ export class ClaimRegistry {
         if (kept) return kept;
       }
 
-      this.db.run(
-        `UPDATE resource_claims SET status = 'RELEASED', released_at = ? WHERE claim_id = ? AND status = 'HELD'`,
-        [this.clock.nowIso(), claimId],
-      );
+      transition(this.db, RESOURCE_CLAIM_LIFECYCLE, {
+        from: ["HELD"], to: "RELEASED", set: "released_at = ?", setParams: [this.clock.nowIso()], where: "claim_id = ?", params: [claimId],
+      });
       this.audit.record({ kind: "CLAIM_RELEASED", runId: row.run_id, evidence: { claimId } });
       return allow(ReasonCode.OK, undefined);
     });
@@ -631,11 +620,9 @@ export class ClaimRegistry {
   }
 
   releaseRun(runId: string): number {
-    const changes = this.db.run(
-      `UPDATE resource_claims SET status = 'RELEASED', released_at = ?
-        WHERE run_id = ? AND status = 'HELD'`,
-      [this.clock.nowIso(), runId],
-    ).changes;
+    const changes = transition(this.db, RESOURCE_CLAIM_LIFECYCLE, {
+      from: ["HELD"], to: "RELEASED", set: "released_at = ?", setParams: [this.clock.nowIso()], where: "run_id = ?", params: [runId],
+    });
     if (changes > 0) {
       this.audit.record({ kind: "CLAIM_RELEASED", runId, evidence: { released: changes } });
     }
@@ -647,10 +634,9 @@ export class ClaimRegistry {
    * session cannot block a repository forever (§23.3).
    */
   expireOverdue(): number {
-    return this.db.run(
-      `UPDATE resource_claims SET status = 'EXPIRED' WHERE status = 'HELD' AND expires_at <= ?`,
-      [this.clock.nowIso()],
-    ).changes;
+    return transition(this.db, RESOURCE_CLAIM_LIFECYCLE, {
+      from: ["HELD"], to: "EXPIRED", where: "expires_at <= ?", params: [this.clock.nowIso()],
+    });
   }
 
   heldByRun(runId: string): ClaimRecord[] {

@@ -84,14 +84,16 @@ import { ReviewerEgressError } from "../runtime/reviewer-egress.ts";
 import type { BindingRegistry } from "../session/binding-registry.ts";
 import type { SessionRegistry } from "../session/session-registry.ts";
 import {
+  snapshotCoverageTargets,
+} from "../snapshot/candidate-snapshot.ts";
+import {
   type CandidateSnapshot,
   type SnapshotImport,
   type SnapshotRefusedImport,
   type SnapshotReviewEvidence,
   CANDIDATE_SNAPSHOT_SCHEMA_ID,
   candidateSnapshotDigest,
-  snapshotCoverageTargets,
-} from "../snapshot/candidate-snapshot.ts";
+} from "../domain/candidate-snapshot.ts";
 import { IMPORT_INSPECTION_LIMITS } from "../run/task-import.ts";
 import type { Telemetry } from "../telemetry/telemetry.ts";
 import type { VerificationReport } from "../verify/verification-engine.ts";
@@ -840,10 +842,7 @@ export type PacketReviewerScopePort = (provider: string) => (PacketReviewerScope
 
 export class BlindReviewGate {
   readonly #pipelineCapability = Symbol("blind-review-control-plane");
-  #capacity: BlindReviewCapacityGate | null = null;
-  #packetScope: PacketReviewerScopePort | null = null;
   #servingRuntimeEventId: number | null = null;
-  #verifyOriginalRecord: ((file: ReviewEvidenceFile) => Promise<ReviewRecordVerification>) | undefined;
   constructor(
     private readonly clock: Clock,
     private readonly db: Db,
@@ -868,16 +867,18 @@ export class BlindReviewGate {
       /** Projects whose own reviewer names a provider that cannot review: their reviews are refused. */
       refusedProjects?: ReadonlyMap<string, RefusedProjectReviewer>;
     },
+    private readonly ports: {
+      capacity: BlindReviewCapacityGate;
+      packetReviewerScope: PacketReviewerScopePort;
+      verifyOriginalRecord(file: ReviewEvidenceFile): Promise<ReviewRecordVerification>;
+    },
     /** The same daemon-owned endpoint policy supplied to production CLI adapters. */
     private readonly reviewerEgressEndpoints: Readonly<Record<string, readonly string[]>> = REVIEWER_PROVIDER_ENDPOINTS,
   ) {}
 
-  /** Closed by the production composition root once the capacity monitor exists. */
-  attach(ports: { capacity?: BlindReviewCapacityGate; packetReviewerScope?: PacketReviewerScopePort; servingRuntimeEventId?: number; verifyOriginalRecord?: (file: ReviewEvidenceFile) => Promise<ReviewRecordVerification> }): void {
-    if (ports.servingRuntimeEventId !== undefined) this.#servingRuntimeEventId = ports.servingRuntimeEventId;
-    if (ports.verifyOriginalRecord) this.#verifyOriginalRecord = ports.verifyOriginalRecord;
-    if (ports.capacity) this.#capacity = ports.capacity;
-    if (ports.packetReviewerScope) this.#packetScope = ports.packetReviewerScope;
+  /** The daemon names the runtime it serves once it has recorded it. */
+  attach(ports: { servingRuntimeEventId: number }): void {
+    this.#servingRuntimeEventId = ports.servingRuntimeEventId;
   }
 
   /** §18.2 — CTO and Hermes do not invoke the review. */
@@ -1074,7 +1075,7 @@ export class BlindReviewGate {
     const context: BootstrapReviewContext = {
       deployment: bootstrapServingRuntime(this.audit, this.#servingRuntimeEventId),
       lifecycle: bootstrapCodeGuarantees(),
-      originalRecords: await originalReviewRecords(inputs.reviewEvidence, this.#verifyOriginalRecord),
+      originalRecords: await originalReviewRecords(inputs.reviewEvidence, this.ports.verifyOriginalRecord),
     };
     // The review starting is real progress, after its preparation: an attempt that no longer holds the
     // run starts no reviewer and records no review context.
@@ -1577,7 +1578,7 @@ export class BlindReviewGate {
       // Unknown registry scope is not an availability proof authorizing fallback.
       const scope = this.reviewerScope(preference.provider);
       if (!scope.allowed) return scope;
-      const packetScope = this.#packetScope?.(preference.provider) ?? null;
+      const packetScope = this.ports.packetReviewerScope(preference.provider);
       if (isPreferred && packetScope?.state === "UNCONFIGURED") {
         attempts.push({ preference, reason: REVIEWER_FALLBACK_SCOPE_UNCONFIGURED });
         continue;
@@ -3149,15 +3150,10 @@ export class BlindReviewGate {
     }
   }
 
-  /**
-   * Standalone unit gates may exercise packet parsing without a composition root. Every
-   * production `ControlPlane` attaches this port; its presence makes reviewer capacity a
-   * precondition instead of a best-effort probe hidden in the runtime adapter.
-   */
+  /** Reviewer capacity is a precondition, not a best-effort probe hidden in the runtime adapter. */
   private async admitReviewer(provider: string, scope = this.reviewerScope(provider)): Promise<Decision<void>> {
     if (!scope.allowed) return scope;
-    if (!this.#capacity) return allow(ReasonCode.OK, undefined);
-    return this.#capacity.refreshForBlindReview({
+    return this.ports.capacity.refreshForBlindReview({
       provider,
       ...(scope.value ? { role: Role.BLIND_REVIEWER } : {}),
       capabilities: ["blind-review"],

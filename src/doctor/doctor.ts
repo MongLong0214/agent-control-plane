@@ -18,7 +18,7 @@ import type { AuditLog } from "../db/audit.ts";
 import type { Db } from "../db/database.ts";
 import { strandedBootstrapApplications } from "../bootstrap/bootstrap-applications.ts";
 import { contractChangeRunsWithoutGrant } from "../registry/manifest-activation-grants.ts";
-import { probeSessionLiveness } from "../daemon/dead-binding-recovery.ts";
+import { probeSessionLiveness } from "../session/session-liveness.ts";
 import { RoleScopeUnreadable, type CtoProcessReader, ctoProcessesFor, ctoRoleScope, snapshotCtoProcesses, systemCtoProcessReader } from "../cto/one-cto-per-project.ts";
 import { ctoTranscriptPath, longReasons, measureConversation, refreshLimitsFromEnv } from "../cto/cto-conversation.ts";
 import { isRetiredModel } from "../domain/fixed-role-runtime.ts";

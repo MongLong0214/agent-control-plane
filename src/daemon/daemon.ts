@@ -4,23 +4,12 @@ import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import type { ControlPlane } from "../app/control-plane.ts";
-import { retryDeferredNotices } from "../ceo/ceo-incident-notices.ts";
-import { routeOwnerlessStalls, routePostMergeStall } from "../ceo/ownerless-stalls.ts";
+import { routePostMergeStall } from "../ceo/ownerless-stalls.ts";
 import { outboxDeliveryReadback } from "../outbox/outbox.ts";
 import { AGENTCTL_CAPACITY_OBSERVATION_SOURCE, RefreshTrigger } from "../capacity/capacity-monitor.ts";
 import { COLLECTOR_TIMEOUT_MS } from "../capacity/usage-collectors.ts";
 import { RECONCILE_SWEEP_BUDGET_MS } from "../conversation/turn-coordinator.ts";
-import {
-  CONTINUITY_INCOMPLETE_FAILOVER_REVOCATION_REASON,
-  CONTINUITY_RUNTIME_CREDENTIAL_LOST_REASON,
-  CONTINUITY_RUNTIME_LOST_REVOCATION_REASON,
-  type RequiredRole,
-  type RoleCoveragePlan,
-  coverageRevocationReason,
-} from "../continuity/continuity-kernel.ts";
 import { digestOf } from "../core/digest.ts";
-import { readProcessStartToken } from "../core/process-argv.ts";
-import { lstartSecondStartMs, nativeStartIsInLstartSecond } from "../core/process-identity.ts";
 import { acpError, type Decision, allow, deny, isAcpError } from "../core/errors.ts";
 import { normalizeRemoteIdentity } from "../core/ids.ts";
 import { parseGitHubIdentity } from "../bootstrap/github-write-port.ts";
@@ -33,25 +22,10 @@ import { ReasonCode, type ReasonCode as ReasonCodeValue } from "../core/reason-c
 import type { BuzzMentionCounters } from "../buzz/buzz-mention-subscriber.ts";
 import {
   CONTINUITY_MODE_MAX_AGE_MS,
-  CONTINUITY_PAUSE_INCOMPLETE_FAILOVER_REASON,
-  CONTINUITY_PAUSE_OWNER_FIELDS,
-  CONTINUITY_PAUSE_RUNTIME_LOST_REASON,
 } from "../run/run-engine.ts";
-import { BOOTSTRAP_PLAN_TASKS, receiptProcessIsRunning } from "../run/task-graph.ts";
-import { TERMINAL_RUN_STATES } from "../domain/run-state.ts";
-import {
-  BOOTSTRAP_PLAN_RECOVERY_WAKE,
-  BOOTSTRAP_RESULT_RECOVERY_WAKE,
-  BOOTSTRAP_REVIEW_RETRY_WAKE,
-  SESSION_WAKE_TRIGGER_COMPLETED,
-  ProvisionedSessionRuntime,
-  planRecoveryTriggerId,
-  planRecoveryTriggerKind,
-  resultRecoveryTriggerId,
-  resultRecoveryTriggerKind,
-  reviewRetryTriggerId,
-  reviewRetryTriggerKind,
-  } from "../runtime/provisioned-session-runtime.ts";
+import { receiptProcessIsRunning } from "../run/task-graph.ts";
+import { wakeBootstrapPlanRecovery, wakeBootstrapResultRecovery } from "../bootstrap/bootstrap-plan-recovery.ts";
+import { type ContinuityReconcileReport, routeCeoIncidents, runContinuityReconciliation } from "../continuity/continuity-reconcile.ts";
 import {
   resolveDoctorHealth,
   type DoctorHealthAttempt,
@@ -60,9 +34,8 @@ import {
   type DoctorScope,
   type Finding,
 } from "../doctor/doctor.ts";
-import { isProjectlessBootstrap } from "../bootstrap/bootstrap-plan.ts";
 import { REPAIR_OWNER_APPROVAL_OPERATION } from "../doctor/repair.ts";
-import { OWNERLESS_STALL_OWED, type ReleasedPipelineAttempt } from "../doctor/watchdog.ts";
+import type { ReleasedPipelineAttempt } from "../doctor/watchdog.ts";
 import { StopFailure } from "./graceful-stop.ts";
 import { type CrashLoopFile, backoffSecondsFor, clearCrashLoopFile, countStartupFailure, readCrashLoopFile } from "./crash-loop.ts";
 import { reapOrphanedReviewerEgress } from "../runtime/reviewer-egress.ts";
@@ -77,10 +50,7 @@ import { EVERY_REPOSITORY_REACHED, FAILURE_CLEARED_REPORT, PROBING_DOCTOR_REPORT
 import { workHoldEvidence, workHoldReason } from "../core/work-readiness.ts";
 import { routeUnreleasedWorkerOrphans } from "../run/worker-orphan-routing.ts";
 import {
-  ArtifactKind,
   Role,
-  type RoleBinding,
-  type RunRow,
   RunState,
   SessionLifecycle,
   roleKeyFor,
@@ -98,7 +68,6 @@ import {
   DEFAULT_AGENT_WAIT_DEADLINES,
 } from "../ceo/agent-owned-waits.ts";
 import { ROLE_ATTACHMENT_OPERATION, RoleAttachmentCredentials } from "../session/role-attachment-credentials.ts";
-import type { SessionRecord } from "../session/session-registry.ts";
 import type { BuzzAdapter } from "../buzz/buzz-adapter.ts";
 import {
   ApprovedRunFinalizer,
@@ -107,12 +76,13 @@ import {
   type FinalizationResult,
 } from "./finalizer.ts";
 import {
-  probeSessionLiveness,
   recoverDeadCanonicalBinding,
   DEAD_BINDING_SWEEP_ACTOR,
 } from "./dead-binding-recovery.ts";
-import { SingleInstanceLock } from "./single-instance.ts";
-import { isAdoptedCanonicalRuntime } from "../registry/canonical-self-claim.ts";
+import {
+  probeSessionLiveness,
+} from "../session/session-liveness.ts";
+import { SingleInstanceLock } from "../db/single-instance.ts";
 import { readProcessGroup } from "../bootstrap/attempt-writer-group.ts";
 
 /**
@@ -161,9 +131,6 @@ const STARTUP_CAPACITY_REFRESH_BUDGET_MS = 15_000;
  * once. The window is dated from the hold's own audit row, so a daemon restart does not renew it.
  */
 export const COVERAGE_REVOCATION_GRACE_MS = 10 * 60_000;
-
-/** A start recorded in the kernel's own form rather than as `ps` lstart text. */
-const NATIVE_START_TOKEN = /^(?:darwin-tv|linux-clk):/;
 
 /**
  * What a full sweep may take, derived from the work rather than from a healthy day.
@@ -626,80 +593,6 @@ export interface AuthenticatedOperatorPeer {
   readonly actor: string;
   readonly incarnation: string;
 }
-
-/**
- * The result of reconciling a fresh coverage plan with the bindings that actually own
- * roles. A plan alone is diagnostic; these are the durable effects that make it real.
- */
-export interface ContinuityReconcileReport {
-  plan: RoleCoveragePlan;
-  reassigned: Array<{
-    roleKey: string;
-    fromGeneration: number;
-    toGeneration: number;
-    provider: string;
-  }>;
-  pausedRuns: Array<{ runId: string; roleKey: string; reasonCode: string }>;
-  unresolved: Array<{ roleKey: string; reasonCode: ReasonCode }>;
-  restored: string[];
-  restorationDeferred: Array<{ roleKey: string; reasonCode: string }>;
-  /** S-HOLD — continuity's own BLOCKED holds this pass released, and those it kept, with why. */
-  continuityHolds: ContinuityHoldReleaseReport;
-  /** The live runs this pass handed from a lost canonical CTO generation to its covering successor. */
-  predecessorRuns: PredecessorRunTakeoverReport;
-}
-
-/** S-HOLD — what one reconcile pass did with continuity's BLOCKED holds whose role it found covered. */
-export interface ContinuityHoldReleaseReport {
-  released: string[];
-  kept: Array<{ runId: string; why: string }>;
-}
-
-/**
- * What one reconcile pass did with the live runs still pinned to a lost generation of a covered canonical
- * CTO: those handed to it, those kept with why, and a role whose whole hand-over was refused and rolled back.
- */
-export interface PredecessorRunTakeoverReport {
-  takenOver: string[];
-  kept: Array<{ runId: string; why: string }>;
-  refused: Array<{ roleKey: string; reasonCode: string }>;
-}
-
-/** The owners one bootstrap PLAN recovery pass woke (`Daemon.wakeBootstrapPlanRecovery`). */
-export interface BootstrapPlanRecoveryReport {
-  woken: Array<{ runId: string; roleKey: string; bindingGeneration: number; messageId: string }>;
-}
-
-/** The owners one bootstrap result recovery pass woke (`Daemon.wakeBootstrapResultRecovery`). */
-export interface BootstrapResultRecoveryReport {
-  woken: Array<{
-    runId: string;
-    roleKey: string;
-    bindingGeneration: number;
-    planDigest: string;
-    /**
-     * Present on a review retry wake: the frozen candidate and the unavailable review it retries, or (#1344) the
-     * release of the attempt whose review it retries (`releasedAttemptId`, its release record's event).
-     */
-    retry?: { candidateSnapshotDigest: string; unavailableEventId: number; candidateFrozenEventId?: number; releasedAttemptId?: string };
-  }>;
-}
-
-/**
- * What moves a bootstrap run's trail on after a candidate's freeze, so that a legacy UNAVAILABLE row
- * after it can no longer be linked to that candidate (`Daemon.#legacyUnavailableFreeze`).
- */
-const LEGACY_RETRY_TRAIL_KINDS: readonly string[] = Object.freeze([
-  "CANDIDATE_FROZEN",
-  "CANDIDATE_PROMOTED",
-  "CANDIDATE_INVALIDATED",
-  "BLIND_REVIEW_UNAVAILABLE",
-  "BLIND_REVIEW_COMPLETED",
-  "BLIND_REVIEW_REJECTED",
-  "REVISION_RETURNED_TO_CTO",
-  "TASK_GRAPH_SUBMITTED",
-  BOOTSTRAP_PLAN_TASKS,
-]);
 
 interface TimerFailure {
   consecutiveFailures: number;
@@ -1679,7 +1572,7 @@ export class Daemon {
       // #1189 — a stranded bootstrap application or a CONTRACT_CHANGE run that cannot finish is routed to
       // the CEO once each, and a notice the outbox refused while its fact was kept is delivered; the watchdog
       // repeats the pass, and an incident already told to the current CEO sends nothing more.
-      await this.runPeriodic("ownerless_stall_routing", async () => { this.routeCeoIncidents(); });
+      await this.runPeriodic("ownerless_stall_routing", async () => { routeCeoIncidents(this.cp); });
       // Issue #246 — a bootstrap run that ended while no daemon was running left its BOOTSTRAP_CTO
       // bound or its session running; the watchdog repeats this, through the same backoff.
       await this.runPeriodic("bootstrap_cto_reclaim", () => this.reclaimBootstrapCtos());
@@ -1688,8 +1581,8 @@ export class Daemon {
       // wakes such an owner is a watchdog tick after its recovery; the marker keeps it once either way.
       // The same pass wakes, once per PLAN, an owner whose accepted PLAN has no result submitted.
       await this.runPeriodic("bootstrap_plan_recovery", async () => {
-        this.wakeBootstrapPlanRecovery();
-        this.wakeBootstrapResultRecovery();
+        wakeBootstrapPlanRecovery(this.cp);
+        wakeBootstrapResultRecovery(this.cp);
       });
       // #1189 — a CEO recovered while no daemon ran is given the reviews still pending, and a wait whose
       // deadline passed meanwhile takes its next step.
@@ -2258,227 +2151,7 @@ export class Daemon {
     if (this.#continuityReconciling) return null;
     this.#continuityReconciling = true;
     try {
-      const plan = await this.cp.continuity.evaluate(`daemon continuity reconciliation: ${reason}`);
-      const reassigned: ContinuityReconcileReport["reassigned"] = [];
-      const pausedRuns: ContinuityReconcileReport["pausedRuns"] = [];
-      const unresolved: ContinuityReconcileReport["unresolved"] = [];
-      // S-HOLD — the bindings this pass found covering their role, for the hold release after the loop.
-      const covered: RoleBinding[] = [];
-
-      for (const required of plan.requiredRoles) {
-        const current = this.cp.bindings.active(required.roleKey);
-        // An unbound role is deliberately not auto-created here. In particular, a fresh
-        // CEO needs the one-time possession-proven bootstrap path; continuity is allowed
-        // to replace an existing authority, not forge generation 1 for an absent one.
-        if (!current) continue;
-
-        // #246 C1b — a provisioned session holds its authority through a credential only this
-        // daemon's memory carries. One this daemon does not hold (a restart dropped it) can run no
-        // turn and authenticate nothing, however healthy its provider is: its run is paused and
-        // its binding revoked as owed, and the restore pass recovers the same session with a
-        // rotated credential. Its row is left READY; nothing about the conversation is lost.
-        if (ProvisionedSessionRuntime.drives(required.role)) {
-          if (!this.cp.sessionRuntime.holds(current.sessionId)) {
-            pausedRuns.push(...this.pauseAffectedRuns(required, CONTINUITY_RUNTIME_CREDENTIAL_LOST_REASON));
-            // A run held for a revision or a human keeps that hold, and its owner is recovered all
-            // the same (review ACP-C1B-03); `revokePausedBinding`'s BLOCKED-only exception would
-            // leave the binding with no credential behind it and nothing to recover.
-            this.revokePausedBinding(required, CONTINUITY_RUNTIME_CREDENTIAL_LOST_REASON, { allowHeldRuns: true });
-            continue;
-          }
-        }
-
-        const assignment = plan.assignments.find((candidate) => candidate.roleKey === required.roleKey);
-        const session = this.cp.sessions.get(current.sessionId);
-        // The role's question, not the provider's. This check holds `required.role` and was asking
-        // `current(provider)` anyway — and since #917 that row is not written again for a provider
-        // with role-scoped adapters, so the two readings of one provider can disagree at the same
-        // instant: `computeCoveragePlan` reads `currentForRole` and can say FULL_COVERAGE while this
-        // line reads a row nothing has touched. `continuity-kernel.ts` already composes them this
-        // way; the fallback keeps every provider without role-scoped adapters answering exactly as
-        // before.
-        const currentCapacity = session
-          ? this.cp.capacity.currentForRole(session.provider, required.role) ??
-            this.cp.capacity.current(session.provider)
-          : null;
-        // Quota/coverage readings are advisory. A live holder keeps its role and gets the
-        // next attempt; only loss of the session drives replacement or recovery.
-        // #1445 (R1) — a canonical PRIMARY_CTO is one conversation, and nothing restores it after a
-        // revocation, so only its own process proven DEAD (#1448's probe) loses it the role here. A quota
-        // reading never does, and neither does the provider's runtime probe (UNAVAILABLE): that runs the
-        // provider's binary and says nothing about this process. An unpinnable start token is not DEAD.
-        const canonical = required.role === Role.PRIMARY_CTO &&
-          isAdoptedCanonicalRuntime(this.cp.db, current.sessionId, current.assignmentId);
-        const currentStillCovered = session?.lifecycle === SessionLifecycle.READY &&
-          (canonical || currentCapacity?.runtimeHealth !== "UNAVAILABLE") &&
-          (currentCapacity?.runtimeHealth === "HEALTHY" || session.osPid === null || this.incumbentIsLive(session) ||
-            (canonical && probeSessionLiveness(session.osPid, session.osProcessStartedAt) !== "DEAD"));
-        // A new plan may prefer a recovered provider over an already healthy fallback.
-        // That is restoration, not failure, and §15.8 keeps the acting owner in place
-        // until the explicit non-preemptive restore path can safely move it.
-        if (currentStillCovered) {
-          this.releaseCoverageHold(required.roleKey, current.bindingGeneration, "the incumbent's provider covers the role again");
-          this.releaseContinuityReviewHolds(current);
-          covered.push(current);
-          continue;
-        }
-
-        if (!assignment?.provider) {
-          unresolved.push({
-            roleKey: required.roleKey,
-            reasonCode: plan.outcome === "NO_VALID_COVERAGE" ? ReasonCode.COVERAGE_NONE : ReasonCode.COVERAGE_PARTIAL,
-          });
-          // The reason is the continuity kernel's, not a literal this site owns: `requiredRoles`
-          // reads it back off the revoked row to tell a revocation it performed from an operator
-          // release, which is what decides whether the role is still owed a binding (#954).
-          // #1106 — and it says what was measured: an exhausted window on a HEALTHY reading, a
-          // runtime that is gone (UNAVAILABLE, or a session no longer READY), both, or neither.
-          // Only the first is ever restored without a claim, so nothing here guesses capacity.
-          const coverageReason = coverageRevocationReason({
-            runtimeLost: session?.lifecycle !== SessionLifecycle.READY || currentCapacity?.runtimeHealth === "UNAVAILABLE",
-            quotaExhausted: currentCapacity?.sensorHealth === "HEALTHY" &&
-              this.cp.capacity.hasExhaustedQuotaFor(currentCapacity, required.capability),
-          });
-          pausedRuns.push(...this.pauseAffectedRuns(required, coverageReason));
-          this.revokePausedBinding(required, coverageReason);
-          continue;
-        }
-        this.releaseCoverageHold(required.roleKey, current.bindingGeneration, "the coverage plan can staff the role again");
-
-        const failedOver = await this.cp.continuity.failover(
-          required.roleKey,
-          required.role,
-          {
-            projectId: required.projectId,
-            runId: required.runId,
-            taskId: required.taskId,
-          },
-          reason,
-        );
-        if (!failedOver.allowed) {
-          // Every failover this loop asks for follows a lost runtime: `currentStillCovered` keeps a READY
-          // incumbent whose runtime is not UNAVAILABLE and whose process is live or unrecorded, so a role
-          // reaches here only with its session gone or not READY, its runtime UNAVAILABLE, or its recorded
-          // process dead. The revocation says so. The refused failover's own reason code (an admission
-          // refusal, or a canonical CTO that is never failed over) is recorded beside it, never as it: a
-          // CTO whose process died under HEALTHY readings was read as a capacity problem (2026-11-07).
-          //
-          // That loss is `current`'s, read before the failover was awaited. The role must still be held
-          // by exactly that binding (assignment, generation and runtime): a holder that came while the
-          // failover was awaited (a re-adopted CEO, a claim) has lost nothing, so neither it nor its runs
-          // are touched, and the attempt is recorded as superseded. Asked with no await before the pauses,
-          // and again inside the revocation's own transaction (`expected`). The pauses keep committing one
-          // by one, as before: a pass interrupted after one keeps it (`RunEngine.#lossEpisode`).
-          if (!this.sameHolder(this.cp.bindings.active(required.roleKey), current)) {
-            this.recordSupersededFailover(required.roleKey, current, failedOver.reasonCode);
-            continue;
-          }
-          unresolved.push({ roleKey: required.roleKey, reasonCode: failedOver.reasonCode });
-          pausedRuns.push(...this.pauseAffectedRuns(required, CONTINUITY_PAUSE_RUNTIME_LOST_REASON));
-          const revoked = this.revokePausedBinding(required, CONTINUITY_RUNTIME_LOST_REVOCATION_REASON, {
-            evidence: { failoverRefusal: failedOver.reasonCode },
-            expected: current,
-          });
-          if (revoked === "SUPERSEDED") this.recordSupersededFailover(required.roleKey, current, failedOver.reasonCode);
-          continue;
-        }
-
-        const active = this.cp.bindings.active(required.roleKey);
-        const replacement = active ? this.cp.sessions.get(active.sessionId) : null;
-        // `failover` promises an atomic switch, but verify the exact durable endpoint
-        // before reporting success. A route that was only planned is never coverage.
-        // A binding newer than the one the failover reported came after it, and is not this attempt's to
-        // revoke: the generation only grows, so the comparison names it.
-        if (active && active.bindingGeneration > failedOver.value.generation) {
-          this.recordSupersededFailover(required.roleKey, current, ReasonCode.BINDING_GENERATION_STALE);
-          continue;
-        }
-        if (
-          !active ||
-          !replacement ||
-          replacement.lifecycle !== SessionLifecycle.READY ||
-          replacement.provider !== failedOver.value.provider ||
-          active.bindingGeneration !== failedOver.value.generation
-        ) {
-          unresolved.push({ roleKey: required.roleKey, reasonCode: ReasonCode.SESSION_NOT_READY });
-          pausedRuns.push(...this.pauseAffectedRuns(required, CONTINUITY_PAUSE_INCOMPLETE_FAILOVER_REASON));
-          this.revokePausedBinding(required, CONTINUITY_INCOMPLETE_FAILOVER_REVOCATION_REASON);
-          continue;
-        }
-        reassigned.push({
-          roleKey: required.roleKey,
-          fromGeneration: current.bindingGeneration,
-          toGeneration: active.bindingGeneration,
-          provider: replacement.provider,
-        });
-      }
-
-      // A recovered preferred provider may receive new work again, but must not seize an
-      // acting owner. The kernel's restore path has the role-specific no-preemption
-      // barriers; invoke it only after the failure pass achieved full durable coverage.
-      // #954 — a role the plan can staff that nobody holds needs restoration exactly as much as one
-      // held by a fallback provider, and this predicate could not see it: it asked
-      // `bindings.active(roleKey)?.mode`, and a role this loop revoked has no active binding at all,
-      // so the test below was false for precisely the state that needs restoring. Measured on a
-      // live deployment: revoked at 01:33:32Z for want of coverage, coverage whole again 2m29s
-      // later, `restoration {restored: [], deferred: []}`, and the role still unbound five days on —
-      // the revocation was not waiting on coverage, it was waiting on a human.
-      //
-      // Two sources collected into one list rather than joined with `||`: this file is a deciding
-      // file for `verify-refusal-operands-are-watched`, where every new `&&`/`||` operand needs its
-      // own declared witness or backlog entry, and a second reading of the same fact is neither.
-      const restorationCandidates = [
-        // A pending role drops out of this list the moment its need is on the ledger. The pass it
-        // would trigger re-derives the same stop through two coverage evaluations, and this daemon
-        // reconciles every minute for as long as the role waits — five days, measured. A later
-        // revocation of the same role is not recorded yet, so it is answered by the same reader.
-        ...plan.restorationPending.filter((roleKey) => !this.cp.continuity.restorationNeedRecorded(roleKey)),
-        ...plan.assignments
-          .filter((assignment) =>
-            assignment.reason === "preferred" && this.cp.bindings.active(assignment.roleKey)?.mode === "FALLBACK",
-          )
-          .map((assignment) => assignment.roleKey),
-      ];
-      const restorationNeeded = restorationCandidates.length > 0;
-      // An unresolved role withholds the restoration pass, which may move an acting owner. It does
-      // not withhold the record of a role waiting on a claim: that record moves nobody, and a sensor
-      // failing on another provider says nothing about whether this role can be staffed (#954).
-      const restoration = restorationNeeded && unresolved.length === 0
-        ? await this.cp.continuity.restore()
-        : { restored: [], deferred: this.cp.continuity.recordClaimNeeds() };
-      // S-HOLD — after every revocation and restoration of this pass, so the run engine reads the owner
-      // and the held role as the pass leaves them.
-      const continuityHolds = this.releaseContinuityHolds(covered);
-      // After the holds, which keep their own runs: every other live run a covered canonical CTO's lost
-      // generation still owns follows it.
-      const predecessorRuns = this.takeOverLostPredecessorRuns(covered);
-
-      this.cp.audit.record({
-        kind: "CONTINUITY_RECONCILED",
-        reasonCode:
-          unresolved.length > 0
-            ? plan.outcome === "NO_VALID_COVERAGE"
-              ? ReasonCode.COVERAGE_NONE
-              : ReasonCode.COVERAGE_PARTIAL
-            // An empty role is not an OK pass. This row is the per-tick record, so it is the one a
-            // reader scans, and it said OK for five days over a role nobody held (#954).
-            : plan.restorationPending.length > 0
-              ? ReasonCode.COVERAGE_PARTIAL
-              : ReasonCode.OK,
-        evidence: {
-          reason,
-          outcome: plan.outcome,
-          action: plan.action,
-          mode: plan.mode,
-          reassigned,
-          pausedRuns,
-          unresolved,
-          restoration,
-          restorationPending: plan.restorationPending,
-          continuityHolds,
-          predecessorRuns,
-        },
-      });
+      const report = await runContinuityReconciliation(this.cp, reason);
 
       // #734 criterion 2 — capacity and continuity state changing is exactly what this method
       // is called to react to (both the periodic capacity-sensor tick and the reactive
@@ -2487,16 +2160,7 @@ export class Daemon {
       // backs off, so this can be awaited without changing what this method returns or throws.
       await this.runPeriodic("doctor_refresh", () => this.runSystemDoctorCheck().then(() => undefined));
 
-      return {
-        plan,
-        reassigned,
-        pausedRuns,
-        unresolved,
-        restored: restoration.restored,
-        restorationDeferred: restoration.deferred,
-        continuityHolds,
-        predecessorRuns,
-      };
+      return report;
     } finally {
       this.#continuityReconciling = false;
     }
@@ -2540,238 +2204,6 @@ export class Daemon {
       });
     }
     return this.#finalizer.projectTickets(runId, repositoryIdentity, tickets);
-  }
-  /**
-   * A partial plan may not leave work running under an uncovered generation. The state
-   * machine has an explicit pause for active work and an explicit human wait for a
-   * candidate already awaiting CEO review; queued work has not acquired the dead role.
-   */
-  private pauseAffectedRuns(required: RequiredRole, reason: string): ContinuityReconcileReport["pausedRuns"] {
-    const affected = required.role === "CEO"
-      ? this.cp.runs.list()
-      : required.runId
-        ? [this.cp.runs.get(required.runId)].filter((run): run is NonNullable<typeof run> => Boolean(run))
-        : required.projectId
-          ? this.cp.runs.list({ projectId: required.projectId })
-          : [];
-    const paused: ContinuityReconcileReport["pausedRuns"] = [];
-    for (const run of affected) {
-      if (run.state === RunState.ACTIVE) {
-        // Recorded as continuity's own hold (#246 C1b): a bootstrap CTO's recovery resumes only this.
-        const blocked = this.cp.runs.pauseForContinuity(run.runId, required.roleKey, reason, {
-          roleKey: required.roleKey,
-          continuityAction: "PAUSE_NEW_WORK",
-        });
-        if (blocked.allowed) {
-          paused.push({ runId: run.runId, roleKey: required.roleKey, reasonCode: ReasonCode.COVERAGE_INCOMPLETE });
-        }
-      } else if (run.state === RunState.READY_FOR_CEO_REVIEW) {
-        // v44 records no hold outside BLOCKED, and the audit log stores `roleKey` redacted, so the
-        // pause says which role it held the run for, on which candidate and under which owner (the
-        // run's pin now), under fields it keeps: `RunEngine.#continuityReviewHold` hands the wait back
-        // only for that role and candidate, to that role's same session and incarnation.
-        const waiting = this.cp.runs.transition(run.runId, RunState.AWAITING_HUMAN, reason, {
-          roleKey: required.roleKey,
-          continuityAction: "PAUSE_NEW_WORK",
-          continuityHold: required.roleKey,
-          candidateSnapshotDigest: this.cp.runs.currentCandidate(run.runId),
-          [CONTINUITY_PAUSE_OWNER_FIELDS.sessionId]: run.ownerSessionId,
-          [CONTINUITY_PAUSE_OWNER_FIELDS.incarnation]: run.ownerSessionIncarnation,
-          [CONTINUITY_PAUSE_OWNER_FIELDS.generation]: run.ownerBindingGeneration,
-        });
-        if (waiting.allowed) {
-          paused.push({ runId: run.runId, roleKey: required.roleKey, reasonCode: ReasonCode.COVERAGE_INCOMPLETE });
-        }
-      }
-    }
-    return paused;
-  }
-
-  /**
-   * The incumbent `binding` covers its role again. A run at CEO review that continuity paused for this
-   * role, and whose owner's revocation it then had to defer (a held run's owner is not revoked for
-   * coverage), would otherwise wait for a human that nobody asked: hand each such wait back. The run
-   * engine decides, per run, whether the wait is continuity's own and nothing has moved since, and
-   * answers `released: false` for every other one; a refusal here changes nothing and the next pass
-   * asks again.
-   *
-   * #1189 — a wait continuity placed for a role that is not the run's owner (the CEO's, whose loss pauses
-   * every run) is handed back too, once `binding` covers that role again; the run engine decides that one
-   * by the pause's own record (`RunEngine.releaseHeldRoleReviewHold`).
-   */
-  private releaseContinuityReviewHolds(binding: RoleBinding): void {
-    for (const run of this.cp.runs.list({ state: RunState.AWAITING_HUMAN })) {
-      if (run.ownerRoleKey === binding.roleKey) this.cp.runs.releaseContinuityReviewHold(run.runId, binding);
-      else this.cp.runs.releaseHeldRoleReviewHold(run.runId, binding);
-    }
-  }
-
-  /**
-   * S-HOLD — continuity's own BLOCKED hold on a run, for a role this pass found covered again by its
-   * incumbent (`covered`), is handed back. The run engine decides each run inside its own transaction
-   * (`RunEngine.releaseContinuityHold`): the hold must be continuity's, the owner pin unchanged and
-   * still its PRIMARY_CTO's READY binding, and nothing moved under it; anything else is kept, and why is
-   * recorded in this pass's CONTINUITY_RECONCILED. Nothing is dispatched here: a released STANDARD_WORK
-   * run is advanced, or not, by the existing continuation wake (#1158) and its once-marker.
-   */
-  private releaseContinuityHolds(covered: readonly RoleBinding[]): ContinuityHoldReleaseReport {
-    const report: ContinuityHoldReleaseReport = { released: [], kept: [] };
-    if (covered.length === 0) return report;
-    for (const run of this.cp.runs.list({ state: RunState.BLOCKED })) {
-      const held = covered.find((binding) => binding.roleKey === run.continuityHoldRoleKey);
-      if (!held) continue;
-      const released = this.cp.runs.releaseContinuityHold(run.runId, held);
-      if (released.allowed && released.value.released) report.released.push(run.runId);
-      else report.kept.push({ runId: run.runId, why: released.allowed ? released.value.kept ?? "" : released.reasonCode });
-    }
-    return report;
-  }
-
-  /**
-   * A dead canonical CTO's run that continuity did not hold (BLOCKED for a CEO decision when the runtime
-   * was lost, so not paused) keeps the generation continuity revoked as its owner, and the same
-   * conversation's next self-claim, with no ACTIVE predecessor, takes nothing over. Each binding this pass
-   * found covering its role is handed such runs here (`RunEngine.takeOverLostPredecessorRuns` decides each,
-   * in one transaction, and only a canonical PRIMARY_CTO's chain qualifies), at every pass, so a run
-   * resolved after the claim follows too.
-   */
-  private takeOverLostPredecessorRuns(covered: readonly RoleBinding[]): PredecessorRunTakeoverReport {
-    const report: PredecessorRunTakeoverReport = { takenOver: [], kept: [], refused: [] };
-    for (const binding of covered) {
-      const handed = this.cp.runs.takeOverLostPredecessorRuns(binding);
-      if (!handed.allowed) {
-        report.refused.push({ roleKey: binding.roleKey, reasonCode: handed.reasonCode });
-        continue;
-      }
-      report.takenOver.push(...handed.value.takenOver);
-      report.kept.push(...handed.value.kept);
-    }
-    return report;
-  }
-
-  /** Check the recorded process identity directly, independently of quota readings. */
-  private incumbentIsLive(session: SessionRecord | null): boolean {
-    if (session?.lifecycle !== SessionLifecycle.READY) return false;
-    if (session.osPid == null) return false;
-    if (session.osProcessStartedAt == null) return false;
-    const live = readProcessStartToken(session.osPid);
-    if (live === null) return false;
-    if (session.osProcessStartedAt === live) return true;
-    if (NATIVE_START_TOKEN.test(session.osProcessStartedAt)) return false;
-    // Every remaining branch needs the live process to have started in the recorded lstart second,
-    // a pinned one included: a pin that contradicts the row it sits beside names some other
-    // process, however it came to be written (ACP1045-R3-01).
-    if (!nativeStartIsInLstartSecond(live, session.osProcessStartedAt)) return false;
-    const pinned = this.cp.sessions.pinnedNativeStart(session.sessionId);
-    if (pinned !== null) return pinned === live;
-    const recordedSecond = lstartSecondStartMs(session.osProcessStartedAt);
-    if (recordedSecond === null) return false;
-    if (Date.parse(session.createdAt) < recordedSecond + 1000) return false;
-    this.cp.sessions.pinNativeStart(session.sessionId, live);
-    return true;
-  }
-
-  /**
-   * #954 — when the open hold on this role's generation began, or null if there is none. The ledger
-   * is the only record of it, so the answer is the same before and after a daemon restart.
-   */
-  private openCoverageHoldAt(roleKey: string, generation: number): string | null {
-    return this.cp.db.get<{ at: string }>(
-      `SELECT held.at FROM audit_events held
-        WHERE held.kind = 'CONTINUITY_REVOCATION_HELD' AND held.role_key = ?
-          AND json_extract(held.evidence_json, '$.generation') = ?
-          AND NOT EXISTS (
-            SELECT 1 FROM audit_events closed
-             WHERE closed.kind = 'CONTINUITY_REVOCATION_WITHDRAWN' AND closed.role_key = held.role_key
-               AND closed.event_id > held.event_id)
-        ORDER BY held.event_id DESC LIMIT 1`,
-      [roleKey, generation],
-    )?.at ?? null;
-  }
-
-  /** #954 — a held role whose coverage returned keeps its binding; the ledger says so once. */
-  private releaseCoverageHold(roleKey: string, generation: number, reason: string): void {
-    const heldAt = this.openCoverageHoldAt(roleKey, generation);
-    if (heldAt === null) return;
-    this.cp.audit.record({
-      kind: "CONTINUITY_REVOCATION_WITHDRAWN",
-      roleKey,
-      evidence: { generation, heldMs: Date.parse(this.cp.clock.nowIso()) - Date.parse(heldAt), reason },
-    });
-  }
-
-  /** The same holder: no binding on both sides, or the same assignment at the same generation on the same runtime. */
-  private sameHolder(now: RoleBinding | null, then: RoleBinding): boolean {
-    return now !== null &&
-      now.assignmentId === then.assignmentId &&
-      now.bindingGeneration === then.bindingGeneration &&
-      now.sessionId === then.sessionId &&
-      now.sessionIncarnation === then.sessionIncarnation;
-  }
-
-  /**
-   * A failover whose result no longer describes the role's holder: another binding took the role while
-   * it was awaited. Nothing was paused or revoked for it; the ledger says so once per attempt.
-   */
-  private recordSupersededFailover(roleKey: string, attempted: RoleBinding, failoverRefusal: string): void {
-    this.cp.audit.record({
-      kind: "CONTINUITY_FAILOVER_SUPERSEDED",
-      roleKey,
-      sessionId: attempted.sessionId,
-      evidence: {
-        generation: attempted.bindingGeneration,
-        currentGeneration: this.cp.bindings.active(roleKey)?.bindingGeneration ?? null,
-        failoverRefusal,
-      },
-    });
-  }
-
-  /**
-   * Once affected work is paused, revoke the dead endpoint so an old generation cannot
-   * resume it through a late message. BindingRegistry fences queued/in-flight outbox rows
-   * in the same transaction; blocked runs are the documented revocation exception.
-   */
-  private revokePausedBinding(
-    required: RequiredRole,
-    reason: string,
-    options: {
-      allowHeldRuns?: boolean;
-      evidence?: Readonly<Record<string, string>>;
-      /** Revoke only this exact binding, checked in the revocation's transaction; another holder is left. */
-      expected?: RoleBinding;
-    } = {},
-  ): "SUPERSEDED" | null {
-    const current = this.cp.bindings.active(required.roleKey);
-    if (!current) return null;
-    const revoked = this.cp.bindings.revoke(required.roleKey, reason, {
-      allowBlockedRuns: true,
-      ...(options.allowHeldRuns === true ? { allowHeldRuns: true } : {}),
-      ...(options.evidence === undefined ? {} : { evidence: options.evidence }),
-      ...(options.expected === undefined ? {} : { expectedCurrent: options.expected }),
-      // A run's BOOTSTRAP_CTO revoked here is the one continuity recovers on its own session at the
-      // next generation (`BootstrapCtoStaffing.recover` accepts exactly these continuity reasons), so
-      // a resolution still queued for it is held for that renewal rather than lost to the outage.
-      ...(required.role === Role.BOOTSTRAP_CTO ? { holdEscalationRepliesForRenewal: true } : {}),
-    });
-    if (!revoked.allowed) {
-      if (options.expected !== undefined && revoked.reasonCode === ReasonCode.BINDING_GENERATION_STALE) return "SUPERSEDED";
-      // The generation, as BINDING_REVOKED records it: what ties a pause at CEO review in this pass to
-      // the binding whose revocation was deferred (`RunEngine.#continuityReviewHold`).
-      this.cp.audit.record({
-        kind: "CONTINUITY_REVOKE_DEFERRED",
-        roleKey: required.roleKey,
-        sessionId: current.sessionId,
-        reasonCode: revoked.reasonCode,
-        evidence: { ...options.evidence, reason, generation: current.bindingGeneration },
-      });
-    }
-    return null;
-  }
-
-  /** #1189 — the ownerless stalls this daemon detects, and the CEO notices deferred while their facts were kept. */
-  private routeCeoIncidents(): void {
-    routeOwnerlessStalls(this.cp);
-    retryDeferredNotices(this.cp);
   }
 
   /** Recover CEO-approved work after the durable lease and GitHub receipt reconciliations. */
@@ -2871,513 +2303,6 @@ export class Daemon {
   }
 
   /**
-   * The bootstrap PLAN recovery wake, run at startup and on every watchdog tick. A driven bootstrap
-   * CTO is woken only by what is addressed to it, so one whose turn acknowledged its RUN_DISPATCH and
-   * submitted no PLAN would otherwise never run again. Its owner is woken once more, and exactly once
-   * per (run, owner binding generation, acknowledged RUN_DISPATCH), when all of these hold:
-   *
-   * - the run is ACTIVE and a project-less PROJECT_BOOTSTRAP, and has no PLAN artifact;
-   * - the role's ACTIVE binding is the run's pinned owner — session, incarnation and generation —
-   *   and `assertOwner` still answers yes, so the tools the wake asks for would accept the session;
-   * - its session is READY, driven by this runtime, whose daemon holds its current credential and
-   *   is attached, and no turn of it is running or queued;
-   * - the newest RUN_DISPATCH addressed to that generation and session is ACKED. One still PENDING
-   *   is the outbox's own re-wake's to retry, never this sweep's.
-   *
-   * The once-marker is a `BOOTSTRAP_PLAN_RECOVERY_WAKE` audit event naming the tuple, read before the
-   * wake and written in the same synchronous section as the wake the runtime accepted, so neither a
-   * second tick nor a daemon that starts again wakes it twice; a wake the runtime refused writes
-   * nothing and ran nothing. The trigger's id is built from the tuple, so the runtime's own
-   * duplicate refusal applies as well, and its kind tells the session why it was woken. Nothing
-   * follows up on an owner that does not answer: a new tuple — a renewed generation, a new
-   * RUN_DISPATCH — is the only thing that can earn another wake.
-   */
-  wakeBootstrapPlanRecovery(): BootstrapPlanRecoveryReport {
-    const woken: BootstrapPlanRecoveryReport["woken"] = [];
-    const runtime = this.cp.sessionRuntime;
-    const candidates = this.cp.db.all<{ run_id: string }>(
-      `SELECT run_id FROM runs
-        WHERE state = 'ACTIVE' AND kind = 'PROJECT_BOOTSTRAP' AND project_id IS NULL
-        ORDER BY created_at, run_id`,
-    );
-    for (const { run_id: runId } of candidates) {
-      const run = this.cp.runs.get(runId);
-      if (!run?.ownerRoleKey || !run.ownerSessionId || !run.ownerSessionIncarnation || run.ownerBindingGeneration === null) continue;
-      const owner = {
-        roleKey: run.ownerRoleKey,
-        sessionId: run.ownerSessionId,
-        sessionIncarnation: run.ownerSessionIncarnation,
-        bindingGeneration: run.ownerBindingGeneration,
-      };
-      if (!this.#bootstrapPlanOwnerStands(runId, owner)) continue;
-      if (
-        !runtime.holds(owner.sessionId) ||
-        !runtime.attachedToDaemon() ||
-        runtime.turnInProgress(owner.sessionId)
-      ) {
-        continue;
-      }
-      const dispatch = this.cp.db.get<{ message_id: string; status: string }>(
-        `SELECT message_id, status FROM outbox
-          WHERE run_id = ? AND kind = 'RUN_DISPATCH' AND binding_generation = ? AND target_session_id = ?
-          ORDER BY created_at DESC, rowid DESC
-          LIMIT 1`,
-        [runId, owner.bindingGeneration, owner.sessionId],
-      );
-      if (dispatch?.status !== "ACKED") continue;
-      const tuple = { runId, bindingGeneration: owner.bindingGeneration, messageId: dispatch.message_id };
-      const alreadyWoken = this.cp.db.get<{ n: number }>(
-        `SELECT 1 AS n FROM audit_events
-          WHERE kind = ? AND run_id = ?
-            AND json_extract(evidence_json, '$.bindingGeneration') = ?
-            AND json_extract(evidence_json, '$.messageId') = ?
-          LIMIT 1`,
-        [BOOTSTRAP_PLAN_RECOVERY_WAKE, runId, tuple.bindingGeneration, tuple.messageId],
-      );
-      if (alreadyWoken) continue;
-      const triggerId = planRecoveryTriggerId(runId, tuple.bindingGeneration, tuple.messageId);
-      // R1-01 — the turn starts behind awaits (credential preparation and delivery), so what made
-      // the owner eligible is asked again at the runtime's final check, immediately before the
-      // provider call. One that no longer holds drops the trigger there: no provider turn runs for
-      // it, and its marker stays spent.
-      const woke = runtime.wake(owner.roleKey, [{
-        id: triggerId,
-        kind: planRecoveryTriggerKind(runId),
-        stillAdmissible: () => this.#bootstrapPlanOwnerStands(runId, owner),
-      }]);
-      if (!woke.allowed) continue;
-      this.cp.audit.record({
-        kind: BOOTSTRAP_PLAN_RECOVERY_WAKE,
-        reasonCode: ReasonCode.OK,
-        runId,
-        sessionId: owner.sessionId,
-        roleKey: owner.roleKey,
-        evidence: { bindingGeneration: tuple.bindingGeneration, messageId: tuple.messageId, triggerId },
-      });
-      woken.push({ ...tuple, roleKey: owner.roleKey });
-    }
-    return { woken };
-  }
-
-  /**
-   * The bootstrap result recovery wake: the second stage of the same pass, run right after
-   * `wakeBootstrapPlanRecovery` at startup and on every watchdog tick. `result_submit` is the only
-   * thing that moves an ACTIVE bootstrap run with a PLAN towards CEO review, and nothing is addressed
-   * to an owner whose turn got its PLAN accepted and ended without it, so such an owner would never
-   * run again. It is woken once more, and exactly once per (run, owner binding generation, PLAN
-   * digest), when all of these hold:
-   *
-   * - the run is ACTIVE and a project-less PROJECT_BOOTSTRAP, and has a PLAN artifact;
-   * - no result was submitted for that PLAN and no review of it is running or done
-   *   (`#bootstrapResultSubmitted`);
-   * - the role's ACTIVE binding is the run's pinned owner, `assertOwner` still answers yes and its
-   *   session is READY, exactly as for the PLAN stage;
-   * - its session is driven by this runtime, whose daemon holds its current credential and is
-   *   attached, and no turn of it is running or queued.
-   *
-   * The once-marker is a `BOOTSTRAP_RESULT_RECOVERY_WAKE` audit event naming the tuple, read before
-   * the wake and written in the same synchronous section as the wake the runtime accepted. The
-   * trigger's id is built from the tuple, its kind tells the session why, and it carries all of the
-   * above about the run and the owner as `stillAdmissible`, asked again at the runtime's final check
-   * before the provider call. Nothing follows up an owner that does not answer: only a renewed
-   * generation or a new PLAN can earn another wake.
-   *
-   * The same pass also makes the review retry (`#bootstrapReviewRetry`): a result submitted for the
-   * current PLAN whose candidate's latest review ended unavailable wakes the owner once per (run,
-   * candidate) to submit that result again, under the same runtime
-   * conditions, marked by a `BOOTSTRAP_REVIEW_RETRY_WAKE` audit event. A failed/refused turn or a
-   * restart or owner-generation recovery after admission re-presents that exact trigger; only its durable
-   * `SESSION_WAKE_TRIGGER_COMPLETED` settlement spends the retry. If the review is still unavailable
-   * after that completed turn, the run fails explicitly instead of waiting for a person.
-   */
-  wakeBootstrapResultRecovery(): BootstrapResultRecoveryReport {
-    const woken: BootstrapResultRecoveryReport["woken"] = [];
-    const runtime = this.cp.sessionRuntime;
-    const candidates = this.cp.db.all<{ run_id: string }>(
-      `SELECT run_id FROM runs
-        WHERE state = 'ACTIVE' AND kind = 'PROJECT_BOOTSTRAP' AND project_id IS NULL
-        ORDER BY created_at, run_id`,
-    );
-    for (const { run_id: runId } of candidates) {
-      const run = this.cp.runs.get(runId);
-      if (!run?.ownerRoleKey || !run.ownerSessionId || !run.ownerSessionIncarnation || run.ownerBindingGeneration === null) continue;
-      const plan = this.cp.artifacts.latest(runId, ArtifactKind.PLAN);
-      if (plan === null) continue;
-      const planDigest = plan.digest;
-      const owner = {
-        roleKey: run.ownerRoleKey,
-        sessionId: run.ownerSessionId,
-        sessionIncarnation: run.ownerSessionIncarnation,
-        bindingGeneration: run.ownerBindingGeneration,
-      };
-      const resultStage = this.#bootstrapResultOwnerStands(runId, owner, planDigest);
-      const retry = resultStage ? null : this.#bootstrapReviewRetry(runId, owner, planDigest);
-      if (!resultStage && retry === null) continue;
-      if (retry !== null) {
-        const retryWake = this.cp.db.get<{ trigger_id: unknown; binding_generation: unknown }>(
-          `SELECT json_extract(evidence_json, '$.triggerId') AS trigger_id,
-                  json_extract(evidence_json, '$.bindingGeneration') AS binding_generation
-             FROM audit_events
-            WHERE kind = ? AND run_id = ?
-              AND json_extract(evidence_json, '$.candidateSnapshotDigest') = ?
-            ORDER BY event_id
-            LIMIT 1`,
-          [BOOTSTRAP_REVIEW_RETRY_WAKE, runId, retry.candidateSnapshotDigest],
-        );
-        if (typeof retryWake?.trigger_id === "string") {
-          const completed = this.cp.db.get<{ n: number }>(
-            `SELECT 1 AS n FROM audit_events
-              WHERE kind = ? AND json_extract(evidence_json, '$.triggerId') = ?
-              LIMIT 1`,
-            [SESSION_WAKE_TRIGGER_COMPLETED, retryWake.trigger_id],
-          );
-          if (completed) {
-            // The exact admitted retry turn completed, but the candidate's latest review is still
-            // unavailable. Its finite review-recovery budget is spent; do not create a human wait.
-            this.cp.runs.transition(
-              runId,
-              RunState.FAILED,
-              "bootstrap blind review remained unavailable after its bounded retry",
-              {
-                failureClass: "BLIND_REVIEW_RETRY_EXHAUSTED",
-                bindingGeneration: owner.bindingGeneration,
-                retryBindingGeneration: retryWake.binding_generation,
-                planDigest,
-                candidateSnapshotDigest: retry.candidateSnapshotDigest,
-                unavailableEventId: retry.unavailableEventId,
-                triggerId: retryWake.trigger_id,
-              },
-            );
-            continue;
-          }
-          // Admission is durable but a failed/refused turn, or a daemon restart before settlement,
-          // is not a spent retry. Re-present the same deterministic trigger; the runtime coalesces
-          // an in-progress copy and releases a failed one.
-          if (
-                !runtime.holds(owner.sessionId) ||
-            !runtime.attachedToDaemon() ||
-            runtime.turnInProgress(owner.sessionId)
-          ) {
-            continue;
-          }
-          runtime.wake(owner.roleKey, [{
-            id: retryWake.trigger_id,
-            kind: reviewRetryTriggerKind(runId),
-            stillAdmissible: () => this.#bootstrapReviewRetry(runId, owner, planDigest) !== null,
-          }]);
-          continue;
-        }
-      }
-      if (
-        !runtime.holds(owner.sessionId) ||
-        !runtime.attachedToDaemon() ||
-        runtime.turnInProgress(owner.sessionId)
-      ) {
-        continue;
-      }
-      if (retry !== null) {
-        const triggerId = reviewRetryTriggerId(
-          runId, owner.bindingGeneration, retry.candidateSnapshotDigest, retry.unavailableEventId,
-        );
-        const woke = runtime.wake(owner.roleKey, [{
-          id: triggerId,
-          kind: reviewRetryTriggerKind(runId),
-          stillAdmissible: () =>
-            this.#bootstrapReviewRetry(runId, owner, planDigest)?.unavailableEventId === retry.unavailableEventId,
-        }]);
-        if (!woke.allowed) continue;
-        this.cp.audit.record({
-          kind: BOOTSTRAP_REVIEW_RETRY_WAKE,
-          reasonCode: ReasonCode.OK,
-          runId,
-          sessionId: owner.sessionId,
-          roleKey: owner.roleKey,
-          evidence: {
-            bindingGeneration: owner.bindingGeneration,
-            planDigest,
-            candidateSnapshotDigest: retry.candidateSnapshotDigest,
-            unavailableEventId: retry.unavailableEventId,
-            ...(retry.candidateFrozenEventId === undefined
-              ? {}
-              : { unavailableLinkedBy: "AUDIT_ORDER", candidateFrozenEventId: retry.candidateFrozenEventId }),
-            ...(retry.releasedAttemptId === undefined ? {} : { releasedAttemptId: retry.releasedAttemptId }),
-            triggerId,
-          },
-        });
-        woken.push({ runId, roleKey: owner.roleKey, bindingGeneration: owner.bindingGeneration, planDigest, retry });
-        continue;
-      }
-      const alreadyWoken = this.cp.db.get<{ n: number }>(
-        `SELECT 1 AS n FROM audit_events
-          WHERE kind = ? AND run_id = ?
-            AND json_extract(evidence_json, '$.bindingGeneration') = ?
-            AND json_extract(evidence_json, '$.planDigest') = ?
-          LIMIT 1`,
-        [BOOTSTRAP_RESULT_RECOVERY_WAKE, runId, owner.bindingGeneration, planDigest],
-      );
-      if (alreadyWoken) continue;
-      const triggerId = resultRecoveryTriggerId(runId, owner.bindingGeneration, planDigest);
-      // As for the PLAN stage (R1-01): the turn starts behind awaits, so a result submitted or a
-      // binding moved meanwhile drops the trigger at the runtime's final check, and its marker stays spent.
-      const woke = runtime.wake(owner.roleKey, [{
-        id: triggerId,
-        kind: resultRecoveryTriggerKind(runId),
-        stillAdmissible: () => this.#bootstrapResultOwnerStands(runId, owner, planDigest),
-      }]);
-      if (!woke.allowed) continue;
-      this.cp.audit.record({
-        kind: BOOTSTRAP_RESULT_RECOVERY_WAKE,
-        reasonCode: ReasonCode.OK,
-        runId,
-        sessionId: owner.sessionId,
-        roleKey: owner.roleKey,
-        evidence: { bindingGeneration: owner.bindingGeneration, planDigest, triggerId },
-      });
-      woken.push({ runId, roleKey: owner.roleKey, bindingGeneration: owner.bindingGeneration, planDigest });
-    }
-    return { woken };
-  }
-
-  /**
-   * Whether `owner` is still the one a bootstrap result recovery is for: the run is ACTIVE and a
-   * project-less PROJECT_BOOTSTRAP whose latest PLAN is `planDigest`, no result was submitted for it,
-   * and `owner` is exactly its owner (`#bootstrapOwnerExact`).
-   */
-  #bootstrapResultOwnerStands(
-    runId: string,
-    owner: { roleKey: string; sessionId: string; sessionIncarnation: string; bindingGeneration: number },
-    planDigest: string,
-  ): boolean {
-    const run = this.cp.runs.get(runId);
-    if (!run || run.state !== RunState.ACTIVE || !isProjectlessBootstrap(run)) return false;
-    if (this.cp.artifacts.latest(runId, ArtifactKind.PLAN)?.digest !== planDigest) return false;
-    if (this.#bootstrapResultSubmitted(runId, planDigest)) return false;
-    return this.#bootstrapOwnerExact(run, owner);
-  }
-
-  /**
-   * Whether a result was submitted for the run's PLAN `planDigest`, read from the candidate pipeline's
-   * own records: a RUNNING attempt is a submission under way (its freeze, verification or blind
-   * review), and the run's current candidate is the one its last freeze produced, which names the
-   * PLAN it was frozen from. A candidate frozen from an earlier PLAN is no result for this one. A
-   * submission refused before its freeze (an unsettled task) leaves only a released attempt and no
-   * candidate, so it is no result either. A current candidate the sweep cannot read counts as one.
-   */
-  #bootstrapResultSubmitted(runId: string, planDigest: string): boolean {
-    const running = this.cp.db.get<{ n: number }>(
-      `SELECT 1 AS n FROM candidate_pipeline_attempts WHERE run_id = ? AND state = 'RUNNING' LIMIT 1`,
-      [runId],
-    );
-    if (running) return true;
-    const candidate = this.cp.runs.currentCandidate(runId);
-    if (candidate === null) return false;
-    const snapshot = this.cp.artifacts.latestForSnapshot<{ bootstrapPlan?: { planDigest?: unknown } }>(
-      runId,
-      ArtifactKind.CANDIDATE_SNAPSHOT,
-      candidate,
-    );
-    const frozenFrom = snapshot?.content.bootstrapPlan?.planDigest;
-    return typeof frozenFrom !== "string" || frozenFrom === planDigest;
-  }
-
-  /**
-   * The review retry (CEO 1792123922): the result was submitted for the run's current PLAN, and
-   * the blind review of the candidate it froze ended unavailable. `result_submit` is the official
-   * retry — the same PLAN freezes the same candidate digest and its review runs again — so the
-   * owner is woken to call it, with no replan, worker or receipt. Answers the candidate and the
-   * unavailable review's audit event when all of these hold, and null otherwise:
-   *
-   * - the run is ACTIVE, a project-less PROJECT_BOOTSTRAP, its latest PLAN is `planDigest`, and no
-   *   candidate pipeline attempt is RUNNING;
-   * - its current candidate was frozen from that PLAN;
-   * - the run's latest review outcome (`BLIND_REVIEW_UNAVAILABLE`, `BLIND_REVIEW_COMPLETED` or
-   *   `BLIND_REVIEW_REJECTED`, by event order) is `BLIND_REVIEW_UNAVAILABLE` for that candidate, or
-   *   a legacy one with no candidate digest that audit order links to it (`#legacyUnavailableFreeze`,
-   *   whose freeze is then answered too); or (#1344) it is ACP's release of a submission's attempt (its
-   *   release record, `OWNERLESS_STALL_OWED`, for its deadline or its daemon's restart) after that
-   *   candidate's latest freeze: an interrupted review records no outcome, and the released attempt's
-   *   result was not applied, so submitting it again is the same retry. The release's event stands for
-   *   the unavailable review's, and its attempt is answered too;
-   * - `owner` is exactly the run's owner (`#bootstrapOwnerExact`).
-   *
-   * The sweep also asks the once-marker; the wake's `stillAdmissible` asks only this.
-   */
-  #bootstrapReviewRetry(
-    runId: string,
-    owner: { roleKey: string; sessionId: string; sessionIncarnation: string; bindingGeneration: number },
-    planDigest: string,
-  ): { candidateSnapshotDigest: string; unavailableEventId: number; candidateFrozenEventId?: number; releasedAttemptId?: string } | null {
-    const run = this.cp.runs.get(runId);
-    if (!run || run.state !== RunState.ACTIVE || !isProjectlessBootstrap(run)) return null;
-    if (this.cp.artifacts.latest(runId, ArtifactKind.PLAN)?.digest !== planDigest) return null;
-    const running = this.cp.db.get<{ n: number }>(
-      `SELECT 1 AS n FROM candidate_pipeline_attempts WHERE run_id = ? AND state = 'RUNNING' LIMIT 1`,
-      [runId],
-    );
-    if (running) return null;
-    const candidate = this.cp.runs.currentCandidate(runId);
-    if (candidate === null) return null;
-    const snapshot = this.cp.artifacts.latestForSnapshot<{ bootstrapPlan?: { planDigest?: unknown } }>(
-      runId,
-      ArtifactKind.CANDIDATE_SNAPSHOT,
-      candidate,
-    );
-    if (snapshot?.content.bootstrapPlan?.planDigest !== planDigest) return null;
-    const latest = this.cp.db.get<{ event_id: number; kind: string; candidate: unknown; released: unknown }>(
-      `SELECT event_id, kind, json_extract(evidence_json, '$.candidateSnapshotDigest') AS candidate,
-              json_extract(evidence_json, '$.target') AS released
-         FROM audit_events
-        WHERE run_id = ?
-          AND ((kind IN ('BLIND_REVIEW_UNAVAILABLE', 'BLIND_REVIEW_COMPLETED', 'BLIND_REVIEW_REJECTED')
-                -- An attempt that no longer held the run recorded its late failure as its own history only.
-                AND NOT (kind = 'BLIND_REVIEW_UNAVAILABLE' AND json_extract(evidence_json, '$.attemptHeld') IS 0))
-               OR (kind = ? AND json_extract(evidence_json, '$.kind') = 'candidate_pipeline_attempt'))
-        ORDER BY event_id DESC
-        LIMIT 1`,
-      [runId, OWNERLESS_STALL_OWED],
-    );
-    if (latest?.kind === OWNERLESS_STALL_OWED && typeof latest.released === "string") {
-      const frozen = this.cp.db.get<{ event_id: number | null }>(
-        `SELECT MAX(event_id) AS event_id FROM audit_events
-          WHERE run_id = ? AND kind = 'CANDIDATE_FROZEN' AND json_extract(evidence_json, '$.candidateSnapshotDigest') = ?`,
-        [runId, candidate],
-      );
-      if (frozen?.event_id == null || frozen.event_id > latest.event_id) return null;
-      if (!this.#bootstrapOwnerExact(run, owner)) return null;
-      return { candidateSnapshotDigest: candidate, unavailableEventId: latest.event_id, releasedAttemptId: latest.released };
-    }
-    if (!latest || latest.kind !== "BLIND_REVIEW_UNAVAILABLE") return null;
-    const linkedFreeze = latest.candidate === candidate ? null : this.#legacyUnavailableFreeze(runId, candidate, latest.event_id);
-    if (latest.candidate !== candidate && linkedFreeze === null) return null;
-    if (!this.#bootstrapOwnerExact(run, owner)) return null;
-    return linkedFreeze === null
-      ? { candidateSnapshotDigest: candidate, unavailableEventId: latest.event_id }
-      : { candidateSnapshotDigest: candidate, unavailableEventId: latest.event_id, candidateFrozenEventId: linkedFreeze };
-  }
-
-  /**
-   * An UNAVAILABLE row written before #1117 had its evidence rejected by the audit log: it reads
-   * `{auditEvidenceRejected:true}` with no candidate digest, and only its trusted `run_id` column
-   * names the run. Such a row, and only such a row, is linked to the run's current candidate by audit
-   * order alone, when the freeze right before it (by event id) froze exactly that candidate and,
-   * after that freeze, nothing but this row moved the trail: no other freeze, promotion or
-   * invalidation, no other review outcome or revision, no new PLAN tasks, and no terminal transition.
-   * A stored review of the candidate vetoes the link unless the audit trail places it before that
-   * freeze (an unchanged PLAN re-freezes the same digest, so an earlier review of it is history, not
-   * an outcome of this freeze). Answers that freeze's event id, or null when anything is missing or
-   * ambiguous. A row that carries any digest is never re-linked here.
-   */
-  #legacyUnavailableFreeze(runId: string, candidate: string, unavailableEventId: number): number | null {
-    const legacy = this.cp.db.get<{ n: number }>(
-      `SELECT 1 AS n FROM audit_events
-        WHERE event_id = ? AND run_id = ? AND kind = 'BLIND_REVIEW_UNAVAILABLE'
-          AND json_type(evidence_json, '$.candidateSnapshotDigest') IS NULL
-          AND json_extract(evidence_json, '$.auditEvidenceRejected') = 1`,
-      [unavailableEventId, runId],
-    );
-    if (!legacy) return null;
-    const freeze = this.cp.db.get<{ event_id: number; at: string; candidate: unknown }>(
-      `SELECT event_id, at, json_extract(evidence_json, '$.candidateSnapshotDigest') AS candidate
-         FROM audit_events
-        WHERE run_id = ? AND kind = 'CANDIDATE_FROZEN' AND event_id < ?
-        ORDER BY event_id DESC
-        LIMIT 1`,
-      [runId, unavailableEventId],
-    );
-    if (!freeze || freeze.candidate !== candidate) return null;
-    const movedOn = this.cp.db.get<{ n: number }>(
-      `SELECT 1 AS n FROM audit_events
-        WHERE run_id = ? AND event_id > ? AND event_id <> ?
-          AND (kind IN (${LEGACY_RETRY_TRAIL_KINDS.map(() => "?").join(", ")})
-               OR (kind = 'RUN_TRANSITION'
-                   AND json_extract(evidence_json, '$.to') IN (${TERMINAL_RUN_STATES.map(() => "?").join(", ")})))
-        LIMIT 1`,
-      [runId, freeze.event_id, unavailableEventId, ...LEGACY_RETRY_TRAIL_KINDS, ...TERMINAL_RUN_STATES],
-    );
-    if (movedOn) return null;
-    // The gate writes a review artifact and its BLIND_REVIEW_COMPLETED row in one synchronous section,
-    // so audit order places a stored review: every one must be matched by a completed review of this
-    // candidate ahead of the freeze (one after it was refused above). One the trail cannot place, or
-    // whose own timestamp is after the freeze, is ambiguous and refuses.
-    const reviews = this.cp.db.get<{ stored: number; late: number }>(
-      `SELECT COUNT(*) AS stored, COALESCE(SUM(created_at > ?), 0) AS late FROM run_artifacts
-        WHERE run_id = ? AND kind = 'BLIND_REVIEW' AND candidate_snapshot_digest = ?`,
-      [freeze.at, runId, candidate],
-    );
-    if (!reviews || reviews.late > 0) return null;
-    if (reviews.stored === 0) return freeze.event_id;
-    const placed = this.cp.db.get<{ n: number }>(
-      `SELECT COUNT(*) AS n FROM audit_events
-        WHERE run_id = ? AND kind = 'BLIND_REVIEW_COMPLETED' AND event_id < ?
-          AND json_extract(evidence_json, '$.candidateSnapshotDigest') = ?`,
-      [runId, freeze.event_id, candidate],
-    );
-    return (placed?.n ?? 0) >= reviews.stored ? freeze.event_id : null;
-  }
-
-  /**
-   * Whether `owner` is still the one a bootstrap PLAN recovery is for: the run is ACTIVE and a
-   * project-less PROJECT_BOOTSTRAP with no PLAN artifact, pinned to exactly that owner; the role's
-   * ACTIVE binding is exactly that owner (role key, session, incarnation, generation) and
-   * `assertOwner` still allows it; and its session is READY. The sweep asks it before it wakes, and
-   * the wake's trigger asks it again at the runtime's final check before the provider call.
-   */
-  #bootstrapPlanOwnerStands(
-    runId: string,
-    owner: { roleKey: string; sessionId: string; sessionIncarnation: string; bindingGeneration: number },
-  ): boolean {
-    const run = this.cp.runs.get(runId);
-    if (!run || run.state !== RunState.ACTIVE || !isProjectlessBootstrap(run)) return false;
-    if (this.cp.artifacts.latest(runId, ArtifactKind.PLAN) !== null) return false;
-    return this.#bootstrapOwnerExact(run, owner);
-  }
-
-  /**
-   * Whether `owner` is exactly the bootstrap run's owner: the run is pinned to it, the role's ACTIVE
-   * binding is it (role key, session, incarnation, generation), `assertOwner` still allows it, and
-   * its session is READY. Both recovery stages ask it.
-   */
-  #bootstrapOwnerExact(
-    run: RunRow,
-    owner: { roleKey: string; sessionId: string; sessionIncarnation: string; bindingGeneration: number },
-  ): boolean {
-    return this.#pinnedOwnerExact(run, owner, Role.BOOTSTRAP_CTO);
-  }
-
-  /**
-   * Whether `owner` is exactly the run's owner holding `role`: the run is pinned to it, the role's
-   * ACTIVE binding is it (role key, session, incarnation, generation), `assertOwner` still allows
-   * it, and its session is READY.
-   */
-  #pinnedOwnerExact(
-    run: RunRow,
-    owner: { roleKey: string; sessionId: string; sessionIncarnation: string; bindingGeneration: number },
-    role: Role,
-  ): boolean {
-    const runId = run.runId;
-    if (
-      run.ownerRoleKey !== owner.roleKey ||
-      run.ownerSessionId !== owner.sessionId ||
-      run.ownerSessionIncarnation !== owner.sessionIncarnation ||
-      run.ownerBindingGeneration !== owner.bindingGeneration
-    ) {
-      return false;
-    }
-    const binding = this.cp.bindings.active(owner.roleKey);
-    if (
-      !binding ||
-      binding.role !== role ||
-      binding.sessionId !== owner.sessionId ||
-      binding.sessionIncarnation !== owner.sessionIncarnation ||
-      binding.bindingGeneration !== owner.bindingGeneration
-    ) {
-      return false;
-    }
-    if (!this.cp.runs.assertOwner(runId, owner.sessionId, owner.bindingGeneration).allowed) return false;
-    return this.cp.sessions.get(owner.sessionId)?.lifecycle === SessionLifecycle.READY;
-  }
-
-  /**
    * #1189 B4/B6/B7/B10 (CEO ruling 4) — every pending review is delivered to the CEO role's current holder
    * when it does not have it and no decision exists for it, then every agent-owned wait past its deadline
    * takes its next step: re-notify, reassign or a recovery attempt, CEO escalation. A continuity hold's
@@ -3430,8 +2355,8 @@ export class Daemon {
       // A bootstrap owner that acknowledged its RUN_DISPATCH and planned nothing, woken once per dispatch;
       // and one whose accepted PLAN has no result submitted, woken once per PLAN.
       void this.runPeriodic("bootstrap_plan_recovery", async () => {
-        this.wakeBootstrapPlanRecovery();
-        this.wakeBootstrapResultRecovery();
+        wakeBootstrapPlanRecovery(this.cp);
+        wakeBootstrapResultRecovery(this.cp);
       });
       // #1189 — pending reviews follow a recovered CEO, and agent-owned waits take their deadline steps.
       void this.runPeriodic("agent_owned_waits", async () => { await this.sweepAgentOwnedWaits(); });
@@ -3446,7 +2371,7 @@ export class Daemon {
       void this.runPeriodic("worker_orphan_routing", async () => {
         routeUnreleasedWorkerOrphans(this.cp);
       });
-      void this.runPeriodic("ownerless_stall_routing", async () => { this.routeCeoIncidents(); });
+      void this.runPeriodic("ownerless_stall_routing", async () => { routeCeoIncidents(this.cp); });
     }, watchdogMs);
     watchdog.unref();
     this.#timers.push(watchdog);
@@ -3509,12 +2434,11 @@ export class Daemon {
 
   private installContinuityCoordinator(): void {
     if (this.#continuityCoordinatorInstalled) return;
-    this.cp.continuity.attach({
-      readiness: { checkSession: (sessionId) => this.cp.doctor.sessionReadiness(sessionId) },
-      ...(this.options.buzz
-        ? { buzz: { connect: (sessionId: string, purpose: string) => this.options.buzz!.connect(sessionId, purpose) } }
-        : {}),
-    });
+    if (this.options.buzz) {
+      this.cp.continuity.attach({
+        buzz: { connect: (sessionId: string, purpose: string) => this.options.buzz!.connect(sessionId, purpose) },
+      });
+    }
     this.cp.capacity.attach({
       providerFailureContinuity: {
         evaluate: (reason) => this.reconcileContinuity(reason),

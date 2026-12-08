@@ -3,7 +3,7 @@ import { afterAll, describe, expect, it } from "vitest";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
 import { digestOf } from "../../src/core/digest.ts";
 import { ExecutionMode, RunState, TaskState } from "../../src/domain/types.ts";
-import { candidateSnapshotDigest } from "../../src/snapshot/candidate-snapshot.ts";
+import { candidateSnapshotDigest } from "../../src/domain/candidate-snapshot.ts";
 import { FRONTIER_SIMPLIFY_SOURCE } from "../../src/review/frontier-simplify-policy.ts";
 import type { TaskContract } from "../../src/run/run-engine.ts";
 import { cleanupTempDirs, commitAll, writeFiles } from "../helpers/fixtures.ts";

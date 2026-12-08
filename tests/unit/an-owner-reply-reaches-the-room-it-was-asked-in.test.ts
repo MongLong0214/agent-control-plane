@@ -31,7 +31,7 @@ import {
 import { ManualClock } from "../../src/core/clock.ts";
 import { canonicalJson, digestOf, sha256 } from "../../src/core/digest.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
-import { startDaemonOwnerReplyConsumer } from "../../src/daemon/agentcpd.ts";
+import { startDaemonOwnerReplyConsumer } from "../../src/buzz/buzz-daemon.ts";
 import { AuditLog } from "../../src/db/audit.ts";
 import { openDb } from "../../src/db/database.ts";
 import { IngressGuard } from "../../src/ingress/ingress-guard.ts";

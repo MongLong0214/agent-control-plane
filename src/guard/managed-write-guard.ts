@@ -10,6 +10,7 @@ import { type WorkReadiness, workHoldEvidence, workHoldReason } from "../core/wo
 import type { AuditLog } from "../db/audit.ts";
 import type { Db } from "../db/database.ts";
 import { Role, RunState, roleKeyFor } from "../domain/types.ts";
+import { RESOURCE_CLAIM_LIFECYCLE, transition } from "../domain/lifecycles.ts";
 import { type WorkspaceProbe, isWithin } from "./workspace-probe.ts";
 import { standingClaimSql } from "../claims/claim-registry.ts";
 import { identityChainJson } from "../registry/repository-identity-chain.ts";
@@ -2553,10 +2554,9 @@ export class ManagedWriteGuard {
 
   /** Keep guard reads aligned with the partial indexes, which reserve every HELD row. */
   private expireOverdueClaims(): number {
-    return this.db.run(
-      `UPDATE resource_claims SET status = 'EXPIRED' WHERE status = 'HELD' AND expires_at <= ?`,
-      [this.clock.nowIso()],
-    ).changes;
+    return transition(this.db, RESOURCE_CLAIM_LIFECYCLE, {
+      from: ["HELD"], to: "EXPIRED", where: "expires_at <= ?", params: [this.clock.nowIso()],
+    });
   }
 
   private isDirectArtifactPath(resolvedPath: string): boolean {

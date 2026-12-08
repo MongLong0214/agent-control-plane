@@ -19,12 +19,14 @@ import { WorktreeAction, WriteOperation, type ManagedWriteGuard } from "../guard
 import type { RepositoryRegistry } from "../registry/repository-registry.ts";
 import { residentBaseClone } from "../registry/resident-repositories.ts";
 import {
+  verifySnapshotFreshness,
+} from "../snapshot/candidate-snapshot.ts";
+import {
   type CandidateSnapshot,
   candidateSnapshotDigest,
   duplicateRepositoryRoles,
   expectedCheckoutHead,
-  verifySnapshotFreshness,
-} from "../snapshot/candidate-snapshot.ts";
+} from "../domain/candidate-snapshot.ts";
 import type { Telemetry } from "../telemetry/telemetry.ts";
 import { CI_FAILED_CONCLUSIONS } from "./ci-verification-records.ts";
 import { gateResolutionPreload } from "./gate-resolution-hook.ts";
@@ -409,14 +411,18 @@ const gateEntryRefusal = (
  * truncated output all block success instead of quietly reducing the bar (§17.7,
  * CP-HI-08).
  */
+export interface VerificationPorts {
+  ci: CiEvidenceSource;
+  /** The manifest loader; a function, so the engine owns no registry. */
+  manifests(digest: string): ProjectManifest | null;
+  /** Run lookup makes the dispatch-time pin the only command-selection authority. */
+  runs(runId: string): RunRow | null;
+}
+
 export class VerificationEngine {
-  #ci: CiEvidenceSource | null = null;
+  #ci: CiEvidenceSource;
   /** What a verification command may not write below; set by the composition root. */
   #protectedRoots: readonly string[] = [];
-  /** Injected manifest loader; kept as a function so the engine owns no registry. */
-  private manifests: ((digest: string) => ProjectManifest | null) | null = null;
-  /** Run lookup makes the dispatch-time pin the only command-selection authority. */
-  private runs: ((runId: string) => RunRow | null) | null = null;
 
   constructor(
     private readonly db: Db,
@@ -434,18 +440,14 @@ export class VerificationEngine {
     private readonly claims: ClaimRegistry,
     private readonly guard: ManagedWriteGuard,
     private readonly telemetry: Telemetry,
-  ) {}
+    private readonly ports: VerificationPorts,
+  ) {
+    this.#ci = ports.ci;
+  }
 
+  /** A test replaces the CI evidence source after construction. */
   attachCi(source: CiEvidenceSource): void {
     this.#ci = source;
-  }
-
-  attachManifests(loader: (digest: string) => ProjectManifest | null): void {
-    this.manifests = loader;
-  }
-
-  attachRuns(loader: (runId: string) => RunRow | null): void {
-    this.runs = loader;
   }
 
   /**
@@ -510,7 +512,7 @@ export class VerificationEngine {
   async verify(options: VerifyOptions): Promise<Decision<VerificationReport>> {
     const { runId, snapshot } = options;
     const snapshotDigest = candidateSnapshotDigest(snapshot);
-    const run = this.runs?.(runId) ?? null;
+    const run = this.ports.runs(runId);
     if (!run) {
       return deny(ReasonCode.NOT_FOUND, "verification requires a registered run", { runId });
     }
@@ -563,7 +565,7 @@ export class VerificationEngine {
 
       // CP-HI-03 — the command set is derived from the dispatch-time manifest. A caller
       // may repeat it for compatibility, but it cannot select a weaker replacement.
-      const pinned = this.manifests?.(run.pinnedManifestDigest) ?? null;
+      const pinned = this.ports.manifests(run.pinnedManifestDigest);
       if (!pinned) {
         // #448: the run's pinned digest exists, but the manifest it names cannot be produced
         // to compare against. That is not a disagreement between two known values — nothing
@@ -1183,10 +1185,6 @@ export class VerificationEngine {
       status: "ERROR",
       reasonCode: ReasonCode.EVIDENCE_MISSING,
     };
-
-    if (!this.#ci) {
-      return { ...base, reasonCode: ReasonCode.EVIDENCE_MISSING };
-    }
 
     const [checks, approved, creators] = await Promise.all([
       this.#ci.fetch(identity, head),

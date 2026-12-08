@@ -3,8 +3,17 @@ import { afterAll, expect, it } from "vitest";
 import { allow, deny } from "../../src/core/errors.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
 import { Role, SessionLifecycle, roleKeyFor } from "../../src/domain/types.ts";
-import { createBuzzMessageIngress, buzzMentionInputFor, createCeoNotificationSender,
-  createConfiguredHermesGatewayDaemonNoticeTarget, ownerMessageLedger } from "../../src/daemon/agentcpd.ts";
+import {
+  createBuzzMessageIngress,
+  buzzMentionInputFor,
+} from "../../src/buzz/buzz-daemon.ts";
+import {
+  createCeoNotificationSender,
+  createConfiguredHermesGatewayDaemonNoticeTarget,
+} from "../../src/daemon/agentcpd.ts";
+import {
+  ownerMessageLedger,
+} from "../../src/ingress/owner-message-ledger.ts";
 import { buzzMessageSigningRequest, deliverBuzzMessage } from "../../src/ingress/buzz-message.ts";
 import { ingressSignature } from "../../src/ingress/ingress-guard.ts";
 import { MessageKind } from "../../src/outbox/envelope.ts";

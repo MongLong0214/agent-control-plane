@@ -4,8 +4,10 @@ import { type Decision, allow, deny } from "../../src/core/errors.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
 import {
   assertCanonicalRoomsAreSubscribed,
-  configuredCanonicalSessions,
   subscribedBuzzRoomsFrom,
+} from "../../src/buzz/buzz-daemon.ts";
+import {
+  configuredCanonicalSessions,
 } from "../../src/daemon/agentcpd.ts";
 import {
   CANONICAL_CTO_BUZZ_ADDRESS_CORRECTED,

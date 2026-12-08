@@ -9,9 +9,10 @@ import type { OwnerApprovalReceipt, OwnerAuthorityPort } from "../ceo/owner-auth
 import { type AuditLog, type AuditRow, RECORDED_REFUSAL_KINDS, redact } from "../db/audit.ts";
 import type { ArtifactStore } from "../db/artifacts.ts";
 import type { Db } from "../db/database.ts";
-import { ArtifactKind, type RunState } from "../domain/types.ts";
+import { ArtifactKind, type RunState, TaskState } from "../domain/types.ts";
+import { TASK_EXECUTION_LIFECYCLE, TASK_LIFECYCLE, transition } from "../domain/lifecycles.ts";
 import { HOLDER_CLAIMED_KINDS } from "../outbox/envelope.ts";
-import type { CandidateSnapshot } from "../snapshot/candidate-snapshot.ts";
+import type { CandidateSnapshot } from "../domain/candidate-snapshot.ts";
 import { isTerminal, TERMINAL_RUN_STATES } from "../domain/run-state.ts";
 import { isClean, tryRevParse } from "../git/git.ts";
 import type { RepositoryRegistry } from "../registry/repository-registry.ts";
@@ -237,15 +238,8 @@ export class RepairService {
     private readonly repositories: RepositoryRegistry,
     private readonly guard: ManagedWriteGuard,
     private readonly repairAuthority: RepairWorktreeAuthority,
+    private readonly ports: { ownerAuthority: OwnerAuthorityPort; bootstrapRecovery: BootstrapCheckoutRecoveryPort },
   ) {}
-
-  #ownerAuthority: OwnerAuthorityPort | null = null;
-  #bootstrapRecovery: BootstrapCheckoutRecoveryPort | null = null;
-
-  attach(ports: { ownerAuthority?: OwnerAuthorityPort; bootstrapRecovery?: BootstrapCheckoutRecoveryPort }): void {
-    if (ports.ownerAuthority) this.#ownerAuthority = ports.ownerAuthority;
-    if (ports.bootstrapRecovery) this.#bootstrapRecovery = ports.bootstrapRecovery;
-  }
 
   catalog(): RepairOperation[] {
     return Object.values(this.operations);
@@ -264,9 +258,7 @@ export class RepairService {
       if (request.authorizedBy !== "OWNER" || !request.ownerApproval) {
         return deny(
           ReasonCode.REPAIR_REQUIRES_OWNER,
-          this.#ownerAuthority
-            ? "this repair can destroy work and requires an admitted owner ingress receipt"
-            : "no owner authority is configured, so an owner-authorised repair is impossible",
+          "this repair can destroy work and requires an admitted owner ingress receipt",
           {
             operationId: operation.id,
             risk: operation.risk,
@@ -278,14 +270,7 @@ export class RepairService {
 
       const exactApproval = assertRepairApproval(request, request.ownerApproval);
       if (!exactApproval.allowed) return exactApproval;
-      const admitted = this.#ownerAuthority?.assertApproval(request.ownerApproval);
-      if (!admitted) {
-        return deny(
-          ReasonCode.REPAIR_REQUIRES_OWNER,
-          "no owner authority is configured, so an owner-authorised repair is impossible",
-          { operationId: operation.id },
-        );
-      }
+      const admitted = this.ports.ownerAuthority.assertApproval(request.ownerApproval);
       if (!admitted.allowed) return admitted as Decision<RepairReceipt>;
       ownerReceipt = request.ownerApproval;
     }
@@ -315,7 +300,7 @@ export class RepairService {
     }
 
     if (ownerReceipt) {
-      const consumed = this.#ownerAuthority!.consumeApproval(ownerReceipt, null);
+      const consumed = this.ports.ownerAuthority.consumeApproval(ownerReceipt, null);
       if (!consumed.allowed) return consumed as Decision<RepairReceipt>;
     }
 
@@ -489,7 +474,9 @@ export class RepairService {
     const changes = alreadyRestored ? 0 : 1;
     const restoredAt = this.clock.nowIso();
     if (!request.dryRun && changes === 1) {
-      this.db.run(`UPDATE tasks SET state = 'READY', updated_at = ? WHERE task_id = ?`, [restoredAt, taskId]);
+      transition(this.db, TASK_LIFECYCLE, {
+        from: [TaskState.CANCELLED], to: TaskState.READY, set: "updated_at = ?", setParams: [restoredAt], where: "task_id = ?", params: [taskId],
+      });
     }
     return this.recordReceipt(operation, { ...request, runId }, checks, {
       changes,
@@ -545,11 +532,10 @@ export class RepairService {
             if (dryRun) return { changes: dead.length, evidence };
             let changes = 0;
             for (const execution of dead) {
-              changes += this.db.run(
-                `UPDATE task_executions SET status = 'ABANDONED', ended_at = ?, failure_class = 'infrastructure'
-                  WHERE execution_id = ? AND status = 'RUNNING'`,
-                [this.clock.nowIso(), execution.execution_id],
-              ).changes;
+              changes += transition(this.db, TASK_EXECUTION_LIFECYCLE, {
+                from: ["RUNNING"], to: "ABANDONED", set: "ended_at = ?, failure_class = 'infrastructure'",
+                setParams: [this.clock.nowIso()], where: "execution_id = ?", params: [execution.execution_id],
+              });
             }
             return { changes, evidence };
           },
@@ -683,15 +669,8 @@ export class RepairService {
         };
       }
       case "release_bootstrap_reservation": {
-        const recovery = this.#bootstrapRecovery;
+        const recovery = this.ports.bootstrapRecovery;
         const runId = request.runId ?? null;
-        if (recovery === null) {
-          return {
-            preconditions: operation.preconditions.map((precondition) =>
-              checked(precondition, false, { notChecked: "no bootstrap runner is attached to verify it" })),
-            perform: async () => ({ changes: 0, evidence: null }),
-          };
-        }
         const inspected = recovery.inspectReservationRelease(runId);
         // An unclear external effect keeps the reservation, and says so on it; a dry run records nothing.
         if (inspected.inDoubt !== null && runId !== null && !request.dryRun) recovery.recordReleaseInDoubt(runId, inspected.inDoubt);
@@ -763,8 +742,8 @@ export class RepairService {
    */
   private recordOrphanRelease(request: RepairRequest, evidence: Record<string, unknown>): Decision<void> {
     const receipt = request.ownerApproval;
-    const owner = this.#ownerAuthority;
-    if (!receipt || !owner) {
+    const owner = this.ports.ownerAuthority;
+    if (!receipt) {
       return deny(
         ReasonCode.REPAIR_REQUIRES_OWNER,
         "an orphan release is recorded only under an owner receipt the configured owner authority admits",

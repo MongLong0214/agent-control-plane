@@ -6,7 +6,7 @@ import type { Db } from "../db/database.ts";
 import { Role, type RoleBinding } from "../domain/types.ts";
 import type { AuthenticatedTargetBinding, BindingRegistry } from "../session/binding-registry.ts";
 import type { SessionRegistry } from "../session/session-registry.ts";
-import { probeSessionLiveness } from "./dead-binding-recovery.ts";
+import { probeSessionLiveness } from "../session/session-liveness.ts";
 
 const principalSchema = z.object({
   sessionId: z.string().min(1).max(256), sessionSecret: z.string().min(1).max(256) }).strict();

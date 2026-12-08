@@ -5,6 +5,7 @@ import type { AuditLog } from "../db/audit.ts";
 import type { Db } from "../db/database.ts";
 import { EVERY_REPOSITORY_REACHED, FAILURE_CLEARED_REPORT, PROBING_DOCTOR_REPORT } from "../doctor/probing-reports.ts";
 import { OWNERLESS_STALL_ROUTED, runProgressAt } from "../doctor/watchdog.ts";
+import { OUTBOX_LIFECYCLE, type OutboxStatus, transition } from "../domain/lifecycles.ts";
 import { isTerminal } from "../domain/run-state.ts";
 import { Role, type RoleBinding, RunState, roleKeyFor } from "../domain/types.ts";
 import { ceoNoticeBacklogSql } from "../outbox/ceo-notification-route.ts";
@@ -523,12 +524,11 @@ export const withdrawResolvedNotices = (
     const resolution = incident === null ? null : resolutionOf(db, incident);
     if (incident === null || resolution === null) continue;
     db.tx(() => {
-      const changed = db.run(
-        `UPDATE outbox SET status = 'REJECTED', reason_code = ?, claim_token = NULL, claimed_at = NULL,
-                           retry_eligible = 0, next_attempt_at = NULL
-          WHERE message_id = ? AND status IN ('PENDING', 'SENT')`,
-        [ReasonCode.CEO_INCIDENT_RESOLVED, row.message_id],
-      ).changes;
+      const changed = transition(db, OUTBOX_LIFECYCLE, {
+        from: ["PENDING", "SENT"], to: "REJECTED",
+        set: "reason_code = ?, claim_token = NULL, claimed_at = NULL, retry_eligible = 0, next_attempt_at = NULL",
+        setParams: [ReasonCode.CEO_INCIDENT_RESOLVED], where: "message_id = ?", params: [row.message_id],
+      });
       if (changed !== 1) return;
       audit.record({
         kind: CEO_NOTIFICATION_WITHDRAWN,
@@ -845,12 +845,12 @@ export const settleConcludedNotices = (db: Db, audit: AuditLog): string[] => {
     const concluded = asked === null ? null : conclusionOf(db, row, asked.request, asked.incident);
     if (asked === null || concluded === null) continue;
     const written = db.txDecision((): Decision<boolean> => {
-      const changed = db.run(
-        `UPDATE outbox SET status = 'REJECTED', reason_code = ?, claim_token = NULL, claimed_at = NULL,
-                           retry_eligible = 0, next_attempt_at = NULL
-          WHERE message_id = ? AND kind = 'CEO_NOTIFICATION' AND status = ?`,
-        [ReasonCode.CEO_NOTIFICATION_COVERED, row.message_id, row.status],
-      ).changes;
+      const changed = transition(db, OUTBOX_LIFECYCLE, {
+        from: [row.status as OutboxStatus], to: "REJECTED",
+        set: "reason_code = ?, claim_token = NULL, claimed_at = NULL, retry_eligible = 0, next_attempt_at = NULL",
+        setParams: [ReasonCode.CEO_NOTIFICATION_COVERED],
+        where: "message_id = ? AND kind = 'CEO_NOTIFICATION'", params: [row.message_id],
+      });
       if (changed !== 1) return allow(ReasonCode.OK, false);
       const recorded = audit.record({
         kind: CEO_NOTIFICATION_COVERED,

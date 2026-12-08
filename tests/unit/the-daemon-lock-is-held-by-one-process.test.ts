@@ -17,7 +17,7 @@ import { afterAll, afterEach, describe, expect, it } from "vitest";
 
 import Database from "better-sqlite3";
 
-import { SingleInstanceLock } from "../../src/daemon/single-instance.ts";
+import { SingleInstanceLock } from "../../src/db/single-instance.ts";
 import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
 
 /**

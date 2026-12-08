@@ -86,6 +86,17 @@ export const ATTEMPT_RELEASE_NOTICE_DEFERRED = "ATTEMPT_RELEASE_NOTICE_DEFERRED"
 
 type ReleaseNotice = (released: { runId: string; attemptId: string; reason: AttemptReleaseReason }) => Decision<string | null>;
 
+/**
+ * `attemptReleased`: told of each candidate pipeline attempt this watchdog releases, once the release commits, to
+ * stop its work. `attemptRunsHere`: whether this process runs an attempt. `ownerNotice`: the release notice to the
+ * run's owner CTO: its message id, null when none is owed, or a denial when one is owed and cannot be written now.
+ */
+export interface WatchdogPorts {
+  attemptReleased(attemptId: string): void;
+  attemptRunsHere(attemptId: string): boolean;
+  ownerNotice: ReleaseNotice;
+}
+
 interface AttemptRow {
   run_id: string;
   attempt_id: string;
@@ -136,28 +147,9 @@ export class Watchdog {
     private readonly doctor: Doctor,
     private readonly claims: ClaimRegistry,
     private readonly outbox: Outbox,
+    private readonly ports: WatchdogPorts,
     private readonly deadlines: WatchdogDeadlines = DEFAULT_DEADLINES,
   ) {}
-
-  #attemptReleased: ((attemptId: string) => void) | null = null;
-  #attemptRunsHere: (attemptId: string) => boolean = () => false;
-  #ownerNotice: ReleaseNotice | null = null;
-
-  /**
-   * `attemptReleased`: told of each candidate pipeline attempt this watchdog releases, once the release commits, to
-   * stop its work. `attemptRunsHere`: whether this process runs an attempt (none, without a pipeline). `ownerNotice`:
-   * the release notice to the run's owner CTO: its message id, null when none is owed, or a denial when one is owed
-   * and cannot be written now.
-   */
-  attach(ports: {
-    attemptReleased?: (attemptId: string) => void;
-    attemptRunsHere?: (attemptId: string) => boolean;
-    ownerNotice?: ReleaseNotice;
-  }): void {
-    if (ports.attemptReleased) this.#attemptReleased = ports.attemptReleased;
-    if (ports.attemptRunsHere) this.#attemptRunsHere = ports.attemptRunsHere;
-    if (ports.ownerNotice) this.#ownerNotice = ports.ownerNotice;
-  }
 
   /**
    * #1344 — at a daemon's start, before it can start an attempt: every candidate pipeline attempt still RUNNING that
@@ -172,7 +164,7 @@ export class Watchdog {
       `SELECT run_id, attempt_id, started_at, deadline_at
          FROM candidate_pipeline_attempts WHERE state = 'RUNNING' ORDER BY started_at, run_id`,
     )) {
-      if (this.#attemptRunsHere(attempt.attempt_id)) continue;
+      if (this.ports.attemptRunsHere(attempt.attempt_id)) continue;
       const one = this.#releaseAttempt(attempt, nowIso, AttemptReleaseReason.DAEMON_RESTART);
       if (one) released.push(one);
     }
@@ -198,14 +190,13 @@ export class Watchdog {
           ...(reason === AttemptReleaseReason.DEADLINE ? [nowIso] : [])],
       );
       if (released.changes !== 1) return null;
-      const stop = this.#attemptReleased;
-      if (stop) this.db.afterCommit(() => stop(attempt.attempt_id));
+      this.db.afterCommit(() => this.ports.attemptReleased(attempt.attempt_id));
       this.audit.record({
         kind: OWNERLESS_STALL_OWED,
         runId: attempt.run_id,
         evidence: { kind: "candidate_pipeline_attempt", target: attempt.attempt_id, since, reason },
       });
-      const notice = this.#ownerNotice?.({ runId: attempt.run_id, attemptId: attempt.attempt_id, reason }) ?? null;
+      const notice = this.ports.ownerNotice({ runId: attempt.run_id, attemptId: attempt.attempt_id, reason });
       // #1344 — a notice owed and refused now (its owner's session not live, the role unbound) is not dropped: the
       // release record keeps it owed, this row says why it waits, and every tick retries it until it is written.
       if (notice !== null && !notice.allowed) {
@@ -236,8 +227,7 @@ export class Watchdog {
    * message ids written.
    */
   deliverOwedReleaseNotices(): string[] {
-    const notice = this.#ownerNotice;
-    if (!notice) return [];
+    const notice = this.ports.ownerNotice;
     const owed = this.db.all<{ run_id: string; attempt_id: string; reason: string | null }>(
       `SELECT a.run_id, a.attempt_id, json_extract(owed.evidence_json, '$.reason') AS reason
          FROM candidate_pipeline_attempts a

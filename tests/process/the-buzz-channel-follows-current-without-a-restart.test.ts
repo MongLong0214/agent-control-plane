@@ -89,7 +89,7 @@ const daemonState = (state: string): { projectId: string; inBandMessageId: strin
   const clock = new ManualClock();
   const audit = new AuditLog(db, clock);
   const sessions = new SessionRegistry(db, clock, audit);
-  const outbox = new Outbox(db, clock, audit);
+  const outbox = new Outbox(db, clock, audit, () => false);
   const bindings = new BindingRegistry(db, clock, audit, sessions, outbox);
   const ceoSession = sessions.create({ provider: "scripted", model: "ceo" });
   sessions.transition(ceoSession.sessionId, SessionLifecycle.READY, "test");

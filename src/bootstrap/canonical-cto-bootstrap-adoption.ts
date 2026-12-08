@@ -2,7 +2,7 @@ import { readProcessStartToken } from "../core/process-argv.ts";
 import { type Decision, allow, deny } from "../core/errors.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
 import type { Db } from "../db/database.ts";
-import { probeSessionLiveness, type SessionLiveness } from "../daemon/dead-binding-recovery.ts";
+import { probeSessionLiveness, type SessionLiveness } from "../session/session-liveness.ts";
 import { TERMINAL_RUN_STATES } from "../domain/run-state.ts";
 import { Role, RunKind, type RoleBinding, type RunRow, SessionLifecycle, roleKeyFor } from "../domain/types.ts";
 import { CanonicalSessionRegistry } from "../registry/canonical-session-registry.ts";

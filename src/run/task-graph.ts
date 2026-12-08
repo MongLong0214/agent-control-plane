@@ -13,6 +13,7 @@ import { readProcessStartToken } from "../core/process-argv.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
 import type { AuditLog } from "../db/audit.ts";
 import { isRetiredModel } from "../domain/fixed-role-runtime.ts";
+import { TASK_EXECUTION_LIFECYCLE, TASK_LIFECYCLE, transition } from "../domain/lifecycles.ts";
 import type { Db } from "../db/database.ts";
 import type { SupersessionBinding } from "./candidate-integration.ts";
 import { isNormalRelativePath, recordedWriteTarget } from "./task-write-target.ts";
@@ -289,25 +290,26 @@ export const receiptProcessIsRunning = (
   return typeof recorded === "string" && readProcessStartToken(receipt.pid) === recorded;
 };
 
+export interface TaskGraphPorts {
+  capacity: WorkerCapacityGate;
+  workerBindings: WorkerExecutionBindingGate;
+  supersession: SupersessionReader;
+}
+
 export class TaskGraph {
-  #capacity: WorkerCapacityGate | null = null;
-  #workerBindings: WorkerExecutionBindingGate | null = null;
   #workScope: WorkScopeTracking | null = null;
-  #supersession: SupersessionReader | null = null;
 
   constructor(
     private readonly db: Db,
     private readonly clock: Clock,
     private readonly audit: AuditLog,
     private readonly telemetry: Telemetry,
+    private readonly ports: TaskGraphPorts,
   ) {}
 
-  /** Closed by the composition root after the capacity monitor exists. */
-  attach(ports: { capacity?: WorkerCapacityGate; workerBindings?: WorkerExecutionBindingGate; workScope?: WorkScopeTracking; supersession?: SupersessionReader }): void {
-    if (ports.capacity) this.#capacity = ports.capacity;
-    if (ports.workerBindings) this.#workerBindings = ports.workerBindings;
-    if (ports.workScope) this.#workScope = ports.workScope;
-    if (ports.supersession) this.#supersession = ports.supersession;
+  /** The work-unit tracking is built over this graph, so it is attached once both exist. */
+  attach(ports: { workScope: WorkScopeTracking }): void {
+    this.#workScope = ports.workScope;
   }
 
   /**
@@ -423,11 +425,11 @@ export class TaskGraph {
         }
       }
       for (const taskId of named) {
-        const cancelled = this.db.run(
-          `UPDATE tasks SET state = 'CANCELLED', updated_at = ? WHERE task_id = ? AND run_id = ? AND state IN ('PENDING', 'READY')`,
-          [now, taskId, runId],
-        );
-        if (cancelled.changes !== 1) fail(ReasonCode.CONFLICT, "a superseded task changed while it was cancelled", { runId, taskId });
+        const cancelled = transition(this.db, TASK_LIFECYCLE, {
+          from: [TaskState.PENDING, TaskState.READY], to: TaskState.CANCELLED,
+          set: "updated_at = ?", setParams: [now], where: "task_id = ? AND run_id = ?", params: [taskId, runId],
+        });
+        if (cancelled !== 1) fail(ReasonCode.CONFLICT, "a superseded task changed while it was cancelled", { runId, taskId });
       }
       // CEO 1792120860 (3) — a project-less bootstrap's re-plan supersedes the earlier PLAN's tasks in
       // this same transaction: an unexecuted READY one is CANCELLED, anything else is left as it is.
@@ -506,14 +508,13 @@ export class TaskGraph {
 
   /** PENDING tasks whose dependencies have all succeeded become READY. */
   refreshReadiness(runId: string): void {
-    this.db.run(
-      `UPDATE tasks SET state = 'READY', updated_at = ?
-        WHERE run_id = ? AND state = 'PENDING'
-          AND NOT EXISTS (
+    transition(this.db, TASK_LIFECYCLE, {
+      from: [TaskState.PENDING], to: TaskState.READY, set: "updated_at = ?", setParams: [this.clock.nowIso()],
+      where: `run_id = ? AND NOT EXISTS (
             SELECT 1 FROM task_dependencies d JOIN tasks p ON p.task_id = d.depends_on
              WHERE d.task_id = tasks.task_id AND p.state <> 'SUCCEEDED')`,
-      [this.clock.nowIso(), runId],
-    );
+      params: [runId],
+    });
   }
 
   ready(runId: string): TaskRecord[] {
@@ -591,10 +592,10 @@ export class TaskGraph {
           input.runtimeManaged === true ? 1 : 0,
         ],
       );
-      this.db.run(
-        `UPDATE tasks SET state = 'RUNNING', attempt_count = ?, updated_at = ? WHERE task_id = ?`,
-        [attempt, now, input.taskId],
-      );
+      transition(this.db, TASK_LIFECYCLE, {
+        from: [TaskState.READY, TaskState.FAILED], to: TaskState.RUNNING,
+        set: "attempt_count = ?, updated_at = ?", setParams: [attempt, now], where: "task_id = ?", params: [input.taskId],
+      });
 
       this.audit.record({
         kind: "TASK_EXECUTION_STARTED",
@@ -646,10 +647,7 @@ export class TaskGraph {
     // #1240 — before capacity is asked for it: the unit's GitHub link is recorded, or synchronized now.
     const tracked = await this.ensureWorkScopeTracked(input.runId, input.taskId);
     if (!tracked.allowed) return tracked as Decision<ExecutionRecord>;
-    const capacity = await this.admitWorkerFanout(identity.value.provider, identity.value.model, {
-      runId: input.runId,
-      taskId: input.taskId,
-    });
+    const capacity = await this.admitWorkerFanout(identity.value.provider, identity.value.model);
     if (!capacity.allowed) return capacity as Decision<ExecutionRecord>;
     if (!stillAdmitting()) {
       return deny(ReasonCode.CONFLICT, "the admission was withdrawn before the execution was opened", { runId: input.runId, taskId: input.taskId });
@@ -719,19 +717,8 @@ export class TaskGraph {
    * unroutable. Naming the role does not relax anything: an unknown, stale or unreadable reading
    * still refuses as `CAPACITY_UNKNOWN_NOT_ROUTABLE`, and the dynamic reserve still applies.
    */
-  async admitWorkerFanout(
-    provider: string,
-    model: string,
-    evidence: Record<string, unknown> = {},
-  ): Promise<Decision<void>> {
-    if (!this.#capacity) {
-      return deny(
-        ReasonCode.CAPACITY_UNKNOWN_NOT_ROUTABLE,
-        "worker execution has no attached capacity admission gate",
-        { ...evidence, provider },
-      );
-    }
-    const role = this.#capacity.hasRoleScoped(provider) ? Role.WORKER : undefined;
+  async admitWorkerFanout(provider: string, model: string): Promise<Decision<void>> {
+    const role = this.ports.capacity.hasRoleScoped(provider) ? Role.WORKER : undefined;
     const target: WorkerFanoutCapacityTarget = {
       provider,
       ...(role === undefined ? {} : { role }),
@@ -739,9 +726,9 @@ export class TaskGraph {
       priority: "worker",
       // The monitor reads durable role/running-work facts. Passing the complete demand on
       // this production path makes worker priority explicit instead of caller-optional.
-      reserveDemand: this.#capacity.workerReserveDemand(provider, role),
+      reserveDemand: this.ports.capacity.workerReserveDemand(provider, role),
     };
-    return this.#capacity.refreshForWorkerFanout(target);
+    return this.ports.capacity.refreshForWorkerFanout(target);
   }
 
   finishExecution(
@@ -829,16 +816,17 @@ export class TaskGraph {
       const durationMs = new Date(now).getTime() - new Date(execution.startedAt).getTime();
       const task = this.get(execution.taskId);
       if (!task) return deny(ReasonCode.NOT_FOUND, "execution's task is missing", { executionId });
-      this.db.run(
-        `UPDATE task_executions SET status = ?, ended_at = ?, result_digest = ?, failure_class = ?
-          WHERE execution_id = ?`,
-        [outcome.status, now, outcome.resultDigest ?? null, outcome.failureClass ?? null, executionId],
-      );
-      this.db.run(`UPDATE tasks SET state = ?, updated_at = ? WHERE task_id = ?`, [
-        outcome.status === "SUCCEEDED" ? TaskState.SUCCEEDED : TaskState.FAILED,
-        now,
-        execution.taskId,
-      ]);
+      transition(this.db, TASK_EXECUTION_LIFECYCLE, {
+        from: ["RUNNING"], to: outcome.status, set: "ended_at = ?, result_digest = ?, failure_class = ?",
+        setParams: [now, outcome.resultDigest ?? null, outcome.failureClass ?? null], where: "execution_id = ?", params: [executionId],
+      });
+      const settled = transition(this.db, TASK_LIFECYCLE, {
+        from: [TaskState.RUNNING], to: outcome.status === "SUCCEEDED" ? TaskState.SUCCEEDED : TaskState.FAILED,
+        set: "updated_at = ?", setParams: [now], where: "task_id = ?", params: [execution.taskId],
+      });
+      if (settled !== 1) {
+        return deny(ReasonCode.CONFLICT, `the execution's task is ${task.state}, not RUNNING`, { executionId, taskId: execution.taskId, state: task.state });
+      }
       this.refreshReadiness(execution.runId);
 
       this.audit.record({
@@ -968,7 +956,7 @@ export class TaskGraph {
   private assertLiveWorkerBinding(
     input: Pick<ExecutionStart, "runId" | "taskId" | "workerSessionId">,
   ): Decision<void> {
-    if (this.#workerBindings?.hasLiveWorkerBinding(input.taskId, input.workerSessionId)) {
+    if (this.ports.workerBindings.hasLiveWorkerBinding(input.taskId, input.workerSessionId)) {
       return allow(ReasonCode.OK, undefined);
     }
     return deny(
@@ -1011,7 +999,9 @@ export class TaskGraph {
     if (!entry.allowed) return entry;
     if (!this.administrativeContractChange(runId)) return entry;
     if (!this.db.inTransaction || !isDaemonFinalizerCompletion(completion)) return deny(ReasonCode.COMPLETION_AUTHORITY_DENIED,"only the daemon finalizer settles administrative activation inside its activation transaction",{runId});
-    this.db.run(`UPDATE tasks SET state = 'SUCCEEDED', updated_at = ? WHERE run_id = ? AND state = 'READY'`, [this.clock.nowIso(), runId]);
+    transition(this.db, TASK_LIFECYCLE, {
+      from: [TaskState.READY], to: TaskState.SUCCEEDED, set: "updated_at = ?", setParams: [this.clock.nowIso()], where: "run_id = ?", params: [runId],
+    });
     this.audit.record({ kind: "CONTRACT_CHANGE_ACTIVATION_TASK_SETTLED", runId, evidence: { authority: "daemon-finalizer" } });
     return allow(ReasonCode.OK, { settled: true });
   }
@@ -1139,8 +1129,7 @@ export class TaskGraph {
       }
       let supersedes: SupersessionBinding | undefined;
       if (original.state === TaskState.SUCCEEDED) {
-        const bound = this.#supersession?.(runId, originalTaskId, correctionTaskId)
-          ?? deny<SupersessionBinding>(ReasonCode.TASK_RECEIPT_MISSING, "no receipt reader is composed", { refusal: "CORRECTION_RECEIPT_MISSING" });
+        const bound = this.ports.supersession(runId, originalTaskId, correctionTaskId);
         if (!bound.allowed) return refuse(bound.reasonCode, String(bound.evidence["refusal"]), bound.message, bound.evidence);
         supersedes = bound.value;
       }
@@ -1449,11 +1438,10 @@ export class TaskGraph {
       input.runId,
     ]);
     if (earlier) return refuse(ReasonCode.CONFLICT, "RECEIPT_ALREADY_SETTLED", "this run's create receipt already settled a task");
-    const updated = this.db.run(`UPDATE tasks SET state = 'SUCCEEDED', updated_at = ? WHERE task_id = ? AND state = 'READY'`, [
-      this.clock.nowIso(),
-      input.taskId,
-    ]);
-    if (updated.changes !== 1) return refuse(ReasonCode.CONFLICT, "TASK_NOT_READY", "the task moved while it was being settled");
+    const updated = transition(this.db, TASK_LIFECYCLE, {
+      from: [TaskState.READY], to: TaskState.SUCCEEDED, set: "updated_at = ?", setParams: [this.clock.nowIso()], where: "task_id = ?", params: [input.taskId],
+    });
+    if (updated !== 1) return refuse(ReasonCode.CONFLICT, "TASK_NOT_READY", "the task moved while it was being settled");
     this.audit.record({
       kind: BOOTSTRAP_TASK_SETTLED,
       runId: input.runId,
@@ -1523,7 +1511,9 @@ export class TaskGraph {
       }
     }
     for (const taskId of cancelled) {
-      this.db.run(`UPDATE tasks SET state = 'CANCELLED', updated_at = ? WHERE task_id = ? AND state IN ('PENDING', 'READY')`, [now, taskId]);
+      transition(this.db, TASK_LIFECYCLE, {
+        from: [TaskState.PENDING, TaskState.READY], to: TaskState.CANCELLED, set: "updated_at = ?", setParams: [now], where: "task_id = ?", params: [taskId],
+      });
     }
     this.audit.record({
       kind: BOOTSTRAP_TASKS_SUPERSEDED,
@@ -1602,16 +1592,13 @@ export class TaskGraph {
   }
 
   cancelAll(runId: string, reason: string): number {
-    const changes = this.db.run(
-      `UPDATE tasks SET state = 'CANCELLED', updated_at = ?
-        WHERE run_id = ? AND state IN ('PENDING','READY','RUNNING')`,
-      [this.clock.nowIso(), runId],
-    ).changes;
-    this.db.run(
-      `UPDATE task_executions SET status = 'ABANDONED', ended_at = ?
-        WHERE run_id = ? AND status = 'RUNNING'`,
-      [this.clock.nowIso(), runId],
-    );
+    const changes = transition(this.db, TASK_LIFECYCLE, {
+      from: [TaskState.PENDING, TaskState.READY, TaskState.RUNNING], to: TaskState.CANCELLED,
+      set: "updated_at = ?", setParams: [this.clock.nowIso()], where: "run_id = ?", params: [runId],
+    });
+    transition(this.db, TASK_EXECUTION_LIFECYCLE, {
+      from: ["RUNNING"], to: "ABANDONED", set: "ended_at = ?", setParams: [this.clock.nowIso()], where: "run_id = ?", params: [runId],
+    });
     if (changes > 0) this.audit.record({ kind: "TASK_GRAPH_CANCELLED", runId, evidence: { reason, changes } });
     return changes;
   }
@@ -1626,16 +1613,14 @@ export class TaskGraph {
     );
     if (stale.length === 0) return 0;
 
-    this.db.run(
-      `UPDATE task_executions SET status = 'ABANDONED', ended_at = ?
-        WHERE run_id = ? AND status = 'RUNNING' AND owner_binding_generation <> ?`,
-      [now, runId, currentGeneration],
-    );
+    transition(this.db, TASK_EXECUTION_LIFECYCLE, {
+      from: ["RUNNING"], to: "ABANDONED", set: "ended_at = ?", setParams: [now],
+      where: "run_id = ? AND owner_binding_generation <> ?", params: [runId, currentGeneration],
+    });
     for (const task of stale) {
-      this.db.run(
-        `UPDATE tasks SET state = 'READY', updated_at = ? WHERE task_id = ? AND state = 'RUNNING'`,
-        [now, task.task_id],
-      );
+      transition(this.db, TASK_LIFECYCLE, {
+        from: [TaskState.RUNNING], to: TaskState.READY, set: "updated_at = ?", setParams: [now], where: "task_id = ?", params: [task.task_id],
+      });
     }
     this.audit.record({
       kind: "TASK_EXECUTIONS_ABANDONED_FOR_TAKEOVER",

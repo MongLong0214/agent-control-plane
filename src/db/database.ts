@@ -11,7 +11,7 @@ import {
   type IngressClaimAuthority,
   type IngressDeleteAuthority,
 } from "../ingress/ingress-guard.ts";
-import { SingleInstanceLock } from "../daemon/single-instance.ts";
+import { SingleInstanceLock } from "./single-instance.ts";
 import {
   type PeerMessageCarryAuthority,
   type PeerMessageSuccession,
