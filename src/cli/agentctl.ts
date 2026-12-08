@@ -58,9 +58,6 @@ const USAGE = `agentctl — Agent Control Plane operator CLI
                                            one command per CTO lifecycle step, composed from the ones
                                            below; prints its plan and changes nothing without --apply
                                            (operator only). agentctl cto help for the arguments
-  agentctl actor register <id> <generation> <expected-set-generation>
-  agentctl actor list                     list registered conversational actors
-  agentctl actor unregister <id> <generation> <expected-set-generation> <reason>
   agentctl telegram reply acknowledge <nonce> <reason-code> <evidence-digest>
                                            record that a terminal reply was reviewed and will not retry
   agentctl conversation contradictions     turns whose records disagree, with the ids to cite
@@ -125,8 +122,6 @@ const OPERATOR_MUTATION_METHOD_NAMES = new Set([
   "project.register",
   "project.bindRepository",
   "project.retire",
-  "actor.register",
-  "actor.unregister",
   "conversation.adjudicate",
   "conversation.resolve",
   "telegram.reply.acknowledge",
@@ -571,35 +566,6 @@ export const dispatch = async (
       });
     }
     return fail(`unknown project subcommand: ${args[0] ?? ""}`);
-  }
-
-  if (command === "actor") {
-    const [sub, actorId, actorGeneration, expectedRegistrySetGeneration, ...reason] = args;
-    if (sub === "list") return call("actor.list");
-    if (sub === "register") {
-      return call("actor.register", {
-        actorId: required(actorId, "actorId"),
-        actorGeneration: requiredInteger(actorGeneration, "actorGeneration", 1),
-        expectedRegistrySetGeneration: requiredInteger(
-          expectedRegistrySetGeneration,
-          "expectedRegistrySetGeneration",
-          0,
-        ),
-      });
-    }
-    if (sub === "unregister") {
-      return call("actor.unregister", {
-        actorId: required(actorId, "actorId"),
-        actorGeneration: requiredInteger(actorGeneration, "actorGeneration", 1),
-        expectedRegistrySetGeneration: requiredInteger(
-          expectedRegistrySetGeneration,
-          "expectedRegistrySetGeneration",
-          0,
-        ),
-        reason: required(reason.join(" "), "reason"),
-      });
-    }
-    return fail(`unknown actor subcommand: ${sub ?? ""}`);
   }
 
   if (command === "telegram") {

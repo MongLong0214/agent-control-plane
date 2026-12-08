@@ -2603,19 +2603,6 @@ export class Outbox {
   }
 
   /**
-   * Whether this exact holder has anything a wake would send it to read: a row `pendingInBandFor`
-   * lists, an owner or peer message `claimForHolder` would hand over, report unresolved or report
-   * withheld, or a refusal notice it is owed. Only reads.
-   *
-   * The registration wake asks this (FIX-ROLE-WAKE): a registration wake with no confirmed work is
-   * skipped, and a relay registers again on every daemon start. It errs toward true: a withheld row
-   * counts, because the claim still shows it to the holder.
-   */
-  hasWorkForHolder(holder: HolderIdentity): boolean {
-    return this.pendingWorkSignatureFor(holder) !== "";
-  }
-
-  /**
    * The roles this exact session and incarnation holds mail for that it reads with
    * `role_owner_message_claim`: owner and peer (Buzz) messages, which are claimed by the holder and
    * so are never in `pendingInBandFor`. Read-only; a row the holder's claim would withhold counts,
@@ -3737,35 +3724,6 @@ export class Outbox {
     this.db.tx(() => this.#writePeerMessageNoticeDelivery(
       { eventId: input.eventId, entry: "FAILED", payloadDigest: input.payloadDigest, receiptId: null, failure: input.failure },
       { kind: "NOTICE", ...input }, { failure: input.failure, diagnosticsJson: JSON.stringify(input.diagnostics) },
-    ));
-  }
-
-  /** Whether any delivery entry exists for this event id: a probe is sent only when none does. */
-  daemonNoticeDeliveryExists(eventId: string): boolean {
-    return this.db.get(`SELECT 1 AS present FROM peer_message_notice_deliveries WHERE event_id = ?`, [eventId]) !==
-      undefined;
-  }
-
-  /**
-   * The live-acceptance probe's entries (amendment 1): kind PROBE, no message. IN_DOUBT before its
-   * first POST, refused when any entry for the id already exists; SETTLED or FAILED for the first
-   * answer; RESENT, with the receipt when it met every settlement condition, for the one resend.
-   */
-  recordDaemonNoticeProbe(input: {
-    eventId: string; entry: "IN_DOUBT" | "SETTLED" | "FAILED" | "RESENT"; payloadDigest: string;
-    canonicalJson?: string; receiptId?: string | null; failure?: PeerMessageNoticeDeliveryFailure;
-    diagnostics?: Record<string, unknown>;
-  }): void {
-    this.db.tx(() => this.#writePeerMessageNoticeDelivery(
-      { eventId: input.eventId, entry: input.entry, payloadDigest: input.payloadDigest,
-        receiptId: input.receiptId ?? null, failure: input.failure ?? null },
-      { kind: "PROBE", messageId: null, roleKey: null, reason: null },
-      {
-        ...(input.canonicalJson === undefined ? {} : { canonicalJson: input.canonicalJson }),
-        ...(input.receiptId ? { receiptId: input.receiptId } : {}),
-        ...(input.failure === undefined ? {} : { failure: input.failure }),
-        ...(input.diagnostics === undefined ? {} : { diagnosticsJson: JSON.stringify(input.diagnostics) }),
-      },
     ));
   }
 

@@ -67,9 +67,7 @@ import { contractChangeRevertFactsOf, firstActivationFactsOf } from "../registry
 import type { RepositoryRegistry } from "../registry/repository-registry.ts";
 import {
   ProviderSessionProvisionError,
-  REVIEWER_EGRESS_DENY_PROBE_ENDPOINTS,
   REVIEWER_PROVIDER_ENDPOINTS,
-  reviewerEgressProbeIndeterminate,
   transmittedInputDigest,
   transmittedInputRepresentation,
   type InvocationRequest,
@@ -3597,10 +3595,9 @@ const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
   (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null);
 
 /**
- * The runtime constructs this record only after the live proxy probes pass. The gate still
- * validates its durable shape instead of treating an adapter's `isolationAttested` boolean
- * as sufficient: the review artifact must visibly contain an ALLOW, DENY, direct-socket
- * refusal, timestamps, and no credential-shaped content.
+ * The gate validates the egress record's durable shape instead of treating an adapter's
+ * `isolationAttested` boolean as sufficient: the proxy log must be bound to the daemon-owned
+ * allowlist, allow nothing outside it, and carry no credential-shaped content.
  */
 const normalizeEgressEndpoint = (value: unknown): string | null => {
   if (typeof value !== "string") return null;
@@ -3654,35 +3651,7 @@ const reviewerEgressRecordProblem = (
     });
   if (events.length === 0 || events.some((event) => event === null)) return "proxy-log-not-jsonl";
   const jsonl = events as Record<string, unknown>[];
-  const sameHost = (event: Record<string, unknown>, host: string): boolean =>
-    typeof event["host"] === "string" && event["host"].toLowerCase() === host.toLowerCase();
-  const samePort = (event: Record<string, unknown>): boolean => String(event["port"]) === "443";
   const stamped = (event: Record<string, unknown>): boolean => typeof event["t"] === "number";
-  const allowed = record.probes?.allowedEndpoint;
-  const denied = record.probes?.deniedEndpoint;
-  const direct = record.probes?.directSocket;
-  if (
-    !allowed ||
-    !denied ||
-    !Array.isArray(direct) ||
-    !isPlainRecord(allowed) ||
-    !isPlainRecord(denied) ||
-    direct.some((probe) => !isPlainRecord(probe))
-  ) return "probe-shape-missing";
-  if ([allowed, denied, ...direct].some(reviewerEgressProbeIndeterminate)) return "indeterminate-probe";
-  if (allowed.connected !== true || allowed.statusCode !== 200 || !allowedList.includes(allowed.host)) return "allow-probe-missing";
-  if (
-    denied.denied !== true ||
-    denied.statusCode !== 403 ||
-    allowedList.includes(denied.host) ||
-    !REVIEWER_EGRESS_DENY_PROBE_ENDPOINTS.includes(denied.host)
-  ) return "real-deny-probe-missing";
-  const modes = new Set(direct.map((probe) => probe.proxyMode));
-  if (
-    !modes.has("unset") ||
-    !modes.has("override") ||
-    direct.some((probe) => probe.blocked !== true || probe.connected === true)
-  ) return "direct-socket-probe-missing";
   if (!jsonl.some((event) =>
     event["verdict"] === "START" &&
     stamped(event) &&
@@ -3694,12 +3663,6 @@ const reviewerEgressRecordProblem = (
     const host = typeof event["host"] === "string" ? event["host"].toLowerCase() : null;
     return host === null || !allowedList.includes(host);
   })) return "unexpected-allow-jsonl";
-  if (!jsonl.some((event) => event["verdict"] === "ALLOW" && stamped(event) && samePort(event) && sameHost(event, allowed.host))) {
-    return "allow-jsonl-missing";
-  }
-  if (!jsonl.some((event) => event["verdict"] === "DENY" && stamped(event) && samePort(event) && sameHost(event, denied.host))) {
-    return "deny-jsonl-missing";
-  }
   return null;
 };
 

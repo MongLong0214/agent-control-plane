@@ -296,9 +296,6 @@ const retriesAfter = (refusal: { reasonCode: string; reason: string | null }, au
   return RETRIED_REFUSALS.has(refusal.reason);
 };
 
-/** Exported for the test that holds the copied names to the registry's. */
-export const RETRIED_CLAIM_REFUSALS: readonly string[] = [...RETRIED_REFUSALS, "GENERATION_MISMATCH"];
-
 /**
  * The most client requests the relay lets wait on the daemon at once. Past it the client's stdin is
  * paused until answers come back, so the in-flight table is bounded by this and not by how fast the

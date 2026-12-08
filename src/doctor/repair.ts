@@ -532,9 +532,21 @@ export class RepairService {
             if (dryRun) return { changes: dead.length, evidence };
             let changes = 0;
             for (const execution of dead) {
-              changes += transition(this.db, TASK_EXECUTION_LIFECYCLE, {
-                from: ["RUNNING"], to: "ABANDONED", set: "ended_at = ?, failure_class = 'infrastructure'",
-                setParams: [this.clock.nowIso()], where: "execution_id = ?", params: [execution.execution_id],
+              // The task leaves RUNNING with its execution, FAILED as `finishExecution` settles an ABANDONED one: a task
+              // left RUNNING with nothing running it is taken by no start (READY or FAILED only) and no finish.
+              changes += this.db.tx(() => {
+                const now = this.clock.nowIso();
+                const abandoned = transition(this.db, TASK_EXECUTION_LIFECYCLE, {
+                  from: ["RUNNING"], to: "ABANDONED", set: "ended_at = ?, failure_class = 'infrastructure'",
+                  setParams: [now], where: "execution_id = ?", params: [execution.execution_id],
+                });
+                if (abandoned === 1) {
+                  transition(this.db, TASK_LIFECYCLE, {
+                    from: [TaskState.RUNNING], to: TaskState.FAILED, set: "updated_at = ?", setParams: [now],
+                    where: "task_id = (SELECT task_id FROM task_executions WHERE execution_id = ?)", params: [execution.execution_id],
+                  });
+                }
+                return abandoned;
               });
             }
             return { changes, evidence };

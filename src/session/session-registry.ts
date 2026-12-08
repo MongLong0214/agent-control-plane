@@ -441,8 +441,8 @@ export class SessionRegistry {
    * The exact native start token pinned for a session's process, or null.
    *
    * `os_process_started_at` keeps whatever form its writer chose. `create()` without a verified
-   * pair records `ps` lstart, and `probeSessionLiveness`, the dead-binding recovery door and the
-   * delegated binding's liveness check compare it as lstart. So the exact token lives beside it
+   * pair records `ps` lstart, and `probeSessionLiveness` and the dead-binding recovery door compare
+   * it as lstart. So the exact token lives beside it
    * rather than replacing it: rewriting the column to the token was rejected rather than done,
    * because those readers would then call a live process dead. Kept as the first
    * `SESSION_NATIVE_START_PINNED` audit event for the session: append-only and never rewritten,

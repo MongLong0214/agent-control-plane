@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { closeSync, existsSync, fstatSync, openSync, readFileSync, readdirSync, realpathSync, statSync, type BigIntStats } from "node:fs";
-import { homedir, platform } from "node:os";
+import { existsSync, readFileSync, readdirSync, statSync, type BigIntStats } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
 import { CTO_ALREADY_RUNNING, CTO_PROCESS_TABLE_UNREADABLE, RoleScopeUnreadable, assertNoOtherCtoProcess, ctoRoleScope, systemCtoProcessReader, unreadableScopeVerdict, type CtoProcessReader, type OneCtoVerdict } from "../cto/one-cto-per-project.ts";
@@ -561,11 +561,6 @@ const psField = (pid: number, field: string): string | null => {
  * read a `null` `cwd` as a mismatch, whichever of the two produced it.
  */
 const resolveProcessCwd = (pid: number): { cwd: string | null; probeFailure: LsofProbeFailure | null } => {
-  try {
-    return { cwd: realpathSync(`/proc/${pid}/cwd`), probeFailure: null };
-  } catch {
-    /* not Linux, or the process is gone; fall through to lsof */
-  }
   const scan = lsofEntries(pid);
   if (!scan.ok) return { cwd: null, probeFailure: scan.failure };
   return {
@@ -874,23 +869,6 @@ export const deriveClaimantIdentity = (
 export interface ExecutingImageEvidence {
   imagePath: string;
   version: string;
-  /**
-   * `sha256:<hex>` of the image's bytes, read through the verified FD (see `hashImageFd`) — or
-   * absent, and which one depends on the inspector that produced the evidence.
-   *
-   * Always absent from `defaultExecutingImageInspector`, which is the canonical claim's. That
-   * claim's attestation and receipt take the path and version only, so the inspector reads no byte
-   * of the image. It used to hash the whole binary on every claim for a field nothing there read,
-   * and when that read failed it returned `null` — losing the path and version the claim does read.
-   *
-   * Present from `hashingExecutingImageInspector`, whose one caller is the delegated CTO binding's
-   * attestation digest (`cto-binding-runtime.ts`), except when the bytes could not be read. That
-   * absence is the report: the evidence still names the image the scan resolved instead of
-   * collapsing into `null`, and the delegated binding refuses it rather than attesting an observed
-   * image without its hash. A reader that needs this field must treat its absence as "not read",
-   * never as "nothing to read".
-   */
-  sha256?: string;
 }
 
 /**
@@ -914,9 +892,7 @@ export interface ExecutingImageInspector {
   /**
    * The image, `null` when the scan ran and produced no usable image, or a probe failure when the
    * scan itself could not run. An implementation that cannot fail its probe may keep returning
-   * only the first two — the union is wider than what it produces, not narrower. Whether the
-   * evidence carries `sha256` is the implementation's to say; `ExecutingImageEvidence` states what
-   * each of the two shipped here does.
+   * only the first two — the union is wider than what it produces, not narrower.
    */
   resolve(pid: number): ExecutingImageEvidence | ExecutingImageProbeFailure | null;
 }
@@ -944,43 +920,6 @@ export const versionFromImagePath = (imagePath: string): string | null =>
   ?? null;
 
 /**
- * Hashes the bytes reached through an already-open file descriptor, then closes it; `null` when
- * they could not be read. Only `hashingExecutingImageInspector` gets here — the canonical claim's
- * inspector never opens the image. No claim compares the hash against a configured value. It is
- * read through the exact FD `openLinuxImageFd`/`openVerifiedDarwinImageFd` bound rather than
- * through a *later, separate* open of the same path string, so that what it reports is the running
- * image's bytes: a file swapped into place after the path resolves and before a second open runs
- * would otherwise be hashed in the running image's name.
- */
-const hashImageFd = (fd: number): string | null => {
-  try {
-    return sha256(readFileSync(fd));
-  } catch {
-    return null;
-  } finally {
-    try {
-      closeSync(fd);
-    } catch {
-      /* already closed, or never validly open */
-    }
-  }
-};
-
-/**
- * `/proc/<pid>/exe` is a magic symlink the kernel resolves to the live mapped image at `open()`
- * time itself, atomically — opening it directly is the read, with no separate path-resolution step
- * in between for a swap to land in. `realpathSync` on the same link is used only for the reported
- * `imagePath` label and `versionFromImagePath`, never for the bytes that get hashed.
- */
-const openLinuxImageFd = (pid: number): number | null => {
-  try {
-    return openSync(`/proc/${pid}/exe`, "r");
-  } catch {
-    return null;
-  }
-};
-
-/**
  * The (device, inode) `lsof` reported for the image, parsed into what a `bigint` `stat` returns, or
  * `null` when the scan did not report one. `bigint` because a real inode on this filesystem
  * exceeds `Number.MAX_SAFE_INTEGER`; the default, non-bigint stat silently rounds it, which would
@@ -1003,9 +942,7 @@ const reportedImageFile = (entry: LsofEntry): ReportedImageFile | null => {
 /**
  * Whether a stat describes the file `lsof` reported the process running. `lsof`'s `txt` path is
  * only a path, resolved at scan time; a file swapped in at that path afterwards changes what a
- * later stat sees without changing what `lsof` already reported, so this is what catches it. Both
- * uses below go through this one comparison: the canonical label (`pathIsReportedImageFile`) and
- * the FD the hashing inspector reads (`openVerifiedDarwinImageFd`).
+ * later stat sees without changing what `lsof` already reported, so this is what catches it.
  */
 const isReportedImageFile = (stat: BigIntStats, reported: ReportedImageFile): boolean =>
   stat.dev === reported.device && stat.ino === reported.inode;
@@ -1028,56 +965,9 @@ const pathIsReportedImageFile = (imagePath: string, reported: ReportedImageFile)
   }
 };
 
-/**
- * Darwin has no magic-symlink equivalent to open directly, so the hashing inspector opens the
- * reported path and then verifies — via `fstat` on the opened FD — that it is the file `lsof`
- * reported in the *same* scan. `pathIsReportedImageFile` already checked the path a moment
- * earlier, but that check is on the path and this is on the handle whose bytes get hashed: a swap
- * landing between the two is caught here rather than silently hashed.
- */
-const openVerifiedDarwinImageFd = (imagePath: string, reported: ReportedImageFile): number | null => {
-  let fd: number;
-  try {
-    fd = openSync(imagePath, "r");
-  } catch {
-    return null;
-  }
-  try {
-    if (!isReportedImageFile(fstatSync(fd, { bigint: true }), reported)) {
-      closeSync(fd);
-      return null;
-    }
-  } catch {
-    closeSync(fd);
-    return null;
-  }
-  return fd;
-};
-
-/**
- * What one scan says the process is running, and how to open exactly that file if a caller needs
- * its bytes. Producing it reads none of them: `open` runs only for the hashing inspector.
- */
-interface ObservedImage {
-  evidence: ExecutingImageEvidence;
-  open: () => number | null;
-}
-
-const observeExecutingImage = (pid: number): ObservedImage | ExecutingImageProbeFailure | null => {
-  if (platform() === "linux") {
-    let imagePath: string;
-    try {
-      imagePath = realpathSync(`/proc/${pid}/exe`);
-    } catch {
-      return null;
-    }
-    const version = versionFromImagePath(imagePath);
-    if (!version) return null;
-    return { evidence: { imagePath, version }, open: () => openLinuxImageFd(pid) };
-  }
-  // Darwin (and any other platform lsof can answer for): one lsof scan is the single source for
-  // both the reported path and the device+inode the path and the opened FD are verified against —
-  // two separate scans could each see a different reality if a path were swapped in between them.
+const resolveExecutingImage = (pid: number): ExecutingImageEvidence | ExecutingImageProbeFailure | null => {
+  // One lsof scan is the single source for both the reported path and the device+inode the path is
+  // verified against — two separate scans could each see a different reality.
   const scan = lsofEntries(pid);
   // The image resolution has exactly one channel on this platform, and a channel that did not
   // run says nothing about the image that would have come back through it. This is the same
@@ -1092,24 +982,7 @@ const observeExecutingImage = (pid: number): ObservedImage | ExecutingImageProbe
   const reported = reportedImageFile(entry);
   if (!reported) return null;
   if (!pathIsReportedImageFile(imagePath, reported)) return null;
-  return { evidence: { imagePath, version }, open: () => openVerifiedDarwinImageFd(imagePath, reported) };
-};
-
-const resolveExecutingImage = (
-  pid: number, hash: boolean,
-): ExecutingImageEvidence | ExecutingImageProbeFailure | null => {
-  const observed = observeExecutingImage(pid);
-  if (observed === null) return null;
-  if ("probeFailure" in observed) return observed;
-  if (!hash) return observed.evidence;
-  const fd = observed.open();
-  const imageSha256 = fd === null ? null : hashImageFd(fd);
-  // The scan above already resolved the image, so a read that failed says nothing about whether it
-  // exists. Folding it into `null` is what this used to do, and it reported an image it had
-  // observed as no image at all. The evidence goes back without `sha256` instead, and the caller
-  // that needed the hash decides what an unhashed image means to it.
-  if (imageSha256 === null) return observed.evidence;
-  return { ...observed.evidence, sha256: imageSha256 };
+  return { imagePath, version };
 };
 
 /**
@@ -1117,17 +990,7 @@ const resolveExecutingImage = (
  * The canonical attestation and receipt take nothing else, so there is no hash here to compute.
  */
 export const defaultExecutingImageInspector: ExecutingImageInspector = {
-  resolve: (pid) => resolveExecutingImage(pid, false),
-};
-
-/**
- * The same observation plus `sha256` of the image, read through the verified FD — for the one
- * reader of that hash, the delegated CTO binding's attestation digest (`cto-binding-runtime.ts`).
- * An image it resolved but could not read comes back without `sha256`, never as `null`; that
- * caller refuses it rather than attest an observed image without its hash.
- */
-export const hashingExecutingImageInspector: ExecutingImageInspector = {
-  resolve: (pid) => resolveExecutingImage(pid, true),
+  resolve: (pid) => resolveExecutingImage(pid),
 };
 
 // ---------------------------------------------------------------------------
@@ -1619,14 +1482,8 @@ export interface CanonicalSelfClaimDeps {
  */
 /**
  * What identity verification needs: the set of session UUIDs this caller considers admissible, and
- * nothing else. It used to carry the executor pins as well — a version, a realpath and a sha256 the
- * executing image had to equal — and clause 2 below no longer compares any of them. The daemon's
- * delegated CTO binding still accepts those three in a target's configuration and drops them at
- * parse (`src/daemon/cto-binding-runtime.ts`), so they never reach this function.
- *
- * It is a set of bare UUIDs rather than `CanonicalAdoptableSession` entries because that second
- * caller checks one already-provisioned session and has no project or Buzz identity to entitle;
- * the entitlement half is enforced by `CanonicalSelfClaim` against the entry it resolves, not here.
+ * nothing else. The entitlement half is enforced by `CanonicalSelfClaim` against the entry it
+ * resolves, not here.
  */
 export interface ClaudeIdentityConfig {
   canonicalSessionUuids: readonly string[];
@@ -1635,18 +1492,13 @@ export type ClaudeIdentityRequest = Pick<CanonicalSelfClaimRequest,
   "callerPid" | "claimedPid" | "claimedSessionUuid">;
 export interface VerifiedClaudeIdentity {
   identity: DerivedClaimantIdentity;
-  /**
-   * Observed, not verified: clause 2 resolves it and refuses on nothing it says. It carries
-   * `sha256` only when the caller passed an inspector that hashes (`hashingExecutingImageInspector`);
-   * the canonical claim's default inspector never does.
-   */
+  /** Observed, not verified: clause 2 resolves it and refuses on nothing it says. */
   image: ExecutingImageEvidence | ExecutingImageProbeFailure | null;
   transcript: TranscriptEvidence;
 }
 export function verifyClaudeIdentity(
   config: ClaudeIdentityConfig, request: ClaudeIdentityRequest, deps: CanonicalSelfClaimDeps = {},
   // Canonical claims retain their transport checks at the original ordering points.
-  // A daemon-local delegated check has no target peer connection to attest.
   peer?: { protocolVersion: string; identity: string; expectedProtocolVersion: string; expectedIdentity: string },
 ): Decision<VerifiedClaudeIdentity> {
   const processInspector = deps.processInspector ?? defaultProcessAncestryInspector;
@@ -1757,9 +1609,7 @@ export function verifyClaudeIdentity(
   }
   // Clause 2 — the executing image, observed and never required. It is resolved here and carried
   // to the attestation as what the claimant was running; no claim is refused on what it says or on
-  // its absence. Which inspector resolves it is the caller's: the canonical claim's reads the path
-  // and version and no byte of the image, and the delegated CTO binding passes the hashing one,
-  // because its attestation digest is the only reader of the image's `sha256`.
+  // its absence. The inspector reads the path and version and no byte of the image.
   //
   // It used to have to equal a deployment-wide version, realpath and sha256 while the
   // deployment runs one session per project, each on whichever build it was started with. On

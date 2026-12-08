@@ -682,21 +682,6 @@ const verificationEvidenceSchema = z
   })
   .strict();
 
-const reviewerEgressProbeSchema = z
-  .object({
-    host: z.string().min(1),
-    proxyMode: z.enum(["unset", "override"]).optional(),
-    connected: z.boolean().optional(),
-    denied: z.boolean().optional(),
-    blocked: z.boolean().optional(),
-    // The live direct-socket probe always reports it, as `false` once the sandbox refused the
-    // socket. A `true` never reaches storage: finalise and the gate refuse any indeterminate probe.
-    indeterminate: z.boolean().optional(),
-    statusCode: z.number().int().nullable().optional(),
-    errorCode: z.string().nullable().optional(),
-  })
-  .strict();
-
 const reviewerEgressRecordSchema = z
   .object({
     provider: z.string().min(1),
@@ -707,13 +692,8 @@ const reviewerEgressRecordSchema = z
     // The proxy writes these exact JSONL bytes. The review gate validates every line and
     // ArtifactStore rejects a credential-bearing value rather than redacting evidence.
     jsonl: z.string().min(1),
-    probes: z
-      .object({
-        allowedEndpoint: reviewerEgressProbeSchema,
-        deniedEndpoint: reviewerEgressProbeSchema,
-        directSocket: z.array(reviewerEgressProbeSchema).min(1),
-      })
-      .strict(),
+    // The per-invocation isolation probes records written before they were removed carry.
+    probes: z.record(z.unknown()).optional(),
   })
   .strict();
 

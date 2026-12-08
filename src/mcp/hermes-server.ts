@@ -37,7 +37,7 @@ import type { ExecutionMode, RunPriority } from "../domain/types.ts";
 import { Role, roleKeyFor, RunKind, RunState } from "../domain/types.ts";
 import { isTerminal } from "../domain/run-state.ts";
 import type { RepairService } from "../doctor/repair.ts";
-import { CanonicalSessionRegistry, type CanonicalEntitlementTransferRequest } from "../registry/canonical-session-registry.ts";
+import { CanonicalSessionRegistry, transferCanonicalEntitlementAudited, type CanonicalEntitlementTransferRequest } from "../registry/canonical-session-registry.ts";
 import { projectCi } from "../registry/project-ci.ts";
 import type { ProjectRegistry } from "../registry/project-registry.ts";
 import type { RepositoryRegistry } from "../registry/repository-registry.ts";
@@ -326,23 +326,7 @@ export const createHermesMcpPort = (
     // v57 — a PENDING transfer of the project's canonical entitlement, in one transaction with its audit row;
     // the old conversation keeps everything until the new one's self-claim takes the role and its runs.
     transferCanonicalEntitlement: (input: CanonicalEntitlementTransferRequest, requestedBy: string) =>
-      source.db.txDecision(() => {
-        const transferred = new CanonicalSessionRegistry(source.db).transfer(input, requestedBy, source.clock.nowIso());
-        if (!transferred.allowed) return transferred;
-        const { value } = transferred;
-        const recorded = source.audit.record({
-          kind: "CANONICAL_ENTITLEMENT_TRANSFERRED",
-          reasonCode: ReasonCode.OK,
-          projectId: value.projectId,
-          roleKey: roleKeyFor(Role.PRIMARY_CTO, { projectId: value.projectId }),
-          actor: requestedBy,
-          evidence: {
-            transferId: value.transferId, fromSessionUuid: value.fromSessionUuid, toSessionUuid: value.toSessionUuid,
-            expectedBindingGeneration: value.expectedBindingGeneration, buzzActorId: value.buzzActorId,
-          },
-        });
-        return recorded.allowed ? transferred : recorded as Decision<never>;
-      }),
+      transferCanonicalEntitlementAudited(source, input, requestedBy),
     cancelCanonicalEntitlementTransfer: (projectId: string, transferId: string, requestedBy: string) =>
       source.db.txDecision(() => {
         const cancelled = new CanonicalSessionRegistry(source.db).cancel(projectId, transferId, source.clock.nowIso());
@@ -522,9 +506,8 @@ type ToolCallbackArgs = readonly unknown[];
 
 /**
  * Wraps every tool registered on `server` from this point on, so the channel's admission is a
- * property of the server object rather than of each handler remembering to ask. That covers the
- * tools `agentcpd.ts` adds to the returned server (`cto_binding_bind`/`cto_binding_release`) and
- * any tool added later, which is guarded until it is named in `HERMES_READ_ONLY_TOOLS`.
+ * property of the server object rather than of each handler remembering to ask. That covers any
+ * tool added later, which is guarded until it is named in `HERMES_READ_ONLY_TOOLS`.
  *
  * The SDK calls a tool with `(args, extra)` when it has an input schema and `(extra)` when it has
  * none, so the request context is always the last argument. `extra._meta` is the request's
