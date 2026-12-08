@@ -10,12 +10,12 @@
  * - be18227b an unconfirmed process group still holds the checkout; a hand-over releases only its own acquisition (S2-R1)
  * - 44c27778 claim membership is proven from the rows, so a hand-over never releases a same-millisecond neighbour (S2-R2)
  * - 8dfab2f5 a CEO_APPROVED run's owner can recover the claim on the branch its candidate merges (#1414)
+ * - a run re-claiming a target it already holds is refused as that, never thrown as "claimed by another holder"
  */
 import { realpathSync } from "node:fs";
 import { afterAll, describe, expect, it } from "vitest";
 
 import { ClaimRegistry, type ClaimRequest } from "../../src/claims/claim-registry.ts";
-import { isAcpError } from "../../src/core/errors.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
 import { newAssignmentId, newRepositoryId, newRunId, newSessionId } from "../../src/core/ids.ts";
 import { cleanupTempDirs, makeCore, tempDir } from "../helpers/fixtures.ts";
@@ -133,15 +133,9 @@ describe("a claim target belongs to one run at a time", () => {
           if (rng.bool(0.3)) writers.add(run.runId);
           else if (rng.bool(0.5)) writers.delete(run.runId);
           const heldBefore = held();
-          let decision: ReturnType<ClaimRegistry["acquire"]>;
-          try {
-            decision = registry.acquire(request);
-          } catch (error) {
-            // The unique indexes are the database's own backstop: a run re-claiming a branch or path it already holds
-            // reaches them and is refused as a typed conflict, rolled back. Anything else thrown is a defect.
-            if (!isAcpError(error)) throw new Error(`acquire threw instead of answering ${JSON.stringify(request)}: ${String(error)}`);
-            decision = { allowed: false, reasonCode: error.reasonCode, evidence: {}, message: error.message };
-          }
+          // Answered, never thrown: a run re-claiming a target it holds is refused by the registry before the unique
+          // indexes (the database's own backstop) are reached.
+          const decision = registry.acquire(request);
           const after = rows();
           if (!decision.allowed) expect(after, `refused ${decision.reasonCode} changed rows`).toEqual(before);
 
@@ -157,15 +151,26 @@ describe("a claim target belongs to one run at a time", () => {
             (request.branch === "merge-me" && request.worktreeId === undefined && (request.declaredPaths ?? []).length === 0);
           const takenByOther = heldBefore.some((row) => row.run_id !== run.runId && wanted.includes(targetOf(row)));
           const ownEarlier = heldBefore.find((row) => row.run_id === run.runId && row.worktree_id !== null);
-          const ownSame = heldBefore.some((row) => row.run_id === run.runId && row.worktree_id === null && wanted.includes(targetOf(row)));
+          // The run's own held rows on a wanted target that stay held: all of them but the hand-over's own acquisition.
+          const handedOver = request.worktreeId !== undefined && ownEarlier !== undefined ? ownEarlier.claim_id.split(".")[0]! : null;
+          const ownHeld = heldBefore.filter((row) => row.run_id === run.runId && row.worktree_id === null &&
+            wanted.includes(targetOf(row)) && !(handedOver !== null && row.claim_id.startsWith(`${handedOver}.`)));
           const writerBlocks = request.worktreeId !== undefined && ownEarlier !== undefined && writers.has(run.runId);
+          const conflicts = [ReasonCode.CLAIM_WORKTREE_CONFLICT, ReasonCode.CLAIM_BRANCH_CONFLICT, ReasonCode.CLAIM_PATH_CONFLICT];
 
           if (!valid || !approvedOk || takenByOther || writerBlocks) {
             expect(decision.allowed, `${JSON.stringify(request)} must be refused`).toBe(false);
-            if (takenByOther && valid && approvedOk && !writerBlocks) {
-              expect([ReasonCode.CLAIM_WORKTREE_CONFLICT, ReasonCode.CLAIM_BRANCH_CONFLICT, ReasonCode.CLAIM_PATH_CONFLICT]).toContain(decision.reasonCode);
+            if (takenByOther && valid && approvedOk && !writerBlocks) expect(conflicts).toContain(decision.reasonCode);
+          } else if (ownHeld.length > 0) {
+            // A re-claim of what the run holds is refused as that, naming the run's own claim, never as another holder's.
+            expect(decision.allowed, `${JSON.stringify(request)} re-claims what the run holds`).toBe(false);
+            if (!decision.allowed) {
+              expect(conflicts).toContain(decision.reasonCode);
+              expect(decision.message).toMatch(/already held by this run's claim/);
+              expect(decision.evidence["heldByRun"]).toBe(run.runId);
+              expect(ownHeld.map((row) => row.claim_id)).toContain(decision.evidence["claimId"]);
             }
-          } else if (!ownSame) {
+          } else {
             expect(decision.allowed, `${JSON.stringify(request)} refused with ${decision.reasonCode}: ${decision.allowed ? "" : decision.message}`).toBe(true);
           }
           if (decision.allowed) {
