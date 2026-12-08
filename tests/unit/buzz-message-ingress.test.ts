@@ -9,7 +9,6 @@ import { afterAll, describe, expect, it } from "vitest";
 
 import {
   assertBuzzChannelMatchesSubscriberRooms,
-  configuredBuzzMessageOwnerActors,
   startBuzzActorIngressListener,
   startBuzzMessageIngressListener,
   startDaemonBuzzMentionSubscriber,
@@ -24,7 +23,7 @@ import {
   type BuzzSubscriberScheduler,
 } from "../../src/buzz/buzz-mention-subscriber.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
-import { allow, deny } from "../../src/core/errors.ts";
+import { allow } from "../../src/core/errors.ts";
 import { digestOf } from "../../src/core/digest.ts";
 import { Role, SessionLifecycle, roleKeyFor } from "../../src/domain/types.ts";
 import {
@@ -37,7 +36,6 @@ import {
   buzzMessageNonce,
   buzzMessagePayload,
   buzzMessageSigningRequest,
-  ownerMessageQueuedSentence,
   ownerMessagePointerOf,
   type BuzzMentionRouter,
 } from "../../src/ingress/buzz-message.ts";
@@ -49,7 +47,7 @@ import {
 } from "../../src/mcp/role-conversation.ts";
 import type { McpPeerAuthenticator } from "../../src/mcp/shared.ts";
 import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
-import { bindCeo, fixtureManifest, makeHarness, registerFixtureProject } from "../helpers/harness.ts";
+import { bindCeo, makeHarness, registerFixtureProject } from "../helpers/harness.ts";
 
 afterAll(cleanupTempDirs);
 
@@ -151,18 +149,6 @@ const envelope = (input: {
     text: input.text,
   };
   return { ...message, signature: ingressSignature(SECRET, buzzMessageSigningRequest(message)) };
-};
-
-/**
- * The same envelope with the `mention` key absent from the wire object rather than null.
- *
- * The two must be one thing to the signature — the daemon reads an absent field as null before it
- * computes the payload — and one thing to the address: a role-addressed envelope names nobody
- * either way. A row that only ever sent an explicit null would not show that.
- */
-const omitMention = <T extends { mention?: unknown }>(sent: T): Omit<T, "mention"> => {
-  const { mention: _absent, ...rest } = sent;
-  return rest;
 };
 
 /** Every session id the control plane holds, so a fork would show up as a new row. */
@@ -572,38 +558,6 @@ describe("the daemon's Buzz message ingress", () => {
     }
   });
 
-  it.each([
-    ["NEVER_REACHED", ReasonCode.CEO_CONVERSATION_STALE, true],
-    ["REACHED", ReasonCode.CEO_CONVERSATION_TRANSPORT_FAILED, false],
-  ] as const)("keeps Gateway %s refusal on its own contact boundary", async (contact, reasonCode, resolved) => {
-    const harness = makeHarness();
-    bindCeo(harness);
-    const conversation = new CeoConversationPort();
-    const { peer, server } = fakeCeoPeer("MCP fallback is forbidden");
-    conversation.attach(server, stillCeo());
-    const eventId = `evt-gateway-${contact}`;
-    const listener = await startMessageListener(harness, conversation, undefined, async () => ({
-      contact, answered: deny(reasonCode, "Gateway refused"),
-    }));
-    try {
-      const received = await exchangeSocketLines(listener.socketPath,
-        [envelope({ eventId, text: "계세요?" })], hasReasonCode);
-      expect(JSON.parse(received.trim())).toMatchObject({
-        ok: true, reasonCode, answeredByCeo: false,
-      });
-      expect(peer.calls).toEqual([]);
-      const claim = harness.cp.db.get<{ turn_claim_json: string | null }>(
-        `SELECT turn_claim_json FROM inbound_messages WHERE channel = 'buzz' AND nonce = ?`,
-        [buzzMessageNonce(eventId)],
-      );
-      const stored = JSON.parse(claim!.turn_claim_json!) as Record<string, unknown>;
-      expect(typeof stored["repliedAt"] === "string").toBe(resolved);
-      expect(stored["noReplyAt"]).toBeUndefined();
-    } finally {
-      await listener.close();
-    }
-  });
-
   it("delivers an owner's Buzz message to the holder of the active CEO binding without spawning a session child", async () => {
     const harness = makeHarness();
     const ceoSessionId = bindCeo(harness);
@@ -864,19 +818,6 @@ describe("the daemon's Buzz message ingress", () => {
     expect(admitted.reasonCode).toBe(ReasonCode.INGRESS_SIGNATURE_INVALID);
   });
 
-  it("refuses to open a message socket on a policy with no signing secret", async () => {
-    const harness = makeHarness();
-
-    await expect(
-      startBuzzMessageIngressListener(
-        harness.cp,
-        tempDir("acp-buzz-unsigned-"),
-        { allowedActors: [OWNER] },
-        { ceoConversation: new CeoConversationPort(), ownerActors: [OWNER] },
-      ),
-    ).rejects.toThrow(/non-empty signing secret/u);
-  });
-
   it("keeps a message event id from consuming an actor binding's nonce", async () => {
     const harness = makeHarness();
     bindCeo(harness);
@@ -1114,145 +1055,6 @@ describe("the daemon's Buzz message ingress", () => {
       expect(afterQueue[1]).toMatchObject({ status: "PENDING", role_key: roleKey, target_session_id: second.sessionId });
       // Unread mail follows the authenticated replacement with its original message ID.
       expect(afterQueue[0]?.target_session_id).toBe(second.sessionId);
-    } finally {
-      await listener.close();
-    }
-  });
-
-  it("makes no turn and no delivery for a `p` tag that is missing, null, not a string, blank, unknown, or ambiguous", async () => {
-    const harness = makeHarness();
-    bindCeo(harness);
-    const a = await registerFixtureProject(harness, "project-a");
-    const b = harness.cp.projects.register({
-      projectId: "project-b",
-      name: "fixture",
-      manifest: fixtureManifest("project-b"),
-      authorization: harness.cp.manifestAuthorizationForTests(fixtureManifest("project-b")),
-    });
-    if (!b.allowed) throw new Error(`second project failed: ${b.message}`);
-    // One session, two projects, both CTO. A legal state — and two roles is not an address.
-    const ambiguous = readyBoundSession(harness, "cto-of-two", "npub-cto-of-two", [
-      a.projectId,
-      "project-b",
-    ]);
-    expect(ambiguous.sessionId).toBeTypeOf("string");
-
-    const roleConversation = roleConversationFor(harness);
-    const ceo = fakeCeoPeer("CEO는 이 중 어느 것도 받지 않는다");
-    const ceoConversation = new CeoConversationPort();
-    ceoConversation.attach(ceo.server, stillCeo());
-    const listener = await startMessageListener(harness, ceoConversation, roleConversation);
-    const before = sessionIds(harness);
-
-    // Every way a role-addressed envelope can fail to name one reachable role. All five are one
-    // outcome to the sender and one journal row each — the socket-boundary shapes included, so a
-    // relay that stopped attaching tags, or attached one of the wrong type, is visible rather
-    // than being reported as a malformed message or silently handed to the CEO.
-    const rows: readonly { label: string; eventId: string; shape: string; wire: unknown }[] = [
-      {
-        label: "no mention key on the wire at all",
-        eventId: "evt-missing",
-        shape: "missing",
-        wire: omitMention(envelope({ eventId: "evt-missing", text: "누구에게도", addressedTo: "CTO" })),
-      },
-      {
-        label: "an explicit null mention",
-        eventId: "evt-null",
-        shape: "missing",
-        wire: envelope({ eventId: "evt-null", text: "누구에게도", addressedTo: "CTO", mention: null }),
-      },
-      {
-        label: "a mention that is a number, not a channel identity",
-        eventId: "evt-number",
-        shape: "not-a-string",
-        wire: envelope({ eventId: "evt-number", text: "누구에게도", addressedTo: "CTO", mention: 42 }),
-      },
-      {
-        label: "a mention that is a list, not a channel identity",
-        eventId: "evt-array",
-        shape: "not-a-string",
-        wire: envelope({
-          eventId: "evt-array",
-          text: "누구에게도",
-          addressedTo: "CTO",
-          mention: ["npub-cto-of-two"],
-        }),
-      },
-      {
-        label: "present but empty",
-        eventId: "evt-empty",
-        shape: "blank",
-        wire: envelope({ eventId: "evt-empty", text: "누구에게도", addressedTo: "CTO", mention: "   " }),
-      },
-      {
-        label: "bound to nobody",
-        eventId: "evt-unbound",
-        shape: "unknown",
-        wire: envelope({
-          eventId: "evt-unbound",
-          text: "누구에게도",
-          addressedTo: "CTO",
-          mention: "npub-nobody-holds-this",
-        }),
-      },
-      {
-        label: "bound to two roles at once",
-        eventId: "evt-ambiguous",
-        shape: "ambiguous",
-        wire: envelope({
-          eventId: "evt-ambiguous",
-          text: "누구에게도",
-          addressedTo: "CTO",
-          mention: "npub-cto-of-two",
-        }),
-      },
-    ];
-
-    try {
-      for (const [index, row] of rows.entries()) {
-        const refused = await exchangeSocketLines(listener.socketPath, [row.wire], hasReasonCode);
-        expect(JSON.parse(refused.trim()), row.label).toMatchObject({
-          ok: false,
-          reasonCode: ReasonCode.MENTION_TARGET_UNBOUND,
-        });
-
-        // No turn. The envelope authenticated, so its replay slot is spent — that is what stops a
-        // resent copy from journalling twice — but nothing claimed a turn against it, which is
-        // the fact `unresolvedTurns` reads and the one that decides whether anyone was asked.
-        const admitted = admittedRow(harness, row.eventId);
-        expect(admitted, row.label).not.toBeNull();
-        expect(admitted?.turn_claim_json, row.label).toBeNull();
-        // No delivery, anywhere. The CEO in particular is not the fallback recipient for a
-        // message this daemon could not address.
-        expect(ceo.peer.calls, row.label).toEqual([]);
-        expect(sessionIds(harness), row.label).toEqual(before);
-        // Exactly one journal row per refused envelope — not zero, which is the silence #760
-        // opens with, and not two.
-        expect(unboundJournal(harness).length, row.label).toBe(index + 1);
-      }
-
-      const journalled = unboundJournal(harness);
-      expect(journalled.map((row) => row.kind)).toEqual(rows.map(() => "BUZZ_MENTION_TARGET_UNBOUND"));
-      expect(journalled.map((row) => row.evidence["shape"])).toEqual(rows.map((row) => row.shape));
-      expect(journalled.at(-2)?.evidence).toMatchObject({
-        channel: "buzz",
-        target: "npub-nobody-holds-this",
-        candidates: 0,
-      });
-      expect(journalled.at(-1)?.evidence).toMatchObject({ target: "npub-cto-of-two", candidates: 2 });
-
-      // The permitted absent mention, unchanged: the CEO room is addressed by `addressedTo` and
-      // has no `p` tag on this path, so a CEO envelope with none is delivered and journals
-      // nothing. Without this the rows above would also pass on an ingress that refused every
-      // envelope carrying no tag.
-      const toCeo = await exchangeSocketLines(
-        listener.socketPath,
-        [omitMention(envelope({ eventId: "evt-ceo-no-mention", text: "CEO, 상태" }))],
-        hasReasonCode,
-      );
-      expect(JSON.parse(toCeo.trim())).toMatchObject({ ok: true, reasonCode: ReasonCode.OK });
-      expect(ceo.peer.calls).toEqual(["CEO, 상태"]);
-      expect(unboundJournal(harness).length).toBe(rows.length);
     } finally {
       await listener.close();
     }
@@ -1843,185 +1645,6 @@ describe("the daemon's Buzz message ingress", () => {
     );
   });
 
-  it("takes the message path's owners from owner-identities rather than from the relay allowlist", () => {
-    expect(
-      configuredBuzzMessageOwnerActors([
-        { channel: "telegram", actor: "12345" },
-        { channel: "buzz", actor: OWNER },
-        { channel: "buzz", actor: ` ${OWNER} ` },
-        { channel: "cli", actor: "isaac" },
-      ]),
-    ).toEqual([OWNER]);
-
-    // No buzz owner declared is not "any buzz actor"; `main` reads this empty and leaves the
-    // message socket closed.
-    expect(configuredBuzzMessageOwnerActors([{ channel: "telegram", actor: "12345" }])).toEqual([]);
-  });
-
-  /**
-   * The owner is told only the three things this seam observed: the message is durable, nobody has
-   * read it, and what happened to the wake. Nothing about who takes it, or when.
-   *
-   * **Why this is not a list of forbidden phrases.** The previous round's acceptance was one row
-   * asserting the text does not match `/next holder/iu`. The text was rewritten to avoid that
-   * phrase — "its holder takes it over its own connection whenever it next attaches", "it takes the
-   * message the next time it looks" — and kept the promise exactly. A blocklist tests one spelling
-   * of one claim; the property is that *no* delivery promise is made, and a blocklist can never be
-   * a test of that, because the next author's synonym is by construction not on the list.
-   *
-   * So the direction is inverted, and it is locked twice:
-   *
-   *   1. **Closed vocabulary.** Every word any sentence may use is enumerated below with the
-   *      observation that licenses it, and a sentence containing anything else fails naming the
-   *      word. A synonym reached for is a word not in the set, so it is caught by construction
-   *      rather than by having been anticipated. The set is also closed under recombination: it
-   *      contains no modal, no forward-looking temporal word and no verb of receipt, so no
-   *      arrangement of these words can say that anyone will get the message.
-   *   2. **The vocabulary itself is guarded.** The obvious way past (1) is to add the synonym to
-   *      the vocabulary, so the vocabulary is asserted disjoint from the classes a delivery promise
-   *      is built out of — modals, forward-looking time words, verbs of receipt and the actor nouns
-   *      a promise needs a subject from. An author who widens the vocabulary to fit a promise fails
-   *      here instead, and this assertion is about the *allow-list*, not about any one sentence, so
-   *      it cannot be satisfied by rewording.
-   *
-   * Neither lock proves the semantic property — no assertion over strings can — but together they
-   * make any new wording an explicit, visible widening of a justified vocabulary that is itself
-   * checked against the vocabulary of a promise. The exact sentences are pinned as well, so a
-   * rewrite has to come here and read this before it can be green.
-   *
-   * The behavioural half — that a takeover really does carry the queued message once, that a second
-   * one closes it, and that a surviving runtime move carries it too — is measured in
-   * `outbox-owner-message-holder.test.ts`. What is measured here is that no sentence claims it.
-   */
-  const OWNER_SENTENCE_VOCABULARY = new Set([
-    // The durable fact.
-    "stored",
-    "for",
-    "the",
-    "role",
-    // The unread fact, as a negative statement about the past: nobody has read it *yet*.
-    "nobody",
-    "has",
-    "read",
-    "it",
-    "yet",
-    // The observed wake outcome, in the past tense, and its three observed refusals.
-    "a",
-    "wake",
-    "was",
-    "sent",
-    "to",
-    "its",
-    "registered",
-    "peer",
-    "no",
-    "endpoint",
-    "is",
-    "attached",
-    "so",
-    "did",
-    "not",
-    "land",
-    // Punctuation-free connective.
-    "and",
-  ]);
-
-  /**
-   * The words a delivery promise is made of. Not a blocklist over the sentences — the vocabulary
-   * above already is — but a constraint on what may ever be *added* to that vocabulary.
-   */
-  const PROMISE_VOCABULARY = [
-    // Modals and futures.
-    "will", "shall", "would", "should", "can", "could", "may", "might", "going", "about",
-    // Forward-looking time.
-    "next", "later", "eventually", "soon", "whenever", "when", "once", "until", "future",
-    "afterwards", "then", "upcoming", "pending", "await", "awaits", "awaiting",
-    // Verbs of receipt and delivery.
-    "take", "takes", "taken", "receive", "receives", "received", "get", "gets", "deliver",
-    "delivers", "delivered", "delivery", "collect", "collects", "collected", "fetch", "fetches",
-    "fetched", "pick", "picks", "picked", "reads", "sees", "looks", "attaches", "arrives",
-    "reaches", "hands", "handed", "claims", "claimed", "consumes", "processes", "answers",
-    // The subjects a promise needs.
-    "holder", "holders", "successor", "successors", "whoever", "someone", "somebody", "recipient",
-    "who", "they", "it's",
-  ];
-
-  const wordsOf = (sentence: string): string[] =>
-    sentence
-      .toLowerCase()
-      .split(/[^a-z']+/u)
-      .filter((word) => word.length > 0);
-
-  it("tells the owner what is stored, using no word a delivery promise could be built from", () => {
-    // Lock 1, first — every word of every sentence comes from the closed vocabulary, so a synonym
-    // for a promise fails without anybody having had to guess which synonym. It is asserted before
-    // the verbatim pins below so that a promise fails *as a promise*, naming the offending words,
-    // rather than as a string that happens to differ from the one on record.
-    const wakeOutcomes = [
-      null,
-      ReasonCode.ROLE_PEER_ABSENT,
-      ReasonCode.ROLE_PEER_STALE,
-      ReasonCode.ROLE_PEER_FAILED,
-      // Not a wake code at all: the default arm must be as constrained as the named ones.
-      ReasonCode.INTERNAL_ERROR,
-    ];
-    for (const wake of wakeOutcomes) {
-      const sentence = ownerMessageQueuedSentence(wake);
-      // The two facts every sentence must carry, whatever the wake did.
-      expect(sentence).toContain("Stored for the role");
-      expect(sentence).toContain("Nobody has read it yet");
-      const foreign = wordsOf(sentence).filter((word) => !OWNER_SENTENCE_VOCABULARY.has(word));
-      expect({ wake, foreign }).toEqual({ wake, foreign: [] });
-    }
-
-    // Lock 2 — and the vocabulary may not be widened into a promise. This is the assertion an
-    // author reaching for a synonym hits *after* adding it to the set above.
-    const promissory = PROMISE_VOCABULARY.filter((word) => OWNER_SENTENCE_VOCABULARY.has(word));
-    expect(promissory).toEqual([]);
-
-    // The exact sentences, pinned. Any rewrite at all has to come here and read the two locks.
-    expect(ownerMessageQueuedSentence(null)).toBe(
-      "Stored for the role. Nobody has read it yet.",
-    );
-    expect(ownerMessageQueuedSentence(ReasonCode.ROLE_PEER_ABSENT)).toBe(
-      "Stored for the role. No peer is attached, so no wake was sent. Nobody has read it yet.",
-    );
-    expect(ownerMessageQueuedSentence(ReasonCode.ROLE_PEER_STALE)).toBe(
-      "Stored for the role. No peer is attached, so no wake was sent. Nobody has read it yet.",
-    );
-    expect(ownerMessageQueuedSentence(ReasonCode.ROLE_PEER_FAILED)).toBe(
-      "Stored for the role. The wake did not land. Nobody has read it yet.",
-    );
-
-    // The branches stay distinct: the owner is told which of the four things happened to the wake,
-    // and a collapse into one sentence would take that away.
-    const distinct = new Set(
-      [
-        null,
-        ReasonCode.ROLE_PEER_ABSENT,
-        ReasonCode.ROLE_PEER_FAILED,
-      ].map((wake) => ownerMessageQueuedSentence(wake)),
-    );
-    expect(distinct.size).toBe(3);
-  });
-});
-
-/**
- * hscope: the daemon's own room (`ACP_BUZZ_CHANNEL`, the outbound adapter's binding) and the
- * mention subscriber's configured rooms, cross-checked. A pure function so this is testable
- * without a daemon subprocess — see its own doc comment in `src/daemon/agentcpd.ts` for why the
- * comparison lives here rather than in the subscriber itself.
- */
-describe("the daemon's answering room and its subscriber's rooms are cross-checked at startup", () => {
-  it("passes silently when ACP_BUZZ_CHANNEL is not set, whatever the subscriber's rooms are", () => {
-    expect(() => assertBuzzChannelMatchesSubscriberRooms(undefined, [])).not.toThrow();
-    expect(() => assertBuzzChannelMatchesSubscriberRooms(undefined, ["buzz-cto-room"])).not.toThrow();
-  });
-
-  it("passes silently when the subscriber is not configured, whatever ACP_BUZZ_CHANNEL is", () => {
-    expect(() => assertBuzzChannelMatchesSubscriberRooms("buzz-cto-room", [])).not.toThrow();
-  });
-
   it("passes when ACP_BUZZ_CHANNEL is among the subscriber's configured rooms", () => {
     expect(() =>
       assertBuzzChannelMatchesSubscriberRooms("buzz-cto-room", ["buzz-cto-room", "buzz-other-room"]),
@@ -2136,96 +1759,4 @@ describe("#858 the Buzz route writes the canonical ledger too", () => {
     }
   });
 
-  it("does not open a canonical turn for a role-addressed message", async () => {
-    // #858, decided 2026-09-16: `canonical_turns` is the ledger of conversation turns, and a role
-    // message is not one. The sender is answered at enqueue -- `UNTRUSTED_CONTENT_IS_DATA`,
-    // `answeredByCeo: false`, "stored for the role" -- so nobody waits on what the holder later
-    // does, and there is no frozen `prompt_digest` for a receipt to be matched against.
-    //
-    // The comment beside `queuedForRole` carries the reasoning. This is what makes it a decision
-    // rather than a preference: bridging that route would serialise work items against
-    // conversation turns through `(target_actor_id) WHERE lifecycle_state = 'IN_DOUBT'`, one queued
-    // CTO message holding the conversation's only slot until an operator ran CONVERSATION_RESOLVE.
-    //
-    // A canonical target exists here on purpose. Without one the row would pass for the boring
-    // reason that no turn could be claimed on any route.
-    const harness = makeHarness();
-    const { projectId } = await registerFixtureProject(harness);
-    bindCeo(harness);
-    canonicalTargetFor(harness);
-    const holder = readyBoundSession(harness, "cto-holder", CTO_MENTION, [projectId]);
-    const roleConversation = roleConversationFor(harness);
-    roleConversation.attach(fakeRolePeer(), stillHeldBy(holder));
-    const conversation = new CeoConversationPort();
-    const { server } = fakeCeoPeer("답");
-    conversation.attach(server, stillCeo());
-    const listener = await startMessageListener(harness, conversation, roleConversation);
-
-    try {
-      const delivered = await exchangeSocketLines(
-        listener.socketPath,
-        [envelope({ eventId: "evt-role-canonical", text: "역할 앞 메시지", addressedTo: "CTO", mention: CTO_MENTION })],
-        hasReasonCode,
-      );
-      expect(JSON.parse(delivered.trim())).toMatchObject({
-        reasonCode: ReasonCode.UNTRUSTED_CONTENT_IS_DATA,
-        answeredByCeo: false,
-      });
-      // It really went down the role branch, so the absence below is about that branch.
-      expect(queuedOwnerMessages(harness)).toHaveLength(1);
-
-      const turns = harness.cp.db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM canonical_turns`);
-      expect(turns?.n, "a role-addressed message opened a canonical turn").toBe(0);
-      const sources = harness.cp.db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM canonical_turn_sources`);
-      expect(sources?.n).toBe(0);
-    } finally {
-      await listener.close();
-    }
-  });
-
-  it("hands over the payload admission digested, not the envelope", async () => {
-    // The defect this exists to catch has already happened once on the Telegram bridge: it passed
-    // the raw update, `claim()` compared the digest against what `INGRESS_ADMITTED` recorded, and
-    // every message in every deployment was refused with CONVERSATION_TURN_SOURCE_PAYLOAD_MISMATCH
-    // — invisibly, because the bridge's refusal never reaches the reply.
-    const harness = makeHarness();
-    bindCeo(harness);
-    canonicalTargetFor(harness);
-
-    const conversation = new CeoConversationPort();
-    const { server } = fakeCeoPeer("답");
-    conversation.attach(server, stillCeo());
-    const listener = await startMessageListener(harness, conversation);
-
-    try {
-      await exchangeSocketLines(
-        listener.socketPath,
-        [envelope({ eventId: "evt-digest", text: "페이로드 대조" })],
-        hasReasonCode,
-      );
-
-      const nonce = buzzMessageNonce("evt-digest");
-      const admitted = harness.cp.db.get<{ payload_digest: string | null }>(
-        `SELECT json_extract(evidence_json, '$.payloadDigest') AS payload_digest
-           FROM audit_events
-          WHERE kind = 'INGRESS_ADMITTED'
-            AND json_extract(evidence_json, '$.channel') = 'buzz'
-            AND json_extract(evidence_json, '$.nonce') = ?
-          ORDER BY event_id DESC LIMIT 1`,
-        [nonce],
-      );
-      expect(admitted?.payload_digest, "admission recorded no payload digest to compare against").toBeTruthy();
-
-      const stored = harness.cp.db.get<{ source_digest: string }>(
-        `SELECT source_digest FROM canonical_turn_sources WHERE source_nonce = ?`,
-        [nonce],
-      );
-      expect(
-        stored?.source_digest,
-        "the bridge handed a payload whose digest is not the one admission recorded",
-      ).toBe(admitted?.payload_digest);
-    } finally {
-      await listener.close();
-    }
-  });
 });

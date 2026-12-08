@@ -22,8 +22,7 @@ import type { BindingRegistry } from "../session/binding-registry.ts";
 import { type ACPBootstrapActivationResult, type BootstrapActivation } from "./activation.ts";
 import { type GroupMember, processGroupEmpty, processGroupMembership } from "./attempt-writer-group.ts";
 import { type BootstrapWriteRequest, runUnderWriteGuard } from "./bootstrap-write-guard.ts";
-import { type CommitLoreObservation, type CommitLorePort, probeCommitLore, verifyCommitLoreBinding } from "./commitlore-observation.ts";
-import { type DogfoodFindingStore, commitloreObservationFinding } from "../quality/upstream-dogfood.ts";
+import { type CommitLorePort, probeCommitLore, verifyCommitLoreBinding } from "./commitlore-observation.ts";
 import {
   consumeWithheldExemption,
   readWithheldIntent,
@@ -156,6 +155,8 @@ export interface RepoFactoryBootstrapRunnerDeps {
   githubPort: GitHubWritePort;
   /** Each run produces under `<workRoot>/<runId>`. Null means this deployment never configured one. */
   workRoot: string | null;
+  /** What a genesis verification command may not write below (`verificationProtectedRoots`). */
+  protectedRoots?: readonly string[];
   clock: Clock;
   /**
    * The reservation and its attempt share one transaction.
@@ -178,12 +179,7 @@ export interface RepoFactoryBootstrapRunnerDeps {
    * The explicit canonical-CTO adoption's validator. A run created with the adoption is refused before
    * anything is consumed or written when this is absent; it never falls back to a resident.
    */
-  adoptions?: Pick<CanonicalCtoBootstrapAdoptions, "recorded" | "validate" | "pinHolds" | "targetHolds"> | null;
-  /**
-   * #1271 — where a CommitLore observation that did not pass is recorded as an upstream dogfood finding.
-   * The production composition passes the control plane's store; absent, nothing is recorded.
-   */
-  dogfood?: DogfoodFindingStore | null;
+  adoptions?: Pick<CanonicalCtoBootstrapAdoptions, "recorded" | "validate" | "pinHolds" | "unmoved" | "targetHolds"> | null;
 }
 
 type Stage = "precondition" | "approval" | "production" | "activation";
@@ -365,28 +361,6 @@ export class RepoFactoryBootstrapRunner {
    * ended. Never attached, that cannot be shown: a new attempt after an earlier one, and a release,
    * are refused.
    */
-  /**
-   * #1271 — a CommitLore observation that did not pass, at the probe or at the published head, is a
-   * dogfood finding, recorded where its refusal is answered. Recording never changes that answer.
-   */
-  #recordCommitLoreFinding(runId: string, decision: Decision<unknown>): void {
-    const store = this.deps.dogfood;
-    if (!store || decision.allowed || decision.evidence["refusal"] !== "COMMITLORE_REQUIRED_NOT_OBSERVED") return;
-    const observation = decision.evidence["observation"] as CommitLoreObservation | undefined;
-    if (observation?.outcome !== "FAIL" || typeof observation.detail !== "string") return;
-    const at = decision.evidence["at"] === "probe" ? "probe" : "head";
-    const finding = commitloreObservationFinding(observation, {
-      productRevision: "unrecorded",
-      privateEvidenceRef: `bootstrap run ${runId}, CommitLore ${at} observation`,
-    });
-    if (finding === null) return;
-    try {
-      store.record(finding, { runId, actor: "repo-factory-bootstrap" });
-    } catch {
-      // The store answers with a refusal rather than throwing; this only keeps the refusal above intact.
-    }
-  }
-
   attachWriterLock(held: () => boolean, identity: (() => AttemptWriter | null) | null = null): void {
     this.#writerLockHeld = held;
     this.#writerIdentity = identity;
@@ -729,7 +703,6 @@ export class RepoFactoryBootstrapRunner {
       // #1268 — whatever mode the manifest names: the mode is not read.
       const probed = await probeCommitLore(commitlore.port);
       if (!probed.allowed) {
-        this.#recordCommitLoreFinding(runId, probed);
         if (existing !== null) this.deps.applications.recordRefusal(runId, refusalRecord(probed, "precondition"));
         return atStage(probed as Decision<ACPBootstrapActivationResult>, "precondition");
       }
@@ -881,6 +854,7 @@ export class RepoFactoryBootstrapRunner {
     const produced = await runUnderWriteGuard(writeGuard, () => produceRepoFactoryResult({
       plan: executable,
       workDir,
+      ...(this.deps.protectedRoots === undefined ? {} : { protectedRoots: this.deps.protectedRoots }),
       checkoutPath: attemptCheckoutPath(workDir, executable.repositoryRole, attempt),
       keepCheckoutOnFailure: true,
       // CEO decision (b): durably, before the attempt's first ledger write and so before any request.
@@ -927,7 +901,6 @@ export class RepoFactoryBootstrapRunner {
       return deny(ReasonCode.BOOTSTRAP_APPLICATION_IN_PROGRESS, "the attempt stopped before its next request", { stage: "production" });
     });
     if (!produced.allowed) {
-      this.#recordCommitLoreFinding(runId, produced);
       // Authority lost mid-attempt: what was written is in the ledger, and nothing further was sent.
       if (staleAuthority !== null) {
         const stale = staleAuthority as Decision<void>;
@@ -1445,8 +1418,19 @@ export class RepoFactoryBootstrapRunner {
   }
 
   /**
+   * An adopting run's PLAN promises the original CTO kept: what RUN_CREATED adopted is still the run's
+   * owner and the live holder (`adoptionUnmoved`), which a proven takeover does not satisfy. Asked from
+   * `assertOwnerPin`, so at the CONFIRM's preflight, before its first write, and before every write.
+   */
+  private assertAdoptionUnmoved(run: RunRow): Decision<void> {
+    return this.deps.adoptions?.unmoved(run) ?? deny(ReasonCode.BOOTSTRAP_APPLICATION_NOT_AVAILABLE,
+      "no canonical CTO adoption validator is configured", { refusal: "ADOPTION_UNAVAILABLE", runId: run.runId });
+  }
+
+  /**
    * #246 C3 — the run's owner pin is its ACTIVE BOOTSTRAP_CTO, at the pinned generation; for a run
-   * created with the canonical-CTO adoption, exactly the adopted PRIMARY_CTO binding at its generation.
+   * created with the canonical-CTO adoption, exactly the adopted PRIMARY_CTO binding at its generation,
+   * unmoved since RUN_CREATED.
    */
   private assertOwnerPin(run: RunRow): Decision<void> {
     const adoption = this.adoptionOf(run.runId);
@@ -1455,7 +1439,8 @@ export class RepoFactoryBootstrapRunner {
         return deny(ReasonCode.BOOTSTRAP_APPLICATION_NOT_AVAILABLE, "no canonical CTO adoption validator is configured", { refusal: "ADOPTION_UNAVAILABLE", runId: run.runId });
       }
       const pinned = this.deps.adoptions.pinHolds(run, adoption);
-      return pinned.allowed ? allow(ReasonCode.OK, undefined) : (pinned as Decision<void>);
+      if (!pinned.allowed) return pinned as Decision<void>;
+      return this.assertAdoptionUnmoved(run);
     }
     const roleKey = roleKeyFor(Role.BOOTSTRAP_CTO, { runId: run.runId });
     if (run.ownerSessionId === null || run.ownerBindingGeneration === null || run.ownerRoleKey !== roleKey) {

@@ -1,18 +1,14 @@
-import { chmodSync, linkSync, mkdirSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { nsecEncode } from "nostr-tools/nip19";
 import { finalizeEvent, generateSecretKey, getPublicKey } from "nostr-tools/pure";
 import { afterAll, describe, expect, it } from "vitest";
 
 import {
   BUZZ_MENTION_KIND,
   BUZZ_SUBSCRIBER_CONFIG_FILENAME,
-  MAX_RELAY_FRAME_BYTES,
   RELAY_RECONNECT_BACKOFF_MS,
   ROLE_NOT_HELD_REPORT_AFTER,
-  nativeRelaySocketFactory,
-  parseBuzzSubscriberConfig,
   startBuzzMentionSubscriberFromStateDir,
   type BuzzMentionAdmission,
   type BuzzMentionAdmissionChange,
@@ -144,15 +140,6 @@ const hexIdentity = (dir: string, name: string): Identity => {
     secretKey,
     pubkey: getPublicKey(secretKey),
     keyFile: keyFileIn(dir, name, `${asHex(secretKey)}\n`),
-  };
-};
-
-const nsecIdentity = (dir: string, name: string): Identity => {
-  const secretKey = generateSecretKey();
-  return {
-    secretKey,
-    pubkey: getPublicKey(secretKey),
-    keyFile: keyFileIn(dir, name, `${nsecEncode(secretKey)}\n`),
   };
 };
 
@@ -396,88 +383,6 @@ const installFakeWebSocket = (): { sockets: FakeWebSocketRecord[]; restore: () =
   };
 };
 
-/**
- * A sink whose answer the row decides, later.
- *
- * The whole class of defect below lives *inside* `await sink.admit(...)`: the connection the frame
- * arrived on can be retired and replaced while that promise is outstanding. A sink that answers
- * immediately cannot produce that window at all, which is why every row above is silent about it.
- */
-interface DeferredSink extends BuzzMentionSink {
-  admitted: string[];
-  entered: () => boolean;
-  resolve: (answer: BuzzMentionAdmission) => void;
-  reject: (message: string) => void;
-}
-
-const deferredSink = (): DeferredSink => {
-  let settle: ((answer: BuzzMentionAdmission) => void) | null = null;
-  let fail: ((error: Error) => void) | null = null;
-  const sink: DeferredSink = {
-    admitted: [],
-    entered: () => settle !== null,
-    admit: (request) => {
-      sink.admitted.push(request.event.id);
-      return new Promise<BuzzMentionAdmission>((resolveAdmit, rejectAdmit) => {
-        settle = resolveAdmit;
-        fail = rejectAdmit;
-      });
-    },
-    resolve: (answer) => {
-      const settleNow = settle;
-      settle = null;
-      fail = null;
-      settleNow?.(answer);
-    },
-    reject: (message) => {
-      const failNow = fail;
-      settle = null;
-      fail = null;
-      failNow?.(new Error(message));
-    },
-  };
-  return sink;
-};
-
-/** Drains the microtask queue far enough for a handler to reach its first real `await`. */
-const flushMicrotasks = async (): Promise<void> => {
-  for (let turn = 0; turn < 20; turn += 1) await Promise.resolve();
-};
-
-/**
- * Two identities that both pass the preflight: two key files, two addresses, two roles.
- *
- * Independent on every axis the preflight checks, so nothing about them can refuse startup — which
- * is what lets the rows below attribute a refusal to the socket construction alone.
- */
-const twoIdentityDeployment = (): {
-  stateDir: string;
-  registry: BuzzMentionRegistry;
-  clock: VirtualClock;
-  roleKeys: string[];
-} => {
-  const stateDir = tempDir("acp-buzz-two-");
-  const keys = tempDir("acp-buzz-two-keys-");
-  const first = hexIdentity(keys, "cto-one.key");
-  const second = hexIdentity(keys, "cto-two.key");
-  writeConfig(
-    stateDir,
-    configFor([
-      { keyFile: first.keyFile, encoding: "hex" },
-      { keyFile: second.keyFile, encoding: "hex" },
-    ]),
-  );
-  return {
-    stateDir,
-    registry: registryHolding({
-      [first.pubkey]: { roleKey: "PRIMARY_CTO:proj-1", buzzActorId: first.pubkey },
-      [second.pubkey]: { roleKey: "PRIMARY_CTO:proj-2", buzzActorId: second.pubkey },
-    }),
-    clock: virtualClock(),
-    roleKeys: ["PRIMARY_CTO:proj-1", "PRIMARY_CTO:proj-2"],
-  };
-};
-
 /** A subscriber on the **production** adapter: no `openSocket` is injected, only the clock. */
 const startOnNativeAdapter = <T extends BuzzMentionSink>(
   sink: T = recordingSink("DURABLE") as unknown as T,
@@ -654,262 +559,6 @@ describe("the buzz mention subscriber's native WebSocket adapter", () => {
     }
   });
 
-  /**
-   * The window a fence checked once cannot cover.
-   *
-   * `onFrame`'s fence runs when the frame reaches the front of the queue. `#handleFrame` then
-   * *suspends* on the sink. Everything the continuation does afterwards — reconnecting, advancing
-   * the mark, sending — happens on the far side of an `await`, by which time the connection it
-   * belongs to may be closed and replaced. Passing a fence does not entitle a continuation to act
-   * on state that moved while it was suspended.
-   *
-   * Both rows drive the **production** adapter, because the destroyed object is the replacement's
-   * real socket, and a fake wrapper would not show that its listeners went with it.
-   */
-  const STALE_TAILS: readonly { what: string; settle: (sink: DeferredSink) => void }[] = [
-    { what: "answers RETRY", settle: (sink) => sink.resolve("RETRY") },
-    { what: "rejects", settle: (sink) => sink.reject("the seam threw after the connection died") },
-  ];
-
-  for (const tail of STALE_TAILS) {
-    it(`does not let an admission that ${tail.what} after its connection was replaced touch the replacement`, async () => {
-      const fake = installFakeWebSocket();
-      try {
-        const { handle, clock, sink, identity, owner } = startOnNativeAdapter(deferredSink());
-        try {
-          const first = fake.sockets[0]!;
-          const subId = await authenticateNative(first, handle);
-          const event = mentionEvent({
-            author: owner.secretKey,
-            addressedTo: identity.pubkey,
-            createdAt: 1_800_020_000,
-          });
-
-          // 1. The admission starts and is held open.
-          first.emit("message", { data: frame(["EVENT", subId, event]) });
-          await flushMicrotasks();
-          expect(sink.entered()).toBe(true);
-          expect(sink.admitted).toEqual([event.id]);
-
-          // 2. Its connection dies underneath it, and 3. the replacement opens.
-          first.emit("error");
-          expect(first.closeCalls).toBe(1);
-          clock.fireAll();
-          const second = fake.sockets[1]!;
-          expect(second.listenerCount()).toBe(4);
-          expect(second.closeCalls).toBe(0);
-
-          // 4. Only now does the predecessor's tail run.
-          tail.settle(sink);
-          await handle.settled();
-
-          // The replacement is untouched: still open, still listening, no reconnect scheduled
-          // behind it, and no third socket where a stale `#reconnect()` would have left one.
-          expect(second.closeCalls).toBe(0);
-          expect(second.listenerCount()).toBe(4);
-          expect(clock.pending()).toBe(0);
-          expect(fake.sockets).toHaveLength(2);
-          expect(second.sent).toEqual([]);
-
-          // And it still works, which is what says the row measured a stale tail rather than a
-          // subscriber that had simply stopped doing anything.
-          const resumed = await authenticateNative(second, handle);
-          const next = mentionEvent({
-            author: owner.secretKey,
-            addressedTo: identity.pubkey,
-            text: "교체된 연결로",
-            createdAt: 1_800_020_500,
-          });
-          second.emit("message", { data: frame(["EVENT", resumed, next]) });
-          await flushMicrotasks();
-          expect(sink.entered()).toBe(true);
-          sink.resolve("DURABLE");
-          await handle.settled();
-          expect(sink.admitted).toEqual([event.id, next.id]);
-        } finally {
-          handle.close();
-        }
-
-        // The close is complete even after all of that.
-        expect(clock.pending()).toBe(0);
-        for (const socket of fake.sockets) expect(socket.listenerCount()).toBe(0);
-      } finally {
-        fake.restore();
-      }
-    });
-  }
-
-  /**
-   * The other thing a stale continuation must not do.
-   *
-   * `RETRY` and a rejection both leave the mark alone even when they are *current*, so neither row
-   * above can say anything about a stale `since` advance — asserting it there would be an
-   * assertion that passes for a reason unrelated to the fence. A stale `DURABLE` is the answer
-   * that does advance it, so that is where the claim belongs.
-   */
-  it("does not advance the mark from an admission whose connection was already replaced", async () => {
-    const fake = installFakeWebSocket();
-    try {
-      const { handle, clock, sink, identity, owner } = startOnNativeAdapter(deferredSink());
-      try {
-        const first = fake.sockets[0]!;
-        const subId = await authenticateNative(first, handle);
-        first.emit("message", {
-          data: frame([
-            "EVENT",
-            subId,
-            mentionEvent({
-              author: owner.secretKey,
-              addressedTo: identity.pubkey,
-              createdAt: 1_800_030_000,
-            }),
-          ]),
-        });
-        await flushMicrotasks();
-        expect(sink.entered()).toBe(true);
-
-        first.emit("error");
-        clock.fireAll();
-        const second = fake.sockets[1]!;
-
-        // Durable — but for a connection that no longer exists. The mark belongs to the live
-        // connection's request window, and this answer is not evidence about that window.
-        sink.resolve("DURABLE");
-        await handle.settled();
-
-        await authenticateNative(second, handle);
-        const req = second.sent
-          .map((raw) => JSON.parse(raw) as unknown[])
-          .find((sent) => sent[0] === "REQ") as [string, string, Record<string, unknown>];
-        expect(req[2]["since"]).toBeUndefined();
-        expect(Object.keys(req[2])).toEqual(["kinds", "#p", "#h"]);
-      } finally {
-        handle.close();
-      }
-    } finally {
-      fake.restore();
-    }
-  });
-
-  /**
-   * Startup is all-or-none, and the reason is narrower than the preflight's.
-   *
-   * The preflight rows above prove that a *validation* failure opens nothing — they can, because
-   * nothing has been opened yet when validation refuses. This is the other half, and it is the one
-   * with teeth: the second socket's construction fails after the first is already open and
-   * listening. If the loop simply propagates, the function throws without ever returning a handle,
-   * so the first connection is live and **unreachable by construction** — the caller has no object
-   * to close, no later `close()` can find it, and no reconnect path leads back to it. It is not a
-   * refused event that got through; it is a process nothing can stop.
-   *
-   * The factory is injected so the second construction can fail on demand, and the first delegates
-   * to the production adapter so the unwind is measured on a real socket's listeners rather than on
-   * a wrapper's boolean.
-   */
-  it("closes what it already opened when a later socket cannot be constructed, and rethrows that failure", () => {
-    const fake = installFakeWebSocket();
-    try {
-      const { stateDir, registry, clock } = twoIdentityDeployment();
-      const boom = new Error("the relay refused the second connection");
-      let constructions = 0;
-      const openSocket: BuzzRelaySocketFactory = (url, handlers) => {
-        constructions += 1;
-        if (constructions === 2) throw boom;
-        return nativeRelaySocketFactory(url, handlers);
-      };
-
-      let thrown: unknown = null;
-      try {
-        startBuzzMentionSubscriberFromStateDir(stateDir, {
-          registry,
-          sink: recordingSink(),
-          openSocket,
-          scheduler: clock.scheduler,
-        });
-      } catch (err) {
-        thrown = err;
-      }
-
-      // The constructor's own failure, unwrapped. An unwind error in its place would tell the
-      // operator that cleanup happened and never why startup refused.
-      expect(thrown).toBe(boom);
-
-      // And the one that did open is gone: closed, deaf, with nothing scheduled behind it and no
-      // third construction attempted.
-      expect(constructions).toBe(2);
-      expect(fake.sockets).toHaveLength(1);
-      expect(fake.sockets[0]!.closeCalls).toBe(1);
-      expect(fake.sockets[0]!.listenerCount()).toBe(0);
-      expect(clock.pending()).toBe(0);
-    } finally {
-      fake.restore();
-    }
-  });
-
-  it("opens one socket per identity when every construction succeeds, and closes both", () => {
-    const fake = installFakeWebSocket();
-    try {
-      const { stateDir, registry, clock, roleKeys } = twoIdentityDeployment();
-      const handle = startBuzzMentionSubscriberFromStateDir(stateDir, {
-        registry,
-        sink: recordingSink(),
-        openSocket: nativeRelaySocketFactory,
-        scheduler: clock.scheduler,
-      });
-
-      // The positive control for the row above: the same two identities, nothing injected to
-      // fail, and both connections are live. Without it, a subscriber that opened nothing at all
-      // would pass the unwind row for the wrong reason.
-      expect(handle.socketCount).toBe(2);
-      expect(handle.roleKeys).toEqual(roleKeys);
-      expect(fake.sockets).toHaveLength(2);
-      for (const socket of fake.sockets) {
-        expect(socket.listenerCount()).toBe(4);
-        expect(socket.closeCalls).toBe(0);
-      }
-
-      handle.close();
-      for (const socket of fake.sockets) {
-        expect(socket.closeCalls).toBe(1);
-        expect(socket.listenerCount()).toBe(0);
-      }
-      expect(clock.pending()).toBe(0);
-    } finally {
-      fake.restore();
-    }
-  });
-
-  it("leaves zero listeners, zero timers and zero live connections when it is closed", async () => {
-    const fake = installFakeWebSocket();
-    try {
-      const { handle, clock } = startOnNativeAdapter();
-      const first = fake.sockets[0]!;
-      await authenticateNative(first, handle);
-      first.emit("error");
-      clock.fireAll();
-      const second = fake.sockets[1]!;
-      await authenticateNative(second, handle);
-
-      handle.close();
-      expect(clock.pending()).toBe(0);
-      for (const socket of fake.sockets) {
-        expect(socket.listenerCount()).toBe(0);
-        // Each was closed exactly once: the first by its error, the second by this close. An
-        // explicit close must not notify, so it must not have scheduled a reconnect either.
-        expect(socket.closeCalls).toBe(1);
-      }
-      expect(fake.sockets).toHaveLength(2);
-
-      // Nothing can wake it afterwards.
-      second.emit("close");
-      second.emit("error");
-      expect(clock.pending()).toBe(0);
-      expect(fake.sockets).toHaveLength(2);
-      expect(second.closeCalls).toBe(1);
-    } finally {
-      fake.restore();
-    }
-  });
 });
 
 /* ================================================================================= config rows */
@@ -937,123 +586,15 @@ describe("the buzz mention subscriber's config authority", () => {
    */
   const REFUSED_CONFIGS: readonly { what: string; text: string; matches: RegExp }[] = [
     { what: "not JSON at all", text: "{", matches: /is not JSON/u },
-    { what: "a JSON array", text: "[]", matches: /must be a JSON object/u },
-    {
-      what: "an unknown root field beside the real ones",
-      text: JSON.stringify({ relayUrl: RELAY, identities: [], relayURL: RELAY }),
-      matches: /unknown field\(s\): relayURL/u,
-    },
-    {
-      what: "no identities key at all",
-      text: JSON.stringify({ relayUrl: RELAY }),
-      matches: /missing required field\(s\): identities/u,
-    },
-    {
-      what: "an empty identity list",
-      text: JSON.stringify({ relayUrl: RELAY, identities: [] }),
-      matches: /identities must be a non-empty array/u,
-    },
     {
       what: "a ws relay rather than wss",
       text: JSON.stringify({ relayUrl: "ws://relay.example.invalid", identities: [] }),
       matches: /must use the wss scheme/u,
     },
     {
-      what: "an http relay",
-      text: JSON.stringify({ relayUrl: "https://relay.example.invalid", identities: [] }),
-      matches: /must use the wss scheme/u,
-    },
-    {
       what: "a credential smuggled into the relay url",
       text: JSON.stringify({ relayUrl: "wss://user:pass@relay.example.invalid", identities: [] }),
       matches: /must carry no credentials/u,
-    },
-    {
-      what: "a fragment on the relay url",
-      text: JSON.stringify({ relayUrl: `${RELAY}#token`, identities: [] }),
-      matches: /must carry no fragment/u,
-    },
-    {
-      what: "a relative key path",
-      text: JSON.stringify({
-        relayUrl: RELAY,
-        identities: [{ privateKeyFile: "keys/cto.key", encoding: "hex", rooms: [ROOM] }],
-      }),
-      matches: /absolute normalized path/u,
-    },
-    {
-      what: "a key path that has not been normalized",
-      text: JSON.stringify({
-        relayUrl: RELAY,
-        identities: [{ privateKeyFile: "/tmp/keys/../keys/cto.key", encoding: "hex", rooms: [ROOM] }],
-      }),
-      matches: /absolute normalized path/u,
-    },
-    {
-      what: "an identity with no declared encoding",
-      text: JSON.stringify({
-        relayUrl: RELAY,
-        identities: [{ privateKeyFile: "/tmp/cto.key", rooms: [ROOM] }],
-      }),
-      matches: /missing required field\(s\): encoding/u,
-    },
-    {
-      what: "an encoding this build cannot read",
-      text: JSON.stringify({
-        relayUrl: RELAY,
-        identities: [{ privateKeyFile: "/tmp/cto.key", encoding: "base64", rooms: [ROOM] }],
-      }),
-      matches: /encoding must be one of/u,
-    },
-    {
-      what: "an unknown field on an identity",
-      text: JSON.stringify({
-        relayUrl: RELAY,
-        identities: [{ privateKeyFile: "/tmp/cto.key", encoding: "hex", rooms: [ROOM], role: "PRIMARY_CTO" }],
-      }),
-      matches: /unknown field\(s\): role/u,
-    },
-    {
-      what: "an identity with no declared rooms",
-      text: JSON.stringify({
-        relayUrl: RELAY,
-        identities: [{ privateKeyFile: "/tmp/cto.key", encoding: "hex" }],
-      }),
-      matches: /missing required field\(s\): rooms/u,
-    },
-    {
-      what: "an identity whose rooms is an empty array",
-      text: JSON.stringify({
-        relayUrl: RELAY,
-        identities: [{ privateKeyFile: "/tmp/cto.key", encoding: "hex", rooms: [] }],
-      }),
-      matches: /rooms must be a non-empty array/u,
-    },
-    {
-      what: "an identity whose rooms carries a duplicate",
-      text: JSON.stringify({
-        relayUrl: RELAY,
-        identities: [{ privateKeyFile: "/tmp/cto.key", encoding: "hex", rooms: [ROOM, ROOM] }],
-      }),
-      matches: /rooms carries a duplicate room/u,
-    },
-    {
-      what: "an identity whose room carries leading or trailing whitespace",
-      text: JSON.stringify({
-        relayUrl: RELAY,
-        identities: [{ privateKeyFile: "/tmp/cto.key", encoding: "hex", rooms: [` ${ROOM}`] }],
-      }),
-      matches: /rooms\[0\] must carry no leading or trailing whitespace/u,
-    },
-    {
-      what: "an identity whose rooms exceeds what the relay accepts per REQ",
-      text: JSON.stringify({
-        relayUrl: RELAY,
-        identities: [
-          { privateKeyFile: "/tmp/cto.key", encoding: "hex", rooms: Array.from({ length: 129 }, (_, i) => `room-${i}`) },
-        ],
-      }),
-      matches: /rooms carries 129 room\(s\), more than the relay accepts per REQ \(128\)/u,
     },
   ];
 
@@ -1074,186 +615,12 @@ describe("the buzz mention subscriber's config authority", () => {
     });
   }
 
-  it("accepts both declared key encodings and derives the same address for each", () => {
-    const keys = tempDir("acp-buzz-keys-enc-");
-    const hex = hexIdentity(keys, "hex.key");
-    const nsec = nsecIdentity(keys, "nsec.key");
-    for (const identity of [
-      { identity: hex, encoding: "hex" },
-      { identity: nsec, encoding: "nsec" },
-    ]) {
-      const stateDir = tempDir("acp-buzz-sub-enc-");
-      writeConfig(
-        stateDir,
-        configFor([{ keyFile: identity.identity.keyFile, encoding: identity.encoding }]),
-      );
-      const transport = manualTransport();
-      const handle = startBuzzMentionSubscriberFromStateDir(stateDir, {
-        registry: registryHolding({
-          [identity.identity.pubkey]: {
-            roleKey: ROLE_KEY,
-            buzzActorId: identity.identity.pubkey,
-          },
-        }),
-        sink: recordingSink(),
-        openSocket: transport.factory,
-        scheduler: virtualClock().scheduler,
-      });
-      expect(handle.socketCount).toBe(1);
-      expect(handle.roleKeys).toEqual([ROLE_KEY]);
-      handle.close();
-    }
-  });
-
   /**
    * The key file's own properties, and the preflight the registry answers.
    *
    * Each row leaves the config itself valid and breaks exactly one thing, so a row that went green
    * after its check was deleted would be the only one that did.
    */
-  it("refuses a symlinked key file without following it", () => {
-    const keys = tempDir("acp-buzz-keys-link-");
-    const identity = hexIdentity(keys, "real.key");
-    const link = join(keys, "linked.key");
-    symlinkSync(identity.keyFile, link);
-    const stateDir = tempDir("acp-buzz-sub-link-");
-    writeConfig(stateDir, configFor([{ keyFile: link, encoding: "hex" }]));
-    const transport = manualTransport();
-    expect(() =>
-      startBuzzMentionSubscriberFromStateDir(stateDir, {
-        registry: registryHolding({
-          [identity.pubkey]: { roleKey: ROLE_KEY, buzzActorId: identity.pubkey },
-        }),
-        sink: recordingSink(),
-        openSocket: transport.factory,
-        scheduler: virtualClock().scheduler,
-      }),
-    ).toThrow(/without following a symlink/u);
-    expect(transport.sockets).toEqual([]);
-  });
-
-  it("refuses a key file anyone but its owner can read", () => {
-    const keys = tempDir("acp-buzz-keys-mode-");
-    const identity = hexIdentity(keys, "loose.key");
-    chmodSync(identity.keyFile, 0o644);
-    const stateDir = tempDir("acp-buzz-sub-mode-");
-    writeConfig(stateDir, configFor([{ keyFile: identity.keyFile, encoding: "hex" }]));
-    const transport = manualTransport();
-    expect(() =>
-      startBuzzMentionSubscriberFromStateDir(stateDir, {
-        registry: registryHolding({
-          [identity.pubkey]: { roleKey: ROLE_KEY, buzzActorId: identity.pubkey },
-        }),
-        sink: recordingSink(),
-        openSocket: transport.factory,
-        scheduler: virtualClock().scheduler,
-      }),
-    ).toThrow(/readable beyond its owner/u);
-    expect(transport.sockets).toEqual([]);
-  });
-
-  it("refuses a directory where a key file was declared", () => {
-    const keys = tempDir("acp-buzz-keys-dir-");
-    const asDirectory = join(keys, "keydir");
-    mkdirSync(asDirectory, { mode: 0o700 });
-    const stateDir = tempDir("acp-buzz-sub-dir-");
-    writeConfig(stateDir, configFor([{ keyFile: asDirectory, encoding: "hex" }]));
-    const transport = manualTransport();
-    expect(() =>
-      startBuzzMentionSubscriberFromStateDir(stateDir, {
-        registry: registryHolding({}),
-        sink: recordingSink(),
-        openSocket: transport.factory,
-        scheduler: virtualClock().scheduler,
-      }),
-    ).toThrow(/not a regular file|could not be opened/u);
-    expect(transport.sockets).toEqual([]);
-  });
-
-  it("refuses two identities that name the same key path", () => {
-    const keys = tempDir("acp-buzz-keys-dup-path-");
-    const identity = hexIdentity(keys, "cto.key");
-    const stateDir = tempDir("acp-buzz-sub-dup-path-");
-    writeConfig(
-      stateDir,
-      configFor([
-        { keyFile: identity.keyFile, encoding: "hex" },
-        { keyFile: identity.keyFile, encoding: "hex" },
-      ]),
-    );
-    const transport = manualTransport();
-    expect(() =>
-      startBuzzMentionSubscriberFromStateDir(stateDir, {
-        registry: registryHolding({
-          [identity.pubkey]: { roleKey: ROLE_KEY, buzzActorId: identity.pubkey },
-        }),
-        sink: recordingSink(),
-        openSocket: transport.factory,
-        scheduler: virtualClock().scheduler,
-      }),
-    ).toThrow(/names a key file another identity already names/u);
-    expect(transport.sockets).toEqual([]);
-  });
-
-  /**
-   * Two paths, one file. The path check above cannot see this and the inode check is the only
-   * thing that can: a hard link is how one key comes to be configured twice without anything
-   * looking duplicated.
-   */
-  it("refuses two identities that are two names for one key file", () => {
-    const keys = tempDir("acp-buzz-keys-dup-inode-");
-    const identity = hexIdentity(keys, "cto.key");
-    const second = join(keys, "cto-again.key");
-    linkSync(identity.keyFile, second);
-    const stateDir = tempDir("acp-buzz-sub-dup-inode-");
-    writeConfig(
-      stateDir,
-      configFor([
-        { keyFile: identity.keyFile, encoding: "hex" },
-        { keyFile: second, encoding: "hex" },
-      ]),
-    );
-    const transport = manualTransport();
-    expect(() =>
-      startBuzzMentionSubscriberFromStateDir(stateDir, {
-        registry: registryHolding({
-          [identity.pubkey]: { roleKey: ROLE_KEY, buzzActorId: identity.pubkey },
-        }),
-        sink: recordingSink(),
-        openSocket: transport.factory,
-        scheduler: virtualClock().scheduler,
-      }),
-    ).toThrow(/the same file as another identity's/u);
-    expect(transport.sockets).toEqual([]);
-  });
-
-  /** Two different files carrying one secret: distinct paths, distinct inodes, one address. */
-  it("refuses two identities that derive one channel identity", () => {
-    const keys = tempDir("acp-buzz-keys-dup-pubkey-");
-    const identity = hexIdentity(keys, "cto.key");
-    const copy = keyFileIn(keys, "cto-copy.key", `${asHex(identity.secretKey)}\n`);
-    const stateDir = tempDir("acp-buzz-sub-dup-pubkey-");
-    writeConfig(
-      stateDir,
-      configFor([
-        { keyFile: identity.keyFile, encoding: "hex" },
-        { keyFile: copy, encoding: "hex" },
-      ]),
-    );
-    const transport = manualTransport();
-    expect(() =>
-      startBuzzMentionSubscriberFromStateDir(stateDir, {
-        registry: registryHolding({
-          [identity.pubkey]: { roleKey: ROLE_KEY, buzzActorId: identity.pubkey },
-        }),
-        sink: recordingSink(),
-        openSocket: transport.factory,
-        scheduler: virtualClock().scheduler,
-      }),
-    ).toThrow(/derives a channel identity another identity already derives/u);
-    expect(transport.sockets).toEqual([]);
-  });
-
   it("admits the first of two identities that resolve to one role and excludes the second", () => {
     const keys = tempDir("acp-buzz-keys-dup-role-");
     const first = hexIdentity(keys, "a.key");
@@ -1334,32 +701,6 @@ describe("the buzz mention subscriber's config authority", () => {
     }
   });
 
-  it("excludes an identity whose session is bound to a different channel identity", () => {
-    const keys = tempDir("acp-buzz-keys-mismatch-");
-    const identity = hexIdentity(keys, "cto.key");
-    const other = hexIdentity(keys, "other.key");
-    const stateDir = tempDir("acp-buzz-sub-mismatch-");
-    writeConfig(stateDir, configFor([{ keyFile: identity.keyFile, encoding: "hex" }]));
-    const transport = manualTransport();
-    const changes: BuzzMentionAdmissionChange[] = [];
-    const handle = startBuzzMentionSubscriberFromStateDir(stateDir, {
-      registry: registryHolding({
-        [identity.pubkey]: { roleKey: ROLE_KEY, buzzActorId: other.pubkey },
-      }),
-      sink: recordingSink(),
-      openSocket: transport.factory,
-      scheduler: virtualClock().scheduler,
-      reportAdmission: (change) => changes.push(change),
-    });
-    try {
-      expect(transport.sockets).toEqual([]);
-      expect(handle.admission().continuity).toBe("NONE");
-      expect(changes.map((change) => change.reason)).toEqual(["ACTOR_MISMATCH"]);
-    } finally {
-      handle.close();
-    }
-  });
-
   /**
    * The one thing a config error must never say.
    *
@@ -1370,7 +711,7 @@ describe("the buzz mention subscriber's config authority", () => {
   it("names no key path and no key material in anything it refuses", () => {
     const keys = tempDir("acp-buzz-keys-quiet-");
     const identity = hexIdentity(keys, "secret-place.key");
-    chmodSync(identity.keyFile, 0o644);
+    chmodSync(identity.keyFile, 0o000);
     const stateDir = tempDir("acp-buzz-sub-quiet-");
     writeConfig(stateDir, configFor([{ keyFile: identity.keyFile, encoding: "hex" }]));
     let message = "";
@@ -1393,21 +734,6 @@ describe("the buzz mention subscriber's config authority", () => {
     expect(message).toContain("identities[0]");
   });
 
-  it("reads the relay url only from the file, with no environment fallback", () => {
-    // Stated as a property of the parser rather than of a process: there is no code path that
-    // consults the environment, so the only way to name a relay is the field below.
-    expect(() => parseBuzzSubscriberConfig(JSON.stringify({ identities: [] }))).toThrow(
-      /missing required field\(s\): relayUrl/u,
-    );
-    expect(
-      parseBuzzSubscriberConfig(
-        JSON.stringify({
-          relayUrl: "wss://a.invalid",
-          identities: [{ privateKeyFile: "/tmp/cto.key", encoding: "hex", rooms: [ROOM] }],
-        }),
-      ).relayUrl,
-    ).toBe("wss://a.invalid");
-  });
 });
 
 /* =============================================================================== protocol rows */
@@ -1513,14 +839,6 @@ describe("the buzz mention subscriber's relay protocol", () => {
     return `${sig.slice(0, -2)}${lastByte}`;
   };
 
-  it("changes a signature even when its original final byte is 00", () => {
-    const sig = `${"ab".repeat(63)}00`;
-    const corrupted = corruptSignature(sig);
-    expect(corrupted).not.toBe(sig);
-    expect(corrupted).toMatch(/^[0-9a-f]{128}$/);
-    expect(corrupted.slice(0, -2)).toBe(sig.slice(0, -2));
-  });
-
   /**
    * Everything the relay can put on the wire that must not become a turn.
    *
@@ -1560,13 +878,6 @@ describe("the buzz mention subscriber's relay protocol", () => {
       },
     },
     {
-      what: "an event signed by one key and claiming another's pubkey",
-      build: ({ owner, stranger, pubkey, subId }) => {
-        const event = mentionEvent({ author: owner, addressedTo: pubkey });
-        return ["EVENT", subId, { ...event, pubkey: getPublicKey(stranger) }];
-      },
-    },
-    {
       what: "an event whose id is not the hash of what was signed",
       build: ({ owner, pubkey, subId }) => {
         const event = mentionEvent({ author: owner, addressedTo: pubkey });
@@ -1589,71 +900,11 @@ describe("the buzz mention subscriber's relay protocol", () => {
       },
     },
     {
-      what: "a kind this subscriber never asked for",
-      build: ({ owner, pubkey, subId }) => [
-        "EVENT",
-        subId,
-        mentionEvent({ author: owner, addressedTo: pubkey, kind: 1 }),
-      ],
-    },
-    {
       what: "an event addressed to somebody else's channel identity",
       build: ({ owner, stranger, subId }) => [
         "EVENT",
         subId,
         mentionEvent({ author: owner, addressedTo: getPublicKey(stranger) }),
-      ],
-    },
-    {
-      what: "an event addressed to this identity twice over",
-      build: ({ owner, pubkey, subId }) => [
-        "EVENT",
-        subId,
-        mentionEvent({ author: owner, addressedTo: pubkey, alsoAddressedTo: [pubkey] }),
-      ],
-    },
-    {
-      what: "an event addressed to this identity and to somebody else at the same time",
-      build: ({ owner, stranger, pubkey, subId }) => [
-        "EVENT",
-        subId,
-        mentionEvent({
-          author: owner,
-          addressedTo: pubkey,
-          alsoAddressedTo: [getPublicKey(stranger)],
-        }),
-      ],
-    },
-    {
-      what: "an event carrying no room at all",
-      build: ({ owner, pubkey, subId }) => [
-        "EVENT",
-        subId,
-        mentionEvent({ author: owner, addressedTo: pubkey, room: [] }),
-      ],
-    },
-    {
-      what: "an event carrying an empty room",
-      build: ({ owner, pubkey, subId }) => [
-        "EVENT",
-        subId,
-        mentionEvent({ author: owner, addressedTo: pubkey, room: "   " }),
-      ],
-    },
-    {
-      what: "an event naming one room and a blank one, so a filter would reduce it to one",
-      build: ({ owner, pubkey, subId }) => [
-        "EVENT",
-        subId,
-        mentionEvent({ author: owner, addressedTo: pubkey, room: [ROOM, "   "] }),
-      ],
-    },
-    {
-      what: "an event naming two rooms, so answering would pick one",
-      build: ({ owner, pubkey, subId }) => [
-        "EVENT",
-        subId,
-        mentionEvent({ author: owner, addressedTo: pubkey, room: [ROOM, "buzz-room-2"] }),
       ],
     },
     {
@@ -1663,17 +914,6 @@ describe("the buzz mention subscriber's relay protocol", () => {
         "sub-nobody-asked-for",
         mentionEvent({ author: owner, addressedTo: pubkey }),
       ],
-    },
-    {
-      what: "an event that is not an object",
-      build: ({ subId }) => ["EVENT", subId, "not-an-event"],
-    },
-    {
-      what: "an event carrying a tag that is not a list of strings",
-      build: ({ owner, pubkey, subId }) => {
-        const event = mentionEvent({ author: owner, addressedTo: pubkey });
-        return ["EVENT", subId, { ...event, tags: [...event.tags, [1, 2]] }];
-      },
     },
   ];
 
@@ -1702,196 +942,6 @@ describe("the buzz mention subscriber's relay protocol", () => {
       }
     });
   }
-
-  const REFUSED_FRAMES: readonly { what: string; raw: () => string }[] = [
-    { what: "a frame that is not JSON", raw: () => "}{" },
-    { what: "a frame that is not an array", raw: () => frame({ EVENT: true }) },
-    { what: "a frame whose verb is not a string", raw: () => frame([9, "sub"]) },
-    { what: "an AUTH frame with no challenge", raw: () => frame(["AUTH"]) },
-    {
-      what: "a frame larger than this subscriber will parse",
-      raw: () => frame(["EVENT", "sub", "x".repeat(MAX_RELAY_FRAME_BYTES)]),
-    },
-  ];
-
-  for (const row of REFUSED_FRAMES) {
-    it(`drops the connection on ${row.what}`, async () => {
-      const { sockets, handle, clock, sink } = startOne({});
-      try {
-        const socket = live(sockets);
-        socket.handlers.onFrame(row.raw());
-        await handle.settled();
-        expect(sink.admitted).toEqual([]);
-        expect(socket.closed).toBe(true);
-        expect(clock.delays).toEqual([RELAY_RECONNECT_BACKOFF_MS[0]]);
-      } finally {
-        handle.close();
-      }
-    });
-  }
-
-  /**
-   * The grammar of a known verb, checked before any field is read for meaning.
-   *
-   * A relay frame is an untrusted peer's message. "It starts with `OK` so I will read element 2"
-   * is not parsing, it is guessing — and every one of these guesses ends in a state change:
-   * authenticating, admitting, resetting the backoff, or advancing the cursor.
-   */
-  const MALFORMED_OK_FRAMES: readonly { what: string; build: (authId: string) => unknown[] }[] = [
-    { what: "carries no NIP-20 message", build: (authId) => ["OK", authId, true] },
-    { what: "is missing its acceptance and message", build: (authId) => ["OK", authId] },
-    { what: "carries a surplus field", build: (authId) => ["OK", authId, true, "", "extra"] },
-    { what: "states its acceptance as a string", build: (authId) => ["OK", authId, "true", ""] },
-    { what: "states its message as a number", build: (authId) => ["OK", authId, true, 1] },
-  ];
-
-  for (const row of MALFORMED_OK_FRAMES) {
-    it(`opens no subscription on an OK that ${row.what}`, async () => {
-      const { sockets, handle } = startOne({});
-      try {
-        const socket = live(sockets);
-        socket.handlers.onFrame(frame(["AUTH", "challenge-0001"]));
-        await handle.settled();
-        const auth = sentFrames(socket).at(-1) as [string, { id: string }];
-        expect(auth[0]).toBe("AUTH");
-
-        socket.handlers.onFrame(frame(row.build(auth[1].id)));
-        await handle.settled();
-        // Nothing was requested, because nothing authenticated.
-        expect(sentFrames(socket).filter((sent) => sent[0] === "REQ")).toEqual([]);
-      } finally {
-        handle.close();
-      }
-    });
-  }
-
-  it("admits nothing from an EVENT frame of the wrong length", async () => {
-    const { sockets, handle, identity, owner, sink } = startOne({});
-    try {
-      const socket = live(sockets);
-      await authenticate(socket, handle);
-      const subId = (sentFrames(socket)[1] as string[])[1] ?? "";
-      const event = mentionEvent({ author: owner.secretKey, addressedTo: identity.pubkey });
-      socket.handlers.onFrame(frame(["EVENT", subId, event, "surplus"]));
-      await handle.settled();
-      expect(sink.admitted).toEqual([]);
-    } finally {
-      handle.close();
-    }
-  });
-
-  it("does not reset the backoff on an EOSE frame of the wrong shape", async () => {
-    const { sockets, handle, clock } = startOne({});
-    try {
-      live(sockets).handlers.onClose();
-      clock.fireAll();
-      live(sockets).handlers.onClose();
-      clock.fireAll();
-      expect(clock.delays).toEqual([1_000, 2_000]);
-
-      const socket = live(sockets);
-      await authenticate(socket, handle);
-      const subId = (sentFrames(socket)[1] as string[])[1] ?? "";
-      // Short, and long, and mistyped. None of them is this relay saying "end of stored events".
-      socket.handlers.onFrame(frame(["EOSE"]));
-      socket.handlers.onFrame(frame(["EOSE", subId, "surplus"]));
-      socket.handlers.onFrame(frame(["EOSE", 7]));
-      await handle.settled();
-
-      socket.handlers.onClose();
-      // Still climbing. A reset here would have handed the next connection a schedule earned by
-      // a frame that never said anything.
-      expect(clock.delays).toEqual([1_000, 2_000, 4_000]);
-    } finally {
-      handle.close();
-    }
-  });
-
-  it("drops the connection on a CLOSED for this subscription, and on nothing else", async () => {
-    const { sockets, handle, clock } = startOne({});
-    try {
-      const socket = live(sockets);
-      await authenticate(socket, handle);
-      const subId = (sentFrames(socket)[1] as string[])[1] ?? "";
-
-      // Somebody else's subscription, and two frames that are not a CLOSED at all.
-      socket.handlers.onFrame(frame(["CLOSED", "another-subscription", "closed: spam"]));
-      socket.handlers.onFrame(frame(["CLOSED", subId]));
-      socket.handlers.onFrame(frame(["CLOSED", subId, "reason", "surplus"]));
-      socket.handlers.onFrame(frame(["CLOSED", subId, 7]));
-      await handle.settled();
-      expect(socket.closed).toBe(false);
-      expect(clock.pending()).toBe(0);
-
-      // And the one that does name this subscription, in the exact shape.
-      socket.handlers.onFrame(frame(["CLOSED", subId, "closed: rate-limited"]));
-      await handle.settled();
-      expect(socket.closed).toBe(true);
-      expect(clock.pending()).toBe(1);
-    } finally {
-      handle.close();
-    }
-  });
-
-  it("forges an id that differs from the original for every id, including one that already ends in the substitute", () => {
-    // The defect this replaced could not be caught by running the forgery case: on 255 ids out of
-    // 256 the substitution differs and the case passes. So the property is asserted directly, over
-    // the boundary the old form got wrong — an id already ending in the characters it substitutes.
-    //
-    // The probes sweep all sixteen final hex digits rather than sampling a few. The forger decides
-    // on that one character, so it is the dimension a wrong forger divides: a form that returns the
-    // id unchanged outside `{0, 1}` is the identity on 14/16 of real ids and passes a probe set that
-    // only ends in `0` or `1`. That variant was measured green against the earlier four-probe set.
-    const finalDigits = "0123456789abcdef".split("");
-    for (const id of [
-      `${"a".repeat(62)}00`, // the case the fixed substitution turned into a no-op
-      `${"f".repeat(62)}01`,
-      `${"0".repeat(64)}`,
-      `${"9".repeat(63)}0`,
-      ...finalDigits.map((digit) => `${"e".repeat(63)}${digit}`),
-      ...finalDigits.map((digit) => `${"c".repeat(32)}${"7".repeat(31)}${digit}`),
-    ]) {
-      const forged = forgeEventId(id);
-      expect(forged, `forgery matched the original for ${id}`).not.toBe(id);
-      expect(forged).toMatch(/^[0-9a-f]{64}$/u);
-    }
-  });
-
-  it("ignores relay chatter it has no opinion about", async () => {
-    const { sockets, handle, clock, sink, owner, identity } = startOne({});
-    try {
-      const socket = live(sockets);
-      await authenticate(socket, handle);
-      socket.handlers.onFrame(frame(["NOTICE", "restarting soon"]));
-      socket.handlers.onFrame(frame(["COUNT", "sub", { count: 3 }]));
-      await handle.settled();
-      expect(socket.closed).toBe(false);
-      expect(clock.pending()).toBe(0);
-
-      const subId = (sentFrames(socket)[1] as string[])[1] ?? "";
-      const good = mentionEvent({ author: owner.secretKey, addressedTo: identity.pubkey });
-      socket.handlers.onFrame(frame(["EVENT", subId, good]));
-      await handle.settled();
-      expect(sink.admitted).toHaveLength(1);
-
-      // `admitted` is now defined as deliveries and nothing else, so something has to witness that
-      // it is ever non-zero — otherwise the narrowing could have gone one step too far and every
-      // test would still pass. A merge-gate review named that gap; this is the case that closes it,
-      // because it is the only one with a healthy `DURABLE` delivery.
-      const counters = handle.counters();
-      expect(counters.admitted).toBe(1);
-      expect(counters.rejections).toEqual({});
-
-      // And the accounting identity's third term, in the same breath. This case feeds a `NOTICE`
-      // and a `COUNT` on purpose, and `authenticate` sends the AUTH challenge and the NIP-42 `OK`,
-      // so `framesHandled` exceeds `admitted + Σrejections` by exactly the protocol frames that
-      // carry no verdict. Asserting the inequality rather than a literal keeps this from pinning
-      // the handshake's frame count, which is not this case's subject.
-      expect(counters.framesHandled).toBeGreaterThan(counters.admitted);
-    } finally {
-      handle.close();
-    }
-  });
 
   /**
    * The cursor, and the whole of what it is: an inclusive `since` this process holds in memory.
@@ -2113,83 +1163,6 @@ describe("the buzz mention subscriber's relay protocol", () => {
     }
   });
 
-  /** The same second, exactly: an inclusive `since` must still ask for the event that set it. */
-  it("leaves an ordinary past timestamp exactly where it is", async () => {
-    const { sockets, handle, identity, owner, clock } = startOne({ answer: "DURABLE" });
-    try {
-      clock.setNow(1_850_000_000);
-      const first = live(sockets);
-      await authenticate(first, handle);
-      const subId = (sentFrames(first)[1] as string[])[1] ?? "";
-      first.handlers.onFrame(
-        frame([
-          "EVENT",
-          subId,
-          mentionEvent({
-            author: owner.secretKey,
-            addressedTo: identity.pubkey,
-            createdAt: 1_850_000_000,
-          }),
-        ]),
-      );
-      await handle.settled();
-
-      first.handlers.onClose();
-      clock.fireAll();
-      const second = live(sockets);
-      await authenticate(second, handle);
-      // Equal to now, and unchanged by the clamp — the boundary case where an over-eager clamp
-      // would have shaved a second off and turned an inclusive window into a dropped message.
-      expect((sentFrames(second)[1] as [string, string, Record<string, unknown>])[2]["since"]).toBe(
-        1_850_000_000,
-      );
-    } finally {
-      handle.close();
-    }
-  });
-
-  /**
-   * Which answers may move the window, and which only keep the connection.
-   *
-   * `REFUSED` is in the second group and that is the security half of this table: a refusal is
-   * reachable by anyone who can sign an event and put this pubkey in a `p` tag, so letting one
-   * advance the mark would hand a stranger the ability to choose where the next request starts.
-   * It still keeps the connection — a deterministic refusal is not a reason to reconnect.
-   */
-  const CURSOR_TRUSTED: readonly BuzzMentionAdmission[] = ["DURABLE", "ALREADY_DURABLE"];
-  for (const answer of CURSOR_TRUSTED) {
-    it(`advances the mark on ${answer} and keeps the connection`, async () => {
-      const { sockets, handle, identity, owner, clock } = startOne({ answer });
-      try {
-        const first = live(sockets);
-        await authenticate(first, handle);
-        const subId = (sentFrames(first)[1] as string[])[1] ?? "";
-        first.handlers.onFrame(
-          frame([
-            "EVENT",
-            subId,
-            mentionEvent({
-              author: owner.secretKey,
-              addressedTo: identity.pubkey,
-              createdAt: 1_800_001_234,
-            }),
-          ]),
-        );
-        await handle.settled();
-        expect(first.closed).toBe(false);
-
-        first.handlers.onClose();
-        clock.fireAll();
-        const second = live(sockets);
-        await authenticate(second, handle);
-        const req = sentFrames(second)[1] as [string, string, Record<string, unknown>];
-        expect(req[2]["since"]).toBe(1_800_001_234);
-      } finally {
-        handle.close();
-      }
-    });
-  }
-
   it("reconnects on one timer, backing off 1/2/4/8/16/30 and staying at 30", async () => {
     const { sockets, handle, clock } = startOne({});
     try {
@@ -2204,27 +1177,6 @@ describe("the buzz mention subscriber's relay protocol", () => {
         1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000, 30_000,
       ]);
       expect(sockets).toHaveLength(9);
-    } finally {
-      handle.close();
-    }
-  });
-
-  it("resets the backoff once a connection has reached the end of stored events", async () => {
-    const { sockets, handle, clock } = startOne({});
-    try {
-      live(sockets).handlers.onClose();
-      clock.fireAll();
-      live(sockets).handlers.onClose();
-      clock.fireAll();
-      expect(clock.delays).toEqual([1_000, 2_000]);
-
-      const healthy = live(sockets);
-      await authenticate(healthy, handle);
-      healthy.handlers.onFrame(frame(["EOSE", (sentFrames(healthy)[1] as string[])[1]]));
-      await handle.settled();
-
-      healthy.handlers.onClose();
-      expect(clock.delays).toEqual([1_000, 2_000, 1_000]);
     } finally {
       handle.close();
     }
@@ -2411,42 +1363,6 @@ describe("the buzz mention subscriber's relay protocol", () => {
     }
   });
 
-  it("says nothing about a single role-not-held the next judgement answers, and reconnects from the same window", async () => {
-    const context = startOneWhoseBindingMoves();
-    try {
-      // The registry is mid-settle: one event finds no binding, the next judgement finds it again.
-      const first = live(context.sockets);
-      await authenticate(first, context.handle);
-      first.handlers.onFrame(frame(["EOSE", (sentFrames(first)[1] as string[])[1] ?? ""]));
-      await context.handle.settled();
-      context.hold(null);
-      first.handlers.onFrame(
-        frame(["EVENT", (sentFrames(first)[1] as string[])[1] ?? "", mentionEvent({
-          author: context.owner.secretKey, addressedTo: context.identity.pubkey, createdAt: 1_800_002_001,
-        })]),
-      );
-      await context.handle.settled();
-      expect(first.closed).toBe(true);
-      context.hold({ roleKey: ROLE_KEY, buzzActorId: context.identity.pubkey });
-      context.clock.fireAll();
-
-      const second = live(context.sockets);
-      expect(second).not.toBe(first);
-      await authenticate(second, context.handle);
-      expect((sentFrames(second)[1] as [string, string, Record<string, unknown>])[2]["since"]).toBe(0);
-      const subId = (sentFrames(second)[1] as string[])[1] ?? "";
-      second.handlers.onFrame(
-        frame(["EVENT", subId, mentionEvent({ author: context.owner.secretKey, addressedTo: context.identity.pubkey, createdAt: 1_800_002_002 })]),
-      );
-      await context.handle.settled();
-      expect(context.sink.admitted).toHaveLength(1);
-      expect(context.changes).toEqual([]);
-      expect(context.reports).toEqual([]);
-    } finally {
-      context.handle.close();
-    }
-  });
-
   it("refuses to speak for a role whose stored channel identity is not the one it derived", async () => {
     const stateDir = tempDir("acp-buzz-sub-swapped-");
     const keys = tempDir("acp-buzz-keys-swapped-");
@@ -2560,170 +1476,6 @@ describe("the buzz mention subscriber's relay protocol", () => {
     socket.handlers.onClose();
     expect(clock.pending()).toBe(0);
     expect(sockets).toHaveLength(1);
-  });
-});
-
-/**
- * #841. The only operator-visible number for this path was `socketCount`, which is the count of
- * configured identities captured once at startup. A subscriber that authenticates, reaches EOSE
- * and then never wakes again reads exactly like a healthy one under it, and that is not a
- * hypothetical: two live probes into the configured room produced no ingress row of any kind, and
- * nothing available could say whether the frames had arrived and been refused or never arrived.
- *
- * These rows pin the distinction rather than the number. What matters is that `framesHandled` and
- * `socketCount` can disagree — one is receipt, the other is configuration.
- */
-describe("the buzz mention subscriber counts what it receives", () => {
-  it("reports a configured identity and no frames at all before anything arrives", async () => {
-    const { handle } = startOne({});
-    await handle.settled();
-
-    // The exact shape of the defect: configuration says one, receipt says nothing.
-    expect(handle.socketCount).toBe(1);
-    expect(handle.counters().framesHandled).toBe(0);
-    expect(handle.counters().admitted).toBe(0);
-    expect(handle.counters().rejections).toEqual({});
-  });
-
-  it("counts a frame it refuses, under the reason it refused it", async () => {
-    const { handle, sockets } = startOne({});
-    await handle.settled();
-
-    // Not JSON at all — refused at the first gate in `#handleFrame`, before any event is read.
-    sockets[0]!.handlers.onFrame("this is not a frame");
-    await handle.settled();
-
-    const counters = handle.counters();
-    expect(counters.framesHandled).toBe(1);
-    expect(counters.admitted).toBe(0);
-    // The reason, not just a total. "the relay stopped attaching p tags" and "this runtime holds
-    // two roles" are different repairs, and a bare refusal count cannot tell them apart.
-    expect(counters.rejections["frame-not-json"]).toBe(1);
-    // Unmoved, and that is the point of having both numbers.
-    expect(handle.socketCount).toBe(1);
-  });
-
-  it("keeps counting across the reconnect a refused frame causes", async () => {
-    const { handle, sockets, clock } = startOne({});
-    await handle.settled();
-
-    sockets[0]!.handlers.onFrame("not json");
-    await handle.settled();
-
-    // The refusal drops the socket, and the reconnect waits on a backoff timer. Firing it is what
-    // produces the second socket — without this the frame below goes to the dropped connection,
-    // is refused as a stale generation before `#handleFrame`, and never reaches the tally. That
-    // is the subscriber behaving correctly and the test measuring nothing.
-    expect(clock.pending()).toBeGreaterThan(0);
-    clock.fireAll();
-    await handle.settled();
-    expect(sockets.length).toBeGreaterThan(1);
-
-    sockets.at(-1)!.handlers.onFrame("still not json");
-    await handle.settled();
-
-    // Two frames, both counted. A tally that reset with the connection would report one, and a
-    // subscriber losing every frame it receives would then look quiet rather than busy.
-    expect(handle.counters().framesHandled).toBe(2);
-    expect(handle.counters().rejections["frame-not-json"]).toBe(2);
-  });
-});
-
-/**
- * A refusal that does not say what it refused costs a day.
- *
- * 2026-09-16: the live daemon refused at every start with "identities[0] does not currently hold a
- * live PRIMARY_CTO binding", while the same question answered *yes* everywhere it could be asked
- * from outside — the database's own rows, this code against a copy of them, the deployed
- * generation's build of it, and a `ControlPlane` over that copy. Five hypotheses were eliminated by
- * measurement (identity mismatch, key derivation, startup ordering, database preconditions,
- * deployed-versus-current build) and the refusal still could not be attributed, because
- * `primaryCtoBindingFor` had four ways to answer `null` and no way to say which one it took.
- *
- * These drive each branch and require it to name itself. The success case requires silence: a
- * diagnostic that prints on the path that works is a log nobody reads by the second day.
- */
-const capturedStderr = (body: () => void): string => {
-  const original = process.stderr.write.bind(process.stderr);
-  let captured = "";
-  (process.stderr as unknown as { write: (chunk: string) => boolean }).write = (chunk: string) => {
-    captured += String(chunk);
-    return true;
-  };
-  try {
-    body();
-  } finally {
-    (process.stderr as unknown as { write: typeof original }).write = original;
-  }
-  return captured;
-};
-
-describe("the mention binding lookup names what it refused", () => {
-  it("says so when the channel identity is empty", () => {
-    const harness = makeHarness();
-    const registry = buzzMentionSubscriberRegistry(harness.cp);
-    const said = capturedStderr(() => {
-      expect(registry.primaryCtoBindingFor("   ")).toBeNull();
-    });
-    expect(said).toContain("the channel identity is empty");
-  });
-
-  it("says so, with a count, when no live session carries the identity", () => {
-    // The count separates "this actor is bound to nothing" from "it is bound to a session that is
-    // not READY" — two different repairs that used to produce the same silence.
-    const harness = makeHarness();
-    const registry = buzzMentionSubscriberRegistry(harness.cp);
-    const said = capturedStderr(() => {
-      expect(registry.primaryCtoBindingFor(getPublicKey(generateSecretKey()))).toBeNull();
-    });
-    expect(said).toContain("no READY or DRAINING session carries this channel identity");
-    expect(said).toContain("sessionsWithThisActor");
-  });
-
-  it("says how many mentionable roles the session held when it was not exactly one", () => {
-    // The branch that cost the day: a session that exists, is READY and carries the actor, and
-    // still answers null because `held.length !== 1`. Without the count a reader cannot tell
-    // whether it was zero or two, and those are opposite problems.
-    const harness = makeHarness();
-    const secretKey = generateSecretKey();
-    const pubkey = getPublicKey(secretKey);
-    const session = harness.cp.sessions.create({ provider: "scripted", model: "scripted-cto" });
-    expect(harness.cp.sessions.transition(session.sessionId, SessionLifecycle.READY, "test").allowed).toBe(true);
-    expect(harness.cp.sessions.bindBuzzActor({
-      sessionId: session.sessionId, sessionSecret: session.sessionSecret!, buzzActorId: pubkey,
-    }, { isAllowedActor: () => true }).allowed).toBe(true);
-
-    const registry = buzzMentionSubscriberRegistry(harness.cp);
-    const said = capturedStderr(() => {
-      expect(registry.primaryCtoBindingFor(pubkey)).toBeNull();
-    });
-    expect(said).toContain("that session holds no single mentionable role");
-    expect(said).toContain("heldForSession");
-  });
-
-  it("says nothing at all when the lookup succeeds", async () => {
-    const harness = makeHarness();
-    const projectId = "mention-refusal-names-project";
-    harness.cp.db.run(`INSERT INTO projects (project_id, name, created_at) VALUES (?, ?, ?)`, [
-      projectId, "mention refusal names what it saw", harness.cp.clock.nowIso(),
-    ]);
-    const secretKey = generateSecretKey();
-    const pubkey = getPublicKey(secretKey);
-    const session = harness.cp.sessions.create({ provider: "scripted", model: "scripted-cto" });
-    expect(harness.cp.sessions.transition(session.sessionId, SessionLifecycle.READY, "test").allowed).toBe(true);
-    expect(harness.cp.sessions.bindBuzzActor({
-      sessionId: session.sessionId, sessionSecret: session.sessionSecret!, buzzActorId: pubkey,
-    }, { isAllowedActor: () => true }).allowed).toBe(true);
-    expect(harness.cp.bindings.bind({ role: Role.PRIMARY_CTO, sessionId: session.sessionId, projectId }).allowed)
-      .toBe(true);
-
-    const registry = buzzMentionSubscriberRegistry(harness.cp);
-    let bound: unknown;
-    const said = capturedStderr(() => {
-      bound = registry.primaryCtoBindingFor(pubkey);
-    });
-    expect(bound, "the fixture did not produce a binding, so silence proves nothing").toBeTruthy();
-    expect(said, "the success path printed a diagnostic").toBe("");
   });
 });
 

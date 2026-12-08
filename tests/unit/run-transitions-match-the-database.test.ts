@@ -1,13 +1,22 @@
 import Database from "better-sqlite3";
+import { chmodSync, mkdirSync } from "node:fs";
+import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 
 import { Db } from "../../src/db/database.ts";
 import { legalTargets } from "../../src/domain/run-state.ts";
 import { RunKind, RunState } from "../../src/domain/types.ts";
-import { cleanupTempDirs } from "../helpers/fixtures.ts";
-import { privateStatePath } from "../helpers/released-v44-schema.ts";
+import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
 
 afterAll(cleanupTempDirs);
+
+/** A private state directory and the database path inside it, the way the daemon keeps one. */
+const privateStatePath = (prefix: string): string => {
+  const root = join(tempDir(prefix), "state");
+  mkdirSync(root, { recursive: true });
+  chmodSync(root, 0o700);
+  return join(root, "state.sqlite");
+};
 
 /**
  * CP-HI-02 — the database's run edges are the TS table's. The two state guards list every edge some kind may take,

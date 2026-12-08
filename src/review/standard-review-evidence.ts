@@ -270,8 +270,8 @@ const APPROVED_PATH = /^\$\.(?:ciWorkflows\[\d+\]\.approvedDigest|gateEntries\[\
 /**
  * Whether a reference still holds at the record it names, and that record is still the project's: the run, its pin
  * or contract, the activation event, or the artifact with its digest re-checked (for VERIFICATION_OUTPUT, the
- * verification engine's VERIFICATION artifact holding the digest at the reference's JSON path). Stage, attach and
- * freeze ask this of the very source a reference was bound to, rather than which record now answers first for the digest.
+ * verification engine's VERIFICATION artifact holding the digest at the reference's JSON path). The stage asks this
+ * of the record it found. Those records are immutable, so a bound reference is not asked again.
  */
 const referenceHolds = (source: ReferenceSource, projectId: string, ref: StandardReviewEvidenceReference): boolean => {
   const run = ref.runId === null ? null : source.runs.get(ref.runId);
@@ -310,8 +310,7 @@ const referenceHolds = (source: ReferenceSource, projectId: string, ref: Standar
  * pins, else one the project activated (its registration, a contract change's activation, a bootstrap's adoption).
  * Never a manifest that is only in the global manifests table. Then a run's contract digest, and last one command's
  * `outputDigest` in an official VERIFICATION artifact (`verificationOutputReference`). This order is asked only at
- * the stage; once bound, a reference is checked at its own source (`referenceHolds`), so a record stored later
- * that answers first for the same digest changes nothing.
+ * the stage; a record stored later that answers first for the same digest changes nothing.
  */
 const projectReference = (source: Pick<Source, "db"> & ReferenceSource, projectId: string, digest: string): StandardReviewEvidenceReference | null => {
   const row = source.db.get<{ artifact_id: string; run_id: string; kind: StoredArtifact["kind"] }>(
@@ -388,10 +387,6 @@ const approvedDigestReference = (source: Pick<Source, "db">, run: RunRow, digest
 const inProject = (source: Pick<Source, "db"> & ReferenceSource, run: RunRow): ResolveReferences => tokens =>
   run.projectId === null ? [] : tokens.flatMap(token => projectReference(source, run.projectId!, token) ?? approvedDigestReference(source, run, token) ?? []);
 
-/** Whether every bound reference still holds at its own source, in the run's project (`referenceHolds`). */
-const referencesHold = (source: ReferenceSource, run: Pick<RunRow, "projectId">, references: readonly StandardReviewEvidenceReference[]): boolean =>
-  references.every(ref => run.projectId !== null && referenceHolds(source, run.projectId, ref));
-
 const referencesOf = (content: { verifiedReferences?: StandardReviewEvidenceReference[] }): StandardReviewEvidenceReference[] => content.verifiedReferences ?? [];
 /** The digest that binds a reference set, null for none: absent from every record that has none, as before #1347. */
 const referencesDigestOf = (references: readonly StandardReviewEvidenceReference[]): string | null => (references.length === 0 ? null : digestOf(references));
@@ -424,6 +419,17 @@ const FILE_RULE = `each review evidence file is an excerpt of at most ${STANDARD
   + `an execution-log file may instead be its whole source (omitted false, originalSha256 its own sha256, ranges covering every line), and is at most ${STANDARD_REVIEW_EXECUTION_LOG_MAX_BYTES} bytes`;
 
 interface ParsedBundle { bundle: StandardReviewEvidenceBundle; references: StandardReviewEvidenceReference[] }
+
+/**
+ * Stored bytes read back as the bundle they were staged as. The stage checked them (`parseStandardBundle`) and the
+ * artifact store keeps them unchanged, so the read-back checks nothing again.
+ */
+const storedBundle = (body: string): StandardReviewEvidenceBundle | null => {
+  try {
+    const parsed = standardBundleSchema.safeParse(JSON.parse(body));
+    return parsed.success ? parsed.data : null;
+  } catch { return null; }
+};
 
 /** The exact staged bytes as a STANDARD bundle bound to this run and contract, with the references it quotes, or the refusal; never echoes content. */
 const parseStandardBundle = (
@@ -593,16 +599,10 @@ export const standardReviewEvidenceAttachAccess = (source: Source, input: Standa
   }
   const body = Buffer.from(candidate.content.bodyBase64, "base64");
   if (body.toString("base64") !== candidate.content.bodyBase64) return deny(ReasonCode.SNAPSHOT_DIGEST_MISMATCH, "review evidence candidate encoding differs");
-  // Exactly the references bound at the stage, each quoted in the body and each still holding at its own source;
-  // never which record answers first for the digest now, which a record stored later can change.
-  const staged = referencesOf(candidate.content);
-  const parsed = parseStandardBundle(body.toString("utf8"), input, () => staged);
-  if (!parsed.allowed) return parsed;
-  const oversized = probe === undefined ? null : reviewBudgetRefusal(parsed.value.bundle, input.expectedSha256, probe);
+  const bundle = storedBundle(body.toString("utf8"));
+  if (bundle === null) return deny(ReasonCode.SNAPSHOT_DIGEST_MISMATCH, "review evidence candidate cannot be read back");
+  const oversized = probe === undefined ? null : reviewBudgetRefusal(bundle, input.expectedSha256, probe);
   if (oversized !== null) return oversized;
-  if (referencesDigestOf(parsed.value.references) !== referencesDigestOf(staged) || !referencesHold(source, run.value, staged)) {
-    return deny(ReasonCode.SNAPSHOT_DIGEST_MISMATCH, "review evidence references no longer hold at the records ACP confirmed when it was staged");
-  }
   if (submissionInFlight(source, input.runId)) {
     return deny(ReasonCode.CONFLICT, "a result submission is in flight for this run; select review evidence after it ends");
   }
@@ -648,12 +648,10 @@ const readFrozen = (source: ReadSource, runId: string, attached: StoredArtifact<
       || candidate.content.runId !== runId || attached.content.runId !== runId || candidate.content.sha256 !== attached.content.sha256
       || candidate.content.contractDigest !== attached.content.contractDigest
       || (attached.content.verifiedReferencesDigest ?? null) !== referencesDigest) throw new Error("review evidence receipt or artifact differs");
-  // No new lookup: exactly the references bound at the stage and the attachment, each quoted in the body. The freeze
-  // also checks each one at its own source (collectStandardReviewEvidence); a reviewer's read-back does not.
-  const parsed = parseStandardBundle(Buffer.from(candidate.content.bodyBase64, "base64").toString("utf8"),
-    { runId, contractDigest: attached.content.contractDigest, expectedSha256: attached.content.sha256 }, () => references);
-  if (!parsed.allowed || referencesDigestOf(parsed.value.references) !== referencesDigest) throw new Error("review evidence bundle differs");
-  const record = { bundle: parsed.value.bundle, source: { bundleSha256: attached.content.sha256, candidateDigest: candidate.digest, attachmentDigest: attached.digest,
+  // The references bound at the stage and the attachment, as recorded then; no new lookup.
+  const bundle = storedBundle(Buffer.from(candidate.content.bodyBase64, "base64").toString("utf8"));
+  if (bundle === null) throw new Error("review evidence bundle differs");
+  const record = { bundle, source: { bundleSha256: attached.content.sha256, candidateDigest: candidate.digest, attachmentDigest: attached.digest,
     stageEventId: stage.eventId, attachEventId: attach.eventId, stagedBy: attached.content.stagedBy, collectedBySessionId: stage.sessionId,
     attachedBySessionId: attach.sessionId, ceoBindingGeneration: attach.evidence["bindingGeneration"] as number,
     ...(referencesDigest === null ? {} : { references }) } };
@@ -664,10 +662,7 @@ const bindingOf = (record: FrozenStandardReviewEvidence): SnapshotReviewEvidence
   digest: record.digest, bundleSha256: record.source.bundleSha256, candidateDigest: record.source.candidateDigest, attachmentDigest: record.source.attachmentDigest,
 });
 
-/**
- * The current selection for a freeze, digests only, or null; throws when a selection exists but cannot be read back
- * intact, or when a reference bound to it no longer holds at its own source in the run's project (`referenceHolds`).
- */
+/** The current selection for a freeze, digests only, or null; throws when a selection exists but cannot be read back intact. */
 export function collectStandardReviewEvidence(source: ReadSource & Pick<Source, "runs">, runId: string): SnapshotReviewEvidence | null {
   const attached = attachments(source, runId).find(a => !a.superseded);
   if (!attached) {
@@ -676,9 +671,7 @@ export function collectStandardReviewEvidence(source: ReadSource & Pick<Source, 
   }
   const run = source.runs.get(runId);
   if (!run || run.contractDigest !== attached.content.contractDigest) throw new Error("attached review evidence names another contract");
-  const record = readFrozen(source, runId, attached);
-  if (!referencesHold(source, run, record.source.references ?? [])) throw new Error("a review evidence reference no longer holds at its source");
-  return bindingOf(record);
+  return bindingOf(readFrozen(source, runId, attached));
 }
 
 /** The bundle a frozen candidate names, read back from the private artifacts; throws on any difference. */

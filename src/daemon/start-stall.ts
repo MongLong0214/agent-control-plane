@@ -1,10 +1,12 @@
 import {
-  CEO_NOTIFICATION_WITHDRAWN, DAEMON_START_SUBJECT, IncidentClass, type NoticePorts, correlationOf, deliverIncident,
+  CEO_NOTIFICATION_WITHDRAWN, DAEMON_START_SUBJECT, IncidentClass, type NoticePorts, SERVING_STALL_SUBJECT, correlationOf,
+  deliverIncident,
 } from "../ceo/ceo-incident-notices.ts";
 import { digestOf } from "../core/digest.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
 import type { Db } from "../db/database.ts";
 import { TERMINAL_RUN_STATES } from "../domain/run-state.ts";
+import { ceoNoticeBacklogSql } from "../outbox/ceo-notification-route.ts";
 import { outboxDeliveryReadback } from "../outbox/outbox.ts";
 import type { BlockingFinding } from "./daemon.ts";
 
@@ -29,10 +31,14 @@ import type { BlockingFinding } from "./daemon.ts";
  * crash-loop threshold: then the backoff has shown it does not clear it, and it is routed the same way.
  * Either is one incident of `ceo-incident-notices.ts` (RESOURCE_STALLED, subject `daemon-start`, episode
  * the stall's id), which owns its dedup and its re-delivery to a CEO that replaced the one it was sent to.
- * The notice says the start is refused and that ACP's action path is not running. Nothing here moves a
- * run: a refused or parked start completes, fails and dispatches nothing, and the blocked runs are
- * reported with whether any execution of theirs was ever started, so whoever resumes them knows which
- * may have effects to check first.
+ * The notice says the start is refused and that ACP's action path is not running.
+ * A serving daemon's failures are told apart (`describeServingStall`, subject `daemon-serving`): one incident per
+ * PERMANENT failure, and one for a TRANSIENT-only set that persisted, each in the episode of the failure itself, not
+ * of a start. Their notices say the daemon serves and the work on what they name is held, and a finding text written
+ * for a refused start has its serving wording there (`servingAction`).
+ * Nothing here moves a run: a refused or parked start completes, fails and dispatches nothing, and the blocked runs
+ * are reported with whether any execution of theirs was ever started, so whoever resumes them knows which may have
+ * effects to check first.
  */
 export type StartStallCause = "PERMANENT" | "TRANSIENT";
 
@@ -44,7 +50,7 @@ export interface ClassifiedStartFinding {
   scope: string;
   cause: StartStallCause;
   repairOwner: StartStallRepairOwner;
-  /** Why it is that cause: SECURITY, CREDENTIAL, OWNER_GATED, DEAD_SESSION, RUN_DECISION, RECEIPT, PROBE, PROCESS, COVERAGE, UNCLASSIFIED. */
+  /** Why it is that cause: SECURITY, CREDENTIAL, OWNER_GATED, DEAD_SESSION, RUN_DECISION, RECEIPT, INTEGRITY, PROBE, PROCESS, COVERAGE, UNCLASSIFIED. */
   basis: string;
   recoveryAction: string;
 }
@@ -54,6 +60,8 @@ interface StartFindingClass {
   repairOwner: StartStallRepairOwner;
   basis: string;
   recoveryAction: string;
+  /** The statement for a SERVING stall, where `recoveryAction` would say a start that is serving stays refused. */
+  servingAction?: string;
 }
 
 const permanent = (repairOwner: StartStallRepairOwner, basis: string, recoveryAction: string): StartFindingClass =>
@@ -73,14 +81,17 @@ const transient = (basis: string, recoveryAction: string): StartFindingClass =>
  * 200-character free-text bound, or the stall's records lose their evidence.
  */
 const START_FINDING_CLASSES: Readonly<Record<string, StartFindingClass>> = {
-  // Integrity findings (STATE_PATH_INSECURE, CANONICAL_TURN_CONTRADICTED, the trusted-gate credential)
-  // block on purpose, and nothing here weakens that; it only says who is told and who can clear them.
-  STATE_PATH_INSECURE: permanent("OWNER", "SECURITY", "restore owner-only, non-symlinked state paths, then restart the daemon"),
+  // Integrity findings (CANONICAL_TURN_CONTRADICTED, the trusted-gate credential) block on purpose,
+  // and nothing here weakens that; it only says who is told and who can clear them.
   TRUSTED_GATE_CREDENTIAL_MISSING: permanent("CEO", "CREDENTIAL", "nothing is requested of anyone: this start failed without the trusted gate's GitHub App credential, and each later start fails the same way until the daemon can read it"),
   TRUSTED_GATE_CREDENTIAL_PERMISSIONS: permanent("OWNER", "SECURITY", "restrict the secret directory to owner-only access, then restart the daemon"),
   CANONICAL_TURN_CONTRADICTED: permanent("CEO", "SECURITY", "nothing is requested of anyone: two records disagree on how a conversation turn ended, so this start stays refused; resolution is an operator-socket action (agentctl conversation adjudicate)"),
   // A checkout that is not there or not a repository: its registration, or the owner-gated project suspend.
-  REPOSITORY_UNREADABLE: permanent("CEO", "OWNER_GATED", "nothing is requested of anyone: a registered checkout is missing or not a repository, so this start stays refused; re-registering it or suspending its project is an open decision"),
+  REPOSITORY_UNREADABLE: {
+    ...permanent("CEO", "OWNER_GATED", "nothing is requested of anyone: a registered checkout is missing or not a repository, so this start stays refused; re-registering it or suspending its project is an open decision"),
+    // A start no longer probes its checkouts before it serves, so this is the text the CEO is told in practice.
+    servingAction: "nothing is requested of anyone: a registered checkout is missing or not a repository; the daemon serves, and work on it can fail; re-registering it or suspending its project is an open decision",
+  },
   // The restart reconcile marks a dead session ERROR and stops there: a binding it still holds or a run
   // it still owns is released by the daemon's own liveness sweep, once the daemon is running.
   SESSION_PROCESS_MISSING: permanent("CEO", "DEAD_SESSION", "nothing is requested of anyone: a dead session still holds a binding or owns work, so this start stays refused; releasing them is an open decision, and no operator door opens while starts refuse"),
@@ -90,18 +101,38 @@ const START_FINDING_CLASSES: Readonly<Record<string, StartFindingClass>> = {
   // No tool that settles such a receipt is confirmed, so the text names none: the fact and the open decision only.
   WORKER_IDENTITY_MISSING: permanent("CEO", "RECEIPT", "nothing is requested of anyone: an open execution receipt names no worker, so what ran is unknown and this start stays refused; how that receipt is settled is an open decision"),
   WORKER_IDENTITY_UNVERIFIABLE: permanent("CEO", "RECEIPT", "nothing is requested of anyone: an open execution receipt names no known worker, so what ran is unknown and this start stays refused; how that receipt is settled is an open decision"),
+  // Recorded by a serving daemon's full integrity_check, which its quick_check open deferred (`Daemon`): every mutation
+  // stays held while it fails.
+  DATABASE_INTEGRITY_FAILED: {
+    ...permanent("CEO", "INTEGRITY", "nothing is requested of anyone: the database's full integrity check failed, so this start stays refused; how the database is restored is an open decision"),
+    servingAction: "nothing is requested of anyone: the database's full integrity check failed after the doors opened; the daemon serves reads, every mutation stays held, and restoring it is an open decision",
+  },
   // A receipt whose recorded process is still alive: the restart reconcile abandons it once that process is gone.
   DEAD_WORKER_WITH_OPEN_RECEIPT: transient("PROCESS", "the next start abandons the receipt once its process is gone; check the task's effects before it runs again"),
   REPOSITORY_PROBE_FAILED: transient("PROBE", "the next start probes the checkout again; if it keeps failing, restore the checkout"),
   WORKTREE_PROBE_FAILED: transient("PROBE", "the next start inspects the worktrees again; if it keeps failing, restore the checkout"),
 };
 
-export const classifyStartFinding = (finding: BlockingFinding): ClassifiedStartFinding => {
-  const known = START_FINDING_CLASSES[finding.code] ??
-    (finding.code.startsWith("ROLE_COVERAGE_") || finding.code.startsWith("CAPACITY_")
+/** The codes `classifyStartFinding` takes as TRANSIENT, and the prefixes it takes as TRANSIENT (coverage). */
+export const TRANSIENT_START_FINDING_CODES: readonly string[] = Object.entries(START_FINDING_CLASSES)
+  .filter(([, known]) => known.cause === "TRANSIENT")
+  .map(([code]) => code);
+export const TRANSIENT_START_FINDING_PREFIXES: readonly string[] = ["ROLE_COVERAGE_", "CAPACITY_"];
+
+export const classifyStartFinding = (finding: BlockingFinding, phase?: StartStall["phase"]): ClassifiedStartFinding => {
+  const { servingAction, ...known } = START_FINDING_CLASSES[finding.code] ??
+    (TRANSIENT_START_FINDING_PREFIXES.some((prefix) => finding.code.startsWith(prefix))
       ? transient("COVERAGE", "the next capacity reading may restore coverage; an operator observation can also clear it")
-      : permanent("CEO", "UNCLASSIFIED", "nothing is requested of anyone: this start is blocked on a finding whose cause is unconfirmed, and it stays refused; the startup doctor report carries that finding's evidence"));
-  return { code: finding.code, scope: finding.scope, ...known };
+      : {
+        ...permanent("CEO", "UNCLASSIFIED", "nothing is requested of anyone: this start is blocked on a finding whose cause is unconfirmed, and it stays refused; the startup doctor report carries that finding's evidence"),
+        servingAction: "nothing is requested of anyone: a check this start ran once its doors were open found a finding whose cause is unconfirmed; the daemon serves, and the doctor report carries its evidence",
+      });
+  return {
+    code: finding.code,
+    scope: finding.scope,
+    ...known,
+    ...(phase === "SERVING" && servingAction !== undefined ? { recoveryAction: servingAction } : {}),
+  };
 };
 
 /** A run a stalled start holds back: nonterminal, and whether any execution of it was ever started. */
@@ -117,7 +148,11 @@ export interface StartStallRun {
 }
 
 export interface StartStall {
-  phase: "REFUSED" | "PARKED";
+  /**
+   * `SERVING` is a start that opened its doors and then found, in the checks it defers until it has returned (host,
+   * repositories, worktrees, capacity), a finding that would have refused it: told the same way, not held for it.
+   */
+  phase: "REFUSED" | "PARKED" | "SERVING";
   cause: StartStallCause;
   /** A TRANSIENT stall whose refusal reached the crash-loop threshold: the backoff is not clearing it. */
   crashLoop: boolean;
@@ -153,6 +188,17 @@ export type StartStallRouting =
 export const START_STALL_SUBJECT = DAEMON_START_SUBJECT;
 /** The source a start-stall notice names, for its reader. */
 export const START_STALL_SOURCE = "DAEMON_START_STALL";
+
+/**
+ * A serving daemon's failures (`describeServingStall`) are told under `SERVING_STALL_SUBJECT`: not resolved by a start,
+ * as a refused start's are, because a start does not clear a checkout that is gone, but by a later check that reached it
+ * and did not find it. Each failure is its own incident, its episode the failure and when it began (`Daemon`'s
+ * `servingEpisodeOf`), so a failure that lasts across restarts is told once, and one that clears and comes back is told
+ * again.
+ */
+export { SERVING_STALL_SUBJECT };
+/** The source a serving daemon's failure notice names, for its reader. */
+export const SERVING_STALL_SOURCE = "DAEMON_SERVING_STALL";
 
 const MAX_REPORTED_RUNS = 50;
 
@@ -248,7 +294,7 @@ const withdrawObsoleteRouteNotices = (ports: NoticePorts): void => {
     `SELECT o.message_id, o.role_key, o.target_session_id, o.binding_generation, o.status,
             json_extract(o.payload_json, '$.episode') AS episode
        FROM outbox o
-      WHERE o.kind = 'CEO_NOTIFICATION' AND o.run_id IS NULL AND ${owed}
+      WHERE o.kind = 'CEO_NOTIFICATION' AND o.run_id IS NULL AND ${owed} AND NOT ${ceoNoticeBacklogSql("o")}
         AND json_valid(o.payload_json) = 1 AND json_extract(o.payload_json, '$.correlation') = ?
         AND EXISTS (SELECT 1 FROM json_each(o.payload_json, '$.findings') AS f
                      WHERE json_extract(f.value, '$.repairOwner') = ?
@@ -306,12 +352,12 @@ const routingOf = (ports: NoticePorts, delivered: ReturnType<typeof deliverIncid
 export const describeStartStall = (
   ports: NoticePorts,
   blockingFindings: readonly BlockingFinding[],
-  phase: StartStall["phase"],
+  phase: "REFUSED" | "PARKED",
   crashLoop: boolean,
 ): StartStall => {
   const { db } = ports;
   const findings = blockingFindings
-    .map(classifyStartFinding)
+    .map((finding) => classifyStartFinding(finding, phase))
     .sort((a, b) => (a.code === b.code ? a.scope.localeCompare(b.scope) : a.code.localeCompare(b.code)));
   const cause: StartStallCause = findings.some((finding) => finding.cause === "PERMANENT") ? "PERMANENT" : "TRANSIENT";
   const crashLooping = cause === "TRANSIENT" && crashLoop;
@@ -326,6 +372,7 @@ export const describeStartStall = (
         subject: START_STALL_SUBJECT,
         runId: null,
         episode: stallId,
+        replacesBacklog: true,
         payload: {
           source: START_STALL_SOURCE,
           stallId,
@@ -347,4 +394,55 @@ export const describeStartStall = (
         },
       }));
   return { phase, cause, crashLoop: crashLooping, stallId, findings, blockedRunCount: runs.length, blockedRuns, routing };
+};
+
+/**
+ * What a serving daemon's probing doctor found that would have refused its start, recorded for health.json and told to
+ * the CEO (`SERVING_STALL_SUBJECT`): each PERMANENT finding as its own incident, in the episode `episodeOf` names for
+ * it, and a TRANSIENT-only set as one crash-loop incident once it has persisted (`crashLoopEpisode`). An incident told
+ * before in the same episode writes no second notice (`deliverIncident`), however many checks or starts find it again.
+ */
+export const describeServingStall = (
+  ports: NoticePorts,
+  blockingFindings: readonly BlockingFinding[],
+  serving: { episodeOf: (finding: ClassifiedStartFinding) => string; crashLoopEpisode: string | null },
+): StartStall => {
+  const findings = blockingFindings
+    .map((finding) => classifyStartFinding(finding, "SERVING"))
+    .sort((a, b) => (a.code === b.code ? a.scope.localeCompare(b.scope) : a.code.localeCompare(b.code)));
+  const cause: StartStallCause = findings.some((finding) => finding.cause === "PERMANENT") ? "PERMANENT" : "TRANSIENT";
+  const crashLoop = cause === "TRANSIENT" && serving.crashLoopEpisode !== null;
+  const told = cause === "PERMANENT"
+    ? findings.filter((finding) => finding.cause === "PERMANENT").map((finding) => ({ episode: serving.episodeOf(finding), findings: [finding] }))
+    : crashLoop ? [{ episode: serving.crashLoopEpisode!, findings }] : [];
+  const runs = blockedRunsOf(ports.db);
+  const blockedRuns = runs.slice(0, MAX_REPORTED_RUNS);
+  const routings = told.map((incident) => routingOf(ports, deliverIncident(ports, {
+    cls: IncidentClass.RESOURCE_STALLED,
+    subject: SERVING_STALL_SUBJECT,
+    runId: null,
+    episode: incident.episode,
+    payload: {
+      source: SERVING_STALL_SOURCE,
+      stallId: digestOf({ serving: incident.episode }),
+      episode: incident.episode,
+      phase: "SERVING",
+      cause,
+      crashLoop,
+      startRefused: false,
+      acpActionPath: "RUNNING",
+      blocker: crashLoop
+        ? "the daemon serves, but its checks keep finding transient failures that have not cleared; the work on what they name is held until a check of it passes"
+        : "the daemon serves, but a check found what would have refused its start; the work on what the finding names is held until a check of it passes",
+      findings: incident.findings,
+      blockedRunCount: runs.length,
+      blockedRuns,
+      runEffect: "a run on what the findings name does not start, finalize or write until a check of it passes; it resumes then",
+      whyItMatters: "ACP serves and acts elsewhere; the work on what the findings name waits, and the findings name who can clear them",
+    },
+  })));
+  const routing: StartStallRouting = routings.find((candidate) => candidate.status === "ROUTED") ??
+    routings[0] ?? { status: "NOT_ROUTED_TRANSIENT" };
+  const stallId = digestOf({ serving: told.map((incident) => incident.episode) });
+  return { phase: "SERVING", cause, crashLoop, stallId, findings, blockedRunCount: runs.length, blockedRuns, routing };
 };

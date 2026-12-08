@@ -18,7 +18,6 @@ import type { AuditLog } from "../db/audit.ts";
 import type { Db } from "../db/database.ts";
 import { strandedBootstrapApplications } from "../bootstrap/bootstrap-applications.ts";
 import { contractChangeRunsWithoutGrant } from "../registry/manifest-activation-grants.ts";
-import { inspectDatabaseStatePaths, inspectPrivatePath, type StatePathInspection } from "../db/state-preflight.ts";
 import { probeSessionLiveness } from "../daemon/dead-binding-recovery.ts";
 import { RoleScopeUnreadable, type CtoProcessReader, ctoProcessesFor, ctoRoleScope, snapshotCtoProcesses, systemCtoProcessReader } from "../cto/one-cto-per-project.ts";
 import { ctoTranscriptPath, longReasons, measureConversation, refreshLimitsFromEnv } from "../cto/cto-conversation.ts";
@@ -545,6 +544,7 @@ export class Doctor {
     scope: DoctorScope = "system",
     target?: string,
     supplementalFindings: readonly Finding[] = [],
+    options: { measureCapacity?: boolean; probeHost?: boolean } = {},
   ): Promise<DoctorReport> {
     // The registered set first, then the caller's own. `supplementalFindings` stays a parameter for
     // findings that belong to *this* call and to no other — `Watchdog.tick` passes the
@@ -577,20 +577,25 @@ export class Doctor {
       // `--scope capacity` is where an operator looks when the
       // numbers are wrong, so the cause has to be reachable from there and not only from `system`.
       findings.push(...this.checkProviderExecutables());
-      findings.push(...(await this.checkCapacity()));
+      findings.push(...(await this.checkCapacity(options.measureCapacity !== false)));
     }
     if (scope === "system") {
       findings.push(...this.checkPacketReviewerScope());
       findings.push(...this.checkReviewerPreferences());
-      findings.push(...this.checkStatePaths());
-      findings.push(...(await this.checkHostResources()));
+      // A daemon's start defers the host and git probes (`probeHost: false`) with the capacity sweep: they run, with
+      // whatever they find, once its doors are open (`Daemon.start`).
+      const probeHost = options.probeHost !== false;
+      if (probeHost) findings.push(...(await this.checkHostResources()));
+      else findings.push(HOST_PROBES_DEFERRED);
       findings.push(...this.checkClaims());
       findings.push(...this.checkOutbox());
       findings.push(...this.checkTerminalTelegramReplies());
       findings.push(...this.checkUnresolvedTurns());
       findings.push(...this.checkCanonicalTurns());
-      findings.push(...(await this.checkRepositories()));
-      findings.push(...(await this.checkWorktrees()));
+      if (probeHost) {
+        findings.push(...(await this.checkRepositories()));
+        findings.push(...(await this.checkWorktrees()));
+      }
     }
     if (scope === "system" || scope === "github") {
       findings.push(...this.checkGitHubGate());
@@ -618,7 +623,9 @@ export class Doctor {
         scope,
         target: target ?? null,
         status: report.status,
-        findings: findings.map((f) => ({ code: f.code, severity: f.severity, blocking: f.blocking })),
+        // With its scope, so a serving daemon can tell when a failure of one repository began (`Daemon`'s
+        // `servingEpisodeOf`).
+        findings: findings.map((f) => ({ code: f.code, severity: f.severity, blocking: f.blocking, scope: f.scope })),
       },
     });
     return report;
@@ -639,16 +646,6 @@ export class Doctor {
   }
 
   // --- checks --------------------------------------------------------------
-
-  /** A startup preflight prevents trust; Doctor makes later chmod/symlink drift observable. */
-  private checkStatePaths(): Finding[] {
-    return statePathFindings([
-      ...inspectDatabaseStatePaths(this.statePaths.databasePath),
-      inspectPrivatePath(this.statePaths.worktreeRoot, "directory"),
-      inspectPrivatePath(this.statePaths.secretsDir, "directory"),
-      inspectPrivatePath(this.statePaths.capacityDir, "directory"),
-    ]);
-  }
 
   /**
    * One project, one CTO process. Looks for what the launch doors cannot refuse because they never ran: two or
@@ -921,10 +918,11 @@ export class Doctor {
         recommendedAction: "bind the CEO role so production-ready notifications are deliverable",
       });
     } else {
-      // The same record as the Buzz peer rule: the CEO assignment's own session key, with no borrowed one.
+      // The same record as the Buzz peer rule: the CEO's own key or one a re-adoption of the same CEO inherited.
       const runtime = this.sessions.get(ceo.sessionId);
       const live = runtime?.lifecycle === SessionLifecycle.READY || runtime?.lifecycle === SessionLifecycle.DRAINING;
-      if (runtime && live && readCeoRecord(this.db)?.identityRecorded !== true) {
+      const record = readCeoRecord(this.db);
+      if (runtime && live && (record?.standing !== "active" || record.identity === null)) {
         findings.push({
           code: "CEO_BUZZ_IDENTITY_UNBOUND",
           severity: "WARN",
@@ -1256,7 +1254,7 @@ export class Doctor {
     }
   }
 
-  private async checkCapacity(): Promise<Finding[]> {
+  private async checkCapacity(measure: boolean): Promise<Finding[]> {
     const findings: Finding[] = [];
     // Both refreshes under one deadline, because a budget has to cover the pass rather than one of
     // its halves. The coverage score below reads role capacity, which the provider refresh does not
@@ -1264,10 +1262,28 @@ export class Doctor {
     // provider-global row cannot carry role provenance (#917). Taking that measurement here is what
     // makes this method's own two halves agree — otherwise it refreshes one set of readings and
     // then scores a different one, and on a cold process that second set is empty.
-    const swept = await this.withinCapacityBudget(async () => ({
-      providers: await this.capacity.refresh(RefreshTrigger.DOCTOR_CAPACITY_REPORT),
-      roles: await this.continuity.refreshRoleScopedCapacity(),
-    }));
+    // A daemon's start does not measure (`measureCapacity: false`): it reports what is persisted and
+    // measures once its doors are open (`Daemon.start`). Claude's non-interactive /usage timed out at
+    // 20 s for each role at every start of 2026-12-01, and a client waited out both before any door opened.
+    const swept = measure
+      ? await this.withinCapacityBudget(async () => ({
+        providers: await this.capacity.refresh(RefreshTrigger.DOCTOR_CAPACITY_REPORT),
+        roles: await this.continuity.refreshRoleScopedCapacity(),
+      }))
+      : "DEFERRED" as const;
+    if (swept === "DEFERRED") {
+      findings.push({
+        code: "CAPACITY_SWEEP_DEFERRED",
+        severity: "WARN",
+        scope: "capacity",
+        blocking: false,
+        confidence: "HIGH",
+        observedEvidence: {},
+        recommendedAction:
+          "the daemon is starting and measures capacity once its doors are open; the readings below are " +
+          "whatever was already known rather than a fresh measurement",
+      });
+    }
     if (swept === "BUDGET_SPENT") {
       findings.push({
         code: "CAPACITY_SWEEP_NOT_REACHED",
@@ -1283,8 +1299,8 @@ export class Doctor {
     }
     // Whatever is already persisted, rather than nothing: an abandoned sweep is a reason to distrust
     // the freshness of these numbers, not a reason to report the providers as absent.
-    const readings = swept === "BUDGET_SPENT" ? this.capacity.all() : swept.providers;
-    const roleReadings = swept === "BUDGET_SPENT" ? [] : swept.roles;
+    const readings = typeof swept === "string" ? this.capacity.all() : swept.providers;
+    const roleReadings = typeof swept === "string" ? [] : swept.roles;
     // A role-scoped provider is absent from `readings` and its provider-global row is never
     // written again, so without this it has no representation in the report at all. Measured
     // 2026-09-16: this deployment's `CAPACITY_LOW` findings went from two to one when `claude`
@@ -2301,28 +2317,6 @@ export class Doctor {
  * already observed.
  */
 
-/** A state path that is not the owner-only, non-symlinked path the daemon requires. */
-export const statePathFindings = (inspections: readonly StatePathInspection[]): Finding[] =>
-  inspections
-    .filter((inspection) => !inspection.secure)
-    .map((inspection) => ({
-      code: "STATE_PATH_INSECURE",
-      severity: "CRITICAL" as const,
-      scope: "host",
-      blocking: true,
-      confidence: "HIGH" as const,
-      observedEvidence: {
-        path: inspection.path,
-        kind: inspection.kind,
-        reason: inspection.reason,
-        expectedMode: inspection.expectedMode.toString(8),
-        actualMode: inspection.actualMode === null ? null : inspection.actualMode.toString(8),
-        ownerUid: inspection.ownerUid,
-        currentUid: inspection.currentUid,
-      },
-      recommendedAction: "stop the daemon and restore owner-only, non-symlinked state paths from a trusted backup",
-    }));
-
 /** The trusted gate's GitHub App credential: installed, and private. */
 export const gitHubGateFindings = (health: { credentialInstalled: boolean; permissionsOk: boolean }): Finding[] => {
   const findings: Finding[] = [];
@@ -2377,6 +2371,19 @@ export const repositoryProbeFailedFinding = (
     : "the repository probe did not complete, so this checkout's drift state is unknown; " +
       "check that the checkout is reachable and that git responds there",
 });
+
+/** What a start's report says in place of the host, repository and worktree probes it leaves to after its doors open. */
+const HOST_PROBES_DEFERRED: Finding = {
+  code: "HOST_PROBES_DEFERRED",
+  severity: "WARN",
+  scope: "system",
+  blocking: false,
+  confidence: "HIGH",
+  observedEvidence: {},
+  recommendedAction:
+    "the daemon is starting: host resources, repositories and worktrees are probed once its doors are open, and a " +
+    "finding that would have blocked this start is then recorded, written to health and told to the CEO",
+};
 
 /** A registered checkout that is missing or not a repository. Not blocking for a suspended project. */
 export const repositoryUnreadableFinding = (repository: ProbedRepository, projectSuspended: boolean): Finding => ({

@@ -5,22 +5,9 @@ import { dirname, join } from "node:path";
 import { systemClock } from "../core/clock.ts";
 import { type Decision, deny } from "../core/errors.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
-import {
-  REPOSITORY_SWEEP_BUDGET_MS,
-  aggregate,
-  gitHubGateFindings,
-  repositoryProbeFailedFinding,
-  repositoryUnreadableFinding,
-  statePathFindings,
-  worktreeProbeFailedFinding,
-  type DoctorStatus,
-  type Finding,
-} from "../doctor/doctor.ts";
-import { git, isClean, listWorktrees, tryRevParse } from "../git/git.ts";
+import { aggregate, gitHubGateFindings, type DoctorStatus, type Finding } from "../doctor/doctor.ts";
 import { TrustedCredentialStore } from "../github/credential-store.ts";
-import { DatabaseSnapshotUnavailable, withDatabaseSnapshotAsync } from "../db/database-snapshot.ts";
-import { ensurePrivateDirectory, inspectDatabaseStatePaths, inspectPrivatePath } from "../db/state-preflight.ts";
-import { readCheckoutRegistrations } from "../verify/worktree.ts";
+import { ensurePrivateDirectory } from "../db/state-preflight.ts";
 import { backoffSecondsFor, claimRefusalNoticeSend, countStartupFailure, readCrashLoopFile, recordRefusalNotice, type RefusalNoticeOutcome } from "./crash-loop.ts";
 import { type RefusalNoticeOptions, deliverRefusalNotice, refusalHost } from "./start-refusal-notice.ts";
 import { SingleInstanceLock } from "./single-instance.ts";
@@ -34,10 +21,10 @@ import { SingleInstanceLock } from "./single-instance.ts";
  * reason that was visible beforehand must refuse before any of that, or the official rollback to the pair
  * sealed before an approved migration refuses the database as stale (ROLLBACK_PAIR_STALE_DATABASE).
  *
- * What is judged here reads only files and read-only git, and, for the registered checkouts, a private copy
- * of the database's own files (`withDatabaseSnapshotAsync`). Nothing is opened for writing, no sidecar is
- * created, no repository index is refreshed, and a refusal is reported on stderr and in `crash-loop.json`
- * only. The caller holds `agentcpd.lock` for all of it (`takeStartLock`), so a second start learns that
+ * What is judged here reads only files: the state paths and the trusted gate's credential. The registered
+ * checkouts are not probed here; the daemon probes them once its doors are open and holds the work on one
+ * that fails. Nothing is opened for writing, no sidecar is created, and a refusal is reported on stderr and in
+ * `crash-loop.json` only. The caller holds `agentcpd.lock` for all of it (`takeStartLock`), so a second start learns that
  * another process holds the lock before it has read or written anything.
  */
 export interface StartGateConfig {
@@ -57,125 +44,19 @@ export interface StartGateJudgement {
   notJudged: string[];
 }
 
-interface RegisteredCheckout {
-  identity: string;
-  checkoutPath: string;
-  projectId: string | null;
-  suspended: boolean;
-}
-
 const safeErrorMessage = (err: unknown): string =>
   (err instanceof Error ? err.message : String(err)).replace(/[\r\n\t]/g, " ").slice(0, 500);
 
 /**
- * The registered checkouts, read from a private copy of the database (`withDatabaseSnapshotAsync`): the main
- * file and any write-ahead log or hot journal that holds more than the file does, so a registration that
- * is still only in the log is seen. The originals are never opened for writing, and no sidecar is created
- * beside them.
- *
- * A copy that cannot be made or opened is not a reason to go on: the finding it returns blocks, because a
- * start that cannot say what it is about to open should not open it. A schema too old to register
- * checkouts has none to probe, which is not a failure.
- */
-const registeredCheckouts = async (
-  databasePath: string,
-): Promise<{ checkouts: RegisteredCheckout[] } | { notJudged: string } | { unavailable: string }> => {
-  if (!existsSync(databasePath)) return { checkouts: [] };
-  try {
-    return await withDatabaseSnapshotAsync(databasePath, (copy) => {
-      const columns = (table: string): Set<string> =>
-        new Set((copy.prepare(`PRAGMA table_info("${table}")`).all() as Array<{ name: string }>).map((row) => row.name));
-      const repositories = columns("repositories");
-      for (const needed of ["repository_id", "identity", "checkout_path", "project_id", "created_at"]) {
-        if (!repositories.has(needed)) {
-          return { notJudged: "the database's schema is too old to register checkouts, so it has none to probe" };
-        }
-      }
-      const suspended = columns("projects").has("suspended") ? "COALESCE(p.suspended, 0)" : "0";
-      const rows = copy
-        .prepare(
-          `SELECT r.identity AS identity, r.checkout_path AS checkoutPath, r.project_id AS projectId,
-                  ${suspended} AS suspended
-             FROM repositories r LEFT JOIN projects p ON p.project_id = r.project_id
-            ORDER BY r.created_at, r.repository_id`,
-        )
-        .all() as Array<{ identity: string; checkoutPath: string; projectId: string | null; suspended: number }>;
-      return { checkouts: rows.map((row) => ({ ...row, suspended: row.suspended === 1 })) };
-    });
-  } catch (error) {
-    if (error instanceof DatabaseSnapshotUnavailable) return { unavailable: error.message };
-    return { unavailable: safeErrorMessage(error) };
-  }
-};
-
-/**
- * `Doctor.checkRepositories` and `checkWorktrees`, reduced to the findings that can block and run with no
- * write: whether each checkout's git answers, and whether it has a HEAD. Their drift and orphan findings
- * are not blocking and are left to the full report. `git status` runs with `--no-optional-locks`, so a
- * tracked file whose stat changed does not get its index rewritten.
- */
-const checkoutFindings = async (checkouts: readonly RegisteredCheckout[], worktreeRoot: string): Promise<Finding[]> => {
-  const findings: Finding[] = [];
-  const deadlineAt = Date.now() + REPOSITORY_SWEEP_BUDGET_MS;
-  const remaining = (): number => Math.max(1, deadlineAt - Date.now());
-  for (const checkout of checkouts) {
-    if (deadlineAt - Date.now() <= 0) break;
-    let head: string | null;
-    try {
-      head = await tryRevParse(checkout.checkoutPath, "HEAD", { timeoutMs: remaining() });
-      if (head) {
-        await isClean(checkout.checkoutPath, { timeoutMs: remaining(), readOnly: true });
-        await git(checkout.checkoutPath, ["symbolic-ref", "--quiet", "--short", "HEAD"], {
-          allowFailure: true,
-          timeoutMs: remaining(),
-          readOnly: true,
-        });
-      }
-    } catch (error) {
-      findings.push(repositoryProbeFailedFinding(checkout, safeErrorMessage(error), checkout.suspended));
-      continue;
-    }
-    if (head === null) findings.push(repositoryUnreadableFinding(checkout, checkout.suspended));
-  }
-  for (const checkout of checkouts) {
-    try {
-      await listWorktrees(checkout.checkoutPath);
-      // What `WorktreeManager.orphans` reads next, with its parser: a registration under
-      // `.verification-checkouts` that cannot be read or does not name its own id and path makes the
-      // doctor's worktree probe fail for every repository, so it fails the gate's too.
-      readCheckoutRegistrations(worktreeRoot);
-    } catch (error) {
-      findings.push(worktreeProbeFailedFinding(checkout, safeErrorMessage(error), checkout.suspended));
-    }
-  }
-  return findings;
-};
-
-/**
- * Every check whose answer is a fact about files, credentials or checkouts, taken before the database is
- * opened.
- *
- * A path that does not exist yet is not insecure: the control plane creates it privately, so a first start
- * has nothing to refuse there. A path that exists is held to the same rule the doctor holds it to.
+ * Every check whose answer is a fact about credentials, taken before the database is opened.
  *
  * What it leaves to the full report, because the answer is in rows the start itself settles or in
  * measurements it takes by writing: bindings, runs, workers and sessions, claims, the outbox, turns, and
- * capacity and role coverage.
+ * capacity and role coverage; and the registered checkouts, which the serving daemon probes.
  */
 export const judgeStartBeforeOpening = async (config: StartGateConfig): Promise<StartGateJudgement> => {
   const findings: Finding[] = [];
   const notJudged: string[] = [];
-
-  findings.push(
-    ...statePathFindings(
-      [
-        ...inspectDatabaseStatePaths(config.databasePath),
-        inspectPrivatePath(config.worktreeRoot, "directory"),
-        inspectPrivatePath(config.secretsDir, "directory"),
-        inspectPrivatePath(config.capacityDir, "directory"),
-      ].filter((inspection) => inspection.secure || inspection.reason !== "path does not exist"),
-    ),
-  );
 
   const credentials = new TrustedCredentialStore(config.secretsDir, {
     ...(config.githubAppEnvFile ? { appEnvFile: config.githubAppEnvFile } : {}),
@@ -185,19 +66,10 @@ export const judgeStartBeforeOpening = async (config: StartGateConfig): Promise<
     ...gitHubGateFindings({ credentialInstalled: credentials.available(), permissionsOk: credentials.permissionsOk() }),
   );
 
-  const registered = await registeredCheckouts(config.databasePath);
-  if ("notJudged" in registered) notJudged.push(`repository and worktree probes: ${registered.notJudged}`);
-  else if ("unavailable" in registered) {
-    findings.push({
-      code: "START_GATE_DATABASE_UNREADABLE",
-      severity: "ERROR",
-      scope: "host",
-      blocking: true,
-      confidence: "HIGH",
-      observedEvidence: { error: registered.unavailable },
-      recommendedAction: "the registered checkouts could not be read without opening the database, so the start was refused before it opened it",
-    });
-  } else findings.push(...(await checkoutFindings(registered.checkouts, config.worktreeRoot)));
+  // A checkout that is missing or does not answer git no longer refuses a start: the daemon serves first, probes its
+  // checkouts once its doors are open, and holds the work on one that fails (`Daemon.start`, `WorkReadiness`). So this
+  // gate neither copies the database to list them nor runs git in them.
+  notJudged.push("repository and worktree probes: run by the daemon once its doors are open, where a failing checkout holds its work");
 
   return { status: aggregate(findings), findings, notJudged };
 };

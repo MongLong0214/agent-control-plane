@@ -5,9 +5,8 @@ import { attemptCheckoutPath, githubLedgerPath, repositoryCheckoutPath } from ".
 import { residentBootPacket, residentClonePath, residentPrivateKeyFile, residentSessionSocket } from "./resident-allocation-paths.ts";
 
 /**
- * The one list of credential shapes ACP recognises. Every consumer reads it from here: the
- * verification sandbox's environment filter (`verify/sandbox.ts`), an agent CLI's environment
- * (`runtime/cli-adapters.ts`), the audit log's redaction and the artifact store's credential refusal
+ * The one list of credential shapes ACP recognises. Every consumer reads it from here: an agent
+ * CLI's environment (`runtime/cli-adapters.ts`), the audit log's redaction and the artifact store's credential refusal
  * (`db/audit.ts`), and the redaction of verification output kept for review
  * (`verify/verification-engine.ts`).
  *

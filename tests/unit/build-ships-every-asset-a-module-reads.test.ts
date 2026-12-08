@@ -30,10 +30,9 @@ const assetsTheBuildShips = (): string[] => {
 };
 
 describe("the build ships every file a compiled module reads beside itself", () => {
-  it("copies each frozen schema snapshot the migrations read, and every other such asset, to the same path under dist", () => {
+  it("copies the schema and every other such asset to the same path under dist", () => {
     const read = assetsModulesRead();
-    // The frozen snapshots a v56 build's migrations read, schema-v55.sql among them.
-    expect(read).toEqual(expect.arrayContaining(["db/schema.sql", "db/schema-v54.sql", "db/schema-v55.sql"]));
+    expect(read).toEqual(expect.arrayContaining(["db/schema.sql"]));
     const shipped = assetsTheBuildShips();
     expect(read.filter((asset) => !shipped.includes(asset))).toEqual([]);
   });

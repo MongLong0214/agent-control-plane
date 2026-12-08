@@ -16,12 +16,10 @@ const verificationCommandShape = z
     cwd: z.string().default("."),
     timeoutSeconds: z.number().int().positive().max(24 * 3600).default(1200),
     envAllowlist: z.array(z.string()).default([]),
-    // `deny`, the default, runs with IP networking and every unix socket outside the command's worktree
-    // and scratch denied, and the result records `deny` as enforced; a command that needs the network
-    // declares `allow`, which runs with outbound network and local IPC open and records `allow`.
-    // The field and its default stay so every existing manifest keeps its digest. `allowlist` is
-    // retained in the wire union solely to return an explicit migration error for old manifests:
-    // seatbelt cannot enforce a destination allowlist, so it is not a production-supported contract.
+    // `deny`, the default, runs under a seatbelt profile that denies the network (unix sockets in the
+    // run's own worktree and scratch excepted) and is refused when that cannot be applied; `allow` runs
+    // with the host's network (verify/run-command.ts). `allowlist` is retained in the wire union solely
+    // to return an explicit migration error for old manifests.
     network: z.enum(["deny", "allowlist", "allow"]).default("deny"),
     networkAllowlist: z.array(z.string()).default([]),
     // §17.7's authoritative input count has no optional-evidence counterpart at the
@@ -40,7 +38,7 @@ export const verificationCommandSchema = verificationCommandShape.superRefine((c
   // argv[0] may be any executable (owner directive 2026-10-31): there is no executable allowlist.
   // A bare name or an absolute path must lead to an executable file on this host. A relative path
   // names a file in the repository (`./gradlew`), so it is resolved at launch against the
-  // command's cwd in its worktree (`verificationLaunchArgv`), where it is refused if it does not.
+  // command's cwd in its worktree (`runVerificationCommand`), where it is refused if it does not.
   if (!isRepositoryRelativeExecutable(cmd.argv[0] ?? "") && isVerificationCommandRefused(cmd.argv)) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
@@ -127,7 +125,7 @@ const uniquePaths = (paths: readonly string[]): string[] => [...new Set(paths.fi
 /**
  * Search roots are constructed by the daemon, never inherited by a candidate. The
  * runtime and system roots are always present; the daemon's configured PATH contributes
- * package-manager installations, and a sandbox may add the current repository's local
+ * package-manager installations, and a verification run may add the current repository's local
  * tool bin.
  */
 export const verificationExecutableSearchPath = (
@@ -196,8 +194,7 @@ const candidateFor = (
  * What argv[0] executes: a path as declared (a relative one against the cwd), or a bare name found
  * in the daemon-built search path, system and daemon directories first, so a repository's file of
  * the same name never shadows an installed tool. `resolvedPath` is its realpath, the binary that
- * actually runs, which the launch binds to (`verificationLaunchArgv`). Any executable file is
- * allowed; one that cannot be found is refused.
+ * actually runs. Any executable file is allowed; one that cannot be found is refused.
  */
 export const resolveVerificationExecutable = (
   argv0: string,
@@ -208,7 +205,7 @@ export const resolveVerificationExecutable = (
   return { name: executableName(argv0), resolvedPath, allowed: resolvedPath !== null };
 };
 
-/** Shared contract/sandbox refusal predicate: argv[0] does not lead to an executable file. */
+/** Shared contract/launch refusal predicate: argv[0] does not lead to an executable file. */
 export const isVerificationCommandRefused = (
   argv: readonly string[],
   options: VerificationExecutableResolutionOptions = {},

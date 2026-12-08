@@ -26,13 +26,8 @@ const USAGE = `agentctl — Agent Control Plane operator CLI
   agentctl doctor [scope] [target]        run a read-only doctor pass
   agentctl run show <runId>               run state, tasks, evidence
   agentctl run list [state]               list runs
-  agentctl run export <runId>             export host-anchored run evidence
   agentctl run cancel <runId> <reason>    cancel a run and its task graph
-  agentctl baseline export --from <ISO> --to <ISO>
   agentctl continuity status              continuity mode and role coverage plan
-  agentctl acceptance report               observation window, lifecycle outcomes, the five
-                                           anomaly counts and daemon health; N/A when no
-                                           lifecycle has reached a terminal state
   agentctl outbox retry                   reset delivery attempts on pending messages
   agentctl owner approve <runId> <item>   record an owner decision for a human gate
   agentctl github merge ...             refused: agentcpd owns CEO-approved finalization
@@ -47,6 +42,11 @@ const USAGE = `agentctl — Agent Control Plane operator CLI
                                            register a project with no repository, for a bootstrap
                                            that adopts its canonical CTO and binds the repository it
                                            creates; entitle the CTO in ACP_CANONICAL_SESSIONS_JSON next
+  agentctl project bind-repository <projectId> <path>
+                                           bind the primary repository of a project registered with
+                                           --no-repository: the checkout's origin must be its GitHub
+                                           repository, and the .agent-control-plane/project.json at its
+                                           HEAD must name the project and that remote as primary
   agentctl project retire <id> <reason>    retire a project, preserving history
   agentctl project list                   list projects with derived activity and CI observations
   agentctl project rename-repository <id> <owner/name> [--role <role>] [--apply]
@@ -142,6 +142,7 @@ const OPERATOR_MUTATION_METHOD_NAMES = new Set([
   "repair.execute",
   "capacity.observe",
   "project.register",
+  "project.bindRepository",
   "project.retire",
   "actor.register",
   "actor.unregister",
@@ -499,7 +500,6 @@ export const dispatch = async (
     const [sub, ...params] = args;
     if (sub === "show") return call("run.show", { runId: required(params[0], "runId") });
     if (sub === "list") return call("run.list", params[0] ? { state: params[0] as RunState } : {});
-    if (sub === "export") return call("run.export", { runId: required(params[0], "runId") });
     if (sub === "cancel") {
       return call("run.cancel", {
         runId: required(params[0], "runId"),
@@ -509,30 +509,9 @@ export const dispatch = async (
     return fail(`unknown run subcommand: ${sub ?? ""}`);
   }
 
-  if (command === "baseline") {
-    if (args[0] !== "export") return fail(`unknown baseline subcommand: ${args[0] ?? ""}`);
-    let from: string | undefined;
-    let to: string | undefined;
-    for (let index = 1; index < args.length; index += 2) {
-      const option = args[index];
-      const value = args[index + 1];
-      if (option !== "--from" && option !== "--to") return fail(`unknown baseline option: ${option ?? ""}`);
-      if (!value) return fail(`missing required argument: ${option}`);
-      if (option === "--from") from = value;
-      if (option === "--to") to = value;
-    }
-    if (!from || !to) return fail("baseline export requires --from and --to");
-    return call("baseline.export", { from, to });
-  }
-
   if (command === "continuity") {
     if (args[0] !== "status") return fail(`unknown continuity subcommand: ${args[0] ?? ""}`);
     return call("continuity.status");
-  }
-
-  if (command === "acceptance") {
-    if (args[0] !== "report") return fail(`unknown acceptance subcommand: ${args[0] ?? ""}`);
-    return call("acceptance.report");
   }
 
   if (command === "outbox") {
@@ -621,6 +600,10 @@ export const dispatch = async (
       print(decision.allowed ? decision.value : decision);
       const clones = decision.allowed ? (decision.value as { clones?: Array<{ result?: string }> }).clones ?? [] : [];
       return decision.allowed && !clones.some((clone) => clone.result === "FAILED") ? 0 : 1;
+    }
+    if (args[0] === "bind-repository") {
+      if (args.length > 3) return fail(`unknown project bind-repository argument: ${args[3] ?? ""}`);
+      return call("project.bindRepository", { projectId: required(args[1], "projectId"), checkoutPath: required(args[2], "checkoutPath") });
     }
     if (args[0] === "register" && args[2] === "--no-repository") {
       if (args.length > 4) return fail(`unknown project register argument: ${args[4] ?? ""}`);

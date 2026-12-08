@@ -506,12 +506,11 @@ launcher bound to an interpreter outside the runtime it installs (`assertGenerat
 promises "restore these bytes and run them under whatever interpreter is around later", exactly the
 generation-mixing a sealed pair exists to end. Since #774, `install-launchd.sh install|upgrade`
 clones the resolved interpreter into `$APP_ROOT/dist/bin/node` and binds the launcher's
-`ACP_NODE_PATH` to that in-tree copy itself, and `pnpm build` places the native `fd-vfs` extension
-at `dist/native/fd-vfs/build/Release/...` so `dist` carries it too — but only from the run that
-does this onward. A deployment installed before #774 is still running the old, externally-bound
-launcher, and **cannot be sealed as it currently runs**: run `install-launchd.sh upgrade --app-root
-"$APP_ROOT" --node "$(command -v node)"` (ordinary operation — stops the job, rewrites the launcher,
-restarts it) once, and only then take the first seal below. A seal attempted against the old
+`ACP_NODE_PATH` to that in-tree copy itself — but only from the run that does this onward. A
+deployment installed before #774 is still running the old, externally-bound launcher, and
+**cannot be sealed as it currently runs**: run `install-launchd.sh upgrade --app-root "$APP_ROOT"
+--node "$(command -v node)"` (ordinary operation — stops the job, rewrites the launcher, restarts
+it) once, and only then take the first seal below. A seal attempted against the old
 launcher fails loudly (`assertGenerationBindings`'s own refusal) rather than silently sealing
 something that cannot be restored.
 
@@ -625,40 +624,13 @@ backup:
     # that copy's own from/to versions, and cannot authorise anything for the live database.
     node /Users/isaac/projects/agent-control-plane/dist/db/state-admin.js approve-migration \
       --database "$DRY" --approved-by "$USER" --confirm-migration
-    node "$HOME/projects/agent-control-plane/dist/db/state-admin.js" migrate-approved-copy \
-      --database-copy "$DRY" --confirm-migration
+    node "$HOME/projects/agent-control-plane/dist/db/state-admin.js" migrate-approved \
+      --database "$DRY" --confirm-migration
     rm -rf "$DRY_DIR"
 
-Expect a report whose `toVersion` equals the `schemaVersion` main declares on execution day, with
-`approvalRetired: true`, `daemonless: true`, and every step's `checksum` true. This drives the real
+It opens the copy exactly as the daemon's first open does and exits. This drives the real
 migration code — `applySchema` calling `migrate` in `src/db/database.ts` — not a re-implementation
 of it, because it is the same compiled file the daemon is about to load.
-
-Until `#765`/`#766` this step was an inline `node --input-type=module -e` that imported `openDb`
-from `dist`. That is a private import spelled out in a runbook: nothing versioned it, nothing
-tested it, and the operator proving a chain during an incident was running a program they wrote at
-the keyboard. `migrate-approved-copy` is the same act with an owner.
-
-It takes `--database-copy` and has no default, because the default would be the one database it
-must never touch. It refuses a symbolic link, a non-regular file, a file with more than one link,
-a copy with a non-empty `-wal` or `-shm` beside it, and anything that resolves to the deployment's
-own database. It starts no daemon, listener or surviving child, and prints no path, so its output
-can be pasted into a report as it stands.
-
-**What it means that the copy is migrated in place.** The pathname you name is opened exactly once,
-and every decision after that — identity, link count, version, which approval applies — is about
-that open file rather than about the name. `lstat` and `open` are two syscalls and a rename between
-them is invisible to both, so a command that verified a pathname and then handed the same pathname
-to SQLite would have verified one thing and opened another. A native VFS (`native/fd-vfs`) makes
-SQLite use the descriptor that was verified, so the migration happens in the approved file itself,
-through a handle nothing can redirect. Nothing is staged and nothing is copied back.
-
-One consequence is worth knowing before you read the report: a bound connection has no
-shared-memory support, so SQLite declines to enter WAL mode and runs the chain on a rollback
-journal instead. It declines silently, by returning the previous mode rather than an error, so the
-command asserts the mode it actually got and the report states it under `journalMode`. A copy that
-already has a non-empty log beside it is refused rather than opened, because its header version
-would not be the whole truth.
 
 **What a failure looks like — not just the success path.** `migrate()` in `src/db/database.ts`
 takes exactly one backup before the first step in the chain — `backupOpenDatabaseSync`, named
@@ -856,13 +828,12 @@ checkout path for `$APP_ROOT`:
 
     set -euo pipefail
     APP_ROOT=/absolute/path/to/agent-control-plane
-    # The closure is what gets sealed, and it carries its own interpreter, native extension and
-    # dependencies. A pair that named an external `node` (or an extension living outside `dist`)
-    # would promise "restore these bytes and run them under whatever this machine has later",
-    # which is the generation-mixing the pair exists to end. Since #774, `install-launchd.sh
-    # install|upgrade` clones the interpreter into `$APP_ROOT/dist/bin/node` and `pnpm build`
-    # places the native `fd-vfs` extension at `dist/native/...` — both already inside `dist`, so
-    # this step only has to fold in `node_modules`. An existing deployment must have run
+    # The closure is what gets sealed, and it carries its own interpreter and dependencies. A
+    # pair that named an external `node` would promise "restore these bytes and run them under
+    # whatever this machine has later", which is the generation-mixing the pair exists to end.
+    # Since #774, `install-launchd.sh install|upgrade` clones the interpreter into
+    # `$APP_ROOT/dist/bin/node`, already inside `dist`, so this step only has to fold in
+    # `node_modules`. An existing deployment must have run
     # `install-launchd.sh upgrade` at least once since #774 before its first seal; see the
     # "Prerequisite for the first seal" paragraph earlier in this document.
     CLOSURE="$HOME/.agent-control-plane/closure-$(date -u +%Y%m%dT%H%M%SZ)"

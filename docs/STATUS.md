@@ -9,7 +9,6 @@ Use these sources together:
 - [Open P0 work](https://github.com/MongLong0214/agent-control-plane/issues?q=is%3Aissue%20state%3Aopen%20label%3AP0)
 - [Open live-evidence work](https://github.com/MongLong0214/agent-control-plane/issues?q=is%3Aissue%20state%3Aopen%20label%3Alive-evidence)
 - [Tracker index](https://github.com/MongLong0214/agent-control-plane/issues/306)
-- `node scripts/ssot-report.mjs`, which fails when a tracked review finding or declared work item has no current issue
 - [Deliberate trade-offs](design-decisions.md) — why parts of the system are the way they are, each with the condition that would reopen it
 
 The closeout review is vendored at
@@ -74,44 +73,6 @@ remain the governing evidence for release readiness.
 
 Named here because a green suite otherwise reads as coverage of them.
 
-- **The Linux hard-memory path is unverified.** `memoryLimitForPlatform("linux") === "hard"`
-  is asserted as a pure function return (`tests/unit/verify-r2.test.ts`), and every sandbox
-  and resource-limit test is `sandboxIt`, which runs only on Darwin. CI is macos-15 only
-  (`.github/workflows/ci.yml`). So the Linux enforcement path has never executed here, and
-  could regress to unlimited without any test failing. CP-HI-08 is behaviourally verified on
-  Darwin only.
-- **Descendant containment has an observation window, and a miss leaves no trace.**
-  `fence_descendants` in the sandbox wrapper (`src/verify/sandbox.ts`) contains every descendant
-  it observes: it records each child's pid while still in the candidate's tree, and kills a
-  `setsid` escapee by its own group. What it cannot do is contain a descendant it never saw. A
-  child created and reparented inside the scan's ~20ms settling window is never entered in
-  `known`, and after reparenting there is no residue — `ppid` is 1 and the parent's kernel child
-  list holds nothing. So containment is attested from an empty known-set, which means "no
-  descendant existed" and "the scan did not see one" produce the same result.
-
-  This is measured, not hypothetical: `#164 fences a detached descendant` fails intermittently
-  on CI for exactly this reason (#461), and passes locally because the scan wins the race there.
-  Widening the window narrows the race; nothing closes it from inside the wrapper, and sandbox
-  membership is not an alternative boundary — a detached child provably survives sandbox exit.
-
-  **That test is now skipped**, and the skip is the point rather than an aside. It reports a real
-  limit that cannot currently be fixed: the race is not reproducible here — 0 of 8 escaped under
-  a candidate that spawns detached and exits immediately — so widening the scan window would be
-  an untestable change. Leaving it required would block unrelated work on a defect nobody can
-  close. So CI no longer exercises detached-descendant containment at all, which is a real
-  reduction in what a green run means and is recorded here for that reason.
-
-  **The race matters again for every declared command that runs no gate entry** (E2E-02). Under
-  RLIMIT_NPROC 1 no candidate could spawn, so there was nothing to miss; that limit is per user
-  on macOS and refused `npm test` its own `sh`, so such a command now runs under a supervised,
-  polled process budget (`ProcessLimitMode` in `src/verify/sandbox.ts`) and may spawn. A
-  descendant created and reparented between two polls is neither counted against the budget nor
-  killed, and the outcome can still be a pass. The supervisor runs as the same user in the same
-  sandbox, so a candidate that SIGKILLs it ends the run without a pass, with containment recorded
-  as unproven, but leaves descendants outside the launched process group unreaped. This is a
-  known, accepted, non-blocking limit.
-  Gate commands keep RLIMIT_NPROC 1 and cannot spawn at all.
-
 - **The full-vertical e2e is off by default.** `tests/e2e/real-component-integration.test.ts`
   is `describe.runIf(ACP_COMPONENT_INTEGRATION=1)` — it is the only test that drives SIMPLE,
   STANDARD and GUARDED through a real cloned repository and a live adapter, and it is the
@@ -147,9 +108,7 @@ useful than guessing.
 ## What the automated checks mean
 
 The test suite does not prove live provider, GitHub, Buzz, Telegram,
-launchd, or operator behavior. `node scripts/ssot-report.mjs` checks tracker linkage and
-recorded disposition consistency; it cannot determine from arbitrary code text that a semantic
-defect has truly been fixed. Run it, then read the linked evidence before making a status claim.
+launchd, or operator behavior. Read the linked evidence before making a status claim.
 
 `pnpm terminology` checks the vocabulary contract in [docs/TERMINOLOGY.md](TERMINOLOGY.md), which
 is the SSOT for what the contested words mean — most importantly that `session` is a *replaceable

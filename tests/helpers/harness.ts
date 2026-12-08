@@ -9,14 +9,13 @@ import { PROJECT_MANIFEST_SCHEMA_ID, manifestDigest, type ProjectManifest } from
 import { ExecutionMode, Role, RunKind, RunState, SessionLifecycle, roleKeyFor } from "../../src/domain/types.ts";
 import { Daemon, type AuthenticatedOperatorPeer } from "../../src/daemon/daemon.ts";
 import { startOperatorSocket } from "../../src/daemon/agentcpd.ts";
-import type { ScriptedAdapter } from "../../src/runtime/scripted-adapter.ts";
+import type { ScriptedAdapter } from "./scripted-adapter.ts";
 import { REVIEWER_PROVIDER_ENDPOINTS } from "../../src/runtime/provider.ts";
 import { BuzzAdapter, InMemoryBuzzTransport, type BuzzTransport } from "../../src/buzz/buzz-adapter.ts";
 import { TestProductionAdapter } from "./production-adapter.ts";
 import { HeadlessRuntimeDouble, inProcessLaunchChannel } from "./headless-runtime.ts";
 import type { GitHubClient, GitHubKernelOptions } from "../../src/github/github-kernel.ts";
 import type { OwnerIdentity } from "../../src/ceo/owner-authority.ts";
-import type { BaselineHarnessInput } from "../../src/export/baseline-contract.ts";
 import type { TaskContract } from "../../src/run/run-engine.ts";
 import type { RunRow } from "../../src/domain/types.ts";
 import { IngressGuard, ownerApprovalPayload } from "../../src/ingress/ingress-guard.ts";
@@ -76,6 +75,8 @@ export const makeHarness = (
      * remote records — see the P1-01 finding on the P0-14 gate canary.
      */
     clock?: ManualClock;
+    /** The integrity pragma the database open runs; `quick_check` is the daemon start's (`ControlPlaneConfig`). */
+    databaseIntegrityCheck?: ControlPlaneConfig["databaseIntegrityCheck"];
     /**
      * Opens an existing fixture root instead of minting a new one.
      *
@@ -144,6 +145,7 @@ console.log('verification ok');`,
     },
     commitlore: options.commitlore ?? settlingCommitLore(),
     ...(options.githubClient ? { githubClient: options.githubClient } : {}),
+    ...(options.databaseIntegrityCheck ? { databaseIntegrityCheck: options.databaseIntegrityCheck } : {}),
     ...(options.githubKernelOptions ? { githubKernelOptions: options.githubKernelOptions } : {}),
     ...(options.githubAppEnvFile ? { githubAppEnvFile: options.githubAppEnvFile } : {}),
     ...(options.githubAppPrivateKeyPath ? { githubAppPrivateKeyPath: options.githubAppPrivateKeyPath } : {}),
@@ -383,6 +385,8 @@ export const makeStartedOperator = async (options: {
   const daemon = new Daemon(harness.cp, { stateDir });
   const started = await daemon.start();
   if (!started.allowed) throw new Error(`${started.reasonCode}: ${started.message}`);
+  // A started operator is a settled one: the start's deferred checks (their DOCTOR_REPORT among them) have run.
+  await daemon.startupChecksSettled();
   const operatorToken = options.operatorToken ?? TEST_OPERATOR_TOKEN;
   const operatorActor = options.operatorActor ?? TEST_OWNER.actor;
   const peer: AuthenticatedOperatorPeer = {
@@ -985,8 +989,7 @@ export const finalizeNoRepositoryRun = async (
   harness: Harness,
   projectId: string,
   contract: TaskContract,
-  /** Baseline exports only count a run whose harness identity attests production evidence. */
-  options: { baselineHarness?: BaselineHarnessInput; manifest?: ProjectManifest } = {},
+  options: { manifest?: ProjectManifest } = {},
 ): Promise<{ runId: string; candidateSnapshotDigest: string }> => {
   bindCeo(harness);
   harness.cp.credentials.install({ token: "test-token", creatorIdentity: "acp-trusted-app" });
@@ -998,7 +1001,6 @@ export const finalizeNoRepositoryRun = async (
     // omit their required owner item.
     executionMode: ExecutionMode.STANDARD,
     contract,
-    ...(options.baselineHarness ? { baselineHarness: options.baselineHarness } : {}),
   });
   if (!created.allowed) throw new Error(created.message);
   const dispatched = await harness.cp.runs.dispatch(created.value.runId);
@@ -1032,6 +1034,8 @@ export const finalizeNoRepositoryRun = async (
   const daemon = new Daemon(harness.cp, { stateDir: tempDir("acp-empty-finalization-") });
   const started = await daemon.start();
   if (!started.allowed) throw new Error(`${started.reasonCode}: ${started.message}`);
+  // The start finalizes approved runs once its deferred checks have released the work.
+  await daemon.startupChecksSettled();
   await daemon.stop();
   if (harness.cp.runs.require(created.value.runId).state !== "COMPLETED") {
     throw new Error("empty finalization did not complete through the daemon");

@@ -18,10 +18,11 @@ import { ConversationTurnCoordinator, NEVER_FOUND_RECEIPT_PORT } from "../conver
 import { AuditLog } from "../db/audit.ts";
 import { allow, deny, fail } from "../core/errors.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
+import { WorkReadiness } from "../core/work-readiness.ts";
 import { ArtifactStore, type EvidenceWriterSet } from "../db/artifacts.ts";
 import { Db } from "../db/database.ts";
 import type { SingleInstanceLock } from "../daemon/single-instance.ts";
-import { databaseSidecarPaths, ensurePrivateDirectory } from "../db/state-preflight.ts";
+import { ensurePrivateDirectory } from "../db/state-preflight.ts";
 import { ArtifactKind, Role, SessionLifecycle, roleKeyFor } from "../domain/types.ts";
 import {
   ManagedWriteGuard,
@@ -37,7 +38,6 @@ import { ManifestActivationGrants } from "../registry/manifest-activation-grants
 import { RepositoryRegistry } from "../registry/repository-registry.ts";
 import { WorkerCheckouts } from "../registry/worker-checkout.ts";
 import { ConversationalActorRegistry } from "../registry/conversational-actor-registry.ts";
-import { DogfoodFindingStore } from "../quality/upstream-dogfood.ts";
 import {
   BlindReviewGate, PROJECT_REVIEWER_FILE, resolveProjectReviewerPreferences, type ProjectReviewerFile, type ReviewerPreference,
 } from "../review/blind-review.ts";
@@ -100,6 +100,8 @@ export interface ControlPlaneConfig {
    * lease rather than contending with it. Absent, `Db` takes the lock itself for a migration, as before.
    */
   databaseMigrationLock?: SingleInstanceLock;
+  /** The integrity pragma the database open runs (`DbOpenOptions.integrityCheck`); the daemon's start takes `quick_check`. */
+  databaseIntegrityCheck?: "integrity_check" | "quick_check";
   /**
    * Identities that may act as the owner (§21). Empty means this deployment has no owner
    * identity, so no human gate can be satisfied — an explicit absence, never an implicit
@@ -275,21 +277,13 @@ export const readOwnerIdentities = (file: string): OwnerIdentity[] => {
 };
 
 /**
- * Paths below the production state root that verification must not read.
- *
- * The state root is derived from the database location, so backups, manifests, capacity
- * readings, secrets, locks and runtime files are covered without a hand-maintained filename
- * list. The database family is also named explicitly: SQLite's WAL, shared-memory and
- * rollback-journal files are siblings of the database rather than children of it.
+ * What a verification command may not write below: the daemon's state root (its database, sockets,
+ * secrets, backups and rollback pairs) and Hermes's home. A run's worktree and scratch inside the
+ * state root stay writable (`verificationProfile`, verify/run-command.ts).
  */
-export const controlPlaneStateDenyReadPaths = (
-  databasePath: string,
-  additionalRoots: readonly string[] = [],
-): string[] => [
-  dirname(databasePath),
-  databasePath,
-  ...databaseSidecarPaths(databasePath),
-  ...additionalRoots,
+export const verificationProtectedRoots = (config: Pick<ControlPlaneConfig, "databasePath">): string[] => [
+  dirname(config.databasePath),
+  join(homedir(), ".hermes"),
 ];
 
 /**
@@ -343,6 +337,8 @@ export class ControlPlane {
   readonly providers: ProviderRegistry;
   readonly worktrees: WorktreeManager;
   readonly guard: ManagedWriteGuard;
+  /** Whether a repository may take work: a serving daemon sets it from its checks; the guard and dispatch ask it. */
+  readonly workReadiness = new WorkReadiness(() => this.db.integrityVerified);
   readonly tasks: TaskGraph;
   /** #512 — runs one worker turn for a task the CTO chose, and owns its receipts and evidence. */
   readonly workerTurns: WorkerTurnRunner;
@@ -387,8 +383,6 @@ export class ControlPlane {
   readonly bootstrap: BootstrapActivation;
   /** Issue #246 — performs a bootstrap plan's GitHub writes, then hands the result to `bootstrap`. */
   readonly bootstrapProducer: RepoFactoryBootstrapRunner;
-  /** #1271 — upstream dogfood findings, on the audit log. Nothing publishes them while publishing is off. */
-  readonly dogfoodFindings: DogfoodFindingStore;
   /** Issue #246 PR-C slice C3 — the durable record of each bootstrap run's application. */
   readonly bootstrapApplications: BootstrapApplications;
 
@@ -512,6 +506,7 @@ export class ControlPlane {
     this.db = new Db(config.databasePath, {
       ...(config.databaseTemporaryStorage === undefined ? {} : { temporaryStorage: config.databaseTemporaryStorage }),
       ...(config.databaseMigrationLock === undefined ? {} : { migrationLock: config.databaseMigrationLock }),
+      ...(config.databaseIntegrityCheck === undefined ? {} : { integrityCheck: config.databaseIntegrityCheck }),
     });
     // Everything after the database handle exists, wrapped because the coordinator below claims
     // the materialization capability and this constructor can still throw afterwards — rejecting
@@ -558,7 +553,6 @@ export class ControlPlane {
       // Claimed immediately: issuance succeeds once per database, so claiming here is what
       // makes every later claim — by any component that reaches this store — fail.
       this.#evidenceWriters = this.artifacts.issueEvidenceWriters();
-      this.dogfoodFindings = new DogfoodFindingStore({ db: this.db, audit: this.audit, artifacts: this.artifacts, clock: this.clock });
       this.telemetry = new Telemetry(this.db, this.clock);
       this.outbox = new Outbox(this.db, this.clock, this.audit);
 
@@ -570,7 +564,7 @@ export class ControlPlane {
         config.workspaceProbe ?? realWorkspaceProbe,
         this.audit,
         this.clock,
-        { directWriteRoots: config.directWriteRoots },
+        { directWriteRoots: config.directWriteRoots, workReadiness: this.workReadiness },
       );
       // Claim before any request-facing service is assembled. A second component cannot mint
       // itself a daemon identity after it has obtained the composition root.
@@ -785,22 +779,7 @@ export class ControlPlane {
       this.verification.attachCi(this.github.ciEvidenceSource());
       this.verification.attachManifests((digest) => this.projects.manifest(digest));
       this.verification.attachRuns((runId) => this.runs.get(runId));
-      // Production lays the disposable worktrees below the state root. The sandbox denies
-      // that encompassing root and then explicitly re-allows only the current worktree, so
-      // the root's other children remain unreadable. The database family is derived from the
-      // same path for SQLite's WAL, shared-memory and rollback-journal siblings.
-      this.verification.setDenyReadPaths(controlPlaneStateDenyReadPaths(config.databasePath, [
-        // The production defaults are already below dirname(databasePath). Keep explicit
-        // non-default roots denied as well, so customizing a deployment cannot weaken the
-        // previous secret/capacity boundary or leave a sibling managed worktree readable.
-        config.worktreeRoot,
-        config.capacityDir,
-        config.secretsDir,
-        runtimeRoot,
-        // The App private key and its env file: added after this lane was branched.
-        ...this.credentials.sensitivePaths(),
-      ]));
-
+      this.verification.setProtectedRoots(verificationProtectedRoots(config));
       this.repair = new RepairService(
         this.db, this.clock, this.audit, this.artifacts, this.claims, this.worktrees,
         this.repositories, this.guard, this.#repairWorktreeAuthority,
@@ -926,6 +905,7 @@ export class ControlPlane {
         bootstrap: this.bootstrap,
         githubPort: repoFactoryGitHub,
         workRoot: config.repoFactory?.workRoot ?? null,
+        protectedRoots: verificationProtectedRoots(config),
         clock: this.clock,
         // #246 C3 — the application record and the pre-write checks' sources.
         db: this.db,
@@ -937,8 +917,6 @@ export class ControlPlane {
         adoptions: this.bootstrapAdoptions,
         // #246 B3 — runs only for a manifest whose CommitLore mode is required.
         commitlore: config.repoFactory?.commitlore ?? createCommitLoreCliPort(),
-        // #1271 — a CommitLore observation that did not pass is recorded as an upstream dogfood finding.
-        dogfood: this.dogfoodFindings,
       });
       // FIX-FINALIZER-DIGEST — the GitHub kernel compares its payload with the production gate's one
       // human-gate resolution: the status and the binding the daemon finalizer names, resolved again at
@@ -1019,7 +997,10 @@ export class ControlPlane {
         continuity: { evaluate: (reason) => this.continuity.evaluate(reason) },
       });
       // A run continuity paused at CEO review goes back to it only with its human gate satisfied.
-      this.runs.attach({ ceoReview: { humanGateStatus: (runId) => this.ceo.humanGateStatus(runId) } });
+      this.runs.attach({
+        ceoReview: { humanGateStatus: (runId) => this.ceo.humanGateStatus(runId) },
+        workReadiness: this.workReadiness,
+      });
       this.cto.attach({ readiness: { checkSession: (id) => this.doctor.sessionReadiness(id) } });
       this.continuity.attach({ readiness: { checkSession: (id) => this.doctor.sessionReadiness(id) } });
       this.workers = new WorkerStaffing(this.db, this.clock, this.audit, {

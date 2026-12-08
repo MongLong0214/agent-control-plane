@@ -264,6 +264,17 @@ const REVISION_LIMIT_REFUSED = "REVISION_LIMIT_REFUSED";
 /** #1454 — the answer of the submission whose judged return was the run's REVISION_BUDGET-th: no revision was sent and the run is FAILED. */
 export const REVISION_BUDGET_EXHAUSTED_ANSWER =
   "the run failed: this judged return was its judgedRevisionBudget-th, so no revision was sent and the run is FAILED with REVISION_BUDGET_EXHAUSTED.";
+/**
+ * A review that named no defect and could not judge for missing evidence (`REVIEW_EVIDENCE_INSUFFICIENT`) is not a judged
+ * return and spends nothing of the revision budget. Its row is this kind, never REVISION_RETURNED_TO_CTO. The CTO is sent
+ * every missing item at once and has one supplement round: a second such review with no judged return or PASS since the
+ * first stops the run BLOCKED with a CEO escalation instead, so the run does not execute.
+ */
+const REVIEW_EVIDENCE_GAP = "REVIEW_EVIDENCE_GAP";
+export const EVIDENCE_GAP_NEXT_STEP =
+  "This is not a product revision and spends nothing of the revision budget: the blind review named no defect and could not judge without the items in missingEvidence. Supply every one of them (stage review evidence, or change the PLAN or code so the review packet carries it), then call result_submit again with a new idempotencyKey. This is the run's one supplement round: if the next review still cannot judge, the run stops and is escalated to the CEO.";
+export const EVIDENCE_GAP_ESCALATED_ANSWER =
+  "the run stopped: the blind review still could not judge after the run's one supplement round, so nothing executes. The run is BLOCKED and escalated to the CEO (escalationId); no revision budget was spent.";
 /** #1454 — what spent the budget: the judged returns and their candidates, oldest first. */
 interface RevisionBudgetSpent { judgedRevisions: number; candidateSnapshotDigests: string[] }
 /** #1454 — the distinct candidates of a run's returns, first returned first. A row with no candidate digest is not counted. */
@@ -1530,10 +1541,13 @@ export class CandidatePipeline {
     // §18.7 — only a reviewer *verdict* enters the CTO revision loop. A lost isolation
     // or a provider that never answered is an assurance failure the candidate cannot
     // repair, so the gate is neither lowered nor handed to the CTO to "fix".
+    // An evidence gap is a stored review as a verdict is, but it is no revision: it never enters the judged count.
+    const evidenceGap = reviewed.reasonCode === ReasonCode.REVIEW_EVIDENCE_INSUFFICIENT;
     const isVerdict =
       reviewed.reasonCode === ReasonCode.REVIEW_REVISE ||
       reviewed.reasonCode === ReasonCode.REVIEW_BLOCK ||
-      reviewed.reasonCode === ReasonCode.REVIEW_OMITTED_ITEMS_PRESENT;
+      reviewed.reasonCode === ReasonCode.REVIEW_OMITTED_ITEMS_PRESENT ||
+      evidenceGap;
     // A submission whose attempt no longer holds the run applies no outcome: not the gate's refusal for a
     // lost lease, not a verdict, and nothing after the await below unless a transaction that holds it
     // writes it. Its assurance failure is still that attempt's own history (#1189 R1-01), below.
@@ -1590,6 +1604,8 @@ export class CandidatePipeline {
         detail: { message: reviewed.message, evidence: reviewed.evidence },
       });
     }
+
+    if (evidenceGap) return this.returnEvidenceGap(input, attemptId, snapshotDigest, reviewed);
 
     const returned = this.returnHolding(input, attemptId, reviewed.reasonCode, {
       stage: "blind-review",
@@ -2065,6 +2081,82 @@ export class CandidatePipeline {
       whyItMatters: "verification and review kept returning this run, a re-plan included, and nothing moves it now",
     });
     return allow(ReasonCode.OK, failure);
+  }
+
+  /**
+   * An evidence gap (`REVIEW_EVIDENCE_GAP`), under the attempt's hold. The first since the run's last judged return or
+   * PASS goes to the owning CTO as a REVISION_REQUEST with the review and every missing item, and the run stays ACTIVE.
+   * The next one, the supplement round spent, opens a blocking CEO escalation instead: the run is BLOCKED and does not
+   * execute. Neither is a judged return.
+   */
+  private returnEvidenceGap(
+    input: SubmitResultInput, attemptId: string, snapshotDigest: string, reviewed: Decision<ReviewPacket>,
+  ): Decision<PipelineOutcome> {
+    const runId = input.runId;
+    const missingEvidence = Array.isArray(reviewed.evidence["missingEvidence"]) ? (reviewed.evidence["missingEvidence"] as string[]) : [];
+    const packet = this.review.latestPacket(runId, snapshotDigest);
+    const applied = this.applyHolding(input, attemptId, (): Decision<{ escalated: boolean; escalationId: number | null }> => {
+      const review = this.storedReview(runId, snapshotDigest);
+      let escalationId: number | null = null;
+      const escalate = this.supplementRoundSpent(runId);
+      if (escalate) {
+        const opened = this.ceo.openEscalation({
+          runId,
+          question: `The blind review of run ${runId} still cannot judge its candidate after the run's one supplement round. Missing evidence: ${missingEvidence.join("; ")}`,
+          options: ["supply the missing evidence, then resume the run for one more submission", "cancel the run"],
+          ctoRecommendation: "supply the missing evidence, then resume the run",
+          whyItMatters: "the run is BLOCKED and does not execute until you decide; no revision budget was spent",
+          blocksCriticalPath: true,
+          openedBySessionId: input.ownerSessionId,
+          openedAt: this.clock.nowIso(),
+        });
+        if (!opened.allowed) return opened as Decision<never>;
+        escalationId = opened.value.escalationId;
+      } else {
+        const run = this.runs.require(runId);
+        const roleKey = this.runs.ownerRoleKeyFor(run);
+        const binding = roleKey ? this.bindings.active(roleKey) : null;
+        if (binding) {
+          const enqueued = this.outbox.enqueue({
+            idempotencyKey: `revision:${runId}:${snapshotDigest}:${ReasonCode.REVIEW_EVIDENCE_INSUFFICIENT}:${attemptId}`,
+            roleKey: binding.roleKey,
+            bindingGeneration: binding.bindingGeneration,
+            targetSessionId: binding.sessionId,
+            runId,
+            kind: MessageKind.REVISION_REQUEST,
+            payload: { runId, reasonCode: ReasonCode.REVIEW_EVIDENCE_INSUFFICIENT, stage: "blind-review", candidateSnapshotDigest: snapshotDigest,
+              attemptId, missingEvidence, nextStep: "SUPPLEMENT", recovery: EVIDENCE_GAP_NEXT_STEP, ...(packet ? { packet } : {}) },
+          });
+          if (!enqueued.allowed) return enqueued as Decision<never>;
+        }
+      }
+      const row = this.audit.record({
+        kind: REVIEW_EVIDENCE_GAP,
+        runId,
+        reasonCode: ReasonCode.REVIEW_EVIDENCE_INSUFFICIENT,
+        evidence: { stage: "blind-review", candidateSnapshotDigest: snapshotDigest, attemptId, reviewArtifactDigest: review?.digest ?? null,
+          missingItems: missingEvidence.length, escalated: escalate, escalationId },
+      });
+      if (!row.allowed) return row as Decision<never>;
+      return allow(ReasonCode.OK, { escalated: escalate, escalationId });
+    }, ({ escalated }) => escalated
+      ? appliedRefusal(ReasonCode.REVIEW_EVIDENCE_INSUFFICIENT, snapshotDigest)
+      : appliedStage("REVISION_REQUIRED", snapshotDigest, ReasonCode.REVIEW_EVIDENCE_INSUFFICIENT));
+    if (applied === null) return this.attemptLost(runId, attemptId, snapshotDigest, reviewed);
+    if (!applied.allowed) return applied as Decision<never>;
+    if (!applied.value.escalated) {
+      return allow(ReasonCode.OK, { stage: "REVISION_REQUIRED", reasonCode: ReasonCode.REVIEW_EVIDENCE_INSUFFICIENT, snapshotDigest, ...(packet ? { review: packet } : {}) });
+    }
+    return deny(ReasonCode.REVIEW_EVIDENCE_INSUFFICIENT, EVIDENCE_GAP_ESCALATED_ANSWER, {
+      runId, candidateSnapshotDigest: snapshotDigest, escalationId: applied.value.escalationId, missingEvidence,
+    });
+  }
+
+  /** Whether the run's one supplement round is spent: its latest judged return, PASS or evidence gap is an evidence gap. */
+  private supplementRoundSpent(runId: string): boolean {
+    const last = this.audit.forRun(runId).filter((row) => row.kind === REVIEW_EVIDENCE_GAP || row.kind === "REVISION_RETURNED_TO_CTO"
+      || (row.kind === "BLIND_REVIEW_COMPLETED" && row.reasonCode === ReasonCode.REVIEW_PASS)).at(-1);
+    return last?.kind === REVIEW_EVIDENCE_GAP;
   }
 
   /**

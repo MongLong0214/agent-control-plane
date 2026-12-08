@@ -4,7 +4,6 @@ import { redactCredentialShapes, withholdCutFragment } from "../core/credential-
 import { digestOf, sha256 } from "../core/digest.ts";
 import { type ProjectManifest, commandsForMode } from "../contracts/manifest.ts";
 import type { Db } from "../db/database.ts";
-import { RunKind } from "../domain/types.ts";
 import { git, readBlob } from "../git/git.ts";
 import { storedManifest } from "../registry/contract-change-plan.ts";
 import type { TaskImport } from "../run/task-import.ts";
@@ -35,23 +34,6 @@ export const readTrackedTree = async (
   return { repository, candidateHead, entryLimit: TREE_ENTRY_LIMIT,
     truncated: paths.length > TREE_ENTRY_LIMIT, paths: paths.slice(0, TREE_ENTRY_LIMIT) };
 };
-
-interface TaskEvidence {
-  taskId: string; category: string; state: string; workerBindingCount: number; activeWorkerBindingCount: number;
-  /** The tasks this one waits for, by task id; absent when it waits for none. */
-  dependsOn?: string[];
-  /** The PLAN's work unit that holds this task; absent when the run declares none or none names this task. */
-  workUnit?: string;
-}
-
-/**
- * #1166 r2 — a run can hold hundreds of superseded tasks, so the per-task list has its own
- * serialized budget. The summary is computed over every task and is never cut.
- *
- * #1410 — the budget applies only to CANCELLED (superseded) tasks. Every other task is delegation
- * evidence and always has its row, whatever the budget: a cut there made a 42-task run unreviewable.
- */
-export const TASK_CHAR_BUDGET = 16_000;
 
 /** The kind `WorkScopeTracking` records when a PLAN's work units are approved (`src/run/work-scope-tracking.ts`). */
 const WORK_SCOPE_APPROVED_KIND = "WORK_SCOPE_APPROVED";
@@ -138,98 +120,6 @@ export const workUnitsOf = (db: Db, runId: string, tasks: ReadonlyArray<{ task_i
   return { declared: new Set([...declared.keys(), ...approved.keys()]).size, byTask, unresolvedRefs: [...unresolved].sort() };
 };
 
-const taskEvidence = (db: Db, runId: string, budget: number) => {
-  // task_id is globally unique; legacy task-scoped bindings may have NULL run_id.
-  // Live tasks come first and are always listed. Among the rest, those that ever had a WORKER binding
-  // come first, so a cut drops unexecuted superseded work first.
-  const rows = db.all<TaskEvidence & { title: string }>(
-    `SELECT t.task_id AS taskId, t.title, t.category, t.state,
-            (SELECT COUNT(*) FROM assignments a
-              WHERE a.task_id = t.task_id AND a.role = 'WORKER') AS workerBindingCount,
-            (SELECT COUNT(*) FROM assignments a
-              WHERE a.task_id = t.task_id AND a.role = 'WORKER' AND a.status = 'ACTIVE') AS activeWorkerBindingCount
-       FROM tasks t WHERE t.run_id = ? ORDER BY t.state = 'CANCELLED', workerBindingCount > 0 DESC, t.task_id`, [runId]);
-  const dependencies = new Map<string, string[]>();
-  for (const edge of db.all<{ task_id: string; depends_on: string }>(
-    `SELECT d.task_id, d.depends_on FROM task_dependencies d JOIN tasks t ON t.task_id = d.task_id
-      WHERE t.run_id = ? ORDER BY d.task_id, d.depends_on`, [runId])) {
-    dependencies.set(edge.task_id, [...(dependencies.get(edge.task_id) ?? []), edge.depends_on]);
-  }
-  const units = workUnitsOf(db, runId, rows.map((row) => ({ task_id: row.taskId })));
-  const all: TaskEvidence[] = rows.map(({ title: _title, ...task }) => {
-    const dependsOn = dependencies.get(task.taskId);
-    const workUnit = units.byTask.get(task.taskId);
-    return { ...task, ...(dependsOn === undefined ? {} : { dependsOn }), ...(workUnit === undefined ? {} : { workUnit }) };
-  });
-  const tasks: TaskEvidence[] = [];
-  let used = 0;
-  for (const task of all) {
-    // Rendered two levels deep in the pretty-printed packet: brace indentation and separator included.
-    const cost = JSON.stringify(task, null, 6).length + 12;
-    if (task.state === "CANCELLED" && used + cost > budget) break;
-    used += cost;
-    tasks.push(task);
-  }
-  const byState: Record<string, number> = {};
-  for (const task of all) byState[task.state] = (byState[task.state] ?? 0) + 1;
-  const unlisted = all.length - tasks.length;
-  const taskSummary = {
-    total: all.length, byState,
-    workerBindingCount: all.reduce((sum, task) => sum + task.workerBindingCount, 0),
-    activeWorkerBindingCount: all.reduce((sum, task) => sum + task.activeWorkerBindingCount, 0),
-    listed: tasks.length, truncated: unlisted > 0,
-    // Only superseded work is ever unlisted.
-    ...(unlisted > 0 ? { unlisted: { CANCELLED: unlisted } } : {}),
-    ...(units.declared > 0 ? { workUnits: { declared: units.declared, tasksInAUnit: units.byTask.size,
-      ...(units.unresolvedRefs.length > 0 ? { unresolvedRefs: units.unresolvedRefs } : {}) } } : {}),
-  };
-  return { taskSummary, tasks };
-};
-
-/** A projection of canonical records only: no producer text, provider, actor or session identity. */
-export const controlPlaneEvidence = (db: Db, runId: string, taskBudget = TASK_CHAR_BUDGET) => ({
-  dispatched: db.get(`SELECT 1 FROM audit_events WHERE run_id = ? AND kind = 'DISPATCHED' LIMIT 1`, [runId]) !== undefined,
-  ...taskEvidence(db, runId, taskBudget),
-  // Match the run's whole owner pin, not whichever CTO happens to be active now. This is the
-  // dispatch/renewal delegation, including a historical binding if the owner has since changed.
-  owningPrimaryCtoDelegation: db.get(
-    `SELECT 1 FROM runs r JOIN assignments a
-       ON a.role_key = r.owner_role_key AND a.binding_generation = r.owner_binding_generation
-      AND a.session_id = r.owner_session_id AND a.session_incarnation = r.owner_session_incarnation
-      AND a.project_id = r.project_id
-     WHERE r.run_id = ? AND a.role = 'PRIMARY_CTO'`, [runId]) !== undefined,
-});
-
-/** Only run kinds whose COMPLETED authority is the daemon finalizer get these obligations. */
-export const laterGateSection = (runKind: string | null, repositoryCount: number): string[] => {
-  if (runKind !== RunKind.STANDARD_WORK && runKind !== RunKind.CONTRACT_CHANGE) {
-    // src/run/run-engine.ts:1072-1096 routes PROJECT_BOOTSTRAP completion to bootstrap activation,
-    // not daemon finalization. Its separate PLAN lifecycle must not inherit these guarantees.
-    return ["## Completion path", "This run kind has no daemon finalization completion gate; repository publish/PR/CI/merge and post-merge verification are not verified-later obligations here.", ""];
-  }
-  return [
-    "## Obligations verified by later gates, not by this review",
-    "These obligations remain pending at this pre-merge review. They are not evidence of completed acceptance criteria.",
-    // src/ceo/production-gate.ts:1060-1103 requires a durable CONFIRM of the current candidate;
-    // src/daemon/finalizer.ts:443-445 refuses finalization before any write without that decision.
-    "- A candidate-bound CEO CONFIRM is required before finalization.",
-    ...(repositoryCount === 0 ? [] : [
-      // src/daemon/finalizer.ts:247-267 refuses branch publication, PR or gate failure; :366-370
-      // refuses merge failure. src/github/github-kernel.ts:2459-2470 requires evaluateMerge;
-      // :1941-1953 requires the trusted candidate gate backed by current verification.
-      // CI at the merged SHA is mandatory at :3025-3033, :3180-3205 (no declared checks refuses).
-      "- For every participating repository, the finalizer must publish the candidate branch, prepare its PR and merge, then verify CI; a failed step prevents completion.",
-      // src/github/github-kernel.ts:3036-3049 binds the exact merge SHA to this run's receipt;
-      // :3090-3139 reads required checks at that SHA and refuses failed/missing/untrusted checks.
-      // src/daemon/finalizer.ts:384-401 calls this before complete and returns on a refusal.
-      // src/run/run-engine.ts:1062-1090 refuses COMPLETED without daemon authority and the
-      // POST_MERGE_VERIFYING state. Thus none of these obligations is a present PASS assertion.
-      "- Post-merge readback must verify the pinned manifest's required trusted checks at the exact merge commit SHA recorded for this run and repository before completion.",
-    ]),
-    "",
-  ];
-};
-
 /**
  * #1166 r1/r3 — the whole serialized listing is bounded, repository envelopes included: long paths
  * or many participating repositories could otherwise fill the review's metadata budget and refuse
@@ -275,7 +165,7 @@ const budgetTrees = (trees: readonly TrackedTreeEvidence[], budget: number) => {
 
 /** Stored size of one config file before the packet budget cuts it further. */
 export const CONFIG_FILE_CHAR_LIMIT = 8_000;
-/** The packet's share for the execution evidence, before the tree and task listings. */
+/** The packet's share for the execution evidence, before the tree listing. */
 export const EXECUTION_EVIDENCE_CHAR_BUDGET = 24_000;
 /** A receipt's diffDigest is recomputed from at most this many changed paths. */
 const RECEIPT_RECOMPUTE_PATH_LIMIT = 500;
@@ -415,8 +305,6 @@ export interface ExecutionEvidence {
    * receipt is dropped for count, and one whose ancestry was not checked is listed with `checks.ancestryChecked` false.
    */
   receiptsNotListed: { outsideCandidateHistory: number; notACandidateRepository: number; noCommitReceipt: number; overListLimit: number; unchecked: number };
-  /** The repositories whose frozen snapshot entry holds an `integration` record, with its number of task rows. */
-  integration?: Array<{ repository: string; tasks: number }>;
 }
 
 export interface ExecutionEvidenceInput {
@@ -877,8 +765,6 @@ export const readExecutionEvidence = async (db: Db, input: ExecutionEvidenceInpu
     commands,
     results: input.verification.results.map((result) => outputEvidence(input, result)),
     ...(await receiptEvidence(db, input)),
-    integration: input.snapshot.repositories.flatMap((repo) =>
-      repo.integration === undefined ? [] : [{ repository: repo.identity, tasks: repo.integration.tasks.length }]),
   };
 };
 
@@ -1074,50 +960,31 @@ const executionShare = (room: number): number => Math.min(EXECUTION_EVIDENCE_CHA
  * The whole-capture streams the execution section of `candidateEvidenceSection(..., budget)` does not
  * show whole: what the review delivers in labelled parts (`outputStreamParts`).
  */
-export const outputStreamsInParts = (execution: ExecutionEvidence, budget = EXECUTION_EVIDENCE_CHAR_BUDGET + TREE_CHAR_BUDGET + TASK_CHAR_BUDGET): OutputStreamDelivery[] =>
+export const outputStreamsInParts = (execution: ExecutionEvidence, budget = EXECUTION_EVIDENCE_CHAR_BUDGET + TREE_CHAR_BUDGET): OutputStreamDelivery[] =>
   executionEvidenceSection(execution, executionShare(budget)).inParts;
 
-/** Said only when a repository's frozen snapshot entry holds an integration record; the rows stay in the manifest. */
-const integrationSection = (integration: ReadonlyArray<{ repository: string; tasks: number }>): string[] => [
-  "## Task-to-commit mapping stored in the frozen candidate snapshot",
-  "Control-plane facts from the frozen candidate snapshot only, bound to this candidate by its snapshot digest: the commit recorded for each task, and the head the candidate checkout was built at, " +
-    "are the candidate snapshot manifest's `repositories[].integration` (`checkoutHead`, and `tasks` as `{ taskId, commit }`). " +
-    "This is the stored mapping; ACP did not independently verify it for this review. A repository with no integration record there has no stored mapping, and nothing here says how its commits map to tasks.",
-  `Repositories with an integration record: ${integration.map(({ repository, tasks }) => `${repository} (${tasks} task rows)`).join(", ")}.`,
-  "",
-];
-
 /**
- * `budget` is the room the caller has for the execution evidence and the two listings, measured
+ * `budget` is the room the caller has for the execution evidence and the tree listing, measured
  * against the reviewer's real context budget. The execution evidence takes up to two fifths of it
- * (at most EXECUTION_EVIDENCE_CHAR_BUDGET); what it does not use is split between the listings,
- * which never exceed their own limits. A snapshot with no integration record gets no mapping section.
+ * (at most EXECUTION_EVIDENCE_CHAR_BUDGET); what it does not use goes to the listing, which never
+ * exceeds its own limit.
  */
 export const candidateEvidenceSection = (
-  db: Db,
-  runId: string,
   trees: readonly TrackedTreeEvidence[],
   execution: ExecutionEvidence,
-  budget = EXECUTION_EVIDENCE_CHAR_BUDGET + TREE_CHAR_BUDGET + TASK_CHAR_BUDGET,
+  budget = EXECUTION_EVIDENCE_CHAR_BUDGET + TREE_CHAR_BUDGET,
 ): string[] => {
   const room = Math.max(0, budget);
   const executed = executionEvidenceSection(execution, executionShare(room));
   const rest = room - Math.max(0, executed.used);
-  const treeBudget = Math.min(TREE_CHAR_BUDGET, Math.floor((rest * 3) / 5));
-  const { listed, omitted } = budgetTrees(trees, treeBudget);
-  const integration = execution.integration ?? [];
+  const { listed, omitted } = budgetTrees(trees, Math.min(TREE_CHAR_BUDGET, rest));
   return [
     "## Frozen candidate tracked trees",
     "Tracked paths at each candidate SHA, including unchanged paths. A truncated listing is incomplete; it cannot establish absence of unlisted paths.",
     "```json", JSON.stringify(listed, null, 2), "```",
     ...(omitted === 0 ? [] : [`${omitted} of ${trees.length} participating repositories are omitted from this listing for size; it establishes nothing about their tracked trees.`]),
     "",
-    "## Control-plane evidence",
-    "Read from canonical audit, task and assignment records. Worker counts include all recorded bindings, with active bindings counted separately. taskSummary counts every task in the run. Every task that is not CANCELLED is listed with its dependsOn and, when the PLAN declares work units, its workUnit; when taskSummary says truncated, the unlisted tasks are all CANCELLED (superseded), counted by state in byState, and the list cannot establish absence of them. A task's workUnit comes only from the run's approval or from a task id the PLAN names, never from a guess. workUnits.unresolvedRefs, when present, lists as `unit:entry` every approval entry, and every PLAN entry of a unit the approval does not hold whole, that is not a task id; a non-empty list says a mapping was not read, not that a task is missing.",
-    "```json", JSON.stringify(controlPlaneEvidence(db, runId, Math.min(TASK_CHAR_BUDGET, rest - treeBudget)), null, 2), "```", "",
-    ...(integration.length === 0 ? [] : integrationSection(integration)),
     ...executed.lines,
-    ...laterGateSection(db.get<{ kind: string }>(`SELECT kind FROM runs WHERE run_id = ?`, [runId])?.kind ?? null, trees.length),
   ];
 };
 

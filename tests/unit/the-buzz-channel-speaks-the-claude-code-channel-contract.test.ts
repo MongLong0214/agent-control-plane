@@ -209,11 +209,11 @@ describe("what the channel shares with the daemon", () => {
     expect(() => channelReceiptPath(state, "../escape")).toThrow();
   });
 
-  it("round-trips its cursor, its failed events and the events it can still answer, and treats an unreadable state file as no state", () => {
+  it("round-trips its cursor, its failed events, the events it can still answer and the held events it discarded, and treats an unreadable state file as no state", () => {
     const state = tmp();
     const store = fileChannelStateStore(state, "demo");
     expect(store.load()).toBeNull();
-    const saved = { cursor: 7, failed: [["f", 3]] as [string, number][], events: [["a", 5, "b", "room", "a", true], ["c", 6, "d", "room", "a", false]] as [string, number, string, string, string, boolean][] };
+    const saved = { cursor: 7, failed: [["f", 3]] as [string, number][], events: [["a", 5, "b", "room", "a", true], ["c", 6, "d", "room", "a", false]] as [string, number, string, string, string, boolean][], discarded: [["x", 8]] as [string, number][] };
     store.save(saved);
     expect(store.load()).toEqual(saved);
     writeFileSync(join(state, "buzz-channel", "demo.state.json"), "{not json");

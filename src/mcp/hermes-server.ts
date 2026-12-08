@@ -79,6 +79,15 @@ const contractSchema = z.object({
 });
 
 const mutation = { idempotencyKey: z.string().min(1) };
+/**
+ * What the adopted CEO relay may send again after a daemon restart cut a call's answer off (`resendable` in
+ * src/cli/attach-relay.ts). `READ_ONLY` marks a tool that writes nothing at all: not `doctor_run`, which records a
+ * DOCTOR_REPORT and refreshes measurements. `KEYED` marks a tool whose handler runs under `write`, so under
+ * `idempotentMcpMutation`, which reserves the call's key before it runs and answers a repeat from that record. A tool
+ * that only takes an `idempotencyKey` argument is neither: the SDK strips an argument the schema does not name.
+ */
+const READ_ONLY = { readOnlyHint: true } as const;
+const KEYED = { idempotentHint: true } as const;
 
 /**
  * Inputs from the composition root are reduced to function-only capabilities before a server
@@ -694,7 +703,7 @@ const createHermesServerFromPort = (
   server.registerTool(
     "ceo_notification_ack",
     { description: "Acknowledge receipt and processing of a posted CEO_NOTIFICATION addressed to the current canonical CEO. This is never owner approval, escalation resolution or execution approval.",
-      inputSchema: { ...mutation, messageId: z.string().min(1) } },
+      inputSchema: { ...mutation, messageId: z.string().min(1) }, annotations: KEYED },
     async (args, extra) => write("ceo_notification_ack", args, extra, fingerprint => {
       const peer = authenticateMcpPeer(authenticate);
       return peer.allowed ? respond(port.acknowledgeCeoNotification(peer.value, admittedTurnOf(extra), args, fingerprint)) : respond(peer);
@@ -711,6 +720,7 @@ const createHermesServerFromPort = (
       description: "Tell the current owner of an ACTIVE bootstrap run to resubmit the current attached PLAN by digest for a new blind review. Requires current CEO Hermes owner or delegated peer provenance, contract, attachment digest and exact owner session/incarnation/generation. This is not CONFIRM, genesis or workflow approval, or a review PASS. Same key replays one instruction; different keys enqueue separate instructions even while pending.",
       inputSchema: { ...mutation, runId: z.string(), contractDigest: z.string(), bootstrapPlanDigest: z.string(),
         ownerSessionId: z.string(), ownerSessionIncarnation: z.string(), ownerBindingGeneration: z.number().int() },
+      annotations: KEYED,
     },
     async (args, extra) => write("bootstrap_review_resume", args, extra, fingerprint => {
       const peer = authenticateMcpPeer(authenticate);
@@ -725,7 +735,7 @@ const createHermesServerFromPort = (
   server.registerTool(
     "bootstrap_review_evidence_attach",
     { description: "Attach the PRIMARY_CTO's private review evidence bundle by exact run/contract/current bootstrapPlanDigest/stager/digest. Current authenticated CEO owner or peer only. Attachment attributes labelled material; it is not independent verification, a PASS or execution approval. The next PLAN submission freezes it for review.",
-      inputSchema: { ...mutation, runId: z.string(), contractDigest: z.string(), bootstrapPlanDigest: z.string(), stagedBy: z.string(), expectedSha256: z.string(), replacesSha256: z.string().optional() } },
+      inputSchema: { ...mutation, runId: z.string(), contractDigest: z.string(), bootstrapPlanDigest: z.string(), stagedBy: z.string(), expectedSha256: z.string(), replacesSha256: z.string().optional() }, annotations: KEYED },
     async (args, extra) => write("bootstrap_review_evidence_attach", args, extra, () => {
       const peer = authenticateMcpPeer(authenticate);
       return peer.allowed ? respond(port.attachBootstrapReviewEvidence(peer.value, admittedTurnOf(extra), args)) : respond(peer);
@@ -734,7 +744,7 @@ const createHermesServerFromPort = (
   server.registerTool(
     "review_evidence_attach",
     { description: "Bind a STANDARD_WORK or CONTRACT_CHANGE run owner's staged private review evidence bundle as this run's review input, by exact run/contract/stager/digest, after checking its sources. Current authenticated CEO owner or peer turn only. It is not owner approval, not a contract change and not a PASS: the bundle is attributed data for the reviewer. The next result_submit freezes it; refused while a submission is in flight. A replacement names replacesSha256 and leaves any earlier review or approval stale for CONFIRM; nothing is deleted.",
-      inputSchema: { ...mutation, runId: z.string(), contractDigest: z.string(), stagedBy: z.string(), expectedSha256: z.string(), replacesSha256: z.string().optional() } },
+      inputSchema: { ...mutation, runId: z.string(), contractDigest: z.string(), stagedBy: z.string(), expectedSha256: z.string(), replacesSha256: z.string().optional() }, annotations: KEYED },
     async (args, extra) => write("review_evidence_attach", args, extra, async () => {
       const peer = authenticateMcpPeer(authenticate);
       return peer.allowed ? respond(await port.attachStandardReviewEvidence(peer.value, admittedTurnOf(extra), args)) : respond(peer);
@@ -749,6 +759,7 @@ const createHermesServerFromPort = (
         contractDigest: z.string(), bootstrapOperationId: z.string().min(1),
         projectId: z.string().min(1), repositoryIdentity: z.string().min(1),
         replacesSha256: z.string().optional(), stagedBy: z.string().optional() },
+      annotations: KEYED,
     },
     async (args, extra) => write("bootstrap_plan_attach", args, extra,
       () => {
@@ -776,6 +787,7 @@ const createHermesServerFromPort = (
           projectId: z.string().min(1), sessionId: z.string().min(1), bindingGeneration: z.number().int().positive(),
         }).strict().optional(),
       },
+      annotations: KEYED,
     },
     async (args, extra) => write("run_create", args, extra, () => respond(port.createRun({
       projectId: args.projectId ?? null,
@@ -790,7 +802,7 @@ const createHermesServerFromPort = (
 
   server.registerTool(
     "run_dispatch",
-    { description: "Admit a queued run.", inputSchema: { ...mutation, runId: z.string() } },
+    { description: "Admit a queued run.", inputSchema: { ...mutation, runId: z.string() }, annotations: KEYED },
     async (args, extra) => write("run_dispatch", args, extra, async () => {
       const peer = authenticateMcpPeer(authenticate);
       return respond(await port.dispatchRun(args.runId, admittedTurnOf(extra), peer.allowed ? peer.value : undefined,
@@ -800,7 +812,7 @@ const createHermesServerFromPort = (
 
   server.registerTool(
     "run_get",
-    { description: "Fetch a run with its artifacts, tasks and evidence index.", inputSchema: { runId: z.string() } },
+    { description: "Fetch a run with its artifacts, tasks and evidence index.", inputSchema: { runId: z.string() }, annotations: READ_ONLY },
     async (args) => read(() => {
       const view = port.runView(args.runId);
       return view ? ok(view) : respond(deny(ReasonCode.NOT_FOUND, "unknown run", { runId: args.runId }));
@@ -820,6 +832,7 @@ const createHermesServerFromPort = (
         offset: z.number().int().min(0).default(0),
         limit: z.number().int().min(1).max(ARTIFACT_GET_MAX_CHARS).default(ARTIFACT_GET_MAX_CHARS),
       },
+      annotations: READ_ONLY,
     },
     async (args) => read(() => {
       const part = port.artifactPart(args.runId, args.artifactId, args.offset, args.limit);
@@ -862,6 +875,7 @@ const createHermesServerFromPort = (
         cursor: z.string().max(4096).optional(),
         pageChars: z.number().int().min(1).max(PR_EVIDENCE_DIFF_PAGE_MAX_CHARS).default(PR_EVIDENCE_DIFF_PAGE_MAX_CHARS),
       },
+      annotations: READ_ONLY,
     },
     async (args, extra) => read(async () => {
       const peer = authenticateMcpPeer(authenticate);
@@ -903,6 +917,7 @@ const createHermesServerFromPort = (
         commit: z.string().max(64),
         path: z.string().min(1).max(1024),
       },
+      annotations: READ_ONLY,
     },
     async (args, extra) => read(async () => {
       const peer = authenticateMcpPeer(authenticate);
@@ -918,17 +933,17 @@ const createHermesServerFromPort = (
 
   server.registerTool(
     "run_cancel",
-    { description: "Cancel a run and its task graph.", inputSchema: { ...mutation, runId: z.string(), reason: z.string() } },
+    { description: "Cancel a run and its task graph.", inputSchema: { ...mutation, runId: z.string(), reason: z.string() }, annotations: KEYED },
     async (args, extra) => write("run_cancel", args, extra, () => respond(port.cancelRun(args.runId, args.reason))),
   );
   server.registerTool(
     "run_priority_set",
-    { description: "Set run priority.", inputSchema: { ...mutation, runId: z.string(), priority: z.enum(["CRITICAL", "NORMAL", "LOW"]) } },
+    { description: "Set run priority.", inputSchema: { ...mutation, runId: z.string(), priority: z.enum(["CRITICAL", "NORMAL", "LOW"]) }, annotations: KEYED },
     async (args, extra) => write("run_priority_set", args, extra, () => respond(port.setRunPriority(args.runId, args.priority as RunPriority))),
   );
   server.registerTool(
     "project_get",
-    { description: "Project identity, active contract, and CI: declared workflows with their last recorded observation.", inputSchema: { projectId: z.string() } },
+    { description: "Project identity, active contract, and CI: declared workflows with their last recorded observation.", inputSchema: { projectId: z.string() }, annotations: READ_ONLY },
     async (args) => read(() => {
       const view = port.projectView(args.projectId);
       return view ? ok(view) : respond(deny(ReasonCode.NOT_FOUND, "unknown project", { projectId: args.projectId }));
@@ -936,12 +951,12 @@ const createHermesServerFromPort = (
   );
   server.registerTool(
     "cto_start",
-    { description: "Provision a primary CTO for a project if it has none.", inputSchema: { ...mutation, projectId: z.string() } },
+    { description: "Provision a primary CTO for a project if it has none.", inputSchema: { ...mutation, projectId: z.string() }, annotations: KEYED },
     async (args, extra) => write("cto_start", args, extra, async () => respond(await port.ensurePrimaryCto(args.projectId))),
   );
   server.registerTool(
     "cto_replace",
-    { description: "Request CTO replacement.", inputSchema: { ...mutation, projectId: z.string(), reason: z.string() } },
+    { description: "Request CTO replacement.", inputSchema: { ...mutation, projectId: z.string(), reason: z.string() }, annotations: KEYED },
     async (args, extra) => write("cto_replace", args, extra, () => respond(port.requestCtoReplacement(args.projectId, args.reason))),
   );
 
@@ -958,6 +973,7 @@ const createHermesServerFromPort = (
         ...mutation, projectId: z.string().min(1), fromSessionUuid: z.string().min(1), toSessionUuid: z.string().min(1),
         expectedBindingGeneration: z.number().int().nonnegative(),
       },
+      annotations: KEYED,
     },
     async (args, extra) => write("cto_entitlement_transfer", args, extra, () => {
       const peer = authenticateMcpPeer(authenticate);
@@ -975,6 +991,7 @@ const createHermesServerFromPort = (
       description: "Cancel a PENDING (unclaimed) canonical entitlement transfer of a project, by its transferId. Current CEO only. Nothing else " +
         "changes: the project's current canonical conversation never stopped holding it. A claimed or cancelled transfer is refused.",
       inputSchema: { ...mutation, projectId: z.string().min(1), transferId: z.string().min(1) },
+      annotations: KEYED,
     },
     async (args, extra) => write("cto_entitlement_transfer_cancel", args, extra, () => {
       const peer = authenticateMcpPeer(authenticate);
@@ -985,14 +1002,14 @@ const createHermesServerFromPort = (
 
   server.registerTool(
     "cto_suspend",
-    { description: "Suspend a project on an authenticated owner turn.", inputSchema: { ...mutation, projectId: z.string(), reason: z.string() } },
+    { description: "Suspend a project on an authenticated owner turn.", inputSchema: { ...mutation, projectId: z.string(), reason: z.string() }, annotations: KEYED },
     async (args, extra) => writeAsOwner("cto_suspend", args, extra,
       "project suspension requires an authenticated owner turn",
       (actor) => port.suspendProject(args.projectId, args.reason, actor).then(respond)),
   );
   server.registerTool(
     "cto_resume",
-    { description: "Resume a suspended project.", inputSchema: { ...mutation, projectId: z.string() } },
+    { description: "Resume a suspended project.", inputSchema: { ...mutation, projectId: z.string() }, annotations: KEYED },
     async (args, extra) => write("cto_resume", args, extra, () => respond(port.resumeProject(args.projectId))),
   );
   server.registerTool(
@@ -1002,7 +1019,7 @@ const createHermesServerFromPort = (
   );
   server.registerTool(
     "continuity_status",
-    { description: "Current continuity mode and coverage plan.", inputSchema: {} },
+    { description: "Current continuity mode and coverage plan.", inputSchema: {}, annotations: READ_ONLY },
     async () => read(() => ok(port.continuityStatus())),
   );
   server.registerTool(
@@ -1016,6 +1033,7 @@ const createHermesServerFromPort = (
         ...mutation, runId: z.string(), decision: z.enum(["CONFIRM", "FINAL_REVISE", "OWNER_DECISION_REQUIRED"]), candidateSnapshotDigest: z.string(), ceoSessionId: z.string(), rationale: z.string(),
         ownerReason: z.string().optional(), blockedAction: z.string().optional(),
       },
+      annotations: KEYED,
     },
     async (args, extra) => write("ceo_decision_submit", args, extra, async () => {
       // #246 B2-b — the door's authenticated session travels with the decision, never an argument, so a
@@ -1047,6 +1065,7 @@ const createHermesServerFromPort = (
         "Resolve a run's current open CTO escalation, named by its escalationId (run_get openEscalation, or the escalation notification). " +
         `The run must be BLOCKED for a CEO decision. The resolution, non-blank and at most ${ESCALATION_RESOLUTION_MAX_LENGTH} characters, is delivered to the run's owner, and the run becomes ACTIVE.`,
       inputSchema: { ...mutation, runId: z.string(), escalationId: z.number().int().positive(), resolution: z.string() },
+      annotations: KEYED,
     },
     async (args, extra) => guarded(async () => {
       const requestDigest = escalationRequestDigestOf(args.runId, args.escalationId, args.resolution);
@@ -1071,7 +1090,7 @@ const createHermesServerFromPort = (
 
   server.registerTool(
     "owner_decision_submit",
-    { description: "Record a decision on an authenticated owner turn.", inputSchema: { ...mutation, runId: z.string(), item: z.string(), approved: z.boolean(), note: z.string().default("") } },
+    { description: "Record a decision on an authenticated owner turn.", inputSchema: { ...mutation, runId: z.string(), item: z.string(), approved: z.boolean(), note: z.string().default("") }, annotations: KEYED },
     async (args, extra) => writeAsOwner("owner_decision_submit", args, extra,
       "owner decisions require an authenticated owner turn",
       (actor) => respond(port.recordOwnerDecision(args, actor))),
@@ -1081,6 +1100,7 @@ const createHermesServerFromPort = (
     {
       description: "Run an allowlisted repair. Owner-authorised repairs require owner ingress.",
       inputSchema: { ...mutation, operationId: z.string(), parameters: z.record(z.string()).default({}), authorizedBy: z.enum(["HERMES", "OWNER"]), dryRun: z.boolean().default(true), runId: z.string().nullable().optional() },
+      annotations: KEYED,
     },
     async (args, extra) => write("repair_execute", args, extra, async () => {
       if (args.authorizedBy === "OWNER") {

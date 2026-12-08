@@ -1,4 +1,4 @@
-import { runSandboxed, type SandboxOutcome } from '../verify/sandbox.ts';
+import { runVerificationCommand, type VerificationRunOutcome } from '../verify/run-command.ts';
 import { verificationCommandSchema } from '../contracts/verification-command.ts';
 import { parseGenesis, genesisBundleSchema, genesisPath } from './genesis-bundle.ts';
 import {
@@ -226,6 +226,8 @@ export interface RepoFactoryProducerInput {
   plan: RepoFactoryPlanFixture;
   /** Directory the producer may write inside. Nothing local is written outside it. */
   workDir: string;
+  /** What a genesis verification command may not write below (`verificationProtectedRoots`). */
+  protectedRoots?: readonly string[];
   clock?: Clock;
   /** Required for a plan with GitHub operations; unused for one without. */
   github?: RepoFactoryGitHubInput;
@@ -965,8 +967,7 @@ export const produceRepoFactoryResult = async (
     cwd: string;
     approvedArgv: string[];
     executedArgv: string[];
-    compat?: "npm-test-node-test-in-process";
-    outcome: SandboxOutcome;
+    outcome: VerificationRunOutcome;
   }> = [];
   const genesisEvidence = () => genesisVerification.length ? { genesisVerification } : {};
   const approvedGenesisCheckout = async (head: string): Promise<Decision<void>> => {
@@ -1009,8 +1010,9 @@ export const produceRepoFactoryResult = async (
     }
     return allow(ReasonCode.OK, undefined);
   };
-  // This compatibility is confined to the two RF genesis verification steps. The approved
-  // command stays frozen; all limits and sandbox executable resolution stay unchanged.
+  // The two RF genesis verification steps run each approved command exactly as declared,
+  // rather than an in-process `node --test --experimental-test-isolation=none` in its place,
+  // with all its limits and the same executable resolution as every declared verification command.
   const verifyGenesisCommands = async (
     head: string,
     phase: "verifyGenesis" | "GENESIS_TEST",
@@ -1020,25 +1022,9 @@ export const produceRepoFactoryResult = async (
     for (const command of plan.verificationCommands) {
       const before = await approvedGenesisCheckout(head);
       if (!before.allowed) return before;
-      let compat: "npm-test-node-test-in-process" | undefined;
-      if (canonicalJson(command.argv) === canonicalJson(["npm", "test"])) {
-        // Read the immutable approved git object, never candidate-writable package bytes.
-        // A package in the command's cwd is required; no parent-package/cwd inference.
-        const pkg = await git(localRepoPath, ["--no-replace-objects", "cat-file", "blob", `${head}:${join(command.cwd, "package.json")}`], { allowFailure: true });
-        if (pkg.exitCode === 0) {
-          try {
-            const parsed = z.object({ scripts: z.record(z.unknown()) }).safeParse(JSON.parse(pkg.stdout.replace(/^\uFEFF/, "")));
-            if (parsed.success && parsed.data.scripts["test"] === "node --test" &&
-                !Object.hasOwn(parsed.data.scripts, "pretest") && !Object.hasOwn(parsed.data.scripts, "posttest")) {
-              compat = "npm-test-node-test-in-process";
-            }
-          } catch { /* Invalid package JSON keeps the approved invocation unchanged. */ }
-        }
-      }
-      const execution = compat ? { ...command, argv: ["node", "--test", "--experimental-test-isolation=none"] } : command;
-      const outcome = await runSandboxed({ command: execution, worktreePath: localRepoPath, denyReadPaths: [dirname(dirname(input.workDir))] });
+      const outcome = await runVerificationCommand({ command, worktreePath: localRepoPath, protectedRoots: input.protectedRoots ?? [] });
       genesisVerification.push({ phase, head, commandId: command.id, cwd: command.cwd,
-        approvedArgv: [...command.argv], executedArgv: [...execution.argv], ...(compat ? { compat } : {}), outcome });
+        approvedArgv: [...command.argv], executedArgv: [...command.argv], outcome });
       const after = await approvedGenesisCheckout(head);
       if (outcome.status !== "PASS") return deny(ReasonCode.VERIFICATION_GAP, failureMessage, { commandId: command.id, status: outcome.status, ...genesisEvidence() });
       if (!after.allowed) return after;
@@ -1357,8 +1343,7 @@ export const produceRepoFactoryResult = async (
   // published head for every genesis command, including unchanged commands.
   const invocationAtPublishedHead = (commandId: string) => {
     const record = genesisVerification.find(row => row.phase === "GENESIS_TEST" && row.commandId === commandId && row.head === head);
-    return record ? { approvedArgv: record.approvedArgv, executedArgv: record.executedArgv,
-      ...(record.compat ? { compat: record.compat } : {}) } : {};
+    return record ? { approvedArgv: record.approvedArgv, executedArgv: record.executedArgv } : {};
   };
   const result: RepoFactoryResult = {
     schema: REPO_FACTORY_RESULT_SCHEMA_ID,

@@ -79,18 +79,3 @@ export const residentBaseClone = (db: Db, repositoryId: string, checkoutPath: st
   const resident = residentRepository(db, repositoryId);
   return resident && checkoutPath.length > 0 && canonical(checkoutPath) === resident.workerCheckoutPath ? resident.clonePath : null;
 };
-
-/**
- * Every clone a resident allocation names, whatever its state: the resident's own tree, which no
- * candidate command may read. Once its repository is registered at the worker checkout, no registry
- * row names the clone any more, so a deny list built from the registry alone would leave it open.
- */
-export const residentClonePaths = (db: Db): string[] =>
-  [...new Set(
-    db
-      .all<{ clone_path: string }>(
-        `SELECT json_extract(allocation_json, '$.clonePath') AS clone_path FROM resident_project_provisioning
-          WHERE json_type(allocation_json, '$.clonePath') = 'text' ORDER BY run_id`,
-      )
-      .map((row) => canonical(row.clone_path)),
-  )];

@@ -1,0 +1,44 @@
+name: Set up ACP CI
+description: Restore the pinned runtime, pnpm store and native dependencies
+inputs:
+  node-version:
+    description: Exact Node version (also the native addon ABI cache boundary)
+    required: true
+  dependencies:
+    description: Install dependencies and restore build output
+    default: 'true'
+runs:
+  using: composite
+  steps:
+    - uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda # v4.1.0
+      with:
+        version: 10
+    - uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af # v4.1.0
+      with:
+        node-version: ${{ inputs.node-version }}
+        cache: pnpm
+    # A dependency-cache hit (or a reused tree) skips install, which normally creates this
+    # directory. setup-node still saves its store cache in post-job cleanup on a store miss.
+    - name: Ensure the pnpm store exists for post-job caching
+      shell: bash
+      run: mkdir -p "$(pnpm store path --silent)"
+    # Exact keys only: native outputs cannot survive a lockfile, runtime or source change.
+    # pnpm install already runs the two in-tree native builds and better-sqlite3's install.
+    - if: inputs.dependencies == 'true'
+      id: dependencies
+      uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+      with:
+        path: |
+          node_modules
+          native/*/build
+        key: deps-v1-${{ runner.os }}-${{ runner.arch }}-node${{ inputs.node-version }}-${{ hashFiles('pnpm-lock.yaml', 'pnpm-workspace.yaml', '.npmrc', 'package.json', 'native/**/src/**', 'native/**/binding.gyp', 'scripts/build-native-*.mjs') }}
+    - if: inputs.dependencies == 'true' && steps.dependencies.outputs.cache-hit != 'true'
+      shell: bash
+      run: pnpm install --frozen-lockfile
+    # Pair emitted files with their incremental graph. An exact source key avoids stale output
+    # for deleted/renamed source files; typecheck below can safely use a broader incremental cache.
+    - if: inputs.dependencies == 'true'
+      uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+      with:
+        path: dist
+        key: dist-v1-${{ runner.os }}-${{ runner.arch }}-node${{ inputs.node-version }}-${{ hashFiles('pnpm-lock.yaml', 'pnpm-workspace.yaml', '.npmrc', 'package.json', 'tsconfig*.json', 'src/**', 'native/**/src/**', 'native/**/binding.gyp', 'scripts/**') }}

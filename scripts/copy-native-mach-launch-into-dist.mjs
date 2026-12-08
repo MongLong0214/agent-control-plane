@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 /**
  * Copies the already-built `native/mach-launch` addon into `dist/native/mach-launch/...`, as a step
- * of `pnpm build`, for the reason `copy-native-fd-vfs-into-dist.mjs` gives: a sealed generation's
- * closure is `dist/.` plus `node_modules` plus the interpreter, so an addon left only in a sibling
- * `native/` would not travel with the generation that loads it.
+ * of `pnpm build`: a sealed generation's closure is `dist/.` plus `node_modules` plus the
+ * interpreter, so an addon left only in a sibling `native/` would not travel with the generation
+ * that loads it.
  *
  * The relay loads this file from inside `dist`, under the turn's sandbox, which re-opens exactly the
  * files the turn names; the copy has to be inside the generation for that path to be the right one.

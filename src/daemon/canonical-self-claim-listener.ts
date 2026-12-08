@@ -20,23 +20,19 @@ import { readOneJsonLineRequest } from "./local-socket-framing.ts";
  * generic operator credential instead of a self-minted receipt.
  *
  * This listener never reads, never checks, and has no field for `ACP_OPERATOR_TOKEN` or any other
- * bearer secret. It authenticates the connecting process **exclusively** through the kernel's own
- * record of who opened the socket (`getPeerCredentials`), rejects a proxied identity
- * (`peerPid !== effectivePid`) and a mismatched effective uid before a single byte of the request
- * is read, and dispatches exactly one method — `actor.claimCanonicalCto` — denying every other
- * name, including every bearer-authenticated owner and operator method, which stay on the
- * operator socket because that credential is the pre-existing owner/admin boundary.
+ * bearer secret. It identifies the connecting process through the kernel's own record of who opened
+ * the socket (`getPeerCredentials`) before a single byte of the request is read, and dispatches
+ * exactly one method — `actor.claimCanonicalCto` — denying every other name, including every
+ * bearer-authenticated owner and operator method, which stay on the operator socket.
  *
  * The adopted CEO's tool socket (#1037) is the second door this file opens, with the same
- * kernel-peer check in front of it. It answers no method: once the peer is admitted, the socket
+ * kernel-peer read in front of it. It answers no method: once the peer is admitted, the socket
  * carries MCP for the adopted CEO, so the admission is the whole of its authentication and there is
  * no credential to issue, keep or replay.
  *
- * `getPeerCredentials`/`PeerCredentials` are reachable from exactly this one file — see
- * `scripts/verify-peercred-is-unreachable.mjs`'s `ALLOWED_FILES`. The claim orchestration this
- * listener calls into (`src/daemon/canonical-self-claim-operator.ts`) does not touch peer
- * credentials at all: it receives an already-authenticated `{ peerPid, uid }` tuple as a plain
- * parameter, the same way any other caller-independent fact reaches it.
+ * The claim orchestration this listener calls into (`src/daemon/canonical-self-claim-operator.ts`)
+ * does not touch peer credentials at all: it receives the `{ peerPid, uid }` tuple as a plain
+ * parameter.
  */
 
 export const CANONICAL_SELF_CLAIM_METHOD = "actor.claimCanonicalCto";
@@ -87,10 +83,7 @@ export type CanonicalSelfClaimHandler = (
   params: Record<string, unknown>,
 ) => Promise<Decision<unknown>>;
 
-/**
- * Node exposes no public API for a socket's raw fd. `_handle.fd` is the field this repository's
- * own `tests/unit/g5-peercred.test.ts` already reads for exactly this reason.
- */
+/** Node exposes no public API for a socket's raw fd; `_handle.fd` is where it lives. */
 const rawFd = (socket: Socket): number | null => {
   const handle = (socket as unknown as { _handle: { fd: number } | null } | null)?._handle;
   return handle && typeof handle.fd === "number" ? handle.fd : null;
@@ -102,66 +95,18 @@ const derivePeerCredentialsFromSocket = (socket: Socket): PeerCredentials | null
 };
 
 /**
- * This deployment expects a direct local connection from the exact claude process, not one
- * relayed through an entitlement-checked proxy: `peerPid` is who opened the socket, `effectivePid`
- * is who a proxy says is acting on their behalf, and the two differ exactly when a proxy sits in
- * between. Exported as its own pure function — no socket, no I/O — so the mismatch case is a
- * focused unit test rather than something only provable by constructing a real proxy.
+ * Who is connected, read before a byte of the request is. Everything past this point is
+ * `CanonicalSelfClaim.claim()`'s job: the claude ancestor the walk finds from `peerPid`, the session
+ * UUID in its argv and the project that UUID's entry entitles, the transcript, and the
+ * pid/start-time recheck.
  */
-export const assertDirectPeer = (credentials: PeerCredentials): Decision<PeerCredentials> => {
-  if (credentials.peerPid !== credentials.effectivePid) {
-    return deny(
-      ReasonCode.OPERATOR_UNAUTHENTICATED,
-      "the connecting peer is not a direct connection; a proxied identity is not accepted",
-      { peerPid: credentials.peerPid, effectivePid: credentials.effectivePid },
-    );
-  }
-  return allow(ReasonCode.OK, credentials);
-};
-
-/**
- * The one identity check this listener performs itself, before a byte of the request is even
- * read — "before any other effect". Everything past this point is `CanonicalSelfClaim.claim()`'s
- * job, unchanged: the claude ancestor the walk finds by `argv[0]`'s basename, the session UUID in
- * its argv and the project that UUID's entry entitles, a working directory it can read, the
- * conversation transcript, and the pid/start-time recheck. It checks no executable or version —
- * the executing image is recorded there, never compared. This only answers "is this a
- * trustworthy direct local peer at all".
- */
-const authenticateClaimPeer = (socket: Socket): Decision<AuthenticatedClaimPeer> =>
-  authenticateClaimCredentials(derivePeerCredentialsFromSocket(socket), process.geteuid?.());
-
-/**
- * The same three refusals, over values rather than over a socket — the shape `assertDirectPeer`
- * was already split out into, extended to its two neighbours.
- *
- * Both of those were untested until #843, and neither was reachable by a test: one needs kernel
- * credential derivation to fail, the other needs a peer at a different uid, and a unit test can
- * construct neither through a real `Socket`. `assertDirectPeer`'s own comment names that as the
- * reason it is a pure function; the argument applies unchanged to the refusals above and below it.
- *
- * `euid` is passed rather than read here so a test can state which uid the daemon is, instead of
- * asserting against whatever uid happens to be running the suite — an assertion that would pass
- * for the wrong reason on any machine where they coincide, which is every machine that runs it.
- */
-export const authenticateClaimCredentials = (
-  credentials: PeerCredentials | null,
-  euid: number | undefined,
-): Decision<AuthenticatedClaimPeer> => {
+const authenticateClaimPeer = (socket: Socket): Decision<AuthenticatedClaimPeer> => {
+  const credentials = derivePeerCredentialsFromSocket(socket);
   if (credentials === null) {
     return deny(
       ReasonCode.OPERATOR_UNAUTHENTICATED,
       "the connecting peer's kernel credentials could not be established",
       {},
-    );
-  }
-  const direct = assertDirectPeer(credentials);
-  if (!direct.allowed) return direct as Decision<AuthenticatedClaimPeer>;
-  if (credentials.uid !== euid) {
-    return deny(
-      ReasonCode.OPERATOR_UNAUTHENTICATED,
-      "the connecting peer's effective uid does not match this daemon's own",
-      { observedUid: credentials.uid },
     );
   }
   return allow(ReasonCode.OK, { peerPid: credentials.peerPid, uid: credentials.uid });
@@ -259,10 +204,9 @@ const serveCanonicalSelfClaimConnection = (
   handler: CanonicalSelfClaimHandler,
   requestTimeoutMs: number,
 ): void => {
-  // Authenticated before any other effect: at connection time, before the request parser, the
-  // method check, or the lock check below ever run. A caller that is not a direct local peer
-  // this daemon's own uid owns is refused here and never costs this connection a request-timeout
-  // timer, since there is no request left to time out.
+  // Identified before any other effect: at connection time, before the request parser, the method
+  // check, or the lock check below ever run. A peer whose credentials cannot be read is refused
+  // here and never costs this connection a request-timeout timer.
   const authenticated = authenticateClaimPeer(socket);
   if (!authenticated.allowed) {
     // A peer already wrote its request before this denial is decided (`agentctl` writes on

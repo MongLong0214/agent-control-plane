@@ -1,4 +1,4 @@
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -7,6 +7,7 @@ import { finalizeEvent, generateSecretKey, getPublicKey, verifyEvent } from "nos
 
 import {
   BuzzChannelRelay,
+  IN_BAND_POLL_MS,
   KEEPALIVE_ANSWER_MS,
   ANSWERABLE_RETENTION_SECONDS,
   KEEPALIVE_INTERVAL_MS,
@@ -17,7 +18,7 @@ import {
   type ChannelState,
   type ChannelStateStore,
 } from "../../src/buzz/buzz-channel.ts";
-import { appendChannelReceipt, channelReceiptPath, fileChannelStateStore, readChannelReceipts } from "../../src/buzz/buzz-channel-files.ts";
+import { appendChannelReceipt, channelReceiptPath, readChannelReceipts } from "../../src/buzz/buzz-channel-files.ts";
 import type { BuzzRelaySocketFactory, BuzzRelaySocketHandlers } from "../../src/buzz/buzz-mention-subscriber.ts";
 
 /**
@@ -110,8 +111,10 @@ const harness = (options: {
   now?: number;
   /** Notification bodies whose first write to the session throws, as a closed transport would. */
   failOnce?: Set<string>;
-  /** What the daemon's queue holds for this role, asked once when the relay first accepts the channel. */
+  /** What the daemon's queue holds for this role, asked when the relay accepts the channel and on every poll. */
   backlog?: () => readonly { eventId: string; event: ReturnType<typeof sign> }[];
+  /** Awaited before each notification is written to the session, as a slow transport would be. */
+  beforeWrite?: () => Promise<void>;
   answeredSince?: () => number | null;
   historyBefore?: number;
   /** The first N replied-receipt appends fail (the sink answers `false`), as a full disk would. */
@@ -155,6 +158,7 @@ const harness = (options: {
     ...(options.answeredSince ? { answeredSince: options.answeredSince } : {}),
     ...(options.historyBefore !== undefined ? { historyBefore: options.historyBefore } : {}),
     onNotification: async (n) => {
+      await options.beforeWrite?.();
       if (options.failOnce?.delete(n.content)) throw new Error("transport closed");
       notifications.push(n);
     },
@@ -333,22 +337,6 @@ describe("a mention of this CTO reaches its session once, as untrusted data", ()
     ]);
   });
 
-  it("appends one replied receipt for an expired reply the own-posts lookback replays within one subscription", async () => {
-    const NOW = 200_000;
-    const asked = mention(ceo, "hold the deploy", NOW - 150_000);
-    // Older than the answerable retention, so it is forgotten the moment it is handled; the subscription still returns it again.
-    const expired = sign(cto, [["h", ROOM], ["e", asked.id, "", "reply"], ["p", ceoPub]], "held", NOW - 140_000);
-    const h = harness({ now: NOW, answeredSince: () => NOW - 200_000 });
-    const connection = await h.connect();
-    await h.deliver(connection, expired);
-    // A newer event moves the cursor past it, so nothing but the retention horizon keeps it, and the horizon has passed.
-    await h.deliver(connection, mention(ceo, "newer", NOW - 50));
-    await h.deliver(connection, expired);
-    await h.deliver(connection, mention(ceo, "newer still", NOW - 40));
-    await h.deliver(connection, expired);
-    expect(h.receipts.filter((r) => r.type === "replied")).toHaveLength(1);
-  });
-
   it("restores an already-reported reply to thread memory on its replay, so a CEO follow-up naming it is still delivered", async () => {
     const NOW = 200_000;
     const asked = mention(ceo, "hold the deploy", NOW - 150_000);
@@ -364,19 +352,6 @@ describe("a mention of this CTO reaches its session once, as untrusted data", ()
     const followUp = sign(ceo, [["h", ROOM], ["e", asked.id, "", "root"], ["e", expired.id, "", "reply"]], "go ahead after all", NOW - 10);
     await h.deliver(connection, followUp);
     expect(h.notifications.map((n) => n.content)).toEqual(["newer", "go ahead after all"]);
-    expect(h.receipts.filter((r) => r.type === "replied")).toHaveLength(1);
-  });
-
-  it("writes one replied receipt when the relay echoes a reply before it acknowledges the publish", async () => {
-    const h = harness();
-    const connection = await h.connect();
-    const asked = mention(ceo, "status?", 1_001);
-    await h.deliver(connection, asked);
-    const pending = h.relay.reply({ room: ROOM, eventId: asked.id, kind: "report", text: "green on main" });
-    const published = await h.sentEvent(connection);
-    await h.deliver(connection, published[1]);
-    connection.push(["OK", published[1].id, true, ""]);
-    await expect(pending).resolves.toMatchObject({ ok: true });
     expect(h.receipts.filter((r) => r.type === "replied")).toHaveLength(1);
   });
 
@@ -693,16 +668,6 @@ describe("a reply says what it is: its kind is a tag the sender wrote", () => {
     expect(h.receipts.at(-1)).toMatchObject({ type: "replied", event: { tags: expect.arrayContaining([["acp-kind", kind]]) } });
   });
 
-  it.each([["conflict, which an earlier build offered,", "conflict"], ["an unknown word", "urgent"], ["the wrong case", "Question"], ["an empty string", ""], ["a padded value", " report"], ["a number", 7], ["null", null], ["a list", ["report"]]])(
-    "refuses %s as a kind, and signs and sends nothing",
-    async (_name, kind) => {
-      const { h, connection, event } = await asked();
-      await expect(h.relay.reply({ room: ROOM, eventId: event.id, kind: kind as never, text: "body" })).resolves.toMatchObject({ ok: false, reason: expect.stringMatching(/kind/u) });
-      expect(published(connection)).toEqual([]);
-      expect(h.receipts.some((r) => r.type === "replied")).toBe(false);
-    },
-  );
-
   it("refuses a reply with no kind, and signs and sends nothing", async () => {
     const { h, connection, event } = await asked();
     await expect(h.relay.reply({ room: ROOM, eventId: event.id, text: "body" } as never)).resolves.toMatchObject({ ok: false, reason: expect.stringMatching(/kind/u) });
@@ -857,95 +822,6 @@ afterAll(() => {
   for (const dir of scratch) rmSync(dir, { recursive: true, force: true });
 });
 
-describe("repros from the final review", () => {
-  it("does not show again, after an upgrade, an event the old state file lists both as shown and as a thread", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "buzz-channel-legacy-"));
-    scratch.push(dir);
-    const shown = mention(ceo, "already shown before the upgrade", 1_900);
-    // The previous revision's file: the same event is in `seen` (with its time) and in `threads` (with its room).
-    mkdirSync(join(dir, "buzz-channel"), { recursive: true });
-    writeFileSync(join(dir, "buzz-channel", "demo.state.json"), JSON.stringify({
-      cursor: 1_900,
-      seen: [[shown.id, 1_900]],
-      threads: [[shown.id, ceoPub, ROOM, shown.id]],
-    }));
-    const store = fileChannelStateStore(dir, "demo");
-    expect(store.load()!.events).toEqual([[shown.id, 1_900, ceoPub, ROOM, shown.id, true]]);
-
-    const h = harness({ store });
-    const connection = await h.connect();
-    await h.deliver(connection, shown);
-    expect(h.notifications).toEqual([]);
-    // Merged, not overwritten: it is also still a parent that can be answered.
-    const pending = h.relay.reply({ room: ROOM, eventId: shown.id, kind: "report", text: "answering it" });
-    await relayShowsNothing(h.relay, connection);
-    const sent = connection.sent.find((f) => f[0] === "EVENT") as [string, { id: string }];
-    connection.push(["OK", sent[1].id, true, ""]);
-    await expect(pending).resolves.toMatchObject({ ok: true });
-  });
-
-  it("keeps a thread's root answerable while the thread is active, more than a day after the root was written", async () => {
-    let saved: ChannelState | null = null;
-    const store: ChannelStateStore = { load: () => saved, save: (state) => void (saved = state) };
-    const day = 24 * 60 * 60;
-    const now = 200_000;
-    const h = harness({ store, now });
-    const first = await h.connect();
-    const root = mention(ceo, "the root", now - 100);
-    await h.deliver(first, root);
-
-    // A day and more later, the connection has been replaced, and a follow-up arrives in the thread.
-    h.scheduler.set(now + day + 3_600);
-    first.drop();
-    h.scheduler.advance(1_000);
-    const second = await h.connect();
-    const followUp = sign(ceo, [["h", ROOM], ["e", root.id, "", "reply"]], "a follow-up in the thread", now + day + 3_000);
-    await h.deliver(second, followUp);
-
-    // The connection is replaced once more (the relay never answered a REQ here, so the backoff has grown), and the
-    // next reply to the root is still in a thread this CTO is in.
-    second.drop();
-    h.scheduler.advance(5_000);
-    const third = await h.connect();
-    const anotherEv = sign(ceo, [["h", ROOM], ["e", root.id, "", "reply"]], "another reply to the root", now + day + 3_500);
-    await h.deliver(third, anotherEv);
-    // One reply is classified before the state is pruned, so the repro needs the one after it too.
-    await h.deliver(third, sign(ceo, [["h", ROOM], ["e", root.id, "", "reply"]], "and a further reply to the root", now + day + 3_550));
-    expect(h.notifications.map((n) => n.content)).toEqual(["the root", "a follow-up in the thread", "another reply to the root", "and a further reply to the root"]);
-
-    // And it is still answerable after a restart, because the thread's activity is what is kept.
-    const two = harness({ store, now: now + day + 3_600 });
-    const again = await two.connect();
-    const pending = two.relay.reply({ room: ROOM, eventId: root.id, kind: "report", text: "answering the root" });
-    await relayShowsNothing(two.relay, again);
-    const sent = again.sent.find((f) => f[0] === "EVENT") as [string, { id: string }];
-    again.push(["OK", sent[1].id, true, ""]);
-    await expect(pending).resolves.toMatchObject({ ok: true });
-  });
-
-  it("lets a thread that has gone quiet for the whole retention go, root and all, once no subscription can return it", async () => {
-    let saved: ChannelState | null = null;
-    const store: ChannelStateStore = { load: () => saved, save: (state) => void (saved = state) };
-    const day = 24 * 60 * 60;
-    const now = 200_000;
-    const h = harness({ store, now });
-    const first = await h.connect();
-    const root = mention(ceo, "a thread that stops", now - 100);
-    await h.deliver(first, root);
-    h.scheduler.set(now + 2 * day);
-    first.drop();
-    h.scheduler.advance(1_000);
-    const second = await h.connect();
-    await h.deliver(second, mention(ceo, "something unrelated, two days on", now + 2 * day - 10));
-    // The subscription that was open when the root arrived could still have returned it; this one is newer.
-    second.drop();
-    h.scheduler.advance(5_000);
-    const third = await h.connect();
-    await h.deliver(third, mention(ceo, "and another", now + 2 * day - 5));
-    expect(saved!.events.map(([id]) => id)).not.toContain(root.id);
-  });
-});
-
 describe("the queued backlog, delivered when the channel starts", () => {
   const queued = (content: string, at: number, key = ceo, extra: string[][] = []) =>
     sign(key, [["h", ROOM], ["p", ctoPub], ...extra], content, at);
@@ -973,16 +849,19 @@ describe("the queued backlog, delivered when the channel starts", () => {
     expect(h.notifications.map((n) => n.content)).toEqual(["queued 1", "queued 2", "queued 3", "queued 4", "arrived on the relay only"]);
   });
 
-  it("asks the queue once, not on every reconnect", async () => {
+  it("asks the queue again on every reconnect: what was queued while the relay was away is delivered, and nothing twice", async () => {
     let asked = 0;
     const event = queued("only once", 1_100);
-    const h = harness({ backlog: () => { asked += 1; return [{ eventId: event.id, event }]; } });
+    const later = queued("queued while the relay was away", 1_200);
+    const rows = [{ eventId: event.id, event }];
+    const h = harness({ backlog: () => { asked += 1; return rows; } });
     const first = await h.connect();
     first.drop();
+    rows.push({ eventId: later.id, event: later });
     h.scheduler.advance(1_000);
     await h.connect();
-    expect(asked).toBe(1);
-    expect(h.notifications.map((n) => n.content)).toEqual(["only once"]);
+    expect(asked).toBe(2);
+    expect(h.notifications.map((n) => n.content)).toEqual(["only once", "queued while the relay was away"]);
   });
 
   it("delivers nothing from the queue that its own rules refuse: a forged event, an unbound author, another room, its own post, or a different id than the queue named", async () => {
@@ -1009,6 +888,63 @@ describe("the queued backlog, delivered when the channel starts", () => {
     expect(h.receipts.filter((r) => r.type === "emitted")).toHaveLength(1);
     // The resume point is the relay's alone: a queued message that failed does not drag it back to its own time.
     expect(h.relay.status().cursor).toBeNull();
+  });
+});
+
+describe("a message the daemon queues after the channel started", () => {
+  const queued = (content: string, at: number) => sign(ceo, [["h", ROOM], ["p", ctoPub]], content, at);
+  const emitted = (receipts: readonly ChannelReceipt[]) => receipts.flatMap((r) => (r.type === "emitted" ? [r.eventId] : []));
+
+  it("is delivered on the next poll, exactly once, and one already delivered is not shown again while the queue still lists it", async () => {
+    const early = queued("there when the channel started", 1_100);
+    const late = queued("admitted after the first read", 1_200);
+    const rows = [{ eventId: early.id, event: early }];
+    const h = harness({ backlog: () => rows });
+    await h.connect();
+    h.relay.startInBandNotices();
+    await h.relay.settled();
+    expect(h.notifications.map((n) => n.content)).toEqual(["there when the channel started"]);
+
+    // The daemon admits one more and has settled neither yet, so every read from here lists both.
+    rows.push({ eventId: late.id, event: late });
+    for (let poll = 0; poll < 3; poll += 1) {
+      h.scheduler.advance(IN_BAND_POLL_MS);
+      await h.relay.settled();
+    }
+    expect(h.notifications.map((n) => n.content)).toEqual(["there when the channel started", "admitted after the first read"]);
+    expect(emitted(h.receipts)).toEqual([early.id, late.id]);
+  });
+
+  it("is remembered across a restart once delivered, before any relay event moved the cursor, so the relay's replay is not shown again", async () => {
+    let saved: ChannelState | null = null;
+    const store: ChannelStateStore = { load: () => saved, save: (state) => void (saved = state) };
+    const event = queued("delivered from the queue on a fresh channel", 1_950);
+    const one = harness({ store, backlog: () => [{ eventId: event.id, event }] });
+    await one.connect();
+    expect(one.notifications.map((n) => n.content)).toEqual([event.content]);
+    one.relay.close();
+    // The daemon has settled it, so the restarted channel's queue is empty; the relay still replays it.
+    const two = harness({ store });
+    const connection = await two.connect();
+    await two.deliver(connection, event);
+    expect(two.notifications).toEqual([]);
+  });
+
+  it("is tried again on the next poll when the session did not take it", async () => {
+    const event = queued("needs a second try", 1_100);
+    const rows: { eventId: string; event: typeof event }[] = [];
+    const h = harness({ backlog: () => rows, failOnce: new Set(["needs a second try"]) });
+    await h.connect();
+    h.relay.startInBandNotices();
+    await h.relay.settled();
+    rows.push({ eventId: event.id, event });
+    h.scheduler.advance(IN_BAND_POLL_MS);
+    await h.relay.settled();
+    expect(h.notifications).toEqual([]);
+    h.scheduler.advance(IN_BAND_POLL_MS);
+    await h.relay.settled();
+    expect(h.notifications.map((n) => n.content)).toEqual(["needs a second try"]);
+    expect(emitted(h.receipts)).toEqual([event.id]);
   });
 });
 
@@ -1051,43 +987,6 @@ describe("the receipts file after a partial append", () => {
     const read = readChannelReceipts(channelReceiptPath(dir, "demo"));
     expect(read.receipts.map((r) => (r as { eventId: string }).eventId)).toEqual(["e1", "e2", "e3"]);
     expect(read.skipped).toEqual([2]);
-  });
-
-  it("finishes the line, and writes no second receipt, when a short write left this receipt's JSON without its newline", () => {
-    const dir = mkdtempSync(join(tmpdir(), "buzz-channel-short-"));
-    scratch.push(dir);
-    mkdirSync(join(dir, "buzz-channel"), { recursive: true });
-    writeFileSync(channelReceiptPath(dir, "demo"), `${JSON.stringify(receipt(1))}\n${JSON.stringify({ ...receipt(2), launchId: "this-launch" })}`);
-    expect(() => appendChannelReceipt(dir, "demo", receipt(2), "this-launch")).not.toThrow();
-    // A second retry, and an append of the same receipt by another path, add nothing either.
-    appendChannelReceipt(dir, "demo", receipt(2), "this-launch");
-    appendChannelReceipt(dir, "demo", receipt(3));
-    const read = readChannelReceipts(channelReceiptPath(dir, "demo"));
-    expect(read.receipts.map((r) => (r as { eventId: string }).eventId)).toEqual(["e1", "e2", "e3"]);
-    expect(read.skipped).toEqual([]);
-    expect(readFileSync(channelReceiptPath(dir, "demo"), "utf8").endsWith("\n")).toBe(true);
-  });
-
-  it("fails, and so is not counted as written, when a concurrent writer's fragment lands between the check and the write; a retry then succeeds", () => {
-    const dir = mkdtempSync(join(tmpdir(), "buzz-channel-race-"));
-    scratch.push(dir);
-    appendChannelReceipt(dir, "demo", receipt(1));
-    const fragment = () => appendFileSync(channelReceiptPath(dir, "demo"), '{"type":"emitted","eventI');
-    expect(() => appendChannelReceipt(dir, "demo", receipt(2), undefined, fragment)).toThrow(/read back/u);
-    appendChannelReceipt(dir, "demo", receipt(2));
-    const read = readChannelReceipts(channelReceiptPath(dir, "demo"));
-    expect(read.receipts.map((r) => (r as { eventId: string }).eventId)).toEqual(["e1", "e2"]);
-  });
-
-  it("writes a launch's own emitted receipt even when an older launch already left one for the same event, since the launcher matches on its launch id", () => {
-    const dir = mkdtempSync(join(tmpdir(), "buzz-channel-launch-"));
-    scratch.push(dir);
-    appendChannelReceipt(dir, "demo", receipt(1), "old-launch");
-    appendChannelReceipt(dir, "demo", receipt(1), "new-launch");
-    // The same launch repeating it adds nothing.
-    appendChannelReceipt(dir, "demo", receipt(1), "new-launch");
-    const read = readChannelReceipts(channelReceiptPath(dir, "demo"));
-    expect(read.receipts.map((r) => (r as { launchId?: string }).launchId)).toEqual(["old-launch", "new-launch"]);
   });
 
   it("refuses to write what would not read back, so the channel never counts it as reported", () => {

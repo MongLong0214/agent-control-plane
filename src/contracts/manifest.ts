@@ -207,7 +207,7 @@ export const projectManifestSchema = z
         contractDelayHours: z.number().int().min(1).default(24),
         /**
          * Each role's recovery commands, by `verificationCommands` id. Backup and restore run in CI, TRUSTED_CI or
-         * BOTH_REQUIRED: a sandboxed command gets no credentials (ADR-0004), so ACP cannot back up production itself.
+         * BOTH_REQUIRED: a verification command gets no credentials, so ACP cannot back up production itself.
          */
         recovery: z
           .array(

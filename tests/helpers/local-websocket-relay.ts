@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
+import { createServer as createTlsServer } from "node:https";
 import type { AddressInfo, Socket } from "node:net";
 
 import type { BuzzMentionEvent } from "../../src/buzz/buzz-mention-subscriber.ts";
@@ -34,7 +35,7 @@ export interface LocalRelayConnection {
 }
 
 export interface LocalWebSocketRelay {
-  /** `ws://127.0.0.1:<port>`: the address a test's socket factory dials. */
+  /** `ws://127.0.0.1:<port>` (`wss://` when started with `tls`): the address a test's socket factory dials. */
   readonly url: string;
   readonly connections: LocalRelayConnection[];
   /** Connections opened from now on start silent; existing ones are unchanged. */
@@ -44,8 +45,13 @@ export interface LocalWebSocketRelay {
    * A `REQ` past it is ended with `CLOSED` and `restricted: too many subscriptions`, as a relay does.
    */
   maxSubscriptionsPerConnection: number | null;
-  /** How the relay answers an `EVENT` a client publishes, with its `OK`; `null` (the default) answers nothing. */
-  onEvent: ((event: BuzzMentionEvent, connection: LocalRelayConnection) => { readonly ok: boolean; readonly message: string }) | null;
+  /** How the relay answers an `EVENT` a client publishes, with its `OK`, now or once a promise settles; `null` (the default) answers nothing. */
+  onEvent:
+    | ((
+        event: BuzzMentionEvent,
+        connection: LocalRelayConnection,
+      ) => { readonly ok: boolean; readonly message: string } | Promise<{ readonly ok: boolean; readonly message: string }>)
+    | null;
   /**
    * Stores an event and pushes it to every matching subscription on an answering connection.
    * `push: false` stores it only: a request finds it, and no open subscription is told.
@@ -116,12 +122,16 @@ const matches = (filter: Record<string, unknown>, event: BuzzMentionEvent): bool
   return (typeof since !== "number" || event.created_at >= since) && (typeof until !== "number" || event.created_at <= until);
 };
 
-export const startLocalWebSocketRelay = async (): Promise<LocalWebSocketRelay> => {
+/** `tls`: a key and certificate to serve `wss://` with, for a client that dials the relay by URL as a channel process does. */
+export const startLocalWebSocketRelay = async (
+  options: { readonly tls?: { readonly key: string | Buffer; readonly cert: string | Buffer } } = {},
+): Promise<LocalWebSocketRelay> => {
   const stored: BuzzMentionEvent[] = [];
   const connections: LocalRelayConnection[] = [];
-  const server = createServer((_request, response) => {
+  const refuse = (_request: unknown, response: { writeHead(status: number): { end(): void } }): void => {
     response.writeHead(426).end();
-  });
+  };
+  const server = options.tls === undefined ? createServer(refuse) : createTlsServer(options.tls, refuse);
 
   /**
    * The stored events a `REQ` is answered with. A filter's `limit` keeps its newest that many, as a
@@ -167,8 +177,9 @@ export const startLocalWebSocketRelay = async (): Promise<LocalWebSocketRelay> =
       say(connection, ["EOSE", id]);
     } else if (message[0] === "EVENT" && relay.onEvent !== null) {
       const event = message[1] as BuzzMentionEvent;
-      const { ok, message: said } = relay.onEvent(event, connection);
-      say(connection, ["OK", event.id, ok, said]);
+      const answer = relay.onEvent(event, connection);
+      if (answer instanceof Promise) void answer.then(({ ok, message: said }) => say(connection, ["OK", event.id, ok, said]));
+      else say(connection, ["OK", event.id, answer.ok, answer.message]);
     } else if (message[0] === "CLOSE") {
       connection.closes.push(message[1] as string);
       connection.subscriptions.delete(message[1] as string);
@@ -226,7 +237,7 @@ export const startLocalWebSocketRelay = async (): Promise<LocalWebSocketRelay> =
   const { port } = server.address() as AddressInfo;
 
   const relay: LocalWebSocketRelay = {
-    url: `ws://127.0.0.1:${port}`,
+    url: `${options.tls === undefined ? "ws" : "wss"}://127.0.0.1:${port}`,
     connections,
     silentForNewConnections: false,
     maxSubscriptionsPerConnection: null,

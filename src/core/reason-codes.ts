@@ -212,6 +212,13 @@ export const ReasonCode = {
   RUN_OWNER_REVOKED: "RUN_OWNER_REVOKED",
   RUN_DISPATCH_BLOCKED_CTO_DRAINING: "RUN_DISPATCH_BLOCKED_CTO_DRAINING",
   RUN_QUEUED_AWAITING_CTO: "RUN_QUEUED_AWAITING_CTO",
+  /**
+   * A run's start or a write on a repository whose checks a serving daemon has not finished, or found failing
+   * (`WorkReadiness`). Nothing is recorded as an attempt: the work resumes once a check of the repository passes.
+   */
+  WORK_NOT_READY: "WORK_NOT_READY",
+  /** A write by work a daemon set off and then stopped (`background-work.ts`): refused, nothing written. */
+  BACKGROUND_WORK_STOPPED: "BACKGROUND_WORK_STOPPED",
 
   // --- task ----------------------------------------------------------------
   TASK_DEPENDENCY_UNSATISFIED: "TASK_DEPENDENCY_UNSATISFIED",
@@ -496,6 +503,11 @@ export const ReasonCode = {
   REVIEW_REVISE: "REVIEW_REVISE",
   REVIEW_BLOCK: "REVIEW_BLOCK",
   REVIEW_OMITTED_ITEMS_PRESENT: "REVIEW_OMITTED_ITEMS_PRESENT",
+  /**
+   * A review that named no defect and could not judge the candidate for missing evidence. It is not a judged return:
+   * the CTO gets every missing item and one supplement round; a second one in a row stops the run with a CEO escalation.
+   */
+  REVIEW_EVIDENCE_INSUFFICIENT: "REVIEW_EVIDENCE_INSUFFICIENT",
   REVIEW_MANUAL_INVOCATION_DENIED: "REVIEW_MANUAL_INVOCATION_DENIED",
   /**
    * F1 — a result_submit refused before any verification or review: the same unchanged candidate already went
@@ -1206,6 +1218,11 @@ export const ReasonCode = {
    * label other than exactly "service". v47 refuses to install its guard over it; nothing is changed.
    */
   OWNER_DECISION_LABEL_PREDATES_GUARD: "OWNER_DECISION_LABEL_PREDATES_GUARD",
+  /**
+   * #1551. The database is older than the oldest schema version this build opens (v61). Nothing is
+   * changed; there is no upgrade path from it, and the way back is a v61 backup.
+   */
+  SCHEMA_VERSION_UNSUPPORTED: "SCHEMA_VERSION_UNSUPPORTED",
   FINALIZATION_ATTEMPT_STALE: "FINALIZATION_ATTEMPT_STALE",
   FINALIZATION_COMPENSATION_REQUIRED: "FINALIZATION_COMPENSATION_REQUIRED",
   /**

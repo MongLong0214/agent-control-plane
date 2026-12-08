@@ -5,7 +5,7 @@ import { digestOf } from "../../src/core/digest.ts";
 import { isAcpError } from "../../src/core/errors.ts";
 import { systemClock } from "../../src/core/clock.ts";
 import { ExecutionMode, Role, RunKind, RunState, SessionLifecycle, roleKeyFor } from "../../src/domain/types.ts";
-import { ScriptedAdapter } from "../../src/runtime/scripted-adapter.ts";
+import { ScriptedAdapter } from "./scripted-adapter.ts";
 import { HeadlessRuntimeDouble } from "./headless-runtime.ts";
 import type { TelegramBotTransport } from "../../src/ingress/telegram-polling.ts";
 import type { TelegramUpdate } from "../../src/ingress/telegram.ts";
@@ -370,6 +370,9 @@ try {
       if (expectPromptFlow) {
         if (!context.telegram) throw new Error("Telegram startup test did not compose the listener");
         const gateItem = "owner confirms prompt";
+        // Work runs once the start's deferred checks, the database's full integrity check among them, have passed, and
+        // the start's own resumption has run: a run created before then would be dispatched by it, not by this script.
+        await context.daemon.startupChecksSettled();
         const ceoSession = context.cp.sessions.create({ provider: "claude", model: "startup-test-ceo" });
         const ceoReady = context.cp.sessions.transition(
           ceoSession.sessionId,
@@ -536,6 +539,8 @@ try {
         const sessionsBefore = context.cp.db
           .all<{ session_id: string }>(`SELECT session_id FROM sessions ORDER BY session_id`, [])
           .map((row) => row.session_id);
+        // The capacity probes a start runs once it has returned are its own children, not the turn's.
+        await context.daemon.startupChecksSettled();
         const childrenBefore = childPids();
 
         const message = {

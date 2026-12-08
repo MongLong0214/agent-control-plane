@@ -3,9 +3,11 @@ import { type Decision, allow, deny } from "../core/errors.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
 import type { AuditLog } from "../db/audit.ts";
 import type { Db } from "../db/database.ts";
+import { EVERY_REPOSITORY_REACHED, FAILURE_CLEARED_REPORT, PROBING_DOCTOR_REPORT } from "../doctor/probing-reports.ts";
 import { OWNERLESS_STALL_ROUTED, runProgressAt } from "../doctor/watchdog.ts";
 import { isTerminal } from "../domain/run-state.ts";
 import { Role, type RoleBinding, RunState, roleKeyFor } from "../domain/types.ts";
+import { ceoNoticeBacklogSql } from "../outbox/ceo-notification-route.ts";
 import { MessageKind } from "../outbox/envelope.ts";
 import { type Outbox, type OutboxMessage, outboxDeliveryReadback } from "../outbox/outbox.ts";
 import type { BindingRegistry } from "../session/binding-registry.ts";
@@ -152,6 +154,12 @@ export interface Incident {
   describe?: () => Record<string, unknown>;
   /** The delivery record's own evidence; by default the payload without `whyItMatters`. */
   record?: Record<string, unknown>;
+  /**
+   * A delivery queued while the CEO had no route (backlog, `ceoNoticeBacklogSql`) does not stand for this incident: a new
+   * notice is minted beside it under its own id, and the backlog stays as it is. A refused start's stall notice (#1189 D1)
+   * sets it, since its restricted transport sends only what it names and never backlog.
+   */
+  replacesBacklog?: boolean;
 }
 
 export const correlationOf = (cls: IncidentClass, subject: string): string => `ceo-incident:${cls}:${subject}`;
@@ -186,7 +194,7 @@ export interface NoticeStatus {
  * progress, which is a row of the run as often as an event.
  */
 export interface Resolution {
-  kind: "RUN_GONE" | "RUN_ENDED" | "CEO_DECISION" | "RUN_PROGRESSED" | "DAEMON_STARTED";
+  kind: "RUN_GONE" | "RUN_ENDED" | "CEO_DECISION" | "RUN_PROGRESSED" | "DAEMON_STARTED" | "FAILURE_CLEARED";
   eventId: number | null;
 }
 
@@ -199,12 +207,16 @@ export const DAEMON_START_SUBJECT = "daemon-start";
  * ("the start is refused and ACP's action path is not running") is stale for every holder, the current one
  * included (`withdrawResolvedNotices`). A later stall is a new episode (its id is bounded by that start).
  */
-const daemonStartResolution = (db: Pick<Db, "get">, incident: Incident): Resolution | null => {
-  const opened = incident.openedEventId ?? db.get<{ event_id: number | null }>(
+/** When an incident not about a run opened: `openedEventId`, else its first delivery record. */
+const daemonIncidentOpened = (db: Pick<Db, "get">, incident: Incident): number | null =>
+  incident.openedEventId ?? db.get<{ event_id: number | null }>(
     `SELECT MIN(event_id) AS event_id FROM audit_events WHERE run_id IS NULL AND kind = ?
        AND json_extract(evidence_json, '$.correlation') = ? AND json_extract(evidence_json, '$.episode') = ?`,
     [CLASS_RULES[incident.cls].record, correlationOf(incident.cls, incident.subject), incident.episode],
   )?.event_id ?? null;
+
+const daemonStartResolution = (db: Pick<Db, "get">, incident: Incident): Resolution | null => {
+  const opened = daemonIncidentOpened(db, incident);
   if (opened === null) return null;
   const started = db.get<{ event_id: number }>(
     `SELECT event_id FROM audit_events WHERE kind = 'DAEMON_STARTED' AND event_id > ? ORDER BY event_id LIMIT 1`,
@@ -215,6 +227,46 @@ const daemonStartResolution = (db: Pick<Db, "get">, incident: Incident): Resolut
 
 const isDaemonStartIncident = (incident: Incident): boolean =>
   incident.cls === IncidentClass.RESOURCE_STALLED && incident.subject === DAEMON_START_SUBJECT && incident.runId === null;
+
+/**
+ * The subject of a serving daemon's failures, one incident per failure (`describeServingStall`), its episode the failure
+ * and when it began: `<code>|<scope>|<since>`, or `TRANSIENT|<since>` for a crash loop of transient failures.
+ */
+export const SERVING_STALL_SUBJECT = "daemon-serving";
+
+const isServingIncident = (incident: Incident): boolean =>
+  incident.cls === IncidentClass.RESOURCE_STALLED && incident.subject === SERVING_STALL_SUBJECT && incident.runId === null;
+
+/**
+ * A serving failure is resolved by evidence that it is gone, recorded after it opened: a probing doctor's record that
+ * reached its scope and did not find it (`FAILURE_CLEARED_REPORT`; a repository the sweep did not reach is no such
+ * evidence); for a crash loop, one that reached every repository and found nothing blocking; for a failed full
+ * integrity check, a later one that passed (DATABASE_INTEGRITY_VERIFIED). A start alone resolves none of them.
+ */
+const servingResolution = (db: Pick<Db, "get">, incident: Incident): Resolution | null => {
+  const opened = daemonIncidentOpened(db, incident);
+  if (opened === null) return null;
+  const parts = incident.episode.split("|");
+  const code = parts[0] ?? "";
+  const scope = parts.slice(1, -1).join("|");
+  const cleared = code === "DATABASE_INTEGRITY_FAILED"
+    ? db.get<{ event_id: number }>(
+      `SELECT event_id FROM audit_events WHERE kind = 'DATABASE_INTEGRITY_VERIFIED' AND event_id > ? ORDER BY event_id LIMIT 1`,
+      [opened],
+    )
+    : code === "TRANSIENT"
+      ? db.get<{ event_id: number }>(
+        `SELECT event_id FROM audit_events WHERE event_id > ? AND ${PROBING_DOCTOR_REPORT} AND ${EVERY_REPOSITORY_REACHED}
+            AND NOT EXISTS (SELECT 1 FROM json_each(evidence_json, '$.findings') AS b WHERE json_extract(b.value, '$.blocking') = 1)
+          ORDER BY event_id LIMIT 1`,
+        [opened],
+      )
+      : db.get<{ event_id: number }>(
+        `SELECT event_id FROM audit_events WHERE event_id > ? AND ${FAILURE_CLEARED_REPORT} ORDER BY event_id LIMIT 1`,
+        [opened, code, scope, scope],
+      );
+  return cleared ? { kind: "FAILURE_CLEARED", eventId: cleared.event_id } : null;
+};
 
 /**
  * Whether the run progressed past `episode` (F3-1: its latest progress is no longer the one the episode names).
@@ -303,6 +355,15 @@ export interface NoticeDelivery {
 
 const UNSETTLED = new Set(["PENDING", "IN_FLIGHT", "SENT"]);
 
+/** Which of these deliveries are backlog (`ceoNoticeBacklogSql`). */
+const backlogOf = (db: Pick<Db, "all">, deliveries: NoticeStatus["deliveries"]): Set<string> => deliveries.length === 0
+  ? new Set()
+  : new Set(db.all<{ message_id: string }>(
+    `SELECT o.message_id FROM outbox o WHERE o.message_id IN (${deliveries.map(() => "?").join(", ")})
+       AND ${ceoNoticeBacklogSql("o")}`,
+    deliveries.map((delivery) => delivery.messageId),
+  ).map((row) => row.message_id));
+
 const deliveriesOf = (db: Pick<Db, "all">, incident: Incident): NoticeStatus["deliveries"] => {
   const prefix = episodePrefix(incident);
   return db.all<{ message_id: string; status: string; binding_generation: number }>(
@@ -352,10 +413,12 @@ const incidentOpenedEventId = (db: Pick<Db, "get">, incident: Incident & { runId
  *   episode's notice stands for all of them, whichever delivered it (H7-1).
  * An incident never delivered has not opened, so only RUN_GONE resolves it. An incident not about a run (a
  * role's stalled messages, a session) has no such evidence; its detector stops stating it when it clears.
- * The daemon-start incident is the exception: DAEMON_STARTED, a successful start after it opened.
+ * The daemon-start incident is the exception: DAEMON_STARTED, a successful start after it opened. So is a serving
+ * daemon's failure: FAILURE_CLEARED, a later check that reached it and did not find it (`servingResolution`).
  */
 export const resolutionOf = (db: Pick<Db, "get" | "all">, incident: Incident): Resolution | null => {
   if (isDaemonStartIncident(incident)) return daemonStartResolution(db, incident);
+  if (isServingIncident(incident)) return servingResolution(db, incident);
   if (incident.runId === null || incident.subject !== incident.runId) return null;
   const run = db.get<{ state: RunState }>(`SELECT state FROM runs WHERE run_id = ?`, [incident.runId]);
   if (!run) return { kind: "RUN_GONE", eventId: null };
@@ -429,7 +492,8 @@ const incidentOfNotice = (runId: string | null, payloadJson: string): Incident |
  * late notice of a decision that holder already made executes nothing (the decision door refuses it again),
  * and one being sent (IN_FLIGHT) is that send's. A resolved daemon-start notice still PENDING is withdrawn from
  * the current holder too: it was resolved by no decision of theirs, and delivered late it would state as
- * current a stall that a successful start ended (#1189 I3-2).
+ * current a stall that a successful start ended (#1189 I3-2). So is a resolved serving failure's: delivered late it
+ * would state as current a failure a later check found gone.
  */
 export const withdrawResolvedNotices = (
   db: Db,
@@ -444,10 +508,15 @@ export const withdrawResolvedNotices = (
     `SELECT message_id, run_id, role_key, target_session_id, binding_generation, status, payload_json FROM outbox
       WHERE kind = 'CEO_NOTIFICATION' AND status IN ('PENDING', 'SENT')
         AND (binding_generation <> ? OR target_session_id <> ?
-          OR (status = 'PENDING' AND json_valid(payload_json) = 1 AND json_extract(payload_json, '$.correlation') = ?))
+          OR (status = 'PENDING' AND json_valid(payload_json) = 1 AND json_extract(payload_json, '$.correlation') IN (?, ?)))
         AND json_valid(payload_json) = 1 AND json_extract(payload_json, '$.correlation') LIKE 'ceo-incident:%'
+        AND NOT ${ceoNoticeBacklogSql("outbox")}
       ORDER BY created_at, rowid`,
-    [holder.generation, holder.sessionId, correlationOf(IncidentClass.RESOURCE_STALLED, DAEMON_START_SUBJECT)],
+    [
+      holder.generation, holder.sessionId,
+      correlationOf(IncidentClass.RESOURCE_STALLED, DAEMON_START_SUBJECT),
+      correlationOf(IncidentClass.RESOURCE_STALLED, SERVING_STALL_SUBJECT),
+    ],
   );
   for (const row of rows) {
     const incident = incidentOfNotice(row.run_id, row.payload_json);
@@ -768,7 +837,7 @@ export const settleConcludedNotices = (db: Db, audit: AuditLog): string[] => {
   const rows = db.all<NoticeRow>(
     `SELECT message_id, idempotency_key, run_id, role_key, target_session_id, binding_generation, status, reason_code,
             attempts, failure_class, payload_json FROM outbox
-      WHERE kind = 'CEO_NOTIFICATION' AND status IN ('PENDING', 'SENT')
+      WHERE kind = 'CEO_NOTIFICATION' AND status IN ('PENDING', 'SENT') AND NOT ${ceoNoticeBacklogSql("outbox")}
       ORDER BY created_at, rowid`,
   );
   for (const row of rows) {
@@ -864,7 +933,12 @@ export const deliverIncident = (ports: NoticePorts, incident: Incident): Decisio
     if (status.state === "RESOLVED") {
       return allow(ReasonCode.CEO_INCIDENT_RESOLVED, { state: "RESOLVED", messageId: null, created: false, redelivery: false });
     }
-    const live = status.deliveries.find((delivery) => UNSETTLED.has(delivery.status));
+    const backlog = incident.replacesBacklog === true ? backlogOf(ports.db, status.deliveries) : new Set<string>();
+    const deliveries = status.deliveries.filter((delivery) => !backlog.has(delivery.messageId));
+    const state: NoticeState = deliveries.length === 0 ? "NOT_ENQUEUED"
+      : deliveries.some((delivery) => UNSETTLED.has(delivery.status)) ? "ENQUEUED"
+        : deliveries.some((delivery) => delivery.status === "ACKED") ? "ACKED" : "REJECTED";
+    const live = deliveries.find((delivery) => UNSETTLED.has(delivery.status));
     if (live) return covered(ports, incident, "ENQUEUED", live.messageId);
     const ceo = ports.bindings.active(roleKeyFor(Role.CEO));
     if (!ceo) {
@@ -874,14 +948,16 @@ export const deliverIncident = (ports: NoticePorts, incident: Incident): Decisio
       });
     }
     const rule = CLASS_RULES[incident.cls];
-    const redelivery = status.state !== "NOT_ENQUEUED";
+    const redelivery = state !== "NOT_ENQUEUED";
     if (redelivery) {
-      const toCurrent = status.deliveries.find((delivery) => delivery.generation === ceo.bindingGeneration);
+      const toCurrent = deliveries.find((delivery) => delivery.generation === ceo.bindingGeneration);
       if (toCurrent || !rule.redeliverToNewCeo) {
-        return covered(ports, incident, status.state, (toCurrent ?? status.deliveries.at(-1))?.messageId ?? null);
+        return covered(ports, incident, state, (toCurrent ?? deliveries.at(-1))?.messageId ?? null);
       }
     }
-    const key = deliveryKey(incident, ceo.bindingGeneration);
+    // Beside a backlog notice to this generation, under its own key: replaying that key would name the backlog again.
+    const beside = status.deliveries.filter((delivery) => backlog.has(delivery.messageId) && delivery.generation === ceo.bindingGeneration).at(-1);
+    const key = `${deliveryKey(incident, ceo.bindingGeneration)}${beside ? `|after:${beside.messageId}` : ""}`;
     const payload = incident.describe ? { ...incident.payload, ...incident.describe() } : incident.payload;
     let refusal: { reasonCode: ReasonCode; outcome: "REFUSED" | "UNKNOWN"; error?: string } | null = null;
     try {

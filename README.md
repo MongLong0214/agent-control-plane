@@ -54,7 +54,7 @@ The owner is not a role. Owner decisions arrive through authenticated ingress, a
 
 1. The CEO creates a run (`run_create`) and dispatches it (`run_dispatch`). A run has an execution mode of `SIMPLE`, `STANDARD` or `GUARDED`.
 2. The CTO submits a plan (`plan_submit`). Workers build in disposable worktrees under resource claims.
-3. The candidate is frozen. Verification commands run against that snapshot and the approved contract digest in a seatbelt sandbox.
+3. The candidate is frozen. Verification commands run against that snapshot and the approved contract digest in a disposable worktree.
 4. After verification passes, the control plane starts a blind review itself. No CTO or CEO operation requests or skips it.
 5. With the CTO's final approval and no blocker findings, the daemon assembles the production-ready packet. On the CEO's `CONFIRM`, the daemon publishes `acp-production-gate`, merges, and runs post-merge verification.
 
@@ -90,7 +90,7 @@ Each invariant is enforced at the lowest layer that can see the violation, in ty
 
 ## Requirements
 
-- macOS. The verification and reviewer sandboxes use `sandbox-exec` seatbelt profiles, and CI runs the main job on `macos-15`.
+- macOS. The worker and reviewer sandboxes use `sandbox-exec` seatbelt profiles, and CI runs the main job on `macos-15`.
 - Node `^22.18.0 || >=24` (`engines` in [`package.json`](package.json)). CI uses `22.23.2`.
 - [pnpm](https://pnpm.io/). Installing also builds this project's native addons through `postinstall` ([ADR-0010](docs/adr/ADR-0010-native-addon-build-and-load-convention.md)), so a C/C++ toolchain is needed.
 
@@ -194,7 +194,7 @@ For health, run `agentctl doctor`, or read the latest report the daemon wrote to
 ## Security model
 
 - **Credentials.** The GitHub authority credential is held in a local secret store outside every project repository and is read only by the daemon. It is never placed in the environment of a CTO, worker, reviewer or verification subprocess. The MCP and operator tokens are distinct and not stored in the plist.
-- **Verification sandbox.** Only the pinned manifest's declared commands run, against a disposable worktree, with a constructed environment and time, memory and output limits. A seatbelt profile confines writes and, by default, denies network access. If confinement is unavailable, the command does not run ([ADR-0004](docs/adr/ADR-0004-verification-sandbox-isolation.md)).
+- **Verification commands.** Only the pinned manifest's declared commands run, against a disposable worktree, in their own process group, with a constructed environment and time, memory and output limits. A command whose contract says `network: "deny"` (the default) runs under a seatbelt profile that denies the network, and is refused if that profile cannot be applied.
 - **Blind reviewers.** Review is packet-only, with network egress limited to the selected provider through a loopback proxy. A failed isolation probe is `ISOLATION_LOST` ([reviewer egress](docs/reviewer-egress.md)).
 - **Merge gate.** A gate is trusted by creator identity, payload digest and exact head, not by its name ([ADR-0005](docs/adr/ADR-0005-trusted-github-credential-and-gate-provenance.md)).
 - **Local surfaces and ingress.** Sockets sit in an owner-only directory. Owner and actor messages are admitted by `IngressGuard` against declared identities, with replay protection ([ADR-0009](docs/adr/ADR-0009-owner-ingress-is-the-front-door.md)).
@@ -213,23 +213,18 @@ Stated residuals and private vulnerability reporting are in [docs/SECURITY.md](d
 ## Development
 
 ```bash
-pnpm hooks:install   # chain this repository's git hooks
-pnpm hooks:check     # prove each hook refuses the case it names
-pnpm gates           # the CI verification sequence, locally
+pnpm gates           # typecheck, lint, build and test — what CI runs
 ```
 
 Individual checks:
 
 | Script | Purpose |
 |---|---|
-| `pnpm test` | Full vitest run (`test:unit`, `test:scenarios` and `test:e2e` run the parts) |
+| `pnpm test` | Full vitest run (`test:unit` and `test:scenarios` run the parts) |
 | `pnpm typecheck` | `tsc --noEmit` |
 | `pnpm lint` | `eslint .` |
-| `pnpm ci:preflight` | Checks workflow `pnpm` commands exist and `run:` steps parse |
-| `pnpm reason-codes` | Reason codes are an external contract; refuses renamed or removed ones |
-| `pnpm migrations:check` | A written database migration must not change |
 
-CI is [`.github/workflows/ci.yml`](.github/workflows/ci.yml). A `gates` job runs `pnpm gates --no-tests`, test shards run `pnpm gates --tests-only`, and a final `verify` job requires all of them. The gate list is the single manifest [`scripts/lib/prepush-gates.mjs`](scripts/lib/prepush-gates.mjs), shared by CI and `pnpm gates`.
+CI is [`.github/workflows/ci.yml`](.github/workflows/ci.yml): one job runs typecheck, lint and build, four shards run the suite, and a final `verify` job requires all of them.
 
 Before a change, read [CONTRIBUTING](docs/CONTRIBUTING.md). Give an enforcement change a proof that its test fails when the enforcement is removed, and never present a fixture or local test as live GitHub, Buzz, Telegram, launchd or provider evidence. Pull requests are merged with `pnpm merge <number> --subject <text> --body-file <path>`.
 

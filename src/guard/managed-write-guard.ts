@@ -6,6 +6,7 @@ import type { Clock } from "../core/clock.ts";
 import { isoPlus } from "../core/clock.ts";
 import { type Decision, allow, deny, fail } from "../core/errors.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
+import { type WorkReadiness, workHoldEvidence, workHoldReason } from "../core/work-readiness.ts";
 import type { AuditLog } from "../db/audit.ts";
 import type { Db } from "../db/database.ts";
 import { Role, RunState, roleKeyFor } from "../domain/types.ts";
@@ -285,6 +286,8 @@ export type GuardEffect<T> = (context: { readonly grant: GuardGrant }) => T | Pr
 export interface ManagedWriteGuardOptions {
   /** Explicit independent-artifact roots. An empty list permits no DIRECT mutations. */
   directWriteRoots?: readonly string[];
+  /** Whether the repository a write reaches may take work; absent, every repository may (`WorkReadiness`). */
+  workReadiness?: WorkReadiness;
 }
 
 interface RunAuthRow {
@@ -448,6 +451,7 @@ export class ManagedWriteGuard {
   readonly #sourceReadLeases = new Map<string, SourceReadLease>();
   readonly #sourceReadLeasesByRepository = new Map<string, Set<string>>();
   readonly #directWriteRoots: readonly string[];
+  readonly #workReadiness: WorkReadiness | null;
   #daemonFinalizerAuthorityClaimed = false;
   #repairWorktreeAuthorityClaimed = false;
   #bootstrapManifestAuthorityClaimed = false;
@@ -464,6 +468,7 @@ export class ManagedWriteGuard {
       throw new Error("direct write roots must be absolute paths");
     }
     this.#directWriteRoots = Object.freeze([...new Set(roots.map((root) => this.probe.canonical(root)))]);
+    this.#workReadiness = options.workReadiness ?? null;
   }
 
   /** Claimed once by the composition root before it exposes any request-facing ports. */
@@ -1376,7 +1381,17 @@ export class ManagedWriteGuard {
     // `HELD` is what the partial unique indexes enforce. Expire stale leases in the
     // same immediate transaction that reads claims, so a lease is never ignored by the
     // guard while it still occupies the database coordination slot (#358).
-    return this.db.tx(() => this.decideWrite(request));
+    const decided = this.db.tx(() => this.decideWrite(request));
+    // A write the guard would grant still waits while the repository it reaches has not passed a serving daemon's
+    // checks. Asked on the resolved target, at evaluation and again before the effect (`revalidate`).
+    if (!decided.allowed) return decided;
+    const hold = this.#workReadiness?.hold(decided.value.repositoryIdentity) ?? null;
+    if (!hold) return decided;
+    return deny(ReasonCode.WORK_NOT_READY, `${workHoldReason(hold)}; the write waits until it does`, {
+      operation: request.operation,
+      repositoryIdentity: decided.value.repositoryIdentity,
+      ...workHoldEvidence(hold),
+    });
   }
 
   private decideWrite(request: GuardRequest): Decision<GuardGrant> {

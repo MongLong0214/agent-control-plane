@@ -297,9 +297,8 @@ main 에 넣으면 세 레인이 전부 재번호를 받는다. 코드 참조 20
 
 ### 이 저장소에 이미 있는 같은 원칙
 
-`src/core/reason-codes.ts` 에 270개 코드가 있고 `scripts/verify-reason-codes.mjs` 가 그중
-`PUBLISHED` 38개를 append-only 로 강제한다 — 발행된 코드는 삭제도 개명도 안 된다. 그게 정확히
-위 규범 1의 구현이며, 이미 한 번 실제로 작동했다: 용어 확정문의 `actor` → `channel identity`
+`src/core/reason-codes.ts` 의 발행된 코드는 삭제도 개명도 안 된다. 그게 정확히
+위 규범 1이며, 이미 한 번 실제로 작동했다: 용어 확정문의 `actor` → `channel identity`
 개명이 `INGRESS_ACTOR_NOT_ALLOWLISTED` 에는 적용되지 **않는다**. 산문은 고치되 발행된 코드는
 그대로 둔다. 외부 계약이 개명보다 우선한다.
 

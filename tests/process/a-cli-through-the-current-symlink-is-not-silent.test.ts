@@ -43,8 +43,7 @@ beforeEach(() => clearSessionMessagingEnv());
  *
  * Each entrypoint decided whether it was the running program with
  * `import.meta.url === pathToFileURL(process.argv[1]).href` (agentctl, state-admin,
- * rollback-pair), `fileURLToPath(import.meta.url) === resolve(process.argv[1])` (agentcpd), or
- * `import.meta.url === new URL(\`file://${"$"}{entry}\`).href` (hermes-ceo, hermes-tool-bridge).
+ * rollback-pair) or `fileURLToPath(import.meta.url) === resolve(process.argv[1])` (agentcpd).
  * `import.meta.url` is always the realpath Node resolved the module through; `process.argv[1]` is
  * whatever path the caller passed. Handing that comparison a symlinked `argv[1]` never matches, so
  * the module's own `main()` guard never fires. Measured directly before this fix:
@@ -52,10 +51,9 @@ beforeEach(() => clearSessionMessagingEnv());
  * ~/.agent-control-plane/current/dist/cli/agentctl.js attach canonical-cto --bogus` exited 0 and
  * printed nothing, where the identical argv through the real (unsymlinked) path printed a
  * selector error on stderr and exited 2. A silent exit 0 here is not "nothing to do" — it is the
- * attach relay, the restore, the migration, or the Hermes CEO relay never having run.
+ * attach relay, the restore, or the migration never having run.
  *
- * This runs the *built* `dist/cli/agentctl.js`, `dist/db/state-admin.js`,
- * `dist/runtime/hermes-tool-bridge.js`, `dist/runtime/hermes-ceo.js` and
+ * This runs the *built* `dist/cli/agentctl.js`, `dist/db/state-admin.js` and
  * `dist/deploy/rollback-pair.js` (not the source; `pnpm build` must have already run) through a
  * fresh symlink standing in for `current`, and compares that run against the same argv through
  * the real path. The comparison, rather than a hardcoded exit code, is the assertion that must
@@ -75,13 +73,9 @@ beforeEach(() => clearSessionMessagingEnv());
 const REPO_ROOT = process.cwd();
 const AGENTCTL_REL = join("dist", "cli", "agentctl.js");
 const STATE_ADMIN_REL = join("dist", "db", "state-admin.js");
-const HERMES_TOOL_BRIDGE_REL = join("dist", "runtime", "hermes-tool-bridge.js");
-const HERMES_CEO_REL = join("dist", "runtime", "hermes-ceo.js");
 const ROLLBACK_PAIR_REL = join("dist", "deploy", "rollback-pair.js");
 const AGENTCTL = join(REPO_ROOT, AGENTCTL_REL);
 const STATE_ADMIN = join(REPO_ROOT, STATE_ADMIN_REL);
-const HERMES_TOOL_BRIDGE = join(REPO_ROOT, HERMES_TOOL_BRIDGE_REL);
-const HERMES_CEO = join(REPO_ROOT, HERMES_CEO_REL);
 const ROLLBACK_PAIR = join(REPO_ROOT, ROLLBACK_PAIR_REL);
 
 /**
@@ -107,20 +101,6 @@ const runThroughCurrentSymlink = (
 
 /** Every env `runThroughCurrentSymlink` handed a child, newest last, for the R1154-01 witness. */
 const handedEnvs: NodeJS.ProcessEnv[] = [];
-
-/**
- * Scrubbed of the four variables `hermes-ceo`'s `main()` requires before it does anything else,
- * so the case below takes that cheap, no-socket early return regardless of what this process's
- * own ambient environment happens to carry.
- */
-const withoutHermesBootstrapEnv = (): NodeJS.ProcessEnv => {
-  const env = withoutSessionMessagingEnv(process.env);
-  delete env["ACP_HERMES_BOOTSTRAP_SOCKET"];
-  delete env["ACP_HERMES_BOOTSTRAP_TOKEN"];
-  delete env["ACP_HERMES_MCP_SOCKET"];
-  delete env["ACP_MCP_TOKEN"];
-  return env;
-};
 
 describe("a CLI run through the `current` symlink is not silent", () => {
   it("agentctl: fails the same way through the symlink as through the real path", () => {
@@ -158,53 +138,6 @@ describe("a CLI run through the `current` symlink is not silent", () => {
     const viaSymlink = runThroughCurrentSymlink(STATE_ADMIN_REL, argv);
 
     expect(direct.status, direct.stderr || direct.stdout).not.toBe(0);
-
-    expect(viaSymlink.status).toBe(direct.status);
-    expect(viaSymlink.stdout).toBe(direct.stdout);
-    expect(viaSymlink.stderr).toBe(direct.stderr);
-  });
-
-  it("hermes-tool-bridge: fails the same way through the symlink as through the real path", () => {
-    expect(
-      existsSync(HERMES_TOOL_BRIDGE),
-      `${HERMES_TOOL_BRIDGE} is missing — run pnpm build first`,
-    ).toBe(true);
-
-    // No socket path: `main()` returns its usage error before `createConnection` is ever called,
-    // so this is the cheap, side-effect-free path through an entrypoint that otherwise opens a
-    // unix socket and pipes stdio both ways.
-    const argv: string[] = [];
-    const direct = boundedSpawnSync(process.execPath, [HERMES_TOOL_BRIDGE, ...argv], {
-      encoding: "utf8",
-      env: withoutSessionMessagingEnv(process.env),
-    });
-    const viaSymlink = runThroughCurrentSymlink(HERMES_TOOL_BRIDGE_REL, argv);
-
-    expect(direct.status, direct.stderr).not.toBe(0);
-    expect(direct.stderr).toContain("usage: hermes-tool-bridge");
-
-    expect(viaSymlink.status).toBe(direct.status);
-    expect(viaSymlink.stdout).toBe(direct.stdout);
-    expect(viaSymlink.stderr).toBe(direct.stderr);
-  });
-
-  it("hermes-ceo: fails the same way through the symlink as through the real path", () => {
-    expect(existsSync(HERMES_CEO), `${HERMES_CEO} is missing — run pnpm build first`).toBe(true);
-
-    // No `--reply-command`: `main()` returns its usage error before it reads any bootstrap
-    // environment variable or opens a socket, so this is the cheap, side-effect-free path
-    // through an entrypoint that otherwise holds a live MCP connection for the life of the
-    // process.
-    const argv: string[] = [];
-    const env = withoutHermesBootstrapEnv();
-    const direct = boundedSpawnSync(process.execPath, [HERMES_CEO, ...argv], {
-      encoding: "utf8",
-      env,
-    });
-    const viaSymlink = runThroughCurrentSymlink(HERMES_CEO_REL, argv, env);
-
-    expect(direct.status, direct.stderr).not.toBe(0);
-    expect(direct.stderr).toContain("--reply-command is required");
 
     expect(viaSymlink.status).toBe(direct.status);
     expect(viaSymlink.stdout).toBe(direct.stdout);

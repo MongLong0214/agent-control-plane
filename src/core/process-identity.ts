@@ -10,11 +10,6 @@ import { DARWIN_START_TOKEN } from "./process-argv.ts";
  * be admitted as its own blind reviewer. `(pid, startedAt)` stays unique for as long as the
  * process lives, which is exactly as long as the question is being asked.
  *
- * This is the same handshake `src/verify/sandbox.ts` uses to fence a candidate, and it is
- * deliberately not shared with it: that one is async and runs inside the sandbox supervisor's
- * event loop, while session registration is synchronous and on the write path. Copying eight
- * lines is cheaper than making the supervisor's identity capture reentrant.
- *
  * Returns null rather than throwing. A pid that cannot be identified is unverifiable, and the
  * callers treat unverifiable as "resolves to nothing" — the fail-closed direction, since the
  * alternative is resolving to a session that may be the wrong one.

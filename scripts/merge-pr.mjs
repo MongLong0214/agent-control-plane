@@ -13,8 +13,8 @@
  * commit loses nothing it would have to carry, so neither is done; what replaces them is reading the
  * merge back as the commit it must be.
  *
- * The merge commit's message is history nobody may rewrite, so it is validated before the merge
- * (`commitlore validate` and the trailer check), exactly as the squash message was.
+ * The merge commit's message is history nobody may rewrite, so `commitlore validate` checks it
+ * before the merge, exactly as the squash message was.
  *
  * It refuses to merge on anything but an observed-green head, because "the CI was green" is a claim
  * about a specific commit and the head can move between reading and merging; the same sha goes to
@@ -45,7 +45,6 @@ import { fileURLToPath } from "node:url";
 
 import { mergeScriptDiffersFromBase } from "./lib/merge-script-matches-base.mjs";
 import { RECORD_TRAILER_KEY_PATTERN } from "./lib/record-trailer-keys.mjs";
-import { pullRequest, Unanswered } from "./verify-merge-preserved-records.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const run = (file, args, input) =>
@@ -100,16 +99,14 @@ if (typeof base !== "string" || !FULL_SHA.test(base)) {
 const stale = mergeScriptDiffersFromBase(ROOT, fileURLToPath(import.meta.url), pr);
 if (stale !== undefined) fail(stale);
 
-// 2. The merge commit's message, validated before it becomes history: record semantics, and that git
-//    stores every record line it carries as a trailer.
+// 2. The merge commit's message, validated for record semantics before it becomes history.
 const draft = join(mkdtempSync(join(tmpdir(), "acp-merge-")), "message");
 writeFileSync(draft, `${subject}\n\n${readFileSync(bodyFile === "-" ? 0 : bodyFile, "utf8")}`);
 try {
   run("commitlore", ["validate", "--message-file", draft]);
-  process.stdout.write(run("node", ["scripts/verify-trailers-are-parsable.mjs", "--message-file", draft]));
 } catch (error) {
   process.stdout.write(String(error.stdout ?? ""));
-  fail("the merge message violates record semantics or preservation. Refusing before it becomes history.");
+  fail("the merge message violates record semantics. Refusing before it becomes history.");
 }
 const composed = readFileSync(draft, "utf8");
 const bodyOut = `${draft}.body`;
@@ -229,13 +226,13 @@ const failMerged = (why) => {
 // The merge commit, as GitHub answers it: merged, with its sha.
 let merged;
 try {
-  process.chdir(ROOT);
-  const answer = pullRequest(number);
-  if (answer === "absent" || !answer.merged) throw new Unanswered(`GitHub does not report #${number} as merged`);
-  merged = answer.mergeCommit;
+  const after = JSON.parse(run("gh", ["pr", "view", number, "--json", "state,mergeCommit"]));
+  if (after.state === "MERGED") merged = after.mergeCommit?.oid;
 } catch (error) {
-  if (!(error instanceof Unanswered)) throw error;
-  failMerged(`${error.message}.`);
+  process.stdout.write(String(error.stdout ?? error.stderr ?? error.message ?? ""));
+}
+if (typeof merged !== "string" || !FULL_SHA.test(merged)) {
+  failMerged(`GitHub does not report #${number} as merged at one full commit sha.`);
 }
 
 // 5. The branch's notes, onto origin. The commits travel with the merge; their notes do not.

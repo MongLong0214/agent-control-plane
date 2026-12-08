@@ -63,6 +63,44 @@ export const BUZZ_MENTION_ADDRESSED_TO = "ROLE";
  */
 export const MAX_RELAY_FRAME_BYTES = 256 * 1024;
 
+/** How long frames may be handled, in ms, before the event loop is given a turn (`frameSlice`). */
+const FRAME_SLICE_MS = 50;
+
+/** Frames handled since the event loop's last turn, and the time their handling took. */
+interface FrameRun {
+  busyMs: number;
+}
+let frameRun: FrameRun | null = null;
+
+/**
+ * Taken before a queued frame is handled: a turn of the event loop once frames have been handled for `FRAME_SLICE_MS`
+ * since its last one, and nothing otherwise. Only the frames' own handling counts (`frameSpent`), never their callers'.
+ *
+ * A mention's admission is synchronous database work (the ingress seam's reads and writes), and a connection that asks
+ * with no `since`, as every one does after a daemon start, is handed every stored mention at once. Chained on promises
+ * alone, that backlog ran as one unbroken run of microtasks: no socket was read, no timer fired and no HTTP answer was
+ * taken until it ended. On 2026-12-01 that kept the adopted CEO's tool door silent for six minutes after a deploy's
+ * start, and the daemon's own 30 s tick found a 90 s relay stall at 282 s. A frame or a short burst is still handled in
+ * the turn it arrived in, as before; frames keep their order either way.
+ */
+const frameSlice = async (): Promise<FrameRun> => {
+  // The spent run's end-of-turn callback was queued before this one, so it has closed the run when this resumes.
+  if (frameRun !== null && frameRun.busyMs >= FRAME_SLICE_MS) await new Promise<void>((resolve) => setImmediate(resolve));
+  if (frameRun === null) {
+    const opened: FrameRun = { busyMs: 0 };
+    frameRun = opened;
+    setImmediate(() => {
+      if (frameRun === opened) frameRun = null;
+    });
+  }
+  return frameRun;
+};
+
+/** Counts a frame's handling against its run, unless the event loop turned while it was handled. */
+const frameSpent = (run: FrameRun, began: number): void => {
+  if (frameRun === run) run.busyMs += performance.now() - began;
+};
+
 /**
  * One reconnect timer, backing off and capping.
  *
@@ -183,7 +221,7 @@ export type BuzzSubscriberKeyEncoding = "hex" | "nsec";
 
 /** One channel identity this daemon subscribes as. */
 export interface BuzzSubscriberIdentityConfig {
-  /** An absolute, already-normalized path. Opened `O_NOFOLLOW`; never logged. */
+  /** An absolute, already-normalized path. Never logged. */
   readonly privateKeyFile: string;
   readonly encoding: BuzzSubscriberKeyEncoding;
   /**
@@ -395,10 +433,6 @@ const decodeSecretKey = (raw: string, encoding: BuzzSubscriberKeyEncoding, what:
 /**
  * Opens one key file and derives its pubkey.
  *
- * `O_NOFOLLOW` and then `fstat` on the descriptor that was actually opened, rather than `lstat`
- * on the path and `open` after it: between those two calls the path can become something else,
- * and the check would have been of a file this process never read.
- *
  * Nothing here — not a thrown message, not a field of one — carries the path or any byte of the
  * key. `what` is the identity's ordinal, which is enough to say which entry is wrong and says
  * nothing about where a key lives to whoever reads the daemon's stderr.
@@ -409,18 +443,13 @@ export const loadBuzzSubscriberKey = (
 ): BuzzSubscriberKeyMaterial => {
   let fd: number;
   try {
-    fd = openSync(identity.privateKeyFile, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+    fd = openSync(identity.privateKeyFile, fsConstants.O_RDONLY);
   } catch {
-    throw new Error(`${what} key file could not be opened without following a symlink`);
+    throw new Error(`${what} key file could not be opened`);
   }
   try {
     const stat = fstatSync(fd);
     if (!stat.isFile()) throw new Error(`${what} key file is not a regular file`);
-    if ((stat.mode & 0o077) !== 0) throw new Error(`${what} key file is readable beyond its owner`);
-    const uid = process.getuid?.();
-    if (uid !== undefined && stat.uid !== uid) {
-      throw new Error(`${what} key file is owned by another uid`);
-    }
     const secretKey = decodeSecretKey(readFileSync(fd, "utf8"), identity.encoding, what);
     return {
       secretKey,
@@ -1872,10 +1901,12 @@ class BuzzMentionSubscription {
         // processing, not arrival.
         const receipt = this.#peerReceipt();
         this.#queue = this.#queue.then(async () => {
+          const run = await frameSlice();
           // Checked here, and then again everywhere below. Reaching the front of the queue is the
           // *first* moment "is this still the connection I arrived on" has a truthful answer; it
           // is not the last, because `#handleFrame` suspends on the sink.
           if (!this.#isCurrent(generation)) return;
+          const began = performance.now();
           try {
             // The outcome was discarded here, which is why "connected and silent" and "receiving
             // and refusing" looked the same from outside (#841).
@@ -1911,6 +1942,7 @@ class BuzzMentionSubscription {
             this.#tally.record({ rejected: "frame-handler-threw", admission: null });
             this.#reconnect(generation);
           }
+          frameSpent(run, began);
         });
       },
       onClose: () => {

@@ -840,24 +840,18 @@ const lstatOrNull = (path: string): Stats | null => {
   }
 };
 
-/** Why a staging directory is not one this daemon's user owns alone, or null when it is. */
-const unownedDirectory = (stat: Stats): string | null => {
-  if (stat.isSymbolicLink()) return "a symbolic link";
-  if (!stat.isDirectory()) return "not a directory";
-  if (typeof process.getuid === "function" && stat.uid !== process.getuid()) return "owned by another user";
-  if ((stat.mode & 0o022) !== 0) return "writable by group or others";
-  return null;
-};
+/** Why a staging path is not a directory, or null when it is. */
+const unownedDirectory = (stat: Stats): string | null => (stat.isDirectory() ? null : "not a directory");
 
-/** Reads one staged file without following a symlink or blocking on a fifo, and only up to its declared size. */
+/** Reads one staged file without blocking on a fifo, and only up to its declared size. */
 const readStaged = (path: string, size: number): { bytes: Buffer } | { problem: "missing" | "mismatch" | string } => {
   let fd: number;
   try {
-    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === "ENOENT") return { problem: "missing" };
-    return { problem: code === "ELOOP" ? "a symbolic link" : `unreadable (${code ?? "error"})` };
+    return { problem: `unreadable (${code ?? "error"})` };
   }
   try {
     const stat = fstatSync(fd);

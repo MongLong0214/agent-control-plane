@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
 import { join } from "node:path";
-import { PassThrough, Writable } from "node:stream";
+import { PassThrough, type Writable } from "node:stream";
 
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -19,7 +19,6 @@ import { count } from "../helpers/adopted-ceo.ts";
 import {
   canonicalCtoFixture,
   CLAUDE,
-  CLAUDE_TOKEN,
   claudeProcess,
   CONVERSATION,
   CTO,
@@ -578,160 +577,6 @@ const answeredWithin = <T>(answer: Promise<T>, budgetMs: number): Promise<T | "u
 
 const pauseFor = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
-describe("review PR1051-R1: a reconnect comes back only to the binding and runtime it left", () => {
-  it("names the admitted role, binding and runtime in the door's acknowledgement", async () => {
-    const { subject, paths } = await started();
-    const binding = subject.h.cp.bindings.active(CTO)!;
-    const socket = createConnection(paths.reattachPath);
-    closers.push(async () => {
-      socket.destroy();
-    });
-    const first = await new Promise<string>((resolve) => {
-      let held = "";
-      socket.on("data", (chunk: Buffer) => {
-        held += chunk.toString("utf8");
-        if (held.includes("\n")) resolve(held.slice(0, held.indexOf("\n")));
-      });
-    });
-    expect(JSON.parse(first)).toEqual({
-      ok: true,
-      reasonCode: ReasonCode.OK,
-      admitted: {
-        // Review S2B-R2-01 — the role the door admitted this connection as, read from the binding.
-        roleKey: binding.roleKey,
-        assignmentId: binding.assignmentId,
-        bindingGeneration: binding.bindingGeneration,
-        sessionId: binding.sessionId,
-        sessionIncarnation: binding.sessionIncarnation,
-      },
-    });
-  });
-
-  it("refuses to reconnect when the same claude now holds another assignment and session, and claims nothing", async () => {
-    const { subject, daemon, claims, paths, r } = await attachedAndInitialized();
-    const before = subject.h.cp.bindings.active(CTO)!;
-    await daemon.stop();
-    // The same claude process, start and conversation; assignment and session 1 replaced by 2.
-    expect(subject.h.cp.bindings.revoke(CTO, "replaced across the restart").allowed).toBe(true);
-    const replacement = subject.bindTo(CLAUDE, CLAUDE_TOKEN);
-    const after = subject.h.cp.bindings.active(CTO)!;
-    expect(after.sessionId).toBe(replacement);
-    expect(after.assignmentId).not.toBe(before.assignmentId);
-    await daemon.open();
-    expect(await settles(r.exit)).toBe(ATTACH_EXIT.HANDSHAKE_REFUSED);
-    expect(r.err()).toBe("attach: reattach admitted another binding\n");
-    expect(claims).toEqual([]);
-    // The door itself admits this process under the replacement: the refusal is the relay's own.
-    const probe = relay(paths, FAST);
-    expect((await initializeWith(probe)).error).toBeUndefined();
-    probe.stdin.end();
-    expect(await settles(probe.exit)).toBe(ATTACH_EXIT.OK);
-  });
-});
-
-describe("review PR1051-R2: one wait, one connection, one deadline", () => {
-  it("destroys an abandoned restore, so its late answer cannot satisfy the next connection's initialize", async () => {
-    const { paths } = standInPaths();
-    // Connection 0 is the first admission. Connection 1 answers the replayed initialize only after
-    // the relay has given up on it. Every later connection never answers it.
-    const door = await standInDoor(paths.reattachPath, (socket, index, line) => {
-      if (line.method !== "initialize") return;
-      if (index === 0) socket.write(initializeResult(line.id));
-      if (index === 1) setTimeout(() => { if (!socket.destroyed) socket.write(initializeResult(line.id)); }, 300);
-    });
-    const r = relay(paths, FAST);
-    expect((await initializeWith(r)).error).toBeUndefined();
-    door.connections[0]!.destroy();
-    expect(await until(() => door.lines[2]?.some((line) => line.method === "initialize") === true)).toBe(true);
-    // Past the moment connection 1 answers: no connection that never answered is live, so the
-    // client's request reaches none of them and is answered "not sent".
-    await pauseFor(250);
-    const listed = await answeredWithin(r.request("tools/list", {}), 1_000);
-    expect(door.lines.slice(1).flat().filter((line) => line.method !== "initialize")).toEqual([]);
-    expect(listed).not.toBe("unanswered");
-    expect((listed as Wire).error).toMatchObject({ code: RELAY_REATTACHING_ERROR });
-    expect((listed as Wire).error?.message).toContain("was not sent");
-    // Given up on, connection 1 is closed, not left with callbacks into the relay.
-    expect(door.closed[1]).toBe(true);
-    r.stdin.end();
-    expect(await settles(r.exit)).toBe(ATTACH_EXIT.OK);
-  });
-
-  it("keeps one connection when the one it is restoring closes, instead of starting a second wait", async () => {
-    const { paths } = standInPaths();
-    // Connection 1 drops as soon as the replayed initialize arrives; every other answers it.
-    const door = await standInDoor(paths.reattachPath, (socket, index, line) => {
-      if (line.method === "ping") socket.write(`${JSON.stringify({ jsonrpc: "2.0", id: line.id, result: {} })}\n`);
-      if (line.method !== "initialize") return;
-      if (index === 1) socket.destroy();
-      else socket.write(initializeResult(line.id));
-    });
-    const r = relay(paths, FAST);
-    expect((await initializeWith(r)).error).toBeUndefined();
-    door.connections[0]!.destroy();
-    expect(await until(() => door.connections.length >= 3)).toBe(true);
-    // Long enough for a second wait, had one started, to have opened and restored its own.
-    await pauseFor(400);
-    expect(door.open()).toBe(1);
-    expect(door.connections).toHaveLength(3);
-    r.stdin.end();
-    expect(await settles(r.exit)).toBe(ATTACH_EXIT.OK);
-  });
-
-  it("exits at the wait's deadline even while a restore's own step has longer to run", async () => {
-    const { paths } = standInPaths();
-    const door = await standInDoor(paths.reattachPath, (socket, index, line) => {
-      if (line.method === "initialize" && index === 0) socket.write(initializeResult(line.id));
-    });
-    const r = relay(paths, { maxWaitMs: 100, initialDelayMs: 5, maxDelayMs: 50, attemptTimeoutMs: 1_500 });
-    expect((await initializeWith(r)).error).toBeUndefined();
-    const lostAt = Date.now();
-    door.connections[0]!.destroy();
-    expect(await settles(r.exit)).toBe(ATTACH_EXIT.UNAVAILABLE);
-    expect(Date.now() - lostAt).toBeLessThan(600);
-    expect(r.err()).toBe("attach: daemon did not return\n");
-  });
-
-  it("exits at the wait's deadline even while an admission's own step has longer to run", async () => {
-    const { paths } = standInPaths();
-    const door = await standInDoor(paths.reattachPath, (socket, _index, line) => {
-      if (line.method === "initialize") socket.write(initializeResult(line.id));
-    });
-    const r = relay(paths, { maxWaitMs: 100, initialDelayMs: 5, maxDelayMs: 50, attemptTimeoutMs: 1_500 });
-    expect((await initializeWith(r)).error).toBeUndefined();
-    // A door that accepts and never answers: each admission would wait its full step.
-    const silent: Socket[] = [];
-    door.connections[0]!.removeAllListeners("data");
-    const lostAt = Date.now();
-    const server = createServer((socket) => {
-      silent.push(socket);
-      socket.on("error", () => undefined);
-    });
-    closers.push(async () => {
-      for (const socket of silent) socket.destroy();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-    });
-    rmSync(paths.reattachPath, { force: true });
-    await new Promise<void>((resolve) => server.listen(paths.reattachPath, resolve));
-    door.connections[0]!.destroy();
-    expect(await settles(r.exit)).toBe(ATTACH_EXIT.UNAVAILABLE);
-    expect(Date.now() - lostAt).toBeLessThan(600);
-  });
-
-  it("leaves no connection open once it has given up", async () => {
-    const { paths } = standInPaths();
-    const door = await standInDoor(paths.reattachPath, (socket, index, line) => {
-      if (line.method === "initialize" && index === 0) socket.write(initializeResult(line.id));
-    });
-    const r = relay(paths, { maxWaitMs: 700, initialDelayMs: 5, maxDelayMs: 20, attemptTimeoutMs: 100 });
-    expect((await initializeWith(r)).error).toBeUndefined();
-    door.connections[0]!.destroy();
-    expect(await settles(r.exit)).toBe(ATTACH_EXIT.UNAVAILABLE);
-    expect(door.connections.length).toBeGreaterThan(2);
-    expect(await until(() => door.open() === 0, 500)).toBe(true);
-  });
-});
-
 /** A few turns of the real event loop, so socket I/O lands between fake-timer steps. */
 const ioTurns = async (): Promise<void> => {
   for (let turn = 0; turn < 5; turn += 1) await new Promise((resolve) => setImmediate(resolve));
@@ -784,88 +629,6 @@ describe("a daemon restart that outlasts any fixed wait", () => {
     expect(listed.error).toBeUndefined();
     r.stdin.end();
     expect(await settles(r.exit)).toBe(ATTACH_EXIT.OK);
-  });
-});
-
-describe("review PR1051-R3: only what a daemon confirmed is replayed", () => {
-  it("replays the initialize a daemon answered, not one sent while it was away", async () => {
-    const { paths } = standInPaths();
-    const door = await standInDoor(paths.reattachPath, (socket, _index, line) => {
-      if (line.method === "initialize") socket.write(initializeResult(line.id));
-    });
-    const r = relay(paths, FAST);
-    expect((await initializeWith(r, { name: "the-confirmed-client", version: "1" })).error).toBeUndefined();
-    door.mode = "drop";
-    door.connections[0]!.destroy();
-    const unsent = await initializeWith(r, { name: "the-unsent-client", version: "1" });
-    expect(unsent.error).toMatchObject({ code: RELAY_REATTACHING_ERROR });
-    door.mode = "admit";
-    expect(await until(() => door.lines[1]?.some((line) => line.method === "initialize") === true)).toBe(true);
-    const replayed = door.lines[1]!.filter((line) => line.method === "initialize");
-    expect(replayed.map((line) => line.params?.clientInfo)).toEqual([{ name: "the-confirmed-client", version: "1" }]);
-    r.stdin.end();
-    expect(await settles(r.exit)).toBe(ATTACH_EXIT.OK);
-  });
-});
-
-/** A client that reads until told to stop, then holds every write's callback: a stalled pipe. */
-const stallingClient = () => {
-  const held: Array<() => void> = [];
-  let stalled = false;
-  return {
-    stall: () => {
-      stalled = true;
-    },
-    stdout: (read: (chunk: Buffer) => void) =>
-      new Writable({
-        highWaterMark: 1_024,
-        write(chunk: Buffer, _encoding, callback) {
-          if (stalled) {
-            held.push(callback);
-            return;
-          }
-          read(chunk);
-          callback();
-        },
-      }),
-  };
-};
-
-describe("review PR1051-R4: nothing on the gap path is held without bound", () => {
-  it("stops reading the client while the client is not reading the relay", async () => {
-    const { paths } = standInPaths();
-    const door = await standInDoor(paths.reattachPath, (socket, _index, line) => {
-      if (line.method === "initialize") socket.write(initializeResult(line.id));
-    });
-    const client = stallingClient();
-    const r = relay(paths, FAST, { stdout: client.stdout });
-    expect((await initializeWith(r)).error).toBeUndefined();
-    client.stall();
-    door.mode = "drop";
-    door.connections[0]!.destroy();
-    await pauseFor(50);
-    for (let sent = 0; sent < 20_000; sent += 1) r.send("tools/list", {});
-    await pauseFor(200);
-    expect(r.stdout.writableLength).toBeLessThan(16 * 1_024);
-    expect(r.stdin.readableFlowing).toBe(false);
-    r.stdin.destroy();
-  });
-
-  it("exits within its flush bound when the client stopped reading", async () => {
-    const { paths } = standInPaths();
-    const door = await standInDoor(paths.reattachPath, (socket, _index, line) => {
-      if (line.method === "initialize") socket.write(initializeResult(line.id));
-    });
-    const client = stallingClient();
-    const r = relay(paths, { ...FAST, maxWaitMs: 300, flushTimeoutMs: 200 } as Partial<ReattachPolicy>, { stdout: client.stdout });
-    expect((await initializeWith(r)).error).toBeUndefined();
-    client.stall();
-    door.mode = "drop";
-    door.connections[0]!.destroy();
-    await pauseFor(30);
-    for (let sent = 0; sent < 50; sent += 1) r.send("tools/list", {});
-    expect(await settles(r.exit, 3_000)).toBe(ATTACH_EXIT.UNAVAILABLE);
-    expect(r.err()).toBe("attach: daemon did not return\n");
   });
 });
 
@@ -959,28 +722,6 @@ describe("review PR1051-R5: a claimed relay comes back after a restart too", () 
       });
     });
   }
-
-  it("review S2B-R2-01: comes back through a door that names its role, whatever role its claim receipt named", async () => {
-    // The claim's connection is admitted under no role: only the door's acknowledgement names one,
-    // so the first door admission of the claimed binding is taken under the role it names.
-    const { dir } = standInPaths();
-    const { seen, paths } = await claimedStandIns(dir, (socket, line) => {
-      if (line.method === "initialize") socket.write(initializeResult(line.id));
-    }, { ...STAND_IN_TUPLE, roleKey: "PRIMARY_CTO:receipt-role" });
-    const door = await standInDoor(paths.reattachPath, (socket, _index, line) => {
-      if (line.method === "initialize") socket.write(initializeResult(line.id));
-    }, false);
-    door.tuple = { ...STAND_IN_TUPLE, roleKey: "PRIMARY_CTO:door-role" };
-    const r = relay(paths, FAST);
-    expect((await initializeWith(r)).error).toBeUndefined();
-    await door.listen();
-    seen.mcp[0]!.destroy();
-    expect(await until(() => door.lines[0]?.some((line) => line.method === "initialize") === true)).toBe(true);
-    expect(r.exited()).toBeNull();
-    expect(r.err()).toBe("");
-    r.stdin.end();
-    expect(await settles(r.exit)).toBe(ATTACH_EXIT.OK);
-  });
 
   it("reattaches when the claimed connection closes before its first answer, with no refusal", async () => {
     const { dir } = standInPaths();
@@ -1159,17 +900,4 @@ describe("the relay changes no byte of the client's traffic (review PR1057-R3)",
     expect(await settles(r.exit)).toBe(ATTACH_EXIT.OK);
   });
 
-  it("forwards notifications/cancelled naming the request's own id, even one that names no request in flight", async () => {
-    const { door, r, answered } = await pipedRelay();
-    r.stdin.write(lines(SPACED.initialize, SPACED.initialized, SPACED.held));
-    expect(await until(() => answered("init-1"))).toBe(true);
-    r.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: "held-7", reason: "fixture" } })}\n`);
-    r.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: "never-sent", reason: "fixture" } })}\n`);
-    expect(await until(() => door.notifications.filter((line) => line.method === "notifications/cancelled").length === 2)).toBe(true);
-    expect(
-      door.notifications.filter((line) => line.method === "notifications/cancelled").map((line) => (line.params as { requestId?: unknown }).requestId),
-    ).toEqual(["held-7", "never-sent"]);
-    r.stdin.end();
-    expect(await settles(r.exit)).toBe(ATTACH_EXIT.OK);
-  });
 });

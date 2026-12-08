@@ -10,17 +10,11 @@ import { digestOf } from "../core/digest.ts";
 import { type Decision, allow, deny, fail } from "../core/errors.ts";
 import { newRunId } from "../core/ids.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
+import { type WorkHold, type WorkReadiness, workHoldEvidence, workHoldReason } from "../core/work-readiness.ts";
 import { deriveHumanGate } from "../snapshot/blast-radius.ts";
 import type { AuditLog } from "../db/audit.ts";
 import type { ArtifactStore } from "../db/artifacts.ts";
 import type { Db, RunStateTransitionAuthority } from "../db/database.ts";
-import {
-  normalizeHarnessIdentity,
-  type BaselineHarnessInput,
-  BaselineRecordKind,
-  type QualityObservationInput,
-} from "../export/baseline-contract.ts";
-import { BaselineRecorder } from "../export/baseline-recorder.ts";
 import { canTransition, isTerminal } from "../domain/run-state.ts";
 import { admitPostApprovalCancel, admitReviewedBootstrapCancel } from "./post-approval-cancel.ts";
 import {
@@ -145,8 +139,6 @@ export interface CreateRunInput {
   executionMode: ExecutionMode;
   priority?: RunPriority;
   contract: TaskContract;
-  /** Optional exact harness identity for an ACP 2.0 baseline; missing values remain null. */
-  baselineHarness?: BaselineHarnessInput;
   repositories?: ReadonlyArray<{
     repositoryId: string;
     repositoryRole: string;
@@ -430,9 +422,6 @@ const CONTINUITY_HOLD_MUTATING_KINDS: readonly string[] = [
   "FINALIZATION_BLOCKED_POST_MERGE", "FINALIZATION_POST_MERGE_RESUMED", "FINALIZATION_COMPLETED", "FINALIZATION_COMPLETION_RECONCILED",
   "PRODUCTION_GATE_PUBLISHED", "MERGE_EXECUTED", "MERGE_REPLAY", "MERGE_BASE_DRIFT", "POST_MERGE_FAILED", "POST_MERGE_NO_CHECKS_DECLARED",
   "HOTFIX_PROPAGATION", "REPAIR_EXECUTED",
-  "BASELINE_HARNESS_PINNED", "BASELINE_HARNESS_DISPATCH_CONTEXT", "BASELINE_ROLE_SESSION",
-  "BASELINE_INVOCATION_STARTED", "BASELINE_INVOCATION_FINISHED", "BASELINE_USAGE_RECORDED",
-  "BASELINE_GRAPH_SNAPSHOT", "BASELINE_TASK_CLASSIFICATION", "BASELINE_QUALITY_OBSERVATION", "BASELINE_RUN_OUTCOME",
 ];
 
 /**
@@ -495,7 +484,7 @@ export class RunEngine {
   #capacity: CapacityGate | null = null;
   #continuity: ContinuityGate | null = null;
   #ceoReview: CeoReviewGate | null = null;
-  readonly #baseline: BaselineRecorder;
+  #workReadiness: WorkReadiness | null = null;
 
   constructor(
     private readonly db: Db,
@@ -513,7 +502,6 @@ export class RunEngine {
     private readonly providerScope?: AdmissionProviderScope,
   ) {
     this.#stateTransitions = db.claimRunStateTransitionAuthority();
-    this.#baseline = new BaselineRecorder(db, clock, audit);
   }
 
   /** Wired after construction because the CTO lifecycle also needs the run engine. */
@@ -526,6 +514,7 @@ export class RunEngine {
     capacity?: CapacityGate;
     continuity?: ContinuityGate;
     ceoReview?: CeoReviewGate;
+    workReadiness?: WorkReadiness;
   }): void {
     if (ports.cto) this.#cto = ports.cto;
     if (ports.bootstrapCto) this.#bootstrapCto = ports.bootstrapCto;
@@ -535,6 +524,26 @@ export class RunEngine {
     if (ports.capacity) this.#capacity = ports.capacity;
     if (ports.continuity) this.#continuity = ports.continuity;
     if (ports.ceoReview) this.#ceoReview = ports.ceoReview;
+    if (ports.workReadiness) this.#workReadiness = ports.workReadiness;
+  }
+
+  /**
+   * The first repository of `runId`, by identity, that may not take work yet (`WorkReadiness`), with why; null when
+   * every one may. A run that joins no repository is held only while the database's full integrity is unverified.
+   */
+  workHold(runId: string): { repositoryIdentity: string | null; hold: WorkHold } | null {
+    if (!this.#workReadiness) return null;
+    const unverified = this.#workReadiness.hold(null);
+    if (unverified) return { repositoryIdentity: null, hold: unverified };
+    for (const { identity } of this.db.all<{ identity: string }>(
+      `SELECT r.identity FROM run_repositories rr JOIN repositories r ON r.repository_id = rr.repository_id
+        WHERE rr.run_id = ? ORDER BY r.identity`,
+      [runId],
+    )) {
+      const hold = this.#workReadiness.hold(identity);
+      if (hold) return { repositoryIdentity: identity, hold };
+    }
+    return null;
   }
 
   create(input: CreateRunInput): Decision<RunRow> {
@@ -640,12 +649,6 @@ export class RunEngine {
       }
 
       this.artifacts.put(runId, ArtifactKind.TASK_CONTRACT, input.contract);
-      const schemaVersion = Number(this.db.raw.pragma("user_version", { simple: true }));
-      const harness = this.#baseline.pinHarness(
-        runId,
-        normalizeHarnessIdentity(input.baselineHarness, Number.isInteger(schemaVersion) ? schemaVersion : null),
-      );
-      if (!harness.allowed) fail(harness.reasonCode, harness.message, harness.evidence);
       const recorded = this.audit.record({
         kind: "RUN_CREATED",
         runId,
@@ -704,6 +707,23 @@ export class RunEngine {
       // #512 — asked before anything is provisioned, and again in the dispatch transaction.
       const repin = this.nullPinRefusal(run);
       if (!repin.allowed) return repin as Decision<RunRow>;
+    }
+
+    // A run on a repository a serving daemon has not checked yet, or found failing, does not start: it stays QUEUED,
+    // nothing is provisioned, and the daemon dispatches it once the repository passes (`Daemon`'s held-work pass, which
+    // takes up the runs `WorkReadiness.deferRun` remembers).
+    const held = this.workHold(runId);
+    if (held) {
+      this.#workReadiness?.deferRun(runId);
+      const evidence = { runId, repositoryIdentity: held.repositoryIdentity, ...workHoldEvidence(held.hold) };
+      this.audit.record({
+        kind: "RUN_DISPATCH_DEFERRED",
+        runId,
+        projectId: run.projectId,
+        reasonCode: ReasonCode.WORK_NOT_READY,
+        evidence: { ...evidence, ...hermesTurnEvidence(options.hermesTurn) },
+      });
+      return deny(ReasonCode.WORK_NOT_READY, `${workHoldReason(held.hold)}; the run remains queued`, evidence);
     }
 
     let binding: RoleBinding | null = null;
@@ -792,6 +812,17 @@ export class RunEngine {
     if (!activated.allowed && staffed) {
       await this.#bootstrapCto!.discard(staffed, `bootstrap dispatch refused: ${activated.reasonCode}`);
     }
+    if (!activated.allowed && activated.reasonCode === ReasonCode.WORK_NOT_READY) {
+      // Held at activation: deferred like a hold found at admission, and recorded outside the rolled-back transaction.
+      this.#workReadiness?.deferRun(runId);
+      this.audit.record({
+        kind: "RUN_DISPATCH_DEFERRED",
+        runId,
+        projectId: run.projectId,
+        reasonCode: ReasonCode.WORK_NOT_READY,
+        evidence: { ...activated.evidence, ...hermesTurnEvidence(options.hermesTurn) },
+      });
+    }
     return activated;
   }
 
@@ -811,6 +842,14 @@ export class RunEngine {
       const fresh = this.require(runId);
       const transition = canTransition(fresh.state, RunState.ACTIVE);
       if (!transition.allowed) return transition as Decision<RunRow>;
+      // The awaits since admission (capacity, CTO provisioning) let a check of the run's repositories fail, or a start
+      // begin awaiting them: asked again where the run is activated. `dispatch` records the deferral.
+      const held = this.workHold(runId);
+      if (held) {
+        return deny(ReasonCode.WORK_NOT_READY, `${workHoldReason(held.hold)}; the run remains queued`, {
+          runId, repositoryIdentity: held.repositoryIdentity, ...workHoldEvidence(held.hold), atActivation: true,
+        });
+      }
 
       let binding = provisioned;
       if (adoption) {
@@ -846,8 +885,6 @@ export class RunEngine {
         runId,
         toState: RunState.ACTIVE,
         recordTransitionEvidence: () => {
-          const baseline = this.recordDispatchBaseline(runId, fresh, binding, effectiveManifest);
-          if (!baseline.allowed) return baseline;
           this.audit.record({
             kind: "DISPATCHED",
             runId,
@@ -978,55 +1015,6 @@ export class RunEngine {
       productionGate: daemonFinalizer,
       bootstrapActivation: new CompletionAuthorityToken(COMPLETION_MINT, "bootstrap-activation"),
     };
-  }
-
-  /**
-   * V1-BR-01/07 recording only: this captures the role session and the immutable harness
-   * context at dispatch. It never chooses a provider or substitutes a model.
-   */
-  private recordDispatchBaseline(
-    runId: string,
-    run: RunRow,
-    binding: RoleBinding | null,
-    effectiveManifest: string | null,
-  ): Decision<void> {
-    const harness = this.#baseline.harness(runId);
-    const context = this.#baseline.record(runId, BaselineRecordKind.HARNESS_DISPATCH_CONTEXT, {
-      harnessDigest: harness?.digest ?? null,
-      projectManifestDigest: effectiveManifest,
-      contractDigest: run.contractDigest,
-      ownerSessionId: binding?.sessionId ?? null,
-      ownerBindingGeneration: binding?.bindingGeneration ?? null,
-    });
-    if (!context.allowed) return context as Decision<void>;
-
-    if (!binding) return allow(ReasonCode.OK, undefined);
-    const session = this.db.get<{
-      provider: string;
-      model: string;
-      effort: string | null;
-      incarnation: string;
-    }>(
-      `SELECT provider, model, effort, incarnation FROM sessions WHERE session_id = ?`,
-      [binding.sessionId],
-    );
-    const role = this.#baseline.record(runId, BaselineRecordKind.ROLE_SESSION, {
-      logicalRole: binding.role,
-      provider: session?.provider ?? null,
-      requestedModel: session?.model ?? null,
-      observedModel: null,
-      observedModelVersion: null,
-      reasoningEffort: session?.effort ?? null,
-      sessionId: binding.sessionId,
-      sessionIncarnation: session?.incarnation ?? binding.sessionIncarnation,
-      providerSessionId: null,
-      bindingGeneration: binding.bindingGeneration,
-      harnessDigest: harness?.digest ?? null,
-      adapterVersion: harness?.identity.adapterVersion ?? null,
-      toolPolicyDigest: harness?.identity.toolPolicyDigest ?? null,
-      qualificationEligible: false,
-    });
-    return role.allowed ? allow(ReasonCode.OK, undefined) : (role as Decision<void>);
   }
 
   /**
@@ -1319,14 +1307,6 @@ export class RunEngine {
         runId,
         toState: to,
         recordTransitionEvidence: () => {
-          if (terminal) {
-            const baseline = this.#baseline.record(runId, BaselineRecordKind.RUN_OUTCOME, {
-              state: to,
-              terminal: true,
-              revisionCount: run.revisionCount,
-            });
-            if (!baseline.allowed) return baseline;
-          }
           this.audit.record({
             kind: "RUN_TRANSITION",
             runId,
@@ -1408,18 +1388,6 @@ export class RunEngine {
       }
       return cancelled;
     });
-  }
-
-  /**
-   * V1-BR-04 recording boundary for facts that may arrive after review or merge. This
-   * records an immutable observation only; finalization remains owned by the production
-   * gate and is intentionally not changed here.
-   */
-  recordQualityObservation(runId: string, input: QualityObservationInput): Decision<void> {
-    if (!this.get(runId)) return deny(ReasonCode.NOT_FOUND, "unknown run", { runId });
-    const recorded = this.#baseline.recordQualityObservation(runId, input);
-    if (!recorded.allowed) return recorded as Decision<void>;
-    return allow(ReasonCode.OK, undefined);
   }
 
   setPriority(runId: string, priority: RunPriority): Decision<RunRow> {

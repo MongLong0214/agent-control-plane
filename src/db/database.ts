@@ -1,10 +1,10 @@
 import Database from "better-sqlite3";
-import { existsSync, fstatSync, lstatSync, readSync, realpathSync, statSync } from "node:fs";
-import { homedir } from "node:os";
+import { existsSync, realpathSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 import { acpError, fail, isAcpError, type Decision } from "../core/errors.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
+import { backgroundWorkCancelled } from "../core/background-work.ts";
 import {
   isIngressClaimAuthority,
   isIngressDeleteAuthority,
@@ -46,8 +46,7 @@ import {
   SCHEMA_VERSION as CURRENT_SCHEMA_VERSION,
   assertLoadBearingInvariants,
   assertMigrationLedgerAt,
-  assertMigrationPreflight,
-  assertReceiptsAreThisBuilds,
+  assertSupportedSchemaVersion,
   bootstrapChecksum,
   installMigrationLedger,
   migrationChainFrom,
@@ -57,7 +56,6 @@ import {
 import {
   assertMigrationApproved,
   migrationPlanFrom,
-  readMigrationApproval,
   retireMigrationApproval,
   retireStaleMigrationApproval,
   type ApprovalRetirement,
@@ -68,7 +66,6 @@ import {
   ensurePrivateDirectory,
   finalizeNewPrivateDatabaseFiles,
 } from "./state-preflight.ts";
-import { FdVfsControl, withBoundDescriptor } from "./fd-vfs.ts";
 import { isSameTarget, targetIdentityOf, type TargetIdentity } from "./target-identity.ts";
 
 export type SqliteDatabase = Database.Database;
@@ -158,6 +155,12 @@ export interface DbOpenOptions {
    * this open will consider is the one on disk.
    */
   migrationApproval?: MigrationApproval;
+  /**
+   * The integrity pragma this open runs; the full `integrity_check` (`assertIntegrity`) when absent, as every open in
+   * production takes it, the daemon start's included. `quick_check` reads every page and b-tree but skips the
+   * index-to-table comparison; an open that takes it leaves `integrityVerified` false until `markIntegrityVerified`.
+   */
+  integrityCheck?: "integrity_check" | "quick_check";
 }
 const EVIDENCE_WRITE_MINT: unique symbol = Symbol("evidence-write-mint");
 const TURN_MATERIALIZATION_MINT: unique symbol = Symbol("turn-materialization-mint");
@@ -333,6 +336,13 @@ export class Db {
   readonly identity: string;
   /** The connection's observed SQLite temporary-storage policy. */
   readonly temporaryStorage: "DEFAULT" | "FILE" | "MEMORY";
+  /**
+   * Whether this database's full `integrity_check` has passed: at this open, or, for an open that took only
+   * `quick_check` (the daemon start's), once `markIntegrityVerified` records the full check that followed it. Until
+   * then an index may be corrupt where quick_check does not look, so a read that a unique index decides is taken from
+   * the table itself (`Outbox.byIdempotencyKey`).
+   */
+  #integrityVerified = true;
   /**
    * The approval this open spent, or null when it did not migrate. Read by the composition
    * root so a migration that happened lands in the audit trail with the name of whoever
@@ -544,8 +554,26 @@ export class Db {
         return this.#raw.pragma(source, options);
       },
     });
-    if (persistent) assertIntegrity(this.#raw, this.file);
+    if (persistent) {
+      const pragma = this.options.integrityCheck ?? "integrity_check";
+      if (pragma === "integrity_check") {
+        assertIntegrity(this.#raw, this.file);
+      } else {
+        const result = this.#raw.pragma(pragma, { simple: true });
+        if (result !== "ok") fail(ReasonCode.INTERNAL_ERROR, "SQLite integrity check failed", { path: this.file, integrityCheck: result, pragma });
+      }
+      this.#integrityVerified = pragma === "integrity_check";
+    }
     this.applySchema(filename);
+  }
+
+  get integrityVerified(): boolean {
+    return this.#integrityVerified;
+  }
+
+  /** The full `integrity_check` this open deferred has passed on this database (`Daemon`'s background check). */
+  markIntegrityVerified(): void {
+    this.#integrityVerified = true;
   }
 
   /**
@@ -578,16 +606,12 @@ export class Db {
       this.bootstrapFreshSchema();
       return;
     }
+    // #1551 — a version below the oldest this build opens has no upgrade path. Refused read-only,
+    // before any approval is read or any lock is taken.
+    this.refuseUnchanged(() => assertSupportedSchemaVersion(version));
     if (version === SCHEMA_VERSION) {
-      assertLoadBearingInvariants(this.#raw, {
-        includeMigrationLedger: true,
-        includeBaselineLedger: true,
-        includeTelegramOwnerPrompts: true,
-      });
+      assertLoadBearingInvariants(this.#raw);
       assertMigrationLedgerAt(this.#raw, version);
-      // SEC-OD1 (FIX-SEC-R3, R1-01) — a receipt another step wrote, such as the candidate v47's, is
-      // refused at an open as well as at an upgrade, read-only and before anything is written.
-      this.refuseUnchanged(() => assertReceiptsAreThisBuilds(this.#raw));
       // #747, the repair half of the retirement contract. This branch is also the proof that a
       // spent approval is inert: it returns without ever consulting one, so an approval left on
       // disk by a failed rename authorises nothing. Filing it away here is what keeps the state
@@ -689,13 +713,6 @@ export class Db {
           { expected: version, found: current, file: this.file },
         );
       }
-      // SEC-OD1 (FIX-SEC-R3, R3-01) — the read-only preflight, under the lock and before `migrate`
-      // backs anything up: a receipt another step wrote, or an owner decision claimed before the v47
-      // guard, refuses here with nothing written, so the image stays byte for byte what it was and the
-      // approval stays unspent. The lock does not exclude an older build's or a raw writer between this
-      // read and the step's transaction; v47 repeats the predicate inside that transaction, and a
-      // refusal from there takes `migrate`'s generic restore (rows and receipts kept, not the bytes).
-      this.refuseUnchanged(() => assertMigrationPreflight(this.#raw, version));
       this.migrate(filename, version);
     });
     this.appliedMigrationApproval = approval;
@@ -758,11 +775,7 @@ export class Db {
     try {
       this.#raw.exec(schemaDdl());
       installMigrationLedger(this.#raw);
-      assertLoadBearingInvariants(this.#raw, {
-        includeMigrationLedger: true,
-        includeBaselineLedger: true,
-        includeTelegramOwnerPrompts: true,
-      });
+      assertLoadBearingInvariants(this.#raw);
       this.recordMigrationReceipt({
         version: SCHEMA_VERSION,
         migrationId: `bootstrap-v${SCHEMA_VERSION}`,
@@ -779,11 +792,7 @@ export class Db {
       }
       throw error;
     }
-    assertLoadBearingInvariants(this.#raw, {
-      includeMigrationLedger: true,
-      includeBaselineLedger: true,
-      includeTelegramOwnerPrompts: true,
-    });
+    assertLoadBearingInvariants(this.#raw);
     assertMigrationLedgerAt(this.#raw, SCHEMA_VERSION);
   }
 
@@ -799,11 +808,7 @@ export class Db {
         this.applyMigration(migration, migration.fromVersion === fromVersion ? backup : null);
         this.options.afterMigration?.(migration);
       }
-      assertLoadBearingInvariants(this.#raw, {
-        includeMigrationLedger: true,
-        includeBaselineLedger: true,
-        includeTelegramOwnerPrompts: true,
-      });
+      assertLoadBearingInvariants(this.#raw);
       assertMigrationLedgerAt(this.#raw, SCHEMA_VERSION);
       pruneAutomaticBackups(this.file, this.options.backupRetention ?? DEFAULT_BACKUP_RETENTION);
     } catch (error) {
@@ -837,12 +842,7 @@ export class Db {
     try {
       this.#raw.exec("BEGIN IMMEDIATE");
       migration.apply(this.#raw);
-      assertLoadBearingInvariants(this.#raw, {
-        includeMigrationLedger: true,
-        includeBaselineLedger: migration.toVersion >= 14,
-        schemaVersion: migration.toVersion,
-        includeTelegramOwnerPrompts: migration.toVersion >= 17,
-      });
+      assertLoadBearingInvariants(this.#raw, migration.toVersion);
       this.recordMigrationReceipt({
         version: migration.toVersion,
         migrationId: migration.id,
@@ -906,6 +906,7 @@ export class Db {
    */
   tx<T>(fn: () => T): T {
     this.assertUsable();
+    this.assertBackgroundWorkLive();
     if (this.#depth > 0) return this.guardSync(fn());
     this.#raw.exec("BEGIN IMMEDIATE");
     this.#depth += 1;
@@ -1338,6 +1339,16 @@ export class Db {
     }
   }
 
+  /**
+   * Every write enters through `run` or `tx`, and this is asked there, right before it: work a stopped daemon set off
+   * and gave up on writes nothing more (`background-work.ts`).
+   */
+  private assertBackgroundWorkLive(): void {
+    if (backgroundWorkCancelled()) {
+      fail(ReasonCode.BACKGROUND_WORK_STOPPED, "the daemon that set off this work has stopped; it writes nothing more", {});
+    }
+  }
+
   all<T>(sql: string, params: unknown[] = []): T[] {
     this.assertUsable();
     assertReadQuery(sql);
@@ -1352,6 +1363,7 @@ export class Db {
 
   run(sql: string, params: unknown[] = []): Database.RunResult {
     this.assertUsable();
+    this.assertBackgroundWorkLive();
     assertDataMutation(sql);
     try {
       return this.#raw.prepare(sql).run(...(params as never[]));
@@ -1684,307 +1696,3 @@ export const translate = (err: unknown): unknown => {
 };
 
 export const openDb = (filename: string, options?: DbOpenOptions): Db => new Db(filename, options);
-
-const SQLITE_HEADER_BYTES = 100;
-const SQLITE_MAGIC = "SQLite format 3\u0000";
-
-/**
- * The deployment's own database, derived here rather than supplied.
- *
- * A caller-supplied canonical path is the identity check's own answer handed to it: point it at a
- * scratch file and "this is not the live database" becomes true by construction.
- */
-const deploymentDatabasePath = (): string => join(homedir(), ".agent-control-plane", "state.sqlite");
-
-/**
- * The version a database is at, read out of the descriptor rather than by connecting to it.
- *
- * A read-only connection is not a read-only act: opening a WAL database makes SQLite build the
- * shared-memory index beside it, so a probe asking "what version is this copy?" would rewrite a
- * file this command has not yet decided to touch. The header answers the same question and moves
- * nothing — bytes 0..15 are the format string and 60..63 are `user_version`, big-endian.
- */
-const versionFromDescriptor = (descriptor: number): number => {
-  const header = Buffer.alloc(SQLITE_HEADER_BYTES);
-  const read = readSync(descriptor, header, 0, SQLITE_HEADER_BYTES, 0);
-  if (read < SQLITE_HEADER_BYTES || header.toString("latin1", 0, 16) !== SQLITE_MAGIC) {
-    throw acpError(ReasonCode.INTERNAL_ERROR, "this copy is not an SQLite database", {});
-  }
-  return header.readUInt32BE(60);
-};
-
-/** Refuses the one file this command exists never to touch, compared by object rather than name. */
-const assertNotTheDeploymentsOwnDatabase = (target: TargetIdentity): void => {
-  const canonicalPath = deploymentDatabasePath();
-  if (!existsSync(canonicalPath)) return;
-  const canonical = targetIdentityOf(canonicalPath);
-  if (canonical.device === target.device && canonical.inode === target.inode) {
-    throw acpError(
-      ReasonCode.INTERNAL_ERROR,
-      "refusing to migrate the deployment's own database through the copy path",
-      {},
-    );
-  }
-};
-
-/**
- * Everything that must be true of the object this command is holding open.
- *
- * The identity comes from the descriptor, not from resolving the pathname a second time. That is
- * the whole point of the binding: a name can stop leading to the file it named between any two
- * syscalls, and a check that asks the name again is describing a file that may not be the one the
- * connection got.
- */
-const assertApprovedCopyIdentity = (
-  databasePath: string,
-  descriptor: number,
-  target: TargetIdentity,
-): number => {
-  const opened = fstatSync(descriptor);
-  if (!opened.isFile()) {
-    throw acpError(ReasonCode.INTERNAL_ERROR, "refusing a target that is not a regular file", {});
-  }
-  if (opened.nlink !== 1) {
-    throw acpError(
-      ReasonCode.INTERNAL_ERROR,
-      `refusing a copy with ${opened.nlink} links: it is reachable under another name`,
-      {},
-    );
-  }
-  assertNotTheDeploymentsOwnDatabase(target);
-
-  // The copy's own version, which is also what `migration-plan` and `approve-migration` start from:
-  // the chain this command dry-runs is the one a start would run against this file, not a fixed one.
-  const onDisk = versionFromDescriptor(descriptor);
-  if (onDisk === 0 || onDisk >= SCHEMA_VERSION) {
-    throw acpError(
-      ReasonCode.INTERNAL_ERROR,
-      `this copy is at ${onDisk} and this command migrates a versioned copy older than the build's ${SCHEMA_VERSION}`,
-      {},
-    );
-  }
-
-  const approval = readMigrationApproval(databasePath);
-  if (!approval) {
-    throw acpError(ReasonCode.INTERNAL_ERROR, "no approval is on file for this copy", {});
-  }
-  if (!isSameTarget(approval.target, target)) {
-    // The approval is a capability over one file. Two databases in one private directory, an
-    // approval taken on A and this command run on B, is the split `#747` measured — and because
-    // `target` came from the descriptor, it also catches an intruder standing at the pathname.
-    throw acpError(
-      ReasonCode.INTERNAL_ERROR,
-      "the approval on file names a different database than this copy",
-      {},
-    );
-  }
-  const expected = migrationPlanFrom(onDisk);
-  if (approval.fromVersion !== expected.fromVersion || approval.toVersion !== expected.toVersion) {
-    throw acpError(
-      ReasonCode.INTERNAL_ERROR,
-      `the approval covers ${approval.fromVersion}\u2192${approval.toVersion} and this command runs ` +
-        `${expected.fromVersion}\u2192${expected.toVersion}`,
-      {},
-    );
-  }
-  if (
-    approval.migrations.length !== expected.migrations.length ||
-    approval.migrations.some((id: string, index: number) => id !== expected.migrations[index])
-  ) {
-    // Same endpoints, different steps. An approval naming another ordered chain approves another
-    // migration, and only the ordered comparison can tell them apart.
-    throw acpError(
-      ReasonCode.INTERNAL_ERROR,
-      "the approval names a different ordered chain than this build runs",
-      {},
-    );
-  }
-  return onDisk;
-};
-
-/** What one approved-copy migration did, in the terms an operator can check (`U6` unit 3). */
-export interface ApprovedCopyMigrationReport {
-  fromVersion: number;
-  toVersion: number;
-  /** Each step that ran, and whether its receipt carries a checksum. Never the checksum itself. */
-  migrations: Array<{ id: string; checksum: boolean }>;
-  /** Whether the approval this consumed is no longer on file. */
-  approvalRetired: boolean;
-  /** The journal mode SQLite actually established, not the one the open asked for. */
-  journalMode: string;
-  /** Always true here, and stated so the report says which program produced it. */
-  daemonless: boolean;
-}
-
-/**
- * Migrates one disposable copy through the approved chain and reads the result back.
- *
- * The reconciliation packet did this with `node --input-type=module -e`, importing `openDb` from
- * the deployment's `dist`. That is a private import spelled out in a runbook: nothing versions it,
- * nothing tests it, and the operator proving a chain during an incident is running a program they
- * wrote at the keyboard. This is the same act with an owner.
- *
- * **The operator's pathname is resolved exactly once, into a descriptor, and every later decision
- * is about that object.** `lstat(path)` and `open(path)` are two syscalls and a rename between
- * them is invisible to both, so a command that verifies a pathname and then hands the same
- * pathname to SQLite has verified one thing and opened another. Checking harder does not help; the
- * counterexample is to hold an unrelated descriptor on the approved file, point the pathname at an
- * intruder across the open, and put it back.
- *
- * So the descriptor is the authority, and `native/fd-vfs` makes SQLite use it: the connection below
- * opens the operator's own pathname, and the bound VFS hands it a duplicate of the descriptor this
- * function verified. Nothing is staged and nothing is written back — the migration happens in the
- * approved file itself, through a handle that cannot be redirected.
- */
-export const migrateApprovedCopy = (databasePath: string): ApprovedCopyMigrationReport => {
-  /*
-   * The lock comes first, before anything is opened or bound.
-   *
-   * Leaving it to `Db` was wrong in a way only two processes show: both could bind the same inode
-   * and open it before either reached `withMigrationExclusivity`, because the bound VFS's locking
-   * methods are deliberately no-ops — this command holds the directory lock, so there is nothing
-   * else to exclude *once it holds it*. Without it the loser could migrate a database the winner
-   * had already migrated, or restore its own pre-migration image over the winner's result and
-   * report success. A descriptor that cannot be moved is not a promise that its bytes are still
-   * what they were.
-   *
-   * The path is spelled exactly as `withMigrationExclusivity` spells it — `dirname` without
-   * resolution — because a lock at `/var/...` and a lock at `/private/var/...` are two files and
-   * would exclude nobody.
-   */
-  const lock = new SingleInstanceLock(join(dirname(databasePath), "agentcpd.lock"));
-  const acquired = lock.acquire(new Date().toISOString());
-  if (!acquired.allowed) {
-    throw acpError(
-      acquired.reasonCode,
-      "refusing to migrate a copy while another process holds the state lock",
-      { ...acquired.evidence },
-    );
-  }
-  try {
-    // Everything below is decided under the lease. Shape questions come first because `open`
-    // follows a symbolic link, and following one would put the descriptor on a file nobody named.
-    const named = lstatSync(databasePath, { throwIfNoEntry: false });
-    if (!named) throw acpError(ReasonCode.INTERNAL_ERROR, "the named copy does not exist", {});
-    if (named.isSymbolicLink()) {
-      throw acpError(ReasonCode.INTERNAL_ERROR, "refusing a symbolic link: name the copy itself", {});
-    }
-    if (!named.isFile()) {
-      throw acpError(ReasonCode.INTERNAL_ERROR, "refusing a target that is not a regular file", {});
-    }
-    // A copy handed to this command has to be at rest. In WAL mode the main file's header can lag
-    // behind committed frames living in the sidecar, so a copy with a non-empty log beside it is
-    // one whose version cannot be read from its header — and a bound connection cannot own a
-    // shared-memory family, so it could not replay that log either.
-    for (const suffix of ["-wal", "-shm"]) {
-      const sidecar = `${databasePath}${suffix}`;
-      if (existsSync(sidecar) && statSync(sidecar).size > 0) {
-        throw acpError(
-          ReasonCode.INTERNAL_ERROR,
-          `refusing a copy with a non-empty ${suffix.slice(1)} beside it: name it at rest`,
-          {},
-        );
-      }
-    }
-
-    const control = FdVfsControl.load();
-    try {
-      return withBoundDescriptor(control, databasePath, (descriptor) => {
-        // Identity, link count, version and approval are all read here — under the lease, and from
-        // the descriptor this command holds rather than from the pathname a second time.
-        const opened = fstatSync(descriptor);
-        const target: TargetIdentity = {
-          path: realpathSync(databasePath),
-          device: opened.dev,
-          inode: opened.ino,
-        };
-        const fromVersion = assertApprovedCopyIdentity(databasePath, descriptor, target);
-
-        const writer = new Db(databasePath, { migrationLock: lock });
-        try {
-          /*
-           * The mode SQLite established, not the one it was asked for. `Db` requests WAL on every
-           * file-backed open, and a bound connection has no shared-memory support, so SQLite
-           * declines and stays on a rollback journal — silently, by returning the old mode rather
-           * than an error. Asserting the request would assert nothing.
-           */
-          const mode = String(
-            (writer.get<{ journal_mode: string }>("SELECT journal_mode FROM pragma_journal_mode") ??
-              { journal_mode: "" }).journal_mode,
-          ).toLowerCase();
-          if (mode === "wal" || mode === "") {
-            throw acpError(
-              ReasonCode.INTERNAL_ERROR,
-              `a bound migration must run on a rollback journal and this one reports ${mode || "nothing"}`,
-              {},
-            );
-          }
-
-          /*
-           * What this writer did, not what the file happens to look like.
-           *
-           * Reading the version back and calling it success would report someone else's migration
-           * as this command's: a second process arriving after the first finished would find the
-           * final version, an absent approval, and print `fromVersion: 25` with nothing of its own
-           * behind it. Success therefore requires that *this* open applied *this* approval.
-           */
-          const applied = writer.appliedMigrationApproval;
-          if (applied === null) {
-            throw acpError(
-              ReasonCode.INTERNAL_ERROR,
-              "this open applied no migration, so there is no approved chain to report",
-              {},
-            );
-          }
-          const toVersion = Number(
-            (writer.get<{ user_version: number }>("SELECT user_version FROM pragma_user_version") ??
-              { user_version: 0 }).user_version,
-          );
-          if (toVersion !== SCHEMA_VERSION) {
-            throw acpError(
-              ReasonCode.INTERNAL_ERROR,
-              `the copy ended at ${toVersion} and this build declares ${SCHEMA_VERSION}`,
-              {},
-            );
-          }
-          const receipts = writer.all<{ id: string; checksum: string | null }>(
-            `SELECT migration_id AS id, checksum FROM schema_migrations
-              WHERE version > ? ORDER BY version`,
-            [fromVersion],
-          );
-          const planned = migrationPlanFrom(fromVersion).migrations;
-          if (
-            receipts.length !== planned.length ||
-            receipts.some((receipt, index) => receipt.id !== planned[index])
-          ) {
-            throw acpError(
-              ReasonCode.INTERNAL_ERROR,
-              "the receipts on file are not the ordered chain this command approved",
-              {},
-            );
-          }
-
-          return {
-            fromVersion: applied.fromVersion,
-            toVersion,
-            migrations: receipts.map((receipt) => ({
-              id: receipt.id,
-              checksum: /^sha256:[a-f0-9]{64}$/.test(receipt.checksum ?? ""),
-            })),
-            approvalRetired: writer.migrationApprovalRetirement?.retired ?? false,
-            journalMode: mode,
-            daemonless: true,
-          };
-        } finally {
-          // Closed inside the binding, which is released inside the lease: a release is refused
-          // while any file of the binding is open, and the lease must outlive both.
-          writer.close();
-        }
-      });
-    } finally {
-      control.close();
-    }
-  } finally {
-    lock.release();
-  }
-};

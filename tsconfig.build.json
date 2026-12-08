@@ -5,6 +5,8 @@
     "allowImportingTsExtensions": false,
     "rewriteRelativeImportExtensions": true,
     "outDir": "dist",
+    "incremental": true,
+    "tsBuildInfoFile": "dist/.tsbuildinfo",
     "declaration": false,
     "sourceMap": true
   },
