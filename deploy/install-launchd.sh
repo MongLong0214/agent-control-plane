@@ -28,8 +28,8 @@ rollback from a current checkout with --app-root.
 The job always uses $HOME/.agent-control-plane because that is agentcpd's configured
 state root. Secrets never go in the plist: store ACP_MCP_TOKEN and ACP_OPERATOR_TOKEN (both required),
 and the optional Buzz and Hermes variables, as generic-password Keychain items under the selected
-service. ACP has no Telegram ingress; ACP_TELEGRAM_EXTERNAL_SECRET is read only as the ACP-Hermes
-secret the CEO notices are signed with, and keeps the name of the retired lane it was issued for.
+service. ACP has no Telegram ingress and signs no Hermes notice, so it reads no Telegram or
+ACP-Hermes notice secret.
 
 BUZZ_PRIVATE_KEY has a second source. When no such item exists under the selected service,
 the launcher falls back to the Buzz desktop app's own store, whose layout is a JSON object
@@ -544,7 +544,6 @@ export ACP_OPERATOR_TOKEN="$(required_keychain_value ACP_OPERATOR_TOKEN)"
 # provisioner keeps the default written in its own script.
 for optional in ACP_OPERATOR_ACTOR BUZZ_PRIVATE_KEY ACP_BUZZ_INGRESS_SECRET ACP_BUZZ_ALLOWED_ACTORS BUZZ_RELAY_URL ACP_BUZZ_BINARY ACP_BUZZ_CHANNEL \
   ACP_OWNER_APPROVAL_BUZZ_IDENTITY ACP_REPO_FACTORY_PROJECT_ID ACP_BUZZ_ADMISSION_COMMAND \
-  ACP_TELEGRAM_EXTERNAL_SECRET ACP_DAEMON_NOTICE_ENABLED ACP_DAEMON_NOTICE_PROBE \
   ACP_CANONICAL_SESSIONS_JSON ACP_CANONICAL_CTO_PEER_PROTOCOL ACP_CANONICAL_CTO_BUZZ_PURPOSE \
   ACP_HERMES_LINEAGE_ROOT_DIGEST ACP_HERMES_EXECUTABLE ACP_HERMES_PROFILE \
   ACP_HERMES_HOME ACP_HERMES_EXECUTOR_RUNTIME_IDENTITY ACP_HERMES_GATEWAY_API_KEY \

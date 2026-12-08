@@ -503,7 +503,7 @@ describe("the gate before the database is opened (judgeStartBeforeOpening)", () 
 });
 
 describe("a start the daemon itself starts still writes as it did", () => {
-  it("(c) a normal in-process start records its journal boundary, report and start", async () => {
+  it("(c) a normal in-process start records its report and start", async () => {
     const harness = makeHarness();
     harness.cp.credentials.install({ token: "test-token", creatorIdentity: "acme-bot" });
     const database = join(harness.root, "state.sqlite");
@@ -516,7 +516,7 @@ describe("a start the daemon itself starts still writes as it did", () => {
       (new Database(database, { readonly: true }).prepare("SELECT DISTINCT kind FROM audit_events").all() as Array<{ kind: string }>)
         .map((row) => row.kind),
     );
-    for (const kind of ["CEO_NOTIFICATION_ATTEMPT_JOURNAL_STARTED", "DOCTOR_REPORT", "DAEMON_STARTED"]) {
+    for (const kind of ["DOCTOR_REPORT", "DAEMON_STARTED"]) {
       expect(kinds, kind).toContain(kind);
     }
     expect(daemon.crashLoopState().failures).toBe(0);

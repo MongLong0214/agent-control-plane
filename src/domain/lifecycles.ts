@@ -80,7 +80,9 @@ export const OUTBOX_LIFECYCLE = lifecycle<OutboxStatus>({
     PENDING: ["IN_FLIGHT", "SENT", "ACKED", "REJECTED", "EXPIRED"],
     // IN_FLIGHT → PENDING: a released, reclaimed or retried claim.
     IN_FLIGHT: ["PENDING", "SENT", "ACKED", "REJECTED", "EXPIRED"],
-    SENT: ["ACKED", "REJECTED"],
+    // SENT -> EXPIRED: the owner's one-off expiry of handed-over mail with proof it was received
+    // (`agentcpd-state expire-stale`); nothing automatic takes this edge.
+    SENT: ["ACKED", "REJECTED", "EXPIRED"],
     ACKED: [],
     REJECTED: [],
     EXPIRED: [],

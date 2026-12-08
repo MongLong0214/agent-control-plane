@@ -8,19 +8,13 @@ import {
   buzzMentionInputFor,
 } from "../../src/buzz/buzz-daemon.ts";
 import {
-  createCeoNotificationSender,
-  createConfiguredHermesGatewayDaemonNoticeTarget,
-} from "../../src/daemon/agentcpd.ts";
-import {
   ownerMessageLedger,
 } from "../../src/ingress/owner-message-ledger.ts";
 import { buzzMessageSigningRequest, deliverBuzzMessage } from "../../src/ingress/buzz-message.ts";
 import { ingressSignature } from "../../src/ingress/ingress-guard.ts";
-import { MessageKind } from "../../src/outbox/envelope.ts";
 import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
 import { makeHarness } from "../helpers/harness.ts";
 import { channelKey } from "../helpers/buzz-mention-relay.ts";
-import { adoptedFixture, DIGEST, LIVE, GATEWAY, TOKEN, LSTART } from "../helpers/adopted-ceo.ts";
 
 afterAll(cleanupTempDirs);
 const SECRET = "no-loss-test-secret";
@@ -145,63 +139,4 @@ it("#6 retains a refused wake but a replay creates neither a second wake nor a d
     expect(attempts).toBe(1);
     expect(h.cp.db.all("SELECT * FROM outbox")).toHaveLength(1);
   } finally { h.cp.close(); }
-});
-
-it("#1 delivers adopted CEO notifications over the pinned canonical surface and retains failures until a matching completed receipt", async () => {
-  const f = adoptedFixture();
-  try {
-    const cp = f.h.cp;
-    expect(cp.sessions.get(f.gatewaySessionId)?.buzzAddress).toBeNull();
-    const config = { ACP_HERMES_LINEAGE_ROOT_DIGEST: DIGEST, ACP_HERMES_EXECUTABLE: "/opt/test/hermes",
-      ACP_HERMES_PROFILE: "test", ACP_HERMES_HOME: "/opt/test/home", ACP_HERMES_EXECUTOR_RUNTIME_IDENTITY: "hermes-runtime:test",
-      ACP_HERMES_GATEWAY_API_KEY: "test-key" };
-    let accepted = true;
-    const eventIds: string[] = [];
-    const parts = new Map<string, string>();
-    const target = createConfiguredHermesGatewayDaemonNoticeTarget(cp, config, {
-      authorityHeld: () => true, processStartToken: () => TOKEN, processStartedAt: () => LSTART,
-      identityReader: () => async () => ({ session_id: LIVE, lineage_root_digest: DIGEST, process_pid: GATEWAY, process_started_at: TOKEN }),
-      noticeSenderFactory: () => async (body) => {
-        eventIds.push(body.event_id);
-        expect(body.text.length).toBeLessThanOrEqual(2000);
-        parts.set(body.event_id, body.text.replace(/^ACP notification .*? part \d+\/\d+: /, ""));
-        return { kind: "RESPONDED", status: 200, body: { event_id: body.event_id, payload_digest: body.payload_digest,
-          receipt: { status: accepted ? "completed" : "failed", receipt_id: "receipt", session_id: LIVE, lineage_root_digest: DIGEST } } };
-      },
-    })!;
-    const binding = cp.bindings.active("CEO")!;
-    cp.outbox.attachCeoNotificationDelivery(createCeoNotificationSender(target, "lane-secret"));
-    await cp.outbox.deliverCeoNotifications();
-    // Independently verify support before exercising the existing in-doubt receipt lookup.
-    const support = cp.outbox.enqueue({ idempotencyKey: "verify-ceo-support", roleKey: "CEO", bindingGeneration: binding.bindingGeneration,
-      targetSessionId: binding.sessionId, kind: MessageKind.CEO_NOTIFICATION, payload: { text: "verify receiver support" } });
-    if (!support.allowed) throw new Error(support.message);
-    await cp.outbox.deliverCeoNotifications();
-    expect(cp.outbox.get(support.value.messageId)?.status).toBe("ACKED");
-    eventIds.length = 0;
-    parts.clear();
-    accepted = false;
-    const result = cp.outbox.enqueue({ idempotencyKey: "ceo-notice", roleKey: "CEO", bindingGeneration: binding.bindingGeneration,
-      targetSessionId: binding.sessionId, kind: MessageKind.CEO_NOTIFICATION, payload: { notification: "ESCALATION", text: "decision required" } });
-    if (!result.allowed) throw new Error(result.message);
-    await cp.outbox.deliverCeoNotifications();
-    expect(cp.outbox.get(result.value.messageId)?.status).toBe("PENDING");
-    f.h.clock.advance(31 * 60_000);
-    cp.outbox.expireOverdue();
-    expect(cp.outbox.claimDeliverable()).toEqual([]);
-    expect(cp.outbox.get(result.value.messageId)?.status).toBe("PENDING");
-    accepted = true;
-    await cp.outbox.deliverCeoNotifications();
-    expect(cp.outbox.get(result.value.messageId)?.status).toBe("ACKED");
-    expect(new Set(eventIds).size).toBe(1);
-    parts.clear();
-    const unicodePayload = { text: "📨".repeat(4000) };
-    const unicode = cp.outbox.enqueue({ idempotencyKey: "unicode-ceo-notice", roleKey: "CEO", bindingGeneration: binding.bindingGeneration,
-      targetSessionId: binding.sessionId, kind: MessageKind.CEO_NOTIFICATION, payload: unicodePayload });
-    if (!unicode.allowed) throw new Error(unicode.message);
-    await cp.outbox.deliverCeoNotifications();
-    expect(cp.outbox.get(unicode.value.messageId)?.status).toBe("ACKED");
-    expect(JSON.parse([...parts.values()].join(""))).toEqual({ messageId: unicode.value.messageId,
-      kind: MessageKind.CEO_NOTIFICATION, payload: unicodePayload });
-  } finally { f.h.cp.close(); }
 });

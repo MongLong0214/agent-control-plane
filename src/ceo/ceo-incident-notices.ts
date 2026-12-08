@@ -461,7 +461,7 @@ export const noticeStatus = (ports: Pick<NoticePorts, "db">, incident: Incident)
 export const CEO_NOTIFICATION_WITHDRAWN = "CEO_NOTIFICATION_WITHDRAWN";
 
 /** The incident a queued notice was delivered for, read back from the fields `deliverIncident` wrote on it. */
-const incidentOfNotice = (runId: string | null, payloadJson: string): Incident | null => {
+export const incidentOfNotice = (runId: string | null, payloadJson: string): Incident | null => {
   let payload: unknown;
   try {
     payload = JSON.parse(payloadJson);

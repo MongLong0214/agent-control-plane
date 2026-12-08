@@ -9,7 +9,7 @@ import { randomUUID } from "node:crypto";
 import { digestOf } from "../core/digest.ts";
 
 import { newMessageId } from "../core/ids.ts";
-import { CeoNoticeRoute, ceoBuzzGrantSql, ceoNoticeBacklogSql, recordCeoNoticeReceiptSupport, type CeoNoticeAttempt, type CeoNoticeOutcome } from "./ceo-notification-route.ts";
+import { ceoBuzzGrantSql, ceoNoticeBacklogSql } from "./ceo-notification-route.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
 import type { AuditLog } from "../db/audit.ts";
 import type { Db } from "../db/database.ts";
@@ -110,50 +110,6 @@ export interface UnresolvedOwnerMessage {
   attempts: number;
   createdAt: string;
 }
-
-/**
- * An owner or peer message a past canonical CTO conversation switch (v58, now removed) carried in flight: handed to
- * the outgoing holder and never completed. Nothing writes these records any more; the ones on disk are still read so
- * the hand-over keeps marking such a message instead of handing it over as new work.
- */
-export interface InFlightFromPreviousHolder extends UnresolvedOwnerMessage {
-  previousHolderInFlight: true;
-  unresolved: true;
-  transferId: string;
-  /** The holder it was handed to, when it was last handed it and how many times. */
-  previousHolder: { sessionId: string; bindingGeneration: number; sentAt: string | null; attempts: number | null };
-}
-
-/** The carried in-flight messages `holder` is now addressed by and has not settled (still SENT), oldest first. Metadata only. */
-export const inFlightFromPreviousHolder = (db: Pick<Db, "all">, holder: HolderIdentity): InFlightFromPreviousHolder[] => {
-  const carried = new Map(db.all<{ message_id: string; transfer_id: string; from_session_id: string; from_generation: number; sent_at: string | null; attempts: number | null }>(
-    `SELECT j.value AS message_id, r.transfer_id, r.from_session_id, r.from_generation,
-            json_extract(r.carried_json, '$.inFlightHandedOver."' || j.value || '".sentAt') AS sent_at,
-            json_extract(r.carried_json, '$.inFlightHandedOver."' || j.value || '".attempts') AS attempts
-       FROM canonical_cto_rotations r JOIN canonical_entitlement_transfers t ON t.transfer_id = r.transfer_id,
-            json_each(r.carried_json, '$.inFlightMessageIds') j
-      WHERE 'PRIMARY_CTO:' || t.project_id = ? AND t.claimed_at IS NOT NULL AND r.carried_json IS NOT NULL
-      ORDER BY t.claimed_at, t.transfer_id, j.key`,
-    [holder.roleKey],
-  ).map((row) => [row.message_id, {
-    transferId: row.transfer_id,
-    previousHolder: { sessionId: row.from_session_id, bindingGeneration: row.from_generation, sentAt: row.sent_at, attempts: row.attempts },
-  }]));
-  if (carried.size === 0) return [];
-  const ids = [...carried.keys()];
-  return db.all<{ message_id: string; role_key: string; binding_generation: number; target_session_id: string; kind: string;
-    payload_digest: string; sent_at: string | null; attempts: number; created_at: string }>(
-    `SELECT message_id, role_key, binding_generation, target_session_id, kind, payload_digest, sent_at, attempts, created_at FROM outbox
-      WHERE role_key = ? AND binding_generation = ? AND target_session_id = ? AND status = 'SENT'
-        AND message_id IN (${ids.map(() => "?").join(",")})
-      ORDER BY created_at, message_id`,
-    [holder.roleKey, holder.bindingGeneration, holder.targetSessionId, ...ids],
-  ).map((row) => ({
-    messageId: row.message_id, roleKey: row.role_key, bindingGeneration: row.binding_generation, targetSessionId: row.target_session_id,
-    kind: row.kind as MessageKind, payloadDigest: row.payload_digest, sentAt: row.sent_at, attempts: row.attempts, createdAt: row.created_at,
-    ...carried.get(row.message_id)!, previousHolderInFlight: true as const, unresolved: true as const,
-  }));
-};
 
 export interface HolderClaimResult {
   /**
@@ -578,8 +534,8 @@ const provisionedRuntimeSql = (sessionExpr: string): string => `EXISTS (
 
 /**
  * ACP-R1-03 — the session is the current runtime of an actor whose conversation target is a Hermes
- * one: an adopted Hermes CEO, whose route is the canonical notice transport. The executor kind is a
- * module constant, inlined for the reason `HOLDER_CLAIMED_KIND_SQL` gives.
+ * one: an adopted Hermes CEO, whose notices without a Buzz route are withheld as backlog. The executor kind
+ * is a module constant, inlined for the reason `HOLDER_CLAIMED_KIND_SQL` gives.
  */
 const HERMES_EXECUTOR_KIND = "hermes";
 export const hermesCanonicalRuntimeSql = (sessionExpr: string): string => `EXISTS (
@@ -590,14 +546,6 @@ export const hermesCanonicalRuntimeSql = (sessionExpr: string): string => `EXIST
 )`;
 
 /**
- * One route partition: a Hermes row stays canonical until its durable per-row Buzz grant. Only
- * unsent rows or rows whose EVERY attempt is known not to have delivered receive that grant.
- * The sweep still requires the live holder's bound Buzz room and identity. Removing transport
- * configuration cannot remove a recorded unknown-outcome fence.
- */
-const ceoCanonicalRouteSql = (alias: "o" | "outbox", canonicalAttached: boolean): string =>
-  canonicalAttached ? `(${hermesCanonicalRuntimeSql(`${alias}.target_session_id`)} AND NOT ${ceoBuzzGrantSql(alias)})` : "0";
-/**
  * The CEO's Buzz route: its session's own room and key, or the session that holds an inherited key of the same CEO
  * (`inheritedCeoBuzzHolder`, computed by the caller in the same transaction and inlined as a quoted literal).
  */
@@ -605,8 +553,12 @@ const ceoBuzzSessionSql = (alias: "o" | "outbox", inheritedHolder: string | null
   `(EXISTS (SELECT 1 FROM sessions ceo_s WHERE ceo_s.session_id = ${alias}.target_session_id
              AND COALESCE(ceo_s.buzz_address, '') <> '' AND COALESCE(ceo_s.buzz_actor_id, '') <> '')${
     inheritedHolder === null ? "" : ` OR ${alias}.target_session_id = '${inheritedHolder.replaceAll("'", "''")}'`})`;
-const ceoBuzzRouteSql = (alias: "o" | "outbox", canonicalAttached: boolean, inheritedHolder: string | null): string =>
-  `(NOT ${ceoCanonicalRouteSql(alias, canonicalAttached)} AND ${ceoBuzzSessionSql(alias, inheritedHolder)}
+/**
+ * The CEO's one route. A row the removed canonical notice route attempted, or held as a pre-journal row, goes only with
+ * its per-row Buzz grant: no recorded unknown outcome is taken for proof that nothing was posted.
+ */
+const ceoBuzzRouteSql = (alias: "o" | "outbox", inheritedHolder: string | null): string =>
+  `(${ceoBuzzSessionSql(alias, inheritedHolder)}
     AND NOT ${ceoNoticeBacklogSql(alias)}
     AND (${ceoBuzzGrantSql(alias)} OR NOT EXISTS (
       SELECT 1 FROM audit_events ceo_history
@@ -1116,67 +1068,6 @@ export class Outbox {
     }
   }
 
-  #ceoDelivery: ((message: OutboxMessage, attempt: CeoNoticeAttempt) => Promise<Decision<void>>) | null = null;
-  #ceoDeliveryOnly: ReadonlySet<string> | null = null;
-  #ceoDelivering: Promise<void> | null = null;
-  #ceoPending = false;
-
-  /**
-   * Opens the canonical route's attempt journal, once per database: every Hermes CEO notification still
-   * PENDING at that moment is recorded CEO_NOTIFICATION_LEGACY_OUTCOME_UNKNOWN, because a pre-journal daemon
-   * may have sent it without counting the attempt, and every later attempt is journaled per row. Attaching
-   * the transport opens it. #1189 D1, I3-1 — a daemon start opens it once it holds its lock, before it can
-   * write any notice and whatever transport is configured, so a notice it writes (a refused start's stall
-   * notice among them), which no pre-journal daemon ever saw, is not taken for one that may have been sent.
-   */
-  startCeoNotificationAttemptJournal(): void {
-    this.db.tx(() => {
-      if (this.db.get("SELECT 1 FROM audit_events WHERE kind = 'CEO_NOTIFICATION_ATTEMPT_JOURNAL_STARTED'")) return;
-      // A pre-upgrade crash could have dispatched without incrementing attempts. Absence of an
-      // old failure count is not proof that an already queued Hermes row was never sent.
-      const legacy = this.db.all<{ message_id: string; target_session_id: string }>(`SELECT message_id, target_session_id
-        FROM outbox WHERE kind = 'CEO_NOTIFICATION' AND status = 'PENDING'
-          AND ${hermesCanonicalRuntimeSql("outbox.target_session_id")} ORDER BY created_at, rowid`);
-      for (const row of legacy) {
-        const recorded = this.audit.record({ kind: "CEO_NOTIFICATION_LEGACY_OUTCOME_UNKNOWN",
-          reasonCode: ReasonCode.CEO_CONVERSATION_TRANSPORT_FAILED, sessionId: row.target_session_id,
-          evidence: { messageId: row.message_id, basis: "PREDATES_ATTEMPT_JOURNAL" } });
-        if (!recorded.allowed) throw new Error("CEO legacy outcome evidence was not recorded");
-      }
-      const started = this.audit.record({ kind: "CEO_NOTIFICATION_ATTEMPT_JOURNAL_STARTED", reasonCode: ReasonCode.OK });
-      if (!started.allowed) throw new Error("CEO attempt journal boundary was not recorded");
-    });
-  }
-
-  /**
-   * Installs the canonical notice transport. Its configuration alone does not prove receiver
-   * support: the per-row journal decides whether a verified Buzz route may take over. Startup,
-   * enqueue, binding adoption and authenticated CEO traffic are delivery events.
-   *
-   * `only` restricts the transport to the named messages until the next attach: every other row is
-   * left exactly as it was, unread by the transport and with nothing recorded against it (#1189 D1,
-   * a start that refused sends its own stall notice and nothing else).
-   */
-  attachCeoNotificationDelivery(
-    send: (message: OutboxMessage, attempt: CeoNoticeAttempt) => Promise<Decision<void>>,
-    only?: readonly string[],
-  ): void {
-    this.startCeoNotificationAttemptJournal();
-    this.#ceoDelivery = send;
-    this.#ceoDeliveryOnly = only ? new Set(only) : null;
-    void this.deliverCeoNotifications();
-  }
-
-  /**
-   * #1344 — removes the canonical notice transport, a stall notice's restricted one included, so the
-   * canonical branch is no route and the Buzz sweep owns every routable CEO notification again. A pass
-   * already in flight ends with the transport it took; the journal and every recorded fence stay.
-   */
-  detachCeoNotificationDelivery(): void {
-    this.#ceoDelivery = null;
-    this.#ceoDeliveryOnly = null;
-  }
-
   /**
    * A CEO notification is role mail: every unACKed one follows the role's current holder, whichever
    * path moved the role (a bind or adoption, a takeover, a surviving runtime move, a revoke and
@@ -1210,19 +1101,18 @@ export class Outbox {
   /**
    * ACP-R1-03 — a notification withheld because its live CEO has no route is never withheld
    * silently: one `CEO_NOTIFICATION_ROUTE_UNAVAILABLE` record per message and target says so, and
-   * why — the CEO is an adopted Hermes runtime and the canonical notice transport is not attached
-   * (it signs every notice with the ACP-Hermes lane secret), or the CEO has neither that nor a Buzz
-   * room and channel identity. The row stays PENDING; the next route delivers it.
+   * why — the CEO is an adopted Hermes runtime with no Buzz route (`CANONICAL_TRANSPORT_NOT_ATTACHED`,
+   * the name the removed canonical notice route left it), or another CEO with no Buzz room and channel
+   * identity. The row stays PENDING; a Buzz route delivers it once the CEO has one.
    */
   #recordUnroutableCeoNotifications(): void {
-    const attached = this.#ceoDelivery !== null;
     const inherited = inheritedCeoBuzzHolder(this.db)?.sessionId ?? null;
     const rows = this.db.all<{ message_id: string; target_session_id: string; role_key: string; run_id: string | null; hermes: number }>(
       `SELECT o.message_id, o.target_session_id, o.role_key, o.run_id,
               ${hermesCanonicalRuntimeSql("o.target_session_id")} AS hermes
          FROM outbox o
         WHERE o.kind = 'CEO_NOTIFICATION' AND o.status = 'PENDING' AND ${liveDeliveryTarget("o")}
-          AND NOT ${ceoCanonicalRouteSql("o", attached)} AND NOT ${ceoBuzzSessionSql("o", inherited)}
+          AND NOT ${ceoBuzzSessionSql("o", inherited)}
           AND NOT EXISTS (SELECT 1 FROM audit_events e WHERE e.kind = 'CEO_NOTIFICATION_LEGACY_OUTCOME_UNKNOWN'
                             AND json_extract(e.evidence_json, '$.messageId') = o.message_id)
           AND NOT EXISTS (SELECT 1 FROM audit_events e WHERE e.kind = 'CEO_NOTIFICATION_ROUTE_UNAVAILABLE'
@@ -1233,11 +1123,10 @@ export class Outbox {
     for (const row of rows) {
       this.#recordWithheldCeoNotification({
         messageId: row.message_id, targetSessionId: row.target_session_id, roleKey: row.role_key, runId: row.run_id,
-      }, row.hermes === 1 && !attached ? "CANONICAL_TRANSPORT_NOT_ATTACHED" : "NO_BUZZ_ROUTE");
+      }, row.hermes === 1 ? "CANONICAL_TRANSPORT_NOT_ATTACHED" : "NO_BUZZ_ROUTE");
     }
   }
 
-  /** Route discovery can also withhold an attached canonical transport before it sends. */
   #recordWithheldCeoNotification(
     message: Pick<OutboxMessage, "messageId" | "targetSessionId" | "roleKey" | "runId">,
     reason: string,
@@ -1259,83 +1148,18 @@ export class Outbox {
     });
   }
 
+  /**
+   * The CEO's notifications have one route, the Buzz sweep: this moves every unsettled one to the role's current holder
+   * and records the ones that holder has no route for.
+   */
   deliverCeoNotifications(): Promise<void> {
-    this.#ceoPending = true;
-    if (this.#ceoDelivering) return this.#ceoDelivering;
-    if (!this.#ceoDelivery) {
-      // No canonical transport: the Buzz sweep owns every routable row; record the unroutable ones.
-      try {
-        this.#readdressCeoNotifications();
-        this.#recordUnroutableCeoNotifications();
-      } catch {
-        // A closed database records nothing; the next delivery pass records it.
-      }
-      return Promise.resolve();
+    try {
+      this.#readdressCeoNotifications();
+      this.#recordUnroutableCeoNotifications();
+    } catch {
+      // A closed database records nothing; the next delivery pass records it.
     }
-    const send = this.#ceoDelivery;
-    const only = this.#ceoDeliveryOnly;
-    const run = (async () => {
-      do {
-        this.#ceoPending = false;
-        this.#readdressCeoNotifications();
-        this.#recordUnroutableCeoNotifications();
-        // Only the rows whose route is this transport; a Buzz-backed CEO's are the sweep's, and backlog is no one's,
-        // a restricted transport that names it included.
-        const rows = this.db.all<RawOutbox>(`SELECT o.* FROM outbox o
-          WHERE o.kind = 'CEO_NOTIFICATION' AND o.status = 'PENDING' AND ${liveDeliveryTarget("o")}
-            AND ${ceoCanonicalRouteSql("o", true)} AND NOT ${ceoNoticeBacklogSql("o")}
-          ORDER BY o.created_at, o.rowid`);
-        for (const row of rows) {
-          if (only && !only.has(row.message_id)) continue;
-          let accepted = false;
-          let unavailable = false;
-          let reasonCode: ReasonCode = ReasonCode.CEO_CONVERSATION_TRANSPORT_FAILED;
-          let outcome: CeoNoticeOutcome = "UNKNOWN";
-          const message = hydrate(row);
-          const attempt = new CeoNoticeRoute(this.db, this.audit, message);
-          if (attempt.withholdBeforeSend()) continue;
-          try {
-            const result = await send(message, attempt);
-            unavailable = !result.allowed && result.reasonCode === ReasonCode.CEO_CONVERSATION_UNAVAILABLE;
-            accepted = result.allowed;
-            reasonCode = result.reasonCode;
-            outcome = (result.evidence["noticeOutcome"] as CeoNoticeOutcome | undefined) ?? (accepted ? "SETTLED" : "UNKNOWN");
-          } catch { /* retained below */ }
-          if (attempt.route !== "CANONICAL") continue;
-          if (unavailable) {
-            // No target was found, so no transport attempt took place. Retain PENDING and record
-            // withholding once per message/target, like the unattached route.
-            this.#recordWithheldCeoNotification(hydrate(row), "CANONICAL_TARGET_UNAVAILABLE");
-            continue;
-          }
-          this.db.tx(() => {
-            attempt.finish(outcome);
-            const updated = transition(this.db, OUTBOX_LIFECYCLE, {
-              from: ["PENDING"], to: accepted ? "ACKED" : "PENDING",
-              set: "attempts = attempts + 1, acked_at = ?",
-              setParams: [accepted ? this.clock.nowIso() : null],
-              where: `message_id = ? AND binding_generation = ? AND target_session_id = ?
-              AND ${liveDeliveryTarget("outbox")}`,
-              params: [row.message_id, row.binding_generation, row.target_session_id],
-            });
-            if (updated !== 1) return;
-            this.audit.record({ kind: accepted ? "CEO_NOTIFICATION_ACCEPTED" : "CEO_NOTIFICATION_DELIVERY_FAILED",
-            reasonCode,
-            roleKey: row.role_key, sessionId: row.target_session_id, runId: row.run_id,
-            evidence: { messageId: row.message_id } });
-          });
-        }
-      } while (this.#ceoPending);
-    })();
-    // A delivery event that arrived after the loop's last look (one joined the run in flight) is
-    // served by a follow-up pass that the returned promise includes, so whoever awaits a delivery it
-    // triggered sees that delivery finished, not just the pass it happened to join.
-    const settle = (): Promise<void> => {
-      this.#ceoDelivering = null;
-      return this.#ceoPending ? this.deliverCeoNotifications() : Promise.resolve();
-    };
-    this.#ceoDelivering = run.then(settle, settle);
-    return this.#ceoDelivering;
+    return Promise.resolve();
   }
 
   private enqueueInTx(input: EnqueueInput): Decision<OutboxMessage> {
@@ -1443,7 +1267,6 @@ export class Outbox {
       this.reclaimStaleLeases();
       this.#readdressCeoNotifications();
       this.#recordUnroutableCeoNotifications();
-      const canonicalCeo = this.#ceoDelivery !== null;
       const inheritedCeo = inheritedCeoBuzzHolder(this.db)?.sessionId ?? null;
 
       const rows = this.db.all<RawOutbox>(
@@ -1458,7 +1281,7 @@ export class Outbox {
             -- A CEO notification is this sweep's only when its route is Buzz (ACP-R1-03): an
             -- adopted Hermes CEO's goes through the canonical transport, and one with no route is
             -- withheld PENDING rather than handed to a send that would reject it.
-            AND (o.kind <> 'CEO_NOTIFICATION' OR ${ceoBuzzRouteSql("o", canonicalCeo, inheritedCeo)})
+            AND (o.kind <> 'CEO_NOTIFICATION' OR ${ceoBuzzRouteSql("o", inheritedCeo)})
             -- So is an in-band row: a role-level kind addressed to an adopted canonical CTO. A
             -- Buzz send to it would be signed with the daemon's key, which the room's sender
             -- refuses — the row would go REJECTED before the CTO could acknowledge it — and the
@@ -1495,7 +1318,7 @@ export class Outbox {
           from: ["PENDING"], to: "IN_FLIGHT", set: "claim_token = ?, claimed_at = ?", setParams: [token, now],
           where: `message_id = ?
               AND NOT ${inBandRow("outbox")}
-              AND (kind <> 'CEO_NOTIFICATION' OR ${ceoBuzzRouteSql("outbox", canonicalCeo, inheritedCeo)})
+              AND (kind <> 'CEO_NOTIFICATION' OR ${ceoBuzzRouteSql("outbox", inheritedCeo)})
               AND ${liveDeliveryTarget("outbox")}`,
           params: [row.message_id],
         });
@@ -1893,7 +1716,7 @@ export class Outbox {
   pendingCeoBuzzSignerRoutes(): OutboxMessage[] {
     return this.db.all<RawOutbox>(`SELECT o.* FROM outbox o WHERE o.kind = 'CEO_NOTIFICATION'
       AND o.status = 'PENDING' AND ${liveDeliveryTarget("o")}
-      AND ${ceoBuzzRouteSql("o", this.#ceoDelivery !== null, inheritedCeoBuzzHolder(this.db)?.sessionId ?? null)}
+      AND ${ceoBuzzRouteSql("o", inheritedCeoBuzzHolder(this.db)?.sessionId ?? null)}
       AND (o.reason_code IN ('BUZZ_SIGNER_NOT_REGISTERED','BUZZ_SIGNER_MEMBERSHIP_UNVERIFIED','BUZZ_LOCAL_SEND_POLICY_REFUSED','BUZZ_SEND_POLICY_BINDING_UNVERIFIED') OR o.failure_class = 'contract')
       ORDER BY o.created_at, o.rowid`).filter(row => (row.reason_code === ReasonCode.BUZZ_SIGNER_NOT_REGISTERED || row.reason_code === ReasonCode.BUZZ_SIGNER_MEMBERSHIP_UNVERIFIED || row.reason_code === ReasonCode.BUZZ_LOCAL_SEND_POLICY_REFUSED || row.reason_code === ReasonCode.BUZZ_SEND_POLICY_BINDING_UNVERIFIED ||
         isBuzzSignerRefusal(row.last_error ?? "")) && ceoBuzzHistoryIsPrePost(this.db, row)).map(hydrate);
@@ -3527,128 +3350,6 @@ export class Outbox {
     });
   }
 
-  /**
-   * acp-daemon-notice/v1 (#1068 finding 04): every OWED refusal notice the daemon has neither settled
-   * nor failed, oldest first, whether or not any CTO holds the role — the daemon tells the CEO itself
-   * rather than waiting for a successor to. Each comes with the IN_DOUBT entry an earlier attempt
-   * wrote, whose bytes every retry resends unchanged.
-   */
-  undeliveredPeerMessageNotices(): PeerMessageNoticeDeliveryCandidate[] {
-    return this.db.all<{
-      message_id: string; role_key: string; reason: string; sender: string | null;
-      source_channel: string | null; source_nonce: string | null; created_at: string;
-      in_doubt_event_id: string | null; in_doubt_payload_digest: string | null; in_doubt_canonical_json: string | null;
-    }>(
-      `SELECT n.message_id, n.role_key, n.reason, n.sender, n.source_channel, n.source_nonce, n.created_at,
-              d.event_id AS in_doubt_event_id, d.payload_digest AS in_doubt_payload_digest,
-              d.canonical_json AS in_doubt_canonical_json
-         FROM peer_message_refusal_notices n
-         LEFT JOIN peer_message_notice_deliveries d
-           ON d.kind = 'NOTICE' AND d.message_id = n.message_id AND d.role_key = n.role_key
-          AND d.reason = n.reason AND d.entry = 'IN_DOUBT'
-        WHERE n.entry = 'OWED'
-          AND NOT EXISTS (
-            SELECT 1 FROM peer_message_notice_deliveries done
-             WHERE done.kind = 'NOTICE' AND done.message_id = n.message_id AND done.role_key = n.role_key
-               AND done.reason = n.reason AND done.entry IN ('SETTLED','FAILED'))
-          -- One channel per notice (amendment 1): a holder took this one on itself.
-          AND NOT EXISTS (
-            SELECT 1 FROM peer_message_refusal_notices r
-             WHERE r.message_id = n.message_id AND r.entry = 'REPORTED')
-        ORDER BY n.created_at, n.message_id`,
-    ).map((row) => ({
-      messageId: row.message_id,
-      roleKey: row.role_key,
-      reason: row.reason,
-      sender: row.sender,
-      sourceChannel: row.source_channel,
-      sourceNonce: row.source_nonce,
-      createdAt: row.created_at,
-      inDoubt: row.in_doubt_event_id !== null && row.in_doubt_payload_digest !== null &&
-        row.in_doubt_canonical_json !== null
-        ? { eventId: row.in_doubt_event_id, payloadDigest: row.in_doubt_payload_digest,
-            canonicalJson: row.in_doubt_canonical_json }
-        : null,
-    }));
-  }
-
-  /**
-   * The IN_DOUBT entry for one notice, written before its first POST (acp-daemon-notice/v1): the exact
-   * canonical bytes and their digest. Idempotent: an entry already written for this event id is
-   * returned as it stands, whatever was offered, because a retry must resend what was first signed.
-   */
-  recordPeerMessageNoticeInDoubt(input: {
-    eventId: string; messageId: string; roleKey: string; reason: string; payloadDigest: string; canonicalJson: string;
-  }): { payloadDigest: string; canonicalJson: string } | null {
-    return this.db.tx(() => {
-      const existing = this.db.get<{ payload_digest: string; canonical_json: string }>(
-        `SELECT payload_digest, canonical_json FROM peer_message_notice_deliveries
-          WHERE event_id = ? AND entry = 'IN_DOUBT'`,
-        [input.eventId],
-      );
-      if (existing) return { payloadDigest: existing.payload_digest, canonicalJson: existing.canonical_json };
-      // One channel per notice (amendment 1): a holder that already took the telling on itself keeps
-      // it, and the daemon starts nothing. Checked in this transaction, against the holder's report.
-      if (this.db.get(
-        `SELECT 1 AS present FROM peer_message_refusal_notices WHERE message_id = ? AND entry = 'REPORTED'`,
-        [input.messageId],
-      )) return null;
-      this.#writePeerMessageNoticeDelivery(
-        { eventId: input.eventId, entry: "IN_DOUBT", payloadDigest: input.payloadDigest, receiptId: null, failure: null },
-        { kind: "NOTICE", ...input }, { canonicalJson: input.canonicalJson },
-      );
-      return { payloadDigest: input.payloadDigest, canonicalJson: input.canonicalJson };
-    });
-  }
-
-  /** The notice reached the CEO: a 200 whose every settlement condition held, and its receipt. */
-  settlePeerMessageNoticeDelivery(input: {
-    eventId: string; messageId: string; roleKey: string; reason: string; payloadDigest: string; receiptId: string;
-  }): void {
-    this.db.tx(() => this.#writePeerMessageNoticeDelivery(
-      { eventId: input.eventId, entry: "SETTLED", payloadDigest: input.payloadDigest, receiptId: input.receiptId, failure: null },
-      { kind: "NOTICE", ...input }, { receiptId: input.receiptId },
-    ));
-  }
-
-  /**
-   * The notice will not be delivered under this id: Hermes refused it, a 200 did not match, or the
-   * pinned CEO destination moved since its bytes were fixed. Terminal, kept with what differed, and
-   * shown by the doctor; never re-minted under a new id.
-   */
-  failPeerMessageNoticeDelivery(input: {
-    eventId: string; messageId: string; roleKey: string; reason: string; payloadDigest: string;
-    failure: PeerMessageNoticeDeliveryFailure; diagnostics: Record<string, unknown>;
-  }): void {
-    this.db.tx(() => this.#writePeerMessageNoticeDelivery(
-      { eventId: input.eventId, entry: "FAILED", payloadDigest: input.payloadDigest, receiptId: null, failure: input.failure },
-      { kind: "NOTICE", ...input }, { failure: input.failure, diagnosticsJson: JSON.stringify(input.diagnostics) },
-    ));
-  }
-
-  #writePeerMessageNoticeDelivery(
-    entry: PeerMessageNoticeDeliveryEntry,
-    notice: { kind: "NOTICE" | "PROBE"; messageId: string | null; roleKey: string | null; reason: string | null },
-    columns: { canonicalJson?: string; receiptId?: string; failure?: string; diagnosticsJson?: string },
-  ): void {
-    this.db.withPeerMessageNoticeDelivery(new PeerMessageNoticeDeliveryAuthorityToken(this.db, entry), () =>
-      this.db.run(
-        `INSERT INTO peer_message_notice_deliveries (
-           event_id, entry, kind, message_id, role_key, reason, payload_digest, canonical_json, receipt_id,
-           failure, diagnostics_json, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          entry.eventId, entry.entry, notice.kind, notice.messageId, notice.roleKey, notice.reason, entry.payloadDigest,
-          columns.canonicalJson ?? null, columns.receiptId ?? null, columns.failure ?? null,
-          columns.diagnosticsJson ?? null, this.clock.nowIso(),
-        ],
-      ));
-    if (entry.entry === "SETTLED" || (entry.entry === "RESENT" && entry.receiptId &&
-        JSON.parse(columns.diagnosticsJson ?? "{}").outcome === "SETTLED")) {
-      recordCeoNoticeReceiptSupport(this.db, this.audit, entry.eventId);
-    }
-  }
-
   /** `exactHolderTarget` for a caller-supplied holder tuple. Only reads. */
   #isExactHolder(holder: HolderIdentity): boolean {
     return this.db.get<{ held: number }>(
@@ -4084,54 +3785,6 @@ export type PeerMessageNoticeAuthority = PeerMessageNoticeAuthorityToken;
 /** The entry a notice authority names, or null when `value` is not one issued for `db`. */
 export const peerMessageNoticeEntryOf = PeerMessageNoticeAuthorityToken.entryOf;
 
-/** Why a notice delivery is terminal (acp-daemon-notice/v1). */
-export type PeerMessageNoticeDeliveryFailure = "HERMES_REFUSED" | "RESPONSE_MISMATCH" | "DESTINATION_MOVED";
-
-/** One entry of `peer_message_notice_deliveries`, as its insert trigger's marker names it. */
-export interface PeerMessageNoticeDeliveryEntry {
-  readonly eventId: string;
-  readonly entry: "IN_DOUBT" | "SETTLED" | "FAILED" | "RESENT";
-  readonly payloadDigest: string;
-  readonly receiptId: string | null;
-  readonly failure: PeerMessageNoticeDeliveryFailure | null;
-}
-
-/** An OWED notice the daemon still owes the CEO, with the IN_DOUBT entry of an earlier attempt. */
-export interface PeerMessageNoticeDeliveryCandidate {
-  messageId: string;
-  roleKey: string;
-  reason: string;
-  sender: string | null;
-  sourceChannel: string | null;
-  sourceNonce: string | null;
-  createdAt: string;
-  inDoubt: { eventId: string; payloadDigest: string; canonicalJson: string } | null;
-}
-
-/**
- * The capability to write one notice-delivery entry (acp-daemon-notice/v1), minted only inside this
- * module for exactly the entry it is about to write; `Db.withPeerMessageNoticeDelivery` checks the
- * brand before it raises the marker the entry's insert trigger requires. As the notice authority.
- */
-class PeerMessageNoticeDeliveryAuthorityToken {
-  readonly #minted = true;
-  readonly #db: Db;
-  readonly #entry: PeerMessageNoticeDeliveryEntry;
-
-  constructor(db: Db, entry: PeerMessageNoticeDeliveryEntry) {
-    this.#db = db;
-    this.#entry = Object.freeze({ ...entry });
-    Object.freeze(this);
-  }
-
-  static entryOf(value: unknown, db: Db): PeerMessageNoticeDeliveryEntry | null {
-    if (typeof value !== "object" || value === null || !(#minted in value)) return null;
-    return value.#db === db ? value.#entry : null;
-  }
-}
-export type PeerMessageNoticeDeliveryAuthority = PeerMessageNoticeDeliveryAuthorityToken;
-/** The entry a delivery authority names, or null when `value` is not one issued for `db`. */
-export const peerMessageNoticeDeliveryEntryOf = PeerMessageNoticeDeliveryAuthorityToken.entryOf;
 
 const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
