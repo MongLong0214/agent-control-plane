@@ -1294,22 +1294,6 @@ export class Outbox {
   }
 
   /**
-   * #1441 one-off (`agentcpd-state expire-stale`): a message the channel already delivered (`SENT`) is
-   * settled `ACKED` with its ingress turn, never resent. Moves only from the status the caller read.
-   */
-  acknowledgeDelivered(messageId: string, from: "SENT"): boolean {
-    return this.db.tx(() => {
-      const moved = transition(this.db, OUTBOX_LIFECYCLE, {
-        from: [from], to: "ACKED", set: "acked_at = ?", setParams: [this.clock.nowIso()],
-        where: `message_id = ? AND kind IN (${HOLDER_CLAIMED_KIND_SQL})`, params: [messageId],
-      });
-      if (moved !== 1) return false;
-      this.settleHolderClaimOrThrow(messageId);
-      return true;
-    });
-  }
-
-  /**
    * The holder records that it took one of its own owner-messages: `SENT -> ACKED`.
    *
    * Idempotent on an exact repeat, because the acknowledgement can be lost on the way back and a

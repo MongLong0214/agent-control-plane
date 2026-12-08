@@ -27,8 +27,7 @@ import {
 import { SCHEMA_VERSION } from "./migrations.ts";
 import { targetIdentityOf } from "./target-identity.ts";
 import { assertPrivateDatabaseFiles, assertPrivatePath, databaseSidecarPaths, ensurePrivateDirectory } from "./state-preflight.ts";
-import { classifyStaleRows, expireStaleRows, type StaleRow } from "../outbox/expire-stale.ts";
-import { Outbox } from "../outbox/outbox.ts";
+import { classifyStaleRows, expireStaleRows, parseBuzzEvents, type StaleEvidence, type StaleRow } from "../outbox/expire-stale.ts";
 
 const readApprovalForReport = (databasePath: string): unknown => {
   try {
@@ -57,7 +56,7 @@ const USAGE = `agentcpd-state — database backup, restore, migration approval a
   agentcpd-state approve-migration --approved-by <who> --confirm-migration [--database /absolute/state.sqlite]
   agentcpd-state suspend-project --project-id <id> --approved-by <who> --confirm-suspend [--database /absolute/state.sqlite]
   agentcpd-state migrate-approved --database /absolute/state.sqlite --confirm-migration
-  agentcpd-state expire-stale [--apply] [--database /absolute/state.sqlite]
+  agentcpd-state expire-stale [--buzz-events /absolute/events.json] [--superseded <messageId>=<eventId>]... [--apply] [--database /absolute/state.sqlite]
 
 Backup uses SQLite's online backup API and may run while agentcpd is running.
 Restore refuses a live agentcpd lock; stop the launchd job first. It preserves the
@@ -84,11 +83,13 @@ internal backup, the approval retired), holds agentcpd.lock for the whole comman
 lock, a missing approval, a database at no migratable version, and a missing database. It has no
 default --database. It starts nothing and writes nothing but the migration's own rows.
 
-expire-stale classifies, row by row, the outbox rows the removed routes left behind (src/outbox/expire-stale.ts):
-old queued peer mail and CEO notices to expire, and owner and peer messages a CTO's channel delivered that nobody
-settled. It prints each id with its verdict and reason. It reads a private copy and changes nothing unless --apply
-is given; --apply refuses a live agentcpd, moves the EXPIRE rows to EXPIRED and the ACK rows to ACKED (nothing is
-resent) and writes one audit record per batch.
+expire-stale classifies, row by row, the outbox rows the removed CEO notice route left behind and the owner and
+peer messages SENT to a CTO and never settled (src/outbox/expire-stale.ts) and prints each id with its verdict and reason. It reads a
+private copy and changes nothing unless --apply is given; --apply refuses a live agentcpd, moves the EXPIRE rows
+to EXPIRED and writes one audit record per batch. --buzz-events is the relay events of the rooms those messages
+came from (the output of \`buzz messages get\`, as an array or one per line); an event counts only when its id
+matches its fields (and its signature, when it carries one). --superseded names a later event in that file that
+superseded a message.
 `;
 
 const COMMANDS = [
@@ -115,6 +116,8 @@ interface Parsed {
   confirmedMigration: boolean;
   projectId: string | null;
   confirmedSuspend: boolean;
+  buzzEvents: string | null;
+  superseded: Map<string, string>;
   apply: boolean;
 }
 
@@ -129,6 +132,8 @@ const parse = (argv: string[]): Parsed => {
   let confirmedMigration = false;
   let projectId: string | null = null;
   let confirmedSuspend = false;
+  let buzzEvents: string | null = null;
+  const superseded = new Map<string, string>();
   let apply = false;
   for (let index = 0; index < tokens.length; index += 1) {
     const token = tokens[index];
@@ -151,6 +156,16 @@ const parse = (argv: string[]): Parsed => {
       confirmedSuspend = true;
     } else if (token === "--confirm-restore") {
       confirmed = true;
+    } else if (command === "expire-stale" && token === "--buzz-events" && buzzEvents === null) {
+      buzzEvents = tokens[index + 1] ?? "";
+      index += 1;
+    } else if (command === "expire-stale" && token === "--superseded") {
+      const [messageId = "", eventId = ""] = (tokens[index + 1] ?? "").split("=");
+      if (!messageId || !/^[0-9a-f]{64}$/u.test(eventId)) {
+        throw new Error(`--superseded takes <messageId>=<64-hex event id>\n\n${USAGE}`);
+      }
+      superseded.set(messageId, eventId);
+      index += 1;
     } else if (command === "expire-stale" && token === "--apply") {
       apply = true;
     } else if (!token.startsWith("--") && command === "restore" && backupPath === null) {
@@ -159,7 +174,8 @@ const parse = (argv: string[]): Parsed => {
       throw new Error(`unknown or misplaced argument: ${token}\n\n${USAGE}`);
     }
   }
-  if (!isAbsolute(databasePath) || (output !== null && !isAbsolute(output)) || (backupPath !== null && !isAbsolute(backupPath))) {
+  if (!isAbsolute(databasePath) || (output !== null && !isAbsolute(output)) || (backupPath !== null && !isAbsolute(backupPath)) ||
+      (buzzEvents !== null && !isAbsolute(buzzEvents))) {
     throw new Error("database, output and backup paths must be absolute");
   }
   if (command === "restore" && (!backupPath || !confirmed)) {
@@ -221,6 +237,8 @@ const parse = (argv: string[]): Parsed => {
     confirmedMigration,
     projectId,
     confirmedSuspend,
+    buzzEvents,
+    superseded,
     apply,
   };
 };
@@ -371,13 +389,16 @@ const migrateApprovedInPlace = (databasePath: string): {
 };
 
 /** `expire-stale`: a dry run reads a private copy; `--apply` holds the daemon's lock and writes in one transaction. */
-const expireStale = (parsed: Parsed): { databasePath: string; applied: boolean; summary: Record<string, { expire: number; ack: number; keep: number }>; rows: StaleRow[] } => {
+const expireStale = (parsed: Parsed): { databasePath: string; applied: boolean; summary: Record<string, { expire: number; keep: number }>; rows: StaleRow[] } => {
+  const evidence: StaleEvidence = {
+    events: parsed.buzzEvents === null ? [] : parseBuzzEvents(readFileSync(parsed.buzzEvents, "utf8")),
+    superseded: parsed.superseded,
+  };
   const report = (rows: StaleRow[], applied: boolean) => {
-    const summary: Record<string, { expire: number; ack: number; keep: number }> = {};
+    const summary: Record<string, { expire: number; keep: number }> = {};
     for (const row of rows) {
-      const counts = summary[row.batch] ??= { expire: 0, ack: 0, keep: 0 };
+      const counts = summary[row.batch] ??= { expire: 0, keep: 0 };
       if (row.verdict === "EXPIRE") counts.expire += 1;
-      else if (row.verdict === "ACK") counts.ack += 1;
       else counts.keep += 1;
     }
     return { databasePath: parsed.databasePath, applied, summary, rows };
@@ -385,7 +406,7 @@ const expireStale = (parsed: Parsed): { databasePath: string; applied: boolean; 
   if (!parsed.apply) return report(withDatabaseSnapshot(parsed.databasePath, (copy) => classifyStaleRows({
     get: <T>(sql: string, params: unknown[] = []) => copy.prepare(sql).get(...params) as T | undefined,
     all: <T>(sql: string, params: unknown[] = []) => copy.prepare(sql).all(...params) as T[],
-  })), false);
+  }, evidence)), false);
   const holder = daemonIsLive(parsed.databasePath);
   if (holder) {
     throw new Error(`refusing to expire rows while agentcpd pid ${holder.pid} holds the state lock (started ${holder.startedAt})`);
@@ -401,12 +422,11 @@ const expireStale = (parsed: Parsed): { databasePath: string; applied: boolean; 
     const db = new Db(parsed.databasePath, { migrationLock: lock });
     try {
       const audit = new AuditLog(db, systemClock);
-      const outbox = new Outbox(db, systemClock, audit, () => false);
       return report(db.tx(() => {
-        const rows = classifyStaleRows(db);
-        const moved = new Set(expireStaleRows(db, audit, outbox, rows).map((row) => row.messageId));
-        // A row classified EXPIRE or ACK that had moved meanwhile was left alone; it is reported as kept.
-        return rows.map((row) => row.verdict !== "KEEP" && !moved.has(row.messageId)
+        const rows = classifyStaleRows(db, evidence);
+        const expired = new Set(expireStaleRows(db, audit, rows).map((row) => row.messageId));
+        // A row classified EXPIRE that had moved meanwhile was left alone; it is reported as kept.
+        return rows.map((row) => row.verdict === "EXPIRE" && !expired.has(row.messageId)
           ? { ...row, verdict: "KEEP" as const, reason: "MOVED_BEFORE_EXPIRY" } : row);
       }), true);
     } finally {

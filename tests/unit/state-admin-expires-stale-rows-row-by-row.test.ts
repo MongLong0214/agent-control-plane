@@ -1,11 +1,12 @@
 import { afterAll, describe, expect, it } from "vitest";
-import { finalizeEvent, generateSecretKey, getPublicKey, type Event } from "nostr-tools/pure";
+import { finalizeEvent, generateSecretKey, getPublicKey } from "nostr-tools/pure";
 
 import {
   STALE_ROWS_EXPIRED,
   classifyStaleRows,
   expireStaleRows,
   staleRowCount,
+  type BuzzEvent,
   type StaleRow,
 } from "../../src/outbox/expire-stale.ts";
 import { cleanupTempDirs, makeCore, makeRepo, seedRun } from "../helpers/fixtures.ts";
@@ -13,15 +14,15 @@ import { cleanupTempDirs, makeCore, makeRepo, seedRun } from "../helpers/fixture
 afterAll(cleanupTempDirs);
 
 /**
- * `agentcpd-state expire-stale` (#1441, #1442, #1445): the rows the old routes left behind are expired or settled one
- * by one, each for its own reason, and every other row stays where it is. Nothing is resent.
+ * `agentcpd-state expire-stale` (#1441, #1442, #1445): the rows the old routes left behind are expired one by one,
+ * each for a reason the CEO ruled is enough, and every other row stays where it is.
  */
 const ROOM = "c37e88d0-8576-48aa-a69c-9cbd54d47be2";
 const ceoKey = generateSecretKey();
 const ctoKey = generateSecretKey();
 
-const event = (key: Uint8Array, at: number, tags: string[][], content = "text"): Event =>
-  finalizeEvent({ kind: 9, created_at: at, tags: [["h", ROOM], ...tags], content }, key);
+const event = (key: Uint8Array, at: number, tags: string[][], content = "text"): BuzzEvent =>
+  finalizeEvent({ kind: 9, created_at: at, tags: [["h", ROOM], ...tags], content }, key) as BuzzEvent;
 
 const setup = () => {
   const core = makeCore();
@@ -43,20 +44,12 @@ const setup = () => {
     return messageId;
   };
   /** A CEO message in the room, retained as the daemon retains it, and the owner-mail row admitted from it. */
-  const ownerMail = (status: "PENDING" | "SENT", createdAt: string, source: Event, roleKey?: string): string => {
+  const ownerMail = (status: "PENDING" | "SENT", createdAt: string, source: BuzzEvent, roleKey?: string): string => {
     core.db.run(`INSERT INTO buzz_events (event_id, payload_json) VALUES (?, ?)`, [source.id, JSON.stringify(source)]);
     return insert({ kind: "PEER_MESSAGE", status, createdAt, ...(roleKey ? { roleKey } : {}),
       payload: { sourceChannel: "buzz", sourceNonce: `buzz-message:${source.id}:${"0".repeat(64)}` } });
   };
-  /** The ingress turn a channel-delivered row holds open, exactly as admission writes it. */
-  const turn = (messageId: string): void => {
-    core.db.run(`INSERT INTO inbound_messages (channel, nonce, actor, received_at, payload_json, turn_claim_json)
-       VALUES ('buzz', ?, 'ceo', ?, '{}', ?)`, [`turn-${messageId}`, core.clock.nowIso(),
-      JSON.stringify({ turnRequestId: messageId, sessionDigest: "s", promptDigest: "p", bindingDigest: "b" })]);
-  };
-  const turnOf = (messageId: string): { noReplyAt?: unknown } => JSON.parse(core.db.get<{ turn_claim_json: string }>(
-    `SELECT turn_claim_json FROM inbound_messages WHERE nonce = ?`, [`turn-${messageId}`])!.turn_claim_json) as { noReplyAt?: unknown };
-  return { core, insert, ownerMail, turn, turnOf };
+  return { core, insert, ownerMail };
 };
 
 const byId = (rows: StaleRow[], id: string): StaleRow | undefined => rows.find((row) => row.messageId === id);
@@ -66,21 +59,45 @@ describe("agentcpd-state expire-stale", () => {
     const { core, ownerMail } = setup();
     const old = ownerMail("PENDING", "2026-11-30T23:09:03.450Z", event(ceoKey, 1_796_000_000, []));
     const recent = ownerMail("PENDING", "2026-12-08T04:42:31.738Z", event(ceoKey, 1_796_700_000, []));
-    const rows = classifyStaleRows(core.db);
+    const rows = classifyStaleRows(core.db, { events: [], superseded: new Map() });
     expect(byId(rows, old)).toMatchObject({ batch: "QUEUED_OWNER_MAIL", verdict: "EXPIRE" });
     expect(byId(rows, recent)).toBeUndefined();
   });
 
-  it("settles every message a CTO's channel delivered and nobody settled, in any project, and never one still queued", () => {
+  it("expires handed-over mail, in any project, only with a CTO reply to that exact event or a named superseding event", () => {
     const { core, ownerMail } = setup();
-    const delivered = ownerMail("SENT", "2026-11-21T08:56:39.577Z", event(ceoKey, 1_795_000_000, []));
-    const elsewhere = ownerMail("SENT", "2026-12-07T12:11:05.474Z", event(ceoKey, 1_796_600_000, []), "PRIMARY_CTO:other");
-    const held = ownerMail("PENDING", "2026-12-08T04:42:31.738Z", event(ceoKey, 1_796_700_000, []));
-    const rows = classifyStaleRows(core.db);
-    expect(byId(rows, delivered)).toMatchObject({ batch: "DELIVERED_OWNER_MAIL", verdict: "ACK", reason: "DELIVERED_BY_CHANNEL_NEVER_SETTLED" });
-    expect(byId(rows, elsewhere)).toMatchObject({ batch: "DELIVERED_OWNER_MAIL", verdict: "ACK" });
-    // No delivery receipt: it stays queued for the channel, and is not resent or settled here.
-    expect(byId(rows, held)).toBeUndefined();
+    const root = event(ceoKey, 1_795_000_000, []);
+    const replied = event(ceoKey, 1_795_000_100, [["e", root.id, "", "root"]]);
+    const inThread = event(ceoKey, 1_795_000_200, [["e", root.id, "", "root"]]);
+    const unanswered = event(ceoKey, 1_795_000_300, []);
+    const forgedFor = event(ceoKey, 1_795_000_400, []);
+    const supersededSource = event(ceoKey, 1_795_000_500, []);
+    const ids = {
+      replied: ownerMail("SENT", "2026-11-21T08:56:39.577Z", replied),
+      inThread: ownerMail("SENT", "2026-11-21T09:00:00.000Z", inThread),
+      unanswered: ownerMail("SENT", "2026-11-22T01:00:57.947Z", unanswered),
+      forged: ownerMail("SENT", "2026-11-22T02:00:00.000Z", forgedFor),
+      superseded: ownerMail("SENT", "2026-11-22T03:00:00.000Z", supersededSource),
+      // Another project's handed-over mail is classified by the same rule.
+      elsewhere: ownerMail("SENT", "2026-11-22T04:00:00.000Z", event(ceoKey, 1_795_000_600, []), "PRIMARY_CTO:other"),
+    };
+    const reply = event(ctoKey, 1_795_000_150, [["e", root.id, "", "root"], ["e", replied.id, "", "reply"]]);
+    const threadAnswer = event(ctoKey, 1_795_000_250, [["e", root.id, "", "root"], ["e", root.id, "", "reply"]]);
+    // A copy whose fields were changed after it was signed is not evidence.
+    const forged = { ...event(ctoKey, 1_795_000_450, [["e", forgedFor.id, "", "reply"]]), pubkey: getPublicKey(ctoKey) };
+    forged.content = "edited";
+    const decision = event(ceoKey, 1_795_000_550, []);
+    const rows = classifyStaleRows(core.db, {
+      events: [reply, threadAnswer, forged, decision],
+      superseded: new Map([[ids.superseded, decision.id]]),
+    });
+    expect(byId(rows, ids.replied)).toMatchObject({ verdict: "EXPIRE", reason: "ANSWERED_BY_REPLY", proof: { answeredBy: reply.id } });
+    // A reply in the same thread to another event is not proof this one was received (CEO 2026-12-08).
+    expect(byId(rows, ids.inThread)).toMatchObject({ verdict: "KEEP", reason: "NO_PROOF_OF_RECEIPT" });
+    expect(byId(rows, ids.unanswered)).toMatchObject({ verdict: "KEEP", reason: "NO_PROOF_OF_RECEIPT" });
+    expect(byId(rows, ids.forged)).toMatchObject({ verdict: "KEEP", reason: "NO_PROOF_OF_RECEIPT" });
+    expect(byId(rows, ids.superseded)).toMatchObject({ verdict: "EXPIRE", reason: "SUPERSEDED", proof: { supersededBy: decision.id } });
+    expect(byId(rows, ids.elsewhere)).toMatchObject({ verdict: "KEEP", reason: "NO_PROOF_OF_RECEIPT" });
   });
 
   it("expires a CEO notice whose incident is resolved or whose content was delivered later, and keeps the rest", () => {
@@ -99,37 +116,39 @@ describe("agentcpd-state expire-stale", () => {
         correlation: "ceo-incident:RUN_STALLED:run_gone", episode: "2026-11-16T23:47:45.864Z" } });
     const late = insert({ kind: "CEO_NOTIFICATION", status: "PENDING", createdAt: "2026-12-02T00:00:00.000Z",
       roleKey: "CEO", generation: 26, payload: { ...stale, roleKey: "PRIMARY_CTO:c" } });
-    const rows = classifyStaleRows(core.db);
+    const rows = classifyStaleRows(core.db, { events: [], superseded: new Map() });
     expect(byId(rows, delivered)).toMatchObject({ batch: "CEO_NOTICE", verdict: "EXPIRE", reason: "SAME_CONTENT_DELIVERED" });
     expect(byId(rows, undelivered)).toMatchObject({ verdict: "KEEP", reason: "UNDELIVERED" });
     expect(byId(rows, resolved)).toMatchObject({ verdict: "EXPIRE", reason: "INCIDENT_RESOLVED", proof: { resolvedBy: "RUN_GONE" } });
     expect(byId(rows, late)).toBeUndefined();
   });
 
-  it("expires EXPIRE rows and settles ACK rows with their turn, each from the status it was read in, with one audit record per batch", () => {
-    const { core, insert, ownerMail, turn, turnOf } = setup();
+  it("moves only EXPIRE rows to EXPIRED, from the status they were read in, with one audit record per batch", () => {
+    const { core, insert, ownerMail } = setup();
     const queued = ownerMail("PENDING", "2026-11-30T23:09:03.450Z", event(ceoKey, 1_796_000_000, []));
-    const sent = ownerMail("SENT", "2026-11-21T08:56:39.577Z", event(ceoKey, 1_795_000_000, []));
-    const movedOn = ownerMail("SENT", "2026-11-22T08:56:39.577Z", event(ceoKey, 1_795_100_000, []));
-    turn(sent);
+    const source = event(ceoKey, 1_795_000_000, []);
+    const sent = ownerMail("SENT", "2026-11-21T08:56:39.577Z", source);
+    const kept = ownerMail("SENT", "2026-11-22T08:56:39.577Z", event(ceoKey, 1_795_100_000, []));
     const notice = insert({ kind: "CEO_NOTIFICATION", status: "PENDING", createdAt: "2026-11-15T03:02:55.600Z",
       roleKey: "CEO", generation: 26, payload: { notification: "CRITICAL_SYSTEM_FAILURE", code: "X" } });
-    // A delivered message awaiting its answer is not a leftover a daemon start reports.
+    const answer = event(ctoKey, 1_795_000_100, [["e", source.id, "", "reply"]]);
+    // A SENT message awaiting its reply is not a leftover a daemon start reports.
     expect(staleRowCount(core.db)).toBe(2);
-    const rows = classifyStaleRows(core.db);
-    // Rows that moved after they were classified are left alone.
-    core.db.run(`UPDATE outbox SET status = 'ACKED' WHERE message_id IN (?, ?)`, [queued, movedOn]);
-    const moved = core.db.tx(() => expireStaleRows(core.db, core.audit, core.outbox, rows));
-    expect(moved.map((row) => row.messageId)).toEqual([sent]);
+    const rows = classifyStaleRows(core.db, { events: [answer], superseded: new Map() });
+    // A row that moved after it was classified is left alone.
+    core.db.run(`UPDATE outbox SET status = 'ACKED' WHERE message_id = ?`, [queued]);
+    const expired = core.db.tx(() => expireStaleRows(core.db, core.audit, rows));
+    expect(expired.map((row) => row.messageId)).toEqual([sent]);
     const status = (id: string) => core.db.get<{ status: string; reason_code: string | null }>(
       `SELECT status, reason_code FROM outbox WHERE message_id = ?`, [id]);
-    expect(status(sent)).toEqual({ status: "ACKED", reason_code: null });
-    expect(turnOf(sent).noReplyAt).toEqual(expect.any(String));
+    expect(status(queued)?.status).toBe("ACKED");
+    expect(status(sent)).toEqual({ status: "EXPIRED", reason_code: "OUTBOX_EXPIRED" });
+    expect(status(kept)?.status).toBe("SENT");
     expect(status(notice)?.status).toBe("PENDING");
     const records = core.db.all<{ evidence_json: string }>(`SELECT evidence_json FROM audit_events WHERE kind = ?`, [STALE_ROWS_EXPIRED]);
     expect(records.map((record) => JSON.parse(record.evidence_json))).toEqual([expect.objectContaining({
-      batch: "DELIVERED_OWNER_MAIL", kept: 0,
-      moved: [expect.objectContaining({ messageId: sent, fromStatus: "SENT", to: "ACK", reason: "DELIVERED_BY_CHANNEL_NEVER_SETTLED" })],
+      batch: "SENT_OWNER_MAIL", kept: 1,
+      expired: [expect.objectContaining({ messageId: sent, fromStatus: "SENT", reason: "ANSWERED_BY_REPLY", answeredBy: answer.id })],
     })]);
   });
 });
