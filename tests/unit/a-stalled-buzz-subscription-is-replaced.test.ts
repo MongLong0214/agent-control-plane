@@ -12,7 +12,8 @@ import {
   type BuzzSubscriberScheduler,
 } from "../../src/buzz/buzz-mention-subscriber.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
-import { createBuzzMessageIngress, ownerMessageLedger, startDaemonBuzzMentionSubscriber } from "../../src/daemon/agentcpd.ts";
+import { channelQueueDepsFor, ownerMessageLedger } from "../../src/ingress/owner-message-ledger.ts";
+import { createBuzzMessageIngress, startDaemonBuzzMentionSubscriber } from "../../src/buzz/buzz-daemon.ts";
 import { Daemon, OPERATOR_METHOD, type AuthenticatedOperatorPeer } from "../../src/daemon/daemon.ts";
 import { Role, SessionLifecycle, roleKeyFor } from "../../src/domain/types.ts";
 import { buzzMessageEventId, buzzMessageNonce } from "../../src/ingress/buzz-message.ts";
@@ -123,7 +124,7 @@ const start = async (ctos: readonly CtoSpec[] = ONE_CTO, options: { readonly ceo
   h.clock.advance(1_000);
   const openedAt = nowSeconds();
   const stalls: BuzzMentionStallReport[] = [];
-  const startSubscriber = () => startDaemonBuzzMentionSubscriber(h.cp, dir, policy, { seam }, {
+  const startSubscriber = () => startDaemonBuzzMentionSubscriber(h.cp, dir, policy, { seam }, channelQueueDepsFor(h.cp), {
     // The configured relay is a `wss` address; the socket dials the local server instead.
     openSocket: (_url, handlers) => nativeRelaySocketFactory(relay.url, handlers),
     scheduler,

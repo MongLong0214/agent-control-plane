@@ -15,10 +15,15 @@ import {
 import type { Decision } from "../../src/core/errors.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
 import {
+  channelQueueDepsFor,
   ownerMessageLedger,
+} from "../../src/ingress/owner-message-ledger.ts";
+import {
   startBuzzMessageIngressListener,
-  startDaemonBuzzMentionSubscriber,
 } from "../../src/daemon/agentcpd.ts";
+import {
+  startDaemonBuzzMentionSubscriber,
+} from "../../src/buzz/buzz-daemon.ts";
 import { Role, SessionLifecycle, roleKeyFor } from "../../src/domain/types.ts";
 import {
   type BuzzMessageIngressInput,
@@ -175,7 +180,7 @@ const start = async (options: { ceoBoundBeforeCtoMs?: number } = {}) => {
     clearTimer: () => undefined,
     nowSeconds: () => secondsOf(h.clock.nowIso()),
   };
-  const subscriber = startDaemonBuzzMentionSubscriber(h.cp, dir, policy, ingress, {
+  const subscriber = startDaemonBuzzMentionSubscriber(h.cp, dir, policy, ingress, channelQueueDepsFor(h.cp), {
     openSocket,
     scheduler,
   });

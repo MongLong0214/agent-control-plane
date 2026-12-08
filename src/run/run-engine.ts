@@ -284,6 +284,17 @@ export interface CeoReviewGate {
   humanGateStatus(runId: string): { satisfied: boolean };
 }
 
+export interface RunEnginePorts {
+  cto: CtoProvisioner;
+  bootstrapCto: BootstrapCtoProvisioner;
+  bootstrapAdoption: BootstrapAdoptionPort;
+  workerRetirement: WorkerRetirementPort;
+  cancelSettlement: CancelSettlementPort;
+  capacity: CapacityGate;
+  ceoReview: CeoReviewGate;
+  workReadiness: WorkReadiness;
+}
+
 /** The state reason a run carries after continuity hands its own CEO-review wait back. */
 export const CONTINUITY_REVIEW_RELEASE_REASON = "continuity restored the role its pause named; back to CEO review";
 
@@ -476,14 +487,7 @@ export class RunEngine {
    */
   readonly #stateTransitions: RunStateTransitionAuthority;
 
-  #cto: CtoProvisioner | null = null;
-  #bootstrapCto: BootstrapCtoProvisioner | null = null;
-  #bootstrapAdoption: BootstrapAdoptionPort | null = null;
-  #workerRetirement: WorkerRetirementPort | null = null;
-  #cancelSettlement: CancelSettlementPort | null = null;
-  #capacity: CapacityGate | null = null;
-  #ceoReview: CeoReviewGate | null = null;
-  #workReadiness: WorkReadiness | null = null;
+  readonly #ports: RunEnginePorts;
 
   constructor(
     private readonly db: Db,
@@ -496,48 +500,29 @@ export class RunEngine {
     private readonly tasks: TaskGraph,
     private readonly claims: ClaimRegistry,
     private readonly telemetry: Telemetry,
+    ports: RunEnginePorts,
     // Omission supports legacy standalone engines only. A scoped monitor still rejects
     // their provider-only targets; the production composition root always supplies this.
     private readonly providerScope?: AdmissionProviderScope,
   ) {
+    this.#ports = ports;
     this.#stateTransitions = db.claimRunStateTransitionAuthority();
   }
 
   /** Wired after construction because the CTO lifecycle also needs the run engine. */
-  attach(ports: {
-    cto?: CtoProvisioner;
-    bootstrapCto?: BootstrapCtoProvisioner;
-    bootstrapAdoption?: BootstrapAdoptionPort;
-    workerRetirement?: WorkerRetirementPort;
-    cancelSettlement?: CancelSettlementPort;
-    capacity?: CapacityGate;
-    ceoReview?: CeoReviewGate;
-    workReadiness?: WorkReadiness;
-  }): void {
-    if (ports.cto) this.#cto = ports.cto;
-    if (ports.bootstrapCto) this.#bootstrapCto = ports.bootstrapCto;
-    if (ports.bootstrapAdoption) this.#bootstrapAdoption = ports.bootstrapAdoption;
-    if (ports.workerRetirement) this.#workerRetirement = ports.workerRetirement;
-    if (ports.cancelSettlement) this.#cancelSettlement = ports.cancelSettlement;
-    if (ports.capacity) this.#capacity = ports.capacity;
-    if (ports.ceoReview) this.#ceoReview = ports.ceoReview;
-    if (ports.workReadiness) this.#workReadiness = ports.workReadiness;
-  }
-
   /**
    * The first repository of `runId`, by identity, that may not take work yet (`WorkReadiness`), with why; null when
    * every one may. A run that joins no repository is held only while the database's full integrity is unverified.
    */
   workHold(runId: string): { repositoryIdentity: string | null; hold: WorkHold } | null {
-    if (!this.#workReadiness) return null;
-    const unverified = this.#workReadiness.hold(null);
+    const unverified = this.#ports.workReadiness.hold(null);
     if (unverified) return { repositoryIdentity: null, hold: unverified };
     for (const { identity } of this.db.all<{ identity: string }>(
       `SELECT r.identity FROM run_repositories rr JOIN repositories r ON r.repository_id = rr.repository_id
         WHERE rr.run_id = ? ORDER BY r.identity`,
       [runId],
     )) {
-      const hold = this.#workReadiness.hold(identity);
+      const hold = this.#ports.workReadiness.hold(identity);
       if (hold) return { repositoryIdentity: identity, hold };
     }
     return null;
@@ -585,10 +570,7 @@ export class RunEngine {
       }
       const parsed = parseBootstrapAdoption(input.adoptCanonicalCto);
       if (!parsed.allowed) return parsed as Decision<RunRow>;
-      if (!this.#bootstrapAdoption) {
-        return deny(ReasonCode.INTERNAL_ERROR, "no canonical CTO adoption validator is attached", { refusal: "ADOPTION_UNAVAILABLE" });
-      }
-      const admitted = this.#bootstrapAdoption.admitAtCreation(parsed.value);
+      const admitted = this.#ports.bootstrapAdoption.admitAtCreation(parsed.value);
       if (!admitted.allowed) return admitted as Decision<RunRow>;
       adoption = admitted.value;
     }
@@ -710,7 +692,7 @@ export class RunEngine {
     // takes up the runs `WorkReadiness.deferRun` remembers).
     const held = this.workHold(runId);
     if (held) {
-      this.#workReadiness?.deferRun(runId);
+      this.#ports.workReadiness.deferRun(runId);
       const evidence = { runId, repositoryIdentity: held.repositoryIdentity, ...workHoldEvidence(held.hold) };
       this.audit.record({
         kind: "RUN_DISPATCH_DEFERRED",
@@ -727,7 +709,7 @@ export class RunEngine {
     // validated again now: no BOOTSTRAP_CTO is staffed for it, and a refusal never falls back to one.
     // The adoption is the validator's reading, carried along the official takeovers of the run's pin.
     const recorded = !run.projectId && run.kind === RunKind.PROJECT_BOOTSTRAP ? recordedBootstrapAdoption(this.db, runId) : null;
-    const adoption = recorded && (this.#bootstrapAdoption?.recorded(runId) ?? recorded);
+    const adoption = recorded && (this.#ports.bootstrapAdoption.recorded(runId) ?? recorded);
     // Issue #246 — a project-less PROJECT_BOOTSTRAP run's owner is the BOOTSTRAP_CTO this dispatch
     // staffs: a live binding a re-dispatch reuses, or a fresh one. Refusals that need no provider
     // (an earlier holder, a foreign pin) come before capacity, as a pinned owner's do.
@@ -737,12 +719,11 @@ export class RunEngine {
       if (!admitted.allowed) return admitted as Decision<RunRow>;
       binding = admitted.value;
     } else if (staffsBootstrapCto) {
-      if (!this.#bootstrapCto) return deny(ReasonCode.INTERNAL_ERROR, "no bootstrap CTO staffing attached", { runId });
-      const admitted = this.#bootstrapCto.admit(run);
+      const admitted = this.#ports.bootstrapCto.admit(run);
       if (!admitted.allowed) return admitted as Decision<RunRow>;
       binding = admitted.value;
     } else if (run.projectId) {
-      if (this.#cto?.isDraining(run.projectId)) {
+      if (this.#ports.cto.isDraining(run.projectId)) {
         // §10.1 — a replacement is under way; the run stays QUEUED rather than being
         // handed to a CTO that is on its way out.
         this.audit.record({
@@ -758,7 +739,6 @@ export class RunEngine {
           { runId, projectId: run.projectId },
         );
       }
-      if (!this.#cto) return deny(ReasonCode.INTERNAL_ERROR, "no CTO provisioner attached", { runId });
     } else {
       // A projectless run has no project-scoped CTO to provision. Resolve its existing
       // owner before capacity: otherwise admission has no target and hides an authority
@@ -771,19 +751,15 @@ export class RunEngine {
     // §14.2 — capacity is still refreshed before the first allocation or state transition.
     // Local identity validation comes first because it neither allocates nor routes, and a
     // capacity check cannot be meaningful until there is a concrete owner/provider target.
-    if (this.#capacity) {
-      const target = this.dispatchCapacityTarget(run, binding);
-      if (!target.allowed) return target as Decision<RunRow>;
-      const capacity = await this.#capacity.refreshForDispatch(
-        target.value ?? undefined,
-      );
-      if (!capacity.allowed) return capacity as Decision<RunRow>;
-    }
+    const target = this.dispatchCapacityTarget(run, binding);
+    if (!target.allowed) return target as Decision<RunRow>;
+    const capacity = await this.#ports.capacity.refreshForDispatch(target.value ?? undefined);
+    if (!capacity.allowed) return capacity as Decision<RunRow>;
 
     if (run.projectId) {
       // §9.5 — a run against a project with no primary CTO creates one only after the
       // selected provider has passed dispatch admission.
-      const provisioned = await this.#cto!.ensurePrimaryCto(run.projectId, runId);
+      const provisioned = await this.#ports.cto.ensurePrimaryCto(run.projectId, runId);
       if (!provisioned.allowed) return provisioned as Decision<RunRow>;
       binding = provisioned.value;
     }
@@ -793,7 +769,7 @@ export class RunEngine {
     // reused binding probed live. Binding, pinning and RUN_DISPATCH are then one transaction.
     let staffed: BootstrapCtoStaffedSession | null = null;
     if (staffsBootstrapCto) {
-      const ensured = await this.#bootstrapCto!.ensure(runId);
+      const ensured = await this.#ports.bootstrapCto.ensure(runId);
       if (!ensured.allowed) return ensured as Decision<RunRow>;
       staffed = ensured.value;
     }
@@ -802,15 +778,15 @@ export class RunEngine {
     try {
       activated = this.activateDispatched(runId, binding, staffed, options.hermesTurn, adoption, options.originReply);
     } catch (error) {
-      if (staffed) await this.#bootstrapCto!.discard(staffed, "bootstrap dispatch failed");
+      if (staffed) await this.#ports.bootstrapCto.discard(staffed, "bootstrap dispatch failed");
       throw error;
     }
     if (!activated.allowed && staffed) {
-      await this.#bootstrapCto!.discard(staffed, `bootstrap dispatch refused: ${activated.reasonCode}`);
+      await this.#ports.bootstrapCto.discard(staffed, `bootstrap dispatch refused: ${activated.reasonCode}`);
     }
     if (!activated.allowed && activated.reasonCode === ReasonCode.WORK_NOT_READY) {
       // Held at activation: deferred like a hold found at admission, and recorded outside the rolled-back transaction.
-      this.#workReadiness?.deferRun(runId);
+      this.#ports.workReadiness.deferRun(runId);
       this.audit.record({
         kind: "RUN_DISPATCH_DEFERRED",
         runId,
@@ -850,15 +826,15 @@ export class RunEngine {
       let binding = provisioned;
       if (adoption) {
         // The awaits since admission can let the role move: asked again where the owner is pinned.
-        if (!binding || !this.#bootstrapAdoption) {
+        if (!binding) {
           return deny(ReasonCode.INTERNAL_ERROR, "the adopted owner was not admitted", { runId, refusal: "ADOPTION_UNAVAILABLE" });
         }
-        const held = this.#bootstrapAdoption.stillHeld(adoption, binding);
+        const held = this.#ports.bootstrapAdoption.stillHeld(adoption, binding);
         if (!held.allowed) return held as Decision<RunRow>;
         binding = held.value;
       }
       if (staffed) {
-        const bound = this.#bootstrapCto!.bindForDispatch(runId, staffed);
+        const bound = this.#ports.bootstrapCto.bindForDispatch(runId, staffed);
         if (!bound.allowed) return bound as Decision<RunRow>;
         binding = bound.value;
       }
@@ -1028,9 +1004,9 @@ export class RunEngine {
     // that reuses its live binding, against that binding's session.
     const freshBootstrapCto = !run.projectId && run.kind === RunKind.PROJECT_BOOTSTRAP && !binding;
     const provider = run.projectId
-      ? (this.#cto?.plannedProvider(run.projectId) ?? null)
+      ? this.#ports.cto.plannedProvider(run.projectId)
       : freshBootstrapCto
-        ? (this.#bootstrapCto?.provider ?? null)
+        ? this.#ports.bootstrapCto.provider
         : this.providerOfPinnedOwner(binding?.boundSessionId ?? run.ownerSessionId);
     if (!provider) return allow(ReasonCode.OK, null);
     let scoped = false;
@@ -1059,14 +1035,11 @@ export class RunEngine {
    * by the validator's own owner-pin judgement (moved only by the official takeovers, #1302).
    */
   private admitAdoptedOwner(run: RunRow, adoption: RecordedBootstrapAdoption): Decision<RoleBinding> {
-    if (!this.#bootstrapAdoption) {
-      return deny(ReasonCode.INTERNAL_ERROR, "no canonical CTO adoption validator is attached", { runId: run.runId, refusal: "ADOPTION_UNAVAILABLE" });
-    }
     if (run.ownerRoleKey !== null || run.ownerSessionId !== null) {
-      const pinned = this.#bootstrapAdoption.pinHolds(run, adoption);
+      const pinned = this.#ports.bootstrapAdoption.pinHolds(run, adoption);
       if (!pinned.allowed) return pinned;
     }
-    return this.#bootstrapAdoption.admit(adoption);
+    return this.#ports.bootstrapAdoption.admit(adoption);
   }
 
   /** A projectless run's owner is already pinned, so its provider is a stored fact. */
@@ -1330,7 +1303,7 @@ export class RunEngine {
       if (terminal) {
         // Issue #246 — a bootstrap run that ends (CONFIRM → COMPLETED, cancel, fail) gives back its
         // BOOTSTRAP_CTO in this same transaction; the daemon's reclaim sweep stops the session.
-        if (run.kind === RunKind.PROJECT_BOOTSTRAP) this.#bootstrapCto?.release(runId, `run ${to}`);
+        if (run.kind === RunKind.PROJECT_BOOTSTRAP) this.#ports.bootstrapCto.release(runId, `run ${to}`);
         // An escalation reply a revocation held for this run's owner's renewal is never carried now:
         // an ended run's owner is not renewed. It is rejected here, in the transaction that ends it.
         this.outbox.rejectHeldEscalationReplies(runId, `run ${to}`);
@@ -1338,7 +1311,7 @@ export class RunEngine {
         this.outbox.withdrawUnsentRevisionRequests(runId, to);
         // #512 — and every run's WORKER bindings end with it, in this same transaction; their
         // sessions are stopped after it commits, unless something they ran is still running.
-        this.#workerRetirement?.retireRun(runId, to);
+        this.#ports.workerRetirement.retireRun(runId, to);
         this.claims.releaseRun(runId);
         const durationMs =
           new Date(this.clock.nowIso()).getTime() - new Date(run.createdAt).getTime();
@@ -1370,16 +1343,16 @@ export class RunEngine {
       // #1189 B15 — past CEO approval only confirmed non-application is cancelled, judged in this transaction.
       // B14 — a PROJECT_BOOTSTRAP at CEO review is cancelled only while no CONFIRM's application of it is
       // in flight and nothing it wrote has landed (WRITTEN), asked in this transaction too.
-      const settlement = this.#cancelSettlement;
+      const settlement = this.#ports.cancelSettlement;
       const reviewedBootstrap = run.kind === RunKind.PROJECT_BOOTSTRAP && run.state === RunState.READY_FOR_CEO_REVIEW;
       const admitted = reviewedBootstrap
-        ? admitReviewedBootstrapCancel(this.db, run, settlement?.applicationInFlight(runId) ?? false)
+        ? admitReviewedBootstrapCancel(this.db, run, settlement.applicationInFlight(runId))
         : admitPostApprovalCancel(this.db, run);
       if (!admitted.allowed) return admitted as Decision<RunRow>;
       this.tasks.cancelAll(runId, reason);
       const cancelled = this.transition(runId, RunState.CANCELLED, reason, admitted.value);
       // A frozen bootstrap's reservation is released only once this cancel has committed, and only on proof.
-      if (cancelled.allowed && reviewedBootstrap && settlement) {
+      if (cancelled.allowed && reviewedBootstrap) {
         this.db.afterCommit(() => settlement.afterBootstrapCancel(runId));
       }
       return cancelled;
@@ -1611,9 +1584,9 @@ export class RunEngine {
       const run = this.require(runId);
       if (
         run.kind !== RunKind.STANDARD_WORK || run.state !== RunState.REVISION_REQUIRED || this.#projectSuspended(run) ||
-        (run.projectId !== null && this.#cto?.isDraining(run.projectId)) || !this.nullPinRefusal(run).allowed ||
+        (run.projectId !== null && this.#ports.cto.isDraining(run.projectId)) || !this.nullPinRefusal(run).allowed ||
         (run.projectId !== null && run.ownerSessionId !== null && run.ownerBindingGeneration !== null &&
-          this.#cto?.replacesFailedPrimaryCto?.(run.projectId, run.ownerSessionId, run.ownerBindingGeneration) === true)
+          this.#ports.cto.replacesFailedPrimaryCto?.(run.projectId, run.ownerSessionId, run.ownerBindingGeneration) === true)
       ) {
         return allow(ReasonCode.OK, run);
       }
@@ -2597,7 +2570,7 @@ export class RunEngine {
       candidate,
     );
     if (packet?.content.runId !== run.runId || packet.content.candidateSnapshotDigest !== candidate) return null;
-    if (this.#ceoReview?.humanGateStatus(run.runId).satisfied !== true) return null;
+    if (!this.#ports.ceoReview.humanGateStatus(run.runId).satisfied) return null;
     return { pauseEventId: pause.event_id, candidateSnapshotDigest: candidate };
   }
 
@@ -2686,7 +2659,7 @@ export class RunEngine {
       candidate,
     );
     if (packet?.content.runId !== run.runId || packet.content.candidateSnapshotDigest !== candidate) return null;
-    if (this.#ceoReview?.humanGateStatus(run.runId).satisfied !== true) return null;
+    if (!this.#ports.ceoReview.humanGateStatus(run.runId).satisfied) return null;
     return { pauseEventId: pause.event_id, candidateSnapshotDigest: candidate };
   }
 

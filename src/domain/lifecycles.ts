@@ -69,8 +69,27 @@ export const RESOURCE_CLAIM_LIFECYCLE = lifecycle<ResourceClaimStatus>({
   },
 });
 
+export type OutboxStatus = "PENDING" | "IN_FLIGHT" | "SENT" | "ACKED" | "REJECTED" | "EXPIRED";
+
+export const OUTBOX_LIFECYCLE = lifecycle<OutboxStatus>({
+  table: "outbox",
+  column: "status",
+  initial: "PENDING",
+  moves: {
+    // PENDING → SENT/ACKED: a send settled without a claim; PENDING → ACKED is also an in-band read or ACK.
+    PENDING: ["IN_FLIGHT", "SENT", "ACKED", "REJECTED", "EXPIRED"],
+    // IN_FLIGHT → PENDING: a released, reclaimed or retried claim.
+    IN_FLIGHT: ["PENDING", "SENT", "ACKED", "REJECTED", "EXPIRED"],
+    SENT: ["ACKED", "REJECTED"],
+    ACKED: [],
+    REJECTED: [],
+    EXPIRED: [],
+  },
+});
+
+/** A write that leaves a row in the state it is in is not a move, so it is always allowed. */
 export const canMove = <S extends string>(lifecycle: Lifecycle<S>, from: S, to: S): boolean =>
-  lifecycle.moves[from]?.includes(to) === true;
+  from === to || lifecycle.moves[from]?.includes(to) === true;
 
 export interface Move<S extends string> {
   /** The states a row may be moved from; each must have a legal move to `to`. */

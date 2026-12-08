@@ -9,6 +9,7 @@ import { nativeStartIsInLstartSecond, processStartedAt } from "../core/process-i
 import { ReasonCode } from "../core/reason-codes.ts";
 import type { AuditLog } from "../db/audit.ts";
 import type { Db } from "../db/database.ts";
+import { OUTBOX_LIFECYCLE, transition } from "../domain/lifecycles.ts";
 import { Role, SessionLifecycle, roleKeyFor } from "../domain/types.ts";
 import {
   HOLDER_CLAIMED_KIND_SQL,
@@ -424,15 +425,16 @@ export class SessionRegistry {
       )
       .map((row) => row.message_id);
     if (doomed.length === 0) return [];
-    this.db.run(
-      `UPDATE outbox SET status = 'REJECTED', reason_code = ?, claim_token = NULL, claimed_at = NULL,
-                         retry_eligible = 0, next_attempt_at = NULL
-        WHERE target_session_id = ? AND status IN ('PENDING','IN_FLIGHT')
+    transition(this.db, OUTBOX_LIFECYCLE, {
+      from: ["PENDING", "IN_FLIGHT"], to: "REJECTED",
+      set: "reason_code = ?, claim_token = NULL, claimed_at = NULL, retry_eligible = 0, next_attempt_at = NULL",
+      setParams: [ReasonCode.OUTBOX_STALE_GENERATION_REJECTED],
+      where: `target_session_id = ?
           AND kind NOT IN (${HOLDER_CLAIMED_KIND_SQL}, 'CEO_NOTIFICATION')
             AND NOT ${inBandRow("outbox")}
             AND NOT ${handoverInstructionRowSql("outbox")}`,
-      [ReasonCode.OUTBOX_STALE_GENERATION_REJECTED, sessionId],
-    );
+      params: [sessionId],
+    });
     return doomed;
   }
   /**

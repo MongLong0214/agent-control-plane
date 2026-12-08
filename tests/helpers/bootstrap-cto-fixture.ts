@@ -5,9 +5,11 @@ import type { SessionLaunchCredential } from "../../src/cto/cto-lifecycle.ts";
 import {
   startLocalMcpListeners,
   startSessionLaunchChannel,
-  wakeRoleHolder,
   type LocalSessionLaunchChannel,
 } from "../../src/daemon/agentcpd.ts";
+import {
+  wakeRoleHolder,
+} from "../../src/buzz/buzz-daemon.ts";
 import { Daemon } from "../../src/daemon/daemon.ts";
 import { ExecutionMode, Role, RunKind, SessionLifecycle, roleKeyFor } from "../../src/domain/types.ts";
 import type { TaskContract } from "../../src/run/run-engine.ts";

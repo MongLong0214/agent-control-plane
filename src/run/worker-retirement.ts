@@ -1,7 +1,7 @@
 import { ReasonCode } from "../core/reason-codes.ts";
 import type { AuditLog } from "../db/audit.ts";
 import type { Db } from "../db/database.ts";
-import { type SessionLiveness, probeSessionLiveness } from "../daemon/dead-binding-recovery.ts";
+import { type SessionLiveness, probeSessionLiveness } from "../session/session-liveness.ts";
 import { TERMINAL_RUN_STATES } from "../domain/run-state.ts";
 import { Role, type RunState, SessionLifecycle } from "../domain/types.ts";
 import type { ProviderRegistry, SessionHandle } from "../runtime/provider.ts";

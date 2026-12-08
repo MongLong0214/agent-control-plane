@@ -80,7 +80,7 @@ export const fileCore = (path: string): WorldCore => {
   const db = new Db(path);
   const clock = new ManualClock();
   const audit = new AuditLog(db, clock);
-  const outbox = new Outbox(db, clock, audit);
+  const outbox = new Outbox(db, clock, audit, () => false);
   const sessions = new SessionRegistry(db, clock, audit);
   return { db, clock, audit, sessions, bindings: new BindingRegistry(db, clock, audit, sessions, outbox), telemetry: new Telemetry(db, clock) };
 };

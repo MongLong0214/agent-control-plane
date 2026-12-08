@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import { isAcpError } from "../../src/core/errors.ts";
 import {
   type Lifecycle,
+  OUTBOX_LIFECYCLE,
   RESOURCE_CLAIM_LIFECYCLE,
   TASK_EXECUTION_LIFECYCLE,
   TASK_LIFECYCLE,
@@ -12,12 +13,12 @@ import {
 } from "../../src/domain/lifecycles.ts";
 
 /**
- * Every write of tasks.state, task_executions.status and resource_claims.status goes through `transition`.
+ * Every write of tasks.state, task_executions.status, resource_claims.status and outbox.status goes through `transition`.
  * Property: whatever sequence of moves callers ask for, a row only ever takes an edge its lifecycle table
  * lists, a move naming an illegal edge changes nothing, and every state in the table is reachable.
  */
 
-const LIFECYCLES: ReadonlyArray<Lifecycle<string>> = [TASK_LIFECYCLE, TASK_EXECUTION_LIFECYCLE, RESOURCE_CLAIM_LIFECYCLE];
+const LIFECYCLES: ReadonlyArray<Lifecycle<string>> = [TASK_LIFECYCLE, TASK_EXECUTION_LIFECYCLE, RESOURCE_CLAIM_LIFECYCLE, OUTBOX_LIFECYCLE];
 
 /** Deterministic, so a failure names the seed that reproduces it. */
 const random = (seed: number) => {

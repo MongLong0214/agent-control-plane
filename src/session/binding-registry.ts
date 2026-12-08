@@ -5,10 +5,11 @@ import { canonicalJson, digestOf, isDigest } from "../core/digest.ts";
 import { type Decision, allow, deny, fail } from "../core/errors.ts";
 import { newAssignmentId } from "../core/ids.ts";
 import { processStartedAt } from "../core/process-identity.ts";
-import { probeSessionLiveness } from "../daemon/dead-binding-recovery.ts";
+import { probeSessionLiveness } from "./session-liveness.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
 import type { AuditLog } from "../db/audit.ts";
 import type { Db } from "../db/database.ts";
+import { OUTBOX_LIFECYCLE, transition } from "../domain/lifecycles.ts";
 import { isTerminal } from "../domain/run-state.ts";
 import {
   PRODUCER_ROLES,
@@ -1008,10 +1009,10 @@ export class BindingRegistry {
       );
       // Nothing to retarget onto — everything pending for a revoked role is stale.
       for (const id of fence.retargeted) {
-        this.db.run(`UPDATE outbox SET status = 'REJECTED', reason_code = ? WHERE message_id = ?`, [
-          ReasonCode.OUTBOX_STALE_GENERATION_REJECTED,
-          id,
-        ]);
+        transition(this.db, OUTBOX_LIFECYCLE, {
+          from: ["PENDING", "IN_FLIGHT", "SENT"], to: "REJECTED", set: "reason_code = ?",
+          setParams: [ReasonCode.OUTBOX_STALE_GENERATION_REJECTED], where: "message_id = ?", params: [id],
+        });
       }
       this.audit.record({
         kind: "BINDING_REVOKED",

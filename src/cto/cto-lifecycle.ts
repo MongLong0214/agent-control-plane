@@ -8,7 +8,7 @@ import { type Decision, allow, deny } from "../core/errors.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
 import { isWithin } from "../guard/workspace-probe.ts";
 import type { OwnerAuthorityPort } from "../ceo/owner-authority.ts";
-import { type SessionLiveness, probeSessionLiveness } from "../daemon/dead-binding-recovery.ts";
+import { type SessionLiveness, probeSessionLiveness } from "../session/session-liveness.ts";
 import type { AuditLog } from "../db/audit.ts";
 import type { Db } from "../db/database.ts";
 import { ensurePrivateDirectory } from "../db/state-preflight.ts";
@@ -185,11 +185,7 @@ interface SpawnRequest {
 
 export class CtoLifecycle {
   #buzz: BuzzConnector | null = null;
-  #readiness: ReadinessProbe | null = null;
-  #ownerAuthority: OwnerAuthorityPort | null = null;
-  #handoffAuthentication: HandoffAuthentication | null = null;
   #sessionLaunch: SessionLaunchChannel | null = null;
-  #sessionRuntime: ProvisionedRuntimePort | null = null;
 
   constructor(
     private readonly db: Db,
@@ -202,24 +198,20 @@ export class CtoLifecycle {
     private readonly outbox: Outbox,
     private readonly runs: RunEngine,
     private readonly preference: CtoPreference,
+    private readonly ports: {
+      readiness: ReadinessProbe;
+      ownerAuthority: OwnerAuthorityPort;
+      handoffAuthentication: HandoffAuthentication;
+      sessionRuntime: ProvisionedRuntimePort;
+    },
     private readonly managedRuntimeRoot = join(tmpdir(), "agent-control-plane-runtime"),
   ) {
     ensurePrivateDirectory(this.managedRuntimeRoot);
   }
 
-  attach(ports: {
-    buzz?: BuzzConnector;
-    readiness?: ReadinessProbe;
-    ownerAuthority?: OwnerAuthorityPort;
-    handoffAuthentication?: HandoffAuthentication;
-    sessionLaunch?: SessionLaunchChannel;
-    sessionRuntime?: ProvisionedRuntimePort;
-  }): void {
-    if (ports.sessionRuntime) this.#sessionRuntime = ports.sessionRuntime;
+  /** The daemon attaches its Buzz connector and session launch channel; a test attaches a Buzz double. */
+  attach(ports: { buzz?: BuzzConnector; sessionLaunch?: SessionLaunchChannel }): void {
     if (ports.buzz) this.#buzz = ports.buzz;
-    if (ports.readiness) this.#readiness = ports.readiness;
-    if (ports.ownerAuthority) this.#ownerAuthority = ports.ownerAuthority;
-    if (ports.handoffAuthentication) this.#handoffAuthentication = ports.handoffAuthentication;
     if (ports.sessionLaunch) this.#sessionLaunch = ports.sessionLaunch;
   }
 
@@ -562,14 +554,7 @@ export class CtoLifecycle {
           },
         );
       }
-      if (!this.#handoffAuthentication) {
-        return deny(
-          ReasonCode.HANDOFF_ACK_AUTHENTICATION_FAILED,
-          "handoff session authentication is not configured",
-          { handoffId },
-        );
-      }
-      const authenticated = this.#handoffAuthentication.verifyHandoffAcknowledgement(acknowledgement);
+      const authenticated = this.ports.handoffAuthentication.verifyHandoffAcknowledgement(acknowledgement);
       if (!authenticated.allowed) return authenticated as Decision<RoleBinding>;
 
       // The authority that prepared the handoff must still be the authority. If the
@@ -669,7 +654,7 @@ export class CtoLifecycle {
         AND json_extract(evidence_json, '$.fromGeneration') = ?
         AND json_extract(evidence_json, '$.toGeneration') = ? LIMIT 1`,
       [incoming.sessionId, handoffId, row.from_generation, binding.bindingGeneration]);
-      if (!ack || !this.#handoffAuthentication?.verifyHandoffAcknowledgement(acknowledgement).allowed) return refuse();
+      if (!ack || !this.ports.handoffAuthentication.verifyHandoffAcknowledgement(acknowledgement).allowed) return refuse();
       return allow(ReasonCode.OK, undefined);
     });
   }
@@ -812,13 +797,11 @@ export class CtoLifecycle {
     // authorisation, so an allowlisted owner identity has to carry it.
     if (ownerApproved && !authenticatedOwner) {
       const authorised =
-        owner && this.#ownerAuthority?.isAllowedActor(owner.channel, owner.actor) === true;
+        owner && this.ports.ownerAuthority.isAllowedActor(owner.channel, owner.actor);
       if (!authorised) {
         return deny(
           ReasonCode.INGRESS_ACTOR_NOT_ALLOWLISTED,
-          this.#ownerAuthority
-            ? "owner approval must come from an allowlisted owner identity"
-            : "no owner authority is configured, so an owner approval cannot be attributed",
+          "owner approval must come from an allowlisted owner identity",
           { projectId, channel: owner?.channel ?? null, actor: owner?.actor ?? null },
         );
       }
@@ -1025,8 +1008,7 @@ export class CtoLifecycle {
     // that continues its conversation: opening its id again is refused by the provider, and an
     // unauthenticated answer would say nothing about the credential the daemon holds for it.
     if (role === Role.BOOTSTRAP_CTO) {
-      if (!this.#sessionRuntime) return runtimeUnavailable(sessionId, role);
-      return notProvenReady(sessionId, await this.#sessionRuntime.attest(sessionId, "resume"));
+      return notProvenReady(sessionId, await this.ports.sessionRuntime.attest(sessionId, "resume"));
     }
     return this.probeBoundSession(session, role);
   }
@@ -1038,7 +1020,7 @@ export class CtoLifecycle {
   async stopRoleSession(sessionId: string, role: Role, reason: string): Promise<Decision<void>> {
     await this.stopUnusedSession(sessionId, reason, role);
     const lifecycle = this.sessions.get(sessionId)?.lifecycle ?? null;
-    if (lifecycle === SessionLifecycle.STOPPED) this.#sessionRuntime?.release(sessionId);
+    if (lifecycle === SessionLifecycle.STOPPED) this.ports.sessionRuntime.release(sessionId);
     return lifecycle === SessionLifecycle.STOPPED
       ? allow(ReasonCode.OK, undefined)
       : deny(ReasonCode.SESSION_STOP_FAILED, "the provider did not stop the session", { sessionId, lifecycle });
@@ -1062,8 +1044,7 @@ export class CtoLifecycle {
     // #246 C1b — a BOOTSTRAP_CTO runs on the real headless runtime, and is refused before anything
     // starts when there is none: readiness then has nothing that could authenticate it.
     const driven = role === Role.BOOTSTRAP_CTO;
-    const headless = driven ? this.#sessionRuntime : null;
-    if (driven && !headless) return runtimeUnavailable(null, role);
+    const headless = driven ? this.ports.sessionRuntime : null;
     const adapter = this.providers.hasRoleScoped(runtime.provider)
       ? this.providers.requireForRole(runtime.provider, role)
       : this.providers.get(runtime.provider);
@@ -1223,11 +1204,9 @@ export class CtoLifecycle {
 
     this.sessions.transition(session.sessionId, SessionLifecycle.READY, "provider session verified");
 
-    if (this.#readiness) {
-      const ready = await this.#readiness.checkSession(session.sessionId);
-      if (!ready.allowed) {
-        return refuse("readiness failed", ready as Decision<string>);
-      }
+    const ready = await this.ports.readiness.checkSession(session.sessionId);
+    if (!ready.allowed) {
+      return refuse("readiness failed", ready as Decision<string>);
     }
 
     return allow(ReasonCode.OK, session.sessionId);
@@ -1632,13 +1611,6 @@ const notProvenReady = (sessionId: string, attested: Decision<void>): Decision<v
         sessionId,
         cause: attested.reasonCode,
       });
-
-/** The refusal for a headless-runtime role with no runtime driver attached to drive it. */
-const runtimeUnavailable = <T>(sessionId: string | null, role: Role): Decision<T> =>
-  deny(ReasonCode.SESSION_RUNTIME_UNAVAILABLE, "no headless runtime is attached to drive this role's session", {
-    sessionId,
-    role,
-  });
 
 /** The holder a canonical refusal names: the active binding, or the released role's latest assignment. */
 type CanonicalHolder = Pick<RoleBinding, "projectId" | "roleKey" | "sessionId" | "bindingGeneration" | "status">;

@@ -439,7 +439,7 @@ describe("an owner-message is taken by its exact holder, and by nothing else", (
         const bound = (value as (...args: unknown[]) => unknown).bind(target);
         if (prop === "run") {
           return (sql: string, params?: unknown[]): unknown => {
-            if (sql.trimStart().startsWith("UPDATE outbox SET status = 'SENT'")) {
+            if (sql.trimStart().startsWith("UPDATE outbox SET status = ?") && params?.[0] === "SENT") {
               compareAndSets += 1;
             }
             return bound(sql, params);
@@ -455,7 +455,7 @@ describe("an owner-message is taken by its exact holder, and by nothing else", (
         };
       },
     });
-    const racing = new Outbox(racingDb, core.clock, core.audit);
+    const racing = new Outbox(racingDb, core.clock, core.audit, () => false);
 
     const raced = racing.claimForHolder(holder);
     // The seam actually fired. Without this the row would go quietly vacuous the moment the

@@ -2,7 +2,8 @@ import type { ControlPlane } from "../app/control-plane.ts";
 import { type Decision, deny } from "../core/errors.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
 import { Role, roleKeyFor } from "../domain/types.ts";
-import { deadBindingRecoveredSql, probeSessionLiveness, type SessionLiveness } from "../daemon/dead-binding-recovery.ts";
+import { deadBindingRecoveredSql } from "../daemon/dead-binding-recovery.ts";
+import { probeSessionLiveness, type SessionLiveness } from "../session/session-liveness.ts";
 import { isRuntimeLossRevocationReason } from "../continuity/continuity-kernel.ts";
 import type { AutomaticAdoptionIncumbent } from "./hermes-incumbent-adoption.ts";
 

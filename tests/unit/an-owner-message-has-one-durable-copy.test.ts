@@ -4,7 +4,8 @@ import { allow } from "../../src/core/errors.ts";
 import { digestOf } from "../../src/core/digest.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
 import { Role, SessionLifecycle, roleKeyFor } from "../../src/domain/types.ts";
-import { ownerMessageLedger, startBuzzMessageIngressListener } from "../../src/daemon/agentcpd.ts";
+import { ownerMessageLedger } from "../../src/ingress/owner-message-ledger.ts";
+import { startBuzzMessageIngressListener } from "../../src/daemon/agentcpd.ts";
 import {
   buzzMessageNonce,
   buzzMessagePayload,
