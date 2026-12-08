@@ -98,3 +98,14 @@ The Telegram lane carried one owner message in its lifetime (2026-10-09). ACP's 
 removed: the Hermes external-consumer socket, `ingress/telegram.ts`, its configuration and its
 installer variables. Hermes keeps its own Telegram bot as a system outside ACP. The owner's door into
 ACP is the Buzz room, and the decision above holds for it unchanged.
+
+What the Telegram lane left behind went next (#1551 S11): the Hermes Gateway receipt port, which could
+only read a Telegram turn's receipt; the delivery evidence that recorded a Telegram reply as sent from
+that receipt; the `/acp` dispatch origin that let a CEO notice reply to the owner's Telegram message;
+and the daemon's `turn_reconcile` sweep. With no receipt port the sweep could settle nothing, and the
+live ledger has no turn in doubt. A turn left in doubt is settled through
+`agentctl conversation resolve`, as before.
+
+So the decision above now reads: the owner's one door into ACP is the Buzz room, and the CEO answers
+through one transport, the Hermes Gateway conversation. The MCP sampling hand-off this ADR chose is
+gone.

@@ -991,8 +991,8 @@ export const ReasonCode = {
    */
   CONVERSATION_TURN_REPLY_IN_FLIGHT: "CONVERSATION_TURN_REPLY_IN_FLIGHT",
   /**
-   * An owner-reply item (#1036) is addressed to a channel this daemon has no reply transport for.
-   * Telegram is the case on a deployment without ACP Telegram ingress. The item stays `PENDING`:
+   * An owner-reply item (#1036) is addressed to a channel this daemon has no reply transport for:
+   * any channel but Buzz, or Buzz with no subscriber running. The item stays `PENDING`:
    * it is never dropped, and it is never sent through another channel instead.
    */
   OWNER_REPLY_UNDELIVERABLE_NO_TRANSPORT: "OWNER_REPLY_UNDELIVERABLE_NO_TRANSPORT",
@@ -1019,12 +1019,14 @@ export const ReasonCode = {
    * A Telegram owner reply's delivery evidence, from the turn's own Hermes Gateway receipt, does not
    * prove this item delivered (A3): the state is not Hermes' confirmed token, or the content digest,
    * chat, replied-to message, message ids or obligation id do not match what ACP stored for the turn.
-   * The item stays `PENDING`, parked, with one audit row naming the failed check.
+   * The item stays `PENDING`, parked, with one audit row naming the failed check. Nothing produces
+   * it since ACP's Telegram ingress was removed (#1444); it stays published.
    */
   OWNER_REPLY_DELIVERY_EVIDENCE_REJECTED: "OWNER_REPLY_DELIVERY_EVIDENCE_REJECTED",
   /**
    * A receipt's Telegram delivery evidence differs from the delivery already recorded for the item
-   * (A3). A recorded delivery is never rewritten; the later evidence is refused and audited.
+   * (A3). A recorded delivery is never rewritten; the later evidence is refused and audited. Nothing
+   * produces it since ACP's Telegram ingress was removed (#1444); it stays published.
    */
   OWNER_REPLY_DELIVERY_EVIDENCE_CONFLICT: "OWNER_REPLY_DELIVERY_EVIDENCE_CONFLICT",
   /**
@@ -1058,7 +1060,8 @@ export const ReasonCode = {
    * not read as a receipt (#1036): any status other than 200 (a 404 included), the wrong media type, an
    * oversized or unparseable body, a timeout, a transport error, or a schema check that refused it.
    * Recorded with the cause, once per turn per cause. Not a not-found, and not evidence about the
-   * turn: it stays `IN_DOUBT`.
+   * turn: it stays `IN_DOUBT`. Nothing produces it since the Hermes Gateway receipt port was removed
+   * with ACP's Telegram ingress (#1444); it stays published.
    */
   CONVERSATION_TURN_RECEIPT_LOOKUP_FAILED: "CONVERSATION_TURN_RECEIPT_LOOKUP_FAILED",
   // --- disposable acceptance realm ------------------------------------------

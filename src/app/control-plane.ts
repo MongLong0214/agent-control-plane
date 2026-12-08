@@ -14,7 +14,7 @@ import { ClaimRegistry } from "../claims/claim-registry.ts";
 import { ContinuityKernel } from "../continuity/continuity-kernel.ts";
 import { CtoLifecycle, type CtoPreference } from "../cto/cto-lifecycle.ts";
 import { ProductionGate } from "../ceo/production-gate.ts";
-import { ConversationTurnCoordinator, NEVER_FOUND_RECEIPT_PORT } from "../conversation/turn-coordinator.ts";
+import { ConversationTurnCoordinator } from "../conversation/turn-coordinator.ts";
 import { AuditLog } from "../db/audit.ts";
 import { allow, deny, fail } from "../core/errors.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
@@ -57,11 +57,6 @@ import {
   REVIEWER_PROVIDER_ENDPOINTS,
   type ReviewerEgressConfig,
 } from "../runtime/provider.ts";
-import {
-  HermesGatewayReceiptPort,
-  telegramTurnSource,
-  type HermesGatewayReceiptPortOptions,
-} from "../runtime/hermes-gateway-receipt-port.ts";
 import { BindingRegistry } from "../session/binding-registry.ts";
 import { SessionRegistry } from "../session/session-registry.ts";
 import { SessionAttestations } from "../session/session-attestations.ts";
@@ -127,13 +122,6 @@ export interface ControlPlaneConfig {
   importRoot?: string;
   /** The serving daemon's own entrypoint, resolved once at startup; a stored observation of it is checked against it. */
   servingEntrypoint?: string;
-  /**
-   * The Hermes Gateway's own receipt store for Telegram turns (U4), read over its loopback API with
-   * the daemon's Gateway key. The daemon sets it when `ACP_HERMES_GATEWAY_API_KEY` is configured
-   * (`withConfiguredHermesGatewayReceipt`). Omitted is deliberately dark: reconciliation keeps
-   * returning `found: false`.
-   */
-  hermesGatewayReceipt?: HermesGatewayReceiptPortOptions;
   ctoPreference?: CtoPreference;
   reviewer?: { preferred: ReviewerPreference; fallbacks: ReviewerPreference[] };
   /**
@@ -494,23 +482,9 @@ export class ControlPlane {
       const locations = { stateRoot: dirname(config.databasePath), residentHome, repoFactoryWorkRoot: config.repoFactory?.workRoot ?? null,
         servingEntrypoint: config.servingEntrypoint ?? null };
       this.audit = new AuditLog(this.db, this.clock, locations);
-      // A production deployment is dark unless it supplies the Gateway's loopback receipt store (U4).
-      // The resolver is a closure because this coordinator must claim its singular materialization
-      // authority before request-facing registries are assembled; it is not called until a later
-      // reconciliation.
-      const db = this.db;
-      const receiptPort = config.hermesGatewayReceipt
-        ? new HermesGatewayReceiptPort(
-            (turnRequestId) => telegramTurnSource(db, turnRequestId),
-            config.hermesGatewayReceipt,
-          )
-        : NEVER_FOUND_RECEIPT_PORT;
-      this.conversation = new ConversationTurnCoordinator(
-        this.db,
-        this.clock,
-        this.audit,
-        receiptPort,
-      );
+      // Constructed before request-facing registries are assembled: it claims the database's singular
+      // turn materialization authority. No receipt port is configured, so nothing settles a turn from one.
+      this.conversation = new ConversationTurnCoordinator(this.db, this.clock, this.audit);
       this.artifacts = new ArtifactStore(this.db, this.clock, locations);
       // Claimed immediately: issuance succeeds once per database, so claiming here is what
       // makes every later claim — by any component that reaches this store — fail.
