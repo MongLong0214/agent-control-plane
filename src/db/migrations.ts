@@ -8,7 +8,7 @@ import { acpError } from "../core/errors.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
 
 /** The ordered registry is the only authority for changing a deployed schema. */
-export const SCHEMA_VERSION = 61;
+export const SCHEMA_VERSION = 62;
 
 /**
  * The oldest on-disk version this build opens (#1551). The steps v12..v61 and their frozen schema
@@ -25,7 +25,7 @@ export const schemaDdl = (): string =>
   schemaSql().replace(/^\s*PRAGMA\s+(?:journal_mode|foreign_keys|synchronous)\s*=\s*[^;]+;\s*$/gim, "");
 
 /**
- * One ordered step from `fromVersion` to `toVersion`. A step added after v61 also adds its objects to
+ * One ordered step from `fromVersion` to `toVersion`. A step added after v61 also makes its change in
  * schema.sql, so a fresh database and a migrated one reach the same shape, and raises SCHEMA_VERSION.
  */
 export interface SchemaMigration {
@@ -121,20 +121,21 @@ export const LEDGER_TRIGGER_NAMES: readonly string[] = [
     "canonical_turn_adjudication_citations_no_replace",
 ];
 
-/** The ledger triggers' definitions, read out of schema.sql by name so the two cannot drift. */
+/** A trigger's definition, read out of schema.sql by name so the two cannot drift. */
+const schemaTriggerDdl = (name: string, ddl: string = schemaDdl()): string => {
+  const match = new RegExp(`CREATE TRIGGER IF NOT EXISTS ${name}\\n[\\s\\S]*?\\nEND;`, "m").exec(ddl);
+  if (!match) {
+    throw acpError(ReasonCode.INTERNAL_ERROR, `trigger ${name} is named here and absent from schema.sql`, {
+      trigger: name,
+    });
+  }
+  return match[0];
+};
+
+/** The ledger triggers' definitions, read out of schema.sql by name. */
 const ledgerTriggerDdl = (): string => {
   const ddl = schemaDdl();
-  return LEDGER_TRIGGER_NAMES.map((name) => {
-    const match = new RegExp(`CREATE TRIGGER IF NOT EXISTS ${name}\\n[\\s\\S]*?\\nEND;`, "m").exec(ddl);
-    if (!match) {
-      throw acpError(
-        ReasonCode.INTERNAL_ERROR,
-        `ledger trigger ${name} is named here and absent from schema.sql`,
-        { trigger: name },
-      );
-    }
-    return match[0];
-  }).join("\n\n");
+  return LEDGER_TRIGGER_NAMES.map((name) => schemaTriggerDdl(name, ddl)).join("\n\n");
 };
 
 /**
@@ -170,8 +171,31 @@ export const wholeSecondFloor = (iso: string): string => {
   return ms % 1000 === 0 ? iso : new Date(Math.ceil(ms / 1000) * 1000).toISOString();
 };
 
-/** Steps after v61, in order. Empty: v61 is the oldest supported version and the newest one. */
-export const MIGRATIONS: readonly SchemaMigration[] = Object.freeze([]);
+/**
+ * v62 (#1445) drops the canonical CTO rotation (v58): the canonical_cto_rotations table with its four guards, and
+ * the rewrite actor_target_bindings_immutable admitted for it, recreated as schema.sql defines it (no UPDATE at
+ * all). Nothing writes a rotation any more; the rows the table still holds go with it. No other table or row moves.
+ */
+const V62_ID = "v62-drop-canonical-cto-rotation";
+const v62Sql = (): string => [
+  "DROP TRIGGER IF EXISTS canonical_cto_rotations_no_replace;",
+  "DROP TRIGGER IF EXISTS canonical_cto_rotations_rides_a_pending_transfer;",
+  "DROP TRIGGER IF EXISTS canonical_cto_rotations_acknowledged_once;",
+  "DROP TRIGGER IF EXISTS canonical_cto_rotations_no_delete;",
+  "DROP TRIGGER IF EXISTS actor_target_bindings_immutable;",
+  "DROP TABLE IF EXISTS canonical_cto_rotations;",
+  schemaTriggerDdl("actor_target_bindings_immutable"),
+].join("\n");
+const v62: SchemaMigration = {
+  id: V62_ID,
+  fromVersion: 61,
+  toVersion: 62,
+  apply: (raw) => raw.exec(v62Sql()),
+  checksum: () => sha256(`${V62_ID}\n${v62Sql()}`),
+};
+
+/** Steps after v61, in order. */
+export const MIGRATIONS: readonly SchemaMigration[] = Object.freeze([v62]);
 
 interface RequiredTrigger {
   name: string;
@@ -403,10 +427,6 @@ const REQUIRED_SCHEMA_TRIGGERS: ReadonlyArray<RequiredTrigger> = [
   { name: "canonical_entitlement_transfers_identity_immutable", sentinel: "CANONICAL_ENTITLEMENT_TRANSFER_IMMUTABLE" },
   { name: "canonical_entitlement_transfers_no_delete", sentinel: "CANONICAL_ENTITLEMENT_TRANSFER_IMMUTABLE" },
   { name: "canonical_session_entitlements_no_transferred_identity", sentinel: "CANONICAL_ENTITLEMENT_TRANSFER_IMMUTABLE" },
-  { name: "canonical_cto_rotations_no_replace", sentinel: "CANONICAL_ENTITLEMENT_TRANSFER_IMMUTABLE" },
-  { name: "canonical_cto_rotations_rides_a_pending_transfer", sentinel: "CANONICAL_ENTITLEMENT_TRANSFER_IMMUTABLE" },
-  { name: "canonical_cto_rotations_acknowledged_once", sentinel: "CANONICAL_ENTITLEMENT_TRANSFER_IMMUTABLE" },
-  { name: "canonical_cto_rotations_no_delete", sentinel: "CANONICAL_ENTITLEMENT_TRANSFER_IMMUTABLE" },
   { name: "repository_identity_renames_no_replace", sentinel: "REPOSITORY_RENAME_IMMUTABLE" },
   { name: "repository_identity_renames_names_the_current_repository", sentinel: "REPOSITORY_RENAME_IMMUTABLE" },
   { name: "repository_identity_renames_immutable", sentinel: "REPOSITORY_RENAME_IMMUTABLE" },
