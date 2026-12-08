@@ -1322,9 +1322,8 @@ export interface DaemonOwnerReplyConsumer {
  *
  * Woken three ways and no other: when the coordinator commits a settlement that wrote a new item,
  * when an identity's relay connection authenticates (first connect and every reconnect), and once
- * now, at startup. A deployment with no subscriber still runs it, because a Telegram item must
- * still get its one `OWNER_REPLY_UNDELIVERABLE_NO_TRANSPORT` row, and a Buzz item one saying the
- * same.
+ * now, at startup. A deployment with no subscriber still runs it, because an owed item must still
+ * get its one `OWNER_REPLY_UNDELIVERABLE_NO_TRANSPORT` row.
  */
 export const startDaemonOwnerReplyConsumer = (
   cp: ControlPlane,

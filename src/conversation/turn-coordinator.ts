@@ -7,14 +7,7 @@ import { ReasonCode } from "../core/reason-codes.ts";
 import type { AuditLog } from "../db/audit.ts";
 import type { Db, TurnMaterializationAuthority } from "../db/database.ts";
 import { turnHandlerRunning } from "../ingress/ingress-guard.ts";
-import {
-  type OwnerReplyAuthority,
-  type TelegramDeliveryReport,
-  claimOwnerReplyAuthority,
-  enqueueOwnerReply,
-  recordTelegramReplyDeliveryEvidence,
-  telegramRepliesAwaitingDeliveryEvidence,
-  } from "./owner-reply-outbox.ts";
+import { type OwnerReplyAuthority, claimOwnerReplyAuthority, enqueueOwnerReply } from "./owner-reply-outbox.ts";
 
 
 /**
@@ -100,125 +93,13 @@ export interface ReceiptLookupQuery {
   readonly executorSessionIncarnation: string;
 }
 
-/** Why a receipt lookup got no answer this build could read (#1036). */
-export type ReceiptLookupErrorKind =
-  | "HTTP_STATUS"
-  | "CONTENT_TYPE"
-  | "TOO_LARGE"
-  | "TIMEOUT"
-  | "TRANSPORT"
-  | "PARSE"
-  | "SCHEMA";
-
-/**
- * A lookup that failed, named by its cause. `detail` is a member of `RECEIPT_LOOKUP_DETAILS` for its
- * kind (or, for `HTTP_STATUS`, a status code with an optional known error token), never text the
- * network supplied: not the receipt's content, not a header value, not a credential.
- */
-export interface ReceiptLookupError {
-  readonly kind: ReceiptLookupErrorKind;
-  readonly detail: string;
-}
-
-/** The audit kind `reconcileUnresolved` records a lookup error under (#1036). */
-export const CANONICAL_TURN_RECEIPT_LOOKUP_FAILED = "CANONICAL_TURN_RECEIPT_LOOKUP_FAILED";
-
-/** The `error` tokens the Hermes Gateway's error answers are known to carry; any other is `other`. */
-export const RECEIPT_LOOKUP_HTTP_ERRORS: readonly string[] = [
-  "canonical_binding_unknown",
-  "canonical_invalid_request",
-  "canonical_event_uncertain",
-  "canonical_unavailable",
-  // A receipt Hermes cannot prove from its preserved evidence (409): the turn stays in doubt.
-  "canonical_receipt_unprovable",
-  "unauthorized",
-];
-/** The connection error codes a transport failure may name; any other is `other`. */
-export const RECEIPT_LOOKUP_TRANSPORT_CODES: readonly string[] = [
-  "ECONNREFUSED", "ECONNRESET", "ECONNABORTED", "EPIPE", "ETIMEDOUT", "EHOSTUNREACH", "ENETUNREACH", "EADDRNOTAVAIL",
-];
-/** The Gateway receipt's fields, which a schema check may name. */
-const RECEIPT_FIELDS = [
-  "content", "delivery", "evidenceDigest", "message_id", "reasonCode", "receiptId", "receiptIdentity",
-  "schema", "status", "turnRequestId", "update_id",
-];
-/** The eight identity fields, which a schema check may name. */
-const IDENTITY_FIELDS = [
-  "turnRequestId", "targetActorId", "promptDigest", "bindingGeneration",
-  "targetBindingId", "targetAttestationId", "executorSessionId", "executorSessionIncarnation",
-];
-
-/**
- * Every detail a lookup error may carry, per kind, except `HTTP_STATUS` (a status code, with
- * `:<token>` when the error answer named one; see `RECEIPT_LOOKUP_HTTP_ERRORS`).
- *
- * A closed vocabulary, not a shape (R1074-02): a detail that merely looks like a token can still be
- * a credential, as a `Content-Type` subtype holding the API key did. Each member is a fixed ASCII
- * token that `redact` leaves as it is, so what is written is what a later sweep compares (R1074-01).
- */
-export const RECEIPT_LOOKUP_DETAILS: Readonly<Record<Exclude<ReceiptLookupErrorKind, "HTTP_STATUS">, ReadonlySet<string>>> = {
-  CONTENT_TYPE: new Set(["missing", "text", "html", "other"]),
-  TOO_LARGE: new Set(["content-length", "body"]),
-  TIMEOUT: new Set(["no-answer", "aborted"]),
-  TRANSPORT: new Set([...RECEIPT_LOOKUP_TRANSPORT_CODES, "response-aborted", "other"]),
-  PARSE: new Set(["invalid-json"]),
-  SCHEMA: new Set([
-    "not-object", "unknown-keys", "content", "schema-name", "update_id-type", "update_id-mismatch",
-    "message_id-type", "message_id-range", "status", "identity-keys", "turnRequestId-mismatch",
-    "receiptId", "evidenceDigest", "reasonCode", "delivery-keys", "aborted-with-delivery",
-    ...RECEIPT_FIELDS.map((field) => `missing-key:${field}`),
-    ...IDENTITY_FIELDS.map((field) => `identity-field:${field}`),
-    ...RECEIPT_FIELDS.map((field) => `never-found-field:${field}`),
-    ...RECEIPT_FIELDS.map((field) => `pending-field:${field}`),
-  ]),
-};
-const HTTP_STATUS_DETAIL = new RegExp(`^[1-5][0-9]{2}(?::(?:${[...RECEIPT_LOOKUP_HTTP_ERRORS, "other"].join("|")}))?$`);
-
-/**
- * A lookup error as it may be written or shown: in the vocabulary as it is, a known kind with any
- * other detail as `other`, and anything else as `UNRECOGNIZED/other`. The coordinator writes only
- * this, whatever port answered, and doctor shows only this, whatever row it reads.
- */
-export const receiptLookupCause = (error: { readonly kind: unknown; readonly detail: unknown }): { kind: string; detail: string } => {
-  const { kind, detail } = error;
-  if (kind === "HTTP_STATUS") {
-    return { kind, detail: typeof detail === "string" && HTTP_STATUS_DETAIL.test(detail) ? detail : "other" };
-  }
-  if (typeof kind !== "string" || !Object.hasOwn(RECEIPT_LOOKUP_DETAILS, kind)) return { kind: "UNRECOGNIZED", detail: "other" };
-  const details = RECEIPT_LOOKUP_DETAILS[kind as keyof typeof RECEIPT_LOOKUP_DETAILS];
-  return { kind, detail: typeof detail === "string" && details.has(detail) ? detail : "other" };
-};
-
-/**
- * The most recently recorded lookup error for a turn, or null; what doctor reports for a turn still
- * in doubt. One row is written per distinct cause, so after a cause returns this still names the
- * last new one.
- */
-export const latestReceiptLookupError = (
-  db: Db,
-  turnRequestId: string,
-): { kind: string; detail: string; at: string } | null => {
-  const row = db.get<{ kind: unknown; detail: unknown; at: string }>(
-    `SELECT json_extract(evidence_json, '$.kind') AS kind, json_extract(evidence_json, '$.detail') AS detail, at
-       FROM audit_events
-      WHERE kind = ? AND json_extract(evidence_json, '$.turnRequestId') = ?
-      ORDER BY event_id DESC LIMIT 1`,
-    [CANONICAL_TURN_RECEIPT_LOOKUP_FAILED, turnRequestId],
-  );
-  return row ? { ...receiptLookupCause(row), at: row.at } : null;
-};
-
 /**
  * What a target answers a reconciler. Absence and ambiguity are both "no receipt", never
  * evidence that one exists — the distinction contract 6 draws between a lookup that failed and
  * one that found nothing to say.
- *
- * `lookupError` is that distinction made visible (#1036): absent when the target answered that it
- * holds no terminal receipt, present when the lookup failed or the answer could not be read. Both
- * leave the turn `IN_DOUBT`; neither is evidence about the turn.
  */
 export type ReceiptLookupResult =
-  | { readonly found: false; readonly lookupError?: ReceiptLookupError }
+  | { readonly found: false }
   | {
       readonly found: true;
       readonly outcome: "COMPLETED" | "ABORTED";
@@ -231,14 +112,6 @@ export type ReceiptLookupResult =
        * in the owner-reply item unchecked; the sender refuses text that does not match the digest.
        */
       readonly content?: string;
-      /**
-       * What a `COMPLETED` receipt says about the reply's Telegram delivery, when the port carries
-       * it (A3): Hermes sends a Telegram reply itself, and its Gateway receipt reports the send.
-       * `null` when the receipt reported none; absent from a port that never reports one. Untrusted
-       * like the rest of the answer: `recordTelegramReplyDeliveryEvidence` checks it against the
-       * item before anything is recorded.
-       */
-      readonly delivery?: TelegramDeliveryReport | null;
       /**
        * The identity the receipt itself attests to — every field `ReceiptLookupQuery` names, not
        * an echo of the query.
@@ -284,12 +157,6 @@ export type ReceiptLookupResult =
  */
 export interface ReceiptPort {
   lookup(query: ReceiptLookupQuery, signal: AbortSignal): Promise<ReceiptLookupResult> | ReceiptLookupResult;
-  /**
-   * `true` on a port whose `COMPLETED` receipts carry Telegram delivery evidence (A3). Only such a
-   * port is asked again about a completed turn whose Telegram reply is still parked; any other is
-   * never asked about a settled turn, which is what it was before.
-   */
-  readonly reportsTelegramDelivery?: boolean;
 }
 
 /**
@@ -336,12 +203,10 @@ export const RECEIPT_LOOKUP_TIMEOUT_MS = 10_000;
  * in `runPeriodic` guards against that overlap (see `capacity-sweep-budget.test.ts`'s own
  * docstring: "`runPeriodic` has a failure backoff and no overlap guard"), and this codebase's
  * answer to that for the capacity sensor sweep is not an in-flight lock — it is a budget the
- * caller races the work against (`Daemon.refreshCapacitySensors`), sized to fit inside the
- * interval and asserted so at startup rather than invented per call site. This constant and the
- * assertion in `daemon.ts`'s `startTimers()` are the same shape applied here: a candidate not
- * reached before the budget runs out is left exactly where it was, `IN_DOUBT`, for the next sweep
- * to try — the same "absent is handled, not a special case" argument the capacity sweep already
- * makes for its own abandoned collectors.
+ * caller races the work against (`Daemon.refreshCapacitySensors`). This constant is the same
+ * shape applied here: a candidate not reached before the budget runs out is left exactly where it
+ * was, `IN_DOUBT`, for the next sweep to try — the same "absent is handled, not a special case"
+ * argument the capacity sweep already makes for its own abandoned collectors.
  */
 export const RECONCILE_SWEEP_BUDGET_MS = 45_000;
 
@@ -460,24 +325,6 @@ export class ConversationTurnCoordinator {
 
   /** Told after a settlement that wrote a new owner-reply item has committed (#1036). */
   readonly #ownerReplyListeners = new Set<() => void>();
-
-  /**
-   * When each parked Telegram reply was last touched (A3), on one counter (`#touches`): its
-   * settlement parked it with no delivery evidence, or a later read asked about it. Later reads go
-   * least recently touched first, queue order breaking ties. That is one order for both cases: a
-   * reply read at T is read again before any reply settled after T, and a reply a pass did not reach
-   * is read before any reply it did, so neither an unavailable backlog (R-A3-02) nor a stream of new
-   * arrivals (R-A3-03) can keep a reply from being read. A reply this process never touched (one
-   * parked before a restart) settled before everything this process touched, and sorts first. In
-   * memory only; nothing here is a schema change.
-   */
-  readonly #lastTouched = new Map<string, number>();
-  #touches = 0;
-
-  #touch(turnRequestId: string): void {
-    this.#touches += 1;
-    this.#lastTouched.set(turnRequestId, this.#touches);
-  }
 
   constructor(
     private readonly db: Db,
@@ -721,11 +568,10 @@ export class ConversationTurnCoordinator {
    * Claims the right to run one turn for an actor, consuming one or more inbound messages.
    *
    * Refuses rather than queues: ordering belongs where the message is durable. This is the only
-   * writer of `canonical_turns` rows; the Buzz mention path (`agentcpd.ts`) calls it, as the retired
-   * Hermes Telegram lane did (#1444). A conversation with a turn whose outcome is unknown
-   * (`IN_DOUBT`) refuses a new claim (`CONVERSATION_TURN_IN_DOUBT`), and a later message is never
-   * coalesced into a turn already claimed: `prompt_digest` is fixed at claim time and the receipt
-   * match compares against it.
+   * writer of `canonical_turns` rows; the Buzz mention path (`buzz-daemon.ts`) calls it. A
+   * conversation with a turn whose outcome is unknown (`IN_DOUBT`) refuses a new claim
+   * (`CONVERSATION_TURN_IN_DOUBT`), and a later message is never coalesced into a turn already
+   * claimed: `prompt_digest` is fixed at claim time and the receipt match compares against it.
    */
   claim(input: {
     targetActorId: string;
@@ -1277,14 +1123,15 @@ export class ConversationTurnCoordinator {
    * second review found that difference used to be invisible, which made a port that fails on
    * every call indistinguishable from one with nothing to report.
    *
-   * The turns it sweeps are the ones `claim()` wrote for the Buzz mention path (`agentcpd.ts`) and
-   * the retired Hermes Telegram lane (#1444). A
+   * The turns it sweeps are the ones `claim()` wrote for the Buzz mention path (`buzz-daemon.ts`). A
    * matched `COMPLETED` receipt settles the turn and writes its owner-reply item
    * (`owner-reply-outbox.ts`), addressed to the turn's own ingress conversation, in one
    * transaction; a turn whose reply cannot be addressed stays `IN_DOUBT`. The item carries the
-   * receipt's reply text when the port supplies it. `owner-reply-consumer.ts` delivers a Buzz item,
-   * woken through `onOwnerReplyEnqueued` once the settlement has committed; a Telegram item is
-   * recorded `DELIVERED` on Hermes's own delivery evidence. `ABORTED` owes no reply.
+   * receipt's reply text when the port supplies it. `owner-reply-consumer.ts` delivers it, woken
+   * through `onOwnerReplyEnqueued` once the settlement has committed. `ABORTED` owes no reply.
+   *
+   * The daemon no longer runs this on a timer (#1444). The only port it had, the Hermes Gateway's
+   * Telegram receipt store, went with ACP's Telegram ingress, and the default port finds nothing.
    */
   async reconcileUnresolved(
     /**
@@ -1303,25 +1150,11 @@ export class ConversationTurnCoordinator {
      *
      * A review found the sweep swallowed these silently: `reconcileUnresolved()` always returned
      * as if it had succeeded, so a port that fails on *every* call looked identical to one with
-     * nothing to find, which is the exact ambiguity contract 6 exists to remove. The daemon's
-     * caller throws when this is nonzero, so `runPeriodic`'s existing backoff and audit trail —
-     * built for the watchdog and capacity timers — sees a struggling receipt port the same way it
-     * already sees any other failing periodic job, with no new mechanism needed for it.
+     * nothing to find, which is the exact ambiguity contract 6 exists to remove.
      */
     readonly failed: number;
   }> {
     const candidates = this.unresolvedIdentities();
-    const touchedBeforePass = this.#touches;
-    // Taken before this pass settles anything, so a reply this pass enqueues is not asked about
-    // twice in the one pass: the receipt that settled it was read moments ago.
-    let awaitingEvidence: readonly string[] = [];
-    if (this.#receiptPort.reportsTelegramDelivery === true) {
-      try {
-        awaitingEvidence = telegramRepliesAwaitingDeliveryEvidence(this.db);
-      } catch {
-        // A reply row this build cannot read must not stop in-doubt turns from settling below.
-      }
-    }
     const startedAt = Date.now();
     let settled = 0;
     let failed = 0;
@@ -1350,12 +1183,7 @@ export class ConversationTurnCoordinator {
         failed += 1;
         continue;
       }
-      if (!result.found) {
-        // A lookup error is not counted in `failed`: the port did answer, and the daemon throws on
-        // a nonzero `failed` every pass. It is written once per cause instead (#1036).
-        if (result.lookupError !== undefined) this.#recordLookupError(candidate, result.lookupError);
-        continue;
-      }
+      if (!result.found) continue;
 
       // Every identity field checked below comes from `result` — the port's answer — not from
       // `candidate`. `candidate.turnRequestId` is passed too, but only as *which row this sweep
@@ -1373,141 +1201,13 @@ export class ConversationTurnCoordinator {
         executorSessionId: result.executorSessionId,
         executorSessionIncarnation: result.executorSessionIncarnation,
       }, { outcome: result.outcome, receiptId: result.receiptId, evidenceDigest: result.evidenceDigest, reasonCode: result.reasonCode },
-      result.content ?? null, result.delivery);
+      result.content ?? null);
       if (decision.allowed) settled += 1;
       // A denial here — wrong generation, mismatched identity, or an already-settled turn a
       // concurrent settlement reached first — leaves the turn exactly as it was. It is not
       // re-thrown: one candidate's refusal must not stop the sweep from asking about the rest.
     }
-    // A3: a completed Telegram turn whose reply is still parked, asked again inside what is left of
-    // this pass's budget. Kept out of the counts above, which describe in-doubt turns: a later read
-    // that fails leaves its reply parked, as it already was, and the next pass asks again.
-    for (const turnRequestId of this.#leastRecentlyTouched(awaitingEvidence, touchedBeforePass)) {
-      if (Date.now() - startedAt >= budgetMs) break;
-      // Touched before the read, so an overlapping pass sends this reply to the back too.
-      this.#touch(turnRequestId);
-      await this.#readTelegramDeliveryEvidence(turnRequestId);
-    }
     return { swept: candidates.length, settled, unresolved: candidates.length - settled, failed };
-  }
-
-  /**
-   * Records why a receipt lookup for an `IN_DOUBT` turn got no answer this build could read
-   * (#1036). It records nothing about the turn itself: the turn stays `IN_DOUBT`, nothing settles
-   * and nothing is adjudicated.
-   *
-   * One row per turn per distinct cause, ever (R1074-01): a cause already recorded for the turn is
-   * not written again, whether it is the latest one, an earlier one that returned, or one recorded
-   * before a restart. The cause is compared in the form it is written, `receiptLookupCause`'s, which
-   * audit stores unchanged. A turn that settled since its lookup began gets no row. The read and
-   * the write share one transaction, so two overlapping sweeps cannot both write the same cause.
-   */
-  #recordLookupError(candidate: ReceiptLookupQuery, error: ReceiptLookupError): void {
-    const cause = receiptLookupCause(error);
-    this.db.tx(() => {
-      const turn = this.db.get<{ lifecycle_state: string }>(
-        `SELECT lifecycle_state FROM canonical_turns WHERE turn_request_id = ?`,
-        [candidate.turnRequestId],
-      );
-      if (turn?.lifecycle_state !== "IN_DOUBT") return;
-      const recorded = this.db.get<{ found: number }>(
-        `SELECT 1 AS found FROM audit_events
-          WHERE kind = ? AND json_extract(evidence_json, '$.turnRequestId') = ?
-            AND json_extract(evidence_json, '$.kind') = ? AND json_extract(evidence_json, '$.detail') = ?
-          LIMIT 1`,
-        [CANONICAL_TURN_RECEIPT_LOOKUP_FAILED, candidate.turnRequestId, cause.kind, cause.detail],
-      );
-      if (recorded) return;
-      const source = this.db.get<{ source_nonce: string }>(
-        `SELECT source_nonce FROM canonical_turn_sources WHERE turn_request_id = ?
-          ORDER BY batch_ordinal ASC LIMIT 1`,
-        [candidate.turnRequestId],
-      );
-      const audited = this.audit.record({
-        kind: CANONICAL_TURN_RECEIPT_LOOKUP_FAILED,
-        reasonCode: ReasonCode.CONVERSATION_TURN_RECEIPT_LOOKUP_FAILED,
-        actor: candidate.targetActorId,
-        evidence: { turnRequestId: candidate.turnRequestId, sourceNonce: source?.source_nonce ?? null, ...cause },
-      });
-      if (!audited.allowed) throw acpError(audited.reasonCode, audited.message, audited.evidence);
-    });
-  }
-
-  /**
-   * `awaiting` (queue order, oldest first) reordered least recently touched first, queue order
-   * breaking ties. A reply k places from the front is read within ceil((k + 1) / m) passes, m being
-   * how many reads one pass's budget holds: everything behind it, and everything settled or read
-   * from then on, sorts after it. Forgets a reply that no longer awaits evidence and was last
-   * touched before this pass took its list; one touched since may have settled after the list.
-   */
-  #leastRecentlyTouched(awaiting: readonly string[], touchedBeforePass: number): readonly string[] {
-    const live = new Set(awaiting);
-    for (const [turnRequestId, touched] of this.#lastTouched) {
-      if (!live.has(turnRequestId) && touched <= touchedBeforePass) this.#lastTouched.delete(turnRequestId);
-    }
-    return awaiting
-      .map((turnRequestId, queued) => ({ turnRequestId, queued, touched: this.#lastTouched.get(turnRequestId) ?? 0 }))
-      .sort((a, b) => a.touched - b.touched || a.queued - b.queued)
-      .map((entry) => entry.turnRequestId);
-  }
-
-  /**
-   * Asks the receipt port again about one completed canonical turn whose Telegram reply is parked,
-   * and hands any delivery evidence to `recordTelegramReplyDeliveryEvidence` (A3), the function the
-   * settlement uses. The answer counts only when it is `COMPLETED` and attests to this turn on all
-   * eight identity fields, exactly as a settling receipt must; anything else changes nothing.
-   */
-  async #readTelegramDeliveryEvidence(turnRequestId: string): Promise<void> {
-    const row = this.db.get<{
-      target_actor_id: string;
-      prompt_digest: string;
-      binding_generation: number;
-      target_binding_id: string;
-      target_attestation_id: string;
-      executor_session_id: string;
-      executor_session_incarnation: string;
-    }>(
-      `SELECT target_actor_id, prompt_digest, binding_generation, target_binding_id, target_attestation_id,
-              executor_session_id, executor_session_incarnation
-         FROM canonical_turns WHERE turn_request_id = ? AND outcome_kind = 'COMPLETED'`,
-      [turnRequestId],
-    );
-    if (!row) return;
-    const query: ReceiptLookupQuery = {
-      turnRequestId,
-      targetActorId: row.target_actor_id,
-      promptDigest: row.prompt_digest,
-      bindingGeneration: row.binding_generation,
-      targetBindingId: row.target_binding_id,
-      targetAttestationId: row.target_attestation_id,
-      executorSessionId: row.executor_session_id,
-      executorSessionIncarnation: row.executor_session_incarnation,
-    };
-    let result: ReceiptLookupResult;
-    try {
-      result = await this.#lookupWithTimeout(query);
-    } catch {
-      return;
-    }
-    if (!result.found || result.outcome !== "COMPLETED" || result.delivery === undefined) return;
-    if (
-      result.turnRequestId !== query.turnRequestId || result.targetActorId !== query.targetActorId ||
-      result.promptDigest !== query.promptDigest || result.bindingGeneration !== query.bindingGeneration ||
-      result.targetBindingId !== query.targetBindingId || result.targetAttestationId !== query.targetAttestationId ||
-      result.executorSessionId !== query.executorSessionId ||
-      result.executorSessionIncarnation !== query.executorSessionIncarnation
-    ) return;
-    try {
-      const verdict = recordTelegramReplyDeliveryEvidence(this.#ownerReplies, this.db, this.clock, this.audit, {
-        turnRequestId,
-        receipt: { receiptId: result.receiptId, evidenceDigest: result.evidenceDigest },
-        delivery: result.delivery,
-      });
-      // Any verdict but "no evidence yet" ends its wait: delivered, refused once, or not owed.
-      if (verdict.status !== "NO_EVIDENCE") this.#lastTouched.delete(turnRequestId);
-    } catch {
-      // An item this build cannot read stays as it is; one turn's fault does not stop the pass.
-    }
   }
 
   /**
@@ -1568,8 +1268,6 @@ export class ConversationTurnCoordinator {
     receipt: TurnReceipt & { outcome: "COMPLETED" | "ABORTED" },
     /** The reply text the receipt carried, stored with the item it obliges (#1036). */
     replyText: string | null,
-    /** The receipt's Telegram delivery evidence, when its port reports one (A3). */
-    delivery: TelegramDeliveryReport | null | undefined,
   ): Decision<TurnMaterialization> {
     // Checked first, and against no table: a receipt attesting to a different turn than the one
     // this sweep asked about is not evidence about this row at all, whatever else it says. A port
@@ -1586,7 +1284,6 @@ export class ConversationTurnCoordinator {
     // `txDecision`, not `tx`: the owner-reply half below can refuse after the observation was
     // written, and that refusal has to take the observation with it (#664's discipline).
     let enqueued = false;
-    let parkedWithoutEvidence = false;
     const decided: Decision<TurnMaterialization> = this.db.txDecision(() => {
       const row = this.db.get<{
         binding_generation: number;
@@ -1697,22 +1394,9 @@ export class ConversationTurnCoordinator {
       });
       if (!reply.allowed) return deny(reply.reasonCode, reply.message, reply.evidence);
       enqueued = reply.value.status === "ENQUEUED";
-      // A3: Hermes sends a Telegram reply itself, and this receipt may already prove it sent. The
-      // item it obliges is then recorded DELIVERED in this same transaction. Evidence that does
-      // not match is audited and leaves the item parked; it never refuses the settlement.
-      if (reply.value.item !== null && delivery !== undefined) {
-        const verdict = recordTelegramReplyDeliveryEvidence(this.#ownerReplies, this.db, this.clock, this.audit, {
-          turnRequestId,
-          receipt: { receiptId: receipt.receiptId, evidenceDigest: receipt.evidenceDigest },
-          delivery,
-        });
-        parkedWithoutEvidence = verdict.status === "NO_EVIDENCE";
-      }
       return observed;
     });
     if (decided.allowed && enqueued) this.#announceOwnerReply();
-    // Its settlement is a parked reply's first touch (R-A3-03), stamped only once it has committed.
-    if (decided.allowed && parkedWithoutEvidence) this.#touch(turnRequestId);
     return decided;
   }
 
