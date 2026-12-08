@@ -144,6 +144,13 @@ export const LIVE_RUN_STATES = [
   "AWAITING_HUMAN",
 ] as const;
 
+/** The live runs `sessionId` owns, by id, in the same states `RunEngine.activeRunsOwnedBy` reads. */
+export const liveRunIdsOwnedBySession = (db: Pick<Db, "all">, sessionId: string): string[] =>
+  db.all<{ run_id: string }>(
+    `SELECT run_id FROM runs WHERE owner_session_id = ? AND state IN (${LIVE_RUN_STATES.map(() => "?").join(",")}) ORDER BY run_id`,
+    [sessionId, ...LIVE_RUN_STATES],
+  ).map((row) => row.run_id);
+
 /**
  * Role bindings and their generations (PRD §9.4, §15.7).
  *

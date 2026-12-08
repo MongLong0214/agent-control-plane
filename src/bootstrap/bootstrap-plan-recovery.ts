@@ -97,7 +97,6 @@ export const wakeBootstrapPlanRecovery = (cp: ControlPlane): BootstrapPlanRecove
     };
     if (!bootstrapPlanOwnerStands(cp, runId, owner)) continue;
     if (
-      !runtime.drivesSession(owner.sessionId, Role.BOOTSTRAP_CTO) ||
       !runtime.holds(owner.sessionId) ||
       !runtime.attachedToDaemon() ||
       runtime.turnInProgress(owner.sessionId)
@@ -241,7 +240,6 @@ export const wakeBootstrapResultRecovery = (cp: ControlPlane): BootstrapResultRe
         // is not a spent retry. Re-present the same deterministic trigger; the runtime coalesces
         // an in-progress copy and releases a failed one.
         if (
-          !runtime.drivesSession(owner.sessionId, Role.BOOTSTRAP_CTO) ||
           !runtime.holds(owner.sessionId) ||
           !runtime.attachedToDaemon() ||
           runtime.turnInProgress(owner.sessionId)
@@ -257,7 +255,6 @@ export const wakeBootstrapResultRecovery = (cp: ControlPlane): BootstrapResultRe
       }
     }
     if (
-      !runtime.drivesSession(owner.sessionId, Role.BOOTSTRAP_CTO) ||
       !runtime.holds(owner.sessionId) ||
       !runtime.attachedToDaemon() ||
       runtime.turnInProgress(owner.sessionId)

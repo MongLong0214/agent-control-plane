@@ -4,8 +4,9 @@ import { MAX_MCP_LINE_BYTES } from "../core/mcp-limits.ts";
 import { recordBootstrapServingRuntime } from "../bootstrap/bootstrap-runtime-observation.ts";
 import { readBuzzSubscriberConfig } from '../buzz/buzz-mention-subscriber.ts';
 import { CanonicalSessionRegistry } from '../registry/canonical-session-registry.ts';
-import { drainingRotationFor, inFlightFromPreviousHolder, liveRunIdsOwnedBySession } from "../registry/canonical-cto-rotation.ts";
-import { outboxDeliveryReadback, type OutboxMessage } from "../outbox/outbox.ts";
+import { liveRunIdsOwnedBySession } from "../session/binding-registry.ts";
+import { inFlightFromPreviousHolder, outboxDeliveryReadback, type OutboxMessage } from "../outbox/outbox.ts";
+import { ProvisionedSessionRuntime } from "../runtime/provisioned-session-runtime.ts";
 import type { CeoNoticeAttempt } from "../outbox/ceo-notification-route.ts";
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, realpathSync, unlinkSync } from "node:fs";
@@ -146,8 +147,7 @@ import type { AuditLog } from "../db/audit.ts";
 import { createRequire } from "node:module";
 import { createCtoMcpPort, createCtoServer } from "../mcp/cto-server.ts";
 import { createHermesMcpPort, createHermesServer } from "../mcp/hermes-server.ts";
-import { CeoConversationPort, type CeoTurnOutcome } from "../mcp/ceo-conversation.ts";
-import type { GatewayEventSource } from "../runtime/hermes-gateway-conversation.ts";
+import type { CeoTurnOutcome, GatewayEventSource } from "../runtime/hermes-gateway-conversation.ts";
 import {
   RoleConversationPort,
   type OwnerMessageHandover,
@@ -296,8 +296,6 @@ const SESSION_LAUNCH_TTL_MS = 30 * 60_000;
 
 export interface LocalMcpListeners {
   socketPaths: readonly string[];
-  /** §6.1 DIRECT — the daemon's handle on whoever currently holds the CEO socket. */
-  ceoConversation: CeoConversationPort;
   /**
    * The destination for a message addressed to the CTO role (#760 Part B / B2).
    *
@@ -359,22 +357,9 @@ export const wakeRoleHolder = async (
   cause: { kind: string; ids: readonly string[]; stillAdmissible?: () => boolean; served?: () => boolean },
 ): Promise<Decision<void>> => {
   const holder = cp.bindings.active(roleKey);
-  // #246 C4 — a PRIMARY_CTO whose driven-spawn record exists but does not make it DRIVEN is neither
-  // driven nor interactive: refused here, before the conversation port makes any socket contact.
-  if (holder?.role === Role.PRIMARY_CTO) {
-    const mode = cp.sessionRuntime.drivenModeOf(holder.sessionId);
-    if (mode !== "NONE" && mode !== "DRIVEN") {
-      return deny(ReasonCode.CONFLICT, "the role's holder has a driven-spawn record that does not name the binding it holds", {
-        roleKey,
-        sessionId: holder.sessionId,
-        drivenMode: mode,
-      });
-    }
-  }
-  // #246 C4 — a PRIMARY_CTO is driven only when its own spawn recorded it so, never by its role.
-  // Anyone else reads their mail themselves, over their own authenticated connection. Nothing is
-  // written to such a session; the message waits durably for its claim.
-  if (!holder || !cp.sessionRuntime.drivesSession(holder.sessionId, holder.role)) {
+  // Only a run's BOOTSTRAP_CTO is driven here. Anyone else reads their mail themselves, over their own
+  // authenticated connection. Nothing is written to such a session; the message waits durably for its claim.
+  if (!holder || !ProvisionedSessionRuntime.drives(holder.role)) {
     return allow(ReasonCode.OK, undefined);
   }
   const ids = cause.ids.length > 0 ? cause.ids : [`${cause.kind}:${randomUUID()}`];
@@ -394,8 +379,6 @@ export interface LocalMcpListenerOptions {
   handshakeTimeoutMs?: number;
   /** Internal daemon notification after a successful ordinary CEO confirmation. */
   onCeoApproved?: (runId: string) => void | Promise<unknown>;
-  /** Lets a test shorten the conversation budget without waiting out the production one. */
-  ceoConversation?: CeoConversationPort;
 }
 
 /**
@@ -1048,7 +1031,6 @@ export const startLocalMcpListeners = async (
   const hermesPort = createHermesMcpPort(cp, { onCeoApproved: options.onCeoApproved });
   const ctoBinding = daemonCtoBindingRuntime(cp);
   const ctoPort = createCtoMcpPort(cp);
-  const ceoConversation = options.ceoConversation ?? new CeoConversationPort();
   /*
    * The registry view the CTO port enumerates its slots from.
    *
@@ -1110,10 +1092,6 @@ export const startLocalMcpListeners = async (
         description: "End the current CTO binding for a project, naming its generation. The caller must hold the live CEO binding; the incumbent need not be dead.",
         inputSchema: { request: z.record(z.unknown()) },
       }, publishCtoBinding((request) => ctoBinding.release(credential, request)));
-      // The authenticator travels with the connection, not just the server. Reaching this line
-      // proves the peer held the CEO binding at handshake; `ask` re-runs `auth` so a socket
-      // that outlives its binding cannot keep receiving the owner.
-      server.server.onclose = ceoConversation.attach(server, auth);
       return server;
     },
   );
@@ -1390,7 +1368,6 @@ export const startLocalMcpListeners = async (
 
   return {
     socketPaths: [hermesPath, ctoPath],
-    ceoConversation,
     ctoConversation,
     openCanonicalCtoReattach,
     close: async () => {
@@ -1676,9 +1653,8 @@ export const startBuzzMessageIngressListener = async (
 };
 
 interface BuzzMessageIngressOptions {
-  ceoConversation: CeoConversationPort;
   ownerActors: readonly string[];
-  /** Daemon-owned existing-session sender; when present, never fall back to MCP. */
+  /** The CEO's one turn transport, the Hermes Gateway; absent, a turn is refused before it reaches anyone. */
   gatewayConversation?: (text: string, source: GatewayEventSource) => Promise<CeoTurnOutcome>;
   /**
    * B2's live-peer port, for events addressed to a role by `p` tag.
@@ -1728,7 +1704,7 @@ export const createBuzzMessageIngress = (
   const roleConversation = options.roleConversation ?? null;
   const port: BuzzMessageTurnPort = {
     deliverToCeo: (text, source) =>
-      deliverAsCeoTurn(options.ceoConversation, text, source, options.gatewayConversation),
+      deliverAsCeoTurn(text, source, options.gatewayConversation),
     // Read at claim time, from the binding registry rather than from the peer: the fence is
     // "which CEO generation was this turn claimed under", and the peer cannot be its own
     // authority for that. Telegram's production composition still passes none (#639's seam is
@@ -1922,12 +1898,11 @@ export const startDaemonBuzzMessageIngress = (
   cp: ControlPlane,
   stateDir: string,
   policy: IngressPolicy,
-  listeners: Pick<LocalMcpListeners, "ceoConversation" | "ctoConversation">,
+  listeners: Pick<LocalMcpListeners, "ctoConversation">,
   ownerActors: readonly string[],
   gatewayConversation?: (text: string, source: GatewayEventSource) => Promise<CeoTurnOutcome>,
 ): Promise<LocalBuzzMessageIngress> =>
   startBuzzMessageIngressListener(cp, stateDir, policy, {
-    ceoConversation: listeners.ceoConversation,
     ownerActors,
     gatewayConversation,
     // The other half of #760 B4: a `p` tag that resolves to the CTO has somewhere to go. Without
@@ -3557,10 +3532,6 @@ export const createConfiguredAdoptedCeoToolAdmission = (
  * provenance guard compares each mutation's caller against the session and lineage it read. There
  * is no session secret on this path, so there is none to issue, rotate or lose.
  *
- * Deliberately not `ceoConversation.attach`: this channel is how the CEO calls ACP, not how ACP
- * reaches the CEO. Registering it would let the daemon ask the Gateway for sampling outside the
- * adopted conversation's lineage — a new conversation by another door.
- *
  * Only the Hermes server's own tools are served. `cto_binding_bind`/`cto_binding_release` take the
  * runtime's session secret as their principal, which this runtime does not hold.
  *
@@ -4894,12 +4865,12 @@ const currentPendingNormalHandoff = (
  * any relayed turn can present it, and drops it when it may have leaked (`blockSessionAfterUncertainSend`)
  * or the runtime is lost, so a secret the registry would still verify — a READY row whose ERROR write
  * failed, or any row after a restart — is refused until recovery rotates and adopts a new one. `role` is
- * the binding the connection is judged under; an unbound connection is judged by the session's
- * driven-spawn record alone. Interactive sessions are not driven and are not affected.
+ * the binding the connection is judged under; an unbound connection is not driven. Interactive sessions
+ * are not driven and are not affected.
  */
 const drivenCredentialNotHeld = (cp: ControlPlane, sessionId: string, role: Role | null): Decision<never> | null => {
   const runtime = cp.sessionRuntime;
-  if (!runtime.drivesSession(sessionId, role ?? Role.PRIMARY_CTO) || runtime.holds(sessionId)) return null;
+  if (role === null || !ProvisionedSessionRuntime.drives(role) || runtime.holds(sessionId)) return null;
   return deny(ReasonCode.MCP_PEER_UNAUTHENTICATED, "the daemon holds no current credential for this driven session", {
     sessionId,
     reason: "DRIVEN_CREDENTIAL_NOT_HELD",
@@ -5304,15 +5275,15 @@ export const configuredBuzzMessageOwnerActors = (
  * string return value throws that fact away, so this returns it beside the text.
  */
 export const deliverAsCeoTurn = async (
-  port: CeoConversationPort,
   text: string,
   // Provenance reaches this delivery boundary; do not add it to the runtime prompt/transport.
   source: Pick<BuzzMessageIngressInput, "eventId" | "actor" | "conversation">,
   gatewayConversation?: (text: string, source: GatewayEventSource) => Promise<CeoTurnOutcome>,
 ): Promise<CeoTurnDelivery> => {
-  const outcome = gatewayConversation
+  // The Hermes Gateway is the CEO's one turn transport. Without one configured nothing is asked of anyone.
+  const outcome: CeoTurnOutcome = gatewayConversation
     ? await gatewayConversation(text, source)
-    : await port.attempt(text);
+    : { contact: "NEVER_REACHED", answered: deny(ReasonCode.CEO_CONVERSATION_UNAVAILABLE, "no Gateway CEO turn transport is configured") };
   const reachedCeo = outcome.contact === "REACHED";
   if (outcome.answered.allowed) {
     return { answer: outcome.answered.value, reachedCeo, reasonCode: ReasonCode.OK };
@@ -5517,18 +5488,9 @@ export const ownerMessageLedger = (cp: ControlPlane): ChannelAwareOwnerMessageLe
         // this holder, so the handover can name the reason.
         const mentionGated = new Set<string>();
         const formerCeoMail = new Set<string>();
-        // v58 — the drain: the generation a pending canonical CTO rotation was authorized from finishes what it
-        // was already handed (SENT) and is handed nothing new; what stays PENDING is the new holder's to adopt.
-        // Not reported as withheld, which would invite the outgoing holder to reject it.
-        const draining = drainingRotationFor(cp.db, holder) !== null;
-        const drained = new Set<string>();
         const taken = cp.outbox.claimForHolder(
           holder,
           (candidate) => {
-            if (draining && candidate.status === "PENDING") {
-              drained.add(candidate.messageId);
-              return false;
-            }
             if (candidate.kind === MessageKind.OWNER_MESSAGE) {
               if (buzzMentionClaimHolds(cp, holder, candidate.payload)) return true;
               mentionGated.add(candidate.messageId);
@@ -5557,9 +5519,9 @@ export const ownerMessageLedger = (cp: ControlPlane): ChannelAwareOwnerMessageLe
           },
           only,
         );
-        // v58 — what a switchover carried in flight (handed to the outgoing holder, never completed) is never handed
-        // over as new work: it is listed unresolved, marked previousHolderInFlight with the evidence of that hand-over,
-        // and its text, when handed, carries the same mark, until this holder settles it.
+        // What a past conversation switch carried in flight (handed to the outgoing holder, never completed) is never
+        // handed over as new work: it is listed unresolved, marked previousHolderInFlight with the evidence of that
+        // hand-over, and its text, when handed, carries the same mark, until this holder settles it.
         const previous = inFlightFromPreviousHolder(cp.db, holder);
         const previousOf = new Map(previous.map((row) => [row.messageId, row]));
         const unresolved = [...taken.unresolved.filter((row) => !previousOf.has(row.messageId)), ...previous];
@@ -5573,7 +5535,7 @@ export const ownerMessageLedger = (cp: ControlPlane): ChannelAwareOwnerMessageLe
             evidence: { messageId, reason: "the CEO identity that sent it is no longer the bound CEO; discarded" },
           });
         }
-        const withheld = taken.withheld.filter((row) => !drained.has(row.messageId) && !formerCeoMail.has(row.messageId));
+        const withheld = taken.withheld.filter((row) => !formerCeoMail.has(row.messageId));
         // ACP-PEER-SUCCESSION-01, ACP-RESTART-04: the CEO peer messages ACP rejected while they
         // were queued for this role — on a revoke, a takeover, a runtime move or a restart that
         // refused to carry them — that no holder has reported yet, by id, event, signer and reason
@@ -5865,11 +5827,6 @@ export interface AgentcpdMainOptions {
 export interface AgentcpdMainContext {
   cp: ControlPlane;
   daemon: Daemon;
-  /**
-   * The live CEO conversation port: a composition test stands a peer in front of the surface
-   * `main` actually wired.
-   */
-  ceoConversation: CeoConversationPort | null;
 }
 
 // Shape only — that this is an array of objects carrying these three string keys and optionally a
@@ -6765,11 +6722,7 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
 
   process.stdout.write(`${JSON.stringify({ started: started.value }, null, 2)}\n`);
 
-  const context: AgentcpdMainContext = {
-    cp,
-    daemon,
-    ceoConversation: listeners?.ceoConversation ?? null,
-  };
+  const context: AgentcpdMainContext = { cp, daemon };
 
   // Keep the process alive; work arrives through authenticated local MCP sockets or timers.
   if (options.waitForShutdown) {

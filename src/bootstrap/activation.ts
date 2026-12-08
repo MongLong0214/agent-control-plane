@@ -9,7 +9,7 @@ import { type ProjectManifest, manifestDigest } from "../contracts/manifest.ts";
 import type { AuditLog } from "../db/audit.ts";
 import type { ArtifactStore } from "../db/artifacts.ts";
 import { ArtifactKind, Role, RunKind, RunState, roleKeyFor } from "../domain/types.ts";
-import { PRIMARY_CTO_UNDELIVERABLE_REPLACED, missingHandoffFields, type CtoLifecycle, type HandoffPackage } from "../cto/cto-lifecycle.ts";
+import { missingHandoffFields, type CtoLifecycle, type HandoffPackage } from "../cto/cto-lifecycle.ts";
 import type { Db } from "../db/database.ts";
 import { MessageKind } from "../outbox/envelope.ts";
 import type { Outbox } from "../outbox/outbox.ts";
@@ -21,7 +21,6 @@ import { type ProjectCi, projectCi } from "../registry/project-ci.ts";
 import type { RepositoryRegistry } from "../registry/repository-registry.ts";
 import { METHOD_REVIEW_STALE, reviewedUnderCurrentMethod } from "../review/frontier-simplify-policy.ts";
 import type { RunEngine } from "../run/run-engine.ts";
-import { drivenModeOf } from "../runtime/provisioned-session-runtime.ts";
 import type { BindingRegistry } from "../session/binding-registry.ts";
 import type { SessionRegistry } from "../session/session-registry.ts";
 import { tryRevParse } from "../git/git.ts";
@@ -306,7 +305,7 @@ export class BootstrapActivation {
     if (!current.allowed) return current as Decision<ACPBootstrapActivationResult>;
     const predecessor = this.projects.validatePredecessor(run.projectId ?? input.approvedManifest.projectId, current.value.outputs.supersedesProjectId);
     if (!predecessor.allowed) return predecessor;
-    if (this.residentGenesisRequired && !current.value.outputs.genesis) return deny(ReasonCode.INVALID_ARGUMENT,"bootstrap requires an inline genesis bundle and resident CTO",{});
+    if (!current.value.outputs.genesis) return deny(ReasonCode.INVALID_ARGUMENT,"bootstrap requires an inline genesis bundle and resident CTO",{});
     const facts = observedRepositoryFacts(result, factsTargetOf(current.value.outputs));
     if (!facts.allowed) return facts as Decision<ACPBootstrapActivationResult>;
     // #246 B3, #1268 — CommitLore, whatever mode the manifest names, enforced on this result at those facts' heads.
@@ -453,28 +452,10 @@ export class BootstrapActivation {
         });
       }
       primaryCtoBinding = { roleKey: primaryRoleKey, sessionId: held.sessionId, bindingGeneration: held.bindingGeneration, promotedFromBootstrap: false };
-    } else if (provisioning) {
-      if (!alreadyBound || alreadyBound.sessionId !== provisioning.claimSessionId) return deny(ReasonCode.BOOTSTRAP_ACTIVATION_INCOMPLETE,"awaiting resident canonical claim",{runId:input.runId});
-      primaryCtoBinding = {roleKey:primaryRoleKey,sessionId:alreadyBound.sessionId,bindingGeneration:alreadyBound.bindingGeneration,promotedFromBootstrap:false};
-    } else if (alreadyBound) {
-      await this.cto.ensureBuzz(alreadyBound.sessionId, `primary-cto:${projectId}`);
-      primaryCtoBinding = {
-        roleKey: primaryRoleKey,
-        sessionId: alreadyBound.sessionId,
-        bindingGeneration: alreadyBound.bindingGeneration,
-        promotedFromBootstrap: this.servedAsBootstrapCto(input.runId, alreadyBound.sessionId),
-      };
     } else {
-      // #246 C4 — the activation's own door: a fresh session driven on the headless runtime, whose
-      // handoff is delivered in band and acknowledged by its own turn, never over Buzz.
-      const provisioned = await this.cto.ensureDrivenPrimaryCto(projectId, input.runId);
-      if (!provisioned.allowed) return provisioned as Decision<ACPBootstrapActivationResult>;
-      primaryCtoBinding = {
-        roleKey: provisioned.value.roleKey,
-        sessionId: provisioned.value.sessionId,
-        bindingGeneration: provisioned.value.bindingGeneration,
-        promotedFromBootstrap: false,
-      };
+      // A genesis bootstrap that adopts nothing provisioned its resident above; only that resident's claim binds the role.
+      if (!provisioning || !alreadyBound || alreadyBound.sessionId !== provisioning.claimSessionId) return deny(ReasonCode.BOOTSTRAP_ACTIVATION_INCOMPLETE,"awaiting resident canonical claim",{runId:input.runId});
+      primaryCtoBinding = {roleKey:primaryRoleKey,sessionId:alreadyBound.sessionId,bindingGeneration:alreadyBound.bindingGeneration,promotedFromBootstrap:false};
     }
 
     // 7. Buzz connection state of the now-bound primary CTO.
@@ -966,11 +947,9 @@ export class BootstrapActivation {
     // persisted before they were delivered) is reissued: a fresh PENDING handoff, to the current
     // PRIMARY_CTO, of the same package with the observed facts, for a new ACK. Only that differs; the
     // earlier handoff row and artifact are kept as they are, and its ACK, if any, is evidence of nothing.
-    // #246 C4 — so is one whose recipient an older build replaced as undeliverable (`reissuedToReplacement`).
     // #1302 — and one whose adopted recipient a proven same-conversation restart succeeded (`reissuedToTakeoverSuccessor`).
     const reissues = recorded !== null &&
       (this.reissuable(projectId, recorded.content, handoff) ||
-        this.reissuedToReplacement(projectId, recorded.content, toSessionId, handoff) ||
         this.reissuedToTakeoverSuccessor(runId, projectId, recorded.content, toSessionId, handoff) ||
         this.reissuesUnreadablePackage(projectId, recorded.content, toSessionId, handoff));
     if (recorded && !reissues) {
@@ -1058,7 +1037,7 @@ export class BootstrapActivation {
     const holder = this.bindings.activePrimaryCto(projectId);
     if (recorded.projectId !== projectId || recorded.toSessionId !== toSessionId ||
       holder?.sessionId !== toSessionId || digestOf(recorded.handoff) !== digestOf(handoff) ||
-      (!isAdoptedCanonicalRuntime(this.db, toSessionId) && drivenModeOf(this.db, toSessionId) !== "DRIVEN")) return false;
+      !isAdoptedCanonicalRuntime(this.db, toSessionId)) return false;
     const row = this.db.get<{ status: string; digest: string; to_session_id: string }>(
       `SELECT status, digest, to_session_id FROM handoffs WHERE handoff_id = ? AND kind = 'BOOTSTRAP' AND project_id = ?`,
       [recorded.handoffId, projectId],
@@ -1122,40 +1101,6 @@ export class BootstrapActivation {
     return chain.through.slice(0, -1).includes(recorded.toSessionId);
   }
 
-  /**
-   * #246 C4 — whether a recorded BOOTSTRAP handoff is reissued to `toSessionId` because an older build
-   * replaced its recipient as undeliverable: that build recorded the replacement in its switch
-   * transaction and issued the new handoff only afterwards, so a crash between them stored the
-   * replacement with no handoff to its holder. It was never acknowledged (PENDING), the recorded
-   * replacement names it, its recipient and `toSessionId`, and `handoff` differs from it in nothing but
-   * the observed facts. The earlier row and artifact are kept; its ACK is never reused. Nothing writes
-   * the replacement any more (#1461); this reader of the rows that exist is kept rather than deleted
-   * with the writer, since without it such a run is refused BOOTSTRAP_CONTRACT_DRIFT on every retry
-   * and its current holder never receives the handoff.
-   */
-  private reissuedToReplacement(
-    projectId: string,
-    recorded: { handoffId: string; projectId: string; toSessionId: string; handoff: HandoffPackage },
-    toSessionId: string,
-    handoff: HandoffPackage,
-  ): boolean {
-    if (recorded.projectId !== projectId || recorded.toSessionId === toSessionId) return false;
-    const row = this.db.get<{ status: string; to_session_id: string }>(
-      `SELECT status, to_session_id FROM handoffs WHERE handoff_id = ? AND kind = 'BOOTSTRAP' AND project_id = ?`,
-      [recorded.handoffId, projectId],
-    );
-    if (row?.status !== "PENDING" || row.to_session_id !== recorded.toSessionId) return false;
-    const replaced = this.db.get<{ held: number }>(
-      `SELECT 1 AS held FROM audit_events
-        WHERE kind = ? AND project_id = ? AND session_id = ?
-          AND json_extract(evidence_json, '$.handoffId') = ? AND json_extract(evidence_json, '$.fromSession') = ?
-        LIMIT 1`,
-      [PRIMARY_CTO_UNDELIVERABLE_REPLACED, projectId, toSessionId, recorded.handoffId, recorded.toSessionId],
-    );
-    const factless = (pkg: Partial<HandoffPackage>) => digestOf({ ...pkg, repositoryFacts: [] });
-    return replaced !== undefined && factless(recorded.handoff) === factless(handoff);
-  }
-
   /** The ack, as recorded by the incoming session itself. */
   acknowledgeActivationHandoff(handoffId: string, ackBySessionId: string, sessionIncarnation?: string, receipt?: BootstrapHandoffReceipt): Decision<void> {
     return this.db.txDecision(() => this.acknowledgeActivationHandoffInTx(handoffId, ackBySessionId, sessionIncarnation, receipt));
@@ -1208,7 +1153,7 @@ export class BootstrapActivation {
       return message.status === "ACKED" && row.ack_by_session_id === ackBySessionId && ack ? allow(ReasonCode.OK, undefined) : refuse();
     }
     if (row.status !== "PENDING") return refuse();
-    const inBand = isAdoptedCanonicalRuntime(this.db, ackBySessionId) || drivenModeOf(this.db, ackBySessionId) !== "NONE";
+    const inBand = isAdoptedCanonicalRuntime(this.db, ackBySessionId);
     if (inBand) {
       if (!this.outbox.pendingInBandFor(ackBySessionId, sessionIncarnation)
         .some((pending) => pending.messageId === message.messageId)) return refuse();
