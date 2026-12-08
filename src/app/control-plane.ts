@@ -881,13 +881,6 @@ export class ControlPlane {
         // The target has to survive the port: dropping it here is what made every dispatch
         // ask "is any provider healthy?" instead of "is the one this run will use healthy?".
         capacity: { refreshForDispatch: (target) => this.capacity.refreshForDispatch(target) },
-        continuity: {
-          mode: () => this.continuity.mode(),
-          // Dispatch needs the age too: §15.6's rule is that a verdict computed before the
-          // providers changed is not evidence, and `evaluate` is how it gets a current one.
-          modeAgeMs: () => this.continuity.modeAgeMs(),
-          evaluate: (reason) => this.continuity.evaluate(reason),
-        },
       });
       this.ownerAuthority = new OwnerAuthority(this.db, config.ownerIdentities ?? [], this.clock);
       // #246 C3, review 1076-R2 — the production port asks the attempt's authority at the moment each

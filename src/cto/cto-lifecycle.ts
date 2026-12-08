@@ -17,19 +17,12 @@ import { Role, type RoleBinding, RunKind, RunState, SessionLifecycle, roleKeyFor
 import { MessageKind } from "../outbox/envelope.ts";
 import { outboxDeliveryReadback, type Outbox } from "../outbox/outbox.ts";
 import { SELF_CLAIM_EXECUTOR_KIND, defaultProcessAncestryInspector, isAdoptedCanonicalRuntime } from "../registry/canonical-self-claim.ts";
-import { pendingRotationOf, recordCanonicalRotation } from "../registry/canonical-cto-rotation.ts";
 import type { ProjectRegistry } from "../registry/project-registry.ts";
 import type { ProviderAdapter, ProviderRegistry, SessionHandle } from "../runtime/provider.ts";
-import { DRIVEN_PRIMARY_CTO_SPAWN_RECORD, type DrivenMode, type ProvisionedSessionRuntime, type SpawnAttestation, drivenModeOf, drivenSpawnRecordOf } from "../runtime/provisioned-session-runtime.ts";
+import { DRIVEN_PRIMARY_CTO_SPAWN_RECORD, type DrivenMode, type SpawnAttestation, drivenModeOf } from "../runtime/provisioned-session-runtime.ts";
 import type { RunEngine } from "../run/run-engine.ts";
 import type { BindingRegistry } from "../session/binding-registry.ts";
 import type { SessionRecord, SessionRegistry } from "../session/session-registry.ts";
-
-/** v58 — what `prepareCanonicalSwitchover` answers: a switchover waiting for its conversation. */
-export interface CanonicalSwitchoverPrepared {
-  outcome: "SWITCHOVER_PENDING"; transferId: string; projectId: string; actorId: string;
-  fromSessionUuid: string; toSessionUuid: string; fromGeneration: number; toGeneration: number;
-}
 
 /** PRD §10.2 — the mandatory contents of a handoff package. */
 export interface HandoffPackage {
@@ -212,18 +205,10 @@ interface SpawnRequest {
   spawnedForRun?: string;
   /**
    * #246 C4 — a PRIMARY_CTO driven on the headless runtime: recorded so with the session row
-   * (`DRIVEN_PRIMARY_CTO_SPAWN_RECORD`), under the bootstrap run that activates its project, or, O4,
-   * under no run for `cto_start`, which names none.
+   * (`DRIVEN_PRIMARY_CTO_SPAWN_RECORD`), under the bootstrap run that activates its project.
    */
   drivenPrimary?: { runId: string | null };
 }
-
-/**
- * O4 — the run id `cto_start` (hermes-server) passes to `ensurePrimaryCto`. It names no run: a
- * PRIMARY_CTO it spawns is driven, recorded under no run, so a daemon restart recovers it on its own
- * session (`recoverDrivenPrimaryCto`) instead of leaving a credential nobody can deliver again.
- */
-export const CTO_START = "cto_start";
 
 export class CtoLifecycle {
   #buzz: BuzzConnector | null = null;
@@ -270,8 +255,7 @@ export class CtoLifecycle {
    * fresh session → Buzz → doctor readiness → binding → project ACTIVE → dispatch.
    */
   async ensurePrimaryCto(projectId: string, runId: string): Promise<Decision<RoleBinding>> {
-    // O4 — `cto_start` spawns driven, under no run; a dispatch's spawn stays interactive.
-    return this.#ensurePrimaryCto(projectId, runId, runId === CTO_START ? { runId: null } : null);
+    return this.#ensurePrimaryCto(projectId, runId, null);
   }
 
   /**
@@ -793,76 +777,6 @@ export class CtoLifecycle {
   }
 
   /**
-   * v58 — §10.1's switchover for a canonical PRIMARY_CTO, which `prepareSwitchover` refuses (#246 C1-05: never a
-   * spawned replacement): the same conversational actor and Buzz identity move to the owner-named conversation
-   * `toSessionUuid`, and nothing is spawned. The rules are this path's own. The outgoing holder must own zero live
-   * runs and hand over a complete package; it drains (DRAINING: its project's runs queue, and the hand-over gives it
-   * no new message) and its binding stays in force until the incoming conversation acknowledges. That conversation's
-   * acknowledgement is its self-claim at `expectedGeneration + 1` against this record (`CanonicalSelfClaim`), which
-   * re-checks the barrier and makes the switch in one transaction; no envelope can reach a conversation that holds no
-   * binding and no provider launched, so `handoff_ack`'s delivered-envelope proof has nothing to stand on there.
-   *
-   * Nothing restores a holder a switchover was prepared from. While the switchover is pending every rotate is refused,
-   * including one naming the outgoing conversation: its generation stays fenced (draining, handed nothing new) and its
-   * conversation claims nothing again (`switchoverPreparedFrom`), so the only way on is the named conversation's claim.
-   * Going back is this same call made from the new holder once it holds the role: in one transaction it is fenced
-   * (DRAINING) and its execution checked (no live run, no RUNNING work, or the call stops with nothing changed and says
-   * why), and the role moves at a NEW generation to a conversation never entitled. A superseded conversation is a
-   * tombstone (v57) and is never re-activated.
-   */
-  prepareCanonicalSwitchover(
-    request: { projectId: string; toSessionUuid: string; expectedGeneration: number; handoff?: HandoffPackage },
-    requestedBy: string,
-  ): Decision<CanonicalSwitchoverPrepared> {
-    const { projectId, toSessionUuid, expectedGeneration, handoff } = request;
-    if (typeof projectId !== "string" || projectId.length === 0 || !Number.isSafeInteger(expectedGeneration) || expectedGeneration <= 0) {
-      return deny(ReasonCode.INVALID_ARGUMENT, "projectId and the role's current generation are required", {});
-    }
-    const roleKey = roleKeyFor(Role.PRIMARY_CTO, { projectId });
-    return this.db.txDecision((): Decision<CanonicalSwitchoverPrepared> => {
-      const now = this.clock.nowIso();
-      const current = this.bindings.active(roleKey);
-      const pending = pendingRotationOf(this.db, projectId);
-      if (pending !== null) {
-        const back = toSessionUuid === pending.transfer.fromSessionUuid;
-        return deny(ReasonCode.CONFLICT, back
-          ? "the outgoing conversation is fenced by its pending switchover and is never restored; the switchover completes when its conversation claims, and going back is a new switchover from that holder"
-          : "a canonical switchover of this project is pending; it completes only when its conversation claims", {
-          projectId, pendingTransferId: pending.transfer.transferId, toSessionUuid: pending.transfer.toSessionUuid,
-          toGeneration: pending.rotation.toGeneration,
-        });
-      }
-      // A holder that is not the canonical conversation's actor is refused by the record below; handoff_submit is its path.
-      if (!current) return deny(ReasonCode.NOT_FOUND, "project has no primary CTO", { projectId });
-      const activeRuns = this.runs.activeRunsOwnedBy(current.sessionId);
-      if (activeRuns.length > 0) {
-        return deny(ReasonCode.SWITCHOVER_BLOCKED_ACTIVE_RUNS, "switchover requires the outgoing CTO to have zero active runs", {
-          projectId, activeRuns: activeRuns.map((run) => run.runId),
-        });
-      }
-      const missing = handoff === undefined ? ["handoff"] : missingHandoffFields(handoff);
-      if (missing.length > 0) {
-        return deny(ReasonCode.HANDOFF_PACKAGE_INCOMPLETE, "handoff package is incomplete", { projectId, missing });
-      }
-      const recorded = recordCanonicalRotation(this.db, { projectId, toSessionUuid, expectedGeneration },
-        { sessionId: current.sessionId, packageJson: JSON.stringify(handoff) }, requestedBy, now);
-      if (!recorded.allowed) return recorded as Decision<never>;
-      const draining = this.sessions.transition(current.sessionId, SessionLifecycle.DRAINING, "canonical switchover prepared");
-      if (!draining.allowed) return draining as Decision<never>;
-      const { transfer, rotation } = recorded.value;
-      this.audit.record({
-        kind: "HANDOFF_SUBMITTED", projectId, sessionId: current.sessionId, roleKey, actor: requestedBy,
-        evidence: { transferId: transfer.transferId, toSessionUuid, fromGeneration: rotation.fromGeneration,
-          toGeneration: rotation.toGeneration, digest: digestOf(handoff) },
-      });
-      return allow(ReasonCode.OK, {
-        outcome: "SWITCHOVER_PENDING" as const, transferId: transfer.transferId, projectId, actorId: rotation.actorId,
-        fromSessionUuid: transfer.fromSessionUuid, toSessionUuid, fromGeneration: rotation.fromGeneration, toGeneration: rotation.toGeneration,
-      });
-    });
-  }
-
-  /**
    * §10.1 — HANDOFF_ACK, then the atomic binding generation switch. Until the ack
    * arrives the old binding is still the authority.
    */
@@ -1312,20 +1226,6 @@ export class CtoLifecycle {
   resumeProject(projectId: string): Decision<void> {
     return this.projects.setSuspended(projectId, false, true);
   }
-
-  latestHandoff(projectId: string): (HandoffPackage & { handoffId: string; status: string }) | null {
-    const row = this.db.get<RawHandoff>(
-      `SELECT * FROM handoffs WHERE project_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1`,
-      [projectId],
-    );
-    if (!row) return null;
-    return {
-      ...(JSON.parse(row.package_json) as HandoffPackage),
-      handoffId: row.handoff_id,
-      status: row.status,
-    };
-  }
-
   /**
    * §10.3 — the package is reconstructed from durable evidence: run state, blockers,
    * repository facts and recent authority decisions. It deliberately does not attempt
@@ -1444,7 +1344,7 @@ export class CtoLifecycle {
     if (residentProject()) return residentRefusal();
     // #246 C1b — a BOOTSTRAP_CTO runs on the real headless runtime, and is refused before anything
     // starts when there is none: readiness then has nothing that could authenticate it. #246 C4 — so
-    // does a PRIMARY_CTO a bootstrap activation, or (O4) `cto_start`, asked for driven; no other does.
+    // does a PRIMARY_CTO a bootstrap activation asked for driven; no other does.
     const driven = role === Role.BOOTSTRAP_CTO || (role === Role.PRIMARY_CTO && request.drivenPrimary !== undefined);
     const headless = driven ? this.#sessionRuntime : null;
     if (driven && !headless) return runtimeUnavailable(null, role);
@@ -2124,160 +2024,6 @@ export class CtoLifecycle {
     });
   }
 
-  /**
-   * #246 C4-R2 — recovers a driven PRIMARY_CTO on its own session after the daemon lost the
-   * credential it held for it (a crash or restart before the session acknowledged its handoff).
-   * The binding stays ACTIVE throughout, so no other session is ever spawned or bound for the role,
-   * and nothing queued for it is lost: an in-band envelope stays PENDING and is redelivered under its
-   * outbox key once the session attests again.
-   *
-   * Capacity → a real `--resume` probe of the session's own conversation → the credential rotated to
-   * epoch + 1 → adopted → attested. The rotation is conditional on the role's ACTIVE binding still
-   * being the one the recovery started from, read again inside its transaction, and so are the
-   * adoption and the result. A refusal at any step spawns nothing, rebinds nothing, and is recorded;
-   * the next attempt waits out `DRIVEN_PRIMARY_CTO_RECOVERY_BACKOFF_MS`.
-   */
-  readonly #recoveringDriven = new Set<string>();
-
-  async recoverDrivenPrimaryCto(roleKey: string, ports: DrivenPrimaryRecoveryPorts): Promise<Decision<RoleBinding>> {
-    if (this.#recoveringDriven.has(roleKey)) {
-      return deny(ReasonCode.CONFLICT, "a recovery of this primary CTO is already running", { roleKey });
-    }
-    const start = this.#recoverableDriven(roleKey, ports.runtime);
-    if (!start.allowed) return start as Decision<RoleBinding>;
-    if (this.#drivenRecoveryBackingOff(roleKey)) {
-      return deny(ReasonCode.DAEMON_BACKOFF_ACTIVE, "a recent recovery of this primary CTO failed; waiting out its backoff", {
-        roleKey,
-        backoffMs: DRIVEN_PRIMARY_CTO_RECOVERY_BACKOFF_MS,
-      });
-    }
-    this.#recoveringDriven.add(roleKey);
-    try {
-      const recovered = await this.#recoverDriven(roleKey, ports, start.value);
-      if (!recovered.allowed) {
-        this.audit.record({
-          kind: "PRIMARY_CTO_RECOVERY_REFUSED",
-          reasonCode: recovered.reasonCode,
-          roleKey,
-          sessionId: start.value.session.sessionId,
-          evidence: { backoffMs: DRIVEN_PRIMARY_CTO_RECOVERY_BACKOFF_MS },
-        });
-      }
-      return recovered;
-    } finally {
-      this.#recoveringDriven.delete(roleKey);
-    }
-  }
-
-  async #recoverDriven(
-    roleKey: string,
-    ports: DrivenPrimaryRecoveryPorts,
-    start: { binding: RoleBinding; session: SessionRecord },
-  ): Promise<Decision<RoleBinding>> {
-    const { binding, session } = start;
-    const admitted = await ports.capacity.refreshForDispatch({
-      provider: session.provider,
-      capabilities: ["cto"],
-      priority: "critical",
-      ...(this.providers.hasRoleScoped(session.provider) ? { role: Role.PRIMARY_CTO } : {}),
-    });
-    if (!admitted.allowed) return admitted as Decision<RoleBinding>;
-
-    // A real turn of the session's own conversation, resumed: the provider still has it. Proves
-    // access to the conversation, nothing about authority, and grants none.
-    const probed = await ports.runtime.probe(session.sessionId);
-    if (!probed.allowed) return probed as Decision<RoleBinding>;
-
-    let sessionSecret = "";
-    // The rotation is conditional on what the probe was asked under: the role's ACTIVE driven binding
-    // on this READY session, read again inside the transaction, and the epoch the recovery started
-    // from, which `rotateSecret` compares and moves by exactly one.
-    const rotated = this.db.txDecision<number>(() => {
-      const again = this.#recoverableDriven(roleKey, ports.runtime);
-      if (!again.allowed) return again as Decision<number>;
-      const moved = bindingMoved<number>(binding, again.value.binding);
-      if (moved) return moved;
-      const credential = this.sessions.rotateSecret(session.sessionId, session.credentialEpoch);
-      if (!credential.allowed) return credential as Decision<number>;
-      sessionSecret = credential.value.sessionSecret;
-      return allow(ReasonCode.OK, credential.value.session.credentialEpoch);
-    });
-    if (!rotated.allowed) return rotated as Decision<RoleBinding>;
-
-    // Adoption and completion are conditional on the same binding: the one the recovery started from,
-    // still the role's ACTIVE binding on this session and incarnation.
-    const movedBeforeAdoption = bindingMoved<RoleBinding>(binding, this.bindings.active(roleKey));
-    if (movedBeforeAdoption) {
-      sessionSecret = "";
-      return movedBeforeAdoption;
-    }
-    const adopted = ports.runtime.adopt(session.sessionId, Role.PRIMARY_CTO, sessionSecret, rotated.value);
-    sessionSecret = "";
-    if (!adopted.allowed) return adopted as Decision<RoleBinding>;
-    const attested = await ports.runtime.attest(session.sessionId, "resume");
-    const movedBeforeCompletion = attested.allowed ? bindingMoved<RoleBinding>(binding, this.bindings.active(roleKey)) : null;
-    if (!attested.allowed || movedBeforeCompletion) {
-      // Only this recovery's own credential is given up: one adopted for a later epoch stays held.
-      ports.runtime.relinquish(session.sessionId, session.incarnation, rotated.value);
-      return movedBeforeCompletion ?? (notProvenReady(session.sessionId, attested) as Decision<RoleBinding>);
-    }
-    this.audit.record({
-      kind: "PRIMARY_CTO_RECOVERED",
-      sessionId: session.sessionId,
-      projectId: binding.projectId,
-      roleKey,
-      evidence: { generation: binding.bindingGeneration, fromEpoch: session.credentialEpoch, toEpoch: rotated.value },
-    });
-    return allow(ReasonCode.OK, binding);
-  }
-
-  /** The role's ACTIVE driven binding and its session, with no current credential held for it. */
-  #recoverableDriven(
-    roleKey: string,
-    runtime: DrivenPrimaryRecoveryPorts["runtime"],
-  ): Decision<{ binding: RoleBinding; session: SessionRecord }> {
-    const binding = this.bindings.active(roleKey);
-    if (!binding) {
-      return deny(ReasonCode.NOT_FOUND, "the primary CTO role has no active binding to recover on its own session", { roleKey });
-    }
-    if (binding.role !== Role.PRIMARY_CTO) {
-      return deny(ReasonCode.INVALID_ARGUMENT, "only a driven primary CTO is recovered here", { roleKey, role: binding.role });
-    }
-    const mode = this.#drivenMode(binding.sessionId);
-    if (mode !== "DRIVEN") return drivenRecordContradicted(binding.sessionId, mode);
-    // The session's spawn record must be this role's own, not another binding's that the same
-    // session now serves.
-    const record = drivenSpawnRecordOf(this.db, binding.sessionId);
-    if (record?.roleKey !== roleKey || record.projectId !== binding.projectId) {
-      return drivenRecordContradicted(binding.sessionId, "CONTRADICTED");
-    }
-    // Its lifecycle is the probe's and the rotation's to judge: neither runs on a session not READY.
-    const session = this.sessions.get(binding.sessionId);
-    if (!session) return deny(ReasonCode.NOT_FOUND, "unknown session", { roleKey, sessionId: binding.sessionId });
-    if (runtime.holds(session.sessionId)) {
-      return deny(ReasonCode.CONFLICT, "the daemon still holds this session's current credential; there is nothing to recover", {
-        roleKey,
-        sessionId: session.sessionId,
-      });
-    }
-    return allow(ReasonCode.OK, { binding, session });
-  }
-
-  /** Whether this role's latest recovery, since its latest success, failed less than a backoff ago. */
-  #drivenRecoveryBackingOff(roleKey: string): boolean {
-    const refused = this.db.get<{ at: string }>(
-      `SELECT refused.at FROM audit_events refused
-        WHERE refused.kind = 'PRIMARY_CTO_RECOVERY_REFUSED' AND refused.role_key = ?
-          AND refused.event_id > COALESCE(
-                (SELECT MAX(ok.event_id) FROM audit_events ok
-                  WHERE ok.kind = 'PRIMARY_CTO_RECOVERED' AND ok.role_key = ?), 0)
-        ORDER BY refused.event_id DESC LIMIT 1`,
-      [roleKey, roleKey],
-    );
-    if (!refused) return false;
-    return Date.parse(this.clock.nowIso()) - Date.parse(refused.at) < DRIVEN_PRIMARY_CTO_RECOVERY_BACKOFF_MS;
-  }
-
   private async stopProviderSession(session: SessionRecord, role: Role = Role.PRIMARY_CTO): Promise<void> {
     await this.providers.requireForRole(session.provider, role).stopSession(handleFor(session));
   }
@@ -2325,37 +2071,6 @@ export type DrivenSpawnCleanupOutcome = "STOPPED" | "REMAINING_STOP_FAILED" | "R
 
 /** #246 C4-R2 — how long a refused same-session recovery of a driven PRIMARY_CTO waits before the next. */
 export const DRIVEN_PRIMARY_CTO_RECOVERY_BACKOFF_MS = 15 * 60_000;
-
-/** What `CtoLifecycle.recoverDrivenPrimaryCto` needs from the daemon: capacity and the runtime driver. */
-export interface DrivenPrimaryRecoveryPorts {
-  readonly capacity: {
-    refreshForDispatch(target: {
-      provider: string;
-      capabilities: ["cto"];
-      priority: "critical";
-      role?: Role;
-    }): Promise<Decision<void>>;
-  };
-  readonly runtime: Pick<ProvisionedSessionRuntime, "probe" | "holds" | "adopt" | "attest" | "relinquish">;
-}
-
-/**
- * #246 C4-R2 — refuses when the role's current binding is not exactly the one a recovery started from:
- * the same assignment, generation, session and incarnation. Null when it is.
- */
-const bindingMoved = <T>(started: RoleBinding, current: RoleBinding | null): Decision<T> | null =>
-  current &&
-  current.assignmentId === started.assignmentId &&
-  current.bindingGeneration === started.bindingGeneration &&
-  current.sessionId === started.sessionId &&
-  current.sessionIncarnation === started.sessionIncarnation
-    ? null
-    : deny(ReasonCode.BINDING_GENERATION_STALE, "the role's binding is no longer the one this recovery started from", {
-        roleKey: started.roleKey,
-        sessionId: started.sessionId,
-        startedGeneration: started.bindingGeneration,
-        currentGeneration: current?.bindingGeneration ?? null,
-      });
 
 /** #246 C4 — the refusal for a session whose driven-spawn record does not add up: fail closed. */
 const drivenRecordContradicted = <T>(sessionId: string, mode: DrivenMode): Decision<T> =>

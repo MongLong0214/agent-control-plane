@@ -20,8 +20,8 @@ import {
   coverageRevocationReason,
 } from "../continuity/continuity-kernel.ts";
 import { digestOf } from "../core/digest.ts";
-import { DARWIN_START_TOKEN, readProcessStartToken } from "../core/process-argv.ts";
-import { lstartSecondStartMs, nativeStartIsInLstartSecond, processStartedAt } from "../core/process-identity.ts";
+import { readProcessStartToken } from "../core/process-argv.ts";
+import { lstartSecondStartMs, nativeStartIsInLstartSecond } from "../core/process-identity.ts";
 import { acpError, type Decision, allow, deny, isAcpError } from "../core/errors.ts";
 import { normalizeRemoteIdentity } from "../core/ids.ts";
 import { parseGitHubIdentity } from "../bootstrap/github-write-port.ts";
@@ -39,8 +39,6 @@ import {
   CONTINUITY_PAUSE_RUNTIME_LOST_REASON,
 } from "../run/run-engine.ts";
 import { BOOTSTRAP_PLAN_TASKS, receiptProcessIsRunning } from "../run/task-graph.ts";
-import { TASK_WRITE_TARGET_RECORDED, TaskWriteTargets } from "../run/task-write-target.ts";
-import { currentBindingOf } from "../domain/fixed-role-runtime.ts";
 import { TERMINAL_RUN_STATES } from "../domain/run-state.ts";
 import {
   BOOTSTRAP_PLAN_RECOVERY_WAKE,
@@ -54,12 +52,7 @@ import {
   resultRecoveryTriggerKind,
   reviewRetryTriggerId,
   reviewRetryTriggerKind,
-  STANDARD_CONTINUATION_STATE,
-  STANDARD_WORK_CONTINUATION_STALLED,
-  STANDARD_WORK_CONTINUATION_WAKE,
-  standardWorkContinuationTriggerId,
-  standardWorkContinuationTriggerKind,
-} from "../runtime/provisioned-session-runtime.ts";
+  } from "../runtime/provisioned-session-runtime.ts";
 import {
   resolveDoctorHealth,
   type DoctorHealthAttempt,
@@ -88,11 +81,9 @@ import {
   ArtifactKind,
   Role,
   type RoleBinding,
-  RunKind,
   type RunRow,
   RunState,
   SessionLifecycle,
-  TaskState,
   roleKeyFor,
 } from "../domain/types.ts";
 import {
@@ -174,40 +165,6 @@ export const COVERAGE_REVOCATION_GRACE_MS = 10 * 60_000;
 
 /** A start recorded in the kernel's own form rather than as `ps` lstart text. */
 const NATIVE_START_TOKEN = /^(?:darwin-tv|linux-clk):/;
-
-/**
- * #954 — whether a session's exact process is still the one running under its pid.
- *
- * A session records its start in one of two forms: a native token (`darwin-tv:`/`linux-clk:`)
- * where its caller verified one, or `ps -o lstart=` text, which `SessionRegistry.create` derives
- * by default for the CTO launch and continuity provisioning paths. A native record is compared
- * with a native reading. An lstart record is compared with an lstart reading and, because that
- * text has whole-second precision and cannot tell apart a replacement started in the same second,
- * the running process's native start must also precede the session row. The recorded process was
- * alive when the row was written (the lstart is read from the live pid at write time), so a process
- * that started before the row and holds its pid is that process: a replacement can start only after
- * the original exited. Where no epoch-bearing native start can be read, the hold is refused.
- */
-export const recordedProcessIsRunning = (
-  session: Pick<SessionRecord, "osPid" | "osProcessStartedAt" | "createdAt">,
-  read: { native(pid: number): string | null; lstart(pid: number): string | null } = {
-    native: readProcessStartToken,
-    lstart: processStartedAt,
-  },
-): boolean => {
-  if (session.osPid == null) return false;
-  if (session.osProcessStartedAt == null) return false;
-  const native = read.native(session.osPid);
-  if (/^(?:darwin-tv|linux-clk):/.test(session.osProcessStartedAt)) return native === session.osProcessStartedAt;
-  if (read.lstart(session.osPid) !== session.osProcessStartedAt) return false;
-  // The lstart read and the native reads must describe one process: a pid reused between them
-  // changes the native start, so the two answers could otherwise come from different processes.
-  if (read.native(session.osPid) !== native) return false;
-  const started = DARWIN_START_TOKEN.exec(native ?? "");
-  if (started === null) return false;
-  // `createdAt` is truncated to the millisecond, so the start is compared at the same resolution.
-  return Number(started[1]) * 1000 + Math.floor(Number(started[2]) / 1000) <= Date.parse(session.createdAt);
-};
 
 /**
  * What a full sweep may take, derived from the work rather than from a healthy day.
@@ -730,15 +687,6 @@ export interface BootstrapResultRecoveryReport {
 }
 
 /**
- * #512 — what one standard work continuation pass did (`Daemon.wakeStandardWorkContinuation`): the
- * owners it woke, and the blockers it recorded for a woken state that made no progress.
- */
-export interface StandardWorkContinuationReport {
-  woken: Array<{ runId: string; roleKey: string; bindingGeneration: number; taskId: string; taskState: string }>;
-  stalled: Array<{ runId: string; roleKey: string; bindingGeneration: number; taskId: string; taskState: string }>;
-}
-
-/**
  * What moves a bootstrap run's trail on after a candidate's freeze, so that a legacy UNAVAILABLE row
  * after it can no longer be linked to that candidate (`Daemon.#legacyUnavailableFreeze`).
  */
@@ -761,29 +709,13 @@ interface TimerFailure {
 }
 
 /**
- * Whether an optional ingress channel is actually running, for `health.json` — the surface
- * `OPERATOR_METHOD.DAEMON_STATUS` (`agentctl daemon status`) reads verbatim.
- *
- * Found missing by review (#682, round 8's second follow-up): a daemon that comes up healthy
- * while Telegram silently never started (an unmeasured transport's redelivery retention refused
- * `IngressGuard`'s construction) had no health surface saying so — `mode: "NORMAL"` and a
- * healthy `lockHeld` look identical whether Telegram is running or was refused. `configured`
- * is false for a deployment that never set any `ACP_TELEGRAM_*` variable; `running` is the
- * outcome; `disabledReason` names *why* when `configured && !running`, distinct from "never
- * configured" for the same reason the stderr line at startup does not say "not configured" for
- * this case (the operator set this up on purpose).
+ * The `telegram` field of `health.json`. ACP no longer polls Telegram (Hermes is the only consumer),
+ * so it is always written as not configured; the field stays so the health shape does not move.
  */
 export interface IngressChannelStatus {
   configured: boolean;
   running: boolean;
   disabledReason: string | null;
-  /** Exact terminal reply whose acknowledgement can resume this live listener, when there is one. */
-  recoveryNonce?: string | null;
-}
-
-/** The one live ingress action an authenticated terminal-reply acknowledgement may trigger. */
-export interface TelegramIngressController {
-  resumeAfterAcknowledgement(nonce: string): Promise<boolean>;
 }
 
 /**
@@ -851,7 +783,6 @@ export class Daemon {
    * a live one (#841).
    */
   #buzzMentionReceipt: { startedAtMs: number; configuredIdentities: number; counters(): BuzzMentionCounters } | null = null;
-  #telegramIngressController: TelegramIngressController | null = null;
   #continuityCoordinatorInstalled = false;
   #continuityReconciling = false;
   /** One BOOTSTRAP_CTO reclaim pass at a time: `runPeriodic` has no overlap guard of its own. */
@@ -886,12 +817,6 @@ export class Daemon {
   readonly #operatorInFlight = new Map<string, Promise<Decision<unknown>>>();
   readonly #operatorResults = new Map<string, { fingerprint: string; result: Decision<unknown> }>();
   readonly #finalizer: ApprovedRunFinalizer;
-  /**
-   * #512 S-TB — a task whose target derivation was refused for a reason only a change to its spec or
-   * run could lift, keyed by the task and the spec it was refused for, so a tick does not derive it
-   * again. Process memory only: a restarted daemon tries once more.
-   */
-  readonly #refusedTargets = new Set<string>();
   /** #1189 — the agent-owned waits' deadlines, the pending-review re-delivery and the ownerless stall routing. */
   readonly #agentWaits: AgentOwnedWaits;
 
@@ -1249,19 +1174,6 @@ export class Daemon {
             reasonCode: reasonCode.value,
             evidenceDigest: evidenceDigest.value,
           });
-          if (!acknowledged.allowed) return acknowledged;
-
-          // Choose recovery over process exit here because this authenticated, exact-nonce
-          // acknowledgement is already the operator decision UNKNOWN delivery requires. The
-          // listener keeps the live daemon composition and can safely redeliver the inbound
-          // update: its terminal reply remains UNRESOLVED and is never sent again. If the process
-          // dies after the durable acknowledgement but before this call, its supervisor starts a
-          // fresh listener, which reaches the same durable no-resend state and advances normally.
-          // A different nonce must not revive this stop: it says nothing about the ambiguous send
-          // that caused it.
-          if (acknowledged.value.deliveryStatus === "UNRESOLVED") {
-            await this.#telegramIngressController?.resumeAfterAcknowledgement(nonce.value);
-          }
           return acknowledged;
         }
 
@@ -1782,12 +1694,6 @@ export class Daemon {
       await this.runPeriodic("bootstrap_plan_recovery", async () => {
         this.wakeBootstrapPlanRecovery();
         this.wakeBootstrapResultRecovery();
-      });
-      // #512 — a driven PRIMARY_CTO whose STANDARD_WORK run stopped after its PLAN, with a READY task
-      // nothing was started for, is woken once per (run, owner generation, task, task state).
-      await this.runPeriodic("standard_work_continuation", async () => {
-        await this.recordStandardWorkTargets();
-        this.wakeStandardWorkContinuation();
       });
       // #1189 — a CEO recovered while no daemon ran is given the reviews still pending, and a wait whose
       // deadline passed meanwhile takes its next step.
@@ -2380,23 +2286,8 @@ export class Daemon {
         // turn and authenticate nothing, however healthy its provider is: its run is paused and
         // its binding revoked as owed, and the restore pass recovers the same session with a
         // rotated credential. Its row is left READY; nothing about the conversation is lost.
-        // #246 C4-R2 — a PRIMARY_CTO with a driven-spawn record is never revoked for coverage, failed
-        // over or replaced: its conversation lives in its own session. One whose credential this
-        // daemon does not hold is recovered on that session, its binding kept ACTIVE so nothing queued
-        // for it is lost; a refusal leaves it as it is, recorded, for the next pass after its backoff.
-        // A record that does not make it DRIVEN is left untouched as well.
-        // It is kept bound rather than revoked and renewed as a run's BOOTSTRAP_CTO is: with no ACTIVE
-        // binding the next dispatch would spawn a new session for the role, and its handoff is pinned.
-        if (required.role === Role.PRIMARY_CTO && this.cp.sessionRuntime.drivenModeOf(current.sessionId) !== "NONE") {
-          if (this.cp.sessionRuntime.drivesSession(current.sessionId, required.role) && !this.cp.sessionRuntime.holds(current.sessionId)) {
-            const recovered = await this.cp.cto.recoverDrivenPrimaryCto(required.roleKey, {
-              capacity: this.cp.capacity,
-              runtime: this.cp.sessionRuntime,
-            });
-            if (!recovered.allowed) unresolved.push({ roleKey: required.roleKey, reasonCode: recovered.reasonCode });
-          }
-          continue;
-        }
+        // A PRIMARY_CTO with a driven-spawn record is left as it is: its conversation lives in its own session.
+        if (required.role === Role.PRIMARY_CTO && this.cp.sessionRuntime.drivenModeOf(current.sessionId) !== "NONE") continue;
         if (ProvisionedSessionRuntime.drives(required.role)) {
           if (!this.cp.sessionRuntime.holds(current.sessionId)) {
             pausedRuns.push(...this.pauseAffectedRuns(required, CONTINUITY_RUNTIME_CREDENTIAL_LOST_REASON));
@@ -2661,18 +2552,6 @@ export class Daemon {
     }
     return this.#finalizer.projectTickets(runId, repositoryIdentity, tickets);
   }
-
-  private async resumeQueuedRuns(): Promise<string[]> {
-    const resumedRuns: string[] = [];
-    // The doctor has already passed. Idempotency lives in the outbox key, so a run
-    // already dispatched under this generation is not dispatched twice.
-    for (const run of this.cp.runs.list({ state: RunState.QUEUED })) {
-      const dispatched = await this.cp.runs.dispatch(run.runId);
-      if (dispatched.allowed) resumedRuns.push(run.runId);
-    }
-    return resumedRuns;
-  }
-
   /**
    * A partial plan may not leave work running under an uncovered generation. The state
    * machine has an explicit pause for active work and an explicit human wait for a
@@ -3480,303 +3359,6 @@ export class Daemon {
   }
 
   /**
-   * #512 S-TB (c98ea8a3, S-TB-01) — the official backfill for an already-staffed task: an ACTIVE
-   * STANDARD_WORK run's READY task with an ACTIVE worker, no execution and no recorded write target
-   * (staffed before targets were recorded, or whose recording failed) gets its target derived and
-   * recorded here, through the same `TaskWriteTargets` provisioning uses, under the run's current
-   * owner, right before the continuation wake reads the run. What cannot be derived is left
-   * unrecorded: the runner refuses such a task and its owner's prompt escalates it.
-   */
-  async recordStandardWorkTargets(): Promise<Array<{ runId: string; taskId: string; recorded: boolean; reasonCode: string }>> {
-    const { db } = this.cp;
-    const rows = db.all<{ run_id: string; task_id: string; spec_json: string }>(
-      `SELECT t.run_id, t.task_id, t.spec_json FROM tasks t JOIN runs r ON r.run_id = t.run_id
-        WHERE r.state = 'ACTIVE' AND r.kind = 'STANDARD_WORK' AND t.state = 'READY'
-          AND EXISTS (SELECT 1 FROM assignments a WHERE a.role = 'WORKER' AND a.task_id = t.task_id AND a.status = 'ACTIVE')
-          AND NOT EXISTS (SELECT 1 FROM task_executions e WHERE e.task_id = t.task_id)
-          AND NOT EXISTS (SELECT 1 FROM audit_events v WHERE v.kind = ? AND v.run_id = t.run_id
-                           AND json_extract(v.evidence_json, '$.taskId') = t.task_id)
-        ORDER BY t.created_at, t.task_id`,
-      [TASK_WRITE_TARGET_RECORDED],
-    );
-    const outcomes: Array<{ runId: string; taskId: string; recorded: boolean; reasonCode: string }> = [];
-    if (rows.length === 0) return outcomes;
-    const targets = new TaskWriteTargets({ db, clock: this.cp.clock, audit: this.cp.audit, predecessorBase: (input) => this.cp.pipeline.predecessorBase(input) });
-    for (const row of rows) {
-      const key = `${row.task_id}\u0000${row.spec_json}`;
-      if (this.#refusedTargets.has(key)) continue;
-      const fence = (): Decision<void> => {
-        const run = this.cp.runs.get(row.run_id);
-        const binding = run?.ownerRoleKey ? this.cp.bindings.active(run.ownerRoleKey) : null;
-        return run && binding && binding.sessionId === run.ownerSessionId && binding.bindingGeneration === run.ownerBindingGeneration
-          ? allow(ReasonCode.OK, undefined)
-          : deny(ReasonCode.RUN_OWNER_REVOKED, "the run's pinned owner is not its current one", { runId: row.run_id });
-      };
-      let ensured: Decision<unknown>;
-      try {
-        ensured = await targets.ensure(row.run_id, row.task_id, fence);
-      } catch (error) {
-        ensured = deny(ReasonCode.INTERNAL_ERROR, "the task's write target could not be recorded", {
-          error: error instanceof Error ? error.message.slice(0, 300) : String(error),
-        });
-      }
-      // A derivation refused on its inputs is not tried again for the same spec; a conflict, a moved
-      // owner or a failure is.
-      if (!ensured.allowed && (ensured.reasonCode === ReasonCode.INVALID_ARGUMENT || ensured.reasonCode === ReasonCode.PR_BRANCH_CONTRACT_VIOLATION ||
-          ensured.reasonCode === ReasonCode.WRITE_TARGET_OUTSIDE_RUN_SCOPE)) {
-        this.#refusedTargets.add(key);
-      }
-      outcomes.push({ runId: row.run_id, taskId: row.task_id, recorded: ensured.allowed, reasonCode: ensured.reasonCode });
-    }
-    return outcomes;
-  }
-
-  /**
-   * #512 — the standard work continuation wake, run at startup and on every watchdog tick right after
-   * the bootstrap recovery wakes, and built as they are. A driven PRIMARY_CTO is woken only by what is
-   * addressed to it, so one whose turn got its STANDARD_WORK run's PLAN accepted, acknowledged the
-   * RUN_DISPATCH and started nothing would never run again: its task stays READY with no worker. Nor
-   * would one whose turn provisioned the task's worker and ended before its first execution. Its owner
-   * is woken once more, and exactly once per (run, task, continuation state) whatever the owner's
-   * binding generation, when all of these hold:
-   *
-   * - the run's state is the one `#standardWorkContinuation` describes: ACTIVE, STANDARD_WORK, with a
-   *   PLAN, no hold, nothing running, its first READY task never executed (with no worker, or with an
-   *   ACTIVE one that never ran), its exact pinned driven owner READY with the newest RUN_DISPATCH to
-   *   it ACKED;
-   * - its session is driven by this runtime as a PRIMARY_CTO, whose daemon holds its current
-   *   credential and is attached, and no turn of it is running or queued.
-   *
-   * The once-marker is a `STANDARD_WORK_CONTINUATION_WAKE` audit event naming the tuple, read before
-   * the wake and written in the same synchronous section as the wake the runtime accepted, so neither
-   * a second tick nor a daemon that starts again wakes it twice; a wake the runtime refused writes
-   * nothing and ran nothing. The trigger's id is built from the tuple, so the runtime's own duplicate
-   * refusal applies as well, and its `stillAdmissible` asks `#standardWorkContinuation` again at the
-   * runtime's final check before the provider call. A tuple already woken is not woken again: once
-   * no turn of its owner is running or queued and the run is still in that same state, the woken turn
-   * made no progress, and the pass records one `STANDARD_WORK_CONTINUATION_STALLED` blocker for the
-   * tuple and nothing more. Only progress names a new tuple: another task READY and unstarted once
-   * this one moved on, or (#1516) a new worker generation on the task, so a retired worker's
-   * replacement interrupted before its first execution is woken once for itself. A same-generation
-   * runtime move is not a new worker. A change of the owner's binding generation is not progress (CEO 0d55e1de): the
-   * marker, the blocker and the trigger id leave it out, and both audit events carry it as evidence
-   * only.
-   */
-  wakeStandardWorkContinuation(): StandardWorkContinuationReport {
-    const report: StandardWorkContinuationReport = { woken: [], stalled: [] };
-    const runtime = this.cp.sessionRuntime;
-    const candidates = this.cp.db.all<{ run_id: string }>(
-      `SELECT run_id FROM runs
-        WHERE state = 'ACTIVE' AND kind = 'STANDARD_WORK'
-        ORDER BY created_at, run_id`,
-    );
-    for (const { run_id: runId } of candidates) {
-      const run = this.cp.runs.get(runId);
-      if (!run?.ownerRoleKey || !run.ownerSessionId || !run.ownerSessionIncarnation || run.ownerBindingGeneration === null) continue;
-      const owner = {
-        roleKey: run.ownerRoleKey,
-        sessionId: run.ownerSessionId,
-        sessionIncarnation: run.ownerSessionIncarnation,
-        bindingGeneration: run.ownerBindingGeneration,
-      };
-      const state = this.#standardWorkContinuation(runId, owner);
-      // A turn of the owner running or queued may be the one making progress: nothing is decided now.
-      if (state === null || runtime.turnInProgress(owner.sessionId)) continue;
-      const tuple = { runId, roleKey: owner.roleKey, bindingGeneration: owner.bindingGeneration, ...state };
-      // Keyed on (run, task, task state, worker generation): a renewed owner generation finds the same marker.
-      // #1516 — a replacement worker does not: the marker its predecessor's staffing spent is not its own.
-      // A marker written before markers named the worker generation is the worker's that was newest when it
-      // was written. Its event id orders it against the audit row, written in the bind's own transaction, that
-      // gave the current worker its generation: after that row it is this worker's, before it a predecessor's.
-      // Ordered by event id rather than by `at`, which two rows can share; and rather than counted for any
-      // worker, which would hide a replacement's one wake again. With no such row the order is unknown and
-      // the marker counts as spent: the pass records the blocker the CEO is told of, never a second wake.
-      const boundEventId = tuple.workerBindingGeneration === null ? null : this.cp.db.get<{ id: number | null }>(
-        `SELECT MIN(event_id) AS id FROM audit_events
-          WHERE kind IN ('BINDING_CREATED', 'BINDING_SWITCHED') AND role_key = ?
-            AND COALESCE(json_extract(evidence_json, '$.generation'), json_extract(evidence_json, '$.toGeneration')) = ?`,
-        [roleKeyFor(Role.WORKER, { taskId: tuple.taskId }), tuple.workerBindingGeneration],
-      )?.id ?? null;
-      const marked = (kind: string): boolean =>
-        Boolean(this.cp.db.get<{ n: number }>(
-          `SELECT 1 AS n FROM audit_events
-            WHERE kind = ? AND run_id = ?
-              AND json_extract(evidence_json, '$.taskId') = ?
-              AND json_extract(evidence_json, '$.taskState') = ?
-              AND (json_extract(evidence_json, '$.workerBindingGeneration') IS ?
-                OR (json_extract(evidence_json, '$.workerBindingGeneration') IS NULL AND (? IS NULL OR event_id > ?)))
-            LIMIT 1`,
-          [kind, runId, tuple.taskId, tuple.taskState, tuple.workerBindingGeneration, boundEventId, boundEventId],
-        ));
-      // An UNSTAFFED tuple has no worker and records none, as before.
-      const worker = tuple.workerBindingGeneration === null ? {} : { workerBindingGeneration: tuple.workerBindingGeneration };
-      if (marked(STANDARD_WORK_CONTINUATION_WAKE)) {
-        // The one wake this state earned has run, or was dropped, and the state is unchanged: the
-        // owner made no progress on it. That is left as an explicit blocker, once, and never re-woken.
-        // #1189 B12 — and no agent watches that blocker, so it goes to the CEO as CRITICAL_SYSTEM_FAILURE,
-        // once per stalled state; a pass with no CEO to tell asks again on the next one.
-        const routeStall = (): void => {
-          this.#agentWaits.routeOwnerlessStall({
-            source: "STANDARD_WORK_CONTINUATION",
-            kind: "standard_work_continuation",
-            id: `${runId}:${tuple.taskId}`,
-            episode: `${tuple.taskState}:${tuple.messageId}`,
-            runId,
-            since: null,
-            owner: { role: owner.roleKey, sessionId: owner.sessionId, generation: owner.bindingGeneration },
-            recoveryAction:
-              "replace the run's PRIMARY_CTO (cto_replace) so the READY task is staffed and run, or cancel the run (run_cancel); " +
-              "the task has no execution and no attempt, so nothing it would do has run and nothing needs checking first",
-            blocker:
-              `task ${tuple.taskId} is READY (${tuple.taskState}) with no execution after its one continuation wake, ` +
-              "and its CTO is not woken again",
-            effects: "NONE_STARTED",
-            deliveryTimeout: false,
-          });
-        };
-        if (marked(STANDARD_WORK_CONTINUATION_STALLED)) {
-          routeStall();
-          continue;
-        }
-        this.cp.audit.record({
-          kind: STANDARD_WORK_CONTINUATION_STALLED,
-          reasonCode: ReasonCode.WORKER_BINDING_REQUIRED,
-          runId,
-          projectId: run.projectId,
-          sessionId: owner.sessionId,
-          roleKey: owner.roleKey,
-          evidence: {
-            bindingGeneration: tuple.bindingGeneration,
-            taskId: tuple.taskId,
-            taskState: tuple.taskState,
-            ...worker,
-            messageId: tuple.messageId,
-            reason: "the continuation wake for this task ran and the task is still in that state, READY with no execution; it is not woken again",
-          },
-        });
-        report.stalled.push({
-          runId, roleKey: owner.roleKey, bindingGeneration: tuple.bindingGeneration, taskId: tuple.taskId, taskState: tuple.taskState,
-        });
-        routeStall();
-        continue;
-      }
-      if (
-        !runtime.drivesSession(owner.sessionId, Role.PRIMARY_CTO) ||
-        !runtime.holds(owner.sessionId) ||
-        !runtime.attachedToDaemon()
-      ) {
-        continue;
-      }
-      const triggerId = standardWorkContinuationTriggerId(runId, tuple.taskId, tuple.taskState, tuple.workerBindingGeneration);
-      // As for the bootstrap stages (R1-01): the turn starts behind awaits, so a task staffed, a run
-      // moved or a binding changed meanwhile drops the trigger at the runtime's final check, and its
-      // marker stays spent.
-      const woke = runtime.wake(owner.roleKey, [{
-        id: triggerId,
-        kind: standardWorkContinuationTriggerKind(runId, tuple.taskId, tuple.taskState),
-        stillAdmissible: () => {
-          const still = this.#standardWorkContinuation(runId, owner);
-          return still !== null && still.taskId === tuple.taskId && still.messageId === tuple.messageId;
-        },
-      }]);
-      if (!woke.allowed) continue;
-      this.cp.audit.record({
-        kind: STANDARD_WORK_CONTINUATION_WAKE,
-        reasonCode: ReasonCode.OK,
-        runId,
-        projectId: run.projectId,
-        sessionId: owner.sessionId,
-        roleKey: owner.roleKey,
-        evidence: {
-          bindingGeneration: tuple.bindingGeneration,
-          taskId: tuple.taskId,
-          taskState: tuple.taskState,
-          ...worker,
-          messageId: tuple.messageId,
-          triggerId,
-        },
-      });
-      report.woken.push({
-        runId, roleKey: owner.roleKey, bindingGeneration: tuple.bindingGeneration, taskId: tuple.taskId, taskState: tuple.taskState,
-      });
-    }
-    return report;
-  }
-
-  /**
-   * #512 — the state a standard work continuation is for, read from durable records only, or null.
-   * Answers the run's first READY task (by creation order), its continuation state
-   * (`STANDARD_CONTINUATION_STATE`) and the acknowledged RUN_DISPATCH when all of these hold:
-   *
-   * - the run is ACTIVE and a STANDARD_WORK run of a project, with a PLAN artifact; no continuity
-   *   hold names it, its project is not suspended, and continuity is not in SURVIVAL;
-   * - no candidate pipeline attempt of it is RUNNING (a result submission and its blind review), and
-   *   it has no current candidate, so no result was submitted;
-   * - none of its tasks is RUNNING and none of its executions is RUNNING; it has a READY task, and no
-   *   READY task of it has an execution or an attempt, so no execution was started, queued or tried
-   *   for any of them, settled or not;
-   * - each READY task either never had a WORKER (UNSTAFFED), holds an ACTIVE one that never ran
-   *   (STAFFED: provisioned, then interrupted before its first execution, CEO e64aa10b), or its newest
-   *   WORKER, ACTIVE or revoked, runs a retired model (RETIRED, #1486: staffing replaces it). Any other
-   *   worker that was revoked and not replaced is continuity's to answer, never a continuation's;
-   * - `owner` is exactly its owner as a PRIMARY_CTO (`#pinnedOwnerExact`), so its session is READY,
-   *   which also rules out a draining CTO;
-   * - the newest RUN_DISPATCH addressed to that owner generation and session is ACKED. One still
-   *   PENDING is the outbox's own re-wake's to retry, never this sweep's.
-   */
-  #standardWorkContinuation(
-    runId: string,
-    owner: { roleKey: string; sessionId: string; sessionIncarnation: string; bindingGeneration: number },
-  ): { taskId: string; taskState: string; workerBindingGeneration: number | null; messageId: string } | null {
-    const run = this.cp.runs.get(runId);
-    if (!run || run.state !== RunState.ACTIVE || run.kind !== RunKind.STANDARD_WORK || !run.projectId) return null;
-    if (run.continuityHoldRoleKey) return null;
-    if (this.cp.projects.get(run.projectId)?.suspended !== false) return null;
-    if (this.cp.artifacts.latest(runId, ArtifactKind.PLAN) === null) return null;
-    const running = this.cp.db.get<{ n: number }>(
-      `SELECT 1 AS n FROM candidate_pipeline_attempts WHERE run_id = ? AND state = 'RUNNING' LIMIT 1`,
-      [runId],
-    );
-    if (running || this.cp.runs.currentCandidate(runId) !== null) return null;
-    const tasks = this.cp.tasks.list(runId);
-    if (tasks.some((task) => task.state === TaskState.RUNNING)) return null;
-    const executing = this.cp.db.get<{ n: number }>(
-      `SELECT 1 AS n FROM task_executions WHERE run_id = ? AND status = 'RUNNING' LIMIT 1`,
-      [runId],
-    );
-    if (executing) return null;
-    const ready = tasks.filter((task) => task.state === TaskState.READY);
-    if (ready.length === 0) return null;
-    const states: Array<{ taskState: string; workerBindingGeneration: number | null }> = [];
-    for (const task of ready) {
-      const executed = this.cp.db.get<{ n: number }>(
-        `SELECT 1 AS n FROM task_executions WHERE task_id = ? LIMIT 1`,
-        [task.taskId],
-      );
-      if (executed || task.attemptCount > 0) return null;
-      // #1486 — read as staffing and contract_get read it: a worker on a retired model, ACTIVE or revoked, is the
-      // owner's to replace, in a state of its own.
-      const worker = currentBindingOf(roleKeyFor(Role.WORKER, { taskId: task.taskId }), this.cp.bindings, this.cp.sessions);
-      if (worker !== null && worker.retired === null && worker.binding.status !== "ACTIVE") return null;
-      states.push({
-        taskState: worker === null ? STANDARD_CONTINUATION_STATE.UNSTAFFED
-          : worker.retired !== null ? STANDARD_CONTINUATION_STATE.RETIRED : STANDARD_CONTINUATION_STATE.STAFFED,
-        workerBindingGeneration: worker?.binding.bindingGeneration ?? null,
-      });
-    }
-    if (!this.#pinnedOwnerExact(run, owner, Role.PRIMARY_CTO)) return null;
-    const dispatch = this.cp.db.get<{ message_id: string; status: string }>(
-      `SELECT message_id, status FROM outbox
-        WHERE run_id = ? AND kind = 'RUN_DISPATCH' AND binding_generation = ? AND target_session_id = ?
-        ORDER BY created_at DESC, rowid DESC
-        LIMIT 1`,
-      [runId, owner.bindingGeneration, owner.sessionId],
-    );
-    if (dispatch?.status !== "ACKED") return null;
-    return { taskId: ready[0]!.taskId, ...states[0]!, messageId: dispatch.message_id };
-  }
-
-  /**
    * Whether `owner` is exactly the run's owner holding `role`: the run is pinned to it, the role's
    * ACTIVE binding is it (role key, session, incarnation, generation), `assertOwner` still allows
    * it, and its session is READY.
@@ -3864,11 +3446,6 @@ export class Daemon {
       void this.runPeriodic("bootstrap_plan_recovery", async () => {
         this.wakeBootstrapPlanRecovery();
         this.wakeBootstrapResultRecovery();
-      });
-      // #512 — and a driven PRIMARY_CTO whose STANDARD_WORK run stopped after its PLAN, woken once per state.
-      void this.runPeriodic("standard_work_continuation", async () => {
-        await this.recordStandardWorkTargets();
-        this.wakeStandardWorkContinuation();
       });
       // #1189 — pending reviews follow a recovered CEO, and agent-owned waits take their deadline steps.
       void this.runPeriodic("agent_owned_waits", async () => { await this.sweepAgentOwnedWaits(); });
@@ -4016,11 +3593,6 @@ export class Daemon {
   }
 
   /**
-   * Recorded whenever the composition root or live listener changes Telegram's state, and
-   * written into `health.json` immediately rather than waiting for the next periodic tick. A
-   * listener that stops after startup must replace its earlier running state just as promptly.
-   */
-  /**
    * Installs the mention subscriber's counters so `doctor` can read receipt rather than config.
    *
    * The composition root calls this once, with the handle it just started. Nothing here polls it;
@@ -4036,16 +3608,6 @@ export class Daemon {
   setTelegramIngressStatus(status: IngressChannelStatus): void {
     this.#telegramIngress = status;
     this.writeHealth(null);
-  }
-
-  /** Installs the controller before operator acknowledgement can be used to recover this listener. */
-  attachTelegramIngressController(controller: TelegramIngressController): void {
-    this.#telegramIngressController = controller;
-  }
-
-  /** A closing old listener cannot detach a replacement installed after it. */
-  detachTelegramIngressController(controller: TelegramIngressController): void {
-    if (this.#telegramIngressController === controller) this.#telegramIngressController = null;
   }
 
   /**
@@ -4071,7 +3633,6 @@ export class Daemon {
    */
   private supplementalSystemFindings(): Finding[] {
     return [
-      ...this.telegramIngressFindings(),
       ...this.buzzMentionSubscriberFindings(),
       ...this.buzzMentionLivenessFindings(),
     ];
@@ -4208,26 +3769,6 @@ export class Daemon {
       recommendedAction:
         "no relay frame has reached this subscriber; check that the relay is delivering to the " +
         "configured rooms and that the subscription authenticated, rather than that the daemon is up",
-    }];
-  }
-
-  private telegramIngressFindings(): Finding[] {
-    const status = this.#telegramIngress;
-    if (!status?.configured || status.running) return [];
-    return [{
-      code: "TELEGRAM_INGRESS_STOPPED",
-      severity: "ERROR",
-      scope: "telegram",
-      blocking: false,
-      confidence: "HIGH",
-      observedEvidence: {
-        running: false,
-        disabledReason: status.disabledReason,
-        ...(status.recoveryNonce ? { recoveryNonce: status.recoveryNonce } : {}),
-      },
-      recommendedAction: status.recoveryNonce
-        ? `inspect the UNKNOWN Telegram send, then run agentctl telegram reply acknowledge ${status.recoveryNonce} <reason-code> <evidence-digest> to resume this listener`
-        : "correct the reported Telegram ingress condition and restart the daemon",
     }];
   }
 

@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import type { Decision } from "../core/errors.ts";
@@ -10,7 +10,6 @@ import {
   CTO_PROCESS_TABLE_UNREADABLE, assertNoOtherCtoProcess, ctoProcessesFor, ctoRoleScope, snapshotCtoProcesses, systemCtoProcessReader,
   type CtoMatch, type CtoProcessReader, type CtoProcessSnapshot, type CtoRoleScope, type ExpectedProcess,
 } from "../cto/one-cto-per-project.ts";
-import { fallbackHandoff, firstPromptOf, handoffPackageOf, markHandoff, readHandoff, writeHandoff } from "../cto/cto-conversation.ts";
 import { residentWorkerCheckoutPath } from "../core/resident-allocation-paths.ts";
 import { daemonBuzzSigner } from "../outbox/ceo-buzz-signer.ts";
 import { readOperatorToken } from "./operator-token.ts";
@@ -60,19 +59,6 @@ export const CTO_USAGE = `agentctl cto — a project CTO's lifecycle on this hos
       --expected-binding-generation auto, so its queued messages are kept. No new conversation and
       no handoff package. A resident is stopped and started again by ensure-resident with --resume
       (this resident path overlaps #1447, which replaces it)
-  agentctl cto relaunch <project> --fresh [--cwd <dir>] [--apply]
-      a canonical CTO's long conversation replaced by a new one, same tmux and channel: the daemon prepares
-      the switchover to a new conversation (canonicalCto.rotate, the handoff as its package; cto_handoff_write,
-      else a short one ACP writes), the old conversation's process is stopped by its exact pid, and the new
-      conversation starts (--session-id with the handoff as its first prompt; --resume once it has a
-      transcript) and claims the role at the next generation. Refused while the project has running work.
-      --apply first takes the daemon's hold on the project (ctoRefresh.hold) and keeps that connection open for
-      the whole run, so a second run cannot exist; a hold lost mid-run stops before the next change.
-      --cwd <dir> starts the new conversation in that existing folder instead of the old one's (never the home
-      folder; its acp-cto entry is added there, and the old folder's is left naming the fenced old conversation); once
-      the trust step accepts it, it is kept with the handoff, so a rerun without it uses the same folder. Roll forward
-      only: after a failure, run the same command again; it continues on the same new conversation and never goes back
-      to the old one, which the switchover fences
   agentctl cto retire <project> --reason <text> [--delete-repo --yes-delete-repo <owner/name>] [--apply]
       wait for an idle CTO, then agentctl project retire (stops the session, releases the binding,
       archives its room, retires its roster route, takes it off the fleet), confirm the session,
@@ -109,8 +95,6 @@ export interface CtoFiles {
 /** The operator socket, as `agentctl`'s own client speaks it. */
 export interface CtoOperator {
   request(method: string, params?: Record<string, unknown>, idempotencyKey?: string): Promise<Decision<unknown>>;
-  /** A request whose allowed answer leaves the connection open: the daemon's hold lasts as long as it is. */
-  hold?(method: string, params?: Record<string, unknown>): Promise<{ decision: Decision<unknown>; open(): boolean; verify(): Promise<boolean>; release(): void }>;
 }
 
 export interface CtoRepository { repositoryId: string; identity: string; checkoutPath: string }
@@ -373,10 +357,6 @@ const idleStep = (ports: CtoPorts, projectId: string): CtoStep => ({
  */
 const stopStep = (
   ports: CtoPorts, projectId: string, id = "stop", keepChanneled = false, stopped: ExpectedProcess[] = [],
-  // Which process this run signals, chosen once; what is signalled is exactly that pid and start token, never a fresh reading of the binding.
-  pick?: (role: RoleProcesses) => Promise<StopTarget | null | { refused: string }>,
-  // --fresh: asked again right before the signal, after the reads above awaited; an outcome here is returned and nothing is signalled.
-  gate?: () => Promise<Outcome | null>,
 ): CtoStep => ({
   id,
   plan: keepChanneled
@@ -390,7 +370,7 @@ const stopStep = (
   },
   run: async () => {
     const role = await roleProcesses(ports, projectId);
-    const target = pick ? await pick(role) : await stopTargetOf(ports, fresh(ports, projectId), role);
+    const target = await stopTargetOf(ports, fresh(ports, projectId), role);
     if (target === null) return ok({ running: false });
     if ("refused" in target) return refused(target.refused);
     // Exited is proven only by the kernel: the pid gone, or a readable token that is another process's.
@@ -398,9 +378,6 @@ const stopStep = (
       const live = await livenessOf(ports, target.pid);
       return live.state === "gone" || (live.state === "alive" && live.token !== target.startToken) ? true : live.state === "unavailable" ? null : false;
     };
-    // The hold is verified first: that await takes event-loop turns in which the pid may be reused, so the token is read after it.
-    const gated = await gate?.();
-    if (gated) return gated;
     // Immediately before the signal the token is read again: only the very identity selected is signalled. A pid the
     // kernel no longer has is already stopped; a token that cannot be read, or that is another process's, refuses.
     const now = ports.startToken(target.pid);
@@ -500,11 +477,11 @@ const channelOf = (ports: CtoPorts, record: CtoRecord): { keyFile: string; roomI
 interface CanonicalLauncher { tmux: string; cwd: string; claude: string; keyFile: string; roomId: string; resume: string[] }
 const quoteShell = (v: string): string => `'${v.replaceAll("'", "'\\''")}'`;
 /** The launcher script for one launch: `launchId` is this launch's own, passed to its channel server. */
-const writeCanonicalLauncher = (ports: CtoPorts, projectId: string, plan: CanonicalLauncher, launchId?: string, historyBefore?: number): string[] => {
+const writeCanonicalLauncher = (ports: CtoPorts, projectId: string, plan: CanonicalLauncher, launchId?: string): string[] => {
   const argv = [plan.claude,
     ...channelLaunchArgs({
       runtimeNode: runtimeNodeOf(ports), runtimeCli: runtimeCliOf(ports), projectId, keyFile: plan.keyFile, roomId: plan.roomId, stateDir: ports.stateDir,
-      ...(launchId ? { launchId } : {}), ...(historyBefore !== undefined ? { historyBefore } : {}),
+      ...(launchId ? { launchId } : {}),
     }),
     ...plan.resume];
   // A window of a tmux server that is already running gets the server's environment, not this one's: the script sets the config
@@ -547,15 +524,11 @@ const readLegacyLauncher = (ports: CtoPorts, projectId: string): { tmux: string 
  * same actor and the daemon keeps its queued messages for the channel to deliver. Nothing here starts a new
  * conversation, writes a handoff package or runs a rotation. Everything that can refuse is checked before the stop.
  */
-const canonicalResumeSteps = (
-  ports: CtoPorts, projectId: string, restart: boolean,
-  // --fresh: the conversation to start is the switchover's (`uuid`, known once `prepare` ran or found it), never the bound one.
-  options: { fresh?: { uuid: string | null; cwd: () => string | null; old: string; prepare: CtoStep; prepared: () => Promise<boolean>; gate: () => Promise<Outcome | null>; keep: () => Promise<Outcome | null> } } = {},
-): CtoStep[] => {
+const canonicalResumeSteps = (ports: CtoPorts, projectId: string, restart: boolean): CtoStep[] => {
   const planned = fresh(ports, projectId);
-  const wanted = (record: CtoRecord | null): string | null => (options.fresh ? options.fresh.uuid : record?.conversation ?? null);
+  const wanted = (record: CtoRecord | null): string | null => record?.conversation ?? null;
   const uuid = wanted(planned);
-  const cwd = options.fresh?.cwd() ?? (planned ? cwdOf(planned) : null);
+  const cwd = planned ? cwdOf(planned) : null;
   const launcher = canonicalLauncherOf(ports, projectId);
   type McpEntry = { command?: string; args?: string[] };
   /**
@@ -588,24 +561,11 @@ const canonicalResumeSteps = (
     }
     return keysOf(folder).map((key) => ({ key, entry: projects?.[key]?.mcpServers?.["acp-cto"] }));
   };
-  /**
-   * --fresh: an acp-cto entry Claude Code may use in the destination names another project, which this run must not repoint. Only the
-   * new folder's entry is ever written; the old folder's is left alone (it may be shared with a git root or subfolder, or be another
-   * project's). It names the old, now fenced conversation, so an attach through it is refused, which is harmless.
-   */
-  const mcpConflict = (target: string): string | null => {
-    for (const { key, entry } of options.fresh ? entriesAt(target) : []) {
-      const args = entry?.args ?? [];
-      const owner = args.includes("--project-id") ? args[args.indexOf("--project-id") + 1] : undefined;
-      if (entry && owner !== projectId) return `the acp-cto entry Claude Code uses in ${target} (kept under ${key}) belongs to ${owner ?? "another project"}; nothing was changed`;
-    }
-    return null;
-  };
   const bound = (): { record: CtoRecord; uuid: string; cwd: string } | string => {
     const record = fresh(ports, projectId);
     const conversation = wanted(record);
-    if (!record || (conversation === null ? !options.fresh : !UUID.test(conversation))) return "the role has no bound conversation to resume";
-    const folder = options.fresh?.cwd() ?? cwdOf(record);
+    if (!record || conversation === null || !UUID.test(conversation)) return "the role has no bound conversation to resume";
+    const folder = cwdOf(record);
     return folder ? { record, uuid: conversation ?? "", cwd: folder } : "the CTO's working directory is not recorded";
   };
   // The process this run stopped: the only one the pre-launch check excuses.
@@ -614,42 +574,9 @@ const canonicalResumeSteps = (
   const resumed = async (record: CtoRecord | null): Promise<boolean> => {
     const pid = record?.generation !== null ? record?.session?.pid ?? null : null;
     if (!pid || ports.startToken(pid) === null || ports.startToken(pid) !== record!.session!.startedAt) return false;
-    if (options.fresh && record!.conversation !== options.fresh.uuid) return false;
     return argvCarriesChannel(await ports.ctoProcesses.argv(pid));
   };
-  /** A new conversation starts with --session-id and the handoff; once its transcript exists it is only ever resumed. */
-  const freshFlag = (at: { cwd: string; uuid: string }): "--session-id" | "--resume" => (ports.files.exists(transcriptOf(ports, at.cwd, at.uuid)) ? "--resume" : "--session-id");
-  /** --fresh: the new conversation's own live processes, by argv; never the old conversation's, whatever else they share. */
-  const namesNew = (role: RoleProcesses, pid: number): boolean => options.fresh?.uuid != null && (role.snapshot.claude.get(pid)?.argv ?? []).includes(options.fresh.uuid);
-  const newRunning = async (): Promise<boolean> => {
-    const role = await roleProcesses(ports, projectId);
-    return role.matches.some((one) => namesNew(role, one.pid) && withChannel(role, one.pid));
-  };
-  /**
-   * Stops the old conversation's process by its exact pid and start token, chosen once. With --fresh a process is chosen only if the
-   * binding still names the old conversation and its argv does not name the new one; otherwise nothing is signalled.
-   */
-  const stopOldStep = (): CtoStep => {
-    if (!options.fresh) return stopStep(ports, projectId, "stop", !restart, stopped);
-    const old = options.fresh.old;
-    const notOld = (record: CtoRecord | null, role: RoleProcesses, one: StopTarget): boolean => namesNew(role, one.pid) || record?.conversation !== old;
-    const pick = async (role: RoleProcesses) => {
-      const record = fresh(ports, projectId);
-      const picked = await stopTargetOf(ports, record, role);
-      return picked === null || "refused" in picked ? picked : notOld(record, role, picked) ? null : picked;
-    };
-    const stop = stopStep(ports, projectId, "stop", !restart, stopped, pick, options.fresh.gate);
-    return {
-      ...stop,
-      done: async () => {
-        const record = fresh(ports, projectId);
-        const role = await roleProcesses(ports, projectId);
-        const picked = await stopTargetOf(ports, record, role);
-        return (picked !== null && !("refused" in picked) && notOld(record, role, picked)) || stop.done!();
-      },
-    };
-  };
-  return [options.fresh ? { ...idleStep(ports, projectId), done: options.fresh.prepared } : idleStep(ports, projectId), {
+  return [idleStep(ports, projectId), {
     id: "trust",
     plan: `check Claude Code would find ${cwd ?? "the CTO's folder"} already trusted (launchFolderTrust); nothing is ever trusted here`,
     run: async () => {
@@ -657,10 +584,7 @@ const canonicalResumeSteps = (
       if (typeof at === "string") return refused(at);
       const trust = launchFolderTrust(at.cwd, { home: ports.home, env: ports.env });
       if (!trust.trusted) return refused(`Claude Code would not find ${at.cwd} trusted (${trust.reason}); run ~/.claude/scripts/claude-trust-dir.sh ${at.cwd}, then run this again; nothing was stopped`);
-      const conflict = mcpConflict(at.cwd);
-      if (conflict) return refused(conflict);
-      // --fresh --cwd: the folder is kept with the handoff only once it is accepted here, so a rerun never starts in a refused one.
-      return (await options.fresh?.keep()) ?? ok({ folder: trust.folder });
+      return ok({ folder: trust.folder });
     },
   }, {
     id: "channel",
@@ -671,35 +595,30 @@ const canonicalResumeSteps = (
       const channel = channelOf(ports, at.record);
       return typeof channel === "string" ? refused(`${channel}; nothing was stopped`) : ok(channel);
     },
-  }, ...(options.fresh ? [options.fresh.prepare] : []), {
+  }, {
     id: "one-cto",
     plan: "check with the shared one-CTO rule (the role's whole scope, real argv) that no process of the role runs but the bound session's own, which the stop replaces",
     run: async () => {
       const role = await roleProcesses(ports, projectId);
       const target = await stopTargetOf(ports, fresh(ports, projectId), role);
       if (target !== null && "refused" in target) return refused(target.refused);
-      // --fresh: a process already running the new conversation is excused too; it is the one this run goes on to wait for.
-      const excused = [...(target ? [{ pid: target.pid, startedAt: target.startToken }] : []),
-        ...role.matches.filter((one) => namesNew(role, one.pid)).flatMap((one) => { const at = ports.startToken(one.pid); return at === null ? [] : [{ pid: one.pid, startedAt: at }]; })];
+      const excused = target ? [{ pid: target.pid, startedAt: target.startToken }] : [];
       const one = await assertNoOtherCtoProcess(roleScopeOf(ports, projectId), ports.ctoProcesses, excused);
       return one.ok ? ok(target ? { replaces: target.pid } : {}) : refused(`${one.message}; nothing was written, stopped or started`);
     },
   }, {
     id: "launcher",
-    plan: `write ${launcher}: claude ${options.fresh ? "--session-id <the switchover's conversation> with the handoff as its first prompt (--resume once its transcript exists)" : `--resume ${uuid ?? "<the bound conversation>"}`} with the channel, keeping the running session's model, effort, name, remote-control name, messaging socket and permission mode, to be started in its tmux session`,
+    plan: `write ${launcher}: claude --resume ${uuid ?? "<the bound conversation>"} with the channel, keeping the running session's model, effort, name, remote-control name, messaging socket and permission mode, to be started in its tmux session`,
     // A launcher an earlier run wrote is kept once nothing runs the conversation: it holds what the stopped session carried.
     done: async () => {
       const record = fresh(ports, projectId);
-      if (options.fresh && await newRunning()) return true;
       const role = await roleProcesses(ports, projectId);
       const launcherNow = readCanonicalLauncher(ports, projectId);
       const written = launcherNow?.resume;
-      // --fresh: a launcher written for the other mode (the transcript has appeared, or vanished, since) is not the one to start.
       const at = bound();
-      const mode = options.fresh && typeof at !== "string" ? freshFlag(at) : "--resume";
       // The launcher cds to the folder it recorded: one written for another folder is not the one to start.
       const sameFolder = typeof at === "string" || launcherNow?.cwd === at.cwd;
-      return role.matches.length === 0 && sameFolder && written?.[0] === mode && written.includes(wanted(record) ?? "\0");
+      return role.matches.length === 0 && sameFolder && written?.[0] === "--resume" && written.includes(wanted(record) ?? "\0");
     },
     run: async () => {
       const at = bound();
@@ -719,16 +638,8 @@ const canonicalResumeSteps = (
       if (!claude) return refused("the claude binary is not known: set ACP_CLAUDE_BINARY (agentcpd's launcher pins ACP_RESOLVED_CLAUDE_BINARY)");
       const kept = argv ? carriedOptions(argv) : earlier ? carriedOptions([earlier.claude, ...earlier.resume]) : legacy ? carriedOptions(legacy.argv) : [];
       const perm = kept.includes("--permission-mode") ? [] : ["--permission-mode", "bypassPermissions"];
-      let resume = ["--resume", at.uuid, ...kept, ...perm];
-      if (options.fresh && freshFlag(at) === "--session-id") {
-        const stored = readHandoff(ports.files, ports.stateDir, projectId);
-        if (!stored) return refused("the handoff is not stored; nothing was written");
-        resume = ["--session-id", at.uuid, ...kept, ...perm, firstPromptOf({ projectId, previousConversation: stored.conversation, text: stored.text })];
-      }
+      const resume = ["--resume", at.uuid, ...kept, ...perm];
       const tmux = target?.tmux ?? earlier?.tmux ?? legacy?.tmux ?? `cto-${projectId}`;
-      // The reads above awaited: nothing is written once the hold is lost.
-      const gatedLauncher = await options.fresh?.gate();
-      if (gatedLauncher) return gatedLauncher;
       // The launch writes its own id into this script before tmux starts it; this one is the plan a rerun starts from.
       writeCanonicalLauncher(ports, projectId, { tmux, cwd: at.cwd, claude, keyFile: channel.keyFile, roomId: channel.roomId, resume });
       return ok({ launcher, tmux });
@@ -737,7 +648,6 @@ const canonicalResumeSteps = (
     id: "mcp",
     plan: `point the project's local acp-cto entry at conversation ${uuid ?? "<the bound conversation>"} with --expected-binding-generation auto, so the resumed claude makes the claim itself`,
     done: async () => {
-      if (options.fresh && await newRunning()) return true;
       const at = bound();
       if (typeof at === "string") return false;
       const entry = entriesAt(at.cwd).at(-1)?.entry;
@@ -747,28 +657,19 @@ const canonicalResumeSteps = (
       const at = bound();
       if (typeof at === "string") return refused(at);
       if (!UUID.test(at.uuid)) return refused("the conversation to start is not known; nothing was changed");
-      const conflict = mcpConflict(at.cwd);
-      if (conflict) return refused(conflict);
       const earlier = readCanonicalLauncher(ports, projectId);
       const claude = claudeBinaryOf(ports, earlier ? [earlier.claude] : readLegacyLauncher(ports, projectId)?.argv ?? null);
       if (!claude) return refused("the claude binary is not known: set ACP_CLAUDE_BINARY");
-      // The entry reads above blocked the event loop: the hold is verified again before the remove.
-      const gatedRemove = await options.fresh?.gate();
-      if (gatedRemove) return gatedRemove;
       // Absent is fine; the add below is what has to succeed.
       ports.run(claude, ["mcp", "remove", "--scope", "local", "acp-cto"], { cwd: at.cwd, timeoutMs: 30_000 });
-      // The remove blocked the event loop: the hold is verified again before the add that follows it.
-      const gatedAdd = await options.fresh?.gate();
-      if (gatedAdd) return gatedAdd;
       const added = ports.run(claude, ["mcp", "add", "--scope", "local", "acp-cto", "--", runtimeNodeOf(ports), ...acpCtoEntryArgs(ports, projectId, at.uuid)], { cwd: at.cwd, timeoutMs: 30_000 });
       if (added.status !== 0) return refused(`claude mcp add acp-cto failed: ${firstLine(added.stderr)}`);
       return ok();
     },
-  }, stopOldStep(), {
+  }, stopStep(ports, projectId, "stop", !restart, stopped), {
     id: "launch",
     plan: `check with the shared one-CTO rule that no process of the role runs but the one this run stopped, then start ${launcher} in tmux and confirm the acp-buzz-channel came up, pressing nothing but its development-channels warning`,
     done: async () => {
-      if (options.fresh) return newRunning();
       const role = await roleProcesses(ports, projectId);
       return role.matches.some((one) => withChannel(role, one.pid));
     },
@@ -778,30 +679,11 @@ const canonicalResumeSteps = (
       // The one definition of running, asked with the role's whole scope; only the process this run stopped is excused.
       const one = await assertNoOtherCtoProcess(roleScopeOf(ports, projectId), ports.ctoProcesses, stopped);
       if (!one.ok) return refused(`${one.message}; nothing was started`);
-      // The preflight awaited: the new conversation may have claimed, or the hold been lost, meanwhile.
-      const gated = await options.fresh?.gate();
-      if (gated) return gated;
       // This launch's own id, in the script tmux is about to start and so in its channel server's every receipt.
       const launchId = ports.newUuid();
-      // A fresh conversation is told that what was signed by its launch's second is history, never a current instruction. Every
-      // --fresh attempt sets the cutoff to its own launch: this step runs in one only while the new conversation has not claimed
-      // (a claimed swap skips every step). Once it has, the cutoff kept with its uuid is frozen, and a resume passes the same one.
-      const uuid = planned.resume[1] ?? "";
-      const stored = readHandoff(ports.files, ports.stateDir, projectId);
-      let historyBefore = !options.fresh && UUID.test(uuid) && stored?.history?.conversation === uuid ? stored.history.before : undefined;
-      if (options.fresh) {
-        historyBefore = Math.floor(ports.now() / 1000);
-        if (UUID.test(uuid)) markHandoff(ports.files, ports.stateDir, projectId, { history: { conversation: uuid, before: historyBefore } });
-        // The history write blocked the event loop: the hold is verified again before the launcher is replaced.
-        const gatedLauncher = await options.fresh.gate();
-        if (gatedLauncher) return gatedLauncher;
-      }
-      const argv = writeCanonicalLauncher(ports, projectId, planned, launchId, historyBefore);
+      const argv = writeCanonicalLauncher(ports, projectId, planned, launchId);
       const tmuxRun = (args: string[]): CtoExecResult => ports.run("tmux", args, { timeoutMs: 10_000 });
       const inSession = tmuxExists(ports, planned.tmux);
-      // has-session blocked the event loop: the hold is verified again right before the tmux start.
-      const gatedStart = await options.fresh?.gate();
-      if (gatedStart) return gatedStart;
       const started = inSession
         ? tmuxRun(["new-window", "-d", "-P", "-F", "#{pane_id}", "-t", `=${planned.tmux}:`, launcher])
         : tmuxRun(["new-session", "-d", "-s", planned.tmux, "-P", "-F", "#{pane_id}", launcher]);
@@ -815,11 +697,7 @@ const canonicalResumeSteps = (
       // A backlog flood can scroll the registered line away; a receipt carrying this launch's id proves it too, and nothing older does.
       const registered = channelEmittedBy(ports.stateDir, projectId, launchId, (path) => ports.files.read(path));
       // Immediately before the one keystroke (after the pane reads awaited), a lost hold or a changed role presses nothing.
-      const driver = { ...tmuxChannelDriver({ tmux: "tmux", target: pane, startCommand: launcher, run, registered }), ...(options.fresh ? { proceed: async () => (await options.fresh!.gate()) === null } : {}) };
-      const startup = await confirmChannelStartup(driver);
-      if (!startup.ok && startup.failure === "ABORTED") {
-        return refused(`the hold on this swap was lost or the role changed before the channel's startup warning was confirmed (${planned.tmux}, ${pane}); nothing was pressed and the launched session was left as it is`, { tmux: planned.tmux, pane });
-      }
+      const startup = await confirmChannelStartup(tmuxChannelDriver({ tmux: "tmux", target: pane, startCommand: launcher, run, registered }));
       if (!startup.ok) {
         return refused(`the resumed conversation was started in tmux ${planned.tmux} (${pane}) and its channel did not come up (${startup.failure}, screen ${startup.screen}); it was left running there`, { tmux: planned.tmux, pane });
       }
@@ -959,166 +837,6 @@ const addPlan = (ports: CtoPorts, projectId: string, options: { repo: string | n
   if (options.canonical) steps.push(...canonicalResumeSteps(ports, projectId, false));
   else steps.push(residentLaunchStep(ports, projectId));
   return steps;
-};
-
-/** Runs the daemon is executing or merging: the project is busy, and a new conversation would orphan them. */
-const LIVE_RUN_STATES = new Set(["ACTIVE", "MERGING", "POST_MERGE_VERIFYING", "CEO_APPROVED"]);
-
-/** The slice of `canonicalCto.status` the swap reads. */
-interface SwitchoverStatus { holderSessionUuid: string | null; generation: number; rotations: Array<{ toSessionUuid: string; state: string }> }
-
-/**
- * --fresh, roll forward only: refuse while the project has running work, keep the handoff, have the daemon prepare the
- * switchover old -> U (canonicalCto.rotate, which is also what entitles U to claim), stop the old conversation's own
- * process and start U with the handoff as its first prompt. A pending switchover is reused with its U, so running this
- * again repeats the steps on the same U; the old conversation is fenced by the switchover and is never gone back to.
- */
-const freshSteps = (ports: CtoPorts, record: CtoRecord, next: string, hold: { open(): boolean; verify(): Promise<boolean> } | null, cwdFlag: string | null = null): CtoStep[] => {
-  const projectId = record.projectId;
-  const old = record.conversation!;
-  const target: { uuid: string | null; cwd: () => string | null; old: string; prepare: CtoStep; prepared: () => Promise<boolean>; gate: () => Promise<Outcome | null>; keep: () => Promise<Outcome | null> } =
-    { uuid: null, cwd: () => null, old, prepare: undefined as unknown as CtoStep, prepared: async () => false, gate: async () => null, keep: async () => null };
-  // The folder the new conversation starts in: --cwd, else the one an earlier attempt of this same swap kept with the handoff.
-  target.cwd = () => {
-    if (cwdFlag !== null) return cwdFlag;
-    const stored = readHandoff(ports.files, ports.stateDir, projectId);
-    return stored?.conversation === old && stored.completed !== true ? stored.cwd ?? null : null;
-  };
-  const readStatus = async (): Promise<SwitchoverStatus | null> => {
-    try {
-      const answer = await ports.operator.request("canonicalCto.status", { projectId });
-      return answer.allowed ? answer.value as SwitchoverStatus : null;
-    } catch { return null; }
-  };
-  const pendingOf = (status: SwitchoverStatus | null): string | null => status?.rotations.find((r) => r.state === "PENDING")?.toSessionUuid ?? null;
-  target.prepared = async () => {
-    const pending = pendingOf(await readStatus());
-    if (pending !== null) target.uuid = pending;
-    return pending !== null;
-  };
-  const boundNow = (): string | null => fresh(ports, projectId)?.conversation ?? null;
-  // The swap's conversation U holds the role, and this run began with another: the swap is complete (another run may have seen it
-  // through), and what is left is only to record that. A run that began with U itself is one more swap, unless the last never completed.
-  const lateClaimed = (): boolean => {
-    const stored = readHandoff(ports.files, ports.stateDir, projectId);
-    const to = stored?.next ?? target.uuid;
-    return to !== null && to !== undefined && boundNow() === to && (to !== old || stored?.completed !== true);
-  };
-  // Before anything is changed: the hold is still held, and the binding still names the conversation this run began with.
-  // The hold is verified at check time (hold.verify turns the event loop first), never read from a flag an event sets: a synchronous
-  // subprocess call blocks the loop, and a connection that closed during it still reads as open until the loop runs.
-  target.gate = async () => hold !== null && !(await hold.verify())
-    ? refused("the hold on this swap was lost (the daemon's connection closed); nothing further was changed")
-    : boundNow() === old ? null
-    : lateClaimed() ? ok({ skipped: "the new conversation holds the role" })
-    : refused(`the bound conversation is ${boundNow() ?? "none"}, not ${old} that this run began with; nothing was changed`);
-  // --cwd, once the trust step accepted the folder: kept with the handoff, so a rerun without it starts there. The trust step's reads
-  // blocked the event loop, so the hold is verified first.
-  target.keep = async () => {
-    if (cwdFlag === null) return null;
-    const gated = await target.gate();
-    if (gated) return gated;
-    markHandoff(ports.files, ports.stateDir, projectId, { cwd: cwdFlag });
-    return null;
-  };
-  target.prepare = {
-    id: "switchover",
-    plan: "ask the daemon for the switchover old -> a new conversation (canonicalCto.rotate, with the handoff as its package) unless one is pending, whose conversation is then reused; the new conversation is written into the handoff file first, and a lost answer is followed by a status read, never a blind retry",
-    // Prepared and written down: a pending switchover whose conversation the handoff file does not name yet is not done.
-    done: async () => (await target.prepared()) && readHandoff(ports.files, ports.stateDir, projectId)?.next === target.uuid,
-    run: async () => {
-      const before = await readStatus();
-      if (before === null) return refused("canonicalCto.status could not be read; no switchover was prepared");
-      const stored = readHandoff(ports.files, ports.stateDir, projectId);
-      if (!stored) return refused("the handoff is not stored; no switchover was prepared");
-      // The status read awaited: the hold may have been lost, or the role taken, since this step began.
-      const gatedBefore = await target.gate();
-      if (gatedBefore) return gatedBefore;
-      // Immediately before rotate: it is asked only while the old conversation still holds the role.
-      if (before.holderSessionUuid !== old) {
-        return before.holderSessionUuid !== null && before.holderSessionUuid === (stored.next ?? target.uuid)
-          ? ok({ claimed: before.holderSessionUuid })
-          : refused(`the role is held by ${before.holderSessionUuid ?? "no conversation"}, not ${old} that this run began with; nothing was changed`);
-      }
-      // A pending switchover is reused with its conversation, which is written down before any later step can stop or start anything.
-      const reused = pendingOf(before);
-      if (reused !== null) {
-        markHandoff(ports.files, ports.stateDir, projectId, { next: reused });
-        target.uuid = reused;
-        return ok({ oldConversation: old, newConversation: reused, reused: true });
-      }
-      // A conversation an earlier attempt wrote down and the daemon never recorded is used again; one it recorded is not.
-      const used = new Set(before.rotations.map((r) => r.toSessionUuid));
-      const to = stored.next && !used.has(stored.next) ? stored.next : next;
-      const gatedRotate = await target.gate();
-      if (gatedRotate) return gatedRotate;
-      markHandoff(ports.files, ports.stateDir, projectId, { next: to });
-      // Between the handoff write and the daemon's rotate: the write blocked the loop, and rotate is the change that cannot be undone.
-      const gatedAsk = await target.gate();
-      if (gatedAsk) return gatedAsk;
-      let said = "";
-      try {
-        const answer = await ports.operator.request("canonicalCto.rotate",
-          { projectId, toSessionUuid: to, expectedGeneration: before.generation, handoff: handoffPackageOf(stored.text) }, `cto:${ports.newUuid()}`);
-        if (!answer.allowed) said = answer.message;
-      } catch (error) { said = error instanceof Error ? error.message : String(error); }
-      // Whatever came back, only the daemon's own record says whether it was prepared.
-      const pending = pendingOf(await readStatus());
-      if (pending === null) return refused(`the switchover was not prepared${said ? ` (${said})` : ""}; the old conversation is unchanged`);
-      // The status read awaited: the hold may have been lost, and a successor may hold the role, since rotate was asked.
-      const gatedAfter = await target.gate();
-      if (gatedAfter) return gatedAfter;
-      // The daemon's record names the target, whoever asked for it: that, and not what this run asked for, is written down.
-      markHandoff(ports.files, ports.stateDir, projectId, { next: pending });
-      target.uuid = pending;
-      return ok({ oldConversation: old, newConversation: pending, ...(said ? { rotateAnswer: said } : {}) });
-    },
-  };
-  const steps: CtoStep[] = [{
-    id: "no-live-run",
-    plan: "refuse while the project has a running, merging or approved run (a prepared switchover is past this check)",
-    done: target.prepared,
-    run: () => {
-      const live = ports.state.openRuns(projectId).filter((r) => LIVE_RUN_STATES.has(r.state));
-      return live.length === 0 ? ok() : refused(`the project has running work (${live.map((r) => `${r.runId} ${r.state}`).join(", ")}); nothing was changed`);
-    },
-  }, {
-    id: "handoff",
-    plan: `use the handoff stored for ${old} (cto_handoff_write), else write ACP's from the binding and open runs (under 2 KB); it records the old conversation id`,
-    done: async () => {
-      const stored = readHandoff(ports.files, ports.stateDir, projectId);
-      return (await target.prepared()) && stored?.conversation === old && stored.next === target.uuid;
-    },
-    run: async () => {
-      let stored = readHandoff(ports.files, ports.stateDir, projectId);
-      if (stored?.conversation !== old) {
-        const text = fallbackHandoff({ projectId, conversation: old, generation: record.generation, openRuns: ports.state.openRuns(projectId), queuedMessages: ports.state.queuedMessages?.(projectId) ?? [] });
-        const written = writeHandoff(ports.files, ports.stateDir, { projectId, conversation: old, source: "acp", text, now: new Date(ports.now()).toISOString() });
-        if (!written.ok) return refused(written.reason);
-        stored = written.handoff;
-      }
-      // The first read of the daemon's record: a pending switchover's conversation is written down now, before anything else can happen to it.
-      const pending = pendingOf(await readStatus());
-      if (pending !== null) { const gated = await target.gate(); if (gated) return gated; markHandoff(ports.files, ports.stateDir, projectId, { next: pending }); target.uuid = pending; }
-      return ok({ source: stored.source, oldConversation: old, ...(pending !== null ? { newConversation: pending } : {}) });
-    },
-  }, ...canonicalResumeSteps(ports, projectId, true, { fresh: target })];
-  // Every step acts only while the binding still names the old conversation this run began with: a swap whose conversation has
-  // claimed is complete (every step is then skipped), and any other conversation holding the role changes nothing.
-  return [...steps.map((step) => ({
-    ...step,
-    done: async () => lateClaimed() || (step.done ? step.done() : false),
-    run: async () => (await target.gate()) ?? step.run(),
-  })), {
-    id: "complete",
-    plan: "record that the swap was seen through, so the next --fresh is a new swap",
-    done: () => readHandoff(ports.files, ports.stateDir, projectId)?.completed === true,
-    run: async () => {
-      if (hold !== null && !(await hold.verify())) return refused("the hold on this swap was lost (the daemon's connection closed); nothing further was changed");
-      markHandoff(ports.files, ports.stateDir, projectId, { completed: true });
-      return ok();
-    },
-  }];
 };
 
 const relaunchPlan = (ports: CtoPorts, record: CtoRecord): CtoStep[] => {
@@ -1355,7 +1073,7 @@ const retirePlan = (ports: CtoPorts, record: CtoRecord, options: { reason: strin
 };
 
 /** Prints the plan; applied, runs it in order, stopping at the first failure. */
-export const executeCtoPlan = async (ports: CtoPorts, header: Record<string, unknown>, steps: CtoStep[], apply: boolean, rerun: string | (() => Promise<string | null>)): Promise<number> => {
+export const executeCtoPlan = async (ports: CtoPorts, header: Record<string, unknown>, steps: CtoStep[], apply: boolean, rerun: string): Promise<number> => {
   ports.write({ ...header, mode: apply ? "apply" : "dry-run", steps: steps.map((s) => s.id) });
   if (!apply) {
     for (const step of steps) {
@@ -1376,10 +1094,7 @@ export const executeCtoPlan = async (ports: CtoPorts, header: Record<string, unk
     }
     if (!outcome.ok) {
       ports.write({ step: step.id, result: "failed", reason: outcome.reason, ...(outcome.detail ? { detail: outcome.detail } : {}) });
-      // A recovery command that may replace a successor's conversation is not printed: a null rerun says why instead.
-      const again = typeof rerun === "function" ? await rerun() : rerun;
-      ports.write(again !== null ? { result: "stopped", at: step.id, rerun: again }
-        : { result: "stopped", at: step.id, note: "the hold on this swap was lost, so another run may have taken over; no recovery command is printed, because running it could replace that run's conversation. Read the role's bound conversation (agentctl cto status) and start a new --fresh only if it is still the one this run began with" });
+      ports.write({ result: "stopped", at: step.id, rerun });
       return 1;
     }
     ports.write({ step: step.id, result: "done", ...(outcome.detail ? { detail: outcome.detail } : {}) });
@@ -1388,11 +1103,11 @@ export const executeCtoPlan = async (ports: CtoPorts, header: Record<string, unk
   return 0;
 };
 
-const BOOLEAN_FLAGS = new Set(["--apply", "--canonical", "--delete-repo", "--fresh"]);
-const VALUE_FLAGS = new Set(["--cwd", "--reason", "--repo", "--yes-delete-repo"]);
+const BOOLEAN_FLAGS = new Set(["--apply", "--canonical", "--delete-repo"]);
+const VALUE_FLAGS = new Set(["--reason", "--repo", "--yes-delete-repo"]);
 const ALLOWED: Record<string, readonly string[]> = {
   add: ["--apply", "--repo", "--canonical"],
-  relaunch: ["--apply", "--fresh", "--cwd"],
+  relaunch: ["--apply"],
   retire: ["--apply", "--reason", "--delete-repo", "--yes-delete-repo"],
 };
 
@@ -1450,46 +1165,6 @@ export const runCtoCommand = async (args: readonly string[], ports: CtoPorts): P
   if (sub === "relaunch") {
     if (record.retiredAt) return refuse(ports, `project ${projectId} is retired`);
     if (record.kind === "none") return refuse(ports, `project ${projectId} has no CTO allocation or entitlement to relaunch`);
-    const cwdFlag = value("--cwd");
-    // The folder as the host has it (symlinks resolved): checked here, before anything is written, a dry run included.
-    let cwdReal: string | null = null;
-    if (cwdFlag !== null) {
-      if (!flags.has("--fresh")) return refuse(ports, "--cwd is only valid together with --fresh; nothing was changed");
-      if (!isAbsolute(cwdFlag)) return refuse(ports, `--cwd ${cwdFlag} must be an absolute path; nothing was changed`);
-      const homeRefusal = `--cwd ${cwdFlag} is the home folder, which Claude Code never trusts; nothing was changed`;
-      if (resolve(cwdFlag) === resolve(ports.home)) return refuse(ports, homeRefusal);
-      const there = ports.files.real ? ports.files.real(cwdFlag) : ports.files.exists(cwdFlag) ? { path: resolve(cwdFlag), directory: true } : null;
-      if (!there) return refuse(ports, `--cwd ${cwdFlag} does not exist; nothing was changed`);
-      if (!there.directory) return refuse(ports, `--cwd ${cwdFlag} is not a directory; nothing was changed`);
-      if (there.path === (ports.files.real?.(ports.home)?.path ?? resolve(ports.home))) return refuse(ports, homeRefusal);
-      cwdReal = there.path;
-    }
-    if (flags.has("--fresh")) {
-      if (record.kind !== "canonical" || !record.conversation) return refuse(ports, "--fresh needs a canonical CTO with a bound conversation");
-      // The folder is named in the retry until the handoff file keeps it, which is after the trust step; naming it after is the same folder.
-      const again = `agentctl cto relaunch ${projectId} --fresh${cwdReal !== null ? ` --cwd ${/^[A-Za-z0-9._/:=@-]+$/.test(cwdReal) ? cwdReal : `'${cwdReal.replaceAll("'", "'\\''")}'`}` : ""} --apply`;
-      // A second run at the same time cannot exist: --apply takes the daemon's hold on this project first and keeps that connection
-      // open for the whole run (the daemon releases it when the connection closes). Nothing is rolled back; the recovery is this command again.
-      let hold: { decision: Decision<unknown>; open(): boolean; verify(): Promise<boolean>; release(): void } | null = null;
-      if (apply) {
-        if (!ports.operator.hold) return refuse(ports, "this operator client cannot hold a project; nothing was changed");
-        hold = await ports.operator.hold("ctoRefresh.hold", { projectId, holderPid: process.pid });
-        if (!hold.decision.allowed) return refuse(ports, `${hold.decision.message}; run again later: ${again}`);
-      }
-      try {
-        // Read again under the hold: a run that held it before may have changed what the role is bound to.
-        const current = fresh(ports, projectId);
-        if (current?.kind !== "canonical" || !current.conversation) return refuse(ports, "--fresh needs a canonical CTO with a bound conversation");
-        // A swap already started in a folder is never moved to another: the stored folder is the one to rerun with. Read under the
-        // hold, so a run that held it until now has written all it will.
-        const started = readHandoff(ports.files, ports.stateDir, projectId);
-        if (cwdReal !== null && started?.conversation === current.conversation && started.completed !== true && started.next && started.cwd && started.cwd !== cwdReal) {
-          return refuse(ports, `swap to ${started.next} already started in ${started.cwd}; rerun without --cwd or with --cwd ${started.cwd}; nothing was changed`);
-        }
-        return await executeCtoPlan(ports, { command: "relaunch", project: projectId, kind: current.kind, fresh: true, oldConversation: current.conversation },
-          freshSteps(ports, current, ports.newUuid(), hold, cwdReal), apply, async () => (hold !== null && !(await hold.verify()) ? null : again));
-      } finally { hold?.release(); }
-    }
     return executeCtoPlan(ports, { command: "relaunch", project: projectId, kind: record.kind }, relaunchPlan(ports, record), apply, rerun);
   }
   // retire

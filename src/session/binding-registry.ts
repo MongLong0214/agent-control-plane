@@ -260,7 +260,6 @@ export class BindingRegistry {
         });
       }
 
-
       const generation = this.nextGeneration(roleKey);
       const assignmentId = newAssignmentId();
       const claimedTarget = input.authenticatedTarget?.claimed ?? input.verifiedTarget;
@@ -1309,23 +1308,6 @@ export class BindingRegistry {
       )
       .map(hydrate);
   }
-
-  byRun(runId: string): RoleBinding[] {
-    return this.db
-      .all<RawAssignment>(
-        `SELECT a.*,
-              c.current_session_id AS live_session_id,
-              c.current_session_incarnation AS live_session_incarnation
-         FROM assignments a
-         LEFT JOIN conversational_actors c ON c.actor_id = a.actor_id
-        WHERE a.run_id = ?
-            OR task_id IN (SELECT task_id FROM tasks WHERE run_id = ?)
-          ORDER BY created_at, assignment_id`,
-        [runId, runId],
-      )
-      .map(hydrate);
-  }
-
   bySession(sessionId: string): RoleBinding[] {
     return this.db
       .all<RawAssignment>(`SELECT * FROM assignments WHERE session_id = ? ORDER BY created_at, assignment_id`, [

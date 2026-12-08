@@ -1,17 +1,10 @@
-import { randomUUID, timingSafeEqual } from "node:crypto";
-import { digestOf } from "../core/digest.ts";
+import { timingSafeEqual } from "node:crypto";
 import { type Decision, allow, deny } from "../core/errors.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
-import type { OwnerApprovalReceipt } from "../ceo/owner-authority.ts";
 import {
   asUntrustedData,
-  ownerApprovalPayload,
   type IngressGuard,
   type IngressRequest,
-  type TurnClaim,
-  type TurnIdentity,
-  type UnresolvedTurn,
-  type ParkedOwnerMessage,
   type OwnerApprovalIngress,
 } from "./ingress-guard.ts";
 
@@ -120,43 +113,6 @@ export class TelegramIngress {
       });
     }
     return result;
-  }
-
-  /**
-   * Mints an owner receipt from this Telegram update. The raw message is never accepted as
-   * authority: the guard admits the canonical operation payload, and forwarded messages are
-   * refused before they can be interpreted as an approval command.
-   */
-  admitOwnerApproval(
-    update: TelegramUpdate,
-    presentedSecret: string | null,
-    input: TelegramOwnerApproval,
-  ): Decision<OwnerApprovalReceipt> {
-    if (this.isForwarded(update)) {
-      return deny(
-        ReasonCode.UNTRUSTED_CONTENT_IS_DATA,
-        "forwarded Telegram content cannot carry owner authority",
-        { updateId: update.update_id },
-      );
-    }
-
-    const request = this.authenticatedRequest(
-      update,
-      presentedSecret,
-      ownerApprovalPayload(input),
-    );
-    if (!request.allowed) {
-      return request as Decision<OwnerApprovalReceipt>;
-    }
-    const admitted = this.guard.admitOwnerApproval(request.value, input);
-    if (!admitted.allowed) return admitted as Decision<OwnerApprovalReceipt>;
-    if (admitted.evidence["recovered"] !== true) {
-      this.recordResult(this.nonceFor(update), {
-        kind: "TELEGRAM_WORKFLOW",
-        phase: "ADMITTED",
-      });
-    }
-    return allow(ReasonCode.OK, admitted.value, admitted.evidence);
   }
 
   /** Telegram forwards are data even when their text happens to look like a command. */
@@ -273,156 +229,9 @@ export class TelegramIngress {
     };
   }
 
-  /** Idempotency key for anything this message causes downstream. */
-  idempotencyKeyFor(message: AdmittedTelegramMessage, operation: string): string {
-    return `telegram:${operation}:${digestOf({ nonce: message.nonce, actor: message.actor })}`;
-  }
-
   /** Stores the correlated response beside the consumed update nonce. */
   recordResult(nonce: string, result: unknown): void {
     this.guard.recordResult("telegram", nonce, result);
   }
 
-  /**
-   * Takes the right to run this update's handler, once. See `IngressGuard.claimTurn`.
-   *
-   * Named on this class rather than reached through `guard` by callers, so the channel string
-   * is supplied here alongside `nonceFor` and cannot be passed inconsistently.
-   */
-  claimTurn(nonce: string, identity: TurnIdentity): Decision<TurnClaim> {
-    return this.guard.claimTurn("telegram", nonce, identity);
-  }
-
-  /** Atomically claims the current update and every selected parked owner message. */
-  claimOwnerBatch(
-    currentNonce: string,
-    identity: TurnIdentity,
-    consumedNonces: readonly string[],
-    unconsumedNonces: readonly string[],
-  ): Decision<TurnClaim> {
-    return this.guard.claimOwnerBatch(
-      "telegram",
-      currentNonce,
-      identity,
-      consumedNonces,
-      unconsumedNonces,
-    );
-  }
-
-  /**
-   * What this update's turn is, as ACP fixes it before the reply command runs.
-   *
-   * The id is a fresh UUID rather than anything derived from the update. Deriving it would make
-   * two claims of the same message share an id, and the question a receipt answers is *which
-   * attempt* reached the session — so a second attempt after an unknown outcome must not be able
-   * to match the first one's receipt.
-   *
-   * The digests are derived, because they answer the other half: not "which attempt" but "what
-   * was attempted". A receipt that matches the id but names a different session, prompt or
-   * binding generation is not this turn's.
-   */
-  turnIdentityFor(
-    update: TelegramUpdate,
-    text: string,
-    bindingGeneration: number | null,
-    projectId: string | null,
-  ): TurnIdentity {
-    const message = update.message;
-    const replyRootMessageId = message?.reply_to_message?.message_id
-      ?? message?.reply_to_message_id
-      ?? null;
-    return {
-      turnRequestId: randomUUID(),
-      sessionDigest: digestOf({
-        projectId,
-        chatId: String(message?.chat?.id ?? ""),
-        message_thread_id: message?.message_thread_id ?? null,
-        replyRootMessageId,
-      }),
-      // Visibility compatibility only. Batch selection remains keyed exclusively by the
-      // canonical sessionDigest above, so an old chat-only scope is never guessed into a project,
-      // thread, or reply root.
-      legacySessionDigest: digestOf({
-        channel: "telegram",
-        conversation: String(message?.chat?.id ?? ""),
-      }),
-      promptDigest: digestOf(text),
-      bindingDigest: digestOf({ bindingGeneration }),
-    };
-  }
-
-  /** Conditional durable transition for Telegram's PENDING → APPLIED reply protocol. */
-  recordResultIf(
-    nonce: string,
-    result: unknown,
-    expected: "AVAILABLE" | "PENDING",
-  ): Decision<void> {
-    return this.guard.recordResultIf("telegram", nonce, result, expected);
-  }
-
-  /**
-   * Records that this message's turn produced a reply the transport accepted.
-   *
-   * Separate from `recordResultIf` because they are separate lifecycles — that is the whole of
-   * #646. This one touches the turn and nothing else.
-   */
-  resolveTurn(nonce: string): Decision<void> {
-    return this.guard.resolveTurn("telegram", nonce);
-  }
-
-  /**
-   * The reply's terminal transition and, only for a turn the CEO answered, its resolution.
-   *
-   * `turnOutcome` is passed through rather than decided here: this class knows the channel, and
-   * the router knows what the reply is. See the guard method for why it has no default (#639).
-   */
-  completeReplyAndResolveTurn(
-    nonce: string,
-    result: unknown,
-    turnOutcome: "ANSWERED" | "UNANSWERED",
-  ): Decision<void> {
-    return this.guard.completeReplyAndResolveTurn("telegram", nonce, result, turnOutcome);
-  }
-
-  /** Atomically records a terminal failed reply and settles the handler's turn, if it answered one. */
-  settleReplyAndTurn(
-    nonce: string,
-    result: unknown,
-    settlement: "UNANSWERABLE" | "UNRESOLVED",
-    turnOutcome: "ANSWERED" | "UNANSWERED",
-    expected: "PENDING" | "UNKNOWN_RETRYABLE" = "PENDING",
-  ): Decision<void> {
-    return this.guard.settleReplyAndTurn("telegram", nonce, result, settlement, turnOutcome, expected);
-  }
-
-  /**
-   * Every unresolved turn on this conversation. See `IngressGuard.unresolvedTurns`.
-   *
-   * Named here for the same reason `claimTurn` is: the channel string is fixed to "telegram"
-   * alongside the other channel-scoped calls, and cannot be supplied inconsistently by a caller.
-   */
-  unresolvedTurns(sessionDigest: string): readonly UnresolvedTurn[] {
-    return this.guard.unresolvedTurns("telegram", sessionDigest);
-  }
-
-  /**
-   * Notes that a message was parked rather than run, so the next claim on this chat can take it.
-   *
-   * Keyed by the turn identity's `sessionDigest`, which the caller has already computed for the
-   * unresolved-turn lookup on the same route -- the conversation identity this repository already
-   * has, rather than a second one. See `IngressGuard.parkForBatch`.
-   */
-  parkForBatch(update: TelegramUpdate, sessionDigest: string): void {
-    this.guard.parkForBatch(this.nonceFor(update), sessionDigest);
-  }
-
-  /** Every message parked and not yet claimed, optionally narrowed to one conversation. */
-  pendingOwnerMessages(sessionDigest?: string): readonly ParkedOwnerMessage[] {
-    return this.guard.pendingOwnerMessages(sessionDigest);
-  }
-
-  /** The no-reply counterpart: a claimed turn whose handler decided not to reply (#672). */
-  completeNoReplyAndResolveTurn(nonce: string): Decision<void> {
-    return this.guard.completeNoReplyAndResolveTurn("telegram", nonce);
-  }
 }

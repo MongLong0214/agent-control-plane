@@ -138,23 +138,3 @@ export const isWithin = (parent: string, child: string): boolean => {
   return child === p || child.startsWith(p + sep);
 };
 
-/** In-memory probe for tests: the given roots are work trees, everything else is outside. */
-export const fakeWorkspaceProbe = (
-  worktrees: readonly string[],
-  options: { errorFor?: readonly string[]; branches?: Readonly<Record<string, string>> } = {},
-): WorkspaceProbe => {
-  const roots = [...worktrees].map((w) => resolve(w)).sort((a, b) => b.length - a.length);
-  const errors = (options.errorFor ?? []).map((p) => resolve(p));
-  return {
-    probeWorktree(path: string): WorktreeProbe {
-      const abs = resolve(path);
-      if (errors.some((e) => isWithin(e, abs))) {
-        return { status: "ERROR", reason: "probe configured to fail for this path" };
-      }
-      const toplevel = roots.find((root) => isWithin(root, abs));
-      return toplevel ? { status: "INSIDE", toplevel } : { status: "OUTSIDE" };
-    },
-    canonical: (path: string) => resolve(path),
-    currentBranch: (toplevel: string) => options.branches?.[resolve(toplevel)] ?? null,
-  };
-};

@@ -430,18 +430,6 @@ export class ProvisionedSessionRuntime {
     this.#lanes.delete(sessionId);
   }
 
-  /**
-   * #246 C4-R2 — gives up custody of exactly one credential: the session's, at this incarnation and
-   * credential epoch. The held credential and its attestation are dropped only when they are for
-   * that very epoch; a newer one adopted since, its attestation and the session's lane are kept.
-   */
-  relinquish(sessionId: string, incarnation: string, credentialEpoch: number): void {
-    if (this.#held.get(sessionId)?.credentialEpoch === credentialEpoch) this.#held.delete(sessionId);
-    if (this.ports.sessions.get(sessionId)?.incarnation === incarnation && !this.#held.has(sessionId)) {
-      this.#newConversations.delete(sessionId);
-    }
-  }
-
   /** Authenticate the current credential and check runtime liveness without a model turn. */
   async attest(
     sessionId: string,
@@ -665,13 +653,11 @@ export class ProvisionedSessionRuntime {
   }
 
   /**
-   * #512 (CEO 07b5b0df) — whether a trigger concerns a STANDARD_WORK run: a standard work
-   * continuation, or an in-band envelope (a RUN_DISPATCH, REVISION_REQUEST or ESCALATION_REPLY) whose
-   * run is one. Only such a turn's prompt carries the STANDARD_WORK directive, so the prompt of a
+   * #512 (CEO 07b5b0df) — whether a trigger concerns a STANDARD_WORK run: an in-band envelope (a
+   * RUN_DISPATCH, REVISION_REQUEST or ESCALATION_REPLY) whose run is one. Only such a turn's prompt carries the STANDARD_WORK directive, so the prompt of a
    * turn for a bootstrap or CONTRACT_CHANGE run is exactly what it was before that directive existed.
    */
   #concernsStandardWork(trigger: SessionWakeTrigger): boolean {
-    if (trigger.kind.startsWith(STANDARD_CONTINUATION_KIND_PREFIX)) return true;
     const runId = this.ports.outbox.get(trigger.id)?.runId ?? null;
     return runId !== null && this.ports.runs.get(runId)?.kind === RunKind.STANDARD_WORK;
   }
@@ -1194,63 +1180,6 @@ const STANDARD_PLAN_WRITE_TARGET =
 const STANDARD_PLAN_WORK_UNITS =
   "For a Repo Factory project (plan_submit refuses WORK_UNITS_MISSING without it) the PLAN also declares plan.workUnits, each {key, tasks: [this PLAN's task keys or the run's task ids], issue: {number} | {new: {title, body}}, milestone: {number} | {new: {title}}}: adopt the existing issue and milestone by number first, and declare new only for work no issue covers; the tasks of one deliverable (its implementation, review and correction) share one unit, and every live task is in exactly one (a task the PLAN supersedes is in none); a plan_submit that only declares or re-links workUnits omits tasks";
 
-/**
- * The audit kind that records one standard work continuation wake: an ACTIVE STANDARD_WORK run whose
- * PLAN was accepted and whose RUN_DISPATCH its driven owner acknowledged, left with a READY task no
- * execution was started for, with no worker or with the one it was given. Keyed by its run,
- * `evidence.taskId` and `evidence.taskState`, the continuation state (`STANDARD_CONTINUATION_STATE`),
- * and, for a task with a worker, `evidence.workerBindingGeneration` (#1516: a replacement is a state of
- * its own); `evidence.bindingGeneration` is recorded but is not part of the key, so a renewed owner
- * generation does not earn the same state another wake. Append only, as above.
- */
-export const STANDARD_WORK_CONTINUATION_WAKE = "STANDARD_WORK_CONTINUATION_WAKE";
-
-/**
- * The audit kind that records the explicit blocker a continuation leaves when the one turn it woke
- * made no progress: the same run, task and continuation state, and no turn of the owner running or
- * queued. Written once per that tuple, whatever the owner's generation; nothing wakes the owner for
- * it again.
- */
-export const STANDARD_WORK_CONTINUATION_STALLED = "STANDARD_WORK_CONTINUATION_STALLED";
-
-/**
- * #512 (CEO e64aa10b) — the state component of a continuation's once-key. The task's own state is
- * READY in both, so it does not tell a task nothing was started for from one whose worker was
- * provisioned and never ran; each is a state of its own, woken at most once.
- */
-export const STANDARD_CONTINUATION_STATE = Object.freeze({
-  /** READY, no WORKER ever bound, no execution: the unprogressed state `taskState: "READY"` named before. */
-  UNSTAFFED: "READY",
-  /** READY, its WORKER bound and ACTIVE on a model that is not retired, no execution: provisioned, never run. */
-  STAFFED: "READY_WORKER_PROVISIONED",
-  /**
-   * #1486 — READY, no execution, and its newest WORKER, ACTIVE or revoked, runs a retired model: owed the
-   * replacement its owner provisions. A state of its own, so a wake spent on the task while it was STAFFED does
-   * not stand for this one.
-   */
-  RETIRED: "READY_WORKER_RETIRED",
-});
-
-const STANDARD_CONTINUATION_KIND_PREFIX = "standard work continuation: run ";
-
-/** The wake kind that tells a run's owner why it was woken: its accepted PLAN left this task READY and unstarted. */
-export const standardWorkContinuationTriggerKind = (runId: string, taskId: string, taskState: string = STANDARD_CONTINUATION_STATE.UNSTAFFED): string =>
-  `${STANDARD_CONTINUATION_KIND_PREFIX}${runId} has READY task ${taskId} ${
-    taskState === STANDARD_CONTINUATION_STATE.STAFFED
-      ? "with a provisioned worker and no execution"
-      : taskState === STANDARD_CONTINUATION_STATE.RETIRED ? "with a worker on a retired model and no execution" : "with no worker"
-  }`;
-
-/**
- * The trigger id of one continuation wake: the runtime refuses a second wake for it as a duplicate.
- * Like the once-marker, it names no owner binding generation; #1516 — it names the task's worker
- * generation when it has one, so a replacement's wake is not its predecessor's duplicate.
- */
-export const standardWorkContinuationTriggerId = (
-  runId: string, taskId: string, taskState: string, workerBindingGeneration: number | null = null,
-): string =>
-  `standard-work-continuation:${runId}:${taskId}:${taskState}${workerBindingGeneration === null ? "" : `:worker-${workerBindingGeneration}`}`;
-
 /** F1 — the driven CTO's reading of a review-unavailable notice; see `#isUnjudgedReviewNotice`. */
 export const UNJUDGED_NOTICE_LINE =
   "A REVISION_REQUEST whose payload stage is review-unavailable is a notice, never a revision: its review did not judge the product. " +
@@ -1281,11 +1210,6 @@ export const workPrompt = (
     ...(binding.role === Role.PRIMARY_CTO && standardWork
       ? [
           `For a STANDARD_WORK run (contract_get's run.kind), a missing bootstrapPlanGuide is no reason to stop: once its PLAN is accepted and the run is ACTIVE, unless its result was already submitted: ${STANDARD_WORK_STEPS}. ${STANDARD_PLAN_WRITE_TARGET}. ${STANDARD_PLAN_WORK_UNITS}.`,
-        ]
-      : []),
-    ...(triggers.some((trigger) => trigger.kind.startsWith(STANDARD_CONTINUATION_KIND_PREFIX))
-      ? [
-          `A wake for "${STANDARD_CONTINUATION_KIND_PREFIX}<runId> has READY task <taskId> with no worker", "... with a provisioned worker and no execution" or "... with a worker on a retired model and no execution" means that run's PLAN was accepted and its RUN_DISPATCH acknowledged, and that task is still READY with no execution started for it: for that run, starting with that task, ${STANDARD_WORK_STEPS}. No message is left to acknowledge for it.`,
         ]
       : []),
     `A REVISION_REQUEST for a run whose contract_get returned a bootstrapPlanGuide carries why its PLAN was sent back (the CEO's rationale, or the blind review's findings): for that run, ${PLAN_STEPS}, writing the new PLAN so that it addresses that reason. If the run is ACTIVE, submit the new PLAN's result first, as above; a run the CEO sent back is ACTIVE again with its next RUN_DISPATCH.`,

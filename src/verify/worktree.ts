@@ -344,22 +344,6 @@ export class WorktreeManager {
     }
     requireAllowed(await pruneWorktrees(repositoryPath, authorization.prune));
   }
-
-  async withWorktree<T>(
-    repositoryPath: string,
-    head: string,
-    worktreeId: string,
-    authorization: WorktreeAuthorization,
-    fn: (worktree: Worktree) => Promise<T>,
-  ): Promise<T> {
-    const worktree = await this.create(repositoryPath, head, worktreeId, authorization);
-    try {
-      return await fn(worktree);
-    } finally {
-      await this.destroy(repositoryPath, worktree.path, authorization);
-    }
-  }
-
   /** The exact path a caller must bind into its GIT_WORKTREE request. */
   pathFor(worktreeId: string): string {
     return this.managedPath(worktreeId);

@@ -107,9 +107,8 @@ export class CeoConversationPort {
    * interleave in a transcript the CEO then carries forward as context. That cannot be unwound
    * and the CEO cannot tell it happened.
    *
-   * `TelegramLongPollService.pollOnce` now detaches CEO turns, so call ordering no longer
-   * serializes this boundary. This flag is the enforcement: a later turn is refused before it
-   * reaches the canonical session.
+   * Call ordering does not serialize this boundary. This flag is the enforcement: a later turn is
+   * refused before it reaches the canonical session.
    */
   #inFlight = false;
   /**

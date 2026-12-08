@@ -675,11 +675,6 @@ export const readBlob = async (cwd: string, id: string): Promise<Buffer | null> 
   const format = id.length === 64 ? "sha256" : "sha1";
   return createHash(format).update(`blob ${bytes.length}\0`).update(bytes).digest("hex") === id ? bytes : null;
 };
-
-export const diffText = async (cwd: string, base: string, head: string): Promise<string> =>
-  (await git(cwd, ["diff", "--no-color", ...PATCH_WITHOUT_PROGRAMS, "--full-index", `${base}..${head}`]))
-    .stdout;
-
 /**
  * The paths a candidate changes. `--name-only` renders no patch, so the options that keep a patch
  * read from running programs have nothing to act on here -- measured, a nested repository's

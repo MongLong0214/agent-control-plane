@@ -135,10 +135,6 @@ const cases: Case[] = [
     return { first: { runId: f.run.runId, priority: "LOW" }, changed: { runId: f.run.runId, priority: "CRITICAL" }, spy: vi.spyOn(f.h.cp.runs, "setPriority"),
       check: () => expect(f.h.cp.runs.require(f.run.runId).priority).toBe("LOW") };
   } },
-  { name: "cto_start", server: "hermes", setup(f) {
-    const spy = vi.spyOn(f.h.cp.cto, "ensurePrimaryCto").mockResolvedValue(allow(ReasonCode.OK, f.h.cp.bindings.active(f.run.roleKey)!));
-    return { first: { projectId: f.run.projectId }, changed: { projectId: "project-b" }, spy };
-  } },
   { name: "cto_replace", server: "hermes", setup(f) {
     return { first: { projectId: f.run.projectId, reason: "first" }, changed: { projectId: "project-b", reason: "second" }, spy: vi.spyOn(f.h.cp.cto, "requestReplacement") };
   } },
