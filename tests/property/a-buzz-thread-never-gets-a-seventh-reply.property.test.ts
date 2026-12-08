@@ -8,6 +8,7 @@
  * - 1a0a2756 a thread is counted from the relay, and each reply once (an echo before its OK was counted twice)
  * - 9b013f97 a reply to a reply names the thread's root, so the relay accepts it in a nested thread (#1465; ba0ddbf9)
  * - 667ce35e an event with only a root marker is the root of its own thread
+ * - the same reply sent twice in one second is one event: both calls share its one publish, and it is counted once
  */
 import { finalizeEvent, generateSecretKey, getPublicKey } from "nostr-tools/pure";
 import { describe, expect, it } from "vitest";
@@ -115,16 +116,30 @@ describe("a Buzz thread never gets a seventh reply from the CTO channel", () => 
           relay.publish(sign(rng.pick([ceo, owner]), [...tags, ["p", ctoPub]], `live ${step}`, now()));
           await settle();
         } else if (op < 4) {
-          // Two replies race into the same thread.
+          // Two replies race into the same thread. Now and then it is the same reply twice: signed in the same second, the
+          // two are one event, posted once, and both calls get that one event's answer.
           const before = repliesOnRelay(relay, root.id);
-          const [a, b] = [rng.pick(targets()), rng.pick(targets())];
-          // Distinct texts: two identical replies signed in the same second are one event, and the channel keeps one
-          // pending publish per event id, so the second call would take over the first one's wait.
-          const outcomes = await Promise.all([a, b].map((target, i) =>
-            channel.reply({ room: ROOM, eventId: target.id, kind: "report", text: `race ${step}.${i}` })));
+          const same = rng.bool(0.4);
+          const a = rng.pick(targets());
+          const b = same ? a : rng.pick(targets());
+          const answered: (ReplyOutcome | null)[] = [null, null];
+          const racing = [a, b].map((target, i) =>
+            channel.reply({ room: ROOM, eventId: target.id, kind: "report", text: same ? `race ${step}` : `race ${step}.${i}` })
+              .then((outcome) => (answered[i] = outcome)));
           await settle();
-          const posted = outcomes.filter((outcome) => outcome.ok).length;
-          expect(posted, `two racing replies at ${before}`).toBe(Math.min(2, Math.max(0, MAX_THREAD_REPLIES - before)));
+          // The fake clock has not moved, so a call still unanswered here is one left to wait out the publish timeout.
+          expect(answered.map((outcome) => outcome !== null), `both racing replies are answered (same: ${same})`).toEqual([true, true]);
+          const outcomes = await Promise.all(racing);
+          if (same) {
+            expect(outcomes.map((outcome) => outcome.ok), `the same reply twice at ${before}`).toEqual(
+              [before < MAX_THREAD_REPLIES, before < MAX_THREAD_REPLIES]);
+            if (outcomes[0]!.ok && outcomes[1]!.ok) expect(outcomes[1]!.eventId).toBe(outcomes[0]!.eventId);
+            expect(repliesOnRelay(relay, root.id), "the same reply twice is one reply on the relay").toBe(
+              before + (before < MAX_THREAD_REPLIES ? 1 : 0));
+          } else {
+            const posted = outcomes.filter((outcome) => outcome.ok).length;
+            expect(posted, `two racing replies at ${before}`).toBe(Math.min(2, Math.max(0, MAX_THREAD_REPLIES - before)));
+          }
           checkPosted(outcomes[0]!, a, false);
           checkPosted(outcomes[1]!, b, false);
         } else {

@@ -350,7 +350,7 @@ export class ClaimRegistry {
       if (!earlier.allowed) return earlier as Decision<ClaimRecord[]>;
 
       for (const target of wanted) {
-        const conflict = this.findConflict(request, target);
+        const conflict = this.findConflict(request, target, earlier.value?.acquisition ?? null);
         if (conflict) return conflict as Decision<ClaimRecord[]>;
       }
 
@@ -504,9 +504,16 @@ export class ClaimRegistry {
     return allow(ReasonCode.OK, expected);
   }
 
+  /**
+   * A target another run stands on, or one this run already holds outside `handedOver` (the acquisition the hand-over
+   * releases first). Acquire returns only the rows it created, and callers release exactly those, so a target the run
+   * holds is refused as held by it rather than handed back as if newly claimed; left unchecked, the unique index refused
+   * it as claimed by another holder.
+   */
   private findConflict(
     request: ClaimRequest,
     target: Pick<ClaimRecord, "branch" | "worktreeId" | "declaredPath">,
+    handedOver: string | null,
   ): Decision<never> | null {
     const [column, value, code, label] = target.worktreeId
       ? (["worktree_id", target.worktreeId, ReasonCode.CLAIM_WORKTREE_CONFLICT, "worktree"] as const)
@@ -520,14 +527,29 @@ export class ClaimRegistry {
       // v61: a standing claim written under an earlier name of the repository still holds the same target.
       [identityChainJson(this.db, request.repositoryIdentity), value, request.runId],
     );
-    if (!held) return null;
+    if (held) {
+      return deny(code, `${label} is already claimed by another run`, {
+        repositoryIdentity: request.repositoryIdentity,
+        [label]: value,
+        heldByRun: held.run_id,
+        heldBySession: held.owner_session_id,
+        claimId: held.claim_id,
+      });
+    }
 
-    return deny(code, `${label} is already claimed by another run`, {
+    // Keyed as the unique index is, so this answers exactly the inserts it would refuse.
+    const own = this.db.get<{ claim_id: string; owner_session_id: string }>(
+      `SELECT claim_id, owner_session_id FROM resource_claims
+        WHERE status = 'HELD' AND repository_identity = ? AND ${column} = ? AND run_id = ?`,
+      [request.repositoryIdentity, value, request.runId],
+    );
+    if (!own || (handedOver !== null && own.claim_id.startsWith(`${handedOver}.`))) return null;
+    return deny(code, `${label} is already held by this run's claim ${own.claim_id}: keep that claim, or release it before claiming again`, {
       repositoryIdentity: request.repositoryIdentity,
       [label]: value,
-      heldByRun: held.run_id,
-      heldBySession: held.owner_session_id,
-      claimId: held.claim_id,
+      heldByRun: request.runId,
+      heldBySession: own.owner_session_id,
+      claimId: own.claim_id,
     });
   }
 
