@@ -60,10 +60,9 @@ const USAGE = `agentctl — Agent Control Plane operator CLI
                                            (operator only). agentctl cto help for the arguments
   agentctl adopt hermes                   ask the daemon to bind the live Hermes incumbent;
                                            binding alone does not mean the conversation is ready
-  agentctl bootstrap hermes --target-bind-executable <path> --hermes-profile <profile> --hermes-home <path> --requested-session-id <id> --expected-lineage-root-digest <sha256> --executor-runtime-identity <identity> -- <command>
   agentctl claim canonical-cto --claimed-session-id <uuid> --project-id <id> [--expected-binding-generation <n>|auto]
                                            adopt the existing canonical CTO conversation in place;
-                                           never launches a runtime the way bootstrap hermes does;
+                                           never launches a runtime;
                                            reaches its own token-less socket, never ACP_OPERATOR_TOKEN
   agentctl attach resident-cto --claimed-session-id <uuid> --project-id <id>
   agentctl attach canonical-cto --claimed-session-id <uuid> --project-id <id> [--expected-binding-generation <n>|auto]
@@ -396,57 +395,6 @@ export const dispatch = async (
     if (args[0] !== "hermes") return fail(`unknown adopt subcommand: ${args[0] ?? ""}`);
     if (args.length !== 1) return fail("adopt hermes accepts no additional arguments");
     return call("hermes.adoptIncumbent", {});
-  }
-
-  if (command === "bootstrap") {
-    if (args[0] !== "hermes") return fail(`unknown bootstrap subcommand: ${args[0] ?? ""}`);
-    const separator = args.indexOf("--", 1);
-    if (separator === -1) {
-      return fail("bootstrap hermes requires explicit target selectors followed by -- and a command");
-    }
-    const selectorArgs = args.slice(1, separator);
-    if (selectorArgs.length % 2 !== 0) return fail("bootstrap hermes selectors must be option/value pairs");
-    const selectorFields = {
-      "--target-bind-executable": "hermesExecutable",
-      "--hermes-profile": "hermesProfile",
-      "--hermes-home": "hermesHome",
-      "--requested-session-id": "requestedSessionId",
-      "--expected-lineage-root-digest": "expectedLineageRootDigest",
-      "--executor-runtime-identity": "executorRuntimeIdentity",
-    } as const;
-    const selectors: Record<string, string> = {};
-    for (let index = 0; index < selectorArgs.length; index += 2) {
-      const option = selectorArgs[index]!;
-      const value = selectorArgs[index + 1]!;
-      const field = selectorFields[option as keyof typeof selectorFields];
-      if (!field) return fail(`unknown bootstrap hermes selector: ${option}`);
-      if (selectors[field]) return fail(`duplicate bootstrap hermes selector: ${option}`);
-      if (!value || !value.trim() || value.includes("\0")) {
-        return fail(`bootstrap hermes selector requires a non-empty value: ${option}`);
-      }
-      selectors[field] = value;
-    }
-    if (Object.values(selectorFields).some((field) => !selectors[field])) {
-      return fail("bootstrap hermes requires every authenticated target selector");
-    }
-    const hermesCommand = args.slice(separator + 1);
-    if (hermesCommand.length === 0) {
-      return fail("bootstrap hermes requires -- followed by a command and its arguments");
-    }
-    const payload = {
-      command: hermesCommand,
-      hermesExecutable: selectors["hermesExecutable"]!,
-      hermesProfile: selectors["hermesProfile"]!,
-      hermesHome: selectors["hermesHome"]!,
-      requestedSessionId: selectors["requestedSessionId"]!,
-      expectedLineageRootDigest: selectors["expectedLineageRootDigest"]!,
-      executorRuntimeIdentity: selectors["executorRuntimeIdentity"]!,
-    };
-    return call(
-      "bootstrap.hermes",
-      payload,
-      `hermes-bootstrap:${digestOf(payload)}`,
-    );
   }
 
   if (command === "run") {

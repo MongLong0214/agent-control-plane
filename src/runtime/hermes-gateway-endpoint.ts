@@ -1,7 +1,6 @@
 /**
  * Where ACP reaches the Hermes Gateway's loopback API: the identity readback, the canonical CEO
- * turn and the daemon notice all go to this one endpoint, and the
- * Hermes runtime `agentctl bootstrap hermes` launches is told the same one. One reader, so no
+ * turn and the daemon notice all go to this one endpoint. One reader, so no
  * caller can name a different Gateway than another.
  *
  * `ACP_HERMES_GATEWAY_ENDPOINT` is `127.0.0.1:<port>`. Unset is the Gateway's own default,

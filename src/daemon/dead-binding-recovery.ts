@@ -89,8 +89,8 @@ export interface DeadBindingRecoveryReceipt {
  * The CEO is the second entry of `DEAD_BINDING_RECOVERY_ROLES`, on the identical proof: a Hermes
  * CEO that died with the daemon left its binding ACTIVE, and since no CEO bootstrap or adoption
  * replaces an active binding, nothing could clear it. Released here, the same actor re-attaches at
- * the next generation through its own `restoreCeo` doors (`agentctl adopt hermes` or
- * `agentctl bootstrap hermes`); this releases only, and mints no actor and no binding for it.
+ * the next generation through its own `restoreCeo` door (`agentctl adopt hermes`
+ * or auto-adoption); this releases only, and mints no actor and no binding for it.
  *
  * The daemon's dead-session sweep (`Daemon.settleDeadSessions`, at start and on every watchdog
  * tick) calls this for each ACTIVE canonical binding whose bound session is settled, so no person

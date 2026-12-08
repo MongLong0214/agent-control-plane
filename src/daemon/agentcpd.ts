@@ -18,11 +18,6 @@ import { ControlPlane, defaultConfig, type ControlPlaneConfig } from "../app/con
 import { COLLECTOR_TIMEOUT_MS } from "../capacity/usage-collectors.ts";
 import { REPOSITORY_SWEEP_BUDGET_MS } from "../doctor/doctor.ts";
 import {
-  DEFAULT_RUNTIME_TIMEOUT_MS as HERMES_RUNTIME_TIMEOUT_MS,
-  createHermesBootstrapAuthority,
-  type HermesBootstrapAuthority,
-} from "../bootstrap/hermes-bootstrap.ts";
-import {
   createHermesIncumbentAdoption,
   type AutomaticAdoptionIncumbent,
   type GatewayIncumbentProof,
@@ -188,17 +183,12 @@ const PROVIDER_BUDGET_SLOTS = 3;
  * so one slow checkout after slow collectors expired this budget and discarded the partial report
  * the doctor had just been taught to preserve. `REPOSITORY_SWEEP_BUDGET_MS` is that sweep's own
  * deadline, and it is a term here so the derivation covers what the pass actually spends.
- *
- * `bootstrap.hermes` gets more than the runtime budget it waits on, for the same reason the
- * client budget exceeds the server's: two equal deadlines racing is how one healthy daemon
- * reported two different reason codes for one failure.
  */
 export const OPERATOR_METHOD_BUDGET_MS: Readonly<Record<string, number>> = {
   "doctor.run":
     PROVIDER_BUDGET_SLOTS * COLLECTOR_TIMEOUT_MS
     + REPOSITORY_SWEEP_BUDGET_MS
     + DEFAULT_OPERATOR_REQUEST_TIMEOUT_MS,
-  "bootstrap.hermes": HERMES_RUNTIME_TIMEOUT_MS + DEFAULT_OPERATOR_REQUEST_TIMEOUT_MS,
 };
 
 /**
@@ -662,8 +652,6 @@ export interface LocalOperatorSocketOptions {
   requestTimeoutMs?: number;
   /** Used only to reject accidental reuse of the non-identifying MCP deployment token. */
   mcpToken?: string;
-  /** The sole additional operator method: a fresh-install Hermes authority bootstrap. */
-  bootstrapHermes?: (params: Record<string, unknown>) => Promise<Decision<unknown>>;
   /** Binding-only adoption of a separately pinned, live incumbent; never starts a chat. */
   adoptHermesIncumbent?: () => Promise<Decision<unknown>>;
   /** Server-configured actor predicate; checked before reading request parameters. */
@@ -1390,21 +1378,12 @@ export const startDaemonOperatorSocket = (
   // derives a restoration target or launches either caller-selected executable.
   // Never take channel/actor/owner claims from the request body or peerId text.
   const operatorActor = credential.actor.trim();
-  const bootstrap = options.bootstrapHermes;
   const adopt = options.adoptHermesIncumbent;
   const canonicalCto = options.canonicalCto;
   return startOperatorSocket(daemon, stateDir, credential, {
     ...options,
     // The bearer authenticates the CLI; only the server-configured owner may read the canonical CTO status.
     ...(canonicalCto ? { canonicalCto: ownerOnlyCanonicalCtoOperator(cp, operatorActor, canonicalCto) } : {}),
-    ...(bootstrap ? { bootstrapHermes: (params: Record<string, unknown>) => {
-      if (cp.bindings.history(Role.CEO).length > 0 &&
-          !cp.ownerAuthority.isAllowedActor("cli", operatorActor)) {
-        return Promise.resolve(deny(ReasonCode.INGRESS_ACTOR_NOT_ALLOWLISTED,
-          "restoring CEO authority requires an allowlisted CLI owner", {}));
-      }
-      return bootstrap(params);
-    } } : {}),
     ...(adopt ? { adoptHermesIncumbent: () => {
       if (!cp.ownerAuthority.isAllowedActor("cli", operatorActor)) {
         return Promise.resolve(deny(ReasonCode.INGRESS_ACTOR_NOT_ALLOWLISTED,
@@ -2026,22 +2005,6 @@ const serveOperatorRequest = (
       // Leaving the handshake timer armed made every method slower than five seconds report that
       // the operator had not authenticated, which they had.
       beginRequest(method ?? "<none>");
-      if (method === "bootstrap.hermes") {
-        if (!options.bootstrapHermes) {
-          return finish(deny(ReasonCode.OPERATOR_METHOD_NOT_ALLOWED, "Hermes bootstrap is not enabled on this socket", {}));
-        }
-        if (!daemon.lock.held()) {
-          return finish(deny(ReasonCode.DAEMON_LOCK_LOST, "daemon lock is not held for Hermes bootstrap", {}));
-        }
-        const params = operatorRequestParams(value);
-        if (!params) return finish(deny(ReasonCode.INVALID_ARGUMENT, "Hermes bootstrap parameters are invalid", {}));
-        void options.bootstrapHermes(params).then(finish).catch((error: unknown) => {
-          finish(deny(ReasonCode.INTERNAL_ERROR, "Hermes bootstrap request failed", {
-            error: error instanceof Error ? error.message : String(error),
-          }));
-        });
-        return;
-      }
       if (method === "hermes.adoptIncumbent") {
         if (!options.adoptHermesIncumbent) {
           return finish(deny(ReasonCode.OPERATOR_METHOD_NOT_ALLOWED, "Hermes incumbent adoption is not configured", {}));
@@ -3639,7 +3602,6 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
   let canonicalSelfClaim: CanonicalSelfClaimListener | null = null;
   let adoptedCeoTools: CanonicalSelfClaimListener | null = null;
   let hermesAutoAdoptionTimer: NodeJS.Timeout | null = null;
-  let hermesBootstrap: HermesBootstrapAuthority | null = null;
   // The in-flight `daemon.start()`, seen from every exit after the database is open. A stop (a signal after
   // the handlers exist, one recorded before they did, a start that failed, or one that threw) must not take
   // the process out from under a start that is still writing, and must not leave the live handle open. Every
@@ -3665,7 +3627,6 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
           await operator?.close();
           await canonicalSelfClaim?.close();
           await adoptedCeoTools?.close();
-          await hermesBootstrap?.close();
           await listeners?.close();
           await sessionLaunch.close();
         },
@@ -3765,13 +3726,6 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
   }
 
   try {
-    hermesBootstrap = createHermesBootstrapAuthority(cp, {
-      stateDir,
-      mcpSocketPath: join(stateDir, "hermes.mcp.sock"),
-      mcpToken,
-      gatewayPort: hermesGatewayPort,
-      authorityHeld: () => daemon.lock.held(),
-    });
     const adoptHermesIncumbent = createConfiguredHermesIncumbentAdoption(
       cp, hermesAdoptionConfiguration, { authorityHeld: () => daemon.lock.held() },
     );
@@ -3799,7 +3753,6 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
       },
       {
         mcpToken,
-        bootstrapHermes: (params) => hermesBootstrap!.bootstrap(params),
         ...(adoptHermesIncumbent ? { adoptHermesIncumbent } : {}),
         canonicalCto: canonicalCtoOperator(cp, canonicalSessions, () => ({ subscriber: buzzMentionSubscriber, ingress: buzzMessageIngress })),
       },

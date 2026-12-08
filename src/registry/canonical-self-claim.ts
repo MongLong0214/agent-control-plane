@@ -22,10 +22,7 @@ import { CanonicalSessionRegistry } from "./canonical-session-registry.ts";
 /**
  * Canonical runtime self-claim / adoption (#760).
  *
- * There is no public activation surface that can safely adopt an *already-running*
- * conversation into a first-class role: `agentctl bootstrap hermes` launches a new runtime, which
- * is exactly what must not happen for the canonical PRIMARY_CTO conversational actor, because the
- * canonical conversation already exists and must be adopted in place. This module is the claim
+ * The canonical PRIMARY_CTO conversation already exists and must be adopted in place. This module is the claim
  * primitive that composition does: it derives who is asking independently of what it is told,
  * verifies a set of independently fatal facts about the claimant, and only then performs one
  * atomic mutation that either creates the session/actor/assignment/target-binding/attestation
@@ -36,8 +33,7 @@ import { CanonicalSessionRegistry } from "./canonical-session-registry.ts";
  *    against the independently derived value; a mismatch is a refusal, never a substitution.
  *  - It never creates a session other than the one exact canonical UUID this deployment names.
  *    There is no fallback that mints a fresh session or actor on any failure — absence is a
- *    refusal, not a reason to bootstrap something new (that is `bootstrap hermes`'s job, for a
- *    runtime that does not yet exist).
+ *    refusal, not a reason to bootstrap something new.
  *  - It never touches a Hermes/CEO actor. CEO direction is out of scope; nothing here mints one.
  *  - It never opens a write transaction before every identity check has already passed. Every
  *    refusal above `#mutate` therefore leaves every table but `audit_events` exactly as it found
