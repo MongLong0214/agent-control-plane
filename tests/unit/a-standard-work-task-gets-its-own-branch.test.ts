@@ -5,7 +5,7 @@ import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import type { BranchProfile } from "../../src/contracts/manifest.ts";
 import { allow, deny } from "../../src/core/errors.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
-import { ExecutionMode, Role, RunKind, SessionLifecycle } from "../../src/domain/types.ts";
+import { ExecutionMode, Role, RunKind } from "../../src/domain/types.ts";
 import { classifyBranch, validateBranchContract } from "../../src/github/branch-contract.ts";
 import { GuardedInvocationWriteBroker } from "../../src/runtime/provider.ts";
 import { type BootstrapRuntimeFixture, withBootstrapRuntime } from "../helpers/bootstrap-cto-fixture.ts";
@@ -178,15 +178,6 @@ const workerDoing = (f: BootstrapRuntimeFixture, script: FakeTurnScript): FakeWo
   fake.script = script;
   vi.spyOn(f.claude, "invoke").mockImplementation((request) => fake.invoke(request));
   return fake;
-};
-
-/** A WORKER bound the way staffing binds one, with no write target recorded: a task staffed before S-TB. */
-const bindWorker = (f: BootstrapRuntimeFixture, runId: string, taskId: string): void => {
-  const cp = f.harness.cp;
-  const session = cp.sessions.create({ provider: "claude", model: "opus" });
-  expect(cp.sessions.transition(session.sessionId, SessionLifecycle.READY, "test worker").allowed).toBe(true);
-  const bound = cp.bindings.bind({ role: Role.WORKER, sessionId: session.sessionId, runId, taskId, projectId: cp.runs.require(runId).projectId });
-  if (!bound.allowed) throw new Error(bound.message);
 };
 
 /** Provisions the task's worker and claims the write target the control plane recorded for it. */
@@ -563,51 +554,6 @@ describe("the hand-off between task branches (c98ea8a3, S-TB-02)", () => {
       } finally {
         worker.killAll();
       }
-    });
-  });
-
-});
-
-describe("an already-staffed task with no recorded target (c98ea8a3, S-TB-01)", () => {
-  it("the daemon records a legacy task's derivable target before its continuation, and the claim and run go by it; a staffed task whose target cannot be derived is refused at the runner, whatever it claims", async () => {
-    await withBootstrapRuntime(async (f) => {
-      gitSync(f.harness.repoPath, ["checkout", "-q", "-b", "main"]);
-      const s = await standardRun(f, "stb-staffed", {
-        profile: MAIN_ONLY,
-        base: "main",
-        tasks: [
-          { key: "readme", title: "update README.md", category: "docs" },
-          { key: "impl", title: "implement", category: "implementation" },
-        ],
-      });
-      const [legacy, underivable] = s.taskIds as [string, string];
-      // Staffed before targets were recorded: bound the way staffing binds, with no recording.
-      for (const taskId of s.taskIds) bindWorker(f, s.runId, taskId);
-      expect(events(f, RECORDED, s.runId)).toEqual([]);
-      const outcomes = await f.daemon.recordStandardWorkTargets();
-      expect(outcomes).toHaveLength(2);
-      expect(outcomes).toEqual(expect.arrayContaining([
-        { runId: s.runId, taskId: legacy, recorded: true, reasonCode: ReasonCode.OK },
-        { runId: s.runId, taskId: underivable, recorded: false, reasonCode: ReasonCode.INVALID_ARGUMENT },
-      ]));
-      // Recorded once; a refusal on the same inputs is not derived again.
-      expect(await f.daemon.recordStandardWorkTargets()).toEqual([]);
-      const main = refOf(s.repo, "refs/heads/main")!;
-      const target = (await contractTasks(f, s)).find((task) => task.taskId === legacy)!.spec["writeTarget"] as WriteTarget;
-      expect(target).toEqual({ repositoryIdentity: IDENTITY, branch: `hotfix/${idOf(legacy)}-update-readme-md`, paths: ["README.md"], declaredParent: "main", baseSha: main });
-      const claimId = await claimTarget(f, s, target);
-      const ran = await runTask(f, s, legacy, claimId);
-      expect(ran).toMatchObject({ ok: true });
-      await settle(f, ran);
-      expect(branchOf(s.repo)).toBe(target.branch);
-      gitSync(s.repo, ["checkout", "-q", "main"]);
-      // The underivable one claims something arbitrary and is refused before anything is read or written.
-      expect(await f.cto(s.sessionId, "resource_release", { runId: s.runId })).toMatchObject({ ok: true });
-      const arbitrary = await claimTarget(f, s, { repositoryIdentity: IDENTITY, branch: "task/arbitrary", paths: ["README.md"] });
-      const refsBefore = refsOf(s.repo);
-      expect(await runTask(f, s, underivable, arbitrary)).toMatchObject({ ok: false, reasonCode: ReasonCode.INVALID_ARGUMENT });
-      expect(refsOf(s.repo)).toBe(refsBefore);
-      expect(f.harness.cp.tasks.executions(s.runId).filter((execution) => execution.taskId === underivable)).toEqual([]);
     });
   });
 

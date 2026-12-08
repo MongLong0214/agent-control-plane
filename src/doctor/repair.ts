@@ -16,7 +16,6 @@ import { isTerminal, TERMINAL_RUN_STATES } from "../domain/run-state.ts";
 import { isClean, tryRevParse } from "../git/git.ts";
 import type { RepositoryRegistry } from "../registry/repository-registry.ts";
 import {
-  ORPHAN_RELEASE_APPROVAL_OPERATION,
   ORPHAN_RELEASE_AUTHORIZATION_KEY,
   ORPHAN_RELEASE_CONFIRMATION,
   ORPHAN_RELEASE_REPAIR_ID,
@@ -57,9 +56,6 @@ const READ_OPERATIONS: ReadonlySet<unknown> = new Set(Object.values(ReadOperatio
 
 /** The exact admitted ingress operation used for owner-authorised repair. */
 export const REPAIR_OWNER_APPROVAL_OPERATION = "repair_execute";
-
-/** #1096 — the orphan release's receipt names this operation; this fails to compile if the two differ. */
-const _orphanReleaseApprovalOperation: typeof REPAIR_OWNER_APPROVAL_OPERATION = ORPHAN_RELEASE_APPROVAL_OPERATION;
 
 /** PRD §25.7 — the operation contract every repair must satisfy. */
 export interface RepairOperation {

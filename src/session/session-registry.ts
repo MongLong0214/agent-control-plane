@@ -435,16 +435,6 @@ export class SessionRegistry {
     );
     return doomed;
   }
-
-  setPid(sessionId: string, pid: number | null): void {
-    // #505 — the start time is captured with the pid, not later. Capturing it separately would
-    // leave a window where the row names a pid nothing has identified.
-    this.db.run(
-      `UPDATE sessions SET os_pid = ?, os_process_started_at = ?, updated_at = ? WHERE session_id = ?`,
-      [pid, processStartedAt(pid), this.clock.nowIso(), sessionId],
-    );
-  }
-
   /**
    * The exact native start token pinned for a session's process, or null.
    *
@@ -849,30 +839,6 @@ export class SessionRegistry {
     };
   }
 
-  /**
-   * The recovery this session's binding of this identity was, when it was one: the first
-   * `SESSION_BUZZ_ACTOR_BOUND` record for the pair. Null for a first binding, or for a record whose
-   * evidence does not state a recovery's count, digest and answer time.
-   */
-  buzzActorRecovery(sessionId: string, buzzActorId: string): BuzzActorRecovery | null {
-    const row = this.db.get<{ at: string; evidence_json: string }>(
-      `SELECT at, evidence_json FROM audit_events
-        WHERE kind = 'SESSION_BUZZ_ACTOR_BOUND' AND session_id = ? AND actor = ?
-        ORDER BY event_id LIMIT 1`,
-      [sessionId, `buzz:${buzzActorId}`],
-    );
-    return row ? recoveryOf(row.at, row.evidence_json) : null;
-  }
-
-  /**
-   * Whether a recovery was proven against exactly these history rows (`buzzActorHolders().history`,
-   * recomputed now): the same count and the same set digest. A row the record does not name, or a
-   * named row that is no longer history, makes the answer no.
-   */
-  buzzActorRecoveryNames(recovery: BuzzActorRecovery, history: readonly string[]): boolean {
-    return recovery.count === history.length && recovery.digest === digestOfSet(history);
-  }
-
   setBuzzAddress(sessionId: string, address: string | null): void {
     this.db.tx(() => {
       const previous = this.db.get<{ buzz_address: string | null }>(
@@ -919,24 +885,6 @@ export class SessionRegistry {
       [this.clock.nowIso(), sessionId],
     );
   }
-
-  /** PRD §9.3 — BUSY is computed, not stored. */
-  isBusy(sessionId: string): boolean {
-    return this.ownedActiveRuns(sessionId).length > 0;
-  }
-
-  ownedActiveRuns(sessionId: string): string[] {
-    return this.db
-      .all<{ run_id: string }>(
-        `SELECT run_id FROM runs
-          WHERE owner_session_id = ?
-            AND state IN ('QUEUED','ACTIVE','BLOCKED','READY_FOR_CEO_REVIEW','CEO_APPROVED',
-                          'MERGING','POST_MERGE_VERIFYING','REVISION_REQUIRED','AWAITING_HUMAN')`,
-        [sessionId],
-      )
-      .map((r) => r.run_id);
-  }
-
   get(sessionId: string): SessionRecord | null {
     const row = this.db.get<RawSession>(`SELECT * FROM sessions WHERE session_id = ?`, [sessionId]);
     return row ? hydrate(row) : null;

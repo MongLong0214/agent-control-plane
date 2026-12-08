@@ -482,7 +482,6 @@ export class RunEngine {
   #workerRetirement: WorkerRetirementPort | null = null;
   #cancelSettlement: CancelSettlementPort | null = null;
   #capacity: CapacityGate | null = null;
-  #continuity: ContinuityGate | null = null;
   #ceoReview: CeoReviewGate | null = null;
   #workReadiness: WorkReadiness | null = null;
 
@@ -512,7 +511,6 @@ export class RunEngine {
     workerRetirement?: WorkerRetirementPort;
     cancelSettlement?: CancelSettlementPort;
     capacity?: CapacityGate;
-    continuity?: ContinuityGate;
     ceoReview?: CeoReviewGate;
     workReadiness?: WorkReadiness;
   }): void {
@@ -522,7 +520,6 @@ export class RunEngine {
     if (ports.workerRetirement) this.#workerRetirement = ports.workerRetirement;
     if (ports.cancelSettlement) this.#cancelSettlement = ports.cancelSettlement;
     if (ports.capacity) this.#capacity = ports.capacity;
-    if (ports.continuity) this.#continuity = ports.continuity;
     if (ports.ceoReview) this.#ceoReview = ports.ceoReview;
     if (ports.workReadiness) this.#workReadiness = ports.workReadiness;
   }
@@ -694,7 +691,6 @@ export class RunEngine {
     if (run.state !== RunState.QUEUED && run.state !== RunState.REVISION_REQUIRED) {
       return deny(ReasonCode.RUN_TRANSITION_ILLEGAL, `run is ${run.state}`, { runId, state: run.state });
     }
-
 
     if (run.projectId) {
       const project = this.projects.require(run.projectId);
@@ -1401,81 +1397,6 @@ export class RunEngine {
     });
     return allow(ReasonCode.OK, this.require(runId));
   }
-
-  attachRepository(
-    runId: string,
-    input: {
-      repositoryId: string;
-      repositoryRole: string;
-      baseBranch: string;
-      mergeOrder?: number;
-      ownerSessionId?: string;
-      ownerBindingGeneration?: number;
-    },
-  ): Decision<void> {
-    if (!this.repositories.byId(input.repositoryId)) {
-      return deny(ReasonCode.NOT_FOUND, "unknown repository", input);
-    }
-    if (!input.ownerSessionId || input.ownerBindingGeneration == null) {
-      return deny(ReasonCode.RUN_OWNER_REVOKED, "repository participation requires the current run owner", {
-        runId,
-      });
-    }
-    const ownerSessionId = input.ownerSessionId;
-    const ownerBindingGeneration = input.ownerBindingGeneration;
-    const owner = this.assertOwner(runId, ownerSessionId, ownerBindingGeneration);
-    if (!owner.allowed) return owner as Decision<void>;
-    if (owner.value.state !== RunState.ACTIVE) {
-      return deny(ReasonCode.RUN_TRANSITION_ILLEGAL, "repository participation is sealed outside ACTIVE", {
-        runId,
-        state: owner.value.state,
-      });
-    }
-
-    return this.db.tx(() => {
-      const freshOwner = this.assertOwner(runId, ownerSessionId, ownerBindingGeneration);
-      if (!freshOwner.allowed) return freshOwner as Decision<void>;
-      if (freshOwner.value.state !== RunState.ACTIVE) {
-        return deny(ReasonCode.RUN_TRANSITION_ILLEGAL, "repository participation is sealed outside ACTIVE", {
-          runId,
-          state: freshOwner.value.state,
-        });
-      }
-
-      const mergeOrder = input.mergeOrder ?? 0;
-      const existing = this.db.get<{
-        repository_role: string;
-        base_branch: string;
-        merge_order: number;
-      }>(
-        `SELECT repository_role, base_branch, merge_order
-           FROM run_repositories WHERE run_id = ? AND repository_id = ?`,
-        [runId, input.repositoryId],
-      );
-      if (
-        existing &&
-        existing.repository_role === input.repositoryRole &&
-        existing.base_branch === input.baseBranch &&
-        existing.merge_order === mergeOrder
-      ) {
-        return allow(ReasonCode.OK, undefined);
-      }
-
-      this.db.run(
-        `INSERT OR REPLACE INTO run_repositories (run_id, repository_id, repository_role, base_branch, merge_order)
-         VALUES (?, ?, ?, ?, ?)`,
-        [runId, input.repositoryId, input.repositoryRole, input.baseBranch, mergeOrder],
-      );
-      this.invalidateCandidateInTx(runId, "repository participation changed", {
-        repositoryId: input.repositoryId,
-        repositoryRole: input.repositoryRole,
-        baseBranch: input.baseBranch,
-        mergeOrder,
-      });
-      return allow(ReasonCode.OK, undefined);
-    });
-  }
-
   /**
    * §11.1 — verifies that the caller is the run's *current* owner. Every authority
    * operation on a run funnels through this check.
@@ -1510,37 +1431,6 @@ export class RunEngine {
       }
     }
     return allow(ReasonCode.OK, run);
-  }
-
-  /** §10.3 — emergency takeover is the only path that repoints a live run's owner. */
-  reassignOwner(runId: string, binding: RoleBinding, reason: string): Decision<RunRow> {
-    return this.db.tx(() => {
-      const run = this.require(runId);
-      this.db.run(
-        `UPDATE runs SET owner_session_id = ?, owner_binding_generation = ?,
-                         owner_session_incarnation = ?, owner_role_key = ?
-          WHERE run_id = ?`,
-        // #493 — the owner pin is an identity, so it uses the binding-time runtime the composite
-        // foreign key resolves against. `binding.sessionId` is the live routing answer and would
-        // name a tuple `assignments` does not hold.
-        [binding.boundSessionId, binding.bindingGeneration, binding.boundSessionIncarnation, binding.roleKey, runId],
-      );
-      this.tasks.abandonStaleExecutions(runId, binding.bindingGeneration, "owner generation superseded");
-      this.audit.record({
-        kind: "RECOVERY_TAKEOVER",
-        runId,
-        projectId: run.projectId,
-        sessionId: binding.sessionId,
-        roleKey: binding.roleKey,
-        evidence: {
-          reason,
-          fromSession: run.ownerSessionId,
-          fromGeneration: run.ownerBindingGeneration,
-          toGeneration: binding.bindingGeneration,
-        },
-      });
-      return allow(ReasonCode.OK, this.require(runId));
-    });
   }
 
   /**
@@ -1804,34 +1694,6 @@ export class RunEngine {
     );
   }
 
-  /**
-   * CP-HI-03 — the dispatch-time pin is what judges the candidate, so it is written once.
-   * A later "correction" would silently change the contract a run is measured against.
-   */
-  pinManifest(runId: string, digest: string): Decision<void> {
-    const row = this.db.get<{ pinned_manifest_digest: string | null; state: string }>(
-      `SELECT pinned_manifest_digest, state FROM runs WHERE run_id = ?`,
-      [runId],
-    );
-    if (!row) return deny(ReasonCode.NOT_FOUND, "unknown run", { runId });
-    if (row.pinned_manifest_digest === digest) return allow(ReasonCode.OK, undefined);
-    if (row.pinned_manifest_digest) {
-      return deny(
-        ReasonCode.CANDIDATE_CANNOT_WEAKEN_CONTRACT,
-        "a run's pinned manifest is immutable once set",
-        { runId, pinned: row.pinned_manifest_digest, requested: digest },
-      );
-    }
-    if (row.state !== RunState.QUEUED && row.state !== RunState.ACTIVE) {
-      return deny(ReasonCode.RUN_TRANSITION_ILLEGAL, `run is ${row.state}; too late to pin`, {
-        runId,
-        state: row.state,
-      });
-    }
-    this.db.run(`UPDATE runs SET pinned_manifest_digest = ? WHERE run_id = ?`, [digest, runId]);
-    return allow(ReasonCode.OK, undefined);
-  }
-
   get(runId: string): RunRow | null {
     const row = this.db.get<RawRun>(`SELECT * FROM runs WHERE run_id = ?`, [runId]);
     return row ? hydrate(row) : null;
@@ -1891,20 +1753,6 @@ export class RunEngine {
       [runId],
     );
   }
-
-  setRepositoryWork(
-    runId: string,
-    repositoryId: string,
-    work: { workBranch?: string | null; worktreeId?: string | null },
-  ): void {
-    this.db.run(
-      `UPDATE run_repositories SET work_branch = COALESCE(?, work_branch),
-                                   worktree_id = COALESCE(?, worktree_id)
-        WHERE run_id = ? AND repository_id = ?`,
-      [work.workBranch ?? null, work.worktreeId ?? null, runId, repositoryId],
-    );
-  }
-
   setRepositoryMergeState(runId: string, repositoryId: string, state: string): void {
     this.db.run(
       `UPDATE run_repositories SET merge_state = ? WHERE run_id = ? AND repository_id = ?`,

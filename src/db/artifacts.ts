@@ -640,22 +640,6 @@ export class ArtifactStore {
     return row ? hydrate<T>(row) : null;
   }
 
-  /**
-   * Marks every artifact of a kind bound to a superseded candidate as stale. Content
-   * stays immutable — only the "is this still current" flag moves (§34.4).
-   */
-  supersedeForOtherSnapshots(
-    runId: string,
-    kind: ArtifactKind,
-    currentSnapshotDigest: string,
-  ): number {
-    return this.db.run(
-      `UPDATE run_artifacts SET superseded = 1
-        WHERE run_id = ? AND kind = ? AND candidate_snapshot_digest IS NOT ?
-          AND superseded = 0`,
-      [runId, kind, currentSnapshotDigest],
-    ).changes;
-  }
 }
 
 interface RawArtifact {

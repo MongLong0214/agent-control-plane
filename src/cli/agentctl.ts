@@ -30,8 +30,6 @@ const USAGE = `agentctl — Agent Control Plane operator CLI
   agentctl continuity status              continuity mode and role coverage plan
   agentctl outbox retry                   reset delivery attempts on pending messages
   agentctl owner approve <runId> <item>   record an owner decision for a human gate
-  agentctl github merge ...             refused: agentcpd owns CEO-approved finalization
-  agentctl github post-merge ...        refused: agentcpd owns exact post-merge verification
   agentctl repair list                    show the repair operation allowlist
   agentctl repair dry-run <op> [k=v...]   evaluate a repair without changing anything
   agentctl repair execute <op> [k=v...]   execute a repair (owner-risk ops need --owner)
@@ -99,8 +97,7 @@ const USAGE = `agentctl — Agent Control Plane operator CLI
                                            0700 directories, renamed into place whole), and print the
                                            expectedSha256 to stage with. Needs no daemon and no token
   agentctl canonical-cto status --project <id>
-                                           the canonical conversation, binding, Buzz delivery verdict
-                                           and recent rotations
+                                           the canonical conversation, binding and Buzz delivery verdict
   agentctl daemon status                  daemon mode and health; falls back to the lock file
 `;
 
@@ -116,22 +113,6 @@ export interface OperatorClient {
     params?: Record<string, unknown>,
     idempotencyKey?: string,
   ): Promise<Decision<unknown>>;
-  /** A request whose answer leaves the connection open: the daemon's hold lasts as long as it does. */
-  hold?(method: string, params?: Record<string, unknown>): Promise<OperatorHold>;
-}
-
-export interface OperatorHold {
-  decision: Decision<unknown>;
-  /** The connection is still open, so the hold is still held. */
-  open(): boolean;
-  /**
-   * Whether the hold is still held, read now. `open()` is a flag the socket's close, end and error events set, and those run only when
-   * the event loop does: a blocking, synchronous subprocess call holds the loop, and a connection that closed meanwhile still reads as
-   * open. The kernel already has the close by then; two turns of the loop (a turn's poll phase is what reads it, and a turn already
-   * past its poll can run an immediate before it) deliver the events, and `open()` is read after them.
-   */
-  verify(): Promise<boolean>;
-  release(): void;
 }
 
 const OPERATOR_MUTATION_METHOD_NAMES = new Set([
@@ -153,17 +134,6 @@ const OPERATOR_MUTATION_METHOD_NAMES = new Set([
 
 /** Creates a daemon-only operator client. It never opens SQLite or constructs a service. */
 export const createOperatorClient = (options: OperatorClientOptions): OperatorClient => ({
-  hold: async (method, params = {}) => {
-    let held: Socket | null = null;
-    let closed = false;
-    const decision = await exchangeOperatorRequest(options, { requestId: randomUUID(), method, params }, (socket) => {
-      held = socket;
-      for (const event of ["close", "end", "error"] as const) socket.once(event, () => { closed = true; });
-    });
-    const open = (): boolean => held !== null && !closed && !(held as Socket).destroyed;
-    const turn = (): Promise<void> => new Promise((done) => setImmediate(done));
-    return { decision, open, verify: async () => { await turn(); await turn(); return open(); }, release: () => { closed = true; (held as Socket | null)?.destroy(); } };
-  },
   request: (method, params = {}, idempotencyKey) =>
     exchangeOperatorRequest(options, {
       requestId: randomUUID(),
@@ -527,22 +497,6 @@ export const dispatch = async (
       note: args.slice(3).join(" "),
       approved: true,
     });
-  }
-
-  if (command === "github") {
-    const [sub, ...params] = args;
-    if (sub === "merge" || sub === "post-merge") {
-      // Finalization is intentionally not an operator method. The daemon resumes the durable
-      // finalizer after CEO confirmation while holding the single-instance lock.
-      print({
-        allowed: false,
-        reasonCode: ReasonCode.MERGE_AUTHORITY_DENIED,
-        message: "GitHub finalization is daemon-owned; agentcpd will resume an approved run",
-        evidence: { operation: sub, args: params },
-      });
-      return 1;
-    }
-    return fail(`unknown github subcommand: ${sub ?? ""}`);
   }
 
   if (command === "repair") {

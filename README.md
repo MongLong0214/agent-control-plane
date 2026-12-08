@@ -132,8 +132,6 @@ In another shell, with `ACP_OPERATOR_TOKEN` exported, use `agentctl`. Its common
 | `agentctl project list` / `project retire <id> <reason>` | List or retire projects |
 | `agentctl run list [state]` / `run show <runId>` | Inspect runs |
 | `agentctl run cancel <runId> <reason>` | Cancel a run and its task graph |
-| `agentctl run export <runId>` | Export host-anchored run evidence |
-| `agentctl baseline export --from <ISO> --to <ISO>` | Export an evidence baseline for a time window |
 | `agentctl owner approve <runId> <item>` | Record an owner decision for a human gate |
 | `agentctl capacity show` | Provider capacity and admission |
 | `agentctl continuity status` | Continuity mode and role coverage |
@@ -250,7 +248,7 @@ Before a change, read [CONTRIBUTING](docs/CONTRIBUTING.md). Give an enforcement 
 
 ## Documentation
 
-[Operations](docs/OPERATIONS.md) · [launchd deployment](deploy/README.md) · [Owner actions](docs/ops/owner-actions.md) · [Security](docs/SECURITY.md) · [Reviewer egress](docs/reviewer-egress.md) · [Capacity source](docs/capacity-source.md) · [Run-evidence export](docs/run-evidence-export.md) · [Design decisions](docs/design-decisions.md) · [ADRs](docs/adr/) · [PRDs](docs/prd/) · [Terminology](docs/TERMINOLOGY.md) · [Changelog](CHANGELOG.md)
+[Operations](docs/OPERATIONS.md) · [launchd deployment](deploy/README.md) · [Owner actions](docs/ops/owner-actions.md) · [Security](docs/SECURITY.md) · [Reviewer egress](docs/reviewer-egress.md) · [Capacity source](docs/capacity-source.md) · [Design decisions](docs/design-decisions.md) · [ADRs](docs/adr/) · [PRDs](docs/prd/) · [Terminology](docs/TERMINOLOGY.md) · [Changelog](CHANGELOG.md)
 
 ## License
 

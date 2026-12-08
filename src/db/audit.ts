@@ -205,8 +205,6 @@ const AUDIT_EVIDENCE_KEYS: ReadonlySet<string> = new Set([
   "startedAt", "status", "statuses", "takeover", "target", "targetBranch", "targetPath", "targetWorktreeId",
   "taskCount", "taskId", "taskReceiptId", "assignedWorktreeId", "claimedPath", "overlap", "candidates", "liveWorktreeIds", "liveWorktreeIdsByRepository", "worktreePath", "threshold", "timer", "to", "toGeneration", "toSessionId", "trigger",
   "triggeredScopes", "uncovered", "verdict", "viaRunKind", "worktreeId", "ok",
-  // #1271 — an upstream dogfood finding's public text, built from scrubbed fields before it is recorded
-  // (quality/upstream-dogfood.ts); `expected` and `evidence` are above.
   "actual", "impact", "problem", "reproduction", "workaround",
 ]);
 
@@ -322,8 +320,8 @@ const NOT_A_CREDENTIAL: ReadonlySet<string> = new Set([
 
 /**
  * Depth beyond which content is refused rather than examined, by every durable-content scan
- * (`credentialBearingField`, `prohibitedDurableField`, and export/run-evidence.ts's): one bound,
- * so no scan stops where another still reads, and none treats what it did not read as clean.
+ * (`credentialBearingField`, `prohibitedDurableField`): one bound, so no scan stops where another
+ * still reads, and none treats what it did not read as clean.
  */
 export const MAX_CREDENTIAL_SCAN_DEPTH = 24;
 

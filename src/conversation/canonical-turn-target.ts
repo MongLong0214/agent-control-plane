@@ -1,10 +1,7 @@
 /**
  * Which conversation a canonical turn belongs to, for any ingress channel.
  *
- * Moved out of `telegram-polling.ts` unchanged when the Buzz path needed the same answer (#858).
- * It was never Telegram's: the query below names no channel, and the alternative -- importing it
- * from the Telegram listener into the daemon's Buzz composition -- would make the Buzz path
- * depend on the Telegram one for a fact neither owns.
+ * The query below names no channel.
  */
 import type { ControlPlane } from "../app/control-plane.ts";
 

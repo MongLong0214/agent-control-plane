@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { resolve } from "node:path";
 
 import type { Clock } from "../core/clock.ts";
-import { allow, deny, fail, isAcpError, type Decision } from "../core/errors.ts";
+import { allow, deny, isAcpError, type Decision } from "../core/errors.ts";
 import { newRepositoryId, normalizeRemoteIdentity } from "../core/ids.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
 import type { AuditLog } from "../db/audit.ts";
@@ -316,59 +316,6 @@ export class RepositoryRegistry {
     });
   }
 
-  /**
-   * PRD §16.3 — an unregistered local repository can be touched by a run. It gets a
-   * run-scoped temporary identity and binding, and is deliberately *not* promoted to an
-   * active project.
-   */
-  async registerTemporary(
-    checkoutPath: string,
-    runId: string,
-  ): Promise<Decision<RepositoryRecord>> {
-    const path = canonical(checkoutPath);
-    const rootDecision = await toplevelOrRefusal(path);
-    if (!rootDecision.allowed) return rootDecision as Decision<RepositoryRecord>;
-    const root = rootDecision.value;
-
-    const observedRemote = await remoteUrl(root);
-    const identity = observedRemote
-      ? normalizeRemoteIdentity(observedRemote)
-      : `local:${canonical(root)}`;
-
-    const rootPath = canonical(root);
-    const existing = this.byIdentity(identity);
-    const existingAtPath = this.byCheckoutPath(rootPath);
-    if (existingAtPath && existingAtPath.identity !== identity) {
-      return deny(
-        ReasonCode.REPOSITORY_CHECKOUT_ALREADY_REGISTERED,
-        "canonical checkout path is already bound to a different repository identity",
-        { checkoutPath: rootPath, requestedIdentity: identity, existingIdentity: existingAtPath.identity },
-      );
-    }
-    if (existing) return this.assertRunScope(existing.repositoryId, runId);
-    // #246 C3 — a run-scoped temporary binding of an identity a bootstrap run reserved is refused.
-    const reserved = this.reservedForAnother(identity, null);
-    if (!reserved.allowed) return reserved as Decision<RepositoryRecord>;
-
-    const repositoryId = newRepositoryId();
-    this.db.run(
-      `INSERT INTO repositories (repository_id, identity, checkout_path, trust_class,
-                                 observed_remote_url, last_observed_head, last_observed_at,
-                                 drift_state, registration, temporary_for_run, created_at)
-       VALUES (?, ?, ?, 'OWNER_TRUSTED', ?, ?, ?, 'IN_SYNC', 'TEMPORARY', ?, ?)`,
-      [
-        repositoryId, identity, rootPath, observedRemote,
-        await tryRevParse(root, "HEAD"), this.clock.nowIso(), runId, this.clock.nowIso(),
-      ],
-    );
-    this.audit.record({
-      kind: "REPOSITORY_TEMPORARY_BINDING",
-      runId,
-      evidence: { identity, checkoutPath: rootPath },
-    });
-    return allow(ReasonCode.OK, this.byIdentity(identity)!);
-  }
-
   /** Accept clean default-branch descendants; all other observations retain the baseline. */
   async observe(repositoryId: string): Promise<RepositoryRecord | null> {
     const record = this.byId(repositoryId);
@@ -483,20 +430,6 @@ export class RepositoryRegistry {
     );
   }
 
-  /** Enforces the §16.3 relation wherever a repository is attached to a run. */
-  assertRunScope(repositoryId: string, runId: string): Decision<RepositoryRecord> {
-    const record = this.byId(repositoryId);
-    if (!record) return deny(ReasonCode.NOT_FOUND, "unknown repository", { repositoryId, runId });
-    if (record.registration === "TEMPORARY" && record.temporaryForRun !== runId) {
-      return deny(
-        ReasonCode.TEMPORARY_REPOSITORY_SCOPE_VIOLATION,
-        "temporary repository binding belongs to another run",
-        { repositoryId, requestedRunId: runId, temporaryForRun: record.temporaryForRun },
-      );
-    }
-    return allow(ReasonCode.OK, record);
-  }
-
   byId(repositoryId: string): RepositoryRecord | null {
     const row = this.db.get<RawRepository>(`SELECT * FROM repositories WHERE repository_id = ?`, [
       repositoryId,
@@ -517,14 +450,6 @@ export class RepositoryRegistry {
     ]);
     return row ? hydrate(row) : null;
   }
-
-  requireByIdentity(identity: string): RepositoryRecord {
-    return (
-      this.byIdentity(identity) ??
-      fail(ReasonCode.NOT_FOUND, "unknown repository identity", { identity })
-    );
-  }
-
   byProject(projectId: string): RepositoryRecord[] {
     return this.db
       .all<RawRepository>(`SELECT * FROM repositories WHERE project_id = ? AND retired_at IS NULL ORDER BY created_at, repository_id`, [

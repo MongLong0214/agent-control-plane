@@ -1068,8 +1068,7 @@ export interface BuzzMessageTurnPort {
   /**
    * Records the claimed turn in `canonical_turns`, the ledger `IngressGuard` does not write.
    *
-   * Optional, and its result is deliberately not branched on. The Telegram path added this bridge
-   * first (`telegram-router.ts`) and the reasoning is the same one word for word: a refusal here
+   * Optional, and its result is deliberately not branched on: a refusal here
    * leaves exactly today's state — ingress claimed, canonical empty — so failing can only fail to
    * improve, never make the turn worse. Turning it into an answer would tell the owner about a
    * ledger they cannot act on.

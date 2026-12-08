@@ -438,16 +438,6 @@ export class ManifestActivationGrants {
   }
 
   /**
-   * #512 — the first-activation facts for the run as they stand now (E2–E5), for a reader that holds no
-   * database of its own (plan_submit, the candidate freeze); null for a run that is not a NULL-pinned
-   * CONTRACT_CHANGE of a project.
-   */
-  firstActivationFactsFor(runId: string): FirstActivationFacts | null {
-    const run = this.runs.get(runId);
-    return run !== null ? firstActivationFactsOf(this.db, run) : null;
-  }
-
-  /**
    * #512 — whether the run's CONFIRM issues a first-activation grant: a CONTRACT_CHANGE run of a
    * project whose pin is NULL. Its CONFIRM is judged by the first-activation conditions only.
    */

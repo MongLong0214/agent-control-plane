@@ -3749,28 +3749,6 @@ export const LOGICAL_WITHHELD_INPUTS = Object.freeze([
   "producer self-assessment",
 ] as const);
 
-/** Terms naming a runtime boundary rather than a prompt input. */
-const SANDBOX_DOMAIN_TERMS = [
-  "network",
-  "filesystem",
-  "file system",
-  "tools",
-  "socket",
-  "path",
-  "egress",
-  "process",
-  "sandbox",
-];
-
-/**
- * True when every withheld entry is a logical prompt input. A sandbox term here would be an
- * unmeasured claim: this manifest is built from the request, and cannot observe a profile.
- */
-export const reviewerWithheldIsLogicalOnly = (withheld: readonly string[]): boolean =>
-  withheld.every(
-    (entry) => !SANDBOX_DOMAIN_TERMS.some((term) => entry.toLowerCase().includes(term)),
-  );
-
 const splitCoverageKey = (key: string): { identity: string; path: string } | null => {
   // A manifest item's path is `#manifest/<digest>`, and a digest has a colon of its own (#246 B2-a).
   const manifest = key.indexOf(":#manifest/");

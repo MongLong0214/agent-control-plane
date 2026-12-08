@@ -1,4 +1,3 @@
-import type { Socket } from "node:net";
 import { z } from "zod";
 import type { CtoBindingDelegation, CtoReleaseAuthorization } from "../ceo/cto-binding-delegation.ts";
 import { allow, deny, type Decision } from "../core/errors.ts";
@@ -8,7 +7,6 @@ import { Role, type RoleBinding } from "../domain/types.ts";
 import type { AuthenticatedTargetBinding, BindingRegistry } from "../session/binding-registry.ts";
 import type { SessionRegistry } from "../session/session-registry.ts";
 import { probeSessionLiveness } from "./dead-binding-recovery.ts";
-import { readOneJsonLineRequest } from "./local-socket-framing.ts";
 
 const principalSchema = z.object({
   sessionId: z.string().min(1).max(256), sessionSecret: z.string().min(1).max(256) }).strict();
@@ -148,21 +146,3 @@ export class CtoDelegatedBinding {
   }
 }
 
-/** One request/connection; reuse the production framing primitive, never the owner listener. */
-export function serveCtoDelegatedBinding(socket: Socket, service: CtoDelegatedBinding): void {
-  socket.setTimeout(5000, () => socket.destroy());
-  socket.on("error", () => socket.destroy());
-  const reply = (decision: Decision<unknown>) => socket.end(JSON.stringify(decision.allowed
-    ? { allowed: true, reasonCode: decision.reasonCode, value: decision.value }
-    : { allowed: false, reasonCode: decision.reasonCode }) + "\n");
-  // Route on the declared method without narrowing `raw` by assertion: each door re-parses the
-  // whole envelope itself, so a method that does not match one falls through to a strict parse
-  // that refuses it. This peek chooses which parser runs; it never admits anything on its own.
-  const routed = z.object({ method: z.literal("ctoBinding.release") });
-  const reader = readOneJsonLineRequest(socket,
-    { tooLarge: "request too large", multipleRequests: "one request only", notJson: "invalid JSON" },
-    (raw) => { try {
-      reply(routed.safeParse(raw).success ? service.release(raw) : service.execute(raw));
-    } catch { reply(refused()); } }, reply, 16384);
-  socket.once("close", () => reader.dispose());
-}

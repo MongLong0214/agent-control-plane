@@ -10,27 +10,7 @@ import type { MessageKind } from "../outbox/envelope.ts";
 import { HOLDER_CLAIMED_KIND_SQL, type HolderIdentity, type UnresolvedOwnerMessage, outboxDeliveryReadback } from "../outbox/outbox.ts";
 import { LIVE_RUN_STATES } from "../session/binding-registry.ts";
 import { SELF_CLAIM_EXECUTOR_KIND } from "./canonical-self-claim.ts";
-import { type CanonicalEntitlementTransfer, CanonicalSessionRegistry } from "./canonical-session-registry.ts";
-
-/**
- * v58 — the record half of a canonical PRIMARY_CTO switchover (PRD §10.1) to a new conversation UUID of the SAME
- * conversational actor. `CtoLifecycle.prepareCanonicalSwitchover` owns the switchover rules (the outgoing holder is
- * canonical, owns zero live runs, hands over a complete package, and drains); this module records it and is read by
- * the new conversation's self-claim, which is the switchover's acknowledgement.
- *
- * A switchover rides a v57 entitlement transfer (`CanonicalSessionRegistry.transfer`, which checks the project, that
- * the old conversation is its holder, the role's generation, that the new conversation was never entitled, and that
- * no worker turn or pipeline attempt of the project is RUNNING) plus a `canonical_cto_rotations` row naming the actor
- * that keeps the role. Knowing a UUID grants nothing: the new conversation is admissible only on its own claim of
- * exactly that pending transfer, at exactly `toGeneration`, and only an authenticated owner records one.
- */
-
-export interface CanonicalCtoRotationRequest {
-  projectId: string;
-  toSessionUuid: string;
-  /** The role's CURRENT (highest) binding generation; the claim is issued `expectedGeneration + 1`. */
-  expectedGeneration: number;
-}
+import { type CanonicalEntitlementTransfer } from "./canonical-session-registry.ts";
 
 /**
  * What the outgoing holder left: owner and peer messages queued and never handed over, and handed over and never ACKed,
@@ -65,31 +45,11 @@ const rotationOf = (row: RotationRow): CanonicalCtoRotation => ({
   carried: row.carried_json === null ? null : JSON.parse(row.carried_json) as CanonicalCtoCarried,
 });
 
-const LOWER_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-
 const roleKeyOf = (projectId: string) => roleKeyFor(Role.PRIMARY_CTO, { projectId });
-
-export const highestGeneration = (db: Pick<Db, "get">, roleKey: string): number =>
-  db.get<{ maximum: number | null }>(`SELECT MAX(binding_generation) AS maximum FROM assignments WHERE role_key = ?`, [roleKey])
-    ?.maximum ?? 0;
-
 /** The switchover riding transfer `transferId`, or null when that transfer is not one. */
 export const rotationOfTransfer = (db: Pick<Db, "get">, transferId: string): CanonicalCtoRotation | null => {
   const row = db.get<RotationRow>(`SELECT * FROM canonical_cto_rotations WHERE transfer_id = ?`, [transferId]);
   return row === undefined ? null : rotationOf(row);
-};
-
-/** The project's unacknowledged switchover and its transfer, or null. */
-export const pendingRotationOf = (db: Db, projectId: string): { transfer: CanonicalEntitlementTransfer; rotation: CanonicalCtoRotation } | null => {
-  const row = db.get<{ transfer_id: string }>(
-    `SELECT t.transfer_id FROM canonical_entitlement_transfers t JOIN canonical_cto_rotations r ON r.transfer_id = t.transfer_id
-      WHERE t.project_id = ? AND t.claimed_at IS NULL AND t.revoked_at IS NULL`,
-    [projectId],
-  );
-  if (row === undefined) return null;
-  const transfer = new CanonicalSessionRegistry(db).transferById(row.transfer_id);
-  const rotation = rotationOfTransfer(db, row.transfer_id);
-  return transfer === null || rotation === null ? null : { transfer, rotation };
 };
 
 /**
@@ -210,63 +170,6 @@ export const inFlightFromPreviousHolder = (db: Pick<Db, "all">, holder: HolderId
 };
 
 /**
- * Records a forward switchover in the caller's transaction, from `fromSessionId`'s ACTIVE binding: the project's
- * canonical conversation must be held, at exactly `expectedGeneration`, by the actor whose claude-cli target is that
- * conversation; the transfer's own checks follow (a `toSessionUuid` another actor targets is refused at the claim's
- * retarget by the binding's own uniqueness).
- */
-export const recordCanonicalRotation = (
-  db: Db,
-  request: CanonicalCtoRotationRequest,
-  outgoing: { sessionId: string; packageJson: string },
-  requestedBy: string,
-  at: string,
-): Decision<{ transfer: CanonicalEntitlementTransfer; rotation: CanonicalCtoRotation }> => {
-  if (!db.inTransaction) return deny(ReasonCode.CONFLICT, "a canonical switchover is recorded in the caller's transaction", {});
-  const { projectId, toSessionUuid, expectedGeneration } = request;
-  if (typeof toSessionUuid !== "string" || !LOWER_UUID.test(toSessionUuid)) {
-    return deny(ReasonCode.INVALID_ARGUMENT, "toSessionUuid must be a lower-case UUID", {});
-  }
-  const registry = new CanonicalSessionRegistry(db);
-  const roleKey = roleKeyOf(projectId);
-  const holder = registry.holder(projectId);
-  if (holder === null) return deny(ReasonCode.NOT_FOUND, "the project has no canonical entitlement to switch over", { projectId });
-  const generation = highestGeneration(db, roleKey);
-  if (generation !== expectedGeneration) {
-    return deny(ReasonCode.BINDING_GENERATION_STALE, "expectedGeneration is not the role's current generation", {
-      roleKey, expected: expectedGeneration, actual: generation,
-    });
-  }
-  // The current actor: the claude-cli target naming the project's conversation, whose ACTIVE binding at the role's
-  // current generation is the outgoing session.
-  const target = db.get<{ target_binding_id: string; target_actor_id: string }>(
-    `SELECT target_binding_id, target_actor_id FROM actor_target_bindings
-      WHERE executor_kind = ? AND target_locator = ? AND target_locator_digest = ?`,
-    [SELF_CLAIM_EXECUTOR_KIND, holder.sessionUuid, sha256(holder.sessionUuid)],
-  );
-  const current = target === undefined ? undefined : db.get<{ actor_id: string; retired_at: string | null }>(
-    `SELECT a.actor_id, c.retired_at FROM assignments a JOIN conversational_actors c ON c.actor_id = a.actor_id
-      WHERE a.role_key = ? AND a.binding_generation = ? AND a.status = 'ACTIVE' AND a.session_id = ?`,
-    [roleKey, generation, outgoing.sessionId],
-  );
-  if (target === undefined || current === undefined || current.actor_id !== target.target_actor_id || current.retired_at !== null) {
-    return deny(ReasonCode.CONFLICT, "the role's current binding is not held by the actor of the project's canonical conversation", {
-      projectId, generation,
-    });
-  }
-  const transferred = registry.transfer(
-    { projectId, fromSessionUuid: holder.sessionUuid, toSessionUuid, expectedBindingGeneration: generation }, requestedBy, at);
-  if (!transferred.allowed) return transferred as Decision<never>;
-  const transfer = transferred.value;
-  db.run(
-    `INSERT INTO canonical_cto_rotations (transfer_id, actor_id, target_binding_id, from_session_id, from_generation, to_generation, package_json)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    [transfer.transferId, target.target_actor_id, target.target_binding_id, outgoing.sessionId, generation, generation + 1, outgoing.packageJson],
-  );
-  return allow(ReasonCode.OK, { transfer, rotation: rotationOfTransfer(db, transfer.transferId)! });
-};
-
-/**
  * The claim's half, inside `CanonicalSelfClaim`'s transaction: the switchover's actor still targets the transfer's
  * old conversation, and that target moves to the claimed one. The guard on `actor_target_bindings` admits this rewrite
  * only for exactly this unacknowledged switchover, so a refusal there is a refusal here.
@@ -343,18 +246,3 @@ export const recordRotationAcknowledged = (
   return recorded.allowed ? allow(ReasonCode.OK, handoffId) : recorded as Decision<never>;
 };
 
-/** The project's switchovers, newest first, with their state. Read-only. */
-export const canonicalCtoRotations = (db: Pick<Db, "all">, projectId: string) =>
-  db.all<RotationRow & { from_session_uuid: string; to_session_uuid: string; created_at: string; claimed_at: string | null; revoked_at: string | null }>(
-    `SELECT r.*, t.from_session_uuid, t.to_session_uuid, t.created_at, t.claimed_at, t.revoked_at
-       FROM canonical_cto_rotations r JOIN canonical_entitlement_transfers t ON t.transfer_id = r.transfer_id
-      WHERE t.project_id = ? ORDER BY t.created_at DESC, r.transfer_id`,
-    [projectId],
-  ).map((row) => {
-    const { packageJson: _package, ...rotation } = rotationOf(row);
-    return {
-      ...rotation, fromSessionUuid: row.from_session_uuid, toSessionUuid: row.to_session_uuid, createdAt: row.created_at,
-      // A switchover is never rolled back; one revoked unclaimed went with its project's retirement.
-      state: row.claimed_at !== null ? "ACKED" as const : row.revoked_at !== null ? "REVOKED" as const : "PENDING" as const,
-    };
-  });

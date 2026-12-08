@@ -852,13 +852,6 @@ export const installDaemonFinalizerGitHubFixture = (harness: Harness): void => {
         return (...input: Parameters<typeof kernel.postMergeVerify>) =>
           target.postMergeVerify(input[0], input[1], input[2], input[3], authority);
       }
-      if (property === "releaseTag") {
-        return (...input: Parameters<typeof kernel.releaseTag>) =>
-          target.releaseTag(input[0], input[1], input[2], input[3], {
-            ...input[4],
-            daemonFinalizerAuthority: authority,
-          });
-      }
       if (property === "issueProject") {
         return (...input: Parameters<typeof kernel.issueProject>) =>
           target.issueProject(input[0], input[1], input[2], {

@@ -83,8 +83,6 @@ export interface CliAdapterOptions {
    * confinement; shipped adapters never treat a human-edited file as a capacity source.
    */
   capacityFile: string;
-  /** How long a reading stays usable before new allocation is suspended (§14.3). */
-  freshnessWindowMs?: number;
   binary?: string;
   /** Explicit non-authority variables a runtime invocation may inherit. */
   environmentAllowlist?: readonly string[];
@@ -115,8 +113,6 @@ export interface CliAdapterOptions {
   codexHome?: string;
   /** Dependency-injection seam for a real /usage collector; production supplies one below. */
   usageCollector?: UsageCollector;
-  /** Observations beyond this lead are not valid freshness evidence. */
-  maxClockSkewMs?: number;
   /**
    * Daemon-owned provider-only reviewer egress. The adapter never reads an owner's
    * allowlist directly: this configuration only points at the profile/proxy and the
@@ -132,10 +128,6 @@ export interface CliAdapterOptions {
    */
   machServiceName?: string;
 }
-
-const DEFAULT_FRESHNESS_MS = 15 * 60 * 1000;
-const DEFAULT_CLOCK_SKEW_MS = 60_000;
-
 /**
  * O4b B' — the launchd-reserved Mach launch service name, a literal copy of
  * `MACH_LAUNCH_RESERVED_SERVICE` in `src/daemon/agentcpd.ts`, kept in sync by hand because this module
@@ -241,97 +233,6 @@ const agentPath = (): string => {
     }
   }))].join(":");
 };
-
-/**
- * Legacy mirror parser retained for migration/doctor fixtures. Production CLI adapters
- * collect interactive provider usage instead; this function must not become a fallback
- * after a failed live collection.
- */
-export const readCapacityFile = (
-  provider: string,
-  file: string,
-  clock: Clock,
-  freshnessMs: number,
-  maxClockSkewMs = DEFAULT_CLOCK_SKEW_MS,
-): CapacityReading => {
-  const base = {
-    provider,
-    observedAt: clock.nowIso(),
-    buckets: [] as CapacityReading["buckets"],
-    source: `structured-local-file:${file}`,
-  };
-
-  if (!existsSync(file)) {
-    return {
-      ...base,
-      sensorHealth: "ERROR",
-      runtimeHealth: "UNKNOWN",
-      error: "capacity file not present",
-    };
-  }
-
-  try {
-    const parsed = JSON.parse(readFileSync(file, "utf8")) as {
-      observedAt?: string;
-      runtimeHealth?: CapacityReading["runtimeHealth"];
-      buckets?: CapacityReading["buckets"];
-    };
-    // A file with no timestamp is not evidence of freshness; substituting "now" would
-    // make a static file fresh forever (§14.3).
-    if (!parsed.observedAt) {
-      return { ...base, sensorHealth: "ERROR", runtimeHealth: "UNKNOWN", error: "no observedAt" };
-    }
-    const observedAt = parsed.observedAt;
-    const observedMs = new Date(observedAt).getTime();
-    if (!Number.isFinite(observedMs)) {
-      return {
-        ...base,
-        sensorHealth: "ERROR",
-        runtimeHealth: "UNKNOWN",
-        error: `unparsable observedAt: ${observedAt}`,
-      };
-    }
-    const ageMs = new Date(clock.nowIso()).getTime() - observedMs;
-    const buckets = (parsed.buckets ?? []).map((bucket) => ({
-      id: String(bucket.id),
-      remainingPercent:
-        typeof bucket.remainingPercent === "number" ? bucket.remainingPercent : null,
-      resetAt: bucket.resetAt ?? null,
-      capabilities: Array.isArray(bucket.capabilities) ? bucket.capabilities.map(String) : [],
-    }));
-
-    if (buckets.length === 0) {
-      return { ...base, sensorHealth: "ERROR", runtimeHealth: "UNKNOWN", error: "no buckets" };
-    }
-    if (ageMs < -maxClockSkewMs) {
-      return {
-        ...base,
-        sensorHealth: "ERROR",
-        runtimeHealth: "UNKNOWN",
-        error: `observedAt exceeds clock-skew allowance by ${-ageMs}ms`,
-      };
-    }
-    return {
-      ...base,
-      // A small permitted clock lead is normalized before it reaches persistence. This
-      // prevents one future-dated row from masking all observations until that date.
-      observedAt: ageMs < 0 ? clock.nowIso() : observedAt,
-      buckets,
-      sensorHealth: ageMs > freshnessMs ? "STALE" : "HEALTHY",
-      // A quota file says nothing about whether the CLI runs. When the file does not
-      // state runtime health, it is unknown and must be probed, not assumed.
-      runtimeHealth: parsed.runtimeHealth ?? "UNKNOWN",
-    };
-  } catch (err) {
-    return {
-      ...base,
-      sensorHealth: "ERROR",
-      runtimeHealth: "UNKNOWN",
-      error: (err as Error).message,
-    };
-  }
-};
-
 
 /**
  * A settings file the control plane owns, so a managed session runs no code the daemon did
@@ -2319,11 +2220,7 @@ export class ClaudeCliAdapter implements ProviderAdapter {
   } as const;
 
   readonly #binary: string;
-  readonly #clock: Clock;
-  readonly #capacityFile: string;
-  readonly #freshnessMs: number;
-  readonly #maxClockSkewMs: number;
-  readonly #environmentAllowlist: readonly string[];
+  readonly #clock: Clock;  readonly #environmentAllowlist: readonly string[];
   readonly #denyReadPaths: readonly string[];
   readonly #providerCredentialDir: string | undefined;
   readonly #reviewerEgress: ReviewerEgressConfig | undefined;
@@ -2334,9 +2231,6 @@ export class ClaudeCliAdapter implements ProviderAdapter {
   constructor(options: CliAdapterOptions) {
     this.#binary = resolveExecutable(options.binary ?? "claude");
     this.#clock = options.clock;
-    this.#capacityFile = options.capacityFile;
-    this.#freshnessMs = options.freshnessWindowMs ?? DEFAULT_FRESHNESS_MS;
-    this.#maxClockSkewMs = options.maxClockSkewMs ?? DEFAULT_CLOCK_SKEW_MS;
     this.#environmentAllowlist = options.environmentAllowlist ?? [];
     this.#denyReadPaths = [options.capacityFile, ...(options.denyReadPaths ?? [])];
     this.#providerCredentialDir = options.providerCredentialDir;
@@ -3367,11 +3261,7 @@ export class CodexCliAdapter implements ProviderAdapter {
   } as const;
 
   readonly #binary: string;
-  readonly #clock: Clock;
-  readonly #capacityFile: string;
-  readonly #freshnessMs: number;
-  readonly #maxClockSkewMs: number;
-  readonly #environmentAllowlist: readonly string[];
+  readonly #clock: Clock;  readonly #environmentAllowlist: readonly string[];
   readonly #denyReadPaths: readonly string[];
   readonly #providerCredentialDir: string | undefined;
   readonly #reviewerEgress: ReviewerEgressConfig | undefined;
@@ -3393,9 +3283,6 @@ export class CodexCliAdapter implements ProviderAdapter {
   constructor(options: CliAdapterOptions) {
     this.#binary = resolveExecutable(options.binary ?? "codex");
     this.#clock = options.clock;
-    this.#capacityFile = options.capacityFile;
-    this.#freshnessMs = options.freshnessWindowMs ?? DEFAULT_FRESHNESS_MS;
-    this.#maxClockSkewMs = options.maxClockSkewMs ?? DEFAULT_CLOCK_SKEW_MS;
     this.#environmentAllowlist = options.environmentAllowlist ?? [];
     this.#denyReadPaths = [options.capacityFile, ...(options.denyReadPaths ?? [])];
     this.#providerCredentialDir = options.providerCredentialDir;
@@ -3939,35 +3826,8 @@ const safeParse = (text: string): Record<string, unknown> | null => {
   }
 };
 
-/** Real seatbelt probes exposed only for regression tests; production uses `runCli`. */
+/** The test seam for `runCli`; production uses `productionRunCli`. */
 export const __testing = Object.freeze({
-  // #512: the profile granted writes to a directory whose reads it denied, because #489 moved
-  // scratch under a credential tree and the skip-guard's containment test points the other way.
-  // Exposed so a test can show the profile no longer contradicts itself about one path.
-  runtimeProfile,
-  // #512/#489: the settings override is what keeps operator hooks — arbitrary shell commands —
-  // out of a managed session. Exposed because a boundary is worth what a test can show it
-  // refusing, and because it stopped being a file whose presence could be observed on disk.
-  sanctionedSettings,
-  reviewerProfile,
-  // #419: the positive reachability probe had nothing behind it — hardcoding
-  // `allowedEndpoint` to a 200 left the whole suite green. Exposed for the same reason
-  // probeNoTools and probeDeniedTranscriptPaths are: the boundary is only worth what a test
-  // can show it refusing.
-  probeProviderOnlyNetwork,
-  directSocketVerdict,
-  reviewerSandboxArgs,
-  composeReviewerProfile,
-  probeNoTools,
-  probeDeniedTranscriptPaths,
-  reviewerToolContractPresent,
-  codexReviewerArgs,
-  codexThreadId,
-  codexLastAgentMessage,
-  // #1077: the probe's own process group is ended on every completion, and only while its holder is
-  // provably unreaped. Exposed so a test can drive the timeout and abort routes in less than the
-  // probe's 30 s, and lose the holder on purpose to show nothing is signalled after that.
-  productionRunCli,
   setRunCli: (stub: typeof productionRunCli | null): void => {
     runCli = stub ?? productionRunCli;
   },

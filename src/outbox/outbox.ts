@@ -1835,22 +1835,35 @@ export class Outbox {
 
   /** Only the holder of the current claim may complete a delivery. */
   markSent(messageId: string, claimToken: string): Decision<void> {
-    const changes = this.db.run(
-      `UPDATE outbox SET status = 'SENT', sent_at = ?, attempts = attempts + 1,
-                         claim_token = NULL, claimed_at = NULL,
-                         retry_eligible = 0, next_attempt_at = NULL,
-                         -- A retained kind's transport accepted it: no failure is outstanding.
-                         failure_class = CASE WHEN kind IN (${RETAINED_KIND_SQL}) THEN NULL ELSE failure_class END
-        WHERE message_id = ? AND status = 'IN_FLIGHT' AND claim_token = ?
-          AND ${liveDeliveryTarget("outbox")}`,
-      [this.clock.nowIso(), messageId, claimToken],
-    ).changes;
-    if (changes !== 1) {
-      return deny(ReasonCode.OUTBOX_STALE_GENERATION_REJECTED, "claim is no longer held", {
-        messageId,
-      });
-    }
-    return allow(ReasonCode.OK, undefined);
+    return this.db.tx(() => {
+      const now = this.clock.nowIso();
+      // A CEO notification the transport accepted is settled (ACKED), as the canonical route settles it: delivery
+      // is the acknowledgement, and no model step is asked to confirm it.
+      const changes = this.db.run(
+        `UPDATE outbox SET status = CASE WHEN kind = 'CEO_NOTIFICATION' THEN 'ACKED' ELSE 'SENT' END,
+                           acked_at = CASE WHEN kind = 'CEO_NOTIFICATION' THEN ? ELSE acked_at END,
+                           sent_at = ?, attempts = attempts + 1,
+                           claim_token = NULL, claimed_at = NULL,
+                           retry_eligible = 0, next_attempt_at = NULL,
+                           -- A retained kind's transport accepted it: no failure is outstanding.
+                           failure_class = CASE WHEN kind IN (${RETAINED_KIND_SQL}) THEN NULL ELSE failure_class END
+          WHERE message_id = ? AND status = 'IN_FLIGHT' AND claim_token = ?
+            AND ${liveDeliveryTarget("outbox")}`,
+        [now, now, messageId, claimToken],
+      ).changes;
+      if (changes !== 1) {
+        return deny(ReasonCode.OUTBOX_STALE_GENERATION_REJECTED, "claim is no longer held", {
+          messageId,
+        });
+      }
+      const row = this.db.get<{ kind: string; role_key: string; run_id: string | null; target_session_id: string }>(
+        "SELECT kind, role_key, run_id, target_session_id FROM outbox WHERE message_id = ?", [messageId]);
+      if (row?.kind === MessageKind.CEO_NOTIFICATION) {
+        this.audit.record({ kind: "CEO_NOTIFICATION_ACCEPTED", reasonCode: ReasonCode.OK, roleKey: row.role_key,
+          sessionId: row.target_session_id, runId: row.run_id, evidence: { messageId, route: "buzz" } });
+      }
+      return allow(ReasonCode.OK, undefined);
+    });
   }
 
   /**
@@ -1921,15 +1934,19 @@ export class Outbox {
           "awaiting its ACK, or a holder at another destination";
       // PENDING with unknown_observed means delivery unconfirmed, not proof that nothing posted.
       // Preserve old SENT records; neither representation proves completion.
-      const status = outcome === "UNKNOWN" && this.db.get(`SELECT 1 FROM outbox
-        WHERE message_id = ? AND kind = 'CEO_NOTIFICATION' AND sent_at IS NULL`, [messageId]) ? "PENDING" : "SENT";
+      const ceoNotice = this.db.get(`SELECT 1 FROM outbox WHERE message_id = ? AND kind = 'CEO_NOTIFICATION'`, [messageId]) !== undefined;
+      const status = outcome === "UNKNOWN" && ceoNotice && this.db.get(`SELECT 1 FROM outbox
+        WHERE message_id = ? AND sent_at IS NULL`, [messageId]) ? "PENDING"
+        // A CEO notification the relay already accepted is settled, as `markSent` settles it.
+        : outcome === "ACCEPTED" && ceoNotice ? "ACKED" : "SENT";
       const changes = this.db.run(
-        `UPDATE outbox SET status = ?, sent_at = CASE WHEN ? = 'SENT' THEN COALESCE(sent_at, ?) ELSE sent_at END, claim_token = NULL, claimed_at = NULL,
+        `UPDATE outbox SET status = ?, sent_at = CASE WHEN ? <> 'PENDING' THEN COALESCE(sent_at, ?) ELSE sent_at END,
+                           acked_at = CASE WHEN ? = 'ACKED' THEN ? ELSE acked_at END, claim_token = NULL, claimed_at = NULL,
                            retry_eligible = 0, next_attempt_at = NULL, last_error = ?,
                            failure_class = ?
           WHERE message_id = ? AND status = 'IN_FLIGHT' AND claim_token = ?
             AND ${liveDeliveryTarget("outbox")}`,
-        [status, status, this.clock.nowIso(), reason, outcome === "ACCEPTED" ? null : "unknown_observed", messageId, claimToken],
+        [status, status, this.clock.nowIso(), status, this.clock.nowIso(), reason, outcome === "ACCEPTED" ? null : "unknown_observed", messageId, claimToken],
       ).changes;
       if (changes !== 1) return this.staleClaim(messageId);
       // A send that never settled (`sentTo` answered UNKNOWN for a stale in-flight record) is settled

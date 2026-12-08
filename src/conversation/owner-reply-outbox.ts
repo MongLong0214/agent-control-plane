@@ -291,9 +291,6 @@ export interface IngressReceiptSettlement {
   };
 }
 
-/** Each live settlement, keyed to the exact `Db` handle that issued it. */
-const ISSUED_INGRESS_SETTLEMENTS = new WeakMap<object, Db>();
-
 const assertAuthority = (authority: OwnerReplyAuthority, db: Db, turnRequestId: string): void => {
   if (ISSUED_OWNER_REPLY_AUTHORITIES.get(db.identity) !== authority) {
     throw acpError(
@@ -302,45 +299,6 @@ const assertAuthority = (authority: OwnerReplyAuthority, db: Db, turnRequestId: 
       { turnRequestId },
     );
   }
-};
-
-export const issueIngressReceiptSettlement = (
-  authority: OwnerReplyAuthority,
-  db: Db,
-  fields: IngressReceiptSettlement,
-): IngressReceiptSettlement => {
-  assertAuthority(authority, db, fields.query.turnRequestId);
-  const settlement: IngressReceiptSettlement = Object.freeze({
-    channel: fields.channel,
-    nonce: fields.nonce,
-    query: Object.freeze({ ...fields.query }),
-    receipt: Object.freeze({ ...fields.receipt }),
-  });
-  ISSUED_INGRESS_SETTLEMENTS.set(settlement, db);
-  return settlement;
-};
-
-/** Withdraws a settlement whether or not it was redeemed. The issuer calls this when it is done. */
-export const withdrawIngressReceiptSettlement = (settlement: IngressReceiptSettlement): void => {
-  ISSUED_INGRESS_SETTLEMENTS.delete(settlement);
-};
-
-/**
- * The settlement itself when `value` is one issued against this exact `Db` handle and not yet
- * redeemed; `null` otherwise. Redeeming spends it.
- *
- * Bound to the handle rather than to the file: a settlement minted by database A's coordinator and
- * handed to database B's guard settled B while A rolled its own half back (R1041-03, round 2). The
- * window is the issuer's own transaction: the coordinator issues it, opens its transaction on that
- * same handle before running any caller code, hands it to the closure inside, and withdraws it the
- * moment the transaction returns, so a live settlement can only be redeemed inside that transaction.
- */
-export const redeemIngressReceiptSettlement = (value: unknown, db: Db): IngressReceiptSettlement | null => {
-  // A WeakMap answers `undefined` for any key that is not a live object, primitives included.
-  const settlement = value as IngressReceiptSettlement;
-  if (ISSUED_INGRESS_SETTLEMENTS.get(settlement) !== db) return null;
-  ISSUED_INGRESS_SETTLEMENTS.delete(settlement);
-  return settlement;
 };
 
 type StoredPayload = Omit<OwnerReplyItem, "status" | "enqueuedAt" | "replyText" | "delivery"> & {
@@ -534,7 +492,6 @@ export const ownerReplyOwing = (db: Db, source: OwnerReplySource, exceptTurn: st
       ORDER BY item.received_at ASC, item.nonce ASC LIMIT 1`,
     [OWNER_REPLY_OUTBOX_CHANNEL, exceptTurn, source.channel, source.nonce],
   )?.nonce ?? null;
-
 
 /** Answered through ingress, or already named by another turn's reply item. */
 const alreadyAnswered = (db: Db, source: OwnerReplySource, turnRequestId: string): boolean => {

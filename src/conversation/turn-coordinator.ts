@@ -8,17 +8,13 @@ import type { AuditLog } from "../db/audit.ts";
 import type { Db, TurnMaterializationAuthority } from "../db/database.ts";
 import { turnHandlerRunning } from "../ingress/ingress-guard.ts";
 import {
-  type IngressReceiptSettlement,
-  REPLY_OUTBOX_SETTLEMENT,
   type OwnerReplyAuthority,
   type TelegramDeliveryReport,
   claimOwnerReplyAuthority,
   enqueueOwnerReply,
-  issueIngressReceiptSettlement,
   recordTelegramReplyDeliveryEvidence,
   telegramRepliesAwaitingDeliveryEvidence,
-  withdrawIngressReceiptSettlement,
-} from "./owner-reply-outbox.ts";
+  } from "./owner-reply-outbox.ts";
 
 export type { IngressReceiptSettlement } from "./owner-reply-outbox.ts";
 
@@ -725,63 +721,17 @@ export class ConversationTurnCoordinator {
   /**
    * Claims the right to run one turn for an actor, consuming one or more inbound messages.
    *
-   * Refuses rather than queues. A queue here would hold the caller for the length of a turn,
-   * which is the stall the design exists to remove; ordering belongs where the message is
-   * durable, not in a caller's stack frame.
-   *
-   * This is the only writer of `canonical_turns` rows. Three ingress paths call it: the Hermes
-   * lane (`telegram-external.ts`), the Telegram router's `materializeTurn` (`telegram-polling.ts`)
-   * and the Buzz mention path (`agentcpd.ts`). `IngressGuard` keeps a separate lifecycle in
-   * `inbound_messages.turn_claim_json`, which this class never reads or writes.
-   *
-   * A later message that arrives once this method has already produced an `IN_DOUBT` turn is
-   * refused twice over, and both refusals are the intended answer, not a gap (#693). It is not a
-   * legal extra source of the turn already claimed: `canonical_turn_sources_admission_matches_claim`
-   * (`schema.sql`) requires a source's `admission_audit_event_id` to equal its turn's own
-   * `claim_audit_event_id` — the one audit event every source in a claim-time batch actually
-   * shares, because the whole batch is written in the same transaction as the turn, from the same
-   * `audited.value`, below. A later, honestly-produced source cites a *different* audit event —
-   * its own admission is a fact the claim transaction never recorded — so it is refused, and so is
-   * any future coalescing code that tries to attach one the way an ordinary writer would.
-   *
-   * This is an equality check on a value, not a proof of when a row was written: a raw writer that
-   * reads `canonical_turns.claim_audit_event_id` back out and copies it into a new source row
-   * passes the check, because the two columns then genuinely agree. That is the same residual
-   * every trigger in this schema carries against a sufficiently privileged raw-SQL writer — one
-   * can always `DROP TRIGGER` too — and it is why `prompt_digest` is what actually has to hold:
-   * `prompt_digest` is fixed at claim time, `TurnPermit.issuance` signs over it, and
-   * `#settleFromReceipt`'s identity match compares a target's receipt against that same frozen
-   * value. A coalescing write — honest or a copied-id bypass alike — would have to either rewrite
-   * `prompt_digest` after the fact, breaking the receipt match for a turn the target may already be
-   * executing against the value that was there first, or leave it unchanged, which records the
-   * turn as having consumed a message it was never actually asked to answer. Neither is a fix; both
-   * corrupt what `prompt_digest` is for, regardless of whether the source row that produced the
-   * corruption got past the trigger honestly or by copying its way past it.
-   *
-   * And it is not a legal new turn either: refused below by `canonical_turns_one_unresolved` /
-   * `CONVERSATION_TURN_IN_DOUBT`, on purpose, not as an accidental side effect of the
-   * one-unresolved-turn hold — this method has no override for it. Ingress is not this strict:
-   * `/again` deliberately lets the owner start an independent second turn while an earlier one on
-   * the same conversation is still unresolved (`telegram-router.ts`, `overridesUnresolved`), and
-   * `IngressGuard.claimTurn()` admits it. `ConversationTurnCoordinator.claim()` has no matching
-   * override today, so the two paths disagree on this one point. That disagreement used to be
-   * unreachable and is now merely unreached: `claim()` has production callers, and the first turn
-   * either door admits makes the divergence live. It is still left unresolved here rather than
-   * guessed at. Whoever opens one of those doors has to decide then whether the
-   * one-unresolved-turn hold gains an `/again`-equivalent override or whether the coordinator
-   * stays stricter than ingress on purpose; either is a real decision and neither is this comment's
-   * to make. What is already true regardless of that decision: a later message is never a source of
-   * the turn already claimed — it is refused, once that decision is made, either as a new
-   * independent turn (matching `/again`) or as a hold violation (matching today's code), but never
-   * coalesced into the incumbent. Recourse for the caller belongs where the message is received,
-   * not here: the ingress ledger already parks a resend behind an unresolved claim and tells the
-   * owner to `/again` past it if they mean it now (#680, `telegram-router.ts`).
+   * Refuses rather than queues: ordering belongs where the message is durable. This is the only
+   * writer of `canonical_turns` rows; the Hermes Telegram lane (`telegram-external.ts`) and the Buzz
+   * mention path (`agentcpd.ts`) call it. A conversation with a turn whose outcome is unknown
+   * (`IN_DOUBT`) refuses a new claim (`CONVERSATION_TURN_IN_DOUBT`), and a later message is never
+   * coalesced into a turn already claimed: `prompt_digest` is fixed at claim time and the receipt
+   * match compares against it.
    */
   claim(input: {
     targetActorId: string;
     prompt: string;
     sources: readonly TurnSource[];
-    overrideIncumbentTurnRequestId?: string;
   }): Decision<TurnPermit> {
     if (input.sources.length === 0) {
       return deny(ReasonCode.INVALID_ARGUMENT, "a turn has to answer at least one message", {
@@ -954,139 +904,13 @@ export class ConversationTurnCoordinator {
       // This is also the "not a legal new turn" half of #693's answer: a later message never
       // joins the incumbent (see this method's docstring) and is refused here rather than queued
       // or coalesced, deliberately, every time this fires.
-      const unresolved = this.db.all<{ turn_request_id: string; target_binding_id: string;
-        target_attestation_id: string; binding_generation: number; source_nonce: string | null }>(
-        `SELECT t.turn_request_id, t.target_binding_id, t.target_attestation_id,
-                t.binding_generation,
-                CASE WHEN i.turn_claim_json IS NOT NULL
-                  AND json_extract(i.turn_claim_json, '$.repliedAt') IS NULL
-                  AND json_extract(i.turn_claim_json, '$.settledAt') IS NULL
-                  AND json_extract(i.turn_claim_json, '$.noReplyAt') IS NULL
-                  THEN s.source_nonce ELSE NULL END AS source_nonce
-           FROM canonical_turns t
-           LEFT JOIN canonical_turn_sources s ON s.turn_request_id = t.turn_request_id
-           LEFT JOIN inbound_messages i ON i.channel = s.source_channel AND i.nonce = s.source_nonce
-          WHERE t.target_actor_id = ? AND t.lifecycle_state = 'IN_DOUBT'
-          ORDER BY t.rowid, s.batch_ordinal`,
+      const incumbent = this.db.get<{ turn_request_id: string }>(
+        `SELECT turn_request_id FROM canonical_turns
+          WHERE target_actor_id = ? AND lifecycle_state = 'IN_DOUBT'
+          ORDER BY rowid DESC LIMIT 1`,
         [input.targetActorId],
       );
-      const incumbent = unresolved.at(-1);
-      let overrideEvidence: { channel: string; nonce: string; ingressTurnRequestId: string;
-        overriddenUnresolvedNonces: string[] } | null = null;
-      if (incumbent && input.overrideIncumbentTurnRequestId === incumbent.turn_request_id
-          && input.sources.length > 0) {
-        // The last source is the current /again delivery; earlier sources may be owner messages
-        // parked while the incumbent was unresolved. They must share this exact ingress claim.
-        const source = input.sources.at(-1)!;
-        const inbound = this.db.get<{ actor: string; payload_json: string | null;
-          turn_claim_json: string | null; claim_unambiguous: number }>(
-          `SELECT actor, payload_json, turn_claim_json,
-                  CASE WHEN json_valid(turn_claim_json) = 1 THEN NOT EXISTS (
-                    SELECT 1 FROM json_tree(turn_claim_json) WHERE typeof(key) = 'text'
-                    GROUP BY parent, key HAVING COUNT(*) > 1
-                  ) ELSE 0 END AS claim_unambiguous
-             FROM inbound_messages WHERE channel = ? AND nonce = ?`,
-          [source.channel, source.nonce],
-        );
-        try {
-          const payload: unknown = JSON.parse(inbound?.payload_json ?? "null");
-          const claim: unknown = JSON.parse(inbound?.turn_claim_json ?? "null");
-          if (inbound?.claim_unambiguous === 1 && source.channel === "telegram" && typeof payload === "object" && payload !== null
-              && !Array.isArray(payload) && typeof (payload as { text?: unknown }).text === "string"
-              && /^\/again(?:\s|$)/.test((payload as { text: string }).text)
-              && typeof claim === "object" && claim !== null && !Array.isArray(claim)) {
-            const proof = claim as Record<string, unknown>;
-            const bound = proof.canonicalTarget as Record<string, unknown> | null | undefined;
-            const nonces = proof.overriddenUnresolvedNonces;
-            const durableBatch = proof.batchConsumedNonces ?? [source.nonce];
-            const batchProven = Array.isArray(durableBatch)
-              && durableBatch.length === input.sources.length
-              && durableBatch.every((nonce, ordinal) => nonce === input.sources[ordinal]?.nonce)
-              && input.sources.every((item) => {
-              if (item.channel !== "telegram") return false;
-              const member = this.db.get<{ turn_claim_json: string | null; claim_unambiguous: number }>(
-                `SELECT turn_claim_json,
-                        CASE WHEN json_valid(turn_claim_json) = 1 THEN NOT EXISTS (
-                          SELECT 1 FROM json_tree(turn_claim_json) WHERE typeof(key) = 'text'
-                          GROUP BY parent, key HAVING COUNT(*) > 1
-                        ) ELSE 0 END AS claim_unambiguous
-                   FROM inbound_messages WHERE channel = ? AND nonce = ?`,
-                [item.channel, item.nonce],
-              );
-              const memberClaim: unknown = JSON.parse(member?.turn_claim_json ?? "null");
-              return member?.claim_unambiguous === 1
-                && typeof memberClaim === "object" && memberClaim !== null && !Array.isArray(memberClaim)
-                && (memberClaim as Record<string, unknown>).turnRequestId === proof.turnRequestId
-                && (memberClaim as Record<string, unknown>).sessionDigest === proof.sessionDigest
-                && (memberClaim as Record<string, unknown>).promptDigest === proof.promptDigest
-                && (memberClaim as Record<string, unknown>).deliveryStatus === "TURN_CLAIMED"
-                && JSON.stringify((memberClaim as Record<string, unknown>).batchConsumedNonces) === JSON.stringify(proof.batchConsumedNonces)
-                && JSON.stringify((memberClaim as Record<string, unknown>).batchUnconsumedNonces) === JSON.stringify(proof.batchUnconsumedNonces)
-                && JSON.stringify((memberClaim as Record<string, unknown>).overriddenUnresolvedNonces) === JSON.stringify(nonces)
-                && JSON.stringify((memberClaim as Record<string, unknown>).canonicalTarget) === JSON.stringify(bound);
-            });
-            const expectedNonces = [...new Set(unresolved.map((row) => row.source_nonce)
-              .filter((nonce): nonce is string => nonce !== null))];
-            const canonicalNonces = new Set(expectedNonces);
-            // v37 could leave an admitted /again claim without a canonical source. The router
-            // names it, but its presence in that list is not authority: re-read its unresolved
-            // ingress claim, owner and scope, and prove it has no canonical source of its own.
-            const completeIngressSet = Array.isArray(nonces) && nonces.every((nonce) => {
-              if (typeof nonce !== "string") return false;
-              if (canonicalNonces.has(nonce)) return true;
-              const extra = this.db.get<{ actor: string; turn_claim_json: string | null;
-                claim_unambiguous: number; ingress_only: number }>(
-                `SELECT actor, turn_claim_json,
-                        CASE WHEN json_valid(turn_claim_json) = 1 THEN NOT EXISTS (
-                          SELECT 1 FROM json_tree(turn_claim_json) WHERE typeof(key) = 'text'
-                          GROUP BY parent, key HAVING COUNT(*) > 1
-                        ) ELSE 0 END AS claim_unambiguous,
-                        NOT EXISTS (
-                          SELECT 1 FROM canonical_turn_sources s
-                           WHERE s.source_channel = inbound_messages.channel
-                             AND s.source_nonce = inbound_messages.nonce
-                        ) AS ingress_only
-                   FROM inbound_messages WHERE channel = ? AND nonce = ?`,
-                [source.channel, nonce],
-              );
-              const extraClaim: unknown = JSON.parse(extra?.turn_claim_json ?? "null");
-              if (extra?.actor !== inbound.actor || extra.claim_unambiguous !== 1
-                  || extra.ingress_only !== 1 || typeof extraClaim !== "object"
-                  || extraClaim === null || Array.isArray(extraClaim)) return false;
-              const claimed = extraClaim as Record<string, unknown>;
-              const sameScope = [proof.sessionDigest, proof.legacySessionDigest]
-                .filter((scope): scope is string => typeof scope === "string")
-                .some((scope) => claimed.sessionDigest === scope || claimed.legacySessionDigest === scope);
-              return sameScope && claimed.deliveryStatus === "TURN_CLAIMED"
-                && claimed.repliedAt == null && claimed.noReplyAt == null
-                && claimed.settledAt == null;
-            });
-            if (batchProven && proof.deliveryStatus === "TURN_CLAIMED"
-                && typeof proof.turnRequestId === "string" && proof.turnRequestId.length > 0
-                && proof.promptDigest === digestOf(input.prompt)
-                && bound && typeof bound === "object" && !Array.isArray(bound)
-                && bound.turnRequestId === proof.turnRequestId
-                && bound.promptDigest === proof.promptDigest
-                && bound.targetActorId === input.targetActorId
-                && bound.targetBindingId === target.target_binding_id
-                && bound.targetAttestationId === attestation.target_attestation_id
-                && bound.bindingGeneration === attestation.binding_generation
-                && bound.executorSessionId === attestation.executor_session_id
-                && bound.executorSessionIncarnation === attestation.executor_session_incarnation
-                && incumbent.target_binding_id === target.target_binding_id
-                && incumbent.target_attestation_id === attestation.target_attestation_id
-                && incumbent.binding_generation === attestation.binding_generation
-                && Array.isArray(nonces) && nonces.every((nonce) => typeof nonce === "string")
-                && new Set(nonces).size === nonces.length
-                && expectedNonces.every((nonce) => nonces.includes(nonce))
-                && completeIngressSet) {
-              overrideEvidence = { channel: source.channel, nonce: source.nonce,
-                ingressTurnRequestId: proof.turnRequestId, overriddenUnresolvedNonces: nonces as string[] };
-            }
-          }
-        } catch { /* Corrupt or absent ingress proof is never authority. */ }
-      }
-      if (incumbent && !overrideEvidence) {
+      if (incumbent) {
         return deny(
           ReasonCode.CONVERSATION_TURN_IN_DOUBT,
           "this conversation already has a turn whose outcome is unknown",
@@ -1109,8 +933,6 @@ export class ConversationTurnCoordinator {
         actor: input.targetActorId,
         evidence: {
           turnRequestId,
-          ...(overrideEvidence ? { overrideIncumbentTurnRequestId: incumbent?.turn_request_id,
-            ingressOverride: overrideEvidence } : {}),
           sources: input.sources.map(
             (source) => `${source.channel}:${source.nonce}#${source.attempt}`,
           ),
@@ -1139,7 +961,7 @@ export class ConversationTurnCoordinator {
           promptDigest,
           this.clock.nowIso(),
           claimAuditEventId,
-          overrideEvidence ? incumbent!.turn_request_id : null,
+          null,
         ],
       ));
 
@@ -1413,212 +1235,6 @@ export class ConversationTurnCoordinator {
       }));
   }
 
-  async reconcileIngressReceipt(
-    /** The ingress row whose claim this receipt may settle. The settlement is bound to it. */
-    source: { readonly channel: string; readonly nonce: string },
-    query: ReceiptLookupQuery,
-    /**
-     * The event-specific completion remains with the ingress ledger. The closure receives an
-     * `IngressReceiptSettlement`, never a plain receipt: it exists only after this coordinator's
-     * sealed port looked the receipt up and every immutable field below matched, and the guard
-     * refuses anything else (R1041-03).
-     *
-     * For `COMPLETED` the closure settles the claim and this method owes the reply: it enqueues
-     * the owner reply in the same transaction, then checks both halves are durable before it
-     * commits — every batch member settled by exactly this receipt, and the reply owed or already
-     * answered. The closure cannot write the reply, because only this coordinator holds the
-     * owner-reply authority.
-     */
-    settle: (settlement: IngressReceiptSettlement) => Decision<void>,
-  ): Promise<Decision<void>> {
-    let result: ReceiptLookupResult;
-    try {
-      result = await this.#lookupWithTimeout(query);
-    } catch {
-      return deny(
-        ReasonCode.INGRESS_TURN_OUTCOME_UNKNOWN,
-        "the authenticated target receipt could not be read, so the ingress turn stays unresolved",
-        { turnRequestId: query.turnRequestId },
-      );
-    }
-    if (!result.found) {
-      return deny(
-        ReasonCode.INGRESS_TURN_OUTCOME_UNKNOWN,
-        "the target has no terminal receipt for this ingress turn",
-        { turnRequestId: query.turnRequestId },
-      );
-    }
-    if (result.turnRequestId !== query.turnRequestId) {
-      return deny(ReasonCode.CONVERSATION_TURN_RECEIPT_WRONG_TURN, "receipt names a different turn", {
-        turnRequestId: query.turnRequestId,
-        receiptTurnRequestId: result.turnRequestId,
-      });
-    }
-    if (result.targetActorId !== query.targetActorId || result.promptDigest !== query.promptDigest ||
-        result.bindingGeneration !== query.bindingGeneration) {
-      return deny(ReasonCode.CONVERSATION_TURN_RECEIPT_WRONG_GENERATION, "receipt does not match this turn's actor, prompt, or generation", {
-        turnRequestId: query.turnRequestId,
-      });
-    }
-    if (result.targetBindingId !== query.targetBindingId) {
-      return deny(ReasonCode.CONVERSATION_TURN_RECEIPT_WRONG_BINDING, "receipt names a different target binding", {
-        turnRequestId: query.turnRequestId,
-      });
-    }
-    if (result.targetAttestationId !== query.targetAttestationId) {
-      return deny(ReasonCode.CONVERSATION_TURN_RECEIPT_WRONG_ATTESTATION, "receipt names a different target attestation", {
-        turnRequestId: query.turnRequestId,
-      });
-    }
-    if (result.executorSessionId !== query.executorSessionId ||
-        result.executorSessionIncarnation !== query.executorSessionIncarnation) {
-      return deny(ReasonCode.CONVERSATION_TURN_RECEIPT_WRONG_RUNTIME, "receipt names a different executor runtime", {
-        turnRequestId: query.turnRequestId,
-      });
-    }
-    const receipt = {
-      outcome: result.outcome,
-      receiptId: result.receiptId,
-      evidenceDigest: result.evidenceDigest,
-      reasonCode: result.reasonCode,
-    };
-    const replyText = result.content ?? null;
-    const settlement = issueIngressReceiptSettlement(this.#ownerReplies, this.db, {
-      channel: source.channel,
-      nonce: source.nonce,
-      query,
-      receipt,
-    });
-    try {
-      // Both outcomes redeem inside a transaction on this coordinator's own handle, which is what
-      // the guard requires: a settlement handed to another database's guard is refused there.
-      // `ABORTED` carries no reply obligation and writes exactly what it always has.
-      if (receipt.outcome === "ABORTED") {
-        return this.db.txDecision(() => {
-          const settled = settle(settlement);
-          return settled;
-        });
-      }
-      // A completed target receipt has an owner-reply obligation (#1036): the claim's settlement
-      // and the reply land in this one transaction or neither does.
-      let enqueued = false;
-      const decided = this.db.txDecision(() => {
-        const settled = settle(settlement);
-        if (!settled.allowed) return settled;
-        // Read back, independently of what the closure reports: every member of the claim's frozen
-        // batch is bound to this exact turn — the claim the receipt was asked about, not merely one
-        // carrying matching receipt fields (R1041-03, round 2) — and records this exact receipt.
-        const members = this.#ingressBatch(source.channel, source.nonce);
-        const unsettled = members.find((nonce) =>
-          !this.#ingressClaimBoundTo(source.channel, nonce, query) ||
-          !this.#ingressClaimSettledBy(source.channel, nonce, receipt));
-        if (unsettled !== undefined) {
-          return deny(
-            ReasonCode.INGRESS_TURN_OUTCOME_UNKNOWN,
-            "the ingress settlement did not settle every claimed message of this turn by this receipt, so neither write stands",
-            { turnRequestId: query.turnRequestId, channel: source.channel, nonce: unsettled },
-          );
-        }
-        const reply = enqueueOwnerReply(this.#ownerReplies, this.db, this.clock, {
-          turnRequestId: query.turnRequestId,
-          ledger: "INGRESS_CLAIM",
-          targetActorId: query.targetActorId,
-          sources: members.map((nonce) => ({ channel: source.channel, nonce })),
-          receipt: {
-            authority: "HERMES_TARGET",
-            receiptId: receipt.receiptId,
-            evidenceDigest: receipt.evidenceDigest,
-            reasonCode: receipt.reasonCode,
-          },
-          replyText,
-          handlerRunning: (member) => turnHandlerRunning(this.db, member.channel, member.nonce),
-        });
-        if (!reply.allowed) return deny(reply.reasonCode, reply.message, reply.evidence);
-        enqueued = reply.value.status === "ENQUEUED";
-        return settled;
-      });
-      if (decided.allowed && enqueued) this.#announceOwnerReply();
-      return decided;
-    } finally {
-      withdrawIngressReceiptSettlement(settlement);
-    }
-  }
-
-  /**
-   * Whether the message's durable claim belongs to exactly this turn: its turn id, and the Hermes
-   * receipt identity frozen into it at claim time, field for field.
-   */
-  #ingressClaimBoundTo(channel: string, nonce: string, query: ReceiptLookupQuery): boolean {
-    const row = this.db.get<{ turn_claim_json: string | null }>(
-      `SELECT turn_claim_json FROM inbound_messages WHERE channel = ? AND nonce = ?`,
-      [channel, nonce],
-    );
-    let claim: { turnRequestId?: unknown; receiptIdentity?: Record<string, unknown> | null } | null;
-    try {
-      claim = JSON.parse(row?.turn_claim_json ?? "null") as typeof claim;
-    } catch {
-      return false;
-    }
-    const bound = claim?.receiptIdentity;
-    if (claim?.turnRequestId !== query.turnRequestId || !bound || typeof bound !== "object") return false;
-    return bound["turnRequestId"] === query.turnRequestId &&
-      bound["targetActorId"] === query.targetActorId &&
-      bound["promptDigest"] === query.promptDigest &&
-      bound["bindingGeneration"] === query.bindingGeneration &&
-      bound["targetBindingId"] === query.targetBindingId &&
-      bound["targetAttestationId"] === query.targetAttestationId &&
-      bound["executorSessionId"] === query.executorSessionId &&
-      bound["executorSessionIncarnation"] === query.executorSessionIncarnation;
-  }
-
-  /**
-   * The messages one ingress claim consumed, read from the claim's own frozen batch list
-   * (`inbound_messages_override_authority_immutable`). Anything else reads as the message alone.
-   */
-  #ingressBatch(channel: string, nonce: string): readonly string[] {
-    const row = this.db.get<{ turn_claim_json: string | null }>(
-      `SELECT turn_claim_json FROM inbound_messages WHERE channel = ? AND nonce = ?`,
-      [channel, nonce],
-    );
-    let batch: unknown;
-    try {
-      batch = (JSON.parse(row?.turn_claim_json ?? "null") as { batchConsumedNonces?: unknown } | null)
-        ?.batchConsumedNonces;
-    } catch {
-      return [nonce];
-    }
-    if (!Array.isArray(batch) || !batch.every((member): member is string => typeof member === "string") ||
-        !batch.includes(nonce)) {
-      return [nonce];
-    }
-    return [...new Set(batch)];
-  }
-
-  /** Whether this message's claim now records the settlement this exact receipt makes. */
-  #ingressClaimSettledBy(
-    channel: string,
-    nonce: string,
-    receipt: { receiptId: string; evidenceDigest: string },
-  ): boolean {
-    const row = this.db.get<{ turn_claim_json: string | null }>(
-      `SELECT turn_claim_json FROM inbound_messages WHERE channel = ? AND nonce = ?`,
-      [channel, nonce],
-    );
-    try {
-      const claim = JSON.parse(row?.turn_claim_json ?? "null") as {
-        settledAt?: unknown;
-        settlement?: unknown;
-        hermesReceipt?: { outcome?: unknown; receiptId?: unknown; evidenceDigest?: unknown };
-      } | null;
-      return typeof claim?.settledAt === "string" && claim.settlement === REPLY_OUTBOX_SETTLEMENT &&
-        claim.hermesReceipt?.outcome === "COMPLETED" &&
-        claim.hermesReceipt.receiptId === receipt.receiptId &&
-        claim.hermesReceipt.evidenceDigest === receipt.evidenceDigest;
-    } catch {
-      return false;
-    }
-  }
-
   /**
    * Sweeps every `IN_DOUBT` turn once, asking `this.#receiptPort` about each — the write half of
    * contract 6, and the one settlement path that does not take a `TurnPermit`.
@@ -1662,8 +1278,8 @@ export class ConversationTurnCoordinator {
    * second review found that difference used to be invisible, which made a port that fails on
    * every call indistinguishable from one with nothing to report.
    *
-   * The turns it sweeps are the ones `claim()` wrote for the Hermes lane (`telegram-external.ts`),
-   * the Telegram router (`telegram-polling.ts`) and the Buzz mention path (`agentcpd.ts`). A
+   * The turns it sweeps are the ones `claim()` wrote for the Hermes lane (`telegram-external.ts`)
+   * and the Buzz mention path (`agentcpd.ts`). A
    * matched `COMPLETED` receipt settles the turn and writes its owner-reply item
    * (`owner-reply-outbox.ts`), addressed to the turn's own ingress conversation, in one
    * transaction; a turn whose reply cannot be addressed stays `IN_DOUBT`. The item carries the

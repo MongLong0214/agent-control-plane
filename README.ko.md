@@ -132,8 +132,6 @@ node dist/daemon/agentcpd.js
 | `agentctl project list` / `project retire <id> <reason>` | 프로젝트 조회 또는 폐기 |
 | `agentctl run list [state]` / `run show <runId>` | run 조회 |
 | `agentctl run cancel <runId> <reason>` | run과 그 태스크 그래프 취소 |
-| `agentctl run export <runId>` | 호스트에 앵커링된 run 증거 내보내기 |
-| `agentctl baseline export --from <ISO> --to <ISO>` | 기간별 증거 baseline 내보내기 |
 | `agentctl owner approve <runId> <item>` | 사람 게이트에 대한 오너 결정 기록 |
 | `agentctl capacity show` | 프로바이더 용량과 admission |
 | `agentctl continuity status` | continuity 모드와 역할 커버리지 |
@@ -252,7 +250,7 @@ CI는 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)입니다. 한 job�
 
 ## 문서
 
-[운영](docs/OPERATIONS.md) · [launchd 배포](deploy/README.md) · [오너 액션](docs/ops/owner-actions.md) · [보안](docs/SECURITY.md) · [리뷰어 egress](docs/reviewer-egress.md) · [용량 소스](docs/capacity-source.md) · [run 증거 내보내기](docs/run-evidence-export.md) · [설계 결정](docs/design-decisions.md) · [ADR](docs/adr/) · [PRD](docs/prd/) · [용어](docs/TERMINOLOGY.md) · [변경 이력](CHANGELOG.md)
+[운영](docs/OPERATIONS.md) · [launchd 배포](deploy/README.md) · [오너 액션](docs/ops/owner-actions.md) · [보안](docs/SECURITY.md) · [리뷰어 egress](docs/reviewer-egress.md) · [용량 소스](docs/capacity-source.md) · [설계 결정](docs/design-decisions.md) · [ADR](docs/adr/) · [PRD](docs/prd/) · [용어](docs/TERMINOLOGY.md) · [변경 이력](CHANGELOG.md)
 
 ## 라이선스
 

@@ -1,5 +1,4 @@
-import { randomUUID } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 
@@ -109,29 +108,6 @@ const validatePath = (root: string): void => {
   privateDirectory(namespace());
   privateDirectory(capsule);
   privateDirectory(root);
-};
-
-/** Fresh, empty root only: no credential discovery, import, copying, login, or cleanup. */
-export const provisionReviewerCodexHome = (): string => {
-  const parent = dirname(namespace());
-  try { mkdirSync(parent, { mode: 0o700 }); } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-  }
-  privateDirectory(parent);
-  try { mkdirSync(namespace(), { mode: 0o700 }); } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-  }
-  privateDirectory(namespace());
-  const capsule = join(namespace(), randomUUID());
-  mkdirSync(capsule, { mode: 0o700 });
-  const root = join(capsule, "home");
-  mkdirSync(root, { mode: 0o700 });
-  validatePath(root);
-  const stat = privateDirectory(root);
-  const owner = privateDirectory(capsule);
-  writeFileSync(join(capsule, "identity.json"), JSON.stringify({ root, dev: stat.dev, ino: stat.ino,
-    capsuleDev: owner.dev, capsuleIno: owner.ino }), { flag: "wx", mode: 0o600 });
-  return root;
 };
 
 /**

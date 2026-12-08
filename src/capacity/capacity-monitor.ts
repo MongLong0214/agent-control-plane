@@ -6,7 +6,7 @@ import type { Db } from "../db/database.ts";
 import type { Role } from "../domain/types.ts";
 import type { CapacityBucket, CapacityReading, ProviderRegistry, RoleCapacityBinding } from "../runtime/provider.ts";
 import type { Telemetry } from "../telemetry/telemetry.ts";
-import { USAGE_PROVIDERS, accountDigestOfSource } from "./usage-collectors.ts";
+import { accountDigestOfSource } from "./usage-collectors.ts";
 
 export type AllocationAdmission = "OPEN" | "CONSERVE" | "SUSPENDED";
 
@@ -1001,53 +1001,9 @@ export class CapacityMonitor {
       .filter((c): c is ProviderCapacity => c !== null);
   }
 
-  /**
-   * Providers that can actually serve a capability right now.
-   *
-   * §14.3 — a bucket whose remaining quota is unknown is not routable. Checking only the
-   * capability string would route against `remainingPercent: null` whenever some *other*
-   * bucket happened to carry a number.
-   */
-  providersFor(capability: string): ProviderCapacity[] {
-    return this.all().filter(
-      (c) =>
-        // Role-scoped providers stay out of role-less capability selection by design: their
-        // capacity is per role (`currentForRole`), so there is no provider-wide reading to
-        // route on. The `representative` read below answers `isProduction` for the ones that
-        // remain, without `require`'s role refusal turning a provider-level question into a throw.
-        !this.providers.hasRoleScoped(c.provider) &&
-        this.providers.representative(c.provider)?.isProduction === true &&
-        c.runtimeHealth !== "UNAVAILABLE" &&
-        c.buckets.some((bucket) => bucket.capabilities.includes(capability)),
-    );
-  }
-
-  /** Exposed so the coverage planner applies the same routability rule. */
-  /**
-   * Whether capacity has anything to say about this provider at all.
-   *
-   * "no capacity reading" and "not covered" are different facts, and reading the first as the
-   * second evicts a session whose provider was never quota-managed. The generation-1 CEO is
-   * recorded as `provider: "hermes"`, no collector ever writes a snapshot for it, and the
-   * reconciliation predicate therefore judged a healthy bound CEO uncovered on every pass.
-   */
-  manages(provider: string): boolean {
-    // Registered adapters, plus every provider capacity has a vocabulary for. The second half
-    // matters: a provider named in `UsageProvider` but not yet registered would otherwise land
-    // on the "nothing to say" side and be exempted from the reading it genuinely needs. Only a
-    // provider capacity was never built to measure — the bootstrap CEO runtime — is exempt.
-    return this.providers.has(provider) || (USAGE_PROVIDERS as readonly string[]).includes(provider);
-  }
-
   isRoutableFor(capacity: ProviderCapacity, _capability: string): boolean {
     // Quota and missing observations do not stop execution; a known outage still does.
     return capacity.runtimeHealth !== "UNAVAILABLE";
-  }
-
-  /** Whether any applicable window is unread; a separate known window may still be exhausted. */
-  hasUnknownQuotaFor(capacity: ProviderCapacity, capability: string): boolean {
-    const applicable = this.applicableBucketsFor(capacity, capability);
-    return applicable.length === 0 || applicable.some((bucket) => !Number.isFinite(bucket.remainingPercent));
   }
 
   /** One observed exhausted window is evidence against an incumbent using this capability. */
@@ -1061,93 +1017,6 @@ export class CapacityMonitor {
 
   private applicableBucketsFor(capacity: ProviderCapacity, capability: string): CapacityBucket[] {
     return capacity.buckets.filter((bucket) => bucket.capabilities.includes(capability));
-  }
-
-  /**
-   * §14.5 — priority order is fixed but the reserve is dynamic. The reserve is the
-   * share of a bucket withheld from lower-priority demand, derived from how much
-   * higher-priority demand is expected before the next reset. No fixed 30%.
-   */
-  dynamicReserve(
-    provider: string,
-    demand: DynamicReserveDemand,
-  ): number {
-    const capacity = this.current(provider);
-    if (!capacity) return 1;
-    const reserves = this.dynamicReserveByBucket(capacity, demand);
-    return reserves.length === 0 ? 1 : Math.max(...reserves.map((reserve) => reserve.reserve));
-  }
-
-  /**
-   * Per-window reserve facts; callers must not erase distinct reset horizons into one minimum.
-   *
-   * `measured` carries the provenance the number cannot: `false` on every branch that withholds
-   * the whole window because an input was absent or unusable, `true` only where a share was
-   * computed from observed demand and burn. A caller that wants to bound the reserve by the
-   * admission ladder has to know which it is holding, and `reserve === 1` answers a different
-   * question -- a computed share is clamped to 1 as well.
-   */
-  dynamicReserveByBucket(
-    capacity: ProviderCapacity,
-    demand: DynamicReserveDemand,
-  ): Array<{ bucketId: string; reserve: number; measured: boolean }> {
-    // Types protect product callers, but evidence crossing a process boundary can still be
-    // malformed at runtime. An absent role-demand object is unknown demand, never zero.
-    const unmeasured = (bucketId: string) => ({ bucketId, reserve: 1, measured: false });
-    const roleDemand = demand.roleDemand;
-    if (!roleDemand) return capacity.buckets.map((bucket) => unmeasured(bucket.id));
-    const inputs = [
-      demand.criticalRoleInvocations,
-      demand.expectedReviews,
-      demand.inFlightRuns,
-      demand.burnRatePercentPerHour,
-      roleDemand.ceo,
-      roleDemand.cto,
-      roleDemand.reviewer,
-    ];
-    if (inputs.some((input) => !Number.isFinite(input) || input < 0)) {
-      // A malformed demand observation is not zero demand. Preserve every window until
-      // the caller can provide the measured facts §14.5 requires.
-      return capacity.buckets.map((bucket) => unmeasured(bucket.id));
-    }
-    const weighted =
-      demand.criticalRoleInvocations * 2 +
-      demand.expectedReviews * 3 +
-      demand.inFlightRuns +
-      roleDemand.ceo * 5 +
-      roleDemand.cto * 4 +
-      roleDemand.reviewer * 3;
-    if (!Number.isFinite(weighted)) return capacity.buckets.map((bucket) => unmeasured(bucket.id));
-    const nowMs = new Date(this.clock.nowIso()).getTime();
-    return capacity.buckets.map((bucket) => {
-      // Unknown quota is never imagined as headroom. Lower-priority work must preserve
-      // the whole window until a usable observation exists.
-      if (
-        bucket.remainingPercent === null ||
-        !Number.isFinite(bucket.remainingPercent) ||
-        bucket.remainingPercent < 0
-      ) return unmeasured(bucket.id);
-      const resetMs = bucket.resetAt ? new Date(bucket.resetAt).getTime() : Number.NaN;
-      // A lower-priority router cannot manufacture a reset horizon. A missing, malformed,
-      // or already elapsed reset must therefore protect the whole bucket until it is
-      // observed again with a usable horizon.
-      if (!Number.isFinite(resetMs) || resetMs <= nowMs) return unmeasured(bucket.id);
-      const horizonHours = (resetMs - nowMs) / (60 * 60 * 1000);
-      if (!Number.isFinite(horizonHours) || horizonHours <= 0) return unmeasured(bucket.id);
-      const burn = demand.burnRatePercentPerHourByBucket
-        ? (demand.burnRatePercentPerHourByBucket[bucket.id] ?? Number.NaN)
-        : demand.burnRatePercentPerHour;
-      // A known aggregate cannot certify a different, unmeasured quota window. Preserve
-      // that bucket until it has its own burn observation.
-      if (!Number.isFinite(burn) || burn < 0) return unmeasured(bucket.id);
-      const expectedBurn = burn * horizonHours;
-      if (!Number.isFinite(expectedBurn)) return unmeasured(bucket.id);
-      const demandShare = weighted / (weighted + Math.max(1, bucket.remainingPercent));
-      const burnShare = expectedBurn / Math.max(1, bucket.remainingPercent + expectedBurn);
-      const reserve = demandShare + burnShare;
-      if (![demandShare, burnShare, reserve].every(Number.isFinite)) return unmeasured(bucket.id);
-      return { bucketId: bucket.id, reserve: Math.min(1, reserve), measured: true };
-    });
   }
 
   /** Burn for a provider without role-scoped adapters, from its persisted readings. */

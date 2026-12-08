@@ -4,8 +4,7 @@ import { MAX_MCP_LINE_BYTES } from "../core/mcp-limits.ts";
 import { recordBootstrapServingRuntime } from "../bootstrap/bootstrap-runtime-observation.ts";
 import { readBuzzSubscriberConfig } from '../buzz/buzz-mention-subscriber.ts';
 import { CanonicalSessionRegistry } from '../registry/canonical-session-registry.ts';
-import { canonicalCtoRotations, drainingRotationFor, inFlightFromPreviousHolder, liveRunIdsOwnedBySession } from "../registry/canonical-cto-rotation.ts";
-import { CTO_REFRESH_HOLD_METHOD, createCtoRefreshHolds } from "./cto-refresh-hold.ts";
+import { drainingRotationFor, inFlightFromPreviousHolder, liveRunIdsOwnedBySession } from "../registry/canonical-cto-rotation.ts";
 import { outboxDeliveryReadback, type OutboxMessage } from "../outbox/outbox.ts";
 import type { CeoNoticeAttempt } from "../outbox/ceo-notification-route.ts";
 import { randomUUID, timingSafeEqual } from "node:crypto";
@@ -111,7 +110,6 @@ import {
   BuzzActorIngress,
   IngressGuard,
   ingressSignature,
-  isTransportRetentionUnknown,
   type IngressPolicy,
 } from "../ingress/ingress-guard.ts";
 import {
@@ -134,23 +132,15 @@ import {
   type PeerProofCto,
 } from "../ingress/buzz-message.ts";
 import {
-  configuredTelegramExternalConsumerConfig,
-  configuredTelegramLongPollConfig,
-  startTelegramLongPollListener,
-  type TelegramBotTransport,
-  type TelegramExternalConsumerConfig,
-  type TelegramLongPollStartOptions,
-  type TelegramLongPollListener,
-} from "../ingress/telegram-polling.ts";
-import {
   TELEGRAM_EXTERNAL_MAX_REQUEST_BYTES,
   TELEGRAM_EXTERNAL_SOCKET_NAME,
   TelegramExternalUpdateLane,
+  configuredTelegramExternalConsumerConfig,
   type TelegramExternalAnswer,
+  type TelegramExternalConsumerConfig,
 } from "../ingress/telegram-external.ts";
-import type { TelegramDirectAnswer } from "../ingress/telegram-router.ts";
 import { Role, SessionLifecycle, roleKeyFor, type RoleBinding } from "../domain/types.ts";
-import type { HandoffPackage, SessionLaunchCredential, SessionLaunchPin } from "../cto/cto-lifecycle.ts";
+import type { SessionLaunchCredential, SessionLaunchPin } from "../cto/cto-lifecycle.ts";
 import type { SessionRegistry } from "../session/session-registry.ts";
 import type { AuditLog } from "../db/audit.ts";
 import { createRequire } from "node:module";
@@ -300,11 +290,6 @@ export const operatorMethodBudgetMs = (method: string, configured: number): numb
   return Math.max(1, Math.round(stated * scale));
 };
 
-/** The widest server-side budget any method may take; the client has to outlast it. */
-export const MAX_OPERATOR_METHOD_BUDGET_MS = Math.max(
-  DEFAULT_OPERATOR_REQUEST_TIMEOUT_MS,
-  ...Object.values(OPERATOR_METHOD_BUDGET_MS),
-);
 // A normal handoff package remains deliverable for thirty minutes. Do not make its recipient's
 // one-time bootstrap proof expire sooner than the package it must acknowledge.
 const SESSION_LAUNCH_TTL_MS = 30 * 60_000;
@@ -843,8 +828,6 @@ export interface LocalOperatorSocketOptions {
    * server-configured CLI owner allowlist; absent on a parked daemon.
    */
   canonicalCto?: CanonicalCtoOperator;
-  /** `ctoRefresh.hold`: takes the project's refresh hold for the connection that asked, owner only; absent on a parked daemon. */
-  ctoRefreshHold?: (projectId: string, socket: Socket, holderPid: number | null) => Decision<unknown>;
   // No `claimCanonicalCto` option on this bearer-token-authenticated socket (#760): a process may
   // prove who it is, but it cannot approve itself, so the claiming connection cannot sit on this
   // credential surface at all, not even behind its own kernel-credential check layered on top. It
@@ -1721,8 +1704,7 @@ export const createBuzzMessageIngress = (
   // only when it is given a resolver, and this composition never was -- so the live Buzz claim
   // (`msg_b4177e7ec603...`, 2026-09-13) carries `deliveryStatus`, three digests and no
   // `canonicalTarget`, and `canonicalTargetForClaim("buzz", nonce)` can only answer null for it.
-  // Without this line the bridge below is a call that always refuses, which is the shape
-  // `telegram-polling.ts` already met once and named: a writer that cannot write.
+  // Without this line the bridge below is a call that always refuses: a writer that cannot write.
   const guard = new IngressGuard(cp.db, cp.clock, cp.audit, { buzz: policy }, {
     canonicalTargetForClaim: (identity) => {
       const target = canonicalTurnTarget(cp);
@@ -2965,9 +2947,8 @@ export const assertCanonicalRoomsAreSubscribed = (
   }
 };
 
-export const CANONICAL_CTO_ROTATE_METHOD = "canonicalCto.rotate";
 export const CANONICAL_CTO_STATUS_METHOD = "canonicalCto.status";
-export type CanonicalCtoOperator = (method: "rotate" | "status", params: Record<string, unknown>, actor: string) => Decision<unknown>;
+export type CanonicalCtoOperator = (method: "status", params: Record<string, unknown>, actor: string) => Decision<unknown>;
 
 /** `operator` for the server-configured CLI owner only; every other authenticated operator is refused before params are read. */
 export const ownerOnlyCanonicalCtoOperator = (
@@ -2977,7 +2958,7 @@ export const ownerOnlyCanonicalCtoOperator = (
 ): CanonicalCtoOperator => (method, params) =>
   cp.ownerAuthority.isAllowedActor("cli", operatorActor)
     ? operator(method, params, operatorActor)
-    : deny(ReasonCode.INGRESS_ACTOR_NOT_ALLOWLISTED, "canonical CTO rotation requires an allowlisted CLI owner", {});
+    : deny(ReasonCode.INGRESS_ACTOR_NOT_ALLOWLISTED, "canonical CTO status requires an allowlisted CLI owner", {});
 
 /** The daemon's running Buzz receivers, read when asked: either is null until it starts and stays as it was once closed. */
 export type CanonicalCtoReception = () => {
@@ -2986,8 +2967,7 @@ export type CanonicalCtoReception = () => {
 };
 
 /**
- * v58 — the owner's canonical CTO switchover (`CtoLifecycle.prepareCanonicalSwitchover`) and its read-back: the project's canonical
- * conversation and generation, its ACTIVE binding, its rotations, and whether the Buzz mention subscriber would
+ * The canonical CTO read-back: the project's canonical conversation and generation, its ACTIVE binding, and whether the Buzz mention subscriber would
  * deliver to that binding's session now (`judgeBuzzMentionIdentity`, the same judgement the subscriber asks before
  * every delivery). That verdict is registry eligibility only, so `buzz.reception` reads beside it what the daemon's
  * own receivers show for the holder's Buzz identity: whether its subscriber connection is authenticated and
@@ -2999,23 +2979,10 @@ export const canonicalCtoOperator = (
   cp: ControlPlane,
   canonicalSessions: readonly CanonicalAdoptableSession[] | null,
   reception: CanonicalCtoReception = () => ({ subscriber: null, ingress: null }),
-): CanonicalCtoOperator => (method, params, actor) => {
+): CanonicalCtoOperator => (_method, params) => {
   const projectId = params["projectId"];
   if (typeof projectId !== "string" || projectId.length === 0) {
     return deny(ReasonCode.INVALID_ARGUMENT, "projectId is required", {});
-  }
-  if (method === "rotate") {
-    const keys = Object.keys(params).filter((name) => name !== "handoff").sort().join(",");
-    const handoff = params["handoff"];
-    if (keys !== "expectedGeneration,projectId,toSessionUuid" || typeof params["toSessionUuid"] !== "string" ||
-        typeof params["expectedGeneration"] !== "number" ||
-        (handoff !== undefined && (handoff === null || typeof handoff !== "object" || Array.isArray(handoff)))) {
-      return deny(ReasonCode.INVALID_ARGUMENT, "rotate takes projectId, toSessionUuid, expectedGeneration and, forward, a handoff package", {});
-    }
-    return cp.cto.prepareCanonicalSwitchover({
-      projectId, toSessionUuid: params["toSessionUuid"], expectedGeneration: params["expectedGeneration"],
-      ...(handoff === undefined ? {} : { handoff: handoff as HandoffPackage }),
-    }, actor);
   }
   if (Object.keys(params).length !== 1) return deny(ReasonCode.INVALID_ARGUMENT, "status takes exactly projectId", {});
   const holder = new CanonicalSessionRegistry(cp.db).holder(projectId);
@@ -3046,7 +3013,6 @@ export const canonicalCtoOperator = (
     buzz: judged === null ? null : judged.verdict === "ADMITTED"
       ? { verdict: judged.verdict, sessionId: judged.binding.sessionId, generation: judged.binding.bindingGeneration, reception: heard }
       : { verdict: judged.verdict, reason: judged.reason, reception: heard },
-    rotations: canonicalCtoRotations(cp.db, projectId).slice(0, 5),
   });
 };
 
@@ -3072,15 +3038,10 @@ export const startDaemonOperatorSocket = (
   const bootstrap = options.bootstrapHermes;
   const adopt = options.adoptHermesIncumbent;
   const canonicalCto = options.canonicalCto;
-  const ctoRefreshHolds = createCtoRefreshHolds();
   return startOperatorSocket(daemon, stateDir, credential, {
     ...options,
-    // v58 — the bearer authenticates the CLI; only the server-configured owner may rotate or read a rotation.
+    // The bearer authenticates the CLI; only the server-configured owner may read the canonical CTO status.
     ...(canonicalCto ? { canonicalCto: ownerOnlyCanonicalCtoOperator(cp, operatorActor, canonicalCto) } : {}),
-    // The refresh hold is the owner's too; one in-memory map for this daemon's life.
-    ctoRefreshHold: (projectId, socket, holderPid) => cp.ownerAuthority.isAllowedActor("cli", operatorActor)
-      ? ctoRefreshHolds.acquire(projectId, socket, holderPid)
-      : deny(ReasonCode.INGRESS_ACTOR_NOT_ALLOWLISTED, "a CTO refresh hold requires an allowlisted CLI owner", {}),
     ...(bootstrap ? { bootstrapHermes: (params: Record<string, unknown>) => {
       if (cp.bindings.history(Role.CEO).length > 0 &&
           !cp.ownerAuthority.isAllowedActor("cli", operatorActor)) {
@@ -4077,41 +4038,22 @@ const serveOperatorRequest = (
         });
         return;
       }
-      if (method === CANONICAL_CTO_ROTATE_METHOD || method === CANONICAL_CTO_STATUS_METHOD) {
+      if (method === CANONICAL_CTO_STATUS_METHOD) {
         if (!options.canonicalCto) {
-          return finish(deny(ReasonCode.OPERATOR_METHOD_NOT_ALLOWED, "canonical CTO rotation is not enabled on this socket", {}));
+          return finish(deny(ReasonCode.OPERATOR_METHOD_NOT_ALLOWED, "canonical CTO status is not enabled on this socket", {}));
         }
         if (!daemon.lock.held()) {
-          return finish(deny(ReasonCode.DAEMON_LOCK_LOST, "daemon lock is not held for canonical CTO rotation", {}));
+          return finish(deny(ReasonCode.DAEMON_LOCK_LOST, "daemon lock is not held for canonical CTO status", {}));
         }
         const params = operatorRequestParams(value);
         if (!params) return finish(deny(ReasonCode.INVALID_ARGUMENT, "canonical CTO parameters are invalid", {}));
         try {
-          return finish(options.canonicalCto(method === CANONICAL_CTO_ROTATE_METHOD ? "rotate" : "status", params, peer.value.actor));
+          return finish(options.canonicalCto("status", params, peer.value.actor));
         } catch (error) {
           return finish(deny(ReasonCode.INTERNAL_ERROR, "canonical CTO request failed", {
             error: error instanceof Error ? error.message : String(error),
           }));
         }
-      }
-      if (method === CTO_REFRESH_HOLD_METHOD) {
-        if (!options.ctoRefreshHold) return finish(deny(ReasonCode.OPERATOR_METHOD_NOT_ALLOWED, "CTO refresh holds are not enabled on this socket", {}));
-        if (!daemon.lock.held()) return finish(deny(ReasonCode.DAEMON_LOCK_LOST, "daemon lock is not held for a CTO refresh hold", {}));
-        const params = operatorRequestParams(value);
-        const projectId = params?.["projectId"];
-        const holderPid = params?.["holderPid"];
-        if (typeof projectId !== "string" || projectId.length === 0 || (holderPid !== undefined && !Number.isSafeInteger(holderPid))) {
-          return finish(deny(ReasonCode.INVALID_ARGUMENT, "ctoRefresh.hold takes a projectId and, optionally, the holder's pid", {}));
-        }
-        const held = options.ctoRefreshHold(projectId, socket, typeof holderPid === "number" ? holderPid : null);
-        if (!held.allowed) return finish(held);
-        // Answered, and the connection stays open: it is the hold, and closing it releases it.
-        settled = true;
-        if (timeout) clearTimeout(timeout);
-        frame.dispose();
-        socket.write(`${JSON.stringify(held)}\n`);
-        socket.resume();
-        return;
       }
       // `actor.claimCanonicalCto` does not dispatch here (#760): a process may prove who it is,
       // but it cannot approve itself, so the claiming connection is kept off this bearer-token
@@ -5355,156 +5297,7 @@ export const configuredBuzzMessageOwnerActors = (
 ];
 
 /**
- * The daemon's Telegram composition root. Tests may replace only the external transport; the
- * guard, sealed Hermes port, CEO receipt callback, durable response reader and poll service are
- * still assembled by the same factory `main` uses.
- */
-export type DaemonTelegramStartOptions = Omit<TelegramLongPollStartOptions, "onCeoApproved"> & {
-  transport?: TelegramBotTransport;
-};
-
-type DaemonTelegramComposition = {
-  finalizeApprovedRun(runId: string): void | Promise<unknown>;
-  setTelegramIngressStatus?(status: {
-    configured: boolean;
-    running: boolean;
-    disabledReason: string | null;
-    recoveryNonce?: string | null;
-  }): void;
-  attachTelegramIngressController?(controller: TelegramLongPollListener["service"]): void;
-  detachTelegramIngressController?(controller: TelegramLongPollListener["service"]): void;
-};
-
-export const startDaemonTelegramListener = async (
-  cp: ControlPlane,
-  config: Parameters<typeof startTelegramLongPollListener>[1],
-  daemon: DaemonTelegramComposition,
-  options: DaemonTelegramStartOptions = {},
-): Promise<TelegramLongPollListener> => {
-  const listener = await startTelegramLongPollListener(cp, config, {
-    ...options,
-    // The daemon attaches the recovery controller before the first poll can possibly stop.
-    start: false,
-    onCeoApproved: (runId) => daemon.finalizeApprovedRun(runId),
-    onRuntimeStatus: (status) => {
-      try {
-        daemon.setTelegramIngressStatus?.({
-          configured: true,
-          running: status.running,
-          disabledReason: status.running
-            ? null
-            : status.stopReason === "UNKNOWN_DELIVERY"
-              ? `listener stopped after an UNKNOWN reply delivery for nonce '${status.recoveryNonce}'; acknowledge this exact nonce to resume`
-              : status.stopReason === "NOT_STARTED"
-                ? "listener has not been started"
-                : "listener closed",
-          recoveryNonce: status.recoveryNonce,
-        });
-      } catch (error) {
-        // Health I/O is an observer of the loop. Report its failure without turning a running
-        // listener into a half-started one that the composition root no longer has a handle on.
-        options.onError?.(error);
-      }
-      options.onRuntimeStatus?.(status);
-    },
-  });
-  daemon.attachTelegramIngressController?.(listener.service);
-  if (options.start === false) {
-    const status = { running: false, stopReason: "NOT_STARTED", recoveryNonce: null } as const;
-    daemon.setTelegramIngressStatus?.({
-      configured: true,
-      running: false,
-      disabledReason: "listener has not been started",
-      recoveryNonce: null,
-    });
-    options.onRuntimeStatus?.(status);
-  } else {
-    listener.service.start();
-  }
-  return {
-    service: listener.service,
-    close: async () => {
-      try {
-        await listener.close();
-      } finally {
-        daemon.detachTelegramIngressController?.(listener.service);
-      }
-    },
-  };
-};
-
-/**
- * `startDaemonTelegramListener`, but a transport whose redelivery retention `IngressGuard`
- * cannot bound (#682, round 8) is refused as `null` rather than thrown.
- *
- * A supported, deliberately-configured transport — most commonly a self-hosted Bot API server
- * behind `ACP_TELEGRAM_API_BASE_URL` — can have a retention nobody here has measured, and the
- * guard now refuses to build a nonce floor it cannot bound. That refusal must not take the rest
- * of the daemon down with it: this operator configured Telegram on purpose, and MCP listeners,
- * Buzz and the operator door still have to come up. Any other failure is still a real bug and is
- * rethrown unchanged, so `main`'s own startup teardown still runs for it exactly as before.
- *
- * A separate top-level function rather than a nested `try`/`catch` inline in `main`: a nested
- * `try` that reassigns an outer `let` and conditionally rethrows is a real TypeScript control-flow
- * analysis gap (confirmed with a minimal reproduction against this repo's compiler) — the outer
- * variable narrows to `never` at the enclosing `catch` even though the value is reachable there.
- * One `await` of a plain function does not exhibit it.
- */
-const startDaemonTelegramListenerOrRefuse = async (
-  cp: ControlPlane,
-  config: Parameters<typeof startTelegramLongPollListener>[1],
-  daemon: DaemonTelegramComposition,
-  options: DaemonTelegramStartOptions,
-): Promise<{ listener: TelegramLongPollListener | null; disabledReason: string | null }> => {
-  try {
-    const listener = await startDaemonTelegramListener(cp, config, daemon, options);
-    process.stdout.write("Telegram ingress started\n");
-    return { listener, disabledReason: null };
-  } catch (error) {
-    if (!isTransportRetentionUnknown(error)) throw error;
-    // The reason travels with the outcome rather than being re-derived at the call site, so
-    // `health.json` (via `Daemon.setTelegramIngressStatus`, #682 round 8's second follow-up)
-    // says the same thing this stderr line does — a daemon that comes up healthy while a
-    // configured feature silently never started is exactly the gap that review found.
-    const disabledReason =
-      `transport's redelivery retention is not known for channel '${error.channel}'`;
-    process.stderr.write(
-      `Telegram ingress refused: its ${disabledReason}, so a safe nonce floor cannot be ` +
-        "established; continuing without Telegram ingress\n",
-    );
-    return { listener: null, disabledReason };
-  }
-};
-
-/**
- * `directHandler` returns a string, so a refusal has to be readable rather than thrown: the
- * owner is a person waiting in a chat, and an exception here would surface as a dropped
- * message. The reason code travels with the sentence so a refusal in the transcript can still
- * be traced to the branch that produced it.
- *
- * The return carries `answered` beside the text, and that is the whole of #639's residual fix.
- * Both branches produce a sentence the owner must see — silence after a timeout is worse than an
- * apology — but only one of them is the CEO answering. A bare string could not tell the ingress
- * layer which, so the reply's acceptance by Telegram resolved the turn either way, and a
- * `CEO_CONVERSATION_TIMEOUT` apology was indistinguishable from an answer in the row. Delivering
- * it and counting it as answered are now two separate things.
- */
-export const answerAsCeo = async (
-  port: CeoConversationPort,
-  text: string,
-): Promise<TelegramDirectAnswer> => {
-  const answered = await port.ask(text);
-  if (answered.allowed) return { answered: true, text: answered.value };
-  return {
-    answered: false,
-    reasonCode: answered.reasonCode,
-    text: `${ceoUnavailableSentence(answered.reasonCode)} (${answered.reasonCode})`,
-  };
-};
-
-/**
- * `answerAsCeo` with the contact boundary kept, which the Buzz path needs and Telegram's
- * `directHandler` signature cannot carry.
+ * Delivers an owner's text as a CEO turn, keeping the contact boundary.
  *
  * Whether the request crossed to the CEO peer is not derivable from the reason code — that is
  * the whole of #652 — and it decides whether the ingress claim closes or stays outstanding. A
@@ -6062,8 +5855,6 @@ export const ceoUnavailableSentence = (reasonCode: string): string => {
 export interface AgentcpdMainOptions {
   /** Test-only composition override; production calls `main()` without options. */
   config?: ControlPlaneConfig;
-  /** Test-only transport/lifecycle seam; production uses the real Bot API and stays alive. */
-  telegramStartOptions?: DaemonTelegramStartOptions;
   /** Allows a composition test to inspect the lock-held composition before shutting down. */
   waitForShutdown?: (
     shutdown: (signal: string) => Promise<void>,
@@ -6074,11 +5865,9 @@ export interface AgentcpdMainOptions {
 export interface AgentcpdMainContext {
   cp: ControlPlane;
   daemon: Daemon;
-  telegram: TelegramLongPollListener | null;
   /**
-   * The live CEO conversation port, exposed for the same reason `telegram` is: a composition
-   * test has to be able to stand a peer in front of the surface `main` actually wired, rather
-   * than assert against one it built itself.
+   * The live CEO conversation port: a composition test stands a peer in front of the surface
+   * `main` actually wired.
    */
   ceoConversation: CeoConversationPort | null;
 }
@@ -6224,10 +6013,7 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
   const hermesAdoptionConfiguration = Object.fromEntries(
     [...HERMES_ADOPTION_VARS, HERMES_GATEWAY_ENDPOINT_VAR].map((key) => [key, process.env[key]]),
   ) as Record<(typeof HERMES_ADOPTION_VARS)[number] | typeof HERMES_GATEWAY_ENDPOINT_VAR, string | undefined>;
-  // Both parsers refuse `ACP_TELEGRAM_EXTERNAL_CONSUMER=hermes` beside a bot token, here, before the
-  // control plane or any listener exists. In that mode the long-poll parser answers null.
   const telegramExternalConfig = configuredTelegramExternalConsumerConfig(config.ownerIdentities ?? []);
-  const telegramConfig = configuredTelegramLongPollConfig(config.ownerIdentities ?? []);
   // migrate-before-start — the lock first, then everything the doctor can already judge from files,
   // credentials and the registered checkouts, all before the control plane opens the database. Opening it
   // creates a missing file, switches a rollback-journal file to WAL, applies an approved migration and
@@ -6495,7 +6281,6 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
   let adoptedCeoTools: CanonicalSelfClaimListener | null = null;
   let hermesAutoAdoptionTimer: NodeJS.Timeout | null = null;
   let hermesBootstrap: HermesBootstrapAuthority | null = null;
-  let telegram: TelegramLongPollListener | null = null;
   let telegramExternal: LocalTelegramExternalIngress | null = null;
   // The in-flight `daemon.start()`, seen from every exit after the database is open. A stop (a signal after
   // the handlers exist, one recorded before they did, a start that failed, or one that threw) must not take
@@ -6518,7 +6303,6 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
         begin: () => daemon.beginStop(),
         closeListeners: async () => {
           if (hermesAutoAdoptionTimer) clearInterval(hermesAutoAdoptionTimer);
-          await telegram?.close();
           ownerReplies?.close();
           peerMessageNotices?.close();
           await telegramExternal?.close();
@@ -6966,32 +6750,7 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
         "Telegram external consumer lane not started: ACP_TELEGRAM_EXTERNAL_SECRET is not configured\n",
       );
     }
-    if (telegramConfig) {
-      const telegramStartOptions = options.telegramStartOptions ?? {};
-      const ceoConversation = listeners.ceoConversation;
-      const outcome = await startDaemonTelegramListenerOrRefuse(cp, telegramConfig, daemon, {
-        // §6.1 — ordinary conversation goes to the CEO. A test that supplies its own handler
-        // keeps it; production has none, which is how this route stayed unreachable.
-        onDirect: (input) => answerAsCeo(ceoConversation, input.text),
-        ...telegramStartOptions,
-        onError: (error) => {
-          process.stderr.write(`telegram ingress error: ${error instanceof Error ? error.message : String(error)}\n`);
-          telegramStartOptions.onError?.(error);
-        },
-      });
-      telegram = outcome.listener;
-      if (!outcome.listener) {
-        daemon.setTelegramIngressStatus({
-          configured: true,
-          running: false,
-          disabledReason: outcome.disabledReason,
-          recoveryNonce: null,
-        });
-      }
-    } else {
-      process.stderr.write("Telegram ingress not configured; continuing without Telegram ingress\n");
-      daemon.setTelegramIngressStatus({ configured: false, running: false, disabledReason: null });
-    }
+    daemon.setTelegramIngressStatus({ configured: false, running: false, disabledReason: null });
     // The last statement of startup, after every step that can still refuse it (PR1060-FU-01): the
     // subscriber is decided, its rooms are checked, and only now may a claim or correction open a room.
     settleCanonicalRooms();
@@ -7008,7 +6767,6 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
   const context: AgentcpdMainContext = {
     cp,
     daemon,
-    telegram,
     ceoConversation: listeners?.ceoConversation ?? null,
   };
 

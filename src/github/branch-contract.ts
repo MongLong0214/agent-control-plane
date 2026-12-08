@@ -203,8 +203,3 @@ export const sourceProbeBranchesFor = (
     : [required];
 };
 
-/** Integration §9.6 — every target a hotfix must reach. */
-export const hotfixPropagationTargets = (
-  profile: BranchProfile,
-  activeReleases: readonly string[],
-): string[] => ["main", profile.defaultBranch, ...activeReleases];

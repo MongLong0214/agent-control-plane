@@ -14,7 +14,6 @@ import { bootstrapApplicationOf, type BootstrapApplicationPhase, type BootstrapA
 import type { ArtifactStore } from "../db/artifacts.ts";
 import type { AuditLog } from "../db/audit.ts";
 import type { Outbox } from "../outbox/outbox.ts";
-import { acknowledgeCeoNotification, ceoNotificationAckAccess, replayCeoNotificationAck, type CeoNotificationAckInput } from "../outbox/ceo-notification-ack.ts";
 import type { CapacityMonitor } from "../capacity/capacity-monitor.ts";
 import type { RepoFactoryBootstrapRunner } from "../bootstrap/repo-factory-bootstrap-run.ts";
 import {
@@ -216,12 +215,6 @@ export const createHermesMcpPort = (
 ) => {
   const port = Object.freeze({
     mutation: createMcpMutationPort(source),
-    ceoNotificationAckAccess: (peer: AuthenticatedMcpPeer, turn: HermesAdmittedTurn | undefined, messageId: string) =>
-      ceoNotificationAckAccess(source, peer, turn, messageId),
-    acknowledgeCeoNotification: (peer: AuthenticatedMcpPeer, turn: HermesAdmittedTurn | undefined, input: CeoNotificationAckInput, fingerprint: string) =>
-      acknowledgeCeoNotification(source, peer, turn, input, fingerprint),
-    replayCeoNotificationAck: (peer: AuthenticatedMcpPeer, turn: HermesAdmittedTurn | undefined, input: CeoNotificationAckInput, fingerprint: string, reservationVerified: boolean) =>
-      replayCeoNotificationAck(source, peer, turn, input, fingerprint, reservationVerified),
     // Authentication owns admission; capture the role that authorized a session-bearing peer.
     peerAuthority: (peer: AuthenticatedMcpPeer): Decision<Record<string, unknown>> => {
       if (!peer.sessionId) return allow(ReasonCode.OK, {});
@@ -329,7 +322,6 @@ export const createHermesMcpPort = (
           }
         : null;
     },
-    ensurePrimaryCto: (projectId: string) => source.cto.ensurePrimaryCto(projectId, "cto_start"),
     requestCtoReplacement: (projectId: string, reason: string) => source.cto.requestReplacement(projectId, reason),
     // v57 — a PENDING transfer of the project's canonical entitlement, in one transaction with its audit row;
     // the old conversation keeps everything until the new one's self-claim takes the role and its runs.
@@ -652,10 +644,6 @@ const createHermesServerFromPort = (
       authority: () => {
         const current = authenticateMcpPeer(authenticate);
         const authority = current.allowed ? port.peerAuthority(peer.value) : current;
-        if (authority.allowed && toolName === "ceo_notification_ack") {
-          const access = port.ceoNotificationAckAccess(peer.value, admittedTurnOf(extra), args.messageId as string);
-          return access.allowed ? authority : access;
-        }
         if (authority.allowed && toolName === "review_evidence_attach") {
           const ceo = port.reviewEvidenceAttachAuthority(peer.value, admittedTurnOf(extra));
           if (!ceo.allowed) return ceo;
@@ -700,20 +688,6 @@ const createHermesServerFromPort = (
     return write(toolName, args, extra, () => execute(peer.value.actor));
   });
 
-  server.registerTool(
-    "ceo_notification_ack",
-    { description: "Acknowledge receipt and processing of a posted CEO_NOTIFICATION addressed to the current canonical CEO. This is never owner approval, escalation resolution or execution approval.",
-      inputSchema: { ...mutation, messageId: z.string().min(1) }, annotations: KEYED },
-    async (args, extra) => write("ceo_notification_ack", args, extra, fingerprint => {
-      const peer = authenticateMcpPeer(authenticate);
-      return peer.allowed ? respond(port.acknowledgeCeoNotification(peer.value, admittedTurnOf(extra), args, fingerprint)) : respond(peer);
-    }, (fingerprint, reservationVerified) => {
-      const peer = authenticateMcpPeer(authenticate);
-      if (!peer.allowed) return respond(peer);
-      const replay = port.replayCeoNotificationAck(peer.value, admittedTurnOf(extra), args, fingerprint, reservationVerified);
-      return replay ? respond(replay) : null;
-    }),
-  );
   server.registerTool(
     "bootstrap_review_resume",
     {
@@ -948,11 +922,6 @@ const createHermesServerFromPort = (
       const view = port.projectView(args.projectId);
       return view ? ok(view) : respond(deny(ReasonCode.NOT_FOUND, "unknown project", { projectId: args.projectId }));
     }),
-  );
-  server.registerTool(
-    "cto_start",
-    { description: "Provision a primary CTO for a project if it has none.", inputSchema: { ...mutation, projectId: z.string() }, annotations: KEYED },
-    async (args, extra) => write("cto_start", args, extra, async () => respond(await port.ensurePrimaryCto(args.projectId))),
   );
   server.registerTool(
     "cto_replace",

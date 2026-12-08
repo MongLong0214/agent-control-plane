@@ -541,7 +541,7 @@ export class ContinuityKernel {
     // pauses instead (the daemon's refusal path), and `restore()` recovers the same session.
     if (role === Role.BOOTSTRAP_CTO) return bootstrapCtoNotReplaceable(roleKey);
     // #246 C4-R2 — nor is a PRIMARY_CTO whose holder has a driven-spawn record: its conversation lives
-    // in its own session, which is recovered on itself (`CtoLifecycle.recoverDrivenPrimaryCto`).
+    // in its own session.
     // The holder read here, whatever the role, is the one this failover may replace: fenced before the
     // first await, so a binding that arrives while evaluation or admission is awaited is refused, never
     // replaced.
