@@ -1,7 +1,7 @@
 import { execFile, spawn } from "node:child_process";
 import { accessSync, constants as fsConstants, realpathSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { delimiter, dirname, isAbsolute, resolve, sep } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 
 import { sha256 } from "../core/digest.ts";
@@ -20,6 +20,12 @@ export interface VerificationRunRequest {
   command: VerificationCommand;
   /** Disposable worktree the command runs in. */
   worktreePath: string;
+  /**
+   * Directories the command may not write below: the daemon's state root and Hermes's home
+   * (`verificationProtectedRoots` in app/control-plane.ts). The worktree and scratch stay writable
+   * when they sit inside one.
+   */
+  protectedRoots: readonly string[];
   /** Extra environment values, filtered through the command's own allowlist. */
   env?: Record<string, string>;
   /** Aborting stops the command as its timeout does: its process group is signalled, then killed. */
@@ -62,22 +68,37 @@ export const SANDBOX_EXEC = "/usr/bin/sandbox-exec";
 
 const quote = (value: string): string => `"${value.replace(/(["\\])/g, "\\$1")}"`;
 
+/** `path` resolved through its nearest existing ancestor: seatbelt matches resolved paths. */
+const resolvedPath = (path: string): string => {
+  const absolute = resolve(path);
+  try {
+    return realpathSync(absolute);
+  } catch {
+    const parent = dirname(absolute);
+    return parent === absolute ? absolute : join(resolvedPath(parent), basename(absolute));
+  }
+};
+
 /**
- * The seatbelt profile every verification command runs under. Writes reach only the run's own
- * worktree and scratch, the system temporary roots and `/dev`, so a test that defaults to a path
- * under HOME (the daemon's state root among them) cannot write live state. A `network: "deny"`
- * command also has the network denied, except a unix socket inside its worktree or scratch, so a
- * tool's local IPC (tsx's socket, a test server on a socket path) keeps working. The worktree and
- * scratch are resolved, because seatbelt matches resolved paths.
+ * The seatbelt profile every verification command runs under. Everything stays writable except below
+ * the protected roots, so a test that defaults to a path under the daemon's state root cannot write
+ * live state while toolchain caches keep working; the run's own worktree and scratch, which live
+ * under the state root, are re-opened. A `network: "deny"` command also has the network denied,
+ * except a unix socket inside its worktree or scratch, so a tool's local IPC (tsx's socket, a test
+ * server on a socket path) keeps working. Every path is resolved, because seatbelt matches resolved
+ * paths.
  */
-export const verificationProfile = (worktree: string, scratch: string, denyNetwork: boolean): string =>
+export const verificationProfile = (
+  worktree: string,
+  scratch: string,
+  protectedRoots: readonly string[],
+  denyNetwork: boolean,
+): string =>
   [
     "(version 1)",
     "(allow default)",
-    "(deny file-write*)",
-    ...[worktree, scratch, "/private/tmp", "/private/var/folders", "/dev"].map(
-      (root) => `(allow file-write* (subpath ${quote(root)}))`,
-    ),
+    ...protectedRoots.map((root) => `(deny file-write* (subpath ${quote(resolvedPath(root))}))`),
+    ...[worktree, scratch].map((root) => `(allow file-write* (subpath ${quote(root)}))`),
     ...(denyNetwork
       ? [
         "(deny network*)",
@@ -236,7 +257,12 @@ export const runVerificationCommand = async (
   // The profile is enforced, never assumed: it is applied to a probe first, and a command it cannot
   // be put in force for is refused before it starts.
   const sandboxExec = options.sandboxExec ?? SANDBOX_EXEC;
-  const profile = verificationProfile(realpathSync(worktreePath), realpathSync(scratch), command.network === "deny");
+  const profile = verificationProfile(
+    realpathSync(worktreePath),
+    realpathSync(scratch),
+    request.protectedRoots,
+    command.network === "deny",
+  );
   const unavailable = await sandboxUnavailable(sandboxExec, profile);
   if (unavailable !== null) {
     rmSync(scratch, { recursive: true, force: true });

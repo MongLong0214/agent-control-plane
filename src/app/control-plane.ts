@@ -277,6 +277,16 @@ export const readOwnerIdentities = (file: string): OwnerIdentity[] => {
 };
 
 /**
+ * What a verification command may not write below: the daemon's state root (its database, sockets,
+ * secrets, backups and rollback pairs) and Hermes's home. A run's worktree and scratch inside the
+ * state root stay writable (`verificationProfile`, verify/run-command.ts).
+ */
+export const verificationProtectedRoots = (config: Pick<ControlPlaneConfig, "databasePath">): string[] => [
+  dirname(config.databasePath),
+  join(homedir(), ".hermes"),
+];
+
+/**
  * Composition root.
  *
  * Several services legitimately need each other — the run engine asks the CTO
@@ -769,6 +779,7 @@ export class ControlPlane {
       this.verification.attachCi(this.github.ciEvidenceSource());
       this.verification.attachManifests((digest) => this.projects.manifest(digest));
       this.verification.attachRuns((runId) => this.runs.get(runId));
+      this.verification.setProtectedRoots(verificationProtectedRoots(config));
       this.repair = new RepairService(
         this.db, this.clock, this.audit, this.artifacts, this.claims, this.worktrees,
         this.repositories, this.guard, this.#repairWorktreeAuthority,
@@ -894,6 +905,7 @@ export class ControlPlane {
         bootstrap: this.bootstrap,
         githubPort: repoFactoryGitHub,
         workRoot: config.repoFactory?.workRoot ?? null,
+        protectedRoots: verificationProtectedRoots(config),
         clock: this.clock,
         // #246 C3 — the application record and the pre-write checks' sources.
         db: this.db,

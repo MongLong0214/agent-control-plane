@@ -226,6 +226,8 @@ export interface RepoFactoryProducerInput {
   plan: RepoFactoryPlanFixture;
   /** Directory the producer may write inside. Nothing local is written outside it. */
   workDir: string;
+  /** What a genesis verification command may not write below (`verificationProtectedRoots`). */
+  protectedRoots?: readonly string[];
   clock?: Clock;
   /** Required for a plan with GitHub operations; unused for one without. */
   github?: RepoFactoryGitHubInput;
@@ -1020,7 +1022,7 @@ export const produceRepoFactoryResult = async (
     for (const command of plan.verificationCommands) {
       const before = await approvedGenesisCheckout(head);
       if (!before.allowed) return before;
-      const outcome = await runVerificationCommand({ command, worktreePath: localRepoPath });
+      const outcome = await runVerificationCommand({ command, worktreePath: localRepoPath, protectedRoots: input.protectedRoots ?? [] });
       genesisVerification.push({ phase, head, commandId: command.id, cwd: command.cwd,
         approvedArgv: [...command.argv], executedArgv: [...command.argv], outcome });
       const after = await approvedGenesisCheckout(head);

@@ -1,8 +1,9 @@
-import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:net";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 
+import { defaultConfig, verificationProtectedRoots } from "../../src/app/control-plane.ts";
 import { parseVerificationCommand } from "../../src/contracts/verification-command.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
 import { runVerificationCommand } from "../../src/verify/run-command.ts";
@@ -16,8 +17,8 @@ afterAll(() => cleanupTempDirs());
  * relatively, since an absolute temp path can exceed the 103-byte `sun_path`), a connect to a unix
  * socket named by its argument, and a start marker.
  */
-const probeWorktree = (): string => {
-  const worktree = tempDir("acp-network-deny-");
+const probeWorktree = (worktree: string = tempDir("acp-network-deny-")): string => {
+  mkdirSync(worktree, { recursive: true });
   writeFileSync(
     join(worktree, "connect.js"),
     "const s = require('node:net').connect(Number(process.argv[2]), '127.0.0.1');\n" +
@@ -60,7 +61,7 @@ describe("a verification command under the verification sandbox", () => {
     const { server, port } = await listen();
     try {
       const run = (id: string, network: "deny" | "allow", argv: string[]) =>
-        runVerificationCommand({ command: parseVerificationCommand({ id, argv, network }), worktreePath: worktree });
+        runVerificationCommand({ command: parseVerificationCommand({ id, argv, network }), worktreePath: worktree, protectedRoots: [] });
 
       const denied = await run("deny-tcp", "deny", ["node", "connect.js", port]);
       expect(denied.status).toBe("FAIL");
@@ -93,7 +94,7 @@ describe("a verification command under the verification sandbox", () => {
     symlinkSync(outside, join(worktree, "linked.sock"));
     try {
       const run = (id: string, network: "deny" | "allow", argv: string[]) =>
-        runVerificationCommand({ command: parseVerificationCommand({ id, argv, network }), worktreePath: worktree });
+        runVerificationCommand({ command: parseVerificationCommand({ id, argv, network }), worktreePath: worktree, protectedRoots: [] });
 
       const direct = await run("deny-outside", "deny", ["node", "connect-unix.js", outside]);
       expect(direct.status).toBe("FAIL");
@@ -116,32 +117,36 @@ describe("a verification command under the verification sandbox", () => {
   });
 
   /**
-   * Writes reach the run's worktree, scratch and the system temporary roots, not a directory standing in
-   * for the daemon's state root. The stand-in lives under /private/var/tmp because the test HOME is under
-   * /private/tmp, which the profile leaves writable.
+   * The state root comes from the same config the daemon uses (`defaultConfig` pointed at a temp stand-in),
+   * and the worktree sits inside it as a real verification worktree does. Writes below the state root are
+   * refused except in the run's own worktree; a directory outside it, standing in for a toolchain cache,
+   * stays writable.
    */
-  it("cannot write outside its worktree, scratch and temporary roots, under deny or allow", async (ctx) => {
+  it("cannot write below the daemon's state root except in its own worktree, under deny or allow", async (ctx) => {
     requireSeatbelt(ctx);
-    const worktree = probeWorktree();
-    const stateRoot = mkdtempSync(join(realpathSync("/var/tmp"), "acp-state-standin-"));
-    try {
-      for (const network of ["deny", "allow"] as const) {
-        const run = (id: string, target: string) =>
-          runVerificationCommand({
-            command: parseVerificationCommand({ id, argv: ["node", "write.js", target], network }),
-            worktreePath: worktree,
-          });
-        const outside = await run(`${network}-state`, join(stateRoot, "state.sqlite"));
-        expect(outside.status).toBe("FAIL");
-        expect(outside.stderr).toContain("EPERM");
-        expect(existsSync(join(stateRoot, "state.sqlite"))).toBe(false);
+    const stateRoot = tempDir("acp-state-standin-");
+    const protectedRoots = verificationProtectedRoots(defaultConfig(stateRoot));
+    expect(protectedRoots).toContain(stateRoot);
+    const worktree = probeWorktree(join(stateRoot, "worktrees", "verify-1"));
+    const cache = tempDir("acp-toolchain-cache-standin-");
+    for (const network of ["deny", "allow"] as const) {
+      const run = (id: string, target: string) =>
+        runVerificationCommand({
+          command: parseVerificationCommand({ id, argv: ["node", "write.js", target], network }),
+          worktreePath: worktree,
+          protectedRoots,
+        });
+      const state = await run(`${network}-state`, join(stateRoot, "state.sqlite"));
+      expect(state.status).toBe("FAIL");
+      expect(state.stderr).toContain("EPERM");
+      expect(existsSync(join(stateRoot, "state.sqlite"))).toBe(false);
 
-        const inside = await run(`${network}-worktree`, join(worktree, `${network}.txt`));
-        expect(inside.status, inside.stderr).toBe("PASS");
-        expect(readFileSync(join(worktree, `${network}.txt`), "utf8")).toBe("written");
-      }
-    } finally {
-      rmSync(stateRoot, { recursive: true, force: true });
+      const inside = await run(`${network}-worktree`, join(worktree, `${network}.txt`));
+      expect(inside.status, inside.stderr).toBe("PASS");
+      expect(readFileSync(join(worktree, `${network}.txt`), "utf8")).toBe("written");
+
+      const elsewhere = await run(`${network}-cache`, join(cache, `${network}.txt`));
+      expect(elsewhere.status, elsewhere.stderr).toBe("PASS");
     }
   });
 
@@ -153,7 +158,7 @@ describe("a verification command under the verification sandbox", () => {
     const command = parseVerificationCommand({ id: "marker", argv: ["node", "marker.js"], network: "deny" });
 
     for (const sandboxExec of [join(worktree, "no-such-sandbox-exec"), refusing]) {
-      const outcome = await runVerificationCommand({ command, worktreePath: worktree }, { sandboxExec });
+      const outcome = await runVerificationCommand({ command, worktreePath: worktree, protectedRoots: [] }, { sandboxExec });
       expect(outcome.status).toBe("ERROR");
       expect(outcome.reasonCode).toBe(ReasonCode.SANDBOX_NETWORK_DENIED);
       expect(outcome.stderr).toMatch(/the verification sandbox cannot be applied, so the command was not started/u);

@@ -411,6 +411,8 @@ const gateEntryRefusal = (
  */
 export class VerificationEngine {
   #ci: CiEvidenceSource | null = null;
+  /** What a verification command may not write below; set by the composition root. */
+  #protectedRoots: readonly string[] = [];
   /** Injected manifest loader; kept as a function so the engine owns no registry. */
   private manifests: ((digest: string) => ProjectManifest | null) | null = null;
   /** Run lookup makes the dispatch-time pin the only command-selection authority. */
@@ -1099,6 +1101,7 @@ export class VerificationEngine {
           ],
         },
         worktreePath: worktree.path,
+        protectedRoots: this.#protectedRoots,
         ...(signal === undefined ? {} : { signal }),
       });
     } finally {
@@ -1470,6 +1473,11 @@ export class VerificationEngine {
         snapshotDigest, record.commandId, record.repositoryIdentity, record.source,
       ],
     );
+  }
+
+  /** Wired by the composition root: `verificationProtectedRoots` (app/control-plane.ts). */
+  setProtectedRoots(roots: readonly string[]): void {
+    this.#protectedRoots = [...roots];
   }
 
   latestReport(runId: string, snapshotDigest: string): VerificationReport | null {
