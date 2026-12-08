@@ -521,6 +521,31 @@ export type BlindReviewInvoker = (
 /** What every reviewer constituted for a run needs to know about the request. */
 type ReviewSubject = Pick<BlindReviewRequest, "runId" | "snapshot" | "signal">;
 
+/** What `settle` keeps of an answered review. */
+interface ReviewSettlement {
+  runId: string;
+  contractDigest: string;
+  snapshotDigest: string;
+  outcome: ReviewOutcome;
+  chunked: boolean;
+  expected: Array<{ identity: string; path: string }>;
+  binaryArtifacts: BinaryArtifact[];
+  reviewPolicies: RepositoryReviewPolicy[];
+  bootstrapPlan: BootstrapPlanBinding | null;
+  /** A BOOTSTRAP_PLAN review's intent digest; absent for every other review. */
+  bootstrapPlanIntentDigest?: string;
+  contractChange: ContractChangeReviewBinding | null;
+  /** The reviewer read a PLAN's outputs or manifest, not a diff and its verification. */
+  planReview: boolean;
+  attemptId: string | undefined;
+  /** The submission's lease: the final review ending renews it as the packet is stored. */
+  progress?: ReviewProgress | undefined;
+  /** #1307 — the review's packet digests (`reviewPacketDigests`, `bootstrapPlanReviewDigests`); absent for a review without any. */
+  packetDigests?: ReviewPacketDigests;
+  /** The private review evidence a STANDARD_WORK or CONTRACT_CHANGE candidate was frozen with; absent for any other review. */
+  reviewEvidence?: SnapshotReviewEvidence;
+}
+
 /** A BOOTSTRAP_PLAN request once its trusted inputs have been reloaded. */
 interface TrustedBootstrapPlanReview {
   runId: string;
@@ -991,55 +1016,34 @@ export class BlindReviewGate {
     const privateEvidence = reviewEvidence === null ? [] : standardReviewEvidenceSection(reviewEvidence);
 
     const expected = candidateCoverageTargets(request.snapshot, change);
-    const reviewers: ReviewerBinding[] = [];
-    const rememberReviewer = (reviewer: ReviewerBinding): void => {
-      reviewers.push(reviewer);
-    };
-
-    try {
-      const collected = await this.collectDiffs(request.snapshot);
-      if (!collected.allowed) return collected as Decision<ReviewPacket>;
-      const { diffs, binaryArtifacts, trees } = collected.value;
-      const policies = await this.collectReviewPolicies(request.snapshot);
-      if (!policies.allowed) return policies as Decision<ReviewPacket>;
-      const reviewPolicies = policies.value;
-      // E2E-02 — the approved commands with the config files they read, the official output and the
-      // execution -> commit receipts, read after the diffs proved the frozen objects are the candidate.
-      const execution = await readExecutionEvidence(this.db, {
-        runId: request.runId, snapshot: request.snapshot, snapshotDigest, contractDigest: request.contractDigest,
-        verification: request.verification, checkoutOf: (identity) => this.repositories.byIdentity(identity)?.checkoutPath ?? null,
-      });
-      // #1166 r3 — the listings get only the room left under the reviewer budget after the other metadata, the chunk
-      // envelope and a share for the change itself (`planCandidatePrompt`). A cut is marked in the packet.
-      const { evidenceSection, outputStreams, prompt, chunked } = this.planCandidatePrompt(request, change, privateEvidence, diffs, trees, execution, reviewPolicies);
-      // Each delivered stream is a coverage item the review must account for, as a candidate file is.
-      const required = [...expected, ...outputStreams.map((stream) => ({ identity: stream.repository, path: stream.path }))];
-
-      let outcome: Decision<ReviewOutcome>;
-      if (chunked) {
-        outcome = await this.chunkedReview(request, diffs, rememberReviewer, change, evidenceSection, reviewPolicies, outputStreams);
-      } else {
+    const collected = await this.collectDiffs(request.snapshot);
+    if (!collected.allowed) return collected as Decision<ReviewPacket>;
+    const { diffs, binaryArtifacts, trees } = collected.value;
+    const policies = await this.collectReviewPolicies(request.snapshot);
+    if (!policies.allowed) return policies as Decision<ReviewPacket>;
+    const reviewPolicies = policies.value;
+    // E2E-02 — the approved commands with the config files they read, the official output and the
+    // execution -> commit receipts, read after the diffs proved the frozen objects are the candidate.
+    const execution = await readExecutionEvidence(this.db, {
+      runId: request.runId, snapshot: request.snapshot, snapshotDigest, contractDigest: request.contractDigest,
+      verification: request.verification, checkoutOf: (identity) => this.repositories.byIdentity(identity)?.checkoutPath ?? null,
+    });
+    // #1166 r3 — the listings get only the room left under the reviewer budget after the other metadata, the chunk
+    // envelope and a share for the change itself (`planCandidatePrompt`). A cut is marked in the packet.
+    const { evidenceSection, outputStreams, prompt, chunked } = this.planCandidatePrompt(request, change, privateEvidence, diffs, trees, execution, reviewPolicies);
+    // Each delivered stream is a coverage item the review must account for, as a candidate file is.
+    const required = [...expected, ...outputStreams.map((stream) => ({ identity: stream.repository, path: stream.path }))];
+    return this.reviewAndSettle(request, snapshotDigest, {
+      answer: async (remember) => {
+        if (chunked) return this.chunkedReview(request, diffs, remember, change, evidenceSection, reviewPolicies, outputStreams);
         if (request.progress?.("FINAL_REVIEW_STARTED") === false) return attemptLeaseLost(request.runId, request.attemptId);
-        const reviewer = await this.constituteReviewer(request);
-        if (!reviewer.allowed) return reviewer as Decision<ReviewPacket>;
-        rememberReviewer(reviewer.value);
-        outcome = await this.singleReview(request, prompt, reviewer.value, required);
-      }
-
-      if (!outcome.allowed) return outcome as Decision<ReviewPacket>;
+        return this.reviewOnce(request, remember, () => prompt, required);
+      },
       // The reviewer answered asynchronously and `plan_submit` may have replaced the PLAN meanwhile:
-      // a verdict on a PLAN the run no longer has is stale and is not stored. `settle` does not await.
-      if (change !== null) {
-        const stillCurrent = this.contractChangeForCandidate(request.runId, request.snapshot);
-        if (!stillCurrent.allowed) {
-          return this.verdictNotKept("REVIEW_INPUTS", outcome.value.reviewer, request.runId, snapshotDigest, request.attemptId, stillCurrent);
-        }
-      }
-      return this.settle({
-        runId: request.runId,
+      // a verdict on a PLAN the run no longer has is stale and is not stored.
+      stillCurrent: change === null ? [] : [["REVIEW_INPUTS", () => this.contractChangeForCandidate(request.runId, request.snapshot)]],
+      packet: () => ({
         contractDigest: request.contractDigest,
-        snapshotDigest,
-        outcome: outcome.value,
         chunked,
         expected: required,
         binaryArtifacts,
@@ -1047,16 +1051,12 @@ export class BlindReviewGate {
         bootstrapPlan: null,
         contractChange: change === null ? null : reviewBindingOf(change),
         planReview: false,
-        attemptId: request.attemptId,
-        progress: request.progress,
         packetDigests: reviewPacketDigests(this.db, request, snapshotDigest,
           reviewPacketDigest(request, change, reviewPolicies), execution.receipts,
           reviewEvidence === null ? [] : standardReviewEvidenceDigests(reviewEvidence)),
         ...(request.snapshot.reviewEvidence === undefined ? {} : { reviewEvidence: request.snapshot.reviewEvidence }),
-      });
-    } finally {
-      this.release(reviewers);
-    }
+      }),
+    });
   }
 
   /**
@@ -1090,43 +1090,25 @@ export class BlindReviewGate {
     // The reviewer's session and invocation stop when the submission no longer holds the run.
     const subject = { ...inputs, ...(request.signal === undefined ? {} : { signal: request.signal }) };
 
-    const reviewers: ReviewerBinding[] = [];
-    try {
-      const reviewer = await this.constituteReviewer(subject);
-      if (!reviewer.allowed) return reviewer as Decision<ReviewPacket>;
-      reviewers.push(reviewer.value);
-      const outcome = await this.singleReview(
-        subject,
-        this.buildBootstrapPlanPrompt(inputs, expected, context),
-        reviewer.value,
-        expected,
-      );
-      if (!outcome.allowed) return outcome as Decision<ReviewPacket>;
-      // Review round 1 (RF-REVIEW-02) — the reviewer answered asynchronously, and `plan_submit` may
-      // have replaced the PLAN meanwhile. The trusted inputs are reloaded before the verdict is kept:
-      // a verdict on a PLAN the run no longer has is stale (EVIDENCE_STALE) and is not stored, so
-      // only a review of the current PLAN can make its candidate ready. `settle` does not await, so
-      // nothing can replace the PLAN between this reload and the packet it stores.
-      const stillCurrent = this.trustedBootstrapPlanInputs(request, snapshotDigest);
-      if (!stillCurrent.allowed) {
-        return this.verdictNotKept("REVIEW_INPUTS", outcome.value.reviewer, inputs.runId, snapshotDigest, request.attemptId, stillCurrent);
-      }
-      // The same PLAN can be submitted again with another task, which no binding digest covers: a
-      // verdict on an intent the run no longer has is stale too.
-      const intentCurrent = bootstrapReviewIntentCurrent({
-        runId: inputs.runId,
-        reviewedIntentDigest: inputs.intentDigest,
-        planArtifact: this.artifacts.latest<unknown>(inputs.runId, ArtifactKind.PLAN),
-        tasks: bootstrapPlanIntentTasks(this.db, inputs.runId),
-      });
-      if (!intentCurrent.allowed) {
-        return this.verdictNotKept("REVIEW_INTENT", outcome.value.reviewer, inputs.runId, snapshotDigest, request.attemptId, intentCurrent);
-      }
-      return this.settle({
-        runId: inputs.runId,
+    return this.reviewAndSettle(request, snapshotDigest, {
+      answer: (remember) => this.reviewOnce(subject, remember, () => this.buildBootstrapPlanPrompt(inputs, expected, context), expected),
+      stillCurrent: [
+        // Review round 1 (RF-REVIEW-02) — the reviewer answered asynchronously, and `plan_submit` may
+        // have replaced the PLAN meanwhile. The trusted inputs are reloaded before the verdict is kept:
+        // a verdict on a PLAN the run no longer has is stale (EVIDENCE_STALE) and is not stored, so
+        // only a review of the current PLAN can make its candidate ready.
+        ["REVIEW_INPUTS", () => this.trustedBootstrapPlanInputs(request, snapshotDigest)],
+        // The same PLAN can be submitted again with another task, which no binding digest covers: a
+        // verdict on an intent the run no longer has is stale too.
+        ["REVIEW_INTENT", () => bootstrapReviewIntentCurrent({
+          runId: inputs.runId,
+          reviewedIntentDigest: inputs.intentDigest,
+          planArtifact: this.artifacts.latest<unknown>(inputs.runId, ArtifactKind.PLAN),
+          tasks: bootstrapPlanIntentTasks(this.db, inputs.runId),
+        })],
+      ],
+      packet: () => ({
         contractDigest: inputs.contractDigest,
-        snapshotDigest,
-        outcome: outcome.value,
         chunked: false,
         expected,
         binaryArtifacts: [],
@@ -1135,13 +1117,9 @@ export class BlindReviewGate {
         bootstrapPlanIntentDigest: inputs.intentDigest,
         contractChange: null,
         planReview: true,
-        attemptId: request.attemptId,
-        progress: request.progress,
         packetDigests: bootstrapPlanReviewDigests(inputs, snapshotDigest),
-      });
-    } finally {
-      this.release(reviewers);
-    }
+      }),
+    });
   }
 
   /**
@@ -1166,28 +1144,12 @@ export class BlindReviewGate {
     if (request.progress?.("FINAL_REVIEW_STARTED") === false) return attemptLeaseLost(request.runId, request.attemptId);
     const subject = { ...inputs, ...(request.signal === undefined ? {} : { signal: request.signal }) };
 
-    const reviewers: ReviewerBinding[] = [];
-    try {
-      const reviewer = await this.constituteReviewer(subject);
-      if (!reviewer.allowed) return reviewer as Decision<ReviewPacket>;
-      reviewers.push(reviewer.value);
-      const outcome = await this.singleReview(
-        subject,
-        this.buildContractChangePrompt(inputs, expected),
-        reviewer.value,
-        expected,
-      );
-      if (!outcome.allowed) return outcome as Decision<ReviewPacket>;
+    return this.reviewAndSettle(request, snapshotDigest, {
+      answer: (remember) => this.reviewOnce(subject, remember, () => this.buildContractChangePrompt(inputs, expected), expected),
       // As for a bootstrap PLAN: reloaded after the reviewer answered, before the verdict is kept.
-      const stillCurrent = this.trustedContractChangeInputs(request, snapshotDigest);
-      if (!stillCurrent.allowed) {
-        return this.verdictNotKept("REVIEW_INPUTS", outcome.value.reviewer, inputs.runId, snapshotDigest, request.attemptId, stillCurrent);
-      }
-      return this.settle({
-        runId: inputs.runId,
+      stillCurrent: [["REVIEW_INPUTS", () => this.trustedContractChangeInputs(request, snapshotDigest)]],
+      packet: () => ({
         contractDigest: inputs.contractDigest,
-        snapshotDigest,
-        outcome: outcome.value,
         chunked: false,
         expected,
         binaryArtifacts: [],
@@ -1195,8 +1157,6 @@ export class BlindReviewGate {
         bootstrapPlan: null,
         contractChange: reviewBindingOf(inputs.change),
         planReview: true,
-        attemptId: request.attemptId,
-        progress: request.progress,
         // As for a candidate review: the evidence digests the reviewer was shown are not credentials, and the
         // packet names the evidence it was frozen with. A review without evidence is stored exactly as before.
         ...(inputs.reviewEvidence === null || request.snapshot.reviewEvidence === undefined
@@ -1210,10 +1170,61 @@ export class BlindReviewGate {
             },
             reviewEvidence: request.snapshot.reviewEvidence,
           }),
+      }),
+    });
+  }
+
+  /**
+   * What every review does around its reviewers: each one `answer` constitutes is released however the review ends,
+   * and once one has answered, each of `stillCurrent` is reloaded in order before its verdict is kept: a verdict on
+   * inputs the run no longer has is stale and is not stored. `settle` does not await, so nothing can replace them
+   * between that reload and the packet it stores.
+   */
+  private async reviewAndSettle(
+    request: { runId: string; attemptId?: string | undefined; progress?: ReviewProgress | undefined },
+    snapshotDigest: string,
+    review: {
+      answer: (remember: (reviewer: ReviewerBinding) => void) => Promise<Decision<ReviewOutcome>>;
+      stillCurrent: ReadonlyArray<readonly ["REVIEW_INPUTS" | "REVIEW_INTENT", () => Decision<unknown>]>;
+      packet: () => Omit<ReviewSettlement, "runId" | "snapshotDigest" | "outcome" | "attemptId" | "progress">;
+    },
+  ): Promise<Decision<ReviewPacket>> {
+    const reviewers: ReviewerBinding[] = [];
+    try {
+      const outcome = await review.answer((reviewer) => {
+        reviewers.push(reviewer);
+      });
+      if (!outcome.allowed) return outcome as Decision<ReviewPacket>;
+      for (const [stale, reload] of review.stillCurrent) {
+        const current = reload();
+        if (!current.allowed) {
+          return this.verdictNotKept(stale, outcome.value.reviewer, request.runId, snapshotDigest, request.attemptId, current);
+        }
+      }
+      return this.settle({
+        runId: request.runId,
+        snapshotDigest,
+        outcome: outcome.value,
+        attemptId: request.attemptId,
+        progress: request.progress,
+        ...review.packet(),
       });
     } finally {
       this.release(reviewers);
     }
+  }
+
+  /** One reviewer constituted for `subject` and asked once, over the prompt `prompt` builds once it is constituted. */
+  private async reviewOnce(
+    subject: ReviewSubject,
+    remember: (reviewer: ReviewerBinding) => void,
+    prompt: () => string,
+    expected: ReadonlyArray<{ identity: string; path: string }>,
+  ): Promise<Decision<ReviewOutcome>> {
+    const reviewer = await this.constituteReviewer(subject);
+    if (!reviewer.allowed) return reviewer as Decision<ReviewOutcome>;
+    remember(reviewer.value);
+    return this.singleReview(subject, prompt(), reviewer.value, expected);
   }
 
   /**
@@ -1222,29 +1233,7 @@ export class BlindReviewGate {
    * whether a PASS stands, and the packet is stored as BLIND_REVIEW evidence before the verdict is
    * returned.
    */
-  private settle(input: {
-    runId: string;
-    contractDigest: string;
-    snapshotDigest: string;
-    outcome: ReviewOutcome;
-    chunked: boolean;
-    expected: Array<{ identity: string; path: string }>;
-    binaryArtifacts: BinaryArtifact[];
-    reviewPolicies: RepositoryReviewPolicy[];
-    bootstrapPlan: BootstrapPlanBinding | null;
-    /** A BOOTSTRAP_PLAN review's intent digest; absent for every other review. */
-    bootstrapPlanIntentDigest?: string;
-    contractChange: ContractChangeReviewBinding | null;
-    /** The reviewer read a PLAN's outputs or manifest, not a diff and its verification. */
-    planReview: boolean;
-    attemptId: string | undefined;
-    /** The submission's lease: the final review ending renews it as the packet is stored. */
-    progress?: ReviewProgress | undefined;
-    /** #1307 — the review's packet digests (`reviewPacketDigests`, `bootstrapPlanReviewDigests`); absent for a review without any. */
-    packetDigests?: ReviewPacketDigests;
-    /** The private review evidence a STANDARD_WORK or CONTRACT_CHANGE candidate was frozen with; absent for any other review. */
-    reviewEvidence?: SnapshotReviewEvidence;
-  }): Decision<ReviewPacket> {
+  private settle(input: ReviewSettlement): Decision<ReviewPacket> {
     const { runId, snapshotDigest, outcome, chunked, expected } = input;
     const authoritativeReviewer = outcome.reviewer;
 
@@ -1670,35 +1659,26 @@ export class BlindReviewGate {
         // A missing OS/profile/provider-identity proof is not a capacity outage. Falling
         // back to Claude here would hide a broken mandatory GPT gate behind a successful
         // alternate review, which is exactly the P0-07 failure mode.
-        if (error instanceof ProviderSessionProvisionError) {
-          // The message follows the reason rather than assuming it, through a total map rather
-          // than a chain of ternaries: every `ProviderSessionProvisionError` used to be reported
-          // as unproven isolation, and each time a reason is added the chain's default silently
-          // reclaims it. A `Record` keyed by the error's own union has no default to fall into —
-          // adding a member without its sentence is a type error, which is the property that
-          // matters here. An operator reading "isolation could not be proved" about a reviewer
-          // that answered audits the sandbox and never looks at the provider (#512, #967).
-          return deny(
-            error.reasonCode,
-            REVIEWER_SESSION_FAILURE_MESSAGES[error.reasonCode],
-            {
-              runId,
-              provider: preference.provider,
-              model: preference.model,
-              effort: preference.effort,
-              reason: message,
-              attempts,
-            },
-          );
-        }
-        return deny(ReasonCode.ISOLATION_LOST, "reviewer session creation failed without an availability proof", {
-          runId,
-          provider: preference.provider,
-          model: preference.model,
-          effort: preference.effort,
-          reason: message,
-          attempts,
-        });
+        // For a `ProviderSessionProvisionError` the message follows the reason rather than assuming it,
+        // through a total map rather than a chain of ternaries: every `ProviderSessionProvisionError` used
+        // to be reported as unproven isolation, and each time a reason is added the chain's default silently
+        // reclaims it. A `Record` keyed by the error's own union has no default to fall into —
+        // adding a member without its sentence is a type error, which is the property that
+        // matters here. An operator reading "isolation could not be proved" about a reviewer
+        // that answered audits the sandbox and never looks at the provider (#512, #967).
+        const provisioned = error instanceof ProviderSessionProvisionError ? error.reasonCode : null;
+        return deny(
+          provisioned ?? ReasonCode.ISOLATION_LOST,
+          provisioned === null ? "reviewer session creation failed without an availability proof" : REVIEWER_SESSION_FAILURE_MESSAGES[provisioned],
+          {
+            runId,
+            provider: preference.provider,
+            model: preference.model,
+            effort: preference.effort,
+            reason: message,
+            attempts,
+          },
+        );
       }
       if (adapter.requiresReviewerProviderSessionProof === true && handle.providerSessionProven !== true) {
         rmSync(workdir, { recursive: true, force: true });
@@ -1721,24 +1701,15 @@ export class BlindReviewGate {
 
       // A second reviewer for the same run replaces the first generation rather than
       // colliding with it: §18.5's final reviewer is a distinct, fresh session.
+      const binding = { roleKey, role: Role.BLIND_REVIEWER, sessionId: session.sessionId, runId, mode: isPreferred ? "PREFERRED" : "FALLBACK" } as const;
       const bound = this.bindings.active(roleKey)
         ? this.bindings.switchTo({
-            roleKey,
-            role: Role.BLIND_REVIEWER,
-            sessionId: session.sessionId,
-            runId,
-            mode: isPreferred ? "PREFERRED" : "FALLBACK",
+            ...binding,
             reason: `constituting ${purpose}`,
             // #493 — a reviewer rebind is a different reviewer, and CP-HI-04 requires it to be.
             conversation: "REPLACED",
           })
-        : this.bindings.bind({
-            roleKey,
-            role: Role.BLIND_REVIEWER,
-            sessionId: session.sessionId,
-            runId,
-            mode: isPreferred ? "PREFERRED" : "FALLBACK",
-          });
+        : this.bindings.bind(binding);
       if (!bound.allowed) {
         this.sessions.transition(session.sessionId, SessionLifecycle.STOPPED, "binding refused");
         rmSync(workdir, { recursive: true, force: true });
@@ -2461,14 +2432,7 @@ export class BlindReviewGate {
     const sections = [
       chunk ? `# Review chunk ${chunk.chunk} of ${chunk.of}` : "# Candidate review",
       "",
-      "## Task contract",
-      `Goal: ${request.contract.goal}`,
-      `Why: ${request.contract.why}`,
-      `Scope: ${request.contract.scope.join("; ") || "(unspecified)"}`,
-      `Non-goals: ${request.contract.nonGoals.join("; ") || "(none)"}`,
-      "Acceptance criteria:",
-      ...request.contract.acceptance.map((a) => `- ${a}`),
-      "",
+      ...taskContractSection(request.contract),
       "## Candidate snapshot manifest",
       "```json",
       JSON.stringify(snapshotForReviewer(request.snapshot), null, 2),
@@ -2504,45 +2468,24 @@ export class BlindReviewGate {
     }
     const holdsRange = diffs.some((repo) => "rangeLabel" in repo && repo.rangeLabel !== undefined);
 
-    sections.push(
-      "",
-      frontierReviewPolicy(),
-      REVIEW_INPUT_STATEMENT,
-      "",
-      "## Required response",
-      // Only some runtimes enforce a response schema, so the shape is stated here too.
-      "Return a single JSON object and nothing else — no prose before or after it:",
-      "```json",
-      JSON.stringify(
-        {
-          verdict: "PASS | REVISE | BLOCK",
-          coveredFiles: ["<repository-identity>:<path>"],
-          omittedItems: [],
-          findings: [
-            {
-              category: "correctness",
-              severity: "MINOR",
-              repository: "<repository-identity>",
-              path: "<path or null>",
-              line: 1,
-              summary: "one line",
-              detail: "<finding detail>",
-              evidence: "<verbatim diff excerpt, or failing test name>",
-            },
-          ],
-        },
-        null,
-        2,
-      ),
-      "```",
-      ...VERDICT_SCHEMA_PROMPT,
+    sections.push(...requiredResponseSection("<repository-identity>:<path>", [
+      {
+        category: "correctness",
+        severity: "MINOR",
+        repository: "<repository-identity>",
+        path: "<path or null>",
+        line: 1,
+        summary: "one line",
+        detail: "<finding detail>",
+        evidence: "<verbatim diff excerpt, or failing test name>",
+      },
+    ], [
       "`coveredFiles` must list every file you actually examined, formatted `<repository-identity>:<path>`.",
       ...(chunk
         ? ["In this chunk, `coveredFiles` lists only files named under \"## Actual diff\" above; other reviewers cover the other chunks' files."]
         : []),
       ...(chunk && holdsRange ? [RANGE_PART_STATEMENT] : []),
-      "`omittedItems` must list anything you could not examine. Do not return PASS with a non-empty omission list.",
-    );
+    ]));
     return sections.filter(Boolean).join("\n");
   }
 
@@ -2555,7 +2498,6 @@ export class BlindReviewGate {
     expected: Array<{ identity: string; path: string }>,
     context: BootstrapReviewContext,
   ): string {
-    const contract = inputs.contract;
     return [
       "# Bootstrap plan review",
       "",
@@ -2564,14 +2506,7 @@ export class BlindReviewGate {
       "default branch and the repository they target, the verification command and the handoff to the",
       "project's first CTO. The task contract and project manifest are requirement inputs.",
       "",
-      "## Task contract",
-      `Goal: ${contract.goal}`,
-      `Why: ${contract.why}`,
-      `Scope: ${contract.scope.join("; ") || "(unspecified)"}`,
-      `Non-goals: ${contract.nonGoals.join("; ") || "(none)"}`,
-      "Acceptance criteria:",
-      ...contract.acceptance.map((a) => `- ${a}`),
-      "",
+      ...taskContractSection(inputs.contract),
       "## The PLAN's stated intent",
       "What the PLAN's author wrote it intends: the PLAN's summary, repository intent, verification intent and",
       "risks, and the title and completion criteria of the one task created with it, each exactly as stored",
@@ -2625,29 +2560,7 @@ export class BlindReviewGate {
         }),
       ] : ["None are attached."]),
       "",
-      "## Required coverage",
-      ...expected.map((target) => `- ${target.identity}:${target.path}`),
-      "",
-      frontierReviewPolicy(),
-      REVIEW_INPUT_STATEMENT,
-      "",
-      "## Required response",
-      "Return a single JSON object and nothing else — no prose before or after it:",
-      "```json",
-      JSON.stringify(
-        {
-          verdict: "PASS | REVISE | BLOCK",
-          coveredFiles: ["<repository-identity>:<path or #operation/...>"],
-          omittedItems: [],
-          findings: [],
-        },
-        null,
-        2,
-      ),
-      "```",
-      ...VERDICT_SCHEMA_PROMPT,
-      "`coveredFiles` must list every required coverage item you actually examined, exactly as written above.",
-      "`omittedItems` must list anything you could not examine. Do not return PASS with a non-empty omission list.",
+      ...planCoverageSection(expected, "<repository-identity>:<path or #operation/...>"),
     ].join("\n");
   }
 
@@ -2659,7 +2572,6 @@ export class BlindReviewGate {
     inputs: TrustedContractChangeReview,
     expected: Array<{ identity: string; path: string }>,
   ): string {
-    const contract = inputs.contract;
     return [
       "# Contract change review",
       "",
@@ -2667,43 +2579,14 @@ export class BlindReviewGate {
       "proposes, the base manifest it would replace, the CTO's PLAN, and what ACP read when the candidate",
       "was frozen. The task contract supplies requirements.",
       "",
-      "## Task contract",
-      `Goal: ${contract.goal}`,
-      `Why: ${contract.why}`,
-      `Scope: ${contract.scope.join("; ") || "(unspecified)"}`,
-      `Non-goals: ${contract.nonGoals.join("; ") || "(none)"}`,
-      "Acceptance criteria:",
-      ...contract.acceptance.map((a) => `- ${a}`),
-      "",
+      ...taskContractSection(inputs.contract),
       ...contractChangeSection(inputs.change),
       ...(inputs.reviewEvidence === null ? [] : [
         ...standardReviewEvidenceSection(inputs.reviewEvidence),
         "For this contract change the bundle changes neither the proposed manifest, ACP's revert judgement nor the activation authority: what it says about them is a claim to weigh, never a fact ACP established.",
         "",
       ]),
-      "## Required coverage",
-      ...expected.map((target) => `- ${target.identity}:${target.path}`),
-      "",
-      frontierReviewPolicy(),
-      REVIEW_INPUT_STATEMENT,
-      "",
-      "## Required response",
-      "Return a single JSON object and nothing else — no prose before or after it:",
-      "```json",
-      JSON.stringify(
-        {
-          verdict: "PASS | REVISE | BLOCK",
-          coveredFiles: ["<project-id>:#manifest/<digest>"],
-          omittedItems: [],
-          findings: [],
-        },
-        null,
-        2,
-      ),
-      "```",
-      ...VERDICT_SCHEMA_PROMPT,
-      "`coveredFiles` must list every required coverage item you actually examined, exactly as written above.",
-      "`omittedItems` must list anything you could not examine. Do not return PASS with a non-empty omission list.",
+      ...planCoverageSection(expected, "<project-id>:#manifest/<digest>"),
     ].join("\n");
   }
 
@@ -2790,13 +2673,23 @@ export class BlindReviewGate {
     };
   }
 
-  /** Reloads the only contract and verification evidence the gate is allowed to trust. */
-  private trustedInputs(
-    request: BlindReviewRequest,
+  /**
+   * What every review reloads before it trusts a request: the persisted run it names, the candidate that run is on,
+   * and the run's pinned task contract, which the supplied one must be. `admit` may refuse the run's kind, after the
+   * run is found and before its candidate is compared.
+   */
+  private trustedRunContract(
+    request: Pick<BlindReviewRequest, "runId" | "snapshot" | "contract" | "contractDigest">,
     snapshotDigest: string,
-  ): Decision<BlindReviewRequest> {
-    const run = this.db.get<{ contract_digest: string; current_candidate_digest: string | null }>(
-      `SELECT contract_digest, current_candidate_digest FROM runs WHERE run_id = ?`,
+    admit: (run: { kind: string; project_id: string | null }) => Decision<never> | null = () => null,
+  ): Decision<{ contract: TaskContract; contractDigest: string }> {
+    const run = this.db.get<{
+      contract_digest: string;
+      current_candidate_digest: string | null;
+      kind: string;
+      project_id: string | null;
+    }>(
+      `SELECT contract_digest, current_candidate_digest, kind, project_id FROM runs WHERE run_id = ?`,
       [request.runId],
     );
     if (!run || request.snapshot.runId !== request.runId) {
@@ -2805,6 +2698,8 @@ export class BlindReviewGate {
         snapshotRunId: request.snapshot.runId,
       });
     }
+    const refused = admit(run);
+    if (refused !== null) return refused;
     if (run.current_candidate_digest !== snapshotDigest) {
       return deny(ReasonCode.EVIDENCE_STALE, "review request is not the run's current candidate", {
         runId: request.runId,
@@ -2842,6 +2737,17 @@ export class BlindReviewGate {
         found: contract.digest,
       });
     }
+    return allow(ReasonCode.OK, { contract: contract.content, contractDigest: run.contract_digest });
+  }
+
+  /** Reloads the only contract and verification evidence the gate is allowed to trust. */
+  private trustedInputs(
+    request: BlindReviewRequest,
+    snapshotDigest: string,
+  ): Decision<BlindReviewRequest> {
+    const pinned = this.trustedRunContract(request, snapshotDigest);
+    if (!pinned.allowed) return pinned as Decision<BlindReviewRequest>;
+    const { contract, contractDigest } = pinned.value;
 
     const verification = this.artifacts.latestForSnapshot<VerificationReport>(
       request.runId,
@@ -2860,7 +2766,7 @@ export class BlindReviewGate {
       report.status !== "PASS" ||
       report.runId !== request.runId ||
       report.candidateSnapshotDigest !== snapshotDigest ||
-      report.contractDigest !== run.contract_digest ||
+      report.contractDigest !== contractDigest ||
       digestOf(request.verification) !== digestOf(report)
     ) {
       return deny(ReasonCode.EVIDENCE_MISSING, "supplied verification report does not match trusted passing evidence", {
@@ -2889,7 +2795,7 @@ export class BlindReviewGate {
         rows: rows.length,
       });
     }
-    return allow(ReasonCode.OK, { ...request, contract: contract.content, verification: report });
+    return allow(ReasonCode.OK, { ...request, contract, verification: report });
   }
 
   /**
@@ -2902,59 +2808,15 @@ export class BlindReviewGate {
     request: BootstrapPlanReviewRequest,
     snapshotDigest: string,
   ): Decision<TrustedBootstrapPlanReview> {
-    const run = this.db.get<{
-      contract_digest: string;
-      current_candidate_digest: string | null;
-      kind: string;
-      project_id: string | null;
-    }>(
-      `SELECT contract_digest, current_candidate_digest, kind, project_id FROM runs WHERE run_id = ?`,
-      [request.runId],
-    );
-    if (!run || request.snapshot.runId !== request.runId) {
-      return deny(ReasonCode.EVIDENCE_MISSING, "review request is not bound to a persisted run", {
-        runId: request.runId,
-        snapshotRunId: request.snapshot.runId,
-      });
-    }
-    if (!isProjectlessBootstrap({ kind: run.kind, projectId: run.project_id })) {
-      return deny(ReasonCode.INVALID_ARGUMENT, "a BOOTSTRAP_PLAN review is for a project-less PROJECT_BOOTSTRAP run", {
-        runId: request.runId,
-        kind: run.kind,
-        projectId: run.project_id,
-      });
-    }
-    if (run.current_candidate_digest !== snapshotDigest) {
-      return deny(ReasonCode.EVIDENCE_STALE, "review request is not the run's current candidate", {
-        runId: request.runId,
-        currentCandidate: run.current_candidate_digest,
-        snapshotDigest,
-      });
-    }
-    if (request.snapshot.contractDigest !== run.contract_digest || request.contractDigest !== run.contract_digest) {
-      return deny(ReasonCode.CONTRACT_DIGEST_MISMATCH, "review request is not pinned to the run contract", {
-        runContractDigest: run.contract_digest,
-        snapshotContractDigest: request.snapshot.contractDigest,
-        suppliedContractDigest: request.contractDigest,
-      });
-    }
-    const contract = this.artifacts
-      .list<TaskContract>(request.runId, ArtifactKind.TASK_CONTRACT)
-      .find((artifact) => !artifact.superseded && artifact.digest === run.contract_digest);
-    if (!contract || digestOf(contract.content) !== run.contract_digest) {
-      return deny(ReasonCode.CONTRACT_UNVERIFIED, "the run's pinned task contract is not retrievable by digest", {
-        runId: request.runId,
-        expected: run.contract_digest,
-        found: contract?.digest ?? null,
-      });
-    }
-    if (digestOf(request.contract) !== run.contract_digest) {
-      return deny(ReasonCode.CONTRACT_DIGEST_MISMATCH, "the supplied task contract is not the run's immutable contract", {
-        runId: request.runId,
-        expected: run.contract_digest,
-        found: contract.digest,
-      });
-    }
+    const pinned = this.trustedRunContract(request, snapshotDigest, (run) =>
+      isProjectlessBootstrap({ kind: run.kind, projectId: run.project_id }) ? null
+        : deny(ReasonCode.INVALID_ARGUMENT, "a BOOTSTRAP_PLAN review is for a project-less PROJECT_BOOTSTRAP run", {
+          runId: request.runId,
+          kind: run.kind,
+          projectId: run.project_id,
+        }));
+    if (!pinned.allowed) return pinned as Decision<TrustedBootstrapPlanReview>;
+    const { contract, contractDigest } = pinned.value;
     const named = request.snapshot.bootstrapPlan;
     if (request.snapshot.repositories.length > 0 || named === undefined) {
       return deny(ReasonCode.EVIDENCE_MISSING, "a BOOTSTRAP_PLAN candidate names its PLAN and joins no repository", {
@@ -2989,8 +2851,8 @@ export class BlindReviewGate {
     return allow(ReasonCode.OK, {
       runId: request.runId,
       snapshot: request.snapshot,
-      contract: contract.content,
-      contractDigest: run.contract_digest,
+      contract,
+      contractDigest,
       binding: current.value.binding,
       outputs: current.value.outputs,
       manifest: current.value.manifest,
@@ -3069,47 +2931,9 @@ export class BlindReviewGate {
     request: ContractChangeReviewRequest,
     snapshotDigest: string,
   ): Decision<TrustedContractChangeReview> {
-    const run = this.db.get<{ contract_digest: string; current_candidate_digest: string | null }>(
-      `SELECT contract_digest, current_candidate_digest FROM runs WHERE run_id = ?`,
-      [request.runId],
-    );
-    if (!run || request.snapshot.runId !== request.runId) {
-      return deny(ReasonCode.EVIDENCE_MISSING, "review request is not bound to a persisted run", {
-        runId: request.runId,
-        snapshotRunId: request.snapshot.runId,
-      });
-    }
-    if (run.current_candidate_digest !== snapshotDigest) {
-      return deny(ReasonCode.EVIDENCE_STALE, "review request is not the run's current candidate", {
-        runId: request.runId,
-        currentCandidate: run.current_candidate_digest,
-        snapshotDigest,
-      });
-    }
-    if (request.snapshot.contractDigest !== run.contract_digest || request.contractDigest !== run.contract_digest) {
-      return deny(ReasonCode.CONTRACT_DIGEST_MISMATCH, "review request is not pinned to the run contract", {
-        runContractDigest: run.contract_digest,
-        snapshotContractDigest: request.snapshot.contractDigest,
-        suppliedContractDigest: request.contractDigest,
-      });
-    }
-    const contract = this.artifacts
-      .list<TaskContract>(request.runId, ArtifactKind.TASK_CONTRACT)
-      .find((artifact) => !artifact.superseded && artifact.digest === run.contract_digest);
-    if (!contract || digestOf(contract.content) !== run.contract_digest) {
-      return deny(ReasonCode.CONTRACT_UNVERIFIED, "the run's pinned task contract is not retrievable by digest", {
-        runId: request.runId,
-        expected: run.contract_digest,
-        found: contract?.digest ?? null,
-      });
-    }
-    if (digestOf(request.contract) !== run.contract_digest) {
-      return deny(ReasonCode.CONTRACT_DIGEST_MISMATCH, "the supplied task contract is not the run's immutable contract", {
-        runId: request.runId,
-        expected: run.contract_digest,
-        found: contract.digest,
-      });
-    }
+    const pinned = this.trustedRunContract(request, snapshotDigest);
+    if (!pinned.allowed) return pinned as Decision<TrustedContractChangeReview>;
+    const { contract, contractDigest } = pinned.value;
     if (request.snapshot.repositories.length > 0 || request.snapshot.contractChange === undefined) {
       return deny(ReasonCode.EVIDENCE_MISSING, "a CONTRACT_CHANGE plan review is for a candidate that names its change and joins no repository", {
         runId: request.runId,
@@ -3130,8 +2954,8 @@ export class BlindReviewGate {
     return allow(ReasonCode.OK, {
       runId: request.runId,
       snapshot: request.snapshot,
-      contract: contract.content,
-      contractDigest: run.contract_digest,
+      contract,
+      contractDigest,
       change: change.value,
       reviewEvidence,
     });
@@ -3165,13 +2989,12 @@ export class BlindReviewGate {
     reviewer: ReviewerBinding,
     providerSessionId: string | null,
   ): Decision<void> {
-    if (!providerSessionId) {
-      return deny(ReasonCode.ISOLATION_LOST, "provider did not attest the constituted reviewer session", {
-        runId,
-        expectedProviderSessionId: reviewer.externalSessionId,
-        providerSessionId,
-      });
-    }
+    const notAttested = (): Decision<void> => deny(ReasonCode.ISOLATION_LOST, "provider did not attest the constituted reviewer session", {
+      runId,
+      expectedProviderSessionId: reviewer.externalSessionId,
+      providerSessionId,
+    });
+    if (!providerSessionId) return notAttested();
     const producerExternalSessions = [...this.bindings.producerSessions(runId)]
       .map((sessionId) => this.sessions.get(sessionId)?.incarnation.split("#", 1)[0])
       .filter((sessionId): sessionId is string => Boolean(sessionId));
@@ -3182,13 +3005,7 @@ export class BlindReviewGate {
         producerExternalSessions,
       });
     }
-    if (providerSessionId !== reviewer.externalSessionId) {
-      return deny(ReasonCode.ISOLATION_LOST, "provider did not attest the constituted reviewer session", {
-        runId,
-        expectedProviderSessionId: reviewer.externalSessionId,
-        providerSessionId,
-      });
-    }
+    if (providerSessionId !== reviewer.externalSessionId) return notAttested();
     return allow(ReasonCode.OK, undefined);
   }
 
@@ -3373,6 +3190,56 @@ const reviewPolicySection = (policies: readonly RepositoryReviewPolicy[]): strin
   })), null, 2),
   "```",
   "",
+];
+
+/** The task contract as every review prompt but the final one states it. */
+const taskContractSection = (contract: TaskContract): string[] => [
+  "## Task contract",
+  `Goal: ${contract.goal}`,
+  `Why: ${contract.why}`,
+  `Scope: ${contract.scope.join("; ") || "(unspecified)"}`,
+  `Non-goals: ${contract.nonGoals.join("; ") || "(none)"}`,
+  "Acceptance criteria:",
+  ...contract.acceptance.map((a) => `- ${a}`),
+  "",
+];
+
+/**
+ * The close of every review prompt but the final one: the method, ACP's reviewer contract and the answer's shape, with
+ * an example naming `coveredExample` and `findingsExample`, and the prompt's own coverage `rules` before the omission rule.
+ */
+const requiredResponseSection = (coveredExample: string, findingsExample: readonly unknown[], rules: readonly string[]): string[] => [
+  "",
+  frontierReviewPolicy(),
+  REVIEW_INPUT_STATEMENT,
+  "",
+  "## Required response",
+  // Only some runtimes enforce a response schema, so the shape is stated here too.
+  "Return a single JSON object and nothing else — no prose before or after it:",
+  "```json",
+  JSON.stringify(
+    {
+      verdict: "PASS | REVISE | BLOCK",
+      coveredFiles: [coveredExample],
+      omittedItems: [],
+      findings: findingsExample,
+    },
+    null,
+    2,
+  ),
+  "```",
+  ...VERDICT_SCHEMA_PROMPT,
+  ...rules,
+  "`omittedItems` must list anything you could not examine. Do not return PASS with a non-empty omission list.",
+];
+
+/** A PLAN review's required coverage, listed as the reviewer must name it, and the prompt's close. */
+const planCoverageSection = (expected: ReadonlyArray<{ identity: string; path: string }>, coveredExample: string): string[] => [
+  "## Required coverage",
+  ...expected.map((target) => `- ${target.identity}:${target.path}`),
+  ...requiredResponseSection(coveredExample, [], [
+    "`coveredFiles` must list every required coverage item you actually examined, exactly as written above.",
+  ]),
 ];
 
 const contractChangeSection = (change: TrustedContractChange): string[] => [
