@@ -12,7 +12,8 @@ import {
   type BuzzSubscriberScheduler,
 } from "../../src/buzz/buzz-mention-subscriber.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
-import { channelQueueDepsFor, ownerMessageLedger } from "../../src/ingress/owner-message-ledger.ts";
+import { channelQueueDepsFor } from "../../src/ingress/owner-message-ledger.ts";
+import { queuedBuzzBacklog } from "../../src/buzz/buzz-channel-daemon-reads.ts";
 import { createBuzzMessageIngress, startDaemonBuzzMentionSubscriber } from "../../src/buzz/buzz-daemon.ts";
 import { Daemon, OPERATOR_METHOD, type AuthenticatedOperatorPeer } from "../../src/daemon/daemon.ts";
 import { Role, SessionLifecycle, roleKeyFor } from "../../src/domain/types.ts";
@@ -200,11 +201,14 @@ const start = async (ctos: readonly CtoSpec[] = ONE_CTO, options: { readonly ceo
         targetSessionId: binding.sessionId,
         sessionIncarnation: binding.sessionIncarnation,
       };
-      const ledger = ownerMessageLedger(h.cp);
-      const claimed = ledger.claim(holder);
-      if (!claimed.allowed || claimed.value.claimed === null) return null;
-      expect(ledger.complete(claimed.value.claimed.messageId, holder).allowed).toBe(true);
-      return claimed.value.claimed.text;
+      // What the holder's channel shows next, and the row it then settles: the oldest queued message.
+      const [next] = queuedBuzzBacklog(h.cp.db, ROLE_KEY.split(":")[1]!);
+      const row = h.cp.db.get<{ message_id: string }>(
+        `SELECT message_id FROM outbox WHERE role_key = ? AND status = 'PENDING' ORDER BY created_at, rowid LIMIT 1`, [ROLE_KEY]);
+      if (next === undefined || row === undefined) return null;
+      expect(h.cp.outbox.deliverForHolder(row.message_id, holder).allowed).toBe(true);
+      expect(h.cp.outbox.completeForHolder(row.message_id, holder).allowed).toBe(true);
+      return next.event.content;
     },
     ownerMessages: () =>
       h.cp.db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM outbox WHERE kind = ?`, [MessageKind.OWNER_MESSAGE])!.n,
@@ -326,7 +330,7 @@ describe("a Buzz subscription that stops being answered on an open connection (#
       // Its head check, then its sweep's page, both answered and clean.
       await f.waitFor("a clean probe on the replacement", () => f.relay.connections[1]!.closes.length === 2);
       expect(f.liveness()?.identities[0]).toMatchObject({ state: "LIVE", stalls: 1, lastStall: { cause: "UNANSWERED" }, outageSinceSeconds: null });
-      // And the role message is the one the holder's claim hands over.
+      // And the role message is the one the holder's channel shows.
       expect(f.completeNextOwnerMessage()).toBe("두 번째 답장");
     } finally {
       await f.close();

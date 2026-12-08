@@ -337,8 +337,7 @@ const connectRolePeer = async (
   /**
    * The client build this connection announces.
    *
-   * Defaulted, because no row depends on which build it is: `role_owner_message_claim` admits
-   * any client build.
+   * Defaulted, because no row depends on which build it is.
    */
   clientInfo: { name: string; version: string } = { name: "buzz-role-peer", version: "1" },
 ): Promise<{
@@ -1175,7 +1174,7 @@ describe("the daemon's Buzz message ingress", () => {
     }
   });
 
-  it("carries an owner's message end to end through the daemon's own composition, and the peer takes it", async () => {
+  it("carries an owner's message end to end through the daemon's own composition, and its holder settles it", async () => {
     const harness = makeHarness();
     const { projectId } = await registerFixtureProject(harness);
     const roleKey = roleKeyFor(Role.PRIMARY_CTO, { projectId });
@@ -1217,20 +1216,14 @@ describe("the daemon's Buzz message ingress", () => {
       expect(body).toMatchObject({ ok: true, reasonCode: ReasonCode.UNTRUSTED_CONTENT_IS_DATA });
       expect(body.answer).toContain("Stored for the role");
 
-      // The other half, over the connection the daemon itself admitted: the holder asks for its
-      // own message by role key and is handed the owner's words. This is the row that joins the
-      // two sockets — a fake peer handed to a port could not show that the ingress, the outbox and
-      // the CTO socket are talking about the same message.
-      const claimed = await peer.callTool("role_owner_message_claim", { roleKey });
-      expect(claimed.ok, claimed.message).toBe(true);
-      expect((claimed.value as { claimed?: { text?: string; messageId?: string } }).claimed?.text).toBe(
-        "운영 경로로",
-      );
-      const messageId = (claimed.value as { claimed: { messageId: string } }).claimed.messageId;
-
-      // And settling it closes both ledgers, through the same connection.
-      const completed = await peer.callTool("role_owner_message_complete", { roleKey, messageId });
-      expect(completed.ok, completed.message).toBe(true);
+      // The other half: the holder's channel delivers it and the holder's answer settles it, which
+      // closes both ledgers.
+      const binding = harness.cp.bindings.active(roleKey)!;
+      const holder = { roleKey, bindingGeneration: binding.bindingGeneration, targetSessionId: binding.sessionId,
+        sessionIncarnation: binding.sessionIncarnation };
+      const messageId = JSON.parse(admittedRow(harness, "evt-prod")!.turn_claim_json!).turnRequestId as string;
+      expect(harness.cp.outbox.deliverForHolder(messageId, holder).allowed).toBe(true);
+      expect(harness.cp.outbox.completeForHolder(messageId, holder).allowed).toBe(true);
       expect(harness.cp.outbox.get(messageId)?.status).toBe("ACKED");
       expect(
         JSON.parse(admittedRow(harness, "evt-prod")!.turn_claim_json!) as { noReplyAt?: unknown },
@@ -1324,8 +1317,6 @@ describe("the daemon's Buzz message ingress", () => {
         () => listeners.ctoConversation.connected(roleKey),
         "the CTO connection to become the role's live peer",
       );
-      const registered = await peer.callTool("role_owner_message_claim", { roleKey });
-      expect(registered.ok, registered.message).toBe(true);
       // A registration wake with no confirmed work is skipped (FIX-ROLE-WAKE), and the message does
       // not exist yet, so the wake this row is about is the first one.
       expect(endpoint.received).toEqual([]);
@@ -1386,20 +1377,13 @@ describe("the daemon's Buzz message ingress", () => {
       await new Promise((tick) => setTimeout(tick, 50));
       expect(endpoint.received).toEqual([]);
 
-      // The holder takes it, once, over its own authenticated connection.
-      const claimed = await peer.callTool("role_owner_message_claim", { roleKey });
-      expect(claimed.ok, claimed.message).toBe(true);
-      expect((claimed.value as { claimed?: { text?: string } }).claimed?.text).toBe(
-        "릴레이로 들어온 지시",
-      );
-      const again = await peer.callTool("role_owner_message_claim", { roleKey });
-      expect((again.value as { claimed?: { messageId: string } }).claimed?.messageId).toBe(row.message_id);
-
-      const completed = await peer.callTool("role_owner_message_complete", {
-        roleKey,
-        messageId: row.message_id,
-      });
-      expect(completed.ok, completed.message).toBe(true);
+      // The holder's channel delivers it, once, and the holder's answer settles it.
+      const binding = harness.cp.bindings.active(roleKey)!;
+      const holder = { roleKey, bindingGeneration: binding.bindingGeneration, targetSessionId: binding.sessionId,
+        sessionIncarnation: binding.sessionIncarnation };
+      expect(harness.cp.outbox.deliverForHolder(row.message_id, holder).allowed).toBe(true);
+      expect(harness.cp.outbox.deliverForHolder(row.message_id, holder).allowed).toBe(false);
+      expect(harness.cp.outbox.completeForHolder(row.message_id, holder).allowed).toBe(true);
       expect(harness.cp.outbox.get(row.message_id)?.status).toBe("ACKED");
       expect(
         JSON.parse(admittedRow(harness, event.id)!.turn_claim_json!) as { noReplyAt?: unknown },

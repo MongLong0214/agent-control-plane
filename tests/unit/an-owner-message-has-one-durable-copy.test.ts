@@ -4,7 +4,6 @@ import { allow } from "../../src/core/errors.ts";
 import { digestOf } from "../../src/core/digest.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
 import { Role, SessionLifecycle, roleKeyFor } from "../../src/domain/types.ts";
-import { ownerMessageLedger } from "../../src/ingress/owner-message-ledger.ts";
 import { startBuzzMessageIngressListener } from "../../src/daemon/agentcpd.ts";
 import {
   buzzMessageNonce,
@@ -300,14 +299,10 @@ describe("an owner's message has exactly one durable copy, and admission produce
   }, 30_000);
 
   /**
-   * §5/§6, entered at the production ledger the connection-bound tools call.
-   *
-   * The tools' own half — that a caller may name only a lookup key and that the holder identity is
-   * derived from the authenticated connection — is measured over a real socket in
-   * `the-cto-socket-has-a-live-peer.test.ts`. What is measured here is what happens *after* an
-   * identity has been derived, which is the half that touches two ledgers.
+   * §6, entered at the outbox the CTO's channel settles through: delivered for the exact holder, then
+   * completed, and the completion closes both ledgers together.
    */
-  it("redelivers the same ID after a crash and closes both ledgers together", async () => {
+  it("delivers the message to its holder and closes both ledgers together", async () => {
     const harness = makeHarness();
     const { projectId } = await registerFixtureProject(harness);
     const roleKey = roleKeyFor(Role.PRIMARY_CTO, { projectId });
@@ -337,22 +332,10 @@ describe("an owner's message has exactly one durable copy, and admission produce
         targetSessionId: binding.sessionId,
         sessionIncarnation: binding.sessionIncarnation,
       };
-      const ledger = ownerMessageLedger(harness.cp);
-
-      const first = ledger.claim(holder);
-      expect(first.allowed).toBe(true);
-      if (!first.allowed) return;
-      const messageId = first.value.claimed!.messageId;
-      expect(first.value.claimed!.text).toBe(text);
-      expect(first.value.unresolved).toEqual([]);
+      const messageId = outboxRows(harness)[0]!.message_id;
+      expect(JSON.parse(inboundRow(harness, "evt-settle")!.payload_json!)).toMatchObject({ text });
+      expect(harness.cp.outbox.deliverForHolder(messageId, holder).allowed).toBe(true);
       expect(harness.cp.outbox.get(messageId)?.status).toBe("SENT");
-
-      // A crash before ACK redelivers the same durable ID for receiver-side dedupe.
-      const afterCrash = ledger.claim(holder);
-      expect(afterCrash.allowed).toBe(true);
-      if (!afterCrash.allowed) return;
-      expect(afterCrash.value.claimed).toMatchObject({ messageId, text });
-      expect(afterCrash.value.unresolved).toEqual([]);
 
       // Both ledgers, together. Before the settle the ingress claim is outstanding: that is what
       // keeps `prune` off the one durable copy while the outbox row is unresolved.
@@ -362,7 +345,7 @@ describe("an owner's message has exactly one durable copy, and admission produce
       };
       expect(beforeSettle.noReplyAt).toBeUndefined();
 
-      const completed = ledger.complete(messageId, holder);
+      const completed = harness.cp.outbox.completeForHolder(messageId, holder);
       expect(completed.reasonCode).toBe(ReasonCode.OK);
       expect(harness.cp.outbox.get(messageId)?.status).toBe("ACKED");
       const settledClaim = JSON.parse(inboundRow(harness, "evt-settle")!.turn_claim_json!) as {
@@ -375,175 +358,13 @@ describe("an owner's message has exactly one durable copy, and admission produce
       expect(settledClaim.repliedAt).toBeUndefined();
 
       // An exact duplicate completion is the ordinary lost-acknowledgement retry, not an error.
-      expect(ledger.complete(messageId, holder).allowed).toBe(true);
+      expect(harness.cp.outbox.completeForHolder(messageId, holder).allowed).toBe(true);
 
       // A different runtime holding the same binding fails closed. The tuple differs only in the
       // incarnation, which is the one field a respawn changes and the only thing separating the
       // conversation this message was addressed to from the one that replaced it.
       const stranger = { ...holder, sessionIncarnation: `${holder.sessionIncarnation}-respawned` };
-      expect(ledger.complete(messageId, stranger).allowed).toBe(false);
-      expect(ledger.reject(messageId, stranger).allowed).toBe(false);
-    } finally {
-      await listener.close();
-    }
-  }, 30_000);
-
-  /**
-   * A claim whose source no longer matches its pointer hands over nothing and burns the row.
-   *
-   * Re-serving it would be the worse failure: the row would stay `PENDING`, every claim would
-   * re-take it, and the holder would be handed a payload from whatever the pointer now resolves
-   * to. So the just-claimed row is terminally rejected, and that rejection has to survive the
-   * denial it travels with.
-   */
-  it("returns no text and terminally rejects when the source does not match its pointer", async () => {
-    const harness = makeHarness();
-    const { projectId } = await registerFixtureProject(harness);
-    const roleKey = roleKeyFor(Role.PRIMARY_CTO, { projectId });
-    const session = readyBoundSession(harness, "cto-mismatch", [projectId]);
-
-    const roleConversation = roleConversationFor(harness);
-    roleConversation.attach(fakeRolePeer(), stillHeldBy(session));
-    const listener = await startBuzzMessageIngressListener(
-      harness.cp,
-      tempDir("acp-owner-message-"),
-      { allowedActors: RELAY_ACTORS, secret: SECRET },
-      { ownerActors: [OWNER], roleConversation },
-    );
-
-    try {
-      expect(
-        JSON.parse(
-          (
-            await exchangeSocketLine(
-              listener.socketPath,
-              envelope({ eventId: "evt-mismatch", text: "원본" }),
-            )
-          ).trim(),
-        ),
-      ).toMatchObject({ ok: true });
-
-      // The pointer is re-aimed at a *different* admitted envelope — the same shape a stale or
-      // rewritten pointer has, and the one thing a claim that trusted its pointer would follow.
-      // (`inbound_messages.payload_json` itself is immutable at the schema level, so the only way
-      // the two can disagree is from the outbox side, which is exactly the side the digest binds.)
-      expect(
-        JSON.parse(
-          (
-            await exchangeSocketLine(
-              listener.socketPath,
-              envelope({ eventId: "evt-other", text: "누군가 바꿔 넣은 문장" }),
-            )
-          ).trim(),
-        ),
-      ).toMatchObject({ ok: true });
-      const target = outboxRows(harness).find(
-        (row) => JSON.parse(row.payload_json).sourceNonce === buzzMessageNonce("evt-mismatch"),
-      )!;
-      harness.cp.db.run(`UPDATE outbox SET payload_json = ? WHERE message_id = ?`, [
-        JSON.stringify({
-          ...(JSON.parse(target.payload_json) as Record<string, unknown>),
-          sourceNonce: buzzMessageNonce("evt-other"),
-        }),
-        target.message_id,
-      ]);
-
-      const binding = harness.cp.bindings.active(roleKey)!;
-      const claimed = ownerMessageLedger(harness.cp).claim({
-        roleKey,
-        bindingGeneration: binding.bindingGeneration,
-        targetSessionId: binding.sessionId,
-        sessionIncarnation: binding.sessionIncarnation,
-      });
-      expect(claimed.allowed).toBe(false);
-      expect(claimed.reasonCode).toBe(ReasonCode.OUTBOX_PAYLOAD_DIGEST_MISMATCH);
-      // No text anywhere in what came back — neither the original nor the one it was re-aimed at.
-      expect(JSON.stringify(claimed)).not.toContain("누군가 바꿔 넣은 문장");
-      expect(JSON.stringify(claimed)).not.toContain("원본");
-      // Terminal, and committed: the row is not waiting to be served again.
-      expect(
-        outboxRows(harness).find((row) => row.message_id === target.message_id)?.status,
-      ).toBe("REJECTED");
-    } finally {
-      await listener.close();
-    }
-  }, 30_000);
-
-  /**
-   * §5's refusal path is a terminal transition, so it settles the claim it burns — and it does so
-   * without consulting the pointer, because the pointer is the thing that just failed.
-   *
-   * The row is entered with a payload that is not a readable pointer at all, which is the strongest
-   * form of the case: any settlement that read `sourceNonce` off the outbox row would have nothing
-   * to read. The claim is found the other way round — `turn_claim_json.turnRequestId` **is** the
-   * outbox message id, so the outbox row can always name the claim it is holding open.
-   *
-   * Without this the row ends `REJECTED` while its claim carries no `repliedAt`, no `noReplyAt` and
-   * no `settledAt`: permanently exempt from `prune`, its `(buzz, nonce)` slot never freed, and the
-   * turn reported outstanding forever by a row nothing will ever settle.
-   */
-  it("settles the ingress claim it burns when the claimed row's source cannot be read", async () => {
-    const harness = makeHarness();
-    const { projectId } = await registerFixtureProject(harness);
-    const roleKey = roleKeyFor(Role.PRIMARY_CTO, { projectId });
-    const session = readyBoundSession(harness, "cto-unreadable", [projectId]);
-
-    const roleConversation = roleConversationFor(harness);
-    roleConversation.attach(fakeRolePeer(), stillHeldBy(session));
-    const listener = await startBuzzMessageIngressListener(
-      harness.cp,
-      tempDir("acp-owner-message-"),
-      { allowedActors: RELAY_ACTORS, secret: SECRET },
-      { ownerActors: [OWNER], roleConversation },
-    );
-
-    try {
-      expect(
-        JSON.parse(
-          (
-            await exchangeSocketLine(
-              listener.socketPath,
-              envelope({ eventId: "evt-unreadable", text: "읽을 수 없게 될 문장" }),
-            )
-          ).trim(),
-        ),
-      ).toMatchObject({ ok: true });
-
-      const target = outboxRows(harness)[0]!;
-      // The claim is outstanding, which is what keeps `prune` off the one durable copy.
-      const before = JSON.parse(inboundRow(harness, "evt-unreadable")!.turn_claim_json!) as {
-        turnRequestId: string;
-        noReplyAt?: unknown;
-      };
-      expect(before.turnRequestId).toBe(target.message_id);
-      expect(before.noReplyAt).toBeUndefined();
-
-      // Not a pointer at all — the malformed end of the same refusal family as a mismatched digest.
-      harness.cp.db.run(`UPDATE outbox SET payload_json = ? WHERE message_id = ?`, [
-        JSON.stringify({}),
-        target.message_id,
-      ]);
-
-      const binding = harness.cp.bindings.active(roleKey)!;
-      const claimed = ownerMessageLedger(harness.cp).claim({
-        roleKey,
-        bindingGeneration: binding.bindingGeneration,
-        targetSessionId: binding.sessionId,
-        sessionIncarnation: binding.sessionIncarnation,
-      });
-      expect(claimed.allowed).toBe(false);
-      expect(claimed.reasonCode).toBe(ReasonCode.OUTBOX_PAYLOAD_DIGEST_MISMATCH);
-      expect(
-        outboxRows(harness).find((row) => row.message_id === target.message_id)?.status,
-      ).toBe("REJECTED");
-
-      // Both halves committed together: the burned row and the claim it was holding open.
-      const after = JSON.parse(inboundRow(harness, "evt-unreadable")!.turn_claim_json!) as {
-        repliedAt?: unknown;
-        noReplyAt?: unknown;
-      };
-      expect(after.noReplyAt).toEqual(expect.any(String));
-      expect(after.repliedAt).toBeUndefined();
+      expect(harness.cp.outbox.completeForHolder(messageId, stranger).allowed).toBe(false);
     } finally {
       await listener.close();
     }
@@ -589,12 +410,9 @@ describe("an owner's message has exactly one durable copy, and admission produce
         targetSessionId: binding.sessionId,
         sessionIncarnation: binding.sessionIncarnation,
       };
-      const ledger = ownerMessageLedger(harness.cp);
-      const taken = ledger.claim(holder);
-      expect(taken.allowed).toBe(true);
-      if (!taken.allowed) return;
-      const messageId = taken.value.claimed!.messageId;
-      expect(ledger.complete(messageId, holder).allowed).toBe(true);
+      const messageId = outboxRows(harness)[0]!.message_id;
+      expect(harness.cp.outbox.deliverForHolder(messageId, holder).allowed).toBe(true);
+      expect(harness.cp.outbox.completeForHolder(messageId, holder).allowed).toBe(true);
       expect(harness.cp.outbox.get(messageId)?.status).toBe("ACKED");
 
       // A later admitted message drives the actual 24-hour prune. The outbox keeps its key.

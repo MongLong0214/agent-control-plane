@@ -330,6 +330,28 @@ describe("over a real admitted message", () => {
     }
   }, 30_000);
 
+  it("#1441: a delivery receipt marks the row SENT, and the CTO's threaded reply from any client settles it with its turn", async () => {
+    const s = await setup();
+    try {
+      const E = "c".repeat(64);
+      expect(JSON.parse((await exchange(s.listener.socketPath, envelope(E, "message c"))).trim())).toMatchObject({ ok: true });
+      const [row] = s.rows();
+      const turn = () => JSON.parse(s.harness.cp.db.get<{ turn_claim_json: string }>(
+        "SELECT turn_claim_json FROM inbound_messages WHERE json_extract(turn_claim_json, '$.turnRequestId') = ?", [row!.message_id])!.turn_claim_json) as { noReplyAt?: unknown };
+      const deps = channelQueueDepsFor(s.harness.cp);
+      expect(applyChannelReceipts(deps, s.roleKey, [emitted(E)]).delivered).toEqual([row!.message_id]);
+      expect(s.harness.cp.db.get<{ status: string; sent_at: string | null }>("SELECT status, sent_at FROM outbox WHERE message_id = ?", [row!.message_id])).toEqual({ status: "SENT", sent_at: expect.any(String) });
+      expect(turn().noReplyAt).toBeUndefined();
+      // What `buzz messages send --reply-to` posts, seen by the channel on the relay: no reply tool involved.
+      const cli = replied(signedReply(cto, [["h", ROOM], ["e", E, "", "reply"], ["p", OWNER]]), E);
+      expect(applyChannelReceipts(deps, s.roleKey, [emitted(E), cli]).completed).toEqual([row!.message_id]);
+      expect(s.status(row!.message_id)).toBe("ACKED");
+      expect(turn().noReplyAt).toEqual(expect.any(String));
+    } finally {
+      await s.listener.close();
+    }
+  }, 30_000);
+
   it("applies a receipt appended to the state directory without being asked", async () => {
     const s = await setup();
     const stateDir = tempDir("acp-channel-state-");

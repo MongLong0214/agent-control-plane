@@ -103,7 +103,7 @@ import {
   subscribedBuzzRoomsFrom,
   wakeRoleHolder,
 } from "../buzz/buzz-daemon.ts";
-import { channelQueueDepsFor, ownerMessageLedger } from "../ingress/owner-message-ledger.ts";
+import { channelQueueDepsFor } from "../ingress/owner-message-ledger.ts";
 
 /** The exit status of a stop that could not confirm every worker git process group finished. */
 const STOP_INCOMPLETE_EXIT_CODE = 75;
@@ -913,7 +913,6 @@ export const startLocalMcpListeners = async (
       active: (roleKey) => cp.bindings.active(roleKey),
       currentCandidates: () => currentBindingsForRoles(cp, [Role.PRIMARY_CTO]),
     },
-    { ownerMessages: ownerMessageLedger(cp) },
   );
   const hermes = await startMcpSocket(
     hermesPath,
@@ -968,60 +967,6 @@ export const startLocalMcpListeners = async (
       // binding-scoped re-check at delivery time reintroduces that dependency through the back
       // door, and moving the admitted project away took the session's other project with it.
       server.server.onclose = ctoConversation.attach(server, connectionAuth());
-      /*
-       * The owner-message tools, registered in this same composition — not on a second
-       * server, and not against a durable endpoint registry.
-       *
-       * `roleKey` is the only thing a caller may say, and it is a **lookup key**: it selects
-       * which of this connection's slots to act on. There is deliberately no argument here for
-       * a session, an incarnation, an assignment, a generation, a pid, a client version or a
-       * digest — `RoleConversationPort` derives the whole `HolderIdentity` from `server` (the
-       * object identity `attach` keyed the slot on), from this connection's own authenticator,
-       * and from the binding registry, and it does that again on every call rather than
-       * trusting what was true at handshake. So a caller supplying a different holder tuple has
-       * nowhere to put it, which is stronger than validating one it could have supplied.
-       */
-      server.registerTool(
-        "role_owner_message_claim",
-        {
-          description:
-            "Take at most one message addressed to a role this connection currently holds. " +
-            "`principal` says who sent it: `peer` is the CEO, whose message carries no owner authority.",
-          inputSchema: { roleKey: z.string().min(1) },
-        },
-        async (args: { roleKey: string }) =>
-          respond(ctoConversation.claimOwnerMessage(server, args.roleKey)),
-      );
-      server.registerTool(
-        "role_owner_message_complete",
-        {
-          description: "Record that this connection took and finished one owner message.",
-          inputSchema: { roleKey: z.string().min(1), messageId: z.string().min(1) },
-        },
-        async (args: { roleKey: string; messageId: string }) =>
-          respond(ctoConversation.completeOwnerMessage(server, args.roleKey, args.messageId)),
-      );
-      server.registerTool(
-        "role_owner_message_reject",
-        {
-          description: "Terminally refuse one owner message this connection was handed.",
-          inputSchema: { roleKey: z.string().min(1), messageId: z.string().min(1) },
-        },
-        async (args: { roleKey: string; messageId: string }) =>
-          respond(ctoConversation.rejectOwnerMessage(server, args.roleKey, args.messageId)),
-      );
-      server.registerTool(
-        "role_owner_message_report_refusal",
-        {
-          description:
-            "Take on telling the CEO about one rejected peer message the claim listed under " +
-            "`refusedAtRestart`. Call it before telling the CEO: when it is refused, the daemon is " +
-            "telling the CEO itself and this connection must not. Later holders are no longer shown it.",
-          inputSchema: { roleKey: z.string().min(1), messageId: z.string().min(1) },
-        },
-        async (args: { roleKey: string; messageId: string }) =>
-          respond(ctoConversation.reportPeerMessageRefusal(server, args.roleKey, args.messageId)),
-      );
     }
     /*
      * `notifications/tools/list_changed`, so a client carried across a daemon restart re-lists.

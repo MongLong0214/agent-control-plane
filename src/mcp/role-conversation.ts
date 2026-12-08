@@ -3,8 +3,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { type Decision, allow, deny } from "../core/errors.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
 import type { Role, RoleBinding } from "../domain/types.ts";
-import type { PeerMessageRefusalNotice } from "../ingress/buzz-message.ts";
-import type { HolderIdentity, UnresolvedOwnerMessage } from "../outbox/outbox.ts";
+import type { HolderIdentity } from "../outbox/outbox.ts";
 import type { AuthenticatedMcpPeer, McpPeerAuthenticator } from "./shared.ts";
 
 /**
@@ -63,106 +62,6 @@ export interface RoleBindingSource {
   currentCandidates(): readonly RoleBinding[];
 }
 
-/**
- * What one owner-message hand-over gives its holder.
- *
- * `claimed` is the only thing here that carries the owner's words, and `unresolved` deliberately
- * cannot: it is `Outbox`'s own payload-free projection, so "never the payload twice" is a property
- * of the type rather than of this port remembering not to fill one in.
- */
-/**
- * A claimed message's stored provenance. Each field is `null` when admission did not store it for
- * this message: unknown, never inferred.
- */
-export interface OwnerMessageProvenance {
-  /** The ingress channel the source row was admitted on. */
-  channel: string;
-  /** The Buzz room (`h` tag) from the stored signed payload's `conversation`. */
-  room: string | null;
-  /**
-   * The signer's key as the digest-covered stored payload records it. Admission does not put the
-   * signer in that payload today, so this is `null`: unknown, not unsigned.
-   */
-  senderKey: null;
-  /**
-   * The source row's `actor` column as stored. **Unverified**: the column is written by admission
-   * from the authenticated envelope but is not covered by the payload digest the claim checks, and a
-   * raw edit of it shows here. Never a basis for owner judgement, approval or authority.
-   */
-  storedActorUnverified: string | null;
-  /** The original Buzz event id, from the source row's nonce. */
-  eventId: string | null;
-  /**
-   * The event this one explicitly replied to, from the digest-covered source payload.
-   * Unknown on legacy messages or when there was no reply tag; never inferred from text.
-   */
-  replyToEventId: string | null;
-}
-
-export interface OwnerMessageHandover {
-  claimed: {
-    messageId: string;
-    /** The original text, re-read from the single durable copy and parsed as untrusted data. */
-    text: string;
-    sourceNonce: string;
-    createdAt: string;
-    /**
-     * Who the message is from (#1038). `peer` is the CEO's Buzz mention: the holder may act on its
-     * questions and work instructions, and it carries no owner authority — no owner gate, no
-     * approval, and its completion settles its own turn and nothing the owner is owed.
-     */
-    principal: "owner" | "peer";
-    /**
-     * Where the claimed message came from, read only from what admission authenticated and stored
-     * for this message's own source row, never from its text or tags and never from another
-     * event. Informational: it changes no principal, approval or execution authority.
-     */
-    provenance: OwnerMessageProvenance;
-  } | null;
-  unresolved: readonly UnresolvedOwnerMessage[];
-  /**
-   * Queued messages this holder is addressed by and is not handed, because their admission proof
-   * is no longer current (#1044) — a peer message from a CEO generation that has since rotated.
-   * Metadata only. Nothing was written for them; `reject` by id is what retires one.
-   */
-  withheld: readonly UnresolvedOwnerMessage[];
-  /**
-   * The withheld owner messages that came from a verified Buzz mention whose gate does not hold at
-   * claim time, each with the fixed reason `MENTION_NOT_ELIGIBLE`: the holder's identity for the
-   * mention's role, the mention's original room or the subscriber's eligibility no longer agree.
-   * Absent when there is none. Like every withheld row, nothing was written for them.
-   */
-  mentionWithheld?: readonly { readonly messageId: string; readonly reason: "MENTION_NOT_ELIGIBLE" }[];
-  hasMore: boolean;
-  /**
-   * CEO peer messages ACP rejected while they were queued for this role — on a revoke, a takeover
-   * by another runtime, a runtime move, or a canonical restart that did not carry them
-   * (ACP-PEER-SUCCESSION-01, ACP-RESTART-04) — that no holder has reported yet, with the reason.
-   * Shown to the role's current holder whether or not it is the restart's successor; the name is
-   * the restart's, where the first of these came from. The daemon cannot sign Buzz in a canonical
-   * room, so this is how the CEO gets told — the CTO says so in the thread, then reports it with
-   * `reportRefusal`. Message id, source event id, signer and reason only; never the payload.
-   * Absent when there is none.
-   */
-  refusedAtRestart?: readonly PeerMessageRefusalNotice[];
-}
-
-/**
- * The durable owner-message ledger, as the connection-bound tools reach it.
- *
- * Every method takes a `HolderIdentity` this port derived, never one a caller supplied — see
- * `#holderFor`. The implementations own the transactions: a claim re-verifies its source and
- * terminally rejects the row it just took if that source does not check out, and a settle closes
- * the outbox row and the matching ingress claim together or closes neither.
- */
-export interface OwnerMessageLedger {
-  claim(holder: HolderIdentity): Decision<OwnerMessageHandover>;
-  complete(messageId: string, holder: HolderIdentity): Decision<void>;
-  reject(messageId: string, holder: HolderIdentity): Decision<void>;
-  /** The holder told the CEO about one `refusedAtRestart` notice (ACP-RESTART-04). */
-  reportRefusal(messageId: string, holder: HolderIdentity): Decision<void>;
-}
-
 export class RoleConversationPort {
   /**
    * One peer per **roleKey**, not one per socket.
@@ -178,19 +77,9 @@ export class RoleConversationPort {
   readonly #connections = new Map<string, Set<LivePeer>>();
   readonly #role: Role;
   readonly #bindings: RoleBindingSource;
-  /**
-   * The durable owner-message ledger, or `null` when the composition wired none.
-   *
-   * `null` fails closed: the tools exist on the connection and refuse, rather than being absent in
-   * a way a caller cannot tell from a role it does not hold. A deployment that forgets this line
-   * loses the ability to take owner messages; it never gains the ability to take somebody else's.
-   */
-  readonly #ownerMessages: OwnerMessageLedger | null;
-
-  constructor(role: Role, bindings: RoleBindingSource, options: { ownerMessages?: OwnerMessageLedger } = {}) {
+  constructor(role: Role, bindings: RoleBindingSource) {
     this.#role = role;
     this.#bindings = bindings;
-    this.#ownerMessages = options.ownerMessages ?? null;
   }
 
   get role(): Role {
@@ -373,57 +262,5 @@ export class RoleConversationPort {
       targetSessionId: current.sessionId,
       sessionIncarnation: identity.value.sessionIncarnation!,
     });
-  }
-
-  #ledger(): Decision<OwnerMessageLedger> {
-    if (!this.#ownerMessages) {
-      return deny(
-        ReasonCode.ROLE_PEER_UNSUPPORTED,
-        "this deployment wired no durable owner-message ledger for this role",
-        { role: this.#role },
-      );
-    }
-    return allow(ReasonCode.OK, this.#ownerMessages);
-  }
-
-  /** Takes at most one of this connection's own owner-messages. See `OwnerMessageLedger`. */
-  claimOwnerMessage(server: McpServer, roleKey: string): Decision<OwnerMessageHandover> {
-    const holder = this.#holderFor(server, roleKey);
-    if (!holder.allowed) return holder as Decision<OwnerMessageHandover>;
-    const ledger = this.#ledger();
-    if (!ledger.allowed) return ledger as Decision<OwnerMessageHandover>;
-    return ledger.value.claim(holder.value);
-  }
-
-  /** Records that this connection took and finished one of its own owner-messages. */
-  completeOwnerMessage(server: McpServer, roleKey: string, messageId: string): Decision<void> {
-    const holder = this.#holderFor(server, roleKey);
-    if (!holder.allowed) return holder as Decision<void>;
-    const ledger = this.#ledger();
-    if (!ledger.allowed) return ledger as Decision<void>;
-    return ledger.value.complete(messageId, holder.value);
-  }
-
-  /** Refuses one of this connection's own owner-messages, terminally. */
-  rejectOwnerMessage(server: McpServer, roleKey: string, messageId: string): Decision<void> {
-    const holder = this.#holderFor(server, roleKey);
-    if (!holder.allowed) return holder as Decision<void>;
-    const ledger = this.#ledger();
-    if (!ledger.allowed) return ledger as Decision<void>;
-    return ledger.value.reject(messageId, holder.value);
-  }
-
-  /**
-   * This connection, the role's current holder, takes on telling the CEO about one rejected peer
-   * message it was shown under `refusedAtRestart` (ACP-RESTART-04) — before it tells the CEO. Refused
-   * when the daemon is already telling the CEO itself (acp-daemon-notice/v1, amendment 1: one channel
-   * per notice); the holder then says nothing.
-   */
-  reportPeerMessageRefusal(server: McpServer, roleKey: string, messageId: string): Decision<void> {
-    const holder = this.#holderFor(server, roleKey);
-    if (!holder.allowed) return holder as Decision<void>;
-    const ledger = this.#ledger();
-    if (!ledger.allowed) return ledger as Decision<void>;
-    return ledger.value.reportRefusal(messageId, holder.value);
   }
 }
