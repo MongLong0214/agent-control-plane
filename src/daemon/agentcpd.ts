@@ -3,9 +3,7 @@ import { MAX_MCP_LINE_BYTES } from "../core/mcp-limits.ts";
 import { recordBootstrapServingRuntime } from "../bootstrap/bootstrap-runtime-observation.ts";
 import { CanonicalSessionRegistry, transferCanonicalEntitlementAudited } from '../registry/canonical-session-registry.ts';
 import { liveRunIdsOwnedBySession } from "../session/binding-registry.ts";
-import type { OutboxMessage } from "../outbox/outbox.ts";
 import { ProvisionedSessionRuntime } from "../runtime/provisioned-session-runtime.ts";
-import type { CeoNoticeAttempt } from "../outbox/ceo-notification-route.ts";
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, realpathSync, unlinkSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
@@ -46,16 +44,8 @@ import {
 } from "../bootstrap/adopted-ceo-tool-admission.ts";
 import { createHermesGatewayIdentityReader } from "../runtime/hermes-gateway-identity.ts";
 import { configuredHermesGatewayPort, HERMES_GATEWAY_ENDPOINT_VAR } from "../runtime/hermes-gateway-endpoint.ts";
-import {
-  createHermesGatewayConversationSender,
-  createHermesGatewayDaemonNoticeSender,
-} from "../runtime/hermes-gateway-conversation.ts";
-import {
-  type DaemonNoticeDeliveryReport,
-  type DaemonNoticeTargetResolver,
-  deliverOwedPeerMessageNotices,
-  daemonNoticeCanonical, daemonNoticeEventId, daemonNoticeFields, daemonNoticeKey, daemonNoticeSettlement, sealDaemonNotice,
-} from "../runtime/acp-daemon-notice.ts";
+import { createHermesGatewayConversationSender } from "../runtime/hermes-gateway-conversation.ts";
+import { staleRowCount } from "../outbox/expire-stale.ts";
 import { SelfClaimRefusal, assertCanonicalSessionsValid, recordSelfClaimRefusal, type CanonicalAdoptableSession, type SubscribedBuzzRooms } from "../registry/canonical-self-claim.ts";
 import { readProcessStartToken } from "../core/process-argv.ts";
 import { processStartedAt } from "../core/process-identity.ts";
@@ -78,9 +68,9 @@ import { createCtoMcpPort, createCtoServer } from "../mcp/cto-server.ts";
 import { createHermesMcpPort, createHermesServer } from "../mcp/hermes-server.ts";
 import type { CeoTurnOutcome, GatewayEventSource } from "../runtime/hermes-gateway-conversation.ts";
 import { RoleConversationPort } from "../mcp/role-conversation.ts";
-import { digestOf, isDigest } from "../core/digest.ts";
+import { isDigest } from "../core/digest.ts";
 import { respond, type AuthenticatedMcpPeer, type McpPeerAuthenticator } from "../mcp/shared.ts";
-import type { AuthenticatedOperatorPeer, Daemon, StartStallNoticeRoute } from "./daemon.ts";
+import type { AuthenticatedOperatorPeer, Daemon } from "./daemon.ts";
 import { StartTracker, gracefulStop } from "./graceful-stop.ts";
 import type { SingleInstanceLock } from "../db/single-instance.ts";
 import { refuseStartBeforeOpening, takeStartLock } from "./start-gate.ts";
@@ -1550,8 +1540,7 @@ interface HermesCeoPin {
 }
 
 /**
- * The CEO Gateway target every daemon-to-CEO POST is pinned to: the conversation turn below and the
- * daemon notice (acp-daemon-notice/v1) alike, so the two cannot disagree about where the CEO is.
+ * The CEO Gateway target the daemon's conversation turn below is pinned to.
  * Undefined when no Hermes adoption variable is configured; a pin that resolves to null refuses the
  * POST before it is made.
  */
@@ -1669,253 +1658,6 @@ export const createConfiguredHermesGatewayConversation = (
       preDispatch: pinned.preDispatch,
     })(text, source);
   };
-};
-
-/**
- * acp-daemon-notice/v1 (#1068 finding 04): where the daemon delivers a refusal notice to the CEO — the
- * same pinned CEO Gateway target as the conversation turn above, with a sender bound to it. Undefined
- * when no Hermes adoption variable is configured.
- */
-export const createConfiguredHermesGatewayDaemonNoticeTarget = (
-  cp: ControlPlane,
-  configuration: Readonly<Record<string, string | undefined>>,
-  ports: HermesCeoPinPorts & { noticeSenderFactory?: typeof createHermesGatewayDaemonNoticeSender } = {},
-): DaemonNoticeTargetResolver | undefined => {
-  const pin = configuredHermesCeoPin(cp, configuration, ports);
-  if (pin === undefined) return undefined;
-  return async () => {
-    const pinned = await pin();
-    if (pinned === null) return null;
-    return {
-      destination: { ...pinned.expected },
-      send: (ports.noticeSenderFactory ?? createHermesGatewayDaemonNoticeSender)({
-        apiKey: pinned.apiKey, port: pinned.port, preDispatch: pinned.preDispatch,
-      }),
-    };
-  };
-};
-
-/** `error.code` of a parsed Gateway error body; the sender has already parsed the JSON (null when it was not). */
-const gatewayErrorCode = (body: unknown): unknown => {
-  const error = typeof body === "object" && body !== null ? (body as { error?: unknown }).error : undefined;
-  return typeof error === "object" && error !== null ? (error as { code?: unknown }).code : undefined;
-};
-
-/** CEO notifications use the authenticated canonical daemon-notice surface, with receipt dedupe. */
-export const createCeoNotificationSender = (resolveTarget: DaemonNoticeTargetResolver, laneSecret: string) =>
-  async (message: OutboxMessage, attempt?: CeoNoticeAttempt): Promise<Decision<void>> => {
-    const target = await resolveTarget();
-    if (!target) return deny(ReasonCode.CEO_CONVERSATION_UNAVAILABLE, "canonical CEO route unavailable");
-    const text = JSON.stringify({ messageId: message.messageId, kind: message.kind, payload: message.payload });
-    // The existing signed surface accepts bounded text. Preserve every character across parts. U6 B1 — a
-    // notice with an origin (the outbox sends one only while current) is never split: one signed body.
-    const origin = (message.payload as { origin?: unknown } | null)?.origin;
-    const whole = typeof origin === "object" && origin !== null;
-    const parts: string[] = [];
-    let part = "";
-    for (const character of text) {
-      if (!whole && part.length + character.length > 1500) { parts.push(part); part = ""; }
-      part += character;
-    }
-    if (part) parts.push(part);
-    const requests = parts.map((part, index) => {
-      const eventId = daemonNoticeEventId(message.messageId, message.roleKey,
-        `CEO_NOTIFICATION:${digestOf(target.destination)}:${index}`);
-      const canonical = daemonNoticeCanonical(daemonNoticeFields(eventId, target.destination,
-        `ACP notification ${message.messageId} part ${index + 1}/${parts.length}: ${part}`));
-      return sealDaemonNotice(canonical, daemonNoticeKey(laneSecret));
-    });
-    const prepared = attempt?.prepare(target.destination, requests) ?? { route: "CANONICAL" as const, requests };
-    if (prepared.route !== "CANONICAL") return deny(ReasonCode.CEO_CONVERSATION_UNAVAILABLE, "canonical notice withheld");
-    let settledParts = 0;
-    for (const body of prepared.requests) {
-      const result = await target.send(body);
-      // This Gateway parser error (400, error.code canonical_invalid_request, whatever else the body
-      // carries, such as Hermes's `message`) is emitted before receipt claim. Any other 400, an
-      // unparsable answer, a timeout or canonical_event_uncertain proves nothing. A partially delivered
-      // multipart notification likewise cannot be moved to Buzz as a whole.
-      if (settledParts === 0 && result.kind === "RESPONDED" && result.status === 400 &&
-          gatewayErrorCode(result.body) === "canonical_invalid_request") {
-        return deny(ReasonCode.CEO_CONVERSATION_TRANSPORT_FAILED, "canonical notice protocol refused before claim",
-          { noticeOutcome: "REFUSED" });
-      }
-      if (result.kind !== "RESPONDED" || !daemonNoticeSettlement(result.status, result.body, {
-        eventId: body.event_id, payloadDigest: body.payload_digest, destination: target.destination,
-      }).settled) return deny(ReasonCode.CEO_CONVERSATION_TRANSPORT_FAILED, "canonical CEO did not accept the notification",
-        { noticeOutcome: settledParts === 0 && result.kind === "NOT_SENT" ? "NOT_SENT" : "UNKNOWN" });
-      settledParts += 1;
-    }
-    return allow(ReasonCode.OK, undefined);
-  };
-
-/**
- * ACP-R1-03 — attaches the canonical notice transport for CEO notifications from what that transport
- * actually needs, and nothing else: the pinned Hermes CEO target (the `ACP_HERMES_*` adoption
- * configuration, whose Gateway API key authenticates the channel) and the ACP-Hermes lane secret,
- * from which every `acp-daemon-notice/v1` body's HMAC key is derived — the Hermes side verifies that
- * signature with its own copy of the secret, so no notice can be authenticated without it. The variable
- * keeps the name of the retired Telegram lane it was first issued for. Attaching drains what is queued,
- * and every CEO adoption (`adoptHolderMessages`) and active CEO binding switch drains again. Not
- * started, it says exactly why; the outbox then records each notification withheld for want of a
- * route (`CEO_NOTIFICATION_ROUTE_UNAVAILABLE`).
- */
-export const startConfiguredCeoNotificationRoute = (
-  cp: ControlPlane,
-  options: {
-    environment: Readonly<Record<string, string | undefined>>;
-    hermesConfiguration: Readonly<Record<string, string | undefined>>;
-    ports?: HermesCeoPinPorts & { noticeSenderFactory?: typeof createHermesGatewayDaemonNoticeSender };
-  },
-): { started: true } | { started: false; reason: string } => {
-  const target = createConfiguredHermesGatewayDaemonNoticeTarget(cp, options.hermesConfiguration, options.ports ?? {});
-  if (!target) return { started: false, reason: "no Hermes adoption configuration" };
-  const laneSecret = options.environment["ACP_TELEGRAM_EXTERNAL_SECRET"]?.trim();
-  if (!laneSecret) return { started: false, reason: "ACP_TELEGRAM_EXTERNAL_SECRET is not configured" };
-  cp.outbox.attachCeoNotificationDelivery(createCeoNotificationSender(target, laneSecret));
-  cp.bindings.onSwitch((binding) => {
-    if (binding.role === Role.CEO && binding.status === "ACTIVE") void cp.outbox.deliverCeoNotifications();
-  });
-  return { started: true };
-};
-
-/**
- * #1344 — the daemon attaches the canonical CEO route only once Hermes is ready for
- * `acp-daemon-notice/v1`: `ACP_DAEMON_NOTICE_ENABLED` exactly `1`, the switch the peer-message notice
- * delivery waits on. Off, no canonical transport stays attached, the stall notice's restricted one a
- * parked start attached included, so the canonical branch is not a route (`ceoCanonicalRouteSql`):
- * every unsent CEO notification takes the CEO's bound Buzz route, and without one is withheld PENDING
- * with one CEO_NOTIFICATION_ROUTE_UNAVAILABLE record, as before.
- */
-export const startEnabledCeoNotificationRoute = (
-  cp: ControlPlane,
-  options: Parameters<typeof startConfiguredCeoNotificationRoute>[1],
-): ReturnType<typeof startConfiguredCeoNotificationRoute> => {
-  if (options.environment["ACP_DAEMON_NOTICE_ENABLED"] === "1") return startConfiguredCeoNotificationRoute(cp, options);
-  cp.outbox.detachCeoNotificationDelivery();
-  return { started: false, reason: "ACP_DAEMON_NOTICE_ENABLED is not 1" };
-};
-
-/**
- * #1189 D1 — the route a start that refused or parked sends its stall notice over, before that start
- * lets its lock go. The canonical notice route needs no daemon socket, only the pinned Hermes CEO
- * target, the lane secret and this daemon's lock (the pin re-checks `authorityHeld` before each send),
- * so it is the one existing route that reaches the CEO while no daemon is serving.
- *
- * `open` runs before the start writes its notice and opens the route's attempt journal first, whatever the
- * route's configuration: the journal's boundary is a local record and needs neither the Hermes target nor
- * the lane secret, so a notice a start writes while either is missing is written after it (#1189 I3-1). A
- * Hermes notice still PENDING when the journal opens is held as one a pre-journal daemon may have sent,
- * and the stall notice written after it is not one of those. `deliver` attaches the transport restricted
- * to the named notices: every other queued CEO notification is not touched and stays PENDING for the started daemon's
- * own route, as it was before. A refused start exits right after; a parked one that promotes attaches the
- * full route at the usual place, which replaces this one.
- */
-export const startStallNoticeRoute = (
-  cp: ControlPlane,
-  options: {
-    environment: Readonly<Record<string, string | undefined>>;
-    hermesConfiguration: Readonly<Record<string, string | undefined>>;
-    ports?: HermesCeoPinPorts & { noticeSenderFactory?: typeof createHermesGatewayDaemonNoticeSender };
-  },
-): StartStallNoticeRoute => {
-  let send: ReturnType<typeof createCeoNotificationSender> | null = null;
-  return {
-    open: () => {
-      cp.outbox.startCeoNotificationAttemptJournal();
-      const target = createConfiguredHermesGatewayDaemonNoticeTarget(cp, options.hermesConfiguration, options.ports ?? {});
-      if (!target) return { started: false, reason: "no Hermes adoption configuration" };
-      const laneSecret = options.environment["ACP_TELEGRAM_EXTERNAL_SECRET"]?.trim();
-      if (!laneSecret) return { started: false, reason: "ACP_TELEGRAM_EXTERNAL_SECRET is not configured" };
-      send = createCeoNotificationSender(target, laneSecret);
-      // Attached, restricted to nothing yet: the notice this start writes next has a route, so it is not recorded as
-      // queued while the CEO was unreachable (backlog), and nothing already queued is touched before `deliver` names it.
-      cp.outbox.attachCeoNotificationDelivery(send, []);
-      return { started: true };
-    },
-    // Never opened here: a journal opened after the notice was written would hold that notice back.
-    deliver: async (messageIds) => {
-      if (send === null) return { started: false, reason: "the route was not opened before the notice was written" };
-      cp.outbox.attachCeoNotificationDelivery(send, messageIds);
-      await cp.outbox.deliverCeoNotifications();
-      return { started: true };
-    },
-  };
-};
-
-/** The daemon's notice delivery loop, as the composition holds it. */
-export interface DaemonPeerMessageNoticeDelivery {
-  /** One pass, single-flight: a pass already running is joined, never doubled. */
-  tick(): Promise<DaemonNoticeDeliveryReport | null>;
-  close(): void;
-}
-
-/** Between passes. A delivery waits at most this long after the notice it owes is written. */
-export const PEER_MESSAGE_NOTICE_DELIVERY_INTERVAL_MS = 30_000;
-
-/**
- * Starts the daemon's own delivery of OWED refusal notices to the CEO (acp-daemon-notice/v1), with no
- * successor CTO involved: a pass now, then one every interval, never two at once. The lane secret is
- * held by this closure only for the derivation each pass makes; nothing here logs or stores it.
- */
-export const startDaemonPeerMessageNoticeDelivery = (
-  cp: ControlPlane,
-  resolveTarget: DaemonNoticeTargetResolver,
-  laneSecret: string,
-  options: { intervalMs?: number; onError?: (error: unknown) => void } = {},
-): DaemonPeerMessageNoticeDelivery => {
-  let running: Promise<DaemonNoticeDeliveryReport | null> | null = null;
-  let closed = false;
-  const tick = (): Promise<DaemonNoticeDeliveryReport | null> => {
-    if (closed) return Promise.resolve(null);
-    if (running) return running;
-    running = deliverOwedPeerMessageNotices(cp.outbox, resolveTarget, laneSecret)
-      .catch((error: unknown) => {
-        (options.onError ?? ((failure: unknown) => {
-          process.stderr.write(`peer-message notice delivery: ${failure instanceof Error ? failure.message : String(failure)}\n`);
-        }))(error);
-        return null;
-      })
-      .finally(() => { running = null; });
-    return running;
-  };
-  const timer = setInterval(() => void tick(), options.intervalMs ?? PEER_MESSAGE_NOTICE_DELIVERY_INTERVAL_MS);
-  timer.unref?.();
-  void tick();
-  return { tick, close: () => { closed = true; clearInterval(timer); } };
-};
-
-/** What the composition started for refusal notices, and why not when it did not. */
-export interface ConfiguredPeerMessageNoticeDelivery {
-  delivery: DaemonPeerMessageNoticeDelivery | null;
-  /** Why no delivery runs; null when it does. */
-  notStarted: string | null;
-}
-
-/**
- * The daemon's refusal-notice delivery as the launch environment configures it (amendment 1).
- *
- * Off unless `ACP_DAEMON_NOTICE_ENABLED` is exactly `1`, so ACP can deploy before Hermes enables the
- * daemon principal and fail no notice meanwhile. It also needs the pinned CEO Gateway target and the
- * U4 lane secret.
- */
-export const startConfiguredPeerMessageNoticeDelivery = (
-  cp: ControlPlane,
-  options: {
-    environment: Readonly<Record<string, string | undefined>>;
-    hermesConfiguration: Readonly<Record<string, string | undefined>>;
-    laneSecret: string | null;
-    ports?: Parameters<typeof createConfiguredHermesGatewayDaemonNoticeTarget>[2];
-    intervalMs?: number;
-  },
-): ConfiguredPeerMessageNoticeDelivery => {
-  const off = (notStarted: string): ConfiguredPeerMessageNoticeDelivery => ({ delivery: null, notStarted });
-  if (options.environment["ACP_DAEMON_NOTICE_ENABLED"] !== "1") return off("ACP_DAEMON_NOTICE_ENABLED is not 1");
-  const target = createConfiguredHermesGatewayDaemonNoticeTarget(cp, options.hermesConfiguration, options.ports);
-  if (target === undefined) return off("no Hermes Gateway CEO target is configured");
-  if (!options.laneSecret) return off("the U4 lane secret is not configured");
-  const delivery = startDaemonPeerMessageNoticeDelivery(cp, target, options.laneSecret,
-    options.intervalMs === undefined ? {} : { intervalMs: options.intervalMs });
-  return { delivery, notStarted: null };
 };
 
 /**
@@ -3987,7 +3729,6 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
   });
   let ownerReplies: DaemonOwnerReplyConsumer | null = null;
 
-  let peerMessageNotices: DaemonPeerMessageNoticeDelivery | null = null;
   let operator: LocalOperatorListener | null = null;
   let canonicalSelfClaim: CanonicalSelfClaimListener | null = null;
   let adoptedCeoTools: CanonicalSelfClaimListener | null = null;
@@ -4015,7 +3756,6 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
         closeListeners: async () => {
           if (hermesAutoAdoptionTimer) clearInterval(hermesAutoAdoptionTimer);
           ownerReplies?.close();
-          peerMessageNotices?.close();
           buzzMentionSubscriber?.close();
           await buzzMessageIngress?.close();
           await buzzActorIngress?.close();
@@ -4112,11 +3852,6 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
           },
         };
       },
-      stallNotice: startStallNoticeRoute(cp, {
-        environment: process.env,
-        hermesConfiguration: hermesAdoptionConfiguration,
-        ports: { authorityHeld: () => daemon.lock.held() },
-      }),
     }),
   );
   // A stop recorded while the database was already open is handed over here, to the one shutdown: it waits
@@ -4423,30 +4158,12 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
     // every deployment, subscriber or not: an item it cannot deliver is still recorded as such.
     ownerReplies = startDaemonOwnerReplyConsumer(cp, buzzMentionSubscriber);
     process.stdout.write("owner-reply consumer started\n");
-    // #1068 finding 04 (acp-daemon-notice/v1): the CEO is told of each refused peer message by the
-    // daemon itself, through its existing canonical conversation, whether or not a CTO holds the role.
-    // The HMAC key is derived from the ACP-Hermes secret (`ACP_TELEGRAM_EXTERNAL_SECRET`, named for the
-    // retired Telegram lane); without it or the Gateway pin, the notices stay owed to the role's next
-    // holder as before.
-    const notices = startConfiguredPeerMessageNoticeDelivery(cp, {
-      environment: process.env,
-      hermesConfiguration: hermesAdoptionConfiguration,
-      laneSecret: process.env["ACP_TELEGRAM_EXTERNAL_SECRET"]?.trim() || null,
-      ports: { authorityHeld: () => daemon.lock.held() },
-    });
-    const ceoRoute = startEnabledCeoNotificationRoute(cp, {
-      environment: process.env,
-      hermesConfiguration: hermesAdoptionConfiguration,
-      ports: { authorityHeld: () => daemon.lock.held() },
-    });
-    process.stdout.write(ceoRoute.started
-      ? "CEO notification canonical route started\n"
-      : `CEO notification canonical route not started: ${ceoRoute.reason}; CEO notifications use the CEO's Buzz route ` +
-        "when it has one, and are otherwise withheld PENDING and recorded as CEO_NOTIFICATION_ROUTE_UNAVAILABLE\n");
-    peerMessageNotices = notices.delivery;
-    process.stdout.write(notices.delivery !== null
-      ? "peer-message notice delivery started\n"
-      : `peer-message notice delivery not started: ${notices.notStarted}\n`);
+    // #1441, #1442, #1445 — rows the removed routes left behind stay as they are until `agentcpd-state expire-stale`
+    // classifies them; nothing here reads or moves them.
+    const stale = staleRowCount(cp.db);
+    if (stale > 0) {
+      process.stdout.write(`${stale} outbox row(s) from removed routes await agentcpd-state expire-stale; left as they are\n`);
+    }
     // The last statement of startup, after every step that can still refuse it (PR1060-FU-01): the
     // subscriber is decided, its rooms are checked, and only now may a claim or correction open a room.
     settleCanonicalRooms();

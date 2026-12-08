@@ -69,8 +69,8 @@ check.
 ## 2. Telegram bot token — retired
 
 ACP has no Telegram ingress (#1444); the owner's door into ACP is the Buzz room. There is nothing to
-store. `ACP_TELEGRAM_EXTERNAL_SECRET` is still read, only as the ACP-Hermes secret the CEO notices are
-signed with.
+store. ACP no longer reads `ACP_TELEGRAM_EXTERNAL_SECRET` either: the CEO notice route it signed is
+removed (#1442). Hermes reads its own Keychain item of that name; leave it where it is.
 
 ---
 

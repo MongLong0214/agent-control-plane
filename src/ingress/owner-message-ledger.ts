@@ -1,4 +1,3 @@
-import { inFlightFromPreviousHolder } from "../outbox/outbox.ts";
 import type { ControlPlane } from "../app/control-plane.ts";
 import { channelQueueMessages, type ChannelQueueDeps } from "../buzz/buzz-channel-queue.ts";
 import { type Decision, allow, deny } from "../core/errors.ts";
@@ -252,12 +251,7 @@ export const ownerMessageLedger = (cp: ControlPlane): ChannelAwareOwnerMessageLe
           },
           only,
         );
-        // What a past conversation switch carried in flight (handed to the outgoing holder, never completed) is never
-        // handed over as new work: it is listed unresolved, marked previousHolderInFlight with the evidence of that
-        // hand-over, and its text, when handed, carries the same mark, until this holder settles it.
-        const previous = inFlightFromPreviousHolder(cp.db, holder);
-        const previousOf = new Map(previous.map((row) => [row.messageId, row]));
-        const unresolved = [...taken.unresolved.filter((row) => !previousOf.has(row.messageId)), ...previous];
+        const unresolved = taken.unresolved;
         for (const messageId of formerCeoMail) {
           const discarded = cp.outbox.rejectForHolder(messageId, holder);
           if (!discarded.allowed) throw rollingBackClaim(discarded);
@@ -364,10 +358,6 @@ export const ownerMessageLedger = (cp: ControlPlane): ChannelAwareOwnerMessageLe
             principal: message.kind === MessageKind.PEER_MESSAGE ? "peer" : "owner",
             // From this message's own source row, read in the same transaction as its text.
             provenance: ownerMessageProvenanceOf(pointer.sourceChannel, pointer.sourceNonce, source.actor, payload),
-            ...(previousOf.has(message.messageId) ? {
-              previousHolderInFlight: true as const, transferId: previousOf.get(message.messageId)!.transferId,
-              previousHolder: previousOf.get(message.messageId)!.previousHolder,
-            } : {}),
           },
           unresolved,
           withheld,

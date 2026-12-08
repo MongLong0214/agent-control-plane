@@ -1039,15 +1039,14 @@ exec /bin/cp "$@"
     });
 
     expect(launched.status).toBe(0);
-    const [mcpToken, operatorToken, noticeSecret, ...retiredTelegram] =
+    const [mcpToken, operatorToken, ...retiredTelegram] =
       readFileSync(harness.launcherEnvLog, "utf8").trim().split("|");
     expect(mcpToken).toBe("mcp-provisioned-token");
     expect(operatorToken).toBe("operator-provisioned-token");
     expect(operatorToken).not.toBe(mcpToken);
-    // The ACP-Hermes notice secret is still loaded; the retired Telegram lane's variables are not,
-    // even when the Keychain holds them (#1444).
-    expect(noticeSecret).toBe("keychain-ACP_TELEGRAM_EXTERNAL_SECRET");
-    expect(retiredTelegram.slice(0, 3)).toEqual(["", "", ""]);
+    // The retired Telegram lane's variables and the removed notice route's secret are not loaded, even when
+    // the Keychain holds them (#1444, #1442).
+    expect(retiredTelegram.slice(0, 4)).toEqual(["", "", "", ""]);
   });
 
   it("#785 pins each provider CLI absolutely and puts no provider directory on the daemon's PATH", () => {

@@ -2,7 +2,6 @@ import { request } from "node:http";
 
 import { type Decision, allow, deny } from "../core/errors.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
-import type { DaemonNoticeBody, DaemonNoticeSendOutcome } from "./acp-daemon-notice.ts";
 import { DEFAULT_HERMES_GATEWAY_PORT, HERMES_GATEWAY_HOST } from "./hermes-gateway-endpoint.ts";
 import {
   createHermesGatewayIdentityReader, type HermesGatewayIdentity,
@@ -18,12 +17,8 @@ export type CeoTurnOutcome =
   | { readonly contact: "NEVER_REACHED"; readonly answered: Decision<string> };
 
 const PATH = "/v1/canonical-surface/events";
-/** U6 B1 — the Gateway route that may answer a CEO notification as a reply to the owner's `/acp` message. */
-export const DAEMON_NOTICES_PATH = "/v1/canonical-surface/daemon-notices";
 const MAX_REPLY_BYTES = 16_384;
 const MAX_REQUEST_BYTES = 16_384;
-/** U6 B1 — the largest body the daemon-notice route takes; a notice with an origin is sent there whole. */
-export const DAEMON_NOTICE_MAX_REQUEST_BYTES = 65_536;
 const TIMEOUT_MS = 5_000;
 const safeIdentifier = (value: unknown): value is string =>
   typeof value === "string" && value.length > 0 && value.length <= 512 &&
@@ -148,146 +143,6 @@ export const createHermesGatewayConversationSender = (options: HermesGatewayConv
         reached = true;
         req.end(body);
       } catch { finish(reached ? uncertain() : refused(ReasonCode.CEO_CONVERSATION_UNAVAILABLE)); }
-    });
-  };
-};
-
-/**
- * The route for one notice, read from its signed text the way the Gateway reads it: a one-part CEO
- * notification whose payload carries an `origin` goes to the daemon-notice route; every other notice
- * keeps the events route, unchanged. A Gateway without that route answers non-200, which leaves the
- * notice in doubt rather than moving it to Buzz.
- */
-const daemonNoticePath = (text: string): string => {
-  const head = /^ACP notification (\S+) part 1\/1: /.exec(text);
-  if (!head) return PATH;
-  let body: unknown;
-  try { body = JSON.parse(text.slice(head[0].length)); } catch { return PATH; }
-  if (typeof body !== "object" || body === null) return PATH;
-  const notice = body as { messageId?: unknown; kind?: unknown; payload?: unknown };
-  const payload = typeof notice.payload === "object" && notice.payload !== null ? notice.payload as { origin?: unknown } : {};
-  return notice.messageId === head[1] && notice.kind === "CEO_NOTIFICATION" && typeof payload.origin === "object" &&
-    payload.origin !== null ? DAEMON_NOTICES_PATH : PATH;
-};
-
-export interface HermesGatewayDaemonNoticeOptions {
-  /** The same daemon-provisioned Gateway key; it authenticates the channel, not the sender. */
-  apiKey: string;
-  /** Synchronous authority check after the awaited identity GET, at the POST dispatch boundary. */
-  preDispatch?: () => boolean;
-  /** The Gateway port (`configuredHermesGatewayPort`), for the identity GET and the POST alike; omitted is 8642. */
-  port?: number;
-  /** Tests only: the answer deadline; production keeps the conversation sender's 5 s. */
-  timeoutMs?: number;
-  /** A caller that has stopped waiting: ends the identity lookup, and the request if it is already out. */
-  signal?: AbortSignal;
-  /**
-   * The endpoint, named by the caller. Without it the route is read from the signed text as the outbox's CEO
-   * notifications need it (`daemonNoticePath`: an origin sends it to the daemon-notice route, anything else to
-   * `/events`). A caller that sends a notice no request originated names the daemon-notice route itself and does
-   * not leave it to an origin it does not have.
-   */
-  path?: string;
-}
-
-
-/**
- * `acp-daemon-notice/v1`: one signed daemon notice to the CEO's existing canonical conversation, with
- * the same pinned destination as the conversation sender above, on the route `daemonNoticePath` names. No
- * `author_id` and no `channel_id`: the body is exactly the contract's, sealed by the caller.
- *
- * The Gateway's identity is read first and must equal the notice's `destination` field for field, as
- * the conversation sender requires of its pin; the notice is never redirected. The answer is returned
- * as it came — any status, the body parsed when it is JSON — because whether it settles the notice is
- * the delivery record's decision, not the transport's. Only an answer that was never read is
- * `UNCERTAIN`, and only a request that never left is `NOT_SENT`.
- */
-export const createHermesGatewayDaemonNoticeSender = (options: HermesGatewayDaemonNoticeOptions):
-  ((body: DaemonNoticeBody) => Promise<DaemonNoticeSendOutcome>) => {
-  const port = options.port ?? DEFAULT_HERMES_GATEWAY_PORT;
-  const readIdentity = createHermesGatewayIdentityReader({ apiKey: options.apiKey, port,
-    ...(options.signal ? { signal: options.signal } : {}) });
-  return async (notice) => {
-    const destination = notice?.destination;
-    if (!Number.isSafeInteger(port) || port < 1 || port > 65535 || !/^[\x21-\x7e]+$/.test(options.apiKey) ||
-        !destination || !safeIdentifier(destination.session_id) || !safeIdentifier(destination.process_started_at) ||
-        !/^sha256:[a-f0-9]{64}$/.test(destination.lineage_root_digest) ||
-        !Number.isSafeInteger(destination.process_pid) || destination.process_pid <= 0 ||
-        !/^acp-notice(?:-probe)?:[a-f0-9]{64}$/.test(notice.event_id)) {
-      return { kind: "NOT_SENT", reason: "INVALID" };
-    }
-    const body = JSON.stringify(notice);
-    const path = options.path ?? daemonNoticePath(notice.text);
-    if (Buffer.byteLength(body) > (path === DAEMON_NOTICES_PATH ? DAEMON_NOTICE_MAX_REQUEST_BYTES : MAX_REQUEST_BYTES)) {
-      return { kind: "NOT_SENT", reason: "INVALID" };
-    }
-    let current: HermesGatewayIdentity;
-    try { current = await readIdentity(); }
-    catch { return { kind: "NOT_SENT", reason: "IDENTITY_UNAVAILABLE" }; }
-    if (current.session_id !== destination.session_id ||
-        current.lineage_root_digest !== destination.lineage_root_digest ||
-        current.process_pid !== destination.process_pid ||
-        current.process_started_at !== destination.process_started_at) {
-      return { kind: "NOT_SENT", reason: "STALE" };
-    }
-
-    return new Promise<DaemonNoticeSendOutcome>((resolve) => {
-      let reached = false;
-      let settled = false;
-      let timer: NodeJS.Timeout | undefined;
-      const finish = (outcome: DaemonNoticeSendOutcome) => {
-        if (settled) return;
-        settled = true;
-        if (timer) clearTimeout(timer);
-        resolve(outcome);
-      };
-      const lost = (reason: string): DaemonNoticeSendOutcome =>
-        reached ? { kind: "UNCERTAIN", reason } : { kind: "NOT_SENT", reason };
-      try {
-        const req = request({ hostname: HERMES_GATEWAY_HOST, family: 4, port, path, method: "POST", agent: false,
-          headers: { Authorization: `Bearer ${options.apiKey}`, "Content-Type": "application/json",
-            "Content-Length": Buffer.byteLength(body) } }, (res) => {
-          const status = res.statusCode ?? 0;
-          if (Number(res.headers["content-length"] ?? 0) > MAX_REPLY_BYTES) {
-            finish({ kind: "UNCERTAIN", reason: "OVERSIZED" });
-            res.destroy();
-            return;
-          }
-          let size = 0;
-          const chunks: Buffer[] = [];
-          res.on("data", (chunk: Buffer) => {
-            size += chunk.length;
-            if (size > MAX_REPLY_BYTES) { finish({ kind: "UNCERTAIN", reason: "OVERSIZED" }); res.destroy(); }
-            else chunks.push(chunk);
-          });
-          res.on("end", () => {
-            const json = (res.headers["content-type"] ?? "").split(";")[0]?.trim().toLowerCase() === "application/json";
-            let parsed: unknown = null;
-            if (json) {
-              try { parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown; } catch { parsed = null; }
-            }
-            finish({ kind: "RESPONDED", status, body: parsed });
-          });
-          res.on("error", () => finish({ kind: "UNCERTAIN", reason: "RESPONSE_ERROR" }));
-          res.on("aborted", () => finish({ kind: "UNCERTAIN", reason: "RESPONSE_ABORTED" }));
-        });
-        req.on("error", () => finish(lost("TRANSPORT_ERROR")));
-        timer = setTimeout(() => { finish(lost("TIMEOUT")); req.destroy(); }, options.timeoutMs ?? TIMEOUT_MS);
-        options.signal?.addEventListener("abort", () => { finish(lost("ABORTED")); req.destroy(); }, { once: true });
-        // An aborted caller has stopped waiting: the request is not begun, and `preDispatch` is not asked.
-        let authorized = options.signal?.aborted !== true;
-        if (authorized) {
-          try { authorized = options.preDispatch ? options.preDispatch() === true : true; }
-          catch { authorized = false; }
-        }
-        if (!authorized) {
-          finish({ kind: "NOT_SENT", reason: "STALE" });
-          req.destroy();
-          return;
-        }
-        reached = true;
-        req.end(body);
-      } catch { finish(lost("TRANSPORT_ERROR")); }
     });
   };
 };
