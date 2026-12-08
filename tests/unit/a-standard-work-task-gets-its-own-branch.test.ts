@@ -8,7 +8,7 @@ import { ReasonCode } from "../../src/core/reason-codes.ts";
 import { ExecutionMode, Role, RunKind } from "../../src/domain/types.ts";
 import { classifyBranch, validateBranchContract } from "../../src/github/branch-contract.ts";
 import { GuardedInvocationWriteBroker } from "../../src/runtime/provider.ts";
-import { type BootstrapRuntimeFixture, withBootstrapRuntime } from "../helpers/bootstrap-cto-fixture.ts";
+import { BOOTSTRAP_FIXTURE_TOKEN, type BootstrapRuntimeFixture, withBootstrapRuntime } from "../helpers/bootstrap-cto-fixture.ts";
 import { cleanupTempDirs, commitAll, gitSync, tempDir, writeFiles } from "../helpers/fixtures.ts";
 import { fixtureManifest, registerFixtureProject } from "../helpers/harness.ts";
 import { FakeWorkerAdapter, type FakeTurnScript } from "../helpers/worker-turn-fixture.ts";
@@ -80,8 +80,9 @@ interface TaskInput {
 }
 
 /**
- * A driven PRIMARY_CTO's STANDARD_WORK run, dispatched, its tasks as its PLAN left them, and the real
- * worker path with only the provider and its capacity admission stood in.
+ * A PRIMARY_CTO's STANDARD_WORK run, dispatched, its tasks as its PLAN left them, and the real worker
+ * path with only the provider and its capacity admission stood in. The CTO is the interactive one
+ * dispatch staffs; the test holds its credential the way its relay would after taking a fresh one.
  */
 const standardRun = async (
   f: BootstrapRuntimeFixture,
@@ -89,12 +90,16 @@ const standardRun = async (
   options: { tasks: TaskInput[]; profile?: BranchProfile; base?: string; scope?: string[] },
 ) => {
   const cp = f.harness.cp;
-  cp.providers.registerForRole(f.claude, Role.PRIMARY_CTO);
   await registerFixtureProject(f.harness, projectId, options.profile ? { branchProfile: options.profile } : {});
   const bootstrap = await f.dispatchBootstrap();
-  const bound = await cp.cto.ensureDrivenPrimaryCto(projectId, bootstrap.runId);
-  if (!bound.allowed) throw new Error(`driven primary CTO refused: ${bound.reasonCode}: ${bound.message}`);
+  const bound = await cp.cto.ensurePrimaryCto(projectId, bootstrap.runId);
+  if (!bound.allowed) throw new Error(`primary CTO refused: ${bound.reasonCode}: ${bound.message}`);
   const sessionId = bound.value.sessionId;
+  const rotated = cp.sessions.rotateSecret(sessionId, cp.sessions.require(sessionId).credentialEpoch);
+  if (!rotated.allowed) throw new Error(`credential rotation refused: ${rotated.reasonCode}: ${rotated.message}`);
+  f.claude.credentials.set(sessionId, {
+    sessionId, sessionIncarnation: rotated.value.session.incarnation, sessionSecret: rotated.value.sessionSecret, token: BOOTSTRAP_FIXTURE_TOKEN,
+  });
   const repository = cp.db.get<{ repository_id: string; checkout_path: string }>(
     `SELECT repository_id, checkout_path FROM repositories WHERE project_id = ?`,
     [projectId],
@@ -108,11 +113,8 @@ const standardRun = async (
   });
   if (!created.allowed) throw new Error(created.message);
   const runId = created.value.runId;
-  const turns = f.finishedTurns(sessionId);
   const dispatched = await cp.runs.dispatch(runId);
   if (!dispatched.allowed) throw new Error(`${dispatched.reasonCode}: ${dispatched.message}`);
-  await f.awaitFinishedTurns(sessionId, turns + 1);
-  await vi.waitFor(() => expect(cp.sessionRuntime.turnInProgress(sessionId)).toBe(false), { timeout: 10_000, interval: 25 });
   const submitted = cp.tasks.submit(runId, options.tasks.map((task) => ({ ...task, spec: task.spec ?? {} })));
   if (!submitted.allowed) throw new Error(submitted.message);
   cp.providers.registerForRole(f.claude, Role.WORKER);

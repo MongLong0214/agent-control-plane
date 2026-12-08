@@ -24,13 +24,6 @@ import {
   adoptedCanonicalRuntimeSql,
   peerMessageCarrySuccessionOf,
 } from "../registry/canonical-self-claim.ts";
-import {
-  type DrivenMode,
-  type DrivenSpawnRecord,
-  drivenModeOf,
-  drivenModeSql,
-  drivenSpawnRecordOf,
-} from "../runtime/provisioned-session-runtime.ts";
 import { DAEMON_NOTICE_MAX_REQUEST_BYTES } from "../runtime/hermes-gateway-conversation.ts";
 import {
   type FencedEnvelope,
@@ -117,6 +110,50 @@ export interface UnresolvedOwnerMessage {
   attempts: number;
   createdAt: string;
 }
+
+/**
+ * An owner or peer message a past canonical CTO conversation switch (v58, now removed) carried in flight: handed to
+ * the outgoing holder and never completed. Nothing writes these records any more; the ones on disk are still read so
+ * the hand-over keeps marking such a message instead of handing it over as new work.
+ */
+export interface InFlightFromPreviousHolder extends UnresolvedOwnerMessage {
+  previousHolderInFlight: true;
+  unresolved: true;
+  transferId: string;
+  /** The holder it was handed to, when it was last handed it and how many times. */
+  previousHolder: { sessionId: string; bindingGeneration: number; sentAt: string | null; attempts: number | null };
+}
+
+/** The carried in-flight messages `holder` is now addressed by and has not settled (still SENT), oldest first. Metadata only. */
+export const inFlightFromPreviousHolder = (db: Pick<Db, "all">, holder: HolderIdentity): InFlightFromPreviousHolder[] => {
+  const carried = new Map(db.all<{ message_id: string; transfer_id: string; from_session_id: string; from_generation: number; sent_at: string | null; attempts: number | null }>(
+    `SELECT j.value AS message_id, r.transfer_id, r.from_session_id, r.from_generation,
+            json_extract(r.carried_json, '$.inFlightHandedOver."' || j.value || '".sentAt') AS sent_at,
+            json_extract(r.carried_json, '$.inFlightHandedOver."' || j.value || '".attempts') AS attempts
+       FROM canonical_cto_rotations r JOIN canonical_entitlement_transfers t ON t.transfer_id = r.transfer_id,
+            json_each(r.carried_json, '$.inFlightMessageIds') j
+      WHERE 'PRIMARY_CTO:' || t.project_id = ? AND t.claimed_at IS NOT NULL AND r.carried_json IS NOT NULL
+      ORDER BY t.claimed_at, t.transfer_id, j.key`,
+    [holder.roleKey],
+  ).map((row) => [row.message_id, {
+    transferId: row.transfer_id,
+    previousHolder: { sessionId: row.from_session_id, bindingGeneration: row.from_generation, sentAt: row.sent_at, attempts: row.attempts },
+  }]));
+  if (carried.size === 0) return [];
+  const ids = [...carried.keys()];
+  return db.all<{ message_id: string; role_key: string; binding_generation: number; target_session_id: string; kind: string;
+    payload_digest: string; sent_at: string | null; attempts: number; created_at: string }>(
+    `SELECT message_id, role_key, binding_generation, target_session_id, kind, payload_digest, sent_at, attempts, created_at FROM outbox
+      WHERE role_key = ? AND binding_generation = ? AND target_session_id = ? AND status = 'SENT'
+        AND message_id IN (${ids.map(() => "?").join(",")})
+      ORDER BY created_at, message_id`,
+    [holder.roleKey, holder.bindingGeneration, holder.targetSessionId, ...ids],
+  ).map((row) => ({
+    messageId: row.message_id, roleKey: row.role_key, bindingGeneration: row.binding_generation, targetSessionId: row.target_session_id,
+    kind: row.kind as MessageKind, payloadDigest: row.payload_digest, sentAt: row.sent_at, attempts: row.attempts, createdAt: row.created_at,
+    ...carried.get(row.message_id)!, previousHolderInFlight: true as const, unresolved: true as const,
+  }));
+};
 
 export interface HolderClaimResult {
   /**
@@ -526,31 +563,18 @@ export const inBandRow = (outboxAlias: "o" | "outbox"): string =>
 
 /**
  * #246 C1b — a provisioned session on the headless runtime: the current holder of an ACTIVE
- * BOOTSTRAP_CTO binding, or (#246 C4) of an ACTIVE PRIMARY_CTO binding whose session's spawn record
- * makes it `DRIVEN` — never a PRIMARY_CTO by its role alone, and never on a missing or contradicted
- * record. Like an adopted canonical CTO it has
- * nothing a Buzz send could reach — it has no live process at all between turns — so its in-band
- * kinds stay PENDING, the wake starts a turn of its own conversation, and that turn reads and
- * settles them over its authenticated connection exactly as a canonical CTO does.
+ * BOOTSTRAP_CTO binding. Like an adopted canonical CTO it has nothing a Buzz send could reach — it
+ * has no live process at all between turns — so its in-band kinds stay PENDING, the wake starts a
+ * turn of its own conversation, and that turn reads and settles them over its authenticated
+ * connection exactly as a canonical CTO does.
  */
 const provisionedRuntimeSql = (sessionExpr: string): string => `EXISTS (
   SELECT 1 FROM assignments prov_a
     LEFT JOIN conversational_actors prov_c ON prov_c.actor_id = prov_a.actor_id
    WHERE prov_a.status = 'ACTIVE'
      AND COALESCE(prov_c.current_session_id, prov_a.session_id) = ${sessionExpr}
-     AND (prov_a.role = 'BOOTSTRAP_CTO'
-       OR (prov_a.role = 'PRIMARY_CTO'
-         AND ${drivenModeSql("COALESCE(prov_c.current_session_id, prov_a.session_id)")} = 'DRIVEN'))
+     AND prov_a.role = 'BOOTSTRAP_CTO'
 )`;
-
-/**
- * #246 C4 — a target whose driven-spawn record is contradicted (or names a session not yet bound) is
- * neither in band nor sent: the delivery sweep withholds its rows exactly as it withholds an in-band
- * row, so a record that does not add up fails closed rather than falling back to a Buzz send.
- */
-const withheldFromSweep = (outboxAlias: "o" | "outbox"): string =>
-  `(${inBandRow(outboxAlias)}
-    OR ${drivenModeSql(`${outboxAlias}.target_session_id`)} NOT IN ('NONE', 'DRIVEN'))`;
 
 /**
  * ACP-R1-03 — the session is the current runtime of an actor whose conversation target is a Hermes
@@ -1541,7 +1565,7 @@ export class Outbox {
             -- CTO already holds an authenticated connection to this daemon. It stays PENDING and
             -- the CTO reads it in band (pendingInBandFor), for the same reason as the line above:
             -- nothing here may transmit what only its exact target may read.
-            AND NOT ${withheldFromSweep("o")}
+            AND NOT ${inBandRow("o")}
             -- Nor is an instruction for a run that has ended: no CTO is handed work its run no longer has.
             AND NOT ${endedRunInstruction("o")}
             -- An instruction or a CEO notification has no delivery TTL to miss: it is never expired
@@ -1570,7 +1594,7 @@ export class Outbox {
         const updated = this.db.run(
           `UPDATE outbox SET status = 'IN_FLIGHT', claim_token = ?, claimed_at = ?
             WHERE message_id = ? AND status = 'PENDING'
-              AND NOT ${withheldFromSweep("outbox")}
+              AND NOT ${inBandRow("outbox")}
               AND (kind <> 'CEO_NOTIFICATION' OR ${ceoBuzzRouteSql("outbox", canonicalCeo, inheritedCeo)})
               AND ${liveDeliveryTarget("outbox")}`,
           [token, now, row.message_id],
@@ -2420,19 +2444,6 @@ export class Outbox {
       if (row.kind !== MessageKind.HANDOFF_PACKAGE) return deny(ReasonCode.INVALID_ARGUMENT, "message is not a handoff package");
       return this.#acknowledgeInBandInTx(row, sessionId, sessionIncarnation, { handoff: true });
     });
-  }
-
-  /**
-   * #246 C4 — the `DrivenMode` of a session, by the one predicate the in-band routing above reads, so
-   * the runtime that drives a session and the outbox that routes to it never disagree about it.
-   */
-  drivenModeOf(sessionId: string): DrivenMode {
-    return drivenModeOf(this.db, sessionId);
-  }
-
-  /** #246 C4 — what a session's one driven-spawn record names (`drivenSpawnRecordOf`). */
-  drivenSpawnRecordOf(sessionId: string): DrivenSpawnRecord | null {
-    return drivenSpawnRecordOf(this.db, sessionId);
   }
 
   /** In-band, in `claimDeliverable`'s terms: an in-band kind addressed to a canonical or provisioned runtime. */

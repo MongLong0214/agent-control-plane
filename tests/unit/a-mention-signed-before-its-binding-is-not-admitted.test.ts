@@ -27,7 +27,6 @@ import {
   deliverBuzzMessage,
 } from "../../src/ingress/buzz-message.ts";
 import { ingressSignature } from "../../src/ingress/ingress-guard.ts";
-import { CeoConversationPort } from "../../src/mcp/ceo-conversation.ts";
 import type { OwnerMessageHandover } from "../../src/mcp/role-conversation.ts";
 import { MessageKind } from "../../src/outbox/envelope.ts";
 import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
@@ -156,7 +155,6 @@ const start = async (options: { ceoBoundBeforeCtoMs?: number } = {}) => {
   // No role conversation is wired, so no CTO peer is ever attached: every admitted message is
   // stored for the role and waits for its holder to come and claim it.
   const ingress = await startBuzzMessageIngressListener(h.cp, dir, policy, {
-    ceoConversation: new CeoConversationPort(),
     ownerActors: [owner.pubkey],
   });
 

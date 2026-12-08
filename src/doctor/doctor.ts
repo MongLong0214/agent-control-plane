@@ -38,7 +38,6 @@ import {
 } from "../run/worker-orphan-release.ts";
 import { receiptProcessIsRunning, type TaskGraph } from "../run/task-graph.ts";
 import type { ProviderRegistry } from "../runtime/provider.ts";
-import { drivenModeOf } from "../runtime/provisioned-session-runtime.ts";
 import { defaultCodexHome, inspectReviewerCodexHome, packetReviewerScope } from "../runtime/reviewer-codex-home.ts";
 import type { BindingRegistry } from "../session/binding-registry.ts";
 import { readCeoRecord } from "../session/ceo-buzz-identity.ts";
@@ -48,7 +47,7 @@ const exec = promisify(execFile);
 
 /**
  * O4 — whether nobody holds the credential of the PRIMARY_CTO session `sessionId`, as far as that can be
- * determined: an interactive session (no driven-spawn record) with no recorded process, no native start
+ * determined: an interactive session with no recorded process, no native start
  * pin and no adopted canonical runtime, created by a previous daemon process and given no credential by
  * this one. Its credential was offered once, on the take-once launch channel of the process that spawned
  * it, and lived only in that process's memory; its relay never reconnects, and nothing re-credentials it.
@@ -66,7 +65,7 @@ const primaryCtoCredentialUnrecoverable = (
   openedAfterEventId: number,
 ): boolean => {
   const session = sessions.get(sessionId);
-  if (!session || session.osPid !== null || drivenModeOf(db, sessionId) !== "NONE") return false;
+  if (!session || session.osPid !== null) return false;
   if (sessions.pinnedNativeStart(sessionId) !== null || isAdoptedCanonicalRuntime(db, sessionId)) return false;
   return db.get<{ previous: number }>(
     `SELECT 1 AS previous
@@ -756,7 +755,7 @@ export class Doctor {
         blocking: false,
         confidence: "HIGH",
         observedEvidence: { conversation, generation: binding.bindingGeneration, bytes: measure.bytes, compactions: measure.compactions, reasons, limits },
-        recommendedAction: "the CTO may write a handoff (cto_handoff_write); the coordinator swaps it for a fresh conversation, when no run is live, with agentctl cto relaunch <project> --fresh --apply",
+        recommendedAction: "nothing is requested of anyone: the project keeps this one conversation, and Claude Code compacts it as it grows; agentctl cto relaunch <project> --apply resumes this same conversation",
       });
     }
     return findings;
@@ -882,14 +881,13 @@ export class Doctor {
             roleKey: binding.roleKey,
             bindingGeneration: binding.bindingGeneration,
             lifecycle: session.lifecycle,
-            drivenSpawnRecord: false,
             osPid: null,
             nativeStartPin: null,
           },
           recommendedAction:
             `${binding.roleKey} is held by a pinless interactive session whose credential lived only in the memory ` +
             "of the daemon that spawned it; it is never delivered or rotated again. Clear the role with cto_suspend, " +
-            `then cto_resume and cto_start (a new CTO, driven), or agentctl project retire ${project.projectId} <reason>`,
+            `then cto_resume, and the project's next dispatch staffs a new CTO; or agentctl project retire ${project.projectId} <reason>`,
         });
       }
       if (session && !session.buzzAddress) {

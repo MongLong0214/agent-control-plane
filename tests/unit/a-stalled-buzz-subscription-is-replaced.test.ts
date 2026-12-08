@@ -16,7 +16,6 @@ import { createBuzzMessageIngress, ownerMessageLedger, startDaemonBuzzMentionSub
 import { Daemon, OPERATOR_METHOD, type AuthenticatedOperatorPeer } from "../../src/daemon/daemon.ts";
 import { Role, SessionLifecycle, roleKeyFor } from "../../src/domain/types.ts";
 import { buzzMessageEventId, buzzMessageNonce } from "../../src/ingress/buzz-message.ts";
-import { CeoConversationPort } from "../../src/mcp/ceo-conversation.ts";
 import { MessageKind } from "../../src/outbox/envelope.ts";
 import { channelKey, signedMention, writeSubscriberConfig } from "../helpers/buzz-mention-relay.ts";
 import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
@@ -103,7 +102,6 @@ const start = async (ctos: readonly CtoSpec[] = ONE_CTO, options: { readonly ceo
       `SELECT payload_json FROM outbox WHERE kind IN ('OWNER_MESSAGE','PEER_MESSAGE') ORDER BY rowid`,
     ).map((row) => buzzMessageEventId((JSON.parse(row.payload_json) as { sourceNonce: string }).sourceNonce));
   const seam = createBuzzMessageIngress(h.cp, policy, {
-    ceoConversation: new CeoConversationPort(),
     ownerActors: [owner.pubkey],
   });
 

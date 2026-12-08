@@ -12,14 +12,12 @@ import { type SessionLiveness, probeSessionLiveness } from "../daemon/dead-bindi
 import type { AuditLog } from "../db/audit.ts";
 import type { Db } from "../db/database.ts";
 import { ensurePrivateDirectory } from "../db/state-preflight.ts";
-import { DRIVEN_PRIMARY_CTO_RUNTIME } from "../domain/fixed-role-runtime.ts";
-import { Role, type RoleBinding, RunKind, RunState, SessionLifecycle, roleKeyFor } from "../domain/types.ts";
+import { Role, type RoleBinding, RunState, SessionLifecycle, roleKeyFor } from "../domain/types.ts";
 import { MessageKind } from "../outbox/envelope.ts";
 import { outboxDeliveryReadback, type Outbox } from "../outbox/outbox.ts";
 import { SELF_CLAIM_EXECUTOR_KIND, defaultProcessAncestryInspector, isAdoptedCanonicalRuntime } from "../registry/canonical-self-claim.ts";
 import type { ProjectRegistry } from "../registry/project-registry.ts";
 import type { ProviderAdapter, ProviderRegistry, SessionHandle } from "../runtime/provider.ts";
-import { DRIVEN_PRIMARY_CTO_SPAWN_RECORD, type DrivenMode, type SpawnAttestation, drivenModeOf } from "../runtime/provisioned-session-runtime.ts";
 import type { RunEngine } from "../run/run-engine.ts";
 import type { BindingRegistry } from "../session/binding-registry.ts";
 import type { SessionRecord, SessionRegistry } from "../session/session-registry.ts";
@@ -114,7 +112,7 @@ export interface SessionLaunchChannel {
  */
 export interface ProvisionedRuntimePort {
   adopt(sessionId: string, role: Role, sessionSecret: string, credentialEpoch: number): Decision<void>;
-  attest(sessionId: string, conversation: "new" | "resume", spawn?: SpawnAttestation | null): Promise<Decision<void>>;
+  attest(sessionId: string, conversation: "new" | "resume"): Promise<Decision<void>>;
   release(sessionId: string): void;
 }
 
@@ -152,26 +150,6 @@ export const containedWorkdir = (reported: string | null | undefined, managedRoo
  */
 export const BOOTSTRAP_CTO_SPAWN_RECORD = "BOOTSTRAP_CTO_SESSION_SPAWNED";
 
-/** The audit kind a bootstrap activation's replacement of an undeliverable PRIMARY_CTO writes with its switch. */
-export const PRIMARY_CTO_UNDELIVERABLE_REPLACED = "PRIMARY_CTO_UNDELIVERABLE_REPLACED";
-
-/**
- * #246 C4 — an interactive PRIMARY_CTO that a bootstrap activation's handoff could not reach, which the
- * activation's retry replaces with a driven one (`ensureDrivenPrimaryCto`). The activation decides that
- * it is undeliverable; the replacement asks that again, synchronously, inside the transaction that
- * revokes it and binds the driven session, after every await of the spawn.
- */
-export interface UndeliverablePrimaryCto {
-  /** The binding read when the replacement was decided: refused if the role has moved since. */
-  readonly binding: RoleBinding;
-  /** Recorded as the revoked assignment's reason and with the replacement's audit. */
-  readonly reason: string;
-  /** Whether the binding is still undeliverable, asked inside the replacing transaction. */
-  readonly stillUndeliverable: () => boolean;
-  /** What the decision rested on, recorded with the replacement. */
-  readonly evidence: Readonly<Record<string, unknown>>;
-}
-
 /** #246 C1-R1 — one project's switchover a canonical CTO was left in, withdrawn. */
 export interface CanonicalSwitchoverWithdrawal {
   projectId: string;
@@ -203,11 +181,6 @@ interface SpawnRequest {
   stopOnRefusal?: boolean;
   /** Record the session as spawned for this run, with the session row (`BOOTSTRAP_CTO_SPAWN_RECORD`). */
   spawnedForRun?: string;
-  /**
-   * #246 C4 — a PRIMARY_CTO driven on the headless runtime: recorded so with the session row
-   * (`DRIVEN_PRIMARY_CTO_SPAWN_RECORD`), under the bootstrap run that activates its project.
-   */
-  drivenPrimary?: { runId: string | null };
 }
 
 export class CtoLifecycle {
@@ -255,99 +228,10 @@ export class CtoLifecycle {
    * fresh session → Buzz → doctor readiness → binding → project ACTIVE → dispatch.
    */
   async ensurePrimaryCto(projectId: string, runId: string): Promise<Decision<RoleBinding>> {
-    return this.#ensurePrimaryCto(projectId, runId, null);
-  }
-
-  /**
-   * #246 C4 — the PRIMARY_CTO a bootstrap activation provisions for the project it activates: the
-   * same lineage checks, spawn and binding as `ensurePrimaryCto`, but the spawn is a fresh session
-   * of its own, in its own workdir, on Claude Opus (`DRIVEN_PRIMARY_CTO_RUNTIME`), driven by the
-   * headless runtime and recorded so with its session row. Only a PROJECT_BOOTSTRAP run asks for
-   * one. An existing binding is answered exactly as `ensurePrimaryCto` answers it.
-   *
-   * A door of its own rather than the run's kind read inside `ensurePrimaryCto`: the caller states
-   * that it is an activation, and the activation switches to this door together with its fixtures.
-   *
-   * With `replacing`, the existing binding is not answered: it is an interactive PRIMARY_CTO the
-   * activation's handoff could not reach, and a driven session takes the role from it. The spawn is
-   * the same; the bind is a switch that revokes that exact binding, with its reason, and binds the
-   * driven session in one transaction, only while it is still undeliverable. Anything else is refused
-   * before anything is spawned: a driven, contradicted or canonical holder, or a binding that moved.
-   */
-  async ensureDrivenPrimaryCto(
-    projectId: string,
-    bootstrapRunId: string,
-    replacing?: UndeliverablePrimaryCto,
-  ): Promise<Decision<RoleBinding>> {
-    const run = this.runs.get(bootstrapRunId);
-    if (run?.kind !== RunKind.PROJECT_BOOTSTRAP) {
-      return deny(ReasonCode.INVALID_ARGUMENT, "only a bootstrap activation provisions a driven primary CTO", {
-        projectId,
-        runId: bootstrapRunId,
-        kind: run?.kind ?? null,
-      });
-    }
-    return this.#ensurePrimaryCto(projectId, bootstrapRunId, { runId: bootstrapRunId }, replacing);
-  }
-
-  /**
-   * #246 C4 — why `replacing` may not be replaced now, or null when it may: it is still the role's
-   * active binding (same assignment, session, incarnation and generation), held interactively by
-   * no canonical CTO, and its caller still finds it undeliverable. Asked before the spawn and again
-   * inside the transaction that switches the role.
-   */
-  #replacementRefusal(projectId: string, roleKey: string, replacing: UndeliverablePrimaryCto): Decision<RoleBinding> | null {
-    const current = this.bindings.active(roleKey);
-    const expected = replacing.binding;
-    const refuse = (message: string, evidence: Record<string, unknown>): Decision<RoleBinding> =>
-      deny(ReasonCode.CONFLICT, message, {
-        refusal: "UNDELIVERABLE_REPLACEMENT_REFUSED",
-        projectId,
-        expectedSession: expected.sessionId,
-        expectedGeneration: expected.bindingGeneration,
-        ...evidence,
-      });
-    if (
-      !current ||
-      current.assignmentId !== expected.assignmentId ||
-      current.sessionId !== expected.sessionId ||
-      current.sessionIncarnation !== expected.sessionIncarnation ||
-      current.bindingGeneration !== expected.bindingGeneration
-    ) {
-      return refuse("the PRIMARY_CTO binding moved since it was found undeliverable", {
-        currentSession: current?.sessionId ?? null,
-        currentGeneration: current?.bindingGeneration ?? null,
-      });
-    }
-    const mode = this.#drivenMode(current.sessionId);
-    if (mode !== "NONE") return refuse("only an interactive PRIMARY_CTO is replaced as undeliverable", { drivenMode: mode });
-    if (this.#canonicalHolderOf(projectId, roleKey, current)) {
-      return refuse("a canonical PRIMARY_CTO is never replaced as undeliverable", { canonical: true });
-    }
-    if (!replacing.stillUndeliverable()) return refuse("the PRIMARY_CTO is no longer undeliverable", {});
-    return null;
-  }
-
-  async #ensurePrimaryCto(
-    projectId: string,
-    runId: string,
-    /** Spawn driven, recorded under this run (null: none), or interactive when null. */
-    driven: { runId: string | null } | null,
-    replacing?: UndeliverablePrimaryCto,
-  ): Promise<Decision<RoleBinding>> {
     const roleKey = roleKeyFor(Role.PRIMARY_CTO, { projectId });
     const existing = this.bindings.active(roleKey);
-    if (replacing) {
-      const refused = this.#replacementRefusal(projectId, roleKey, replacing);
-      if (refused) return refused;
-    } else if (existing) {
+    if (existing) {
       const session = this.sessions.get(existing.sessionId);
-      // #246 C4 — a driven session is asked by an authenticated attestation turn that resumes its
-      // conversation, never by opening its id again, and is never replaced by another session. A
-      // spawn record that does not add up is refused outright: neither driven nor interactive.
-      const mode = this.#drivenMode(existing.sessionId);
-      if (mode === "DRIVEN") return this.#reuseDrivenPrimaryCto(existing, session, runId);
-      if (mode !== "NONE") return this.#refuseDrivenRecord(existing, mode, runId);
       if (session?.lifecycle === SessionLifecycle.READY) {
         // READY is what the control plane last wrote about the session, not proof that the
         // provider still has one. Reusing a session on that alone is the false-ready path
@@ -384,48 +268,31 @@ export class CtoLifecycle {
     // A released canonical role is not given a spawned CTO either; its conversation re-claims it.
     const released = this.#releasedCanonicalHolder(projectId, roleKey);
     if (released) return this.#refuseAdoptedCanonical(released, null, null, runId);
-    const runtime: CtoPreference = driven ? { ...DRIVEN_PRIMARY_CTO_RUNTIME, effort: null } : this.preference;
+    const runtime: CtoPreference = this.preference;
     const created = await this.spawn({
       role: Role.PRIMARY_CTO,
       scope: projectId,
       purpose: "primary-cto",
       runtime,
       canonicalGuard: { roleKey, runId },
-      ...(driven ? { drivenPrimary: driven, stopOnRefusal: true } : {}),
     });
     if (!created.allowed) return created as Decision<RoleBinding>;
 
     // A canonical claim that landed after `spawn`'s pre-launch check is refused in the transaction
     // that would bind; the launched session is stopped rather than left a live orphan.
-    // DA-R1-01 — the session a replacement reserved for its provider stop, set inside the transaction.
-    const retiring: { sessionId: string | null } = { sessionId: null };
     const bound = this.db.txDecision(() => {
       if (this.#releasedCanonicalHolder(projectId, roleKey)) {
         return deny<RoleBinding>(ReasonCode.CANONICAL_CTO_AWAITING_RECLAIM, "the role became canonical during provisioning", { projectId });
       }
-      if (!replacing) {
-        const binding = this.bindings.bind({ roleKey, role: Role.PRIMARY_CTO, sessionId: created.value, projectId, mode: "PREFERRED" });
-        // #246 C4 — the binding just granted must be the creation its spawn record names (project, role
-        // key, session, generation); otherwise the whole bind rolls back and the session is not used.
-        if (binding.allowed && driven && this.#drivenMode(created.value) !== "DRIVEN") {
-          return deny<RoleBinding>(ReasonCode.CONFLICT, "the driven primary CTO's spawn record does not name the binding granted to it", {
-            projectId,
-            sessionId: created.value,
-            bindingGeneration: binding.value.bindingGeneration,
-          });
-        }
-        return binding;
-      }
-      return this.#switchFromUndeliverable(projectId, roleKey, runId, created.value, replacing, retiring);
+      return this.bindings.bind({ roleKey, role: Role.PRIMARY_CTO, sessionId: created.value, projectId, mode: "PREFERRED" });
     });
     if (!bound.allowed && bound.reasonCode === ReasonCode.CANONICAL_CTO_AWAITING_RECLAIM) {
       const claimed = this.#releasedCanonicalHolder(projectId, roleKey);
-      await (driven ? this.#cleanUpDrivenSpawn(created.value, driven.runId, "canonical role claimed during provisioning") : this.stopUnusedSession(created.value, "canonical role claimed during provisioning"));
+      await this.stopUnusedSession(created.value, "canonical role claimed during provisioning");
       return claimed ? this.#refuseAdoptedCanonical(claimed, null, null, runId) : bound;
     }
     if (!bound.allowed) {
-      if (driven) await this.#cleanUpDrivenSpawn(created.value, driven.runId, "binding refused");
-      else this.sessions.transition(created.value, SessionLifecycle.STOPPED, "binding refused");
+      this.sessions.transition(created.value, SessionLifecycle.STOPPED, "binding refused");
       return bound;
     }
 
@@ -435,143 +302,9 @@ export class CtoLifecycle {
       runId,
       sessionId: created.value,
       roleKey,
-      evidence: {
-        generation: bound.value.bindingGeneration,
-        provider: runtime.provider,
-        ...(driven ? { driven: true } : {}),
-      },
+      evidence: { generation: bound.value.bindingGeneration, provider: runtime.provider },
     });
-    // DA-R1-01 — only a session the switch's own transaction reserved (out of READY, holding nothing) is
-    // stopped, as `#stopWithdrawnReplacements` stops a withdrawn replacement; one that still holds a role
-    // was never reserved and is left as it is.
-    if (retiring.sessionId) await this.#stopWithdrawnReplacements([retiring.sessionId], replacing?.reason ?? "replaced");
     return bound;
-  }
-
-  /**
-   * #246 C4 — inside the bind transaction: the undeliverable binding is asked again, then revoked with
-   * its reason and the driven session bound in its place by one switch, which is refused unless the
-   * role's current binding is still that exact assignment. As for a bind, the switch must have granted
-   * the creation the spawn record names, or the whole switch rolls back. The replacement is recorded
-   * with it, last, so nothing after that record refuses.
-   *
-   * DA-R1-01 — the outgoing session is not unused merely because this role left it. In the same
-   * transaction, after the switch, it is retired only if it holds no other ACTIVE role, by its
-   * recorded session or an actor's runtime pointer (`#holdsAnyRole`), and is no canonical runtime:
-   * then it leaves READY for ERROR here, as `#withdrawCanonicalSwitchover` reserves a withdrawn
-   * replacement, so no bind, switch or actor move can take it while its provider stop is awaited.
-   * A session that still holds a role is preserved and never stopped.
-   */
-  #switchFromUndeliverable(
-    projectId: string,
-    roleKey: string,
-    runId: string,
-    sessionId: string,
-    replacing: UndeliverablePrimaryCto,
-    retiring: { sessionId: string | null },
-  ): Decision<RoleBinding> {
-    const refused = this.#replacementRefusal(projectId, roleKey, replacing);
-    if (refused) return refused;
-    const from = replacing.binding;
-    const switched = this.bindings.switchTo({
-      roleKey,
-      role: Role.PRIMARY_CTO,
-      sessionId,
-      projectId,
-      mode: "PREFERRED",
-      reason: replacing.reason,
-      conversation: "REPLACED",
-      expectedCurrent: { assignmentId: from.assignmentId, sessionId: from.sessionId, sessionIncarnation: from.sessionIncarnation },
-    });
-    if (!switched.allowed) return switched;
-    if (this.#drivenMode(sessionId) !== "DRIVEN") {
-      return deny<RoleBinding>(ReasonCode.CONFLICT, "the driven primary CTO's spawn record does not name the binding granted to it", {
-        projectId,
-        sessionId,
-        bindingGeneration: switched.value.bindingGeneration,
-      });
-    }
-    const outgoing = this.sessions.get(from.sessionId);
-    const retires = outgoing !== null &&
-      outgoing.lifecycle !== SessionLifecycle.STOPPED &&
-      !this.#holdsAnyRole(from.sessionId) &&
-      !isAdoptedCanonicalRuntime(this.db, from.sessionId);
-    if (retires) {
-      const reserved = this.sessions.transition(from.sessionId, SessionLifecycle.ERROR, `${replacing.reason}: replaced, provider stop pending`);
-      if (!reserved.allowed) return reserved as Decision<unknown> as Decision<RoleBinding>;
-    }
-    this.audit.record({
-      kind: PRIMARY_CTO_UNDELIVERABLE_REPLACED,
-      projectId,
-      runId,
-      sessionId,
-      roleKey,
-      evidence: {
-        ...replacing.evidence,
-        reason: replacing.reason,
-        fromSession: from.sessionId,
-        fromGeneration: from.bindingGeneration,
-        toGeneration: switched.value.bindingGeneration,
-        fromSessionRetired: retires,
-      },
-    });
-    retiring.sessionId = retires ? from.sessionId : null;
-    return switched;
-  }
-
-  /**
-   * #246 C4 — an existing binding held by a driven PRIMARY_CTO: reused when an attestation turn that
-   * resumes its own conversation proves the daemon still drives it with its current credential, and
-   * refused otherwise. Never `--session-id` (the provider refuses to open a conversation it already
-   * has), never marked ERROR and never taken over by another session: a driven session is recovered
-   * on itself.
-   */
-  async #reuseDrivenPrimaryCto(
-    existing: RoleBinding,
-    session: SessionRecord | null,
-    runId: string,
-  ): Promise<Decision<RoleBinding>> {
-    if (session?.lifecycle === SessionLifecycle.DRAINING) {
-      return deny(ReasonCode.RUN_DISPATCH_BLOCKED_CTO_DRAINING, "primary CTO is draining", {
-        projectId: existing.projectId,
-        sessionId: existing.sessionId,
-      });
-    }
-    const live = await this.probeRoleSession(existing.sessionId, Role.PRIMARY_CTO);
-    if (live.allowed) return allow(ReasonCode.OK, existing);
-    this.audit.record({
-      kind: "CTO_SESSION_PROBE_FAILED",
-      reasonCode: live.reasonCode,
-      projectId: existing.projectId,
-      runId,
-      sessionId: existing.sessionId,
-      roleKey: existing.roleKey,
-      evidence: { provider: session?.provider ?? null, driven: true, ...live.evidence },
-    });
-    return live as Decision<RoleBinding>;
-  }
-
-  /** What this session's spawn record says about driving it (`DrivenMode`). */
-  #drivenMode(sessionId: string): DrivenMode {
-    return drivenModeOf(this.db, sessionId);
-  }
-
-  /**
-   * #246 C4 — a bound session whose driven-spawn record is missing its creation, names another
-   * session, generation or project, or is not alone: refused, audited, and left exactly as it is.
-   * It is not probed as an interactive session, marked ERROR or taken over.
-   */
-  #refuseDrivenRecord(existing: RoleBinding, mode: DrivenMode, runId: string): Decision<RoleBinding> {
-    this.audit.record({
-      kind: "CTO_SESSION_PROBE_FAILED",
-      reasonCode: ReasonCode.CONFLICT,
-      projectId: existing.projectId,
-      runId,
-      sessionId: existing.sessionId,
-      roleKey: existing.roleKey,
-      evidence: { drivenMode: mode },
-    });
-    return drivenRecordContradicted(existing.sessionId, mode);
   }
 
   /** §10.1 — replacement requested: the outgoing CTO drains, new runs queue. */
@@ -610,18 +343,6 @@ export class CtoLifecycle {
   }
 
   /**
-   * Connects a session to Buzz if a transport is attached, and records the address. Used
-   * whenever a session becomes a role's authority outside `spawn` (§26.2 promotion).
-   */
-  async ensureBuzz(sessionId: string, purpose: string): Promise<Decision<string | null>> {
-    if (!this.#buzz) return allow(ReasonCode.OK, null);
-    const existing = this.sessions.get(sessionId)?.buzzAddress;
-    if (existing) return allow(ReasonCode.OK, existing);
-    const connected = await this.#buzz.connect(sessionId, purpose);
-    return connected.allowed ? allow(ReasonCode.OK, connected.value) : (connected as Decision<string | null>);
-  }
-
-  /**
    * The provider a dispatch for this project will actually route to: the bound Primary
    * CTO's own provider while one is bound, otherwise the configured preference. §14.2
    * admission has to be asked about *that* provider — asking about "any healthy provider"
@@ -642,14 +363,14 @@ export class CtoLifecycle {
   /**
    * Whether this exact session (at this generation) is the project's current PRIMARY_CTO holder, its session is
    * ERROR, and dispatch would staff a replacement for it (`#ensurePrimaryCto` → `recoveryTakeover`): only an
-   * interactive holder. A driven one is recovered on itself and a canonical one re-claims the role, so neither is.
+   * interactive holder. A canonical one re-claims the role, so it is not.
    */
   replacesFailedPrimaryCto(projectId: string, sessionId: string, bindingGeneration: number): boolean {
     const roleKey = roleKeyFor(Role.PRIMARY_CTO, { projectId });
     const current = this.bindings.active(roleKey);
     return current !== null && current.sessionId === sessionId && current.bindingGeneration === bindingGeneration &&
       this.sessions.get(sessionId)?.lifecycle === SessionLifecycle.ERROR &&
-      this.#drivenMode(sessionId) === "NONE" && !this.#isAdoptedCanonical(current) &&
+      !this.#isAdoptedCanonical(current) &&
       this.#releasedCanonicalHolder(projectId, roleKey) === null;
   }
 
@@ -1303,14 +1024,10 @@ export class CtoLifecycle {
     // #246 C1b — a session on the headless runtime is asked by an authenticated attestation turn
     // that continues its conversation: opening its id again is refused by the provider, and an
     // unauthenticated answer would say nothing about the credential the daemon holds for it.
-    // #246 C4 — and so is a PRIMARY_CTO whose spawn record makes it driven; never by its role alone,
-    // and one whose record does not add up is refused, not asked as an interactive session.
-    const mode = role === Role.PRIMARY_CTO ? this.#drivenMode(sessionId) : "NONE";
-    if (role === Role.BOOTSTRAP_CTO || mode === "DRIVEN") {
+    if (role === Role.BOOTSTRAP_CTO) {
       if (!this.#sessionRuntime) return runtimeUnavailable(sessionId, role);
       return notProvenReady(sessionId, await this.#sessionRuntime.attest(sessionId, "resume"));
     }
-    if (mode !== "NONE") return drivenRecordContradicted(sessionId, mode);
     return this.probeBoundSession(session, role);
   }
 
@@ -1343,9 +1060,8 @@ export class CtoLifecycle {
     const residentRefusal = () => deny<string>(ReasonCode.CONFLICT,"a resident canonical CTO is recovered on its allocated UUID by the host provisioner",{projectId:scope});
     if (residentProject()) return residentRefusal();
     // #246 C1b — a BOOTSTRAP_CTO runs on the real headless runtime, and is refused before anything
-    // starts when there is none: readiness then has nothing that could authenticate it. #246 C4 — so
-    // does a PRIMARY_CTO a bootstrap activation asked for driven; no other does.
-    const driven = role === Role.BOOTSTRAP_CTO || (role === Role.PRIMARY_CTO && request.drivenPrimary !== undefined);
+    // starts when there is none: readiness then has nothing that could authenticate it.
+    const driven = role === Role.BOOTSTRAP_CTO;
     const headless = driven ? this.#sessionRuntime : null;
     if (driven && !headless) return runtimeUnavailable(null, role);
     const adapter = this.providers.hasRoleScoped(runtime.provider)
@@ -1393,8 +1109,6 @@ export class CtoLifecycle {
     // Recorded with its native start pinned beside the lstart, read as one snapshot of one process
     // (ACP1045-R2-01, R3-01); see `SessionRegistry.createWithPinnedStart`.
     let session: ReturnType<SessionRegistry["createWithPinnedStart"]>;
-    // #246 C4 — the generation a driven PRIMARY_CTO's spawn record names, for its own attestation.
-    let creationGeneration: number | null = null;
     try {
       // The row and, for a run's bootstrap CTO, its spawn record are one write: no refusal below
       // can leave a session the reclaim sweep has no record of (#246 C1-04).
@@ -1421,46 +1135,15 @@ export class CtoLifecycle {
             evidence: { role, provider: adapter.provider, model: runtime.model, purpose },
           });
         }
-        // #246 C4 — the one fact that makes a PRIMARY_CTO driven, written with its session row and
-        // attributed to its project, role key, session and the generation it is created for: the
-        // runtime adopts its credential, the outbox routes to it in band and its probes resume its
-        // conversation only while this row names the binding it holds. Append-only, never added later.
-        if (headless && role === Role.PRIMARY_CTO) {
-          const roleKey = roleKeyFor(Role.PRIMARY_CTO, { projectId: scope });
-          creationGeneration = this.db.get<{ next: number }>(
-            `SELECT COALESCE(MAX(binding_generation), 0) + 1 AS next FROM assignments WHERE role_key = ?`,
-            [roleKey],
-          )?.next ?? 1;
-          this.audit.record({
-            kind: DRIVEN_PRIMARY_CTO_SPAWN_RECORD,
-            runId: request.drivenPrimary?.runId ?? null,
-            projectId: scope,
-            sessionId: created.sessionId,
-            roleKey,
-            evidence: { role, provider: adapter.provider, model: runtime.model, purpose, creationGeneration },
-          });
-        }
         return created;
       });
     } catch (error) {
-      if (request.stopOnRefusal) {
-        // #246 C4-R2 — no session row exists to carry it, so a driven spawn's cleanup is recorded under
-        // its run and the provider resource itself, and a failed stop is never left unrecorded.
-        let stopped = true;
-        await adapter.stopSession(handle).catch(() => { stopped = false; });
-        if (role === Role.PRIMARY_CTO && request.drivenPrimary !== undefined) {
-          this.#recordUnpersistedSpawnCleanup(request.drivenPrimary.runId, scope, adapter.provider, handle.externalSessionId, stopped);
-        }
-      }
+      if (request.stopOnRefusal) await adapter.stopSession(handle).catch(() => undefined);
       throw error;
     }
     // A refusal from here on has a provider session behind it. Every role records it ERROR; a role
     // that asked for it (a run's bootstrap CTO) also has the provider stop it, so no refused spawn
     // is left running.
-    // #246 C4-R2 — a driven PRIMARY_CTO's refused spawn reports what its cleanup did. The handle it
-    // stops is the one this attempt's own `startSession` returned, so ownership is proven by
-    // construction; a stop that fails leaves the session REMAINING, never counted as cleaned up.
-    const drivenSpawn = role === Role.PRIMARY_CTO && request.drivenPrimary !== undefined;
     const refuse = async <T>(reason: string, refused: Decision<T>): Promise<Decision<T>> => {
       headless?.release(session.sessionId);
       this.sessions.transition(session.sessionId, SessionLifecycle.ERROR, reason);
@@ -1468,7 +1151,6 @@ export class CtoLifecycle {
         try {
           await adapter.stopSession(handle);
           this.sessions.transition(session.sessionId, SessionLifecycle.STOPPED, `${reason}: stopped`);
-          if (drivenSpawn) this.#recordSpawnCleanup(session.sessionId, request.drivenPrimary?.runId ?? null, "STOPPED", reason);
         } catch (error) {
           this.audit.record({
             kind: "CTO_UNUSED_SESSION_STOP_FAILED",
@@ -1476,7 +1158,6 @@ export class CtoLifecycle {
             sessionId: session.sessionId,
             evidence: { reason, role, error: error instanceof Error ? error.message : String(error) },
           });
-          if (drivenSpawn) this.#recordSpawnCleanup(session.sessionId, request.drivenPrimary?.runId ?? null, "REMAINING_STOP_FAILED", reason);
         }
       }
       return refused;
@@ -1534,24 +1215,7 @@ export class CtoLifecycle {
     // conversation, whose relay authenticates with the delivered credential and presents a
     // challenge the daemon minted (#246 C1b).
     const live = headless
-      ? notProvenReady(session.sessionId, await headless.attest(
-          session.sessionId,
-          "new",
-          // A driven PRIMARY_CTO's first turn is the one turn its not-yet-bound session may run, and
-          // only for exactly this spawn: its project, role key and creation generation, and this
-          // session row, incarnation and epoch.
-          creationGeneration === null
-            ? null
-            : {
-                purpose: "spawn-attestation",
-                projectId: scope,
-                roleKey: roleKeyFor(Role.PRIMARY_CTO, { projectId: scope }),
-                sessionId: session.sessionId,
-                incarnation: session.incarnation,
-                credentialEpoch: session.credentialEpoch,
-                creationGeneration,
-              },
-        ))
+      ? notProvenReady(session.sessionId, await headless.attest(session.sessionId, "new"))
       : await probeSessionHealth(adapter, handle);
     if (!live.allowed) {
       return refuse(headless ? "session attestation failed" : "provider session probe failed", live as Decision<string>);
@@ -1933,97 +1597,6 @@ export class CtoLifecycle {
    * while the row said STOPPED. `handleFor` rebuilds the provider id from the incarnation, as the
    * bound-session probe already does.
    */
-  /**
-   * #246 C4-R2 — cleans up a driven PRIMARY_CTO spawn that lost its bind (another holder won the
-   * role, a canonical claim landed, or its record did not name the binding granted): stops only the
-   * provider session this attempt is proven to have created, and says what it did.
-   *
-   * Proven means all of: the session has exactly the one driven-spawn record its spawn wrote; the session
-   * holds no ACTIVE role, by its own row or as an actor's runtime, so it is not a winner or anyone's
-   * current holder; and it is not an adopted canonical runtime. The proof and the session's move to
-   * ERROR are one transaction, so it stays this attempt's until the stop begins.
-   * Anything less is recorded `REMAINING_OWNERSHIP_UNVERIFIED` and nothing is stopped or released. A
-   * provider stop that fails leaves the session ERROR and recorded `REMAINING_STOP_FAILED`; only a
-   * stop that returned is recorded `STOPPED`.
-   */
-  async #cleanUpDrivenSpawn(sessionId: string, runId: string | null, reason: string): Promise<void> {
-    const session = this.sessions.get(sessionId);
-    // The spawn wrote exactly one record for its session, naming its run; a second is not its own.
-    const records = this.db.all<{ run_id: string | null }>(
-      `SELECT run_id FROM audit_events WHERE kind = ? AND session_id = ?`,
-      [DRIVEN_PRIMARY_CTO_SPAWN_RECORD, sessionId],
-    );
-    const holdsRole = (): boolean => this.db.get<{ held: number }>(
-      `SELECT 1 AS held FROM assignments a
-         LEFT JOIN conversational_actors c ON c.actor_id = a.actor_id
-        WHERE a.status = 'ACTIVE' AND (a.session_id = ? OR c.current_session_id = ?)
-        LIMIT 1`,
-      [sessionId, sessionId],
-    ) !== undefined;
-    // Ownership is proven and the session taken out of READY in one transaction, before anything is
-    // awaited: every bind, renewal and actor move admits only a READY session, so from here no path
-    // can make it a holder, and the stop below can never reach a session that won the role.
-    const reserved = this.db.txDecision<void>(() => {
-      const owned = session !== null &&
-        records.length === 1 &&
-        !holdsRole() && !isAdoptedCanonicalRuntime(this.db, sessionId);
-      if (!owned) return deny<void>(ReasonCode.CONFLICT, "this attempt has not proven it owns the session", { sessionId });
-      const moved = this.sessions.transition(sessionId, SessionLifecycle.ERROR, `${reason}: stopping`);
-      return moved.allowed ? allow(ReasonCode.OK, undefined) : (moved as Decision<unknown> as Decision<void>);
-    });
-    if (!reserved.allowed || !session) {
-      this.#recordSpawnCleanup(sessionId, runId, "REMAINING_OWNERSHIP_UNVERIFIED", reason);
-      return;
-    }
-    this.#sessionRuntime?.release(sessionId);
-    try {
-      await this.stopProviderSession(session, Role.PRIMARY_CTO);
-      this.sessions.transition(sessionId, SessionLifecycle.STOPPED, `${reason}: stopped`);
-      this.#recordSpawnCleanup(sessionId, runId, "STOPPED", reason);
-    } catch (error) {
-      // Already ERROR since the reservation; it stays so, recorded as a provider session still there.
-      this.audit.record({
-        kind: "CTO_UNUSED_SESSION_STOP_FAILED",
-        reasonCode: ReasonCode.SESSION_STOP_FAILED,
-        sessionId,
-        evidence: { reason, role: Role.PRIMARY_CTO, error: error instanceof Error ? error.message : String(error) },
-      });
-      this.#recordSpawnCleanup(sessionId, runId, "REMAINING_STOP_FAILED", reason);
-    }
-  }
-
-  /**
-   * #246 C4-R2 — the cleanup of a driven spawn whose session row was never written: recorded under its
-   * run and project, naming the provider resource (provider and its conversation id, no secret).
-   * The spawn is failing either way; if this record itself cannot be written, that is thrown rather
-   * than leaving the resource untracked behind an error that never mentions it.
-   */
-  #recordUnpersistedSpawnCleanup(runId: string | null, projectId: string, provider: string, externalSessionId: string, stopped: boolean): void {
-    const outcome: DrivenSpawnCleanupOutcome = stopped ? "STOPPED" : "REMAINING_STOP_FAILED";
-    const recorded = this.audit.record({
-      kind: DRIVEN_PRIMARY_CTO_SPAWN_CLEANUP,
-      reasonCode: stopped ? ReasonCode.OK : ReasonCode.SESSION_STOP_FAILED,
-      runId,
-      projectId,
-      sessionId: null,
-      evidence: { outcome, reason: "the session row was not written", provider, externalSessionId },
-    });
-    if (!recorded.allowed) {
-      throw new Error(`a driven spawn's provider session (${provider} ${externalSessionId}) is ${outcome} and could not be recorded`);
-    }
-  }
-
-  /** #246 C4-R2 — one record of what a driven spawn's cleanup did; only `STOPPED` is a cleanup. */
-  #recordSpawnCleanup(sessionId: string, runId: string | null, outcome: DrivenSpawnCleanupOutcome, reason: string): void {
-    this.audit.record({
-      kind: DRIVEN_PRIMARY_CTO_SPAWN_CLEANUP,
-      reasonCode: outcome === "STOPPED" ? ReasonCode.OK : ReasonCode.SESSION_STOP_FAILED,
-      runId,
-      sessionId,
-      evidence: { outcome, reason },
-    });
-  }
-
   private async stopProviderSession(session: SessionRecord, role: Role = Role.PRIMARY_CTO): Promise<void> {
     await this.providers.requireForRole(session.provider, role).stopSession(handleFor(session));
   }
@@ -2059,25 +1632,6 @@ const notProvenReady = (sessionId: string, attested: Decision<void>): Decision<v
         sessionId,
         cause: attested.reasonCode,
       });
-
-/** #246 C4-R2 — the audit kind that says what a driven PRIMARY_CTO spawn's cleanup did. */
-export const DRIVEN_PRIMARY_CTO_SPAWN_CLEANUP = "PRIMARY_CTO_DRIVEN_SPAWN_CLEANUP";
-
-/**
- * What a driven spawn's cleanup did: `STOPPED` is the only cleanup. `REMAINING_STOP_FAILED` and
- * `REMAINING_OWNERSHIP_UNVERIFIED` name a provider session that may still exist.
- */
-export type DrivenSpawnCleanupOutcome = "STOPPED" | "REMAINING_STOP_FAILED" | "REMAINING_OWNERSHIP_UNVERIFIED";
-
-/** #246 C4-R2 — how long a refused same-session recovery of a driven PRIMARY_CTO waits before the next. */
-export const DRIVEN_PRIMARY_CTO_RECOVERY_BACKOFF_MS = 15 * 60_000;
-
-/** #246 C4 — the refusal for a session whose driven-spawn record does not add up: fail closed. */
-const drivenRecordContradicted = <T>(sessionId: string, mode: DrivenMode): Decision<T> =>
-  deny(ReasonCode.CONFLICT, "the session's driven-spawn record does not name the binding it holds", {
-    sessionId,
-    drivenMode: mode,
-  });
 
 /** The refusal for a headless-runtime role with no runtime driver attached to drive it. */
 const runtimeUnavailable = <T>(sessionId: string | null, role: Role): Decision<T> =>

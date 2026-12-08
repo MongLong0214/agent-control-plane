@@ -5,11 +5,9 @@ import { systemClock } from "../../src/core/clock.ts";
 import { Role, SessionLifecycle, roleKeyFor } from "../../src/domain/types.ts";
 import { ScriptedAdapter } from "./scripted-adapter.ts";
 import { HeadlessRuntimeDouble } from "./headless-runtime.ts";
-import { allow } from "../../src/core/errors.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
 import { IngressGuard, ingressSignature } from "../../src/ingress/ingress-guard.ts";
 import { buzzMessageSigningRequest } from "../../src/ingress/buzz-message.ts";
-import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { generateKeyPairSync } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
@@ -285,11 +283,11 @@ try {
     config,
     waitForShutdown: async (shutdown, context) => {
       if (expectBuzzMessage) {
-        // #627: an owner Buzz message reaches the CEO through the daemon's own socket, and no
+        // #627: an owner Buzz message reaches the CEO route through the daemon's own socket, and no
         // session child is started to answer it. Everything here goes through the composition
-        // `main` built — the socket it opened, the port it wired — because a test that called
-        // the ingress class directly would not prove the socket path reaches it.
-        if (!context.ceoConversation) throw new Error("Buzz startup test found no CEO conversation port");
+        // `main` built — the socket it opened, the route it wired — because a test that called
+        // the ingress class directly would not prove the socket path reaches it. No Hermes Gateway
+        // is configured here, so the route answers that the CEO cannot be reached.
 
         const ceoSession = context.cp.sessions.create({ provider: "claude", model: "startup-test-ceo" });
         const ceoReady = context.cp.sessions.transition(
@@ -304,26 +302,6 @@ try {
           sessionId: ceoSession.sessionId,
         });
         if (!ceoBinding.allowed) throw new Error(ceoBinding.message);
-
-        // The peer the CEO socket would attach: it answers sampling requests and is never
-        // started by this path — it is already there, which is the entire mechanism.
-        const asked: string[] = [];
-        const peer = {
-          server: {
-            getClientCapabilities: () => ({ sampling: {} }),
-            createMessage: async (params: { messages: { content: { text?: string } }[] }) => {
-              asked.push(params.messages[0]?.content.text ?? "");
-              return { model: "startup-test", role: "assistant", content: { type: "text", text: "CEO 응답" } };
-            },
-          },
-        } as unknown as McpServer;
-        context.ceoConversation.attach(peer, () =>
-          allow(ReasonCode.OK, {
-            sessionId: ceoSession.sessionId,
-            sessionIncarnation: ceoSession.incarnation,
-            sessionSecret: ceoSession.sessionSecret,
-          } as never),
-        );
 
         const sessionsBefore = context.cp.db
           .all<{ session_id: string }>(`SELECT session_id FROM sessions ORDER BY session_id`, [])
@@ -355,11 +333,8 @@ try {
           answer: string | null;
           answeredByCeo: boolean;
         };
-        if (!answered.ok || answered.reasonCode !== ReasonCode.OK || answered.answer !== "CEO 응답") {
-          throw new Error(`Buzz startup test did not get the CEO's answer back: ${response.trim()}`);
-        }
-        if (!answered.answeredByCeo || asked.length !== 1 || asked[0] !== message.text) {
-          throw new Error(`Buzz startup test did not reach the CEO peer: ${JSON.stringify(asked)}`);
+        if (!answered.ok || answered.reasonCode !== ReasonCode.CEO_CONVERSATION_UNAVAILABLE || answered.answeredByCeo) {
+          throw new Error(`Buzz startup test did not get the CEO route's answer back: ${response.trim()}`);
         }
 
         const childrenAfter = childPids();

@@ -1,13 +1,21 @@
 import { request } from "node:http";
 
-import { allow, deny } from "../core/errors.ts";
+import { type Decision, allow, deny } from "../core/errors.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
-import type { CeoTurnOutcome } from "../mcp/ceo-conversation.ts";
 import type { DaemonNoticeBody, DaemonNoticeSendOutcome } from "./acp-daemon-notice.ts";
 import { DEFAULT_HERMES_GATEWAY_PORT, HERMES_GATEWAY_HOST } from "./hermes-gateway-endpoint.ts";
 import {
   createHermesGatewayIdentityReader, type HermesGatewayIdentity,
 } from "./hermes-gateway-identity.ts";
+
+/**
+ * A CEO turn's answer, or a refusal that says which side of the boundary it fell on: `NEVER_REACHED` means
+ * nothing was asked of the CEO, so it is safe to settle as never admitted; `REACHED` means the request was
+ * sent, and what happened after it is not observable here.
+ */
+export type CeoTurnOutcome =
+  | { readonly contact: "REACHED"; readonly answered: Decision<string> }
+  | { readonly contact: "NEVER_REACHED"; readonly answered: Decision<string> };
 
 const PATH = "/v1/canonical-surface/events";
 /** U6 B1 — the Gateway route that may answer a CEO notification as a reply to the owner's `/acp` message. */
