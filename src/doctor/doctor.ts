@@ -580,7 +580,6 @@ export class Doctor {
       findings.push(...this.checkClaims());
       findings.push(...this.checkOutbox());
       findings.push(...this.checkUnresolvedTurns());
-      findings.push(...this.checkCanonicalTurns());
       if (probeHost) {
         findings.push(...(await this.checkRepositories()));
         findings.push(...(await this.checkWorktrees()));
@@ -1812,89 +1811,6 @@ export class Doctor {
     ];
   }
 
-  /**
-   * The canonical ledger, read directly.
-   *
-   * Reported separately from `checkUnresolvedTurns` and never merged with it. They watch two
-   * different representations of a turn — the ingress claim in `inbound_messages`, and the
-   * canonical row — and the ingress one is erased by the reply reservation on an ordinary
-   * timeout. Summing them would let a healthy count in one hide a wedge in the other, which is
-   * exactly the state this exists to make visible: the ledger red and the doctor green.
-   */
-  private checkCanonicalTurns(): Finding[] {
-    const findings: Finding[] = [];
-
-    const inDoubt = this.db.all<{ turn_request_id: string; target_actor_id: string; claimed_at: string }>(
-      `SELECT turn_request_id, target_actor_id, claimed_at FROM canonical_turns
-        WHERE lifecycle_state = 'IN_DOUBT'
-        ORDER BY claimed_at ASC, rowid ASC`,
-    );
-    if (inDoubt.length > 0) {
-      const oldest = inDoubt[0]!;
-      const ageMinutes = Math.max(
-        0,
-        Math.round((Date.parse(this.clock.nowIso()) - Date.parse(oldest.claimed_at)) / 60_000),
-      );
-      findings.push({
-        code: "CANONICAL_TURN_IN_DOUBT",
-        // Age is the only thing separating a turn in flight from a wedged conversation, and
-        // nothing here clears the hold — so this escalates rather than resolves.
-        severity: ageMinutes >= UNRESOLVED_TURN_ESCALATION_MINUTES ? "ERROR" : "WARN",
-        scope: "conversation",
-        blocking: false,
-        confidence: "HIGH",
-        observedEvidence: {
-          outstanding: inDoubt.length,
-          oldestAgeMinutes: ageMinutes,
-          oldest: {
-            turnRequestId: oldest.turn_request_id,
-            actor: oldest.target_actor_id,
-            claimedAt: oldest.claimed_at,
-          },
-        },
-        // Names the command, because for a while it did not and there was none to name. A turn
-        // held across a restart has no permit and no disagreement, so neither settlement port nor
-        // `conversation adjudicate` can take it — the remedy read as actionable and was not (#668).
-        recommendedAction:
-          "establish what happened to the turn and record it as an observation. If nothing can — the permit died with the process that issued it — `agentctl conversation resolve <actor> <turn> <reason-code> <evidence-digest>` settles it ABORTED, which permits a retry. The conversation refuses later turns until one arrives",
-      });
-    }
-
-    const contradicted = this.db.all<{ turn_request_id: string; target_actor_id: string }>(
-      `SELECT turn_request_id, target_actor_id FROM canonical_turns
-        WHERE observation_consistency = 'CONTRADICTED' ORDER BY rowid ASC`,
-    );
-    for (const turn of contradicted) {
-      const conflicting = this.db.all<{ observation_id: number; observed_outcome: string;
-        observing_authority: string }>(
-        `SELECT observation_id, observed_outcome, observing_authority
-           FROM canonical_turn_observations WHERE turn_request_id = ? ORDER BY observation_id ASC`,
-        [turn.turn_request_id],
-      );
-      findings.push({
-        code: "CANONICAL_TURN_CONTRADICTED",
-        // Two authorities disagreed about whether this turn ran or how it ended. Both records
-        // are kept; the actor takes no new turns until someone adjudicates, so this blocks.
-        severity: "ERROR",
-        scope: "conversation",
-        blocking: true,
-        confidence: "HIGH",
-        observedEvidence: {
-          turnRequestId: turn.turn_request_id,
-          actor: turn.target_actor_id,
-          conflicting: conflicting.map(
-            (o) => `${o.observation_id}:${o.observing_authority}:${o.observed_outcome}`,
-          ),
-        },
-        // #1189 (CEO msg_390e287c) — the resolving command is information, not an instruction; under 200 characters.
-        recommendedAction:
-          "nothing is requested of anyone: two authorities disagree on how this turn ended, and its actor takes no new turn; resolution is an operator-socket action (agentctl conversation adjudicate)",
-      });
-    }
-
-    return findings;
-  }
-
   private checkOutbox(): Finding[] {
     const findings: Finding[] = [];
     const delivery = this.outbox.deliveryReadback();
@@ -2031,36 +1947,6 @@ export class Doctor {
         recommendedAction:
           "no CTO session was started: the folder it would start in has no trust record of its own in Claude Code's store, and ACP never trusts a folder for you. " +
           "Run ~/.claude/scripts/claude-trust-dir.sh <the project's clone> (the home folder can never be trusted, and an environment that sets CLAUDE_CODE_IGNORE_PERSISTED_TRUST makes every record not count), then ensure-resident starts it",
-      });
-    }
-    // acp-daemon-notice/v1: a refusal notice the daemon could not deliver to the CEO, terminally —
-    // Hermes refused it, a 200 did not match, or the pinned CEO moved since its bytes were fixed. It
-    // is never retried under a new id, so this is where it becomes visible.
-    const undelivered = this.db.all<{
-      event_id: string; kind: string; message_id: string | null; failure: string; diagnostics_json: string;
-    }>(
-      `SELECT event_id, kind, message_id, failure, diagnostics_json FROM peer_message_notice_deliveries
-        WHERE entry = 'FAILED' ORDER BY created_at, event_id`,
-    );
-    if (undelivered.length > 0) {
-      findings.push({
-        code: "PEER_MESSAGE_NOTICE_DELIVERY_FAILED",
-        severity: "ERROR",
-        scope: "outbox",
-        blocking: false,
-        confidence: "HIGH",
-        observedEvidence: {
-          count: undelivered.length,
-          notices: undelivered.map((row) => ({
-            eventId: row.event_id,
-            kind: row.kind,
-            messageId: row.message_id,
-            failure: row.failure,
-            diagnostics: (() => { try { return JSON.parse(row.diagnostics_json) as unknown; } catch { return null; } })(),
-          })),
-        },
-        recommendedAction:
-          "the CEO was not told of these refused peer messages by the daemon; the role's next holder is still shown each one until it reports it — read the diagnostics for what Hermes refused or what the answer did not match",
       });
     }
     return findings;

@@ -2,6 +2,7 @@ import { afterAll, describe, expect, it } from "vitest";
 
 import { digestOf } from "../../src/core/digest.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
+import { AgentOwnedWaits } from "../../src/ceo/agent-owned-waits.ts";
 import { retryOutboxRefusal } from "../../src/doctor/repair.ts";
 import { Role, SessionLifecycle, roleKeyFor } from "../../src/domain/types.ts";
 import { MessageKind } from "../../src/outbox/envelope.ts";
@@ -11,9 +12,9 @@ import { bindCeo, makeHarness, registerFixtureProject } from "../helpers/harness
 afterAll(cleanupTempDirs);
 
 /**
- * #1442 PR 2 step 4 — which outbox row `retry_outbox` can deliver is one exported test, `retryOutboxRefusal`,
- * so the watchdog's stall routing can ask the same question. `retryOutboxTarget` refuses with it, with the
- * same codes and reasons as before.
+ * #1442 PR 2 — which outbox row `retry_outbox` can deliver is one exported test, `retryOutboxRefusal`.
+ * `retryOutboxTarget` refuses with it, and the watchdog's stall routing tells the CEO only of a row it passes:
+ * a delivery stall the CEO cannot act on stays in the watchdog report and produces no CEO notice.
  */
 
 const NOW = "2026-11-28T10:00:00.000Z";
@@ -40,7 +41,7 @@ describe("retryOutboxRefusal", () => {
   });
 });
 
-describe("retryOutboxTarget refuses a stalled row a retry cannot deliver", () => {
+describe("a delivery stall reaches the CEO only when a retry can deliver it", () => {
   it("an unattempted RUN_DISPATCH and a holder-claimed PEER_MESSAGE, both past the delivery deadline, are refused by the same test", async () => {
     const harness = makeHarness();
     const { projectId } = await registerFixtureProject(harness);
@@ -79,5 +80,26 @@ describe("retryOutboxTarget refuses a stalled row a retry cannot deliver", () =>
       expect(rows).toEqual([expect.objectContaining({ messageId, refusal, ...retryOutboxRefusal(row, harness.clock.nowIso()) })]);
       expect(row).toMatchObject({ status: "PENDING", attempts: 0 });
     }
+
+    const waits = new AgentOwnedWaits({
+      db: harness.cp.db, clock: harness.clock, audit: harness.cp.audit, runs: harness.cp.runs, bindings: harness.cp.bindings,
+      outbox: harness.cp.outbox, artifacts: harness.cp.artifacts, gate: harness.cp.ceo,
+    });
+    const ceoNotices = (): Array<{ resource: string; recoveryAction: string }> => harness.cp.db
+      .all<{ payload_json: string }>(`SELECT payload_json FROM outbox WHERE kind = 'CEO_NOTIFICATION' ORDER BY rowid`)
+      .map((row) => JSON.parse(row.payload_json) as { resource: string; recoveryAction: string });
+
+    // (b) an unattempted pushed row and (c) a holder-claimed row, both past the deadline: no CEO notice.
+    waits.routeWatchdogStalls((await harness.cp.watchdog.tick()).stalls);
+    expect(ceoNotices()).toEqual([]);
+
+    // (a) once the dispatch has a failed attempt, a retry can deliver it: one notice whose recovery is retry_outbox.
+    harness.cp.db.run(`UPDATE outbox SET attempts = 1 WHERE message_id = ?`, [dispatch.value.messageId]);
+    const tick = await harness.cp.watchdog.tick();
+    expect(tick.stalls.filter((stall) => stall.kind === "outbox").map((stall) => stall.id))
+      .toEqual(expect.arrayContaining([dispatch.value.messageId, peer.value.messageId]));
+    waits.routeWatchdogStalls(tick.stalls);
+    expect(ceoNotices()).toEqual([expect.objectContaining({ resource: dispatch.value.messageId })]);
+    expect(ceoNotices()[0]!.recoveryAction).toContain("retry_outbox");
   });
 });

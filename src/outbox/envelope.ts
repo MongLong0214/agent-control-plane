@@ -1,4 +1,6 @@
 import { digestOf } from "../core/digest.ts";
+import type { OutboxStatus } from "../domain/lifecycles.ts";
+import type { FailureClass } from "../domain/types.ts";
 
 /** PRD §15.7 — every message envelope carries these fields, without exception. */
 export interface FencedEnvelope {
@@ -106,3 +108,18 @@ export const IDENTITY_BOUND_KINDS: ReadonlySet<MessageKind> = new Set<MessageKin
 ]);
 
 export const payloadDigestOf = (payload: unknown): string => digestOf(payload);
+
+/** A readback, never a new durable state. unknown_observed suppresses automatic resend;
+ * it proves neither delivery nor completion. Only an authenticated ACK confirms completion.
+ * delivered=false alone also covers queued/refused rows; OUTCOME_UNKNOWN and automaticResendHeld
+ * distinguish uncertainty. None of those unknown-state fields proves that nothing was posted. */
+export const outboxDeliveryReadback = (message: { status: OutboxStatus; failureClass: FailureClass | null }) => {
+  const held = (message.status === "SENT" || message.status === "PENDING") && message.failureClass === "unknown_observed";
+  return {
+    status: held ? "OUTCOME_UNKNOWN" as const : message.status,
+    delivery: held ? "outcome unknown / delivery unconfirmed / automatic resend held" : message.status,
+    automaticResendHeld: held,
+    delivered: !held && (message.status === "SENT" || message.status === "ACKED"),
+    completed: message.status === "ACKED",
+  };
+};

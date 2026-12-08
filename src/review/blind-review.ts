@@ -4293,4 +4293,3 @@ const splitOversizedSection = (
   }));
 };
 
-export const __testing = { splitDiffs, parseVerdict, worseVerdict, validateChunkCoverage, VERDICT_SCHEMA, LOCKFILE_CHUNK_THRESHOLD_CHARS };

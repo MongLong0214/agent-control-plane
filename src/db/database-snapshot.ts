@@ -1,6 +1,5 @@
 import Database from "better-sqlite3";
 import { chmodSync, copyFileSync, existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
-import { chmod, copyFile, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -94,63 +93,6 @@ export const withDatabaseSnapshot = <T>(databasePath: string, read: (copy: Datab
       copy.close();
     } finally {
       removeSnapshotDirectory(directory);
-    }
-  }
-};
-
-/**
- * `withDatabaseSnapshot` for a caller whose process has to stay answerable while the copy is made.
- *
- * The copy of a large database is the longest thing the start does before it opens anything, and made with
- * synchronous calls it holds the event loop for all of it: a SIGTERM that lands in that stretch is not
- * dispatched until the copy, the gate and everything after it have run, by which time the live database is
- * open. Here the copy is made on the thread pool, so the loop turns and a signal handler runs while it goes.
- * A process that leaves in the middle leaves no copy behind: the directory is removed on `exit` as well.
- */
-export const withDatabaseSnapshotAsync = async <T>(
-  databasePath: string,
-  read: (copy: Database.Database) => T | Promise<T>,
-): Promise<T> => {
-  let directory: string | null = null;
-  let copy: Database.Database | null = null;
-  const removeOnExit = (): void => {
-    if (directory !== null) removeSnapshotDirectory(directory);
-  };
-  process.once("exit", removeOnExit);
-  const finish = (): void => {
-    process.off("exit", removeOnExit);
-    removeOnExit();
-  };
-  try {
-    directory = mkdtempSync(join(tmpdir(), "acp-db-snapshot-"));
-    await chmod(directory, 0o700);
-    const target = join(directory, "snapshot.sqlite");
-    await copyFile(databasePath, target);
-    await chmod(target, 0o600);
-    for (const suffix of ["-wal", "-journal"]) {
-      const sidecar = `${databasePath}${suffix}`;
-      if (existsSync(sidecar) && (await stat(sidecar)).size > 0) {
-        await copyFile(sidecar, `${target}${suffix}`);
-        await chmod(`${target}${suffix}`, 0o600);
-      }
-    }
-    copy = openRecoveredCopy(target);
-  } catch (error) {
-    try {
-      copy?.close();
-    } catch {
-      /* closing a copy that never opened */
-    }
-    finish();
-    throw new DatabaseSnapshotUnavailable(databasePath, error);
-  }
-  try {
-    return await read(copy);
-  } finally {
-    try {
-      copy.close();
-    } finally {
-      finish();
     }
   }
 };

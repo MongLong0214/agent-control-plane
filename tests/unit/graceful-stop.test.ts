@@ -16,15 +16,12 @@ afterAll(cleanupTempDirs);
 
 /**
  * The one stop after the database is open. A stop that arrives while `start()` is running, after it has
- * been promoted out of a park, after it has failed or after it has thrown must wait for what is still
+ * failed or after it has thrown must wait for what is still
  * writing, stop the daemon, close the database, and only then let go of the lock.
  */
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
 const steps = (events: string[], options: { complete?: boolean } = {}): GracefulStopSteps => ({
-  begin: () => {
-    events.push("begin");
-  },
   closeListeners: async () => {
     events.push("closeListeners");
   },
@@ -51,71 +48,7 @@ describe("a stop waits for the start that is writing, and closes before it lets 
 
     await gracefulStop(tracker, steps(events));
 
-    expect(events).toEqual(["begin", "DAEMON_STARTED", "closeListeners", "DAEMON_STOPPED", "closeDatabase", "releaseLock"]);
-  });
-
-  it("a park that was promoted is not a latch: the resumed start is waited for, however long it takes after the promotion", async () => {
-    const events: string[] = [];
-    const tracker = new StartTracker();
-    // Parked, then promoted (the door closes), then the rest of startup runs for a while and records the start.
-    tracker.track(
-      (async () => {
-        tracker.park();
-        await sleep(30);
-        tracker.resume();
-        await sleep(700);
-        events.push("DAEMON_STARTED");
-      })(),
-    );
-    // Parked first, which a latch would remember forever.
-    await sleep(10);
-    expect(tracker.parked).toBe(true);
-    // The stop arrives after the promotion, while the resumed start is still writing.
-    await sleep(60);
-    expect(tracker.parked).toBe(false);
-    expect(tracker.settled).toBe(false);
-
-    await gracefulStop(tracker, steps(events));
-
-    expect(events).toEqual(["begin", "DAEMON_STARTED", "closeListeners", "DAEMON_STOPPED", "closeDatabase", "releaseLock"]);
-  });
-
-  it("a start that is parked now is stopped without waiting: the stop is what wakes it", async () => {
-    const events: string[] = [];
-    const tracker = new StartTracker();
-    let wake: () => void = () => undefined;
-    tracker.track(new Promise<void>((resolve) => (wake = resolve)));
-    tracker.park();
-    const stopped = gracefulStop(
-      tracker,
-      {
-        ...steps(events),
-        stopDaemon: async () => {
-          events.push("DAEMON_STOPPED");
-          // The daemon's stop abandons the park: the door closes and the start settles.
-          tracker.resume();
-          wake();
-          return { complete: true };
-        },
-      },
-      { settleBoundMs: 1_000 },
-    );
-
-    await stopped;
-
-    expect(events).toEqual(["begin", "closeListeners", "DAEMON_STOPPED", "closeDatabase", "releaseLock"]);
-  });
-
-  it("a start that never settles cannot hold the stop forever, and the database is still closed before the lock goes", async () => {
-    const events: string[] = [];
-    const tracker = new StartTracker();
-    tracker.track(new Promise<void>(() => undefined));
-    tracker.park();
-
-    await gracefulStop(tracker, steps(events), { settleBoundMs: 40 });
-
-    expect(events.indexOf("closeDatabase")).toBeGreaterThan(events.indexOf("DAEMON_STOPPED"));
-    expect(events.indexOf("releaseLock")).toBe(events.indexOf("closeDatabase") + 1);
+    expect(events).toEqual(["DAEMON_STARTED", "closeListeners", "DAEMON_STOPPED", "closeDatabase", "releaseLock"]);
   });
 
   it("a start that rejected is settled: the stop goes ahead, and tracking does not swallow the rejection", async () => {
@@ -127,8 +60,7 @@ describe("a stop waits for the start that is writing, and closes before it lets 
 
     await gracefulStop(tracker, steps(events));
 
-    expect(tracker.settled).toBe(true);
-    expect(events).toEqual(["begin", "closeListeners", "DAEMON_STOPPED", "closeDatabase", "releaseLock"]);
+    expect(events).toEqual(["closeListeners", "DAEMON_STOPPED", "closeDatabase", "releaseLock"]);
   });
 
   it("a stop that could not confirm its workers gone closes the database and keeps the lock", async () => {
@@ -139,19 +71,7 @@ describe("a stop waits for the start that is writing, and closes before it lets 
     const stopped = await gracefulStop(tracker, steps(events, { complete: false }));
 
     expect(stopped.complete).toBe(false);
-    expect(events).toEqual(["begin", "closeListeners", "DAEMON_STOPPED", "closeDatabase"]);
-  });
-
-  it("the decision to stop is taken before anything is awaited", async () => {
-    const events: string[] = [];
-    const tracker = new StartTracker();
-    tracker.track(new Promise<void>(() => undefined));
-    tracker.park();
-
-    const stopping = gracefulStop(tracker, steps(events), { settleBoundMs: 10 });
-    // Synchronously, before the first await in the stop has had a chance to yield.
-    expect(events).toEqual(["begin"]);
-    await stopping;
+    expect(events).toEqual(["closeListeners", "DAEMON_STOPPED", "closeDatabase"]);
   });
 
   it("a stop that fails with no verdict fails closed: the database is closed, a fence is written, and the lock stays", async () => {
@@ -169,7 +89,7 @@ describe("a stop waits for the start that is writing, and closes before it lets 
       }),
     ).rejects.toThrow("the drain threw");
 
-    expect(events).toEqual(["begin", "closeListeners", "stopDaemon failed", "closeDatabase", "fence"]);
+    expect(events).toEqual(["closeListeners", "stopDaemon failed", "closeDatabase", "fence"]);
   });
 
   it("a stop that failed only after it confirmed its workers gone (its audit write) closes the database and releases the lock", async () => {
@@ -187,7 +107,7 @@ describe("a stop waits for the start that is writing, and closes before it lets 
       }),
     ).rejects.toThrow("DAEMON_STOPPED could not be written");
 
-    expect(events).toEqual(["begin", "closeListeners", "stopDaemon failed", "closeDatabase", "releaseLock"]);
+    expect(events).toEqual(["closeListeners", "stopDaemon failed", "closeDatabase", "releaseLock"]);
   });
 
   it("a close that itself fails keeps the lock: nothing after it runs", async () => {
@@ -204,7 +124,7 @@ describe("a stop waits for the start that is writing, and closes before it lets 
       }),
     ).rejects.toThrow("close failed");
 
-    expect(events).toEqual(["begin", "closeListeners", "DAEMON_STOPPED", "fence"]);
+    expect(events).toEqual(["closeListeners", "DAEMON_STOPPED", "fence"]);
   });
 });
 
@@ -257,7 +177,6 @@ describe("the lock is let go only when it is safe to", () => {
 
     await expect(
       gracefulStop(tracker, {
-        begin: () => undefined,
         closeListeners: async () => undefined,
         stopDaemon: async () => ({ complete: true }),
         closeDatabase: () => handle.close(),
@@ -297,7 +216,6 @@ describe("the lock is let go only when it is safe to", () => {
         `const tracker = new StartTracker();`,
         `tracker.track(Promise.resolve());`,
         `await gracefulStop(tracker, {`,
-        `  begin: () => undefined,`,
         `  closeListeners: async () => undefined,`,
         // The drain confirmed its workers gone; only the stop's own row could not be written.
         `  stopDaemon: async () => { throw new StopFailure(new Error("the stop row is refused"), true); },`,
@@ -358,7 +276,6 @@ describe("the lock is let go only when it is safe to", () => {
 
     await expect(
       gracefulStop(tracker, {
-        begin: () => daemon.beginStop(),
         closeListeners: async () => undefined,
         stopDaemon: () => daemon.stop({ leaveLockHeld: true }),
         closeDatabase: () => {

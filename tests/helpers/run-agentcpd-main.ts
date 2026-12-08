@@ -6,7 +6,7 @@ import { Role, SessionLifecycle, roleKeyFor } from "../../src/domain/types.ts";
 import { ScriptedAdapter } from "./scripted-adapter.ts";
 import { HeadlessRuntimeDouble } from "./headless-runtime.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
-import { IngressGuard, ingressSignature } from "../../src/ingress/ingress-guard.ts";
+import { ingressSignature } from "../../src/ingress/ingress-guard.ts";
 import { buzzMessageSigningRequest } from "../../src/ingress/buzz-message.ts";
 import { generateKeyPairSync } from "node:crypto";
 import { spawnSync } from "node:child_process";
@@ -150,75 +150,6 @@ if (registerProjectIds.length > 0) {
       const registered = seed.projects.register({ name: `startup test ${projectId}`, projectId });
       if (!registered.allowed) throw new Error(`${registered.reasonCode}: ${registered.message}`);
     }
-  } finally {
-    seed.close();
-  }
-}
-
-if (process.env["ACP_STARTUP_TEST_PARK"] === "1") {
-  // A canonical turn two authorities disagree about: an integrity quarantine, still blocking, and
-  // still one `start()` parks for, because the parked door can adjudicate it. This used to be "no
-  // routable quota", but capacity is availability and no longer blocks startup, so a case that
-  // needs a park has to stand on a real blocker. CANONICAL_TURN_CONTRADICTED is the only blocking
-  // finding here, so `start()` parks instead of returning. The GitHub credential seed is
-  // load-bearing: without it TRUSTED_GATE_CREDENTIAL_MISSING is also blocking and the daemon
-  // takes the exit path. The rows are the ones `the-quarantine-has-an-operator-door.test.ts`
-  // builds, written through the same ledger calls.
-  const seed = new ControlPlane(config);
-  try {
-    const at = systemClock.nowIso();
-    seed.db.run(
-      `INSERT INTO sessions (session_id, incarnation, provider, model, lifecycle, created_at, updated_at)
-       VALUES ('runtime:park', 'inc', 'claude', 'opus', 'READY', ?, ?)`,
-      [at, at],
-    );
-    seed.db.run(
-      `INSERT INTO conversational_actors
-         (actor_id, kind, current_session_id, current_session_incarnation, created_at)
-       VALUES ('actor:park', 'CEO', 'runtime:park', 'inc', ?)`,
-      [at],
-    );
-    seed.db.run(
-      `INSERT INTO actor_target_bindings
-         (target_binding_id, target_actor_id, executor_kind, target_locator, target_locator_digest, bound_at)
-       VALUES ('bind:park', 'actor:park', 'hermes', 'locator:park', 'digest:park', ?)`,
-      [at],
-    );
-    seed.db.run(
-      `INSERT INTO assignments
-         (assignment_id, role_key, role, actor_id, session_id, session_incarnation,
-          binding_generation, mode, status, created_at)
-       VALUES ('asg:park', 'CEO:park', 'CEO', 'actor:park', 'runtime:park', 'inc', 1, 'PREFERRED', 'ACTIVE', ?)`,
-      [at],
-    );
-    seed.db.run(
-      `INSERT INTO actor_target_attestations
-         (target_attestation_id, target_binding_id, protocol_version, attestation_digest,
-          executor_session_id, executor_session_incarnation, binding_generation, assignment_id,
-          attested_at)
-       VALUES ('att:park', 'bind:park', 'v1', 'attd:park', 'runtime:park', 'inc', 1, 'asg:park', ?)`,
-      [at],
-    );
-    const admitted = new IngressGuard(seed.db, seed.clock, seed.audit, {
-      telegram: { allowedActors: ["owner"], allowedConversations: ["convo"] },
-    }).admit({ channel: "telegram", actor: "owner", conversation: "convo", nonce: "park-m1", payload: {} });
-    if (!admitted.allowed) throw new Error(`park fixture could not admit its source: ${admitted.reasonCode}`);
-    const claimed = seed.conversation.claim({
-      targetActorId: "actor:park",
-      prompt: "park-m1",
-      sources: [{ channel: "telegram", nonce: "park-m1", attempt: 1, payload: {} }],
-    });
-    if (!claimed.allowed) throw new Error(`park fixture claim refused: ${claimed.reasonCode}`);
-    seed.conversation.ports.target.completed(claimed.value, {
-      receiptId: "target:park-m1",
-      evidenceDigest: "sha256:receipt",
-      reasonCode: ReasonCode.OK,
-    });
-    seed.conversation.ports.preDispatch.neverAdmitted(claimed.value, {
-      receiptId: "pre:park-m1",
-      evidenceDigest: "sha256:pre",
-      reasonCode: ReasonCode.CEO_CONVERSATION_UNAVAILABLE,
-    });
   } finally {
     seed.close();
   }

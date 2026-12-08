@@ -762,10 +762,6 @@ export class BuzzMessageIngress {
     return this.guard.resolveTurn("buzz", nonce);
   }
 
-  /** Marks this message's handler as running until `end`. See `IngressGuard.beginTurnHandler`. */
-  beginTurnHandler(nonce: string): { end(): void } {
-    return this.guard.beginTurnHandler("buzz", nonce);
-  }
 }
 
 /**
@@ -862,24 +858,6 @@ export interface BuzzMessageTurnPort {
    * next, which is why no polling path is needed.
    */
   wakeRole(roleKey: string): Promise<Decision<void>>;
-  /**
-   * Records the claimed turn in `canonical_turns`, the ledger `IngressGuard` does not write.
-   *
-   * Optional, and its result is deliberately not branched on: a refusal here
-   * leaves exactly today's state — ingress claimed, canonical empty — so failing can only fail to
-   * improve, never make the turn worse. Turning it into an answer would tell the owner about a
-   * ledger they cannot act on.
-   *
-   * Buzz needed its own because the bridge is per-route, and #858's zero outlived the Telegram one:
-   * measured on the live database 2026-09-15, `telegram` had delivered nothing and `buzz` had
-   * delivered the only conversational message there was.
-   */
-  materializeTurn?(input: {
-    channel: string;
-    nonce: string;
-    prompt: string;
-    payload: Record<string, unknown>;
-  }): Decision<void>;
 }
 
 /** What the relay gets back when a message became a turn. */
@@ -1210,38 +1188,7 @@ export const deliverBuzzMessage = async (
 ): Promise<Decision<BuzzMessageAnswer>> => {
   const admission = admitBuzzMessage(ingress, port, input);
   if (!admission.allowed) return admission as Decision<BuzzMessageAnswer>;
-  // Returning here is also where the canonical bridge below stops. That is a decision, it was
-  // reviewed on #858 on 2026-09-16, and the reason it carried when it was first written was the
-  // weaker half of the real one -- so the real one is here, because the next person to read this
-  // will be someone deciding whether to bridge this route.
-  //
-  // The two branches differ in what they promise the sender, and their return values say it:
-  //
-  //     CEO    deliverToCeo, waits, the answer comes back down the same connection.
-  //            `ReasonCode.OK` on this surface means "the addressed peer answered".
-  //     ROLE   enqueueOwnerMessage -> wakeRole -> returns now, with
-  //            `UNTRUSTED_CONTENT_IS_DATA`, `answeredByCeo: false`, and "stored for the role".
-  //
-  // The role route's reply is discharged at enqueue. Nobody is waiting on it, and the holder's
-  // later work is not a reply to the sender. A canonical turn is a conversation the target is
-  // *running*: `prompt_digest` is frozen at claim so a receipt can be matched against the exact
-  // thing the target was asked, and `TurnPermit.issuance` signs over that. An outbox row has no
-  // such correspondence -- it is a work item, claimed and completed by whoever holds a role then.
-  //
-  // And the constraint would collide rather than constrain. `canonical_turns` carries
-  // `UNIQUE INDEX ... ON (target_actor_id) WHERE lifecycle_state = 'IN_DOUBT'`, and
-  // `canonicalTurnTarget` resolves one actor for the whole deployment, so bridging here would
-  // serialise **work items against conversation turns**: one queued CTO message would hold the
-  // conversation's only slot until an operator ran CONVERSATION_RESOLVE. Two unrelated lifecycles
-  // in one row, which this repository has paid for before.
-  //
-  // Ruled out on the way here, both worse: settling a completed hand-over through
-  // `resolveInDoubt`'s abort-shaped record (a ledger that files completions as aborts is worse
-  // than one with no row), and minting a new outcome kind for "handed over and completed" (honest,
-  // and a contract widened on the strength of one deployment's traffic shape).
-  //
-  // Whoever adds the next ingress route decides again rather than inheriting this. The question to
-  // ask is the one above: does the sender wait for what the target produces?
+  // A ROLE message is queued for the role's holder and answered now; only a CEO message waits for its answer.
   if (admission.value.kind === "ROLE") return queuedForRole(port, admission.value);
 
   const admitted = admission.value.admitted;
@@ -1253,39 +1200,11 @@ export const deliverBuzzMessage = async (
   const claimed = ingress.claimTurn(admitted.nonce, identity);
   if (!claimed.allowed) return claimed as Decision<BuzzMessageAnswer>;
 
-  // After the claim and before the delivery, matching the Telegram bridge: the claim runs inside
-  // `atomically`, and the coordinator opens its own transaction.
-  //
-  // `buzzMessagePayload(input)`, never a payload rebuilt here. `claim()` compares a source's
-  // digest against the one `INGRESS_ADMITTED` recorded, and admission digests exactly this value
-  // (`ingress.admit` -> `buzzMessagePayload(input)`), signature and `p` tag included. The Telegram
-  // bridge was refused with `CONVERSATION_TURN_SOURCE_PAYLOAD_MISMATCH` on every message in every
-  // deployment for passing the envelope instead of the admitted payload, and no test saw it
-  // because this call's refusal is invisible to the reply path by design. One spelling, read from
-  // the function admission itself calls.
-  port.materializeTurn?.({
-    channel: "buzz",
-    nonce: admitted.nonce,
-    prompt: admitted.text,
-    payload: buzzMessagePayload(input),
+  const delivered: CeoTurnDelivery = await port.deliverToCeo(admitted.text, {
+    eventId: admitted.eventId,
+    actor: admitted.actor,
+    conversation: admitted.conversation,
   });
-
-  // From here until the claim's outcome is recorded, this handler may still hand the CEO's answer
-  // to the relay, and nothing durable stands between that answer and the owner. A receipt that
-  // arrives meanwhile must not queue a second reply, so it waits for `end` -- which runs however
-  // this finishes, including by throwing (#1041 review, R1041-02 and R1041-04).
-  const handling = ingress.beginTurnHandler(admitted.nonce);
-  let delivered: CeoTurnDelivery;
-  try {
-    delivered = await port.deliverToCeo(admitted.text, {
-      eventId: admitted.eventId,
-      actor: admitted.actor,
-      conversation: admitted.conversation,
-    });
-  } catch (error) {
-    handling.end();
-    throw error;
-  }
 
   // Which outcomes close the claim, and which leave it outstanding.
   //
@@ -1302,7 +1221,6 @@ export const deliverBuzzMessage = async (
   const answered = delivered.reasonCode === ReasonCode.OK;
   const closes = delivered.reachedCeo ? answered : !answered;
   const resolution = closes ? ingress.resolveTurn(admitted.nonce) : null;
-  handling.end();
 
   return allow(
     delivered.reasonCode,

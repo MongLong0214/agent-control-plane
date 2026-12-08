@@ -103,8 +103,8 @@ What the Telegram lane left behind went next (#1551 S11): the Hermes Gateway rec
 only read a Telegram turn's receipt; the delivery evidence that recorded a Telegram reply as sent from
 that receipt; the `/acp` dispatch origin that let a CEO notice reply to the owner's Telegram message;
 and the daemon's `turn_reconcile` sweep. With no receipt port the sweep could settle nothing, and the
-live ledger has no turn in doubt. A turn left in doubt is settled through
-`agentctl conversation resolve`, as before.
+live ledger has no turn in doubt. #1551 S13 then removed the canonical turn coordinator, the owner-reply
+lane it fed and the `agentctl conversation` commands: no Buzz turn was ever written to that ledger.
 
 So the decision above now reads: the owner's one door into ACP is the Buzz room, and the CEO answers
 through one transport, the Hermes Gateway conversation. The MCP sampling hand-off this ADR chose is

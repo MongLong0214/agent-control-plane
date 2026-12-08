@@ -9,7 +9,7 @@ import { randomUUID } from "node:crypto";
 import { digestOf } from "../core/digest.ts";
 
 import { newMessageId } from "../core/ids.ts";
-import { ceoBuzzGrantSql, ceoNoticeBacklogSql } from "./ceo-notification-route.ts";
+import { ceoNoticeBacklogSql } from "./ceo-notification-route.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
 import type { AuditLog } from "../db/audit.ts";
 import type { Db } from "../db/database.ts";
@@ -31,8 +31,12 @@ import {
   IDENTITY_BOUND_KINDS,
   MessageKind,
   RETARGETABLE_KINDS,
+  outboxDeliveryReadback,
   payloadDigestOf,
 } from "./envelope.ts";
+
+/** The one delivery readback every reader uses; it lives in `envelope.ts` so the incident module can read it without importing this one. */
+export { outboxDeliveryReadback };
 
 export interface EnqueueInput {
   idempotencyKey: string;
@@ -61,21 +65,6 @@ export interface OutboxMessage extends FencedEnvelope {
   nextAttemptAt: string | null;
   createdAt: string;
 }
-
-/** A readback, never a new durable state. unknown_observed suppresses automatic resend;
- * it proves neither delivery nor completion. Only an authenticated ACK confirms completion.
- * delivered=false alone also covers queued/refused rows; OUTCOME_UNKNOWN and automaticResendHeld
- * distinguish uncertainty. None of those unknown-state fields proves that nothing was posted. */
-export const outboxDeliveryReadback = (message: Pick<OutboxMessage, "status" | "failureClass">) => {
-  const held = (message.status === "SENT" || message.status === "PENDING") && message.failureClass === "unknown_observed";
-  return {
-    status: held ? "OUTCOME_UNKNOWN" as const : message.status,
-    delivery: held ? "outcome unknown / delivery unconfirmed / automatic resend held" : message.status,
-    automaticResendHeld: held,
-    delivered: !held && (message.status === "SENT" || message.status === "ACKED"),
-    completed: message.status === "ACKED",
-  };
-};
 
 /**
  * Who is claiming — every field read from the authenticated connection, none from the row.
@@ -474,9 +463,8 @@ const provisionedRuntimeSql = (sessionExpr: string): string => `EXISTS (
 )`;
 
 /**
- * ACP-R1-03 — the session is the current runtime of an actor whose conversation target is a Hermes
- * one: an adopted Hermes CEO, whose notices without a Buzz route are withheld as backlog. The executor kind
- * is a module constant, inlined for the reason `HOLDER_CLAIMED_KIND_SQL` gives.
+ * The session is the current runtime of an actor whose conversation target is a Hermes one (an adopted
+ * Hermes CEO). The executor kind is a module constant, inlined for the reason `HOLDER_CLAIMED_KIND_SQL` gives.
  */
 const HERMES_EXECUTOR_KIND = "hermes";
 export const hermesCanonicalRuntimeSql = (sessionExpr: string): string => `EXISTS (
@@ -495,17 +483,17 @@ const ceoBuzzSessionSql = (alias: "o" | "outbox", inheritedHolder: string | null
              AND COALESCE(ceo_s.buzz_address, '') <> '' AND COALESCE(ceo_s.buzz_actor_id, '') <> '')${
     inheritedHolder === null ? "" : ` OR ${alias}.target_session_id = '${inheritedHolder.replaceAll("'", "''")}'`})`;
 /**
- * The CEO's one route. A row the removed canonical notice route attempted, or held as a pre-journal row, goes only with
- * its per-row Buzz grant: no recorded unknown outcome is taken for proof that nothing was posted.
+ * The CEO's one route. A row the removed canonical notice route attempted, or held as a pre-journal row, is never
+ * handed to Buzz: no recorded unknown outcome is taken for proof that nothing was posted.
  */
 const ceoBuzzRouteSql = (alias: "o" | "outbox", inheritedHolder: string | null): string =>
   `(${ceoBuzzSessionSql(alias, inheritedHolder)}
     AND NOT ${ceoNoticeBacklogSql(alias)}
-    AND (${ceoBuzzGrantSql(alias)} OR NOT EXISTS (
+    AND NOT EXISTS (
       SELECT 1 FROM audit_events ceo_history
        WHERE ceo_history.kind IN ('CEO_NOTIFICATION_CANONICAL_ATTEMPT', 'CEO_NOTIFICATION_DELIVERY_FAILED',
                                   'CEO_NOTIFICATION_LEGACY_OUTCOME_UNKNOWN')
-         AND json_extract(ceo_history.evidence_json, '$.messageId') = ${alias}.message_id)))`;
+         AND json_extract(ceo_history.evidence_json, '$.messageId') = ${alias}.message_id))`;
 
 /** The TS callers evaluate the same row predicate as the sweep, read and ACK. */
 const deliveredInBand = (
@@ -1040,17 +1028,14 @@ export class Outbox {
   }
 
   /**
-   * ACP-R1-03 — a notification withheld because its live CEO has no route is never withheld
-   * silently: one `CEO_NOTIFICATION_ROUTE_UNAVAILABLE` record per message and target says so, and
-   * why — the CEO is an adopted Hermes runtime with no Buzz route (`CANONICAL_TRANSPORT_NOT_ATTACHED`,
-   * the name the removed canonical notice route left it), or another CEO with no Buzz room and channel
-   * identity. The row stays PENDING; a Buzz route delivers it once the CEO has one.
+   * ACP-R1-03 — a notification withheld because its live CEO has no Buzz route is never withheld
+   * silently: one `CEO_NOTIFICATION_ROUTE_UNAVAILABLE` record per message and target says so
+   * (`NO_BUZZ_ROUTE`). The row stays PENDING; the Buzz route delivers it once the CEO has one.
    */
   #recordUnroutableCeoNotifications(): void {
     const inherited = inheritedCeoBuzzHolder(this.db)?.sessionId ?? null;
-    const rows = this.db.all<{ message_id: string; target_session_id: string; role_key: string; run_id: string | null; hermes: number }>(
-      `SELECT o.message_id, o.target_session_id, o.role_key, o.run_id,
-              ${hermesCanonicalRuntimeSql("o.target_session_id")} AS hermes
+    const rows = this.db.all<{ message_id: string; target_session_id: string; role_key: string; run_id: string | null }>(
+      `SELECT o.message_id, o.target_session_id, o.role_key, o.run_id
          FROM outbox o
         WHERE o.kind = 'CEO_NOTIFICATION' AND o.status = 'PENDING' AND ${liveDeliveryTarget("o")}
           AND NOT ${ceoBuzzSessionSql("o", inherited)}
@@ -1062,31 +1047,15 @@ export class Outbox {
         ORDER BY o.created_at, o.rowid`,
     );
     for (const row of rows) {
-      this.#recordWithheldCeoNotification({
-        messageId: row.message_id, targetSessionId: row.target_session_id, roleKey: row.role_key, runId: row.run_id,
-      }, row.hermes === 1 ? "CANONICAL_TRANSPORT_NOT_ATTACHED" : "NO_BUZZ_ROUTE");
+      this.audit.record({
+        kind: "CEO_NOTIFICATION_ROUTE_UNAVAILABLE",
+        reasonCode: ReasonCode.CEO_CONVERSATION_UNAVAILABLE,
+        roleKey: row.role_key,
+        sessionId: row.target_session_id,
+        runId: row.run_id,
+        evidence: { messageId: row.message_id, targetSessionId: row.target_session_id, reason: "NO_BUZZ_ROUTE" },
+      });
     }
-  }
-
-  #recordWithheldCeoNotification(
-    message: Pick<OutboxMessage, "messageId" | "targetSessionId" | "roleKey" | "runId">,
-    reason: string,
-  ): void {
-    if (this.db.get(`SELECT 1 FROM audit_events WHERE kind = 'CEO_NOTIFICATION_ROUTE_UNAVAILABLE'
-      AND json_extract(evidence_json, '$.messageId') = ?
-      AND json_extract(evidence_json, '$.targetSessionId') = ?`, [message.messageId, message.targetSessionId])) return;
-    this.audit.record({
-      kind: "CEO_NOTIFICATION_ROUTE_UNAVAILABLE",
-      reasonCode: ReasonCode.CEO_CONVERSATION_UNAVAILABLE,
-      roleKey: message.roleKey,
-      sessionId: message.targetSessionId,
-      runId: message.runId,
-      evidence: {
-        messageId: message.messageId,
-        targetSessionId: message.targetSessionId,
-        reason,
-      },
-    });
   }
 
   /**
@@ -1218,9 +1187,8 @@ export class Outbox {
             -- appeared in this result would have its payload sent over a channel that never
             -- authenticated the holder. The holder's own Buzz channel delivers these instead.
             AND o.kind NOT IN (${HOLDER_CLAIMED_KIND_SQL})
-            -- A CEO notification is this sweep's only when its route is Buzz (ACP-R1-03): an
-            -- adopted Hermes CEO's goes through the canonical transport, and one with no route is
-            -- withheld PENDING rather than handed to a send that would reject it.
+            -- A CEO notification is this sweep's only when its CEO has a Buzz route (ACP-R1-03); one
+            -- with no route is withheld PENDING rather than handed to a send that would reject it.
             AND (o.kind <> 'CEO_NOTIFICATION' OR ${ceoBuzzRouteSql("o", inheritedCeo)})
             -- So is an in-band row: a role-level kind addressed to an adopted canonical CTO. A
             -- Buzz send to it would be signed with the daemon's key, which the room's sender

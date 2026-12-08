@@ -96,9 +96,7 @@ An operator observation is labelled `STALE` after the configured freshness inter
 stale-grace limit (fifteen minutes by default). It is never renewed by reading a file.
 
 While a current operator observation is the newest reading, allocation uses that durable
-reading rather than asking the provider again — once the daemon is dispatching. A
-parked daemon (below) allocates nothing, because it has not started its timers and its
-continuity coordinator is deliberately uninstalled.
+reading rather than asking the provider again — once the daemon is dispatching.
 
 A later collector refresh that **succeeds** is authoritative and replaces the observation,
 including when its quota is lower — a measurement beats a recollection. A collector
@@ -153,52 +151,7 @@ quota surface.
 
 ## When the daemon has not started yet
 
-The host this fallback exists for is usually the host where the daemon cannot start: with no
-routable reading, every required role is uncovered, the startup doctor blocks on
-`ROLE_COVERAGE_NO_VALID_COVERAGE`, and dispatch does not resume. `agentctl` reaches the
-daemon only over its operator socket, so the remedy has to be reachable before the daemon is
-fully up.
-
-It is. On that block the daemon **parks** rather than exiting: it keeps its single-instance
-lock, leaves its timers and continuity coordinator off, and serves a restricted socket:
-
-```text
-admitted while parked    capacity.observe   daemon.status
-refused while parked     every other daemon method, with reasonCode DAEMON_BOOTSTRAP_MODE
-never served here        bootstrap.hermes, refused by the socket before the daemon sees it
-```
-
-Each observation that lands re-runs the doctor. When it passes, the daemon promotes itself
-in place and opens its ordinary listeners — no restart, and no crash-loop increment for the
-capacity block itself.
-
-**A successful `capacity observe` is not evidence that dispatch resumed.** The daemon derives
-`runtimeHealth` from the adapter's liveness probe, so a reading can persist and still leave
-the role unroutable. Ask the daemon — which, like `capacity observe`, needs the operator token:
-
-```text
-export ACP_OPERATOR_TOKEN="<the daemon's operator credential>"
-agentctl daemon status
-```
-
-While parked that reports `mode: "BOOTSTRAP"`, the admitted method list, and the blocking
-findings that remain. When it reports `mode: "NORMAL"` the daemon is dispatching.
-
-Without the token the command still answers, but only from the local lock file, and it says
-why under `daemonStatus`. **That answer cannot tell you whether the daemon is parked**: a
-parked daemon holds its lock exactly like a running one, and the lock is read from a file
-whose pid is never checked, so it can also outlive the process it names. The same fallback
-appears for a wrong token — where the daemon did answer, with a refusal — and for a socket
-that genuinely cannot be reached. Read the `reasonCode` beside the lock rather than the lock.
-
-If you cannot get the token, `~/.agent-control-plane/health.json` carries the same `mode` and
-`blockingFindings` the socket reports, and the daemon rewrites it on every parked re-check.
-
-Two limits worth knowing before relying on this:
-
-- **The park only opens for a block an observation could clear.** If any blocking finding is
-  something else — a missing GitHub App credential raises `TRUSTED_GATE_CREDENTIAL_MISSING`,
-  which is also blocking — the daemon takes the ordinary release-and-exit path instead. Fix
-  that finding first; the capacity door would not have helped.
-- **A parked daemon still re-reads its own sensors** on the capacity refresh interval, so a
-  collector that recovers on its own promotes the daemon without anyone running a command.
+Capacity does not block a start: an uncovered role is reported as a non-blocking finding, the daemon
+starts and opens its operator socket, and `agentctl capacity observe` is reachable as usual. A start
+whose startup doctor does block (for example `TRUSTED_GATE_CREDENTIAL_MISSING`) releases its lock and
+exits; there is no parked mode.

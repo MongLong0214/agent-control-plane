@@ -58,13 +58,6 @@ const USAGE = `agentctl — Agent Control Plane operator CLI
                                            one command per CTO lifecycle step, composed from the ones
                                            below; prints its plan and changes nothing without --apply
                                            (operator only). agentctl cto help for the arguments
-  agentctl conversation contradictions     turns whose records disagree, with the ids to cite
-  agentctl conversation adjudicate <actor> <turn> <reason-code> <evidence-digest> <id>...
-  agentctl conversation unresolved         turns waiting on a person, with what each already holds
-  agentctl conversation resolve <actor> <turn> <reason-code> <evidence-digest> [--fenced]
-                                           settle an unobserved turn ABORTED, which permits a retry.
-                                           --fenced only when its executor incarnation is still
-                                           current: you are stating the execution cannot still write
   agentctl adopt hermes                   ask the daemon to bind the live Hermes incumbent;
                                            binding alone does not mean the conversation is ready
   agentctl bootstrap hermes --target-bind-executable <path> --hermes-profile <profile> --hermes-home <path> --requested-session-id <id> --expected-lineage-root-digest <sha256> --executor-runtime-identity <identity> -- <command>
@@ -120,8 +113,6 @@ const OPERATOR_MUTATION_METHOD_NAMES = new Set([
   "project.register",
   "project.bindRepository",
   "project.retire",
-  "conversation.adjudicate",
-  "conversation.resolve",
 ]);
 
 /** Creates a daemon-only operator client. It never opens SQLite or constructs a service. */
@@ -565,42 +556,6 @@ export const dispatch = async (
     return fail(`unknown project subcommand: ${args[0] ?? ""}`);
   }
 
-  if (command === "conversation") {
-    const [sub, targetActorId, turnRequestId, reasonCode, evidenceDigest, ...observationIds] = args;
-    if (sub === "contradictions") return call("conversation.contradictions");
-    if (sub === "unresolved") return call("conversation.unresolved");
-    if (sub === "resolve") {
-      // No observation ids: an unresolved turn has nothing to cite, which is exactly why
-      // `adjudicate` cannot take it. What the operator supplies instead is what they looked at.
-      return call("conversation.resolve", {
-        targetActorId: required(targetActorId, "targetActorId"),
-        turnRequestId: required(turnRequestId, "turnRequestId"),
-        reasonCode: required(reasonCode, "reasonCode"),
-        evidenceDigest: required(evidenceDigest, "evidenceDigest"),
-        // Needed only when ACP cannot see the fence for itself. If the turn's executor incarnation
-        // is still the current one, the execution may still be running, and settling ABORTED
-        // without this flag would admit a retry while the first attempt is in flight.
-        fenceAsserted: observationIds.includes("--fenced"),
-      });
-    }
-    if (sub === "adjudicate") {
-      // The ids come from `conversation contradictions`, which is why they are positional rather
-      // than a flag: an adjudication cites the set that turn actually holds, and retyping a
-      // summary is how a partial citation gets made.
-      const cited = observationIds.map((raw) => Number(raw));
-      if (cited.length === 0 || cited.some((id) => !Number.isSafeInteger(id) || id < 1)) {
-        return fail("adjudicate needs at least one observation id, and each must be a positive integer");
-      }
-      return call("conversation.adjudicate", {
-        targetActorId: required(targetActorId, "targetActorId"),
-        turnRequestId: required(turnRequestId, "turnRequestId"),
-        reasonCode: required(reasonCode, "reasonCode"),
-        evidenceDigest: required(evidenceDigest, "evidenceDigest"),
-        citedObservationIds: cited,
-      });
-    }
-    return fail(`unknown conversation subcommand: ${sub ?? ""}`);
-  }
   if (command === "canonical-cto") {
     if (args[0] === "status") {
       if (args.length !== 3 || args[1] !== "--project") return fail("usage: agentctl canonical-cto status --project <id>");

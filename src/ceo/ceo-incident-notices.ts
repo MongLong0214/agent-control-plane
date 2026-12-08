@@ -9,8 +9,8 @@ import { OUTBOX_LIFECYCLE, type OutboxStatus, transition } from "../domain/lifec
 import { isTerminal } from "../domain/run-state.ts";
 import { Role, type RoleBinding, RunState, roleKeyFor } from "../domain/types.ts";
 import { ceoNoticeBacklogSql } from "../outbox/ceo-notification-route.ts";
-import { MessageKind } from "../outbox/envelope.ts";
-import { type Outbox, type OutboxMessage, outboxDeliveryReadback } from "../outbox/outbox.ts";
+import { MessageKind, outboxDeliveryReadback } from "../outbox/envelope.ts";
+import type { Outbox, OutboxMessage } from "../outbox/outbox.ts";
 import type { BindingRegistry } from "../session/binding-registry.ts";
 
 /**
