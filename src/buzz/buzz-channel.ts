@@ -1,4 +1,4 @@
-import { finalizeEvent, getPublicKey, validateEvent, verifyEvent } from "nostr-tools/pure";
+import { finalizeEvent, getEventHash, getPublicKey, validateEvent, verifyEvent } from "nostr-tools/pure";
 import { makeAuthEvent } from "nostr-tools/nip42";
 
 import { ReasonCode } from "../core/reason-codes.ts";
@@ -494,8 +494,11 @@ export class BuzzChannelRelay {
   #inBandPoll: unknown = null;
   /** The in-band notices' own order: they wait on the queue and the session, never on the relay's frames. */
   #inBandChain: Promise<void> = Promise.resolve();
-  /** Publishes waiting for the relay's verdict, with the thread each is a reply in (`null` for a new thread). */
-  readonly #pending = new Map<string, { generation: number; settle: (ack: ReplyAckResult) => void; timer: unknown; thread: ThreadKey | null }>();
+  /** Publishes waiting for the relay's verdict, with the thread each is a reply in (`null` for a new thread) and the verdict every caller of it awaits. */
+  readonly #pending = new Map<
+    string,
+    { generation: number; settle: (ack: ReplyAckResult) => void; timer: unknown; thread: ThreadKey | null; ack: Promise<ReplyAckResult> }
+  >();
   /** One-shot questions to the relay a reply waits on (its parent, its thread): subscription id -> what is asked and heard so far. */
   readonly #lookups = new Map<string, RelayLookup>();
   #lookupSeq = 0;
@@ -674,12 +677,34 @@ export class BuzzChannelRelay {
       }
     }
     const newThread = input.newThread === true;
+    // NIP-10: a direct answer to the thread's root names it once, as the reply; anything deeper names the root and the parent.
+    // A new thread carries no `e` tag, so the relay reads it as top-level; its own tag names the old thread and the message.
+    const thread = newThread
+      ? []
+      : root === input.eventId ? [["e", input.eventId, "", "reply"]] : [["e", root, "", "root"], ["e", input.eventId, "", "reply"]];
+    /** The reply as it would be signed now: the same reply in the same second is the same event, by the same id. */
+    const draft = () => ({
+      kind: BUZZ_MENTION_KIND,
+      created_at: this.#sched.nowSeconds(),
+      tags: [
+        ["h", input.room],
+        ...thread,
+        ["p", recipient],
+        [REPLY_KIND_TAG, input.kind],
+        ...(newThread ? [[THREAD_CONTINUES_TAG, root, input.eventId]] : []),
+      ],
+      content: input.text,
+    });
+    let template = draft();
     if (!newThread) {
       // This channel remembers only what it heard of the thread; the relay holds all of it. So unless what is remembered
       // already fills the thread, the relay is asked, once, and the two are counted together by event id. It is asked even
       // when the thread's root was shown here, rather than trusting that the rest was heard too: a replay of stored events
       // may come newest first, and a reply that arrives before the event it answers is not taken as part of this thread.
+      // The reply's own event is left out: sent again in the same second it is a reply already counted, never a second one.
+      const own = (): string => getEventHash({ ...template, pubkey: this.pubkey });
       let replies = this.#repliesIn(root, input.room);
+      replies.delete(own());
       if (replies.size < MAX_THREAD_REPLIES) {
         const shown = await this.#askRelayForThread(root, input.room);
         if (shown === null) {
@@ -691,9 +716,12 @@ export class BuzzChannelRelay {
               "try again, or post a new top-level message (reply with new_thread set to true)",
           };
         }
-        // Counted again after the wait: a reply of this channel's own may have been sent or remembered meanwhile.
+        // Counted again after the wait, for the reply as it is signed now: a reply of this channel's own may have been sent
+        // or remembered meanwhile.
+        template = draft();
         replies = this.#repliesIn(root, input.room);
         for (const id of shown) replies.add(id);
+        replies.delete(own());
       }
       if (replies.size >= MAX_THREAD_REPLIES) {
         return {
@@ -708,36 +736,12 @@ export class BuzzChannelRelay {
     // Nothing waits between here and the publish being recorded as pending, so no other reply can be counted in between.
     const socket = this.#socket;
     if (socket === null || !this.#subscribed) return { ok: false, reason: "the relay connection is not up" };
-    // NIP-10: a direct answer to the thread's root names it once, as the reply; anything deeper names the root and the parent.
-    // A new thread carries no `e` tag, so the relay reads it as top-level; its own tag names the old thread and the message.
-    const thread = newThread
-      ? []
-      : root === input.eventId ? [["e", input.eventId, "", "reply"]] : [["e", root, "", "root"], ["e", input.eventId, "", "reply"]];
-    const event = finalizeEvent(
-      {
-        kind: BUZZ_MENTION_KIND,
-        created_at: this.#sched.nowSeconds(),
-        tags: [
-          ["h", input.room],
-          ...thread,
-          ["p", recipient],
-          [REPLY_KIND_TAG, input.kind],
-          ...(newThread ? [[THREAD_CONTINUES_TAG, root, input.eventId]] : []),
-        ],
-        content: input.text,
-      },
-      this.#o.secretKey,
-    );
+    const event = finalizeEvent(template, this.#o.secretKey);
     if (event.pubkey !== this.pubkey) return { ok: false, reason: "the signature is not this CTO's" };
-    const generation = this.#generation;
-    const ack = await new Promise<ReplyAckResult>((settle) => {
-      const timer = this.#sched.setTimeout(() => {
-        this.#pending.delete(event.id);
-        settle({ status: "TIMEOUT" });
-      }, PUBLISH_TIMEOUT_MS);
-      this.#pending.set(event.id, { generation, settle, timer, thread: newThread ? null : { root, room: input.room } });
-      socket.send(JSON.stringify(["EVENT", event]));
-    });
+    // The same reply sent twice in the same second is one event, published once: the second call waits on the publish already
+    // pending for it and gets its verdict. Taking that pending publish over left the first call to time out on a posted event.
+    const ack = await (this.#pending.get(event.id)?.ack ??
+      this.#publish(socket, event, newThread ? null : { root, room: input.room }));
     if (ack.status !== "ACCEPTED" && ack.status !== "DUPLICATE") {
       // Its own words, so a refusal can be told from a timeout and acted on, not guessed at.
       const said = ack.status === "REFUSED" ? relayReason(ack.message) : "";
@@ -758,6 +762,21 @@ export class BuzzChannelRelay {
       repliedAt: this.#sched.nowSeconds(),
     });
     return { ok: true, eventId: event.id, ack: ack.status };
+  }
+
+  /** Sends `event` and records it as pending until the relay's verdict on it, or `PUBLISH_TIMEOUT_MS` without one. */
+  #publish(socket: BuzzRelaySocket, event: RelayEvent, thread: ThreadKey | null): Promise<ReplyAckResult> {
+    let settle: (ack: ReplyAckResult) => void = () => undefined;
+    const ack = new Promise<ReplyAckResult>((resolve) => {
+      settle = resolve;
+    });
+    const timer = this.#sched.setTimeout(() => {
+      this.#pending.delete(event.id);
+      settle({ status: "TIMEOUT" });
+    }, PUBLISH_TIMEOUT_MS);
+    this.#pending.set(event.id, { generation: this.#generation, settle, timer, thread, ack });
+    socket.send(JSON.stringify(["EVENT", event]));
+    return ack;
   }
 
   // ---- connection ---------------------------------------------------------------------------
