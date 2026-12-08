@@ -2714,8 +2714,8 @@ export class Outbox {
    * The rows are marked woken before the wake is sent, so a tick that runs while a wake is still in
    * flight does not send a second. Nothing is marked while no port is attached: no wake was tried.
    * The returned promise never rejects — a refused or thrown wake becomes one
-   * `OUTBOX_IN_BAND_WAKE_FAILED` audit row carrying the decision's reason code and never the
-   * thrown error's text, which for a socket error names the endpoint's private path.
+   * `OUTBOX_IN_BAND_WAKE_FAILED` audit row carrying the decision's reason code and, for a throw,
+   * the error's name and message (#1427).
    */
   #wakeInBand(
     rows: ReadonlyArray<{ messageId: string; roleKey: string }>,
@@ -2733,11 +2733,19 @@ export class Outbox {
       [...byRole].map(async ([roleKey, messageIds]) => {
         let refused: ReasonCode | null = null;
         let threw = false;
+        let error: { name: string; message: string } | undefined;
         try {
           const woke = await wake(roleKey, messageIds);
           if (!woke.allowed) refused = woke.reasonCode;
-        } catch {
+        } catch (err) {
           threw = true;
+          try {
+            error = err instanceof Error
+              ? { name: err.name, message: err.message }
+              : { name: typeof err, message: String(err) };
+          } catch {
+            error = { name: typeof err, message: "Unprintable thrown value" };
+          }
         }
         if (refused === null && !threw) return;
         try {
@@ -2746,7 +2754,7 @@ export class Outbox {
             // A wake that threw is recorded as ROLE_PEER_FAILED, spelled here at the sink.
             reasonCode: threw ? ReasonCode.ROLE_PEER_FAILED : refused,
             roleKey,
-            evidence: { trigger, messageIds, threw },
+            evidence: { trigger, messageIds, threw, ...(error === undefined ? {} : { error }) },
           });
         } catch {
           // A closed database cannot take the row; the wake is retried after the window anyway.

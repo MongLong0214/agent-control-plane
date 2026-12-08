@@ -649,6 +649,13 @@ const argvBeforeOptionsBoundary = (argv: readonly string[]): readonly string[] =
 };
 
 /**
+ * Whether a claude's argv loads its Buzz channel, read before the `--` boundary. The claim and the reattach
+ * (`canonical-cto-reattach.ts`) both ask this, so a session either refuses at both doors or at neither (#1427).
+ */
+export const launchedWithBuzzChannel = (argv: readonly string[]): boolean =>
+  argvCarriesChannel(argvBeforeOptionsBoundary(argv));
+
+/**
  * The flag this codebase's own adapters already use to name an external Claude session
  * (`src/runtime/cli-adapters.ts` passes `--session-id <externalSessionId>`); `--resume` is
  * accepted too since interactive resumption commonly spells it that way.
@@ -2170,8 +2177,8 @@ export class CanonicalSelfClaim {
     // ACP can do to a running session adds the channel, so this is refused rather than repaired. Read before the `--`
     // boundary, where an element is a positional and not a flag. The launch flag is read rather than a running channel
     // server: Claude Code starts its MCP servers together, so the channel's may not be up yet when this claim arrives.
-    // A reattach (`canonical-cto-reattach.ts`) is not checked: refusing there would end a live CTO's relay on a restart.
-    if (this.#requireBuzzChannel && !argvCarriesChannel(argvBeforeOptionsBoundary(identity.argv))) {
+    // Reattach applies the same launch flag check.
+    if (this.#requireBuzzChannel && !launchedWithBuzzChannel(identity.argv)) {
       return refuse(SelfClaimRefusal.BUZZ_CHANNEL_NOT_LOADED,
         ReasonCode.CONFLICT,
         `the claude ancestor was launched without its Buzz channel, so it would never hear a message; relaunch it with ${CHANNEL_DEV_FLAG} server:${BUZZ_CHANNEL_SERVER} (agentctl cto relaunch <project> --apply)`,

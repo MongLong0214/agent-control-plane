@@ -226,6 +226,8 @@ const isAllowlistedAuditEvidence = (value: unknown, depth = 0, path: readonly st
     // serialization. They stay outside the general allowlist on purpose.
     if (isSecretKey(key) || isSecretCollectionKey(key) || isBulkContentKey(key)) return true;
     if (AUDIT_EVIDENCE_KEYS.has(key)) return isAllowlistedAuditEvidence(nested, depth + 1, [...path, key], site);
+    if (site?.writer === "OUTBOX_IN_BAND_WAKE_FAILED" && path.length === 1 && path[0] === "error" &&
+        key === "message" && typeof nested === "string") return true;
     // A name-only allowlist made every new audit field a refusal — it rejected the real
     // CANDIDATE_FROZEN record and stopped a run from ever reaching review. What §31.5 is
     // actually protecting against is a *payload*: a prompt, a transcript, a credential. So an

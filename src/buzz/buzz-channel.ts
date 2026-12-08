@@ -1,6 +1,7 @@
 import { finalizeEvent, getPublicKey, validateEvent, verifyEvent } from "nostr-tools/pure";
 import { makeAuthEvent } from "nostr-tools/nip42";
 
+import { ReasonCode } from "../core/reason-codes.ts";
 import {
   BUZZ_MENTION_KIND,
   MAX_RELAY_FRAME_BYTES,
@@ -32,6 +33,9 @@ export const BUZZ_CHANNEL_SERVER_NAME = "acp-buzz-channel";
 
 /** The relay's cap on a body this module will sign. */
 export const MAX_REPLY_CHARACTERS = 16_000;
+
+/** The owner's rule: one Buzz thread holds at most this many replies. Past it, the poster summarizes the thread in a new top-level message. */
+export const MAX_THREAD_REPLIES = 6;
 
 /** How long a published reply waits for the relay's verdict. */
 export const PUBLISH_TIMEOUT_MS = 10_000;
@@ -314,16 +318,24 @@ export const REPLY_KINDS = ["question", "ruling_request", "report"] as const;
 export type ReplyKind = (typeof REPLY_KINDS)[number];
 export const REPLY_KIND_TAG = "acp-kind";
 
+/**
+ * On a top-level post that continues a full thread: `["acp-continues", <old thread's root>, <the message it answers>]`.
+ * The post still answers that message, so the daemon completes it as it would for a threaded reply.
+ */
+export const THREAD_CONTINUES_TAG = "acp-continues";
+
 export interface ReplyInput {
   readonly room: string;
   readonly eventId: string;
   readonly kind: ReplyKind;
   readonly text: string;
+  /** Post a new top-level message in the room instead of a threaded reply, still answering `eventId`. */
+  readonly newThread?: boolean;
 }
 
 export type ReplyOutcome =
   | { readonly ok: true; readonly eventId: string; readonly ack: "ACCEPTED" | "DUPLICATE" }
-  | { readonly ok: false; readonly reason: string };
+  | { readonly ok: false; readonly reason: string; readonly reasonCode?: ReasonCode };
 
 export interface BuzzChannelStatus {
   readonly connected: boolean;
@@ -411,6 +423,13 @@ const threadRootOf = (event: { readonly id: string; readonly tags: readonly (rea
 export const replyParentOf = (event: { readonly tags: readonly (readonly string[])[] }): string | null => threadMarkers(event.tags).reply;
 
 /**
+ * The message a CTO's post answers: its `reply` marker, or, on a top-level post that continues a full thread, the message
+ * its `acp-continues` tag names. `null` for any other top-level post.
+ */
+export const answeredEventOf = (event: { readonly tags: readonly (readonly string[])[] }): string | null =>
+  replyParentOf(event) ?? event.tags.find((tag) => tag[0] === THREAD_CONTINUES_TAG && EVENT_ID_SHAPE.test(tag[2] ?? ""))?.[2] ?? null;
+
+/**
  * What the relay says refused a publish, as one short line: its own text, control characters made spaces, cut at a bound.
  * The text is the relay's and is shown as data, never as an instruction.
  */
@@ -475,9 +494,10 @@ export class BuzzChannelRelay {
   #inBandPoll: unknown = null;
   /** The in-band notices' own order: they wait on the queue and the session, never on the relay's frames. */
   #inBandChain: Promise<void> = Promise.resolve();
-  readonly #pending = new Map<string, { generation: number; settle: (ack: ReplyAckResult) => void; timer: unknown }>();
-  /** One-shot questions to the relay about an event a reply is built on: subscription id -> what is asked and heard so far. */
-  readonly #lookups = new Map<string, ParentLookup>();
+  /** Publishes waiting for the relay's verdict, with the thread each is a reply in (`null` for a new thread). */
+  readonly #pending = new Map<string, { generation: number; settle: (ack: ReplyAckResult) => void; timer: unknown; thread: ThreadKey | null }>();
+  /** One-shot questions to the relay a reply waits on (its parent, its thread): subscription id -> what is asked and heard so far. */
+  readonly #lookups = new Map<string, RelayLookup>();
   #lookupSeq = 0;
 
   constructor(options: BuzzChannelOptions) {
@@ -617,7 +637,11 @@ export class BuzzChannelRelay {
     return this.#o.ownerPubkeys.includes(pubkey) ? "owner" : ceoKeys.includes(pubkey) ? "ceo" : null;
   }
 
-  /** Signs with this CTO's key, threads under `eventId` in `room`, and waits for the relay's verdict. */
+  /**
+   * Signs with this CTO's key, threads under `eventId` in `room`, and waits for the relay's verdict. A thread already holding
+   * `MAX_THREAD_REPLIES` replies is refused before anything is signed; `newThread` posts a top-level message in the room
+   * instead, answering `eventId` and naming its thread.
+   */
   async reply(input: ReplyInput): Promise<ReplyOutcome> {
     // Nothing is signed for a reply that does not say what it is: no kind, or one of any other spelling.
     if (typeof input.kind !== "string" || !(REPLY_KINDS as readonly string[]).includes(input.kind)) {
@@ -649,15 +673,57 @@ export class BuzzChannelRelay {
         this.#events.set(input.eventId, { ...parent, root, exactRoot: true });
       }
     }
+    const newThread = input.newThread === true;
+    if (!newThread) {
+      // This channel remembers only what it heard of the thread; the relay holds all of it. So unless what is remembered
+      // already fills the thread, the relay is asked, once, and the two are counted together by event id. It is asked even
+      // when the thread's root was shown here, rather than trusting that the rest was heard too: a replay of stored events
+      // may come newest first, and a reply that arrives before the event it answers is not taken as part of this thread.
+      let replies = this.#repliesIn(root, input.room);
+      if (replies.size < MAX_THREAD_REPLIES) {
+        const shown = await this.#askRelayForThread(root, input.room);
+        if (shown === null) {
+          return {
+            ok: false,
+            reasonCode: ReasonCode.BUZZ_THREAD_REPLY_COUNT_UNAVAILABLE,
+            reason:
+              "the relay did not say how many replies this thread holds, so nothing was posted rather than risk a seventh: " +
+              "try again, or post a new top-level message (reply with new_thread set to true)",
+          };
+        }
+        // Counted again after the wait: a reply of this channel's own may have been sent or remembered meanwhile.
+        replies = this.#repliesIn(root, input.room);
+        for (const id of shown) replies.add(id);
+      }
+      if (replies.size >= MAX_THREAD_REPLIES) {
+        return {
+          ok: false,
+          reasonCode: ReasonCode.BUZZ_THREAD_REPLY_CAP_REACHED,
+          reason:
+            `this thread already holds ${MAX_THREAD_REPLIES} replies, the most one thread may hold: ` +
+            "post a summary of it as a new top-level message (reply with new_thread set to true)",
+        };
+      }
+    }
+    // Nothing waits between here and the publish being recorded as pending, so no other reply can be counted in between.
     const socket = this.#socket;
     if (socket === null || !this.#subscribed) return { ok: false, reason: "the relay connection is not up" };
     // NIP-10: a direct answer to the thread's root names it once, as the reply; anything deeper names the root and the parent.
-    const thread = root === input.eventId ? [["e", input.eventId, "", "reply"]] : [["e", root, "", "root"], ["e", input.eventId, "", "reply"]];
+    // A new thread carries no `e` tag, so the relay reads it as top-level; its own tag names the old thread and the message.
+    const thread = newThread
+      ? []
+      : root === input.eventId ? [["e", input.eventId, "", "reply"]] : [["e", root, "", "root"], ["e", input.eventId, "", "reply"]];
     const event = finalizeEvent(
       {
         kind: BUZZ_MENTION_KIND,
         created_at: this.#sched.nowSeconds(),
-        tags: [["h", input.room], ...thread, ["p", recipient], [REPLY_KIND_TAG, input.kind]],
+        tags: [
+          ["h", input.room],
+          ...thread,
+          ["p", recipient],
+          [REPLY_KIND_TAG, input.kind],
+          ...(newThread ? [[THREAD_CONTINUES_TAG, root, input.eventId]] : []),
+        ],
         content: input.text,
       },
       this.#o.secretKey,
@@ -669,7 +735,7 @@ export class BuzzChannelRelay {
         this.#pending.delete(event.id);
         settle({ status: "TIMEOUT" });
       }, PUBLISH_TIMEOUT_MS);
-      this.#pending.set(event.id, { generation, settle, timer });
+      this.#pending.set(event.id, { generation, settle, timer, thread: newThread ? null : { root, room: input.room } });
       socket.send(JSON.stringify(["EVENT", event]));
     });
     if (ack.status !== "ACCEPTED" && ack.status !== "DUPLICATE") {
@@ -678,8 +744,10 @@ export class BuzzChannelRelay {
       if (said !== "") this.#o.onDiagnostic?.(`the relay refused a reply: ${said}`);
       return { ok: false, reason: `the relay did not accept the reply (${ack.status})${said === "" ? "" : `: ${said}`}` };
     }
-    this.#events.set(event.id, { at: event.created_at, author: this.pubkey, room: input.room, root, exactRoot: true, delivered: false });
-    this.#touchThread(root, input.room, Math.min(event.created_at, this.#sched.nowSeconds()));
+    // A new thread's root is the post itself, so an answer to it is heard here.
+    const ownRoot = newThread ? event.id : root;
+    this.#events.set(event.id, { at: event.created_at, author: this.pubkey, room: input.room, root: ownRoot, exactRoot: true, delivered: false });
+    this.#touchThread(ownRoot, input.room, Math.min(event.created_at, this.#sched.nowSeconds()));
     this.#persist();
     this.#reportReply({
       type: "replied",
@@ -809,7 +877,7 @@ export class BuzzChannelRelay {
       case "EOSE":
         if (frame[1] === this.#subId) this.#attempt = 0;
         if (typeof frame[1] === "string" && frame[1] === this.#probeId) this.#probeAnswered();
-        if (typeof frame[1] === "string") this.#lookupDone(frame[1]);
+        if (typeof frame[1] === "string") this.#lookupDone(frame[1], true);
         return;
       case "CLOSED":
         if (frame[1] === this.#probeId) return this.#probeAnswered();
@@ -825,29 +893,59 @@ export class BuzzChannelRelay {
    * Asks the relay for one event by id, in its room, and answers with it, or `null` when the relay does not show it, shows
    * something else, or does not answer in time. Only the event asked for, whole and validly signed, is believed.
    */
-  #askRelayForParent(eventId: string, room: string): Promise<RelayEvent | null> {
+  async #askRelayForParent(eventId: string, room: string): Promise<RelayEvent | null> {
+    const answer = await this.#ask({ ids: [eventId], "#h": [room], limit: 1 }, room, (event) => event.id === eventId, 1);
+    return answer.heard[0] ?? null;
+  }
+
+  /**
+   * Asks the relay for the replies in the thread `root` in `room`: the events that name the root and that the relay's own marker
+   * rule puts in that thread. The ids of up to `MAX_THREAD_REPLIES` of them, or `null` when the relay did not finish answering
+   * (it closed the question, the wait ran out, or the connection went), since then what it showed may be short.
+   */
+  async #askRelayForThread(root: string, room: string): Promise<Set<string> | null> {
+    const answer = await this.#ask(
+      { kinds: [BUZZ_MENTION_KIND], "#e": [root], "#h": [room] },
+      room,
+      (event) => event.id !== root && threadRootOf(event) === root,
+      MAX_THREAD_REPLIES,
+    );
+    return answer.ended ? new Set(answer.heard.map((event) => event.id)) : null;
+  }
+
+  /**
+   * One question to the relay: what it shows that is in `room`, `wanted`, and validly signed, up to `enough` events, and whether
+   * it finished answering (EOSE). A refusal (CLOSED), the end of the wait, or a lost connection hands over what was heard, unfinished.
+   */
+  #ask(
+    filter: Record<string, unknown>,
+    room: string,
+    wanted: (event: RelayEvent) => boolean,
+    enough: number,
+  ): Promise<{ readonly heard: readonly RelayEvent[]; readonly ended: boolean }> {
     const socket = this.#socket;
-    if (socket === null) return Promise.resolve(null);
+    if (socket === null) return Promise.resolve({ heard: [], ended: false });
     const subId = `${this.#subId}-at-${++this.#lookupSeq}`;
-    return new Promise<RelayEvent | null>((settle) => {
-      const timer = this.#sched.setTimeout(() => this.#lookupDone(subId), PARENT_LOOKUP_TIMEOUT_MS);
-      this.#lookups.set(subId, { generation: this.#generation, eventId, room, heard: null, settle, timer });
-      socket.send(JSON.stringify(["REQ", subId, { ids: [eventId], "#h": [room], limit: 1 }]));
+    return new Promise((settle) => {
+      const timer = this.#sched.setTimeout(() => this.#lookupDone(subId, false), PARENT_LOOKUP_TIMEOUT_MS);
+      this.#lookups.set(subId, { generation: this.#generation, room, wanted, enough, heard: new Map(), settle, timer });
+      socket.send(JSON.stringify(["REQ", subId, filter]));
     });
   }
 
   #lookupHeard(subId: string, raw: unknown): void {
     const lookup = this.#lookups.get(subId);
-    if (lookup === undefined || lookup.generation !== this.#generation) return;
+    if (lookup === undefined || lookup.generation !== this.#generation || lookup.heard.size >= lookup.enough) return;
     const event = plainEventOf(raw);
-    if (event === null || event.id !== lookup.eventId || !validateEvent(event) || !verifyEvent(event)) return;
+    if (event === null || lookup.heard.has(event.id)) return;
     const rooms = tagValues(event, "h");
-    if (rooms.length !== 1 || rooms[0] !== lookup.room) return;
-    lookup.heard = event;
+    if (rooms.length !== 1 || rooms[0] !== lookup.room || !lookup.wanted(event)) return;
+    if (!validateEvent(event) || !verifyEvent(event)) return;
+    lookup.heard.set(event.id, event);
   }
 
-  /** The relay has said all it will (end of stored events, a refusal), or the wait is over: hand over what was heard. */
-  #lookupDone(subId: string): void {
+  /** The relay has said all it will (`ended`: end of stored events), refused, or the wait is over: hand over what was heard. */
+  #lookupDone(subId: string, ended = false): void {
     const lookup = this.#lookups.get(subId);
     if (lookup === undefined) return;
     this.#lookups.delete(subId);
@@ -859,7 +957,7 @@ export class BuzzChannelRelay {
         /* the connection is going away; the question went with it */
       }
     }
-    lookup.settle(lookup.heard);
+    lookup.settle({ heard: [...lookup.heard.values()], ended: ended && lookup.generation === this.#generation });
   }
 
   async #ok(frame: readonly unknown[], generation: number): Promise<void> {
@@ -1007,7 +1105,7 @@ export class BuzzChannelRelay {
     if (event.kind !== BUZZ_MENTION_KIND) return;
     const rooms = tagValues(event, "h");
     const room = rooms.length === 1 ? rooms[0]! : "";
-    const parentEventId = replyParentOf(event);
+    const parentEventId = answeredEventOf(event);
     if (room === "" || !this.#o.rooms.includes(room) || parentEventId === null) return;
     if (!this.#events.has(event.id)) {
       const root = threadRootOf(event);
@@ -1174,6 +1272,18 @@ export class BuzzChannelRelay {
   }
 
   /**
+   * The replies this channel knows in the thread `root` in `room`, by event id: every event it delivered or posted there but
+   * the root, and its own replies there still waiting for the relay's verdict, so two at once cannot both take the last place.
+   * By id, because the relay can show a reply back before it acknowledges it, and that reply is then both remembered and pending.
+   */
+  #repliesIn(root: string, room: string): Set<string> {
+    const ids = new Set<string>();
+    for (const [id, entry] of this.#events) if (id !== root && entry.root === root && entry.room === room) ids.add(id);
+    for (const [id, { thread }] of this.#pending) if (thread?.root === root && thread.room === room) ids.add(id);
+    return ids;
+  }
+
+  /**
    * Forgets what nothing can ask for and nothing needs, by time. An id is kept while the open subscription
    * can still return it (anything written at or after its `since`), while a resume could ask for it (from
    * the resume point, less the overlap), and while it is inside the retention a parent is answerable for.
@@ -1243,12 +1353,19 @@ export class BuzzChannelRelay {
   }
 }
 
-interface ParentLookup {
-  readonly generation: number;
-  readonly eventId: string;
+interface ThreadKey {
+  readonly root: string;
   readonly room: string;
-  heard: RelayEvent | null;
-  readonly settle: (event: RelayEvent | null) => void;
+}
+
+interface RelayLookup {
+  readonly generation: number;
+  readonly room: string;
+  readonly wanted: (event: RelayEvent) => boolean;
+  /** How many events answer the question: past this many, what the relay shows is not checked or kept. */
+  readonly enough: number;
+  readonly heard: Map<string, RelayEvent>;
+  readonly settle: (answer: { readonly heard: readonly RelayEvent[]; readonly ended: boolean }) => void;
   readonly timer: unknown;
 }
 

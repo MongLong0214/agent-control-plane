@@ -408,6 +408,17 @@ export const ReasonCode = {
    * repeating the same send cannot change that.
    */
   BUZZ_MENTION_NOT_RESOLVED: "BUZZ_MENTION_NOT_RESOLVED",
+  /**
+   * The thread already holds the most replies one thread may hold (the owner's rule: 6). Refused
+   * before anything is signed; the poster summarizes the thread as a new top-level message.
+   */
+  BUZZ_THREAD_REPLY_CAP_REACHED: "BUZZ_THREAD_REPLY_CAP_REACHED",
+  /**
+   * The relay did not finish saying how many replies the thread holds (it refused the question,
+   * did not answer in time, or the connection went), so the reply was refused before anything
+   * was signed rather than risk exceeding the cap.
+   */
+  BUZZ_THREAD_REPLY_COUNT_UNAVAILABLE: "BUZZ_THREAD_REPLY_COUNT_UNAVAILABLE",
 
   // --- registries ----------------------------------------------------------
   MANIFEST_ACTIVATION_GRANT_CONSUMED: "MANIFEST_ACTIVATION_GRANT_CONSUMED",

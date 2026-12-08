@@ -55,7 +55,15 @@ const wired = async () => {
     onNotification: (n) => emitChannelNotification(server, n),
     openSocket: (_url, h) => {
       handlers = h;
-      return { send: (f) => void sent.push(JSON.parse(f) as unknown[]), close: () => undefined };
+      return {
+        send: (f) => {
+          const frame = JSON.parse(f) as unknown[];
+          sent.push(frame);
+          // A reply counts its thread's replies before it is signed; this relay holds none beyond what the test delivers.
+          if (frame[0] === "REQ" && Array.isArray((frame[2] as { "#e"?: unknown })["#e"])) h.onFrame(JSON.stringify(["EOSE", frame[1]]));
+        },
+        close: () => undefined,
+      };
     },
   });
   const server = buildChannelMcpServer((input) => relay.reply(input));

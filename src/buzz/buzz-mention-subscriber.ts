@@ -2796,8 +2796,14 @@ const eventFrame = (event: BuzzSignedEvent): string => JSON.stringify(["EVENT", 
   sig: event.sig,
 }]);
 
-/** An owner reply's tags: the room, and the event it answers, in the shape the live relay writes. */
-const ownerReplyTags = (publication: OwnerReplyPublication): string[][] => [
+/**
+ * An owner reply's tags: the room, and the event it answers, in the shape the live relay writes.
+ *
+ * Not held to the thread reply cap the CTO channel's reply tool enforces (`MAX_THREAD_REPLIES`): this is the daemon's durable
+ * answer to the owner's own message, sent only as exactly this event (`#isOwnerReply`), and nobody is there to summarize it, so
+ * refusing it, or posting it top-level instead, would leave its outbox item PENDING for good.
+ */
+const ownerReplyTags =(publication: OwnerReplyPublication): string[][] => [
   ["h", publication.room],
   ["e", publication.replyToEventId, "", "reply"],
 ];

@@ -8,6 +8,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { finalizeEvent, generateSecretKey, getPublicKey } from "nostr-tools/pure";
 
+import { MAX_THREAD_REPLIES } from "../../src/buzz/buzz-channel.ts";
 import { ManualClock } from "../../src/core/clock.ts";
 import { AuditLog } from "../../src/db/audit.ts";
 import { Db } from "../../src/db/database.ts";
@@ -220,6 +221,11 @@ describe("a channel whose runtime's current link moves", () => {
     const before = w.say("before the deploy");
     await until("the mention sent before the deploy", () => w.timesShown(before) === 1);
     expect(await w.reply(before, "answered before the deploy")).toEqual({ isError: false, text: expect.stringMatching(/^posted [0-9a-f]{64}$/u) });
+    // A thread holds at most MAX_THREAD_REPLIES replies, so the answers around the deploy go round threads opened before it,
+    // and stop before any of them is full.
+    const threads = [before, ...Array.from({ length: 11 }, (_, i) => w.say(`a thread before the deploy ${i}`))];
+    await until("the threads opened before the deploy", () => threads.every((id) => w.timesShown(id) === 1));
+    const replyBudget = threads.length * (MAX_THREAD_REPLIES - 1);
 
     // The deploy. While the channel changes over, the CEO keeps writing and the CTO keeps answering, on a clock of their own,
     // so some of it lands while the front holds the session between the two workers.
@@ -229,7 +235,7 @@ describe("a channel whose runtime's current link moves", () => {
     const traffic = setInterval(() => {
       const i = around.length;
       around.push(w.say(`around the deploy ${i}`));
-      answers.push(w.reply(before, `answered around the deploy ${i}`));
+      if (i < replyBudget) answers.push(w.reply(threads[i % threads.length]!, `answered around the deploy ${i}`));
     }, 150);
     try {
       await until("the worker of generation B", async () => (await w.replyTool()).includes(MARK));
