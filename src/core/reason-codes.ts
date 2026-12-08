@@ -464,7 +464,6 @@ export const ReasonCode = {
   REPOSITORY_BINDING_CHANGE_REQUIRES_ACTIVATION:
     "REPOSITORY_BINDING_CHANGE_REQUIRES_ACTIVATION",
   TEMPORARY_REPOSITORY_SCOPE_VIOLATION: "TEMPORARY_REPOSITORY_SCOPE_VIOLATION",
-  REGISTERED_SET_GENERATION_MISMATCH: "REGISTERED_SET_GENERATION_MISMATCH",
 
   // --- resource claim ------------------------------------------------------
   CLAIM_WORKTREE_CONFLICT: "CLAIM_WORKTREE_CONFLICT",
@@ -491,9 +490,6 @@ export const ReasonCode = {
   VERIFICATION_CI_CHECK_PENDING: "VERIFICATION_CI_CHECK_PENDING",
   VERIFICATION_OUTPUT_TRUNCATED: "VERIFICATION_OUTPUT_TRUNCATED",
   SANDBOX_NETWORK_DENIED: "SANDBOX_NETWORK_DENIED",
-  SANDBOX_PATH_OUTSIDE_WORKTREE: "SANDBOX_PATH_OUTSIDE_WORKTREE",
-  SANDBOX_CHILD_CLEANUP_FAILED: "SANDBOX_CHILD_CLEANUP_FAILED",
-  SANDBOX_RESOURCE_LIMIT_UNAVAILABLE: "SANDBOX_RESOURCE_LIMIT_UNAVAILABLE",
   SANDBOX_RESOURCE_LIMIT_EXCEEDED: "SANDBOX_RESOURCE_LIMIT_EXCEEDED",
   VERIFICATION_REPOSITORY_UNTRUSTED: "VERIFICATION_REPOSITORY_UNTRUSTED",
 
@@ -563,9 +559,6 @@ export const ReasonCode = {
    */
   CANCEL_NON_APPLICATION_UNCONFIRMED: "CANCEL_NON_APPLICATION_UNCONFIRMED",
   DEPENDENT_MERGE_BLOCKED: "DEPENDENT_MERGE_BLOCKED",
-  RELEASE_TAG_SEMVER_MISMATCH: "RELEASE_TAG_SEMVER_MISMATCH",
-  RELEASE_TAG_COMMIT_NOT_ACCEPTED: "RELEASE_TAG_COMMIT_NOT_ACCEPTED",
-  RELEASE_TAG_DUPLICATE: "RELEASE_TAG_DUPLICATE",
   ISSUE_PROJECTION_UNVERIFIED: "ISSUE_PROJECTION_UNVERIFIED",
   /**
    * #1240 — a Repo Factory project's STANDARD_WORK run has approved work units that GitHub has not
@@ -573,7 +566,6 @@ export const ReasonCode = {
    * admitted to execution until it has. The evidence names each untracked unit and what is unmet.
    */
   WORK_SCOPE_NOT_TRACKED_ON_GITHUB: "WORK_SCOPE_NOT_TRACKED_ON_GITHUB",
-  HOTFIX_PROPAGATION_INCOMPLETE: "HOTFIX_PROPAGATION_INCOMPLETE",
 
   // --- capacity ------------------------------------------------------------
   CAPACITY_SENSOR_FILE_STALE: "CAPACITY_SENSOR_FILE_STALE",
@@ -587,7 +579,6 @@ export const ReasonCode = {
   COVERAGE_NONE: "COVERAGE_NONE",
   CONTINUITY_SURVIVAL_NO_COMPLETION: "CONTINUITY_SURVIVAL_NO_COMPLETION",
   RESTORE_WOULD_PREEMPT_INFLIGHT_OWNER: "RESTORE_WOULD_PREEMPT_INFLIGHT_OWNER",
-  HERMES_AGENT_RUN_EXCEPTION: "HERMES_AGENT_RUN_EXCEPTION",
 
   // --- ingress -------------------------------------------------------------
   INGRESS_ACTOR_NOT_ALLOWLISTED: "INGRESS_ACTOR_NOT_ALLOWLISTED",
@@ -603,17 +594,6 @@ export const ReasonCode = {
    * hide every occurrence of the second inside the first.
    */
   INGRESS_TURN_OUTCOME_UNKNOWN: "INGRESS_TURN_OUTCOME_UNKNOWN",
-  /**
-   * A fresh message (its own nonce, its own turn id) arrived for a conversation that already has
-   * a claimed turn nobody has recorded an outcome for.
-   *
-   * Distinct from `INGRESS_TURN_OUTCOME_UNKNOWN`: that code is about *this same message* coming
-   * back. This one is about a different message — a resend in the owner's own words, or an
-   * unrelated new one — landing while the conversation's previous turn is still open. The turn id
-   * cannot tell those apart (#641); this code is what a resend gets instead of a second, silently
-   * duplicated CEO turn. The message is parked, not dropped: `/again` claims it anyway.
-   */
-  INGRESS_TURN_UNRESOLVED_CONVERSATION: "INGRESS_TURN_UNRESOLVED_CONVERSATION",
   UNTRUSTED_CONTENT_IS_DATA: "UNTRUSTED_CONTENT_IS_DATA",
   /**
    * Recovery for MCP_REPLAY_UNVERIFIABLE and MCP_MUTATION_OUTCOME_UNKNOWN:
@@ -669,8 +649,6 @@ export const ReasonCode = {
   OPERATOR_METHOD_NOT_ALLOWED: "OPERATOR_METHOD_NOT_ALLOWED",
   /** An authenticated operator method outlived its execution budget. Not an authentication fact. */
   OPERATOR_REQUEST_TIMEOUT: "OPERATOR_REQUEST_TIMEOUT",
-  /** Published; no longer raised (the CTO conversation swap and its hold were removed). */
-  CTO_REFRESH_IN_PROGRESS: "CTO_REFRESH_IN_PROGRESS",
   /**
    * A git invocation was killed for exceeding its bound, so git never answered.
    *
@@ -681,15 +659,6 @@ export const ReasonCode = {
    * from "the check did not run", which is the collapse #859 exists to remove.
    */
   GIT_TIMEOUT: "GIT_TIMEOUT",
-  /**
-   * A child given input on its stdin did not take it: the write failed (EPIPE, when the child
-   * exited without reading) or the stream closed before the input was handed over.
-   *
-   * A refusal even when the child exited 0. Its answer was computed without the input it was
-   * asked about, so an exit status reads as a verdict on something nobody gave it (FIX-EPIPE,
-   * where `git fast-import` exiting 0 early would have answered for a branch it never read).
-   */
-  GIT_INPUT_NOT_DELIVERED: "GIT_INPUT_NOT_DELIVERED",
   /** Ordinary conversation arrived while no CEO peer held an authenticated socket. */
   CEO_CONVERSATION_UNAVAILABLE: "CEO_CONVERSATION_UNAVAILABLE",
   /** The connected CEO peer did not declare the `sampling` capability at handshake. */
@@ -716,8 +685,6 @@ export const ReasonCode = {
    * was handling when it failed).
    */
   CEO_CONVERSATION_PEER_FAILED: "CEO_CONVERSATION_PEER_FAILED",
-  /** The CEO peer answered with content this text-only seam cannot deliver. */
-  CEO_CONVERSATION_NOT_TEXT: "CEO_CONVERSATION_NOT_TEXT",
   /** The connected peer no longer holds the CEO role its socket was admitted under. */
   CEO_CONVERSATION_STALE: "CEO_CONVERSATION_STALE",
   /**
@@ -740,8 +707,6 @@ export const ReasonCode = {
   ROLE_PEER_ABSENT: "ROLE_PEER_ABSENT",
   /** The attached peer no longer holds the role its socket was admitted under. */
   ROLE_PEER_STALE: "ROLE_PEER_STALE",
-  /** The attached peer never declared the sampling capability delivery travels on. */
-  ROLE_PEER_UNSUPPORTED: "ROLE_PEER_UNSUPPORTED",
   /**
    * The peer was reached and did not acknowledge — a timeout, a closed transport, an error, or
    * an answer this text-only route cannot read.
@@ -813,31 +778,6 @@ export const ReasonCode = {
 
   // --- canonical turns -----------------------------------------------------
   /**
-   * No verified target binding exists for this actor, so no turn can be claimed for it.
-   *
-   * This is the activation embargo arriving as an ordinary refusal rather than as a rule someone
-   * follows: until an authenticated preflight bind records which conversation an actor owns,
-   * there is nothing to serialise against and no honest way to say where an answer would land.
-   */
-  CONVERSATION_TARGET_UNVERIFIED: "CONVERSATION_TARGET_UNVERIFIED",
-  /**
-   * The actor's target has a binding but no runtime ever attested it.
-   *
-   * A binding says which conversation; an attestation says a named runtime generation verified
-   * that claim. Admitting on the binding alone trusts an assertion nothing has rechecked since.
-   */
-  CONVERSATION_TARGET_UNATTESTED: "CONVERSATION_TARGET_UNATTESTED",
-  /**
-   * An attestation exists for this binding, but none names the actor's current generation.
-   *
-   * A binding is a lifetime relation; an attestation is scoped to a runtime generation. The most
-   * recent attestation by time is not necessarily the current one: the actor may have retired, its
-   * runtime session and incarnation may have moved, or the role's active binding generation may
-   * have advanced past the one this attestation named. Admitting on the latest timestamp alone
-   * trusts a generation nothing has confirmed is still in force.
-   */
-  CONVERSATION_TARGET_ATTESTATION_STALE: "CONVERSATION_TARGET_ATTESTATION_STALE",
-  /**
    * An attestation's own `binding_generation` disagrees with the assignment it names (#666
    * round 5). The two are supposed to always agree — an honest writer reads both off the same
    * `assignments` row — so this is `attestation_generation_matches_assignment` refusing the
@@ -854,256 +794,8 @@ export const ReasonCode = {
    * `_on_update` before the copy can drift from what it claims to mirror.
    */
   ACTOR_SESSION_INCARNATION_MISMATCH: "ACTOR_SESSION_INCARNATION_MISMATCH",
-  /**
-   * A source names a channel and nonce that ingress never admitted.
-   *
-   * `claim()` used to write whatever channel/nonce a caller supplied straight into
-   * `canonical_turn_sources`, with nothing checking it against `inbound_messages`. So a source
-   * could name a message nobody admitted, and the retry chain would then reason about attempts of
-   * a message with no admission record.
-   */
-  CONVERSATION_TURN_SOURCE_UNADMITTED: "CONVERSATION_TURN_SOURCE_UNADMITTED",
-  /**
-   * A source names a channel and nonce ingress admitted, but the payload it carries is not the
-   * one `INGRESS_ADMITTED` recorded for that (channel, nonce).
-   *
-   * The existence check above stops at "did ingress admit *something* under this nonce" — it
-   * never compared *what*. So a caller could have ingress admit `{text:"A"}` for a nonce, then
-   * claim that same nonce with `{text:"B"}`, and the existence check alone would pass: the row is
-   * there, whatever payload names it. `canonical_turn_sources.source_digest` would then record
-   * B's digest as what the nonce carried — permanently, since the table is append-only. Read
-   * from `INGRESS_ADMITTED`'s own evidence, the one place a payload digest is recorded at
-   * admission time, rather than trusting the caller's payload for both "did this happen" and
-   * "what happened".
-   */
-  CONVERSATION_TURN_SOURCE_PAYLOAD_MISMATCH: "CONVERSATION_TURN_SOURCE_PAYLOAD_MISMATCH",
   /** This conversation already holds a turn whose outcome nobody established. */
   CONVERSATION_TURN_IN_DOUBT: "CONVERSATION_TURN_IN_DOUBT",
-  /** A retry numbered past its predecessor, which does not exist — nothing says the earlier
-   *  attempt ended. */
-  CONVERSATION_TURN_ATTEMPT_UNCHAINED: "CONVERSATION_TURN_ATTEMPT_UNCHAINED",
-  /**
-   * The previous attempt at this message did not end in a way that makes a retry safe.
-   *
-   * Only two outcomes qualify: nothing ran, or the target proved the old execution can no longer
-   * write. A completed one must never run again; one still in doubt must not be raced.
-   */
-  CONVERSATION_TURN_ATTEMPT_UNSAFE: "CONVERSATION_TURN_ATTEMPT_UNSAFE",
-  /**
-   * A permit offered to settle a turn was not issued by the coordinator being asked.
-   *
-   * `TurnPermit` is a structural type, so the shape alone proves nothing; the signature is what
-   * separates a permit from an object that looks like one.
-   */
-  CONVERSATION_TURN_PERMIT_UNISSUED: "CONVERSATION_TURN_PERMIT_UNISSUED",
-  /** A genuinely issued permit whose contents disagree with the turn row it names. */
-  CONVERSATION_TURN_PERMIT_MISMATCH: "CONVERSATION_TURN_PERMIT_MISMATCH",
-  /**
-   * An earlier turn on this conversation has observations that disagree, so no new turn starts.
-   *
-   * The disagreement is about whether that turn ran. Admitting a fresh one against a conversation
-   * whose last outcome is disputed turns one dispute into two, and the second is harder to read
-   * because the transcript now has both.
-   */
-  CONVERSATION_ACTOR_QUARANTINED: "CONVERSATION_ACTOR_QUARANTINED",
-  /**
-   * A receipt id already carries different evidence on this turn.
-   *
-   * Redelivery of the same receipt is a no-op; the same identity over different content is two
-   * claims wearing one name. Accepting it silently returned the first as a confirmation of the
-   * second, so a genuine observation could be discarded and reported as landed.
-   */
-  CONVERSATION_TURN_RECEIPT_REUSED: "CONVERSATION_TURN_RECEIPT_REUSED",
-  /**
-   * An observation arrived with no receipt id, no evidence digest, or no reason code.
-   *
-   * The three fields are what make the row a record of something observed rather than a caller's
-   * assertion, and an empty one was accepted and stored empty — measured on the merged head. The
-   * receipt id is worse than cosmetic: it is half of `(observing_authority, receipt_id)`, so the
-   * first blank settlement an authority makes takes that slot and turns every later blank one into
-   * a redelivery of it, or into a reuse conflict against evidence that was never produced.
-   */
-  CONVERSATION_TURN_OBSERVATION_UNEVIDENCED: "CONVERSATION_TURN_OBSERVATION_UNEVIDENCED",
-  /**
-   * A resolution would record a fence that nothing established.
-   *
-   * `ABORTED` means the execution can no longer write. An operator resolving a turn whose executor
-   * incarnation is still the current one is asserting that without evidence, and the cost lands as
-   * a duplicate: attempt 2 is admitted while attempt 1 may still deliver. Refused unless the
-   * operator says explicitly that they established it, which the ledger then records as `ASSERTED`
-   * rather than `VERIFIED`.
-   */
-  CONVERSATION_TURN_FENCE_UNPROVEN: "CONVERSATION_TURN_FENCE_UNPROVEN",
-  /**
-   * A settlement claims a phase the ledger's dispatch record contradicts.
-   *
-   * `ACP_PRE_DISPATCH` says nothing ran, and a turn with a dispatch row did. The target and
-   * owner-fence authorities are the other direction: they report what happened to an execution, and
-   * a turn that was never dispatched has none. What makes an authority truthful is when it can be
-   * reached, and this is that made checkable — the phase is a row, the outcome is a caller's word.
-   */
-  CONVERSATION_TURN_PHASE_MISMATCH: "CONVERSATION_TURN_PHASE_MISMATCH",
-  /** A turn was dispatched twice, which is the owner's message delivered twice. */
-  CONVERSATION_TURN_ALREADY_DISPATCHED: "CONVERSATION_TURN_ALREADY_DISPATCHED",
-  /** An adjudication cited only part of the disagreement, or something outside it. */
-  CONVERSATION_ADJUDICATION_INCOMPLETE: "CONVERSATION_ADJUDICATION_INCOMPLETE",
-  /**
-   * A reconciler's receipt names the right turn under the wrong CEO generation.
-   *
-   * `bindingGeneration` is why a receipt cannot be matched by id alone (#639): a turn claimed
-   * under generation N and a receipt minted under N+1 describe two different CEOs' work, even
-   * when every other field agrees. Left `IN_DOUBT`, not `CONTRADICTED` — nothing this turn's own
-   * observations say disagrees with anything; the receipt is simply not about this claim.
-   */
-  CONVERSATION_TURN_RECEIPT_WRONG_GENERATION: "CONVERSATION_TURN_RECEIPT_WRONG_GENERATION",
-  /**
-   * A reconciler's receipt attests to a different turn than the one the sweep asked about.
-   *
-   * `turnRequestId` is the fourth of contract 1's four fields, and a review found it was the one
-   * still taken from the sweep's own query rather than from the receipt's answer: a port that
-   * confused two turns sharing the same actor, prompt and generation could otherwise settle the
-   * wrong one on a receipt that was never about it. Left `IN_DOUBT`, for the same reason a wrong
-   * generation is: the receipt is simply not evidence about this claim, not a contradiction of it.
-   */
-  CONVERSATION_TURN_RECEIPT_WRONG_TURN: "CONVERSATION_TURN_RECEIPT_WRONG_TURN",
-  /**
-   * A reconciled receipt says `COMPLETED`, and the reply it obliges has no single place to go.
-   *
-   * #639's contract 6 pairs the settlement with one owner-reply item in the same transaction
-   * (#1036). The item is addressed from the turn's durable ingress record: the channel, the
-   * conversation `INGRESS_ADMITTED` recorded, and the message it answers. A turn with no ingress
-   * row, no admitted conversation, or sources that disagree on channel or conversation cannot be
-   * addressed, so neither write happens and the turn stays where it was.
-   */
-  CONVERSATION_TURN_REPLY_UNADDRESSABLE: "CONVERSATION_TURN_REPLY_UNADDRESSABLE",
-  /**
-   * A reconciled `COMPLETED` receipt would create a second owner reply: this turn already has a
-   * reply item with different content, or another turn already owes a reply to the same ingress
-   * message. Two items would be two answers to one owner message. Refused, and the settlement it
-   * belonged to rolls back with it (#1036).
-   */
-  CONVERSATION_TURN_REPLY_CONFLICT: "CONVERSATION_TURN_REPLY_CONFLICT",
-  /**
-   * A reconciled `COMPLETED` receipt names a message whose ingress claim a handler in this process
-   * still holds open. That handler may yet deliver the answer itself, so creating the owner-reply
-   * obligation now could produce a second reply. The settlement waits for the next sweep, by which
-   * time the claim records how it ended (#1041 review, R1041-02).
-   */
-  CONVERSATION_TURN_REPLY_IN_FLIGHT: "CONVERSATION_TURN_REPLY_IN_FLIGHT",
-  /**
-   * An owner-reply item (#1036) is addressed to a channel this daemon has no reply transport for:
-   * any channel but Buzz, or Buzz with no subscriber running. The item stays `PENDING`:
-   * it is never dropped, and it is never sent through another channel instead.
-   */
-  OWNER_REPLY_UNDELIVERABLE_NO_TRANSPORT: "OWNER_REPLY_UNDELIVERABLE_NO_TRANSPORT",
-  /**
-   * An owner-reply item names no Buzz channel identity this daemon holds, so there is nothing to
-   * sign the reply as. The identity is the one the owner's message mentioned. A reply signed by a
-   * different identity would answer as a role the owner did not ask.
-   */
-  OWNER_REPLY_IDENTITY_UNKNOWN: "OWNER_REPLY_IDENTITY_UNKNOWN",
-  /** The identity that would sign an owner reply is not subscribed to the room the item names. */
-  OWNER_REPLY_WRONG_ROOM: "OWNER_REPLY_WRONG_ROOM",
-  /**
-   * An owner-reply item carries no reply text, or text whose digest is not the receipt's
-   * evidence digest. A reply must be the text the receipt proved, and nothing else.
-   */
-  OWNER_REPLY_BODY_UNAVAILABLE: "OWNER_REPLY_BODY_UNAVAILABLE",
-  /** The relay answered an owner reply's publish with `OK false`. The item stays `PENDING` and retries. */
-  OWNER_REPLY_RELAY_REFUSED: "OWNER_REPLY_RELAY_REFUSED",
-  /** The relay did not answer an owner reply's publish within its bound. The item stays `PENDING` and retries. */
-  OWNER_REPLY_RELAY_TIMEOUT: "OWNER_REPLY_RELAY_TIMEOUT",
-  /** The signer's relay connection went away before the relay answered. The item stays `PENDING` and retries. */
-  OWNER_REPLY_RELAY_UNAVAILABLE: "OWNER_REPLY_RELAY_UNAVAILABLE",
-  /**
-   * A Telegram owner reply's delivery evidence, from the turn's own Hermes Gateway receipt, does not
-   * prove this item delivered (A3): the state is not Hermes' confirmed token, or the content digest,
-   * chat, replied-to message, message ids or obligation id do not match what ACP stored for the turn.
-   * The item stays `PENDING`, parked, with one audit row naming the failed check. Nothing produces
-   * it since ACP's Telegram ingress was removed (#1444); it stays published.
-   */
-  OWNER_REPLY_DELIVERY_EVIDENCE_REJECTED: "OWNER_REPLY_DELIVERY_EVIDENCE_REJECTED",
-  /**
-   * A receipt's Telegram delivery evidence differs from the delivery already recorded for the item
-   * (A3). A recorded delivery is never rewritten; the later evidence is refused and audited. Nothing
-   * produces it since ACP's Telegram ingress was removed (#1444); it stays published.
-   */
-  OWNER_REPLY_DELIVERY_EVIDENCE_CONFLICT: "OWNER_REPLY_DELIVERY_EVIDENCE_CONFLICT",
-  /**
-   * A reconciled receipt names a different target binding than the one this turn was claimed
-   * against. Kept apart from the generation/runtime checks because it is a distinct fact: which
-   * Hermes conversation this turn belongs to, not which execution of it.
-   */
-  CONVERSATION_TURN_RECEIPT_WRONG_BINDING: "CONVERSATION_TURN_RECEIPT_WRONG_BINDING",
-  /**
-   * A reconciled receipt names a different attestation than the one that verified this turn's
-   * target at claim time. A stale or replaced attestation is not evidence about a turn claimed
-   * under a different one, even when the binding and generation both still agree.
-   */
-  CONVERSATION_TURN_RECEIPT_WRONG_ATTESTATION: "CONVERSATION_TURN_RECEIPT_WRONG_ATTESTATION",
-  /**
-   * A reconciled receipt names a different executor session or incarnation than the one this
-   * turn was claimed under — the gap `bindingGeneration` alone cannot close.
-   *
-   * `BindingRegistry.switchTo`'s `SURVIVED` failover moves an actor's live runtime to a new
-   * session while deliberately keeping the same `bindingGeneration` ("the binding is not
-   * rewritten, which is why `binding_generation` cannot advance here"). So a turn claimed under
-   * one runtime can have its actor's session move to another while the turn is still `IN_DOUBT`,
-   * and a receipt describing the *new* runtime's work would pass turn, actor, prompt and
-   * generation checks alike while being evidence about an execution this turn was never
-   * dispatched under. Left `IN_DOUBT`, for the same reason every other identity mismatch is: the
-   * receipt is not evidence about this claim, not a contradiction of it.
-   */
-  CONVERSATION_TURN_RECEIPT_WRONG_RUNTIME: "CONVERSATION_TURN_RECEIPT_WRONG_RUNTIME",
-  /**
-   * A receipt lookup for an `IN_DOUBT` turn failed, or answered with something this build could
-   * not read as a receipt (#1036): any status other than 200 (a 404 included), the wrong media type, an
-   * oversized or unparseable body, a timeout, a transport error, or a schema check that refused it.
-   * Recorded with the cause, once per turn per cause. Not a not-found, and not evidence about the
-   * turn: it stays `IN_DOUBT`. Nothing produces it since the Hermes Gateway receipt port was removed
-   * with ACP's Telegram ingress (#1444); it stays published.
-   */
-  CONVERSATION_TURN_RECEIPT_LOOKUP_FAILED: "CONVERSATION_TURN_RECEIPT_LOOKUP_FAILED",
-  // --- disposable acceptance realm ------------------------------------------
-  /**
-   * A path the acceptance realm would use resolves inside production, or outside its own state
-   * directory.
-   *
-   * Both are the same failure seen from two sides: the first means the realm is production, the
-   * second means cleanup could not account for what the realm created.
-   */
-  ACCEPTANCE_REALM_NOT_ISOLATED: "ACCEPTANCE_REALM_NOT_ISOLATED",
-  /** The probe would address the canonical root, which is the one thing the realm exists to avoid. */
-  ACCEPTANCE_PROBE_TARGET_IS_CANONICAL: "ACCEPTANCE_PROBE_TARGET_IS_CANONICAL",
-  /** Production is not the set of facts it was before the run. */
-  ACCEPTANCE_PRODUCTION_CHANGED: "ACCEPTANCE_PRODUCTION_CHANGED",
-  /** The realm left files behind, so "disposable" was not observed. */
-  ACCEPTANCE_REALM_RESIDUE: "ACCEPTANCE_REALM_RESIDUE",
-  /**
-   * A realm path could not be resolved for a reason other than not existing yet.
-   *
-   * A symlink cycle, an unreadable directory, a component that is not a directory. Distinct from
-   * `ACCEPTANCE_REALM_NOT_ISOLATED` on purpose: that one says where the path goes, this one says
-   * nobody can tell. Both refuse, and an operator's next move differs.
-   */
-  ACCEPTANCE_REALM_UNRESOLVABLE: "ACCEPTANCE_REALM_UNRESOLVABLE",
-  /**
-   * The production census could not be taken.
-   *
-   * A failure to look is not an observation that there is nothing there — and recording it as
-   * absence makes two unreadable censuses compare equal, which reports an unchanged production
-   * database that was never read.
-   */
-  ACCEPTANCE_CENSUS_UNOBSERVABLE: "ACCEPTANCE_CENSUS_UNOBSERVABLE",
-  /** The synthetic probe did not produce exactly two matched, durable DIRECT round trips. */
-  ACCEPTANCE_PROBE_INCOMPLETE: "ACCEPTANCE_PROBE_INCOMPLETE",
-  /** A probe side effect may have happened, so another message must not be attempted. */
-  ACCEPTANCE_PROBE_INCONCLUSIVE: "ACCEPTANCE_PROBE_INCONCLUSIVE",
-  /** The requested evidence sentence claims more than this isolated observation proves. */
-  ACCEPTANCE_EVIDENCE_OVERCLAIMED: "ACCEPTANCE_EVIDENCE_OVERCLAIMED",
-  /** Cleanup was asked to signal a process whose pid and start time were not both owned. */
-  ACCEPTANCE_PROCESS_NOT_OWNED: "ACCEPTANCE_PROCESS_NOT_OWNED",
-
   // --- outbox --------------------------------------------------------------
   OUTBOX_STALE_GENERATION_REJECTED: "OUTBOX_STALE_GENERATION_REJECTED",
   OUTBOX_RETARGETED: "OUTBOX_RETARGETED",
@@ -1179,9 +871,6 @@ export const ReasonCode = {
    */
   BOOTSTRAP_PLAN_AUTHORITY_NOT_FROZEN: "BOOTSTRAP_PLAN_AUTHORITY_NOT_FROZEN",
   BOOTSTRAP_RESULT_OVERCLAIMS_ACTIVATION: "BOOTSTRAP_RESULT_OVERCLAIMS_ACTIVATION",
-  HERMES_BOOTSTRAP_ALREADY_INITIALIZED: "HERMES_BOOTSTRAP_ALREADY_INITIALIZED",
-  HERMES_BOOTSTRAP_PROOF_INVALID: "HERMES_BOOTSTRAP_PROOF_INVALID",
-  HERMES_BOOTSTRAP_RUNTIME_FAILED: "HERMES_BOOTSTRAP_RUNTIME_FAILED",
   RESOURCE_COLLISION: "RESOURCE_COLLISION",
   MANIFEST_NOT_PORTABLE: "MANIFEST_NOT_PORTABLE",
   /** #512 S-PUSH — the public-safety scan found a forbidden pattern in something a branch publication would send. Nothing was sent. */
@@ -1198,7 +887,6 @@ export const ReasonCode = {
   DAEMON_LOCK_LOST: "DAEMON_LOCK_LOST",
   DAEMON_BACKOFF_ACTIVE: "DAEMON_BACKOFF_ACTIVE",
   DAEMON_STARTUP_FAILED: "DAEMON_STARTUP_FAILED",
-  DAEMON_BOOTSTRAP_MODE: "DAEMON_BOOTSTRAP_MODE",
   DAEMON_TIMER_FAILED: "DAEMON_TIMER_FAILED",
   /**
    * Opening this database would migrate its schema, and no approval on file names that exact
@@ -1206,18 +894,6 @@ export const ReasonCode = {
    * the process entry point has to recognise this one to decide its exit code (#738).
    */
   SCHEMA_MIGRATION_NOT_APPROVED: "SCHEMA_MIGRATION_NOT_APPROVED",
-  /**
-   * SEC-OD1 (FIX-SEC-R3, R1-01). A stored migration receipt from v47 on names a step whose checksum is
-   * not the one this build's step computes, such as the unreleased candidate v47's. Refused, read-only,
-   * before any backup or write, at an upgrade and at an open; the receipt is never rewritten.
-   */
-  MIGRATION_RECEIPT_MISMATCH: "MIGRATION_RECEIPT_MISMATCH",
-  /**
-   * SEC-OD1 (FIX-SEC-R3, R3-02). The database holds an APPROVAL row that claims an owner decision from
-   * before the v47 guard existed: the canonical label once normalized, or OWNER_DECISION content under a
-   * label other than exactly "service". v47 refuses to install its guard over it; nothing is changed.
-   */
-  OWNER_DECISION_LABEL_PREDATES_GUARD: "OWNER_DECISION_LABEL_PREDATES_GUARD",
   /**
    * #1551. The database is older than the oldest schema version this build opens (v61). Nothing is
    * changed; there is no upgrade path from it, and the way back is a v61 backup.
@@ -1270,7 +946,6 @@ export const STALENESS_REASON_CODES: ReadonlySet<ReasonCode> = new Set([
   ReasonCode.CANDIDATE_PIPELINE_ATTEMPT_STALE,
   ReasonCode.CAPACITY_SENSOR_FILE_STALE,
   ReasonCode.CEO_CONVERSATION_STALE,
-  ReasonCode.CONVERSATION_TARGET_ATTESTATION_STALE,
   ReasonCode.DOCTOR_HEALTH_STALE,
   ReasonCode.EVIDENCE_STALE,
   ReasonCode.FINALIZATION_ATTEMPT_STALE,
@@ -1282,7 +957,6 @@ export const STALENESS_REASON_CODES: ReadonlySet<ReasonCode> = new Set([
   ReasonCode.MERGE_BASE_STALE,
   ReasonCode.MERGE_HEAD_STALE,
   ReasonCode.OUTBOX_STALE_GENERATION_REJECTED,
-  ReasonCode.REGISTERED_SET_GENERATION_MISMATCH,
   ReasonCode.ROLE_PEER_STALE,
   ReasonCode.ROLLBACK_PAIR_STALE_DATABASE,
   ReasonCode.SESSION_CREDENTIAL_EPOCH_STALE,
