@@ -6801,8 +6801,9 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
           buzzPurpose: canonicalActivationValues["ACP_CANONICAL_CTO_BUZZ_PURPOSE"],
           subscribedBuzzRooms,
         },
+        requireBuzzChannel: true,
       });
-      // Admission is untouched and never waits on Buzz. Only the correction waits for the room
+      // Admission checks the launch flag and never waits on Buzz. Only the correction waits for the room
       // check: it is fired after admission and nobody retries it, so refusing it would leave the
       // CTO in its old room until the next reattach, while refusing the reattach ends the relay.
       await listeners.openCanonicalCtoReattach({

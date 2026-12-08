@@ -14,8 +14,10 @@ import {
   assertClaudeIdentityStillLive,
   defaultProcessAncestryInspector,
   deriveClaimantIdentity,
+  launchedWithBuzzChannel,
   makeDefaultHostSessionRegistryReader,
   SELF_CLAIM_EXECUTOR_KIND,
+  SelfClaimRefusal,
   unsubscribedRoomRefusal,
   type CanonicalAdoptableSession,
   assertCanonicalSessionsValid,
@@ -53,6 +55,10 @@ import {
  * another session, a REVOKED binding, another conversation — is `CTO_REATTACH_UNBOUND`, and the
  * relay then claims exactly as it always has: a restarted process is a real change of incarnation,
  * and the generation is what fences it. Admission writes nothing on any path.
+ *
+ * With `requireBuzzChannel`, reattach and claim both refuse a holder whose Claude was launched
+ * without its Buzz channel with `BUZZ_CHANNEL_NOT_LOADED` (#1427). The relay prints the launch
+ * flag to add.
  *
  * The one write in this module is `correctBuzzAddress`, and it is not part of admission. A live
  * holder bound before its entry named its own Buzz room keeps the room the claim wrote then, and the
@@ -103,6 +109,8 @@ export interface CanonicalCtoReattachOptions {
   maxAncestryHops?: number;
   /** Absent, `correctBuzzAddress` corrects nothing and reads nothing. */
   buzzAddress?: CanonicalCtoBuzzAddressOptions;
+  /** The claim's `requireBuzzChannel`: the daemon sets both, so the two doors agree. */
+  requireBuzzChannel?: boolean;
 }
 
 /**
@@ -143,6 +151,7 @@ export const createCanonicalCtoReattach = (
   const inspector = options.inspector ?? defaultProcessAncestryInspector;
   const registryReader = options.registryReader ?? makeDefaultHostSessionRegistryReader();
   const maxAncestryHops = options.maxAncestryHops ?? MAX_ANCESTRY_HOPS;
+  const channelLoaded = options.requireBuzzChannel === true ? launchedWithBuzzChannel : () => true;
   const correction = options.buzzAddress;
   if (correction?.canonicalSessions.length) assertCanonicalSessionsValid(correction.canonicalSessions);
   // Through the one authority over what an adoptable set may be, at construction, so a malformed
@@ -196,6 +205,11 @@ export const createCanonicalCtoReattach = (
     if (!lineage.allowed) return unbound(lineage.message);
     if (lineage.value.startToken !== identity.value.startedAt) {
       return unbound("the binding's runtime is not the claude process this conversation was derived from");
+    }
+    if (!channelLoaded(identity.value.argv)) {
+      return deny(ReasonCode.CONFLICT, "the holder's Claude was launched without its Buzz channel", {
+        reason: SelfClaimRefusal.BUZZ_CHANNEL_NOT_LOADED,
+      });
     }
     return allow(ReasonCode.OK, {
       admission: {
