@@ -10,7 +10,7 @@ import { TrustedCredentialStore } from "../github/credential-store.ts";
 import { ensurePrivateDirectory } from "../db/state-preflight.ts";
 import { backoffSecondsFor, claimRefusalNoticeSend, countStartupFailure, readCrashLoopFile, recordRefusalNotice, type RefusalNoticeOutcome } from "./crash-loop.ts";
 import { type RefusalNoticeOptions, deliverRefusalNotice, refusalHost } from "./start-refusal-notice.ts";
-import { SingleInstanceLock } from "./single-instance.ts";
+import { SingleInstanceLock } from "../db/single-instance.ts";
 
 /**
  * migrate-before-start — the startup verdict that is given before the control plane opens the database.

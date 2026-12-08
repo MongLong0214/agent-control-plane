@@ -8,7 +8,7 @@ import { afterAll, describe, expect, it, vi } from "vitest";
 
 import { Daemon } from "../../src/daemon/daemon.ts";
 import { StartTracker, StopFailure, gracefulStop, type GracefulStopSteps } from "../../src/daemon/graceful-stop.ts";
-import { SingleInstanceLock } from "../../src/daemon/single-instance.ts";
+import { SingleInstanceLock } from "../../src/db/single-instance.ts";
 import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
 import { makeHarness } from "../helpers/harness.ts";
 
@@ -287,7 +287,7 @@ describe("the lock is let go only when it is safe to", () => {
         `import Database from "better-sqlite3";`,
         `import { chmodSync } from "node:fs";`,
         `const { StartTracker, StopFailure, gracefulStop } = await import(${module("../../src/daemon/graceful-stop.ts")});`,
-        `const { SingleInstanceLock } = await import(${module("../../src/daemon/single-instance.ts")});`,
+        `const { SingleInstanceLock } = await import(${module("../../src/db/single-instance.ts")});`,
         `const lock = new SingleInstanceLock(${JSON.stringify(lockPath)});`,
         `if (!lock.acquire(new Date().toISOString()).allowed) process.exit(3);`,
         `const handle = new Database(${JSON.stringify(join(dir, "live.sqlite"))});`,

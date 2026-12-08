@@ -11,7 +11,7 @@ import { type Decision, allow, deny, fail } from "../core/errors.ts";
 import { newRunId } from "../core/ids.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
 import { type WorkHold, type WorkReadiness, workHoldEvidence, workHoldReason } from "../core/work-readiness.ts";
-import { deriveHumanGate } from "../snapshot/blast-radius.ts";
+import { deriveHumanGate } from "../domain/blast-radius.ts";
 import type { AuditLog } from "../db/audit.ts";
 import type { ArtifactStore } from "../db/artifacts.ts";
 import type { Db, RunStateTransitionAuthority } from "../db/database.ts";

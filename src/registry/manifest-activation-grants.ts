@@ -7,7 +7,7 @@ import { type ArtifactStore, EVIDENCE_PRODUCERS } from "../db/artifacts.ts";
 import { METHOD_REVIEW_STALE, reviewedUnderCurrentMethod } from "../review/frontier-simplify-policy.ts";
 import type { Db } from "../db/database.ts";
 import { ArtifactKind, Role, RunKind, RunState, type RunRow, roleKeyFor } from "../domain/types.ts";
-import type { CandidateSnapshot } from "../snapshot/candidate-snapshot.ts";
+import type { CandidateSnapshot } from "../domain/candidate-snapshot.ts";
 import type { BindingRegistry } from "../session/binding-registry.ts";
 import { isMcpReservationInFlight } from "../ingress/ingress-guard.ts";
 import {

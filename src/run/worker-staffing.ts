@@ -113,10 +113,7 @@ export class WorkerStaffing {
     }
 
     // §14.2 — the fan-out refresh, through the same admission execution start uses.
-    const admitted = await this.ports.tasks.admitWorkerFanout(request.provider, model.value, {
-      runId: request.runId,
-      taskId: request.taskId,
-    });
+    const admitted = await this.ports.tasks.admitWorkerFanout(request.provider, model.value);
     if (!admitted.allowed) return admitted as Decision<WorkerProvisioned>;
 
     // The admission awaited a probe. Nothing has been spawned yet, so a run, task, owner or role

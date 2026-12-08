@@ -87,7 +87,7 @@ import Database from "better-sqlite3";
 
 import { acpError, isAcpError } from "../core/errors.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
-import { holderProvenGone, SingleInstanceLock } from "../daemon/single-instance.ts";
+import { holderProvenGone, SingleInstanceLock } from "../db/single-instance.ts";
 import { backupDatabase, captureRollbackPointSync, restoreDatabase, validateBackup } from "../db/backup.ts";
 import { Db } from "../db/database.ts";
 import {

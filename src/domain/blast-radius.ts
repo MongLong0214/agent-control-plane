@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-import type { ExecutionMode } from "../domain/types.ts";
+import type { ExecutionMode } from "./types.ts";
 
 /**
  * #1453 — how far a frozen candidate reaches, read from what it changes rather than from what its goal says.

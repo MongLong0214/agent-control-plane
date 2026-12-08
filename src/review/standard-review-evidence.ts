@@ -16,7 +16,7 @@ import type { HermesAdmittedTurn } from "../mcp/hermes-provenance.ts";
 import type { AuthenticatedMcpPeer } from "../mcp/shared.ts";
 import type { RunEngine } from "../run/run-engine.ts";
 import type { BindingRegistry } from "../session/binding-registry.ts";
-import type { CandidateSnapshot, SnapshotReviewEvidence } from "../snapshot/candidate-snapshot.ts";
+import type { CandidateSnapshot, SnapshotReviewEvidence } from "../domain/candidate-snapshot.ts";
 import { readReviewEvidenceFile } from "./review-evidence-file.ts";
 import { REVIEW_PROMPT_BUDGET_CHARS, REVIEW_PROMPT_BUDGET_PROBLEM, isPromptBudgetRefusal, renderedSectionChars, type ReviewPromptProbe } from "./review-prompt-budget.ts";
 import { STANDARD_REVIEW_EVIDENCE_ATTACHED_SCHEMA, STANDARD_REVIEW_EVIDENCE_CANDIDATE_SCHEMA } from "./standard-review-evidence-schemas.ts";

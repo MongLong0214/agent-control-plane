@@ -1,4 +1,4 @@
-import { type CommitLorePort, commitloreGoverned, checkGeneratedCommitMessage, createCommitLoreCliPort } from "../bootstrap/commitlore-observation.ts";
+import { type CommitLorePort, commitloreGoverned, checkGeneratedCommitMessage } from "../bootstrap/commitlore-observation.ts";
 import { randomUUID } from "node:crypto";
 
 import {
@@ -39,18 +39,20 @@ import type { BlindReviewGate, BlindReviewInvoker, ReviewFinding, ReviewPacket, 
 import { type FindingUnit, type FindingUnits, mapFindingsToUnits } from "../review/finding-units.ts";
 import { captureContractChangeReviewContext, readCanonicalCtoIdentity, storeContractChangeReviewContext } from "../review/contract-change-review-context.ts";
 import type { BindingRegistry } from "../session/binding-registry.ts";
-import { type BlastRadiusDeclaration, BlastRadiusLane, deriveHumanGate, pathsOutsideContract } from "../snapshot/blast-radius.ts";
+import { type BlastRadiusDeclaration, BlastRadiusLane, deriveHumanGate, pathsOutsideContract } from "../domain/blast-radius.ts";
 import {
   type BlastRadiusInput,
-  type CandidateSnapshot,
   type SnapshotRepositoryInput,
-  type SnapshotReviewEvidence,
   buildCandidateSnapshot,
   buildNoRepositoryCandidateSnapshot,
-  candidateSnapshotDigest,
-  expectedCheckoutHead,
   verifySnapshotFreshness,
 } from "../snapshot/candidate-snapshot.ts";
+import {
+  type CandidateSnapshot,
+  type SnapshotReviewEvidence,
+  candidateSnapshotDigest,
+  expectedCheckoutHead,
+} from "../domain/candidate-snapshot.ts";
 import type { Telemetry } from "../telemetry/telemetry.ts";
 import { type VerificationEngine, type VerificationReport, reportWithoutCapturedOutput } from "../verify/verification-engine.ts";
 import { pathHistory } from "../verify/path-history.ts";
@@ -479,26 +481,17 @@ export class CandidatePipeline {
     private readonly outbox: Outbox,
     private readonly telemetry: Telemetry,
     private readonly guard: ManagedWriteGuard,
+    /** #1268 — `commitlore` checks the merge commit messages of a run whose contract requires it. */
+    private readonly ports: { continuity: { evaluate(reason: string): Promise<unknown> }; commitlore: CommitLorePort },
   ) {}
 
-  #continuity: { evaluate?(reason: string): Promise<unknown> } | null = null;
   /** The attempts this process runs, each with what stops its reviewer and verification children. */
   readonly #attempts = new Map<string, AbortController>();
-  /**
-   * #1268 — the CommitLore the merge commit messages of a run whose contract requires it are checked by. Defaults
-   * to the pinned CLI (`createCommitLoreCliPort`); null is a deployment with none, where such a merge is not made.
-   */
-  #commitlore: CommitLorePort | null = createCommitLoreCliPort();
-
-  attach(ports: { continuity?: { evaluate?(reason: string): Promise<unknown> }; commitlore?: CommitLorePort | null }): void {
-    if (ports.continuity) this.#continuity = ports.continuity;
-    if (ports.commitlore !== undefined) this.#commitlore = ports.commitlore;
-  }
 
   /** #1268 — the message check a run's merge commits get, or none when its contract does not require CommitLore. */
   private checkMergeMessages(runId: string): CheckMergeMessage | undefined {
     if (!commitloreGoverned(this.db, runId)) return undefined;
-    return (input) => checkGeneratedCommitMessage(this.#commitlore, input);
+    return (input) => checkGeneratedCommitMessage(this.ports.commitlore, input);
   }
 
   /**
@@ -1209,7 +1202,7 @@ export class CandidatePipeline {
           this.bootstrapPlanStillCurrent(input.runId, snapshot, verdict ? snapshotDigest : null),
         );
         if (unpassed !== null) return unpassed;
-        if (this.#continuity?.evaluate) await this.#continuity.evaluate("pre-completion");
+        await this.ports.continuity.evaluate("pre-completion");
       } else if (snapshot.contractChange !== undefined) {
         // #246 B2-a — a no-repository CONTRACT_CHANGE candidate is reviewed as a bootstrap plan is: the
         // manifest its PLAN carries is the review input, and a PLAN replaced since makes it stale. The
@@ -1232,7 +1225,7 @@ export class CandidatePipeline {
           this.contractChangePlanStillCurrent(input.runId, snapshot),
         );
         if (unpassed !== null) return unpassed;
-        if (this.#continuity?.evaluate) await this.#continuity.evaluate("pre-completion");
+        await this.ports.continuity.evaluate("pre-completion");
       }
       const sourceReadLease = this.guard.acquireSourceReadLease(input.runId, []);
       if (!sourceReadLease.allowed) return sourceReadLease as Decision<PipelineOutcome>;
@@ -1390,7 +1383,7 @@ export class CandidatePipeline {
 
     // Coverage is re-evaluated here, in async context, so the gate's completion check
     // decides on a current mode rather than one that predates a provider outage (§15.6).
-    if (this.#continuity?.evaluate) await this.#continuity.evaluate("pre-completion");
+    await this.ports.continuity.evaluate("pre-completion");
 
     const sourceReadLease = this.guard.acquireSourceReadLease(
       input.runId,
@@ -1557,7 +1550,7 @@ export class CandidatePipeline {
     // §18.7 is an assurance decision too. Re-evaluate continuity before deciding
     // whether a provider/isolation failure waits or moves the system into SURVIVAL. A stale attempt's
     // failure moves nothing, so it is not asked.
-    if (held && this.#continuity?.evaluate) await this.#continuity.evaluate("blind-review-unavailable");
+    if (held) await this.ports.continuity.evaluate("blind-review-unavailable");
     // #246 C2, review round 2 (RF-REVIEW-02) — the review and the evaluation above were awaited, and
     // a bootstrap PLAN replaced during either makes this outcome stale: no revision request and no
     // unavailable-review record is produced for it. Nothing below awaits before either is written.

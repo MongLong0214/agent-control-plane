@@ -160,7 +160,7 @@ import type { HolderIdentity } from "../outbox/outbox.ts";
 import { respond, type AuthenticatedMcpPeer, type McpPeerAuthenticator } from "../mcp/shared.ts";
 import type { AuthenticatedOperatorPeer, Daemon, StartStallNoticeRoute } from "./daemon.ts";
 import { StartTracker, gracefulStop } from "./graceful-stop.ts";
-import type { SingleInstanceLock } from "./single-instance.ts";
+import type { SingleInstanceLock } from "../db/single-instance.ts";
 import { refuseStartBeforeOpening, takeStartLock } from "./start-gate.ts";
 import { refusalNoticeRouteFrom } from "./start-refusal-notice.ts";
 import { executeCanonicalSelfClaimOperator } from "./canonical-self-claim-operator.ts";

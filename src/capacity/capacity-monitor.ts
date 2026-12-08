@@ -476,7 +476,11 @@ export class CapacityMonitor {
       binding: { provider, role, generation: null },
     };
   }
-  #providerFailureContinuity: ProviderFailureContinuity | null = null;
+  /**
+   * The monitor owns the fresh observation, while the continuity kernel owns the plan
+   * derived from it. Keeping this as a narrow port avoids a monitor → kernel import cycle.
+   */
+  #providerFailureContinuity: ProviderFailureContinuity;
 
   constructor(
     private readonly db: Db,
@@ -484,17 +488,16 @@ export class CapacityMonitor {
     private readonly audit: AuditLog,
     private readonly providers: ProviderRegistry,
     private readonly telemetry: Telemetry,
+    ports: { providerFailureContinuity: ProviderFailureContinuity },
     options: CapacityOptions = {},
   ) {
+    this.#providerFailureContinuity = ports.providerFailureContinuity;
     this.#options = { ...CAPACITY_DEFAULTS, ...options };
   }
 
-  /**
-   * The monitor owns the fresh observation, while the continuity kernel owns the plan
-   * derived from it. Keeping this as a narrow port avoids a monitor → kernel import cycle.
-   */
-  attach(ports: { providerFailureContinuity?: ProviderFailureContinuity }): void {
-    if (ports.providerFailureContinuity) this.#providerFailureContinuity = ports.providerFailureContinuity;
+  /** The daemon swaps the continuity a provider failure reaches as it gains or loses the lock. */
+  attach(ports: { providerFailureContinuity: ProviderFailureContinuity }): void {
+    this.#providerFailureContinuity = ports.providerFailureContinuity;
   }
 
   async refresh(trigger: RefreshTrigger, providerIds?: readonly string[]): Promise<ProviderCapacity[]> {
@@ -620,7 +623,7 @@ export class CapacityMonitor {
       // remain stale until some unrelated caller happens to ask for continuity (§14.2/§15.6).
       // `finally` matters here: a thrown probe is failure evidence too, not an excuse to
       // leave the previous coverage plan in force.
-      if (trigger === RefreshTrigger.PROVIDER_SWITCH_OR_FAILURE && this.#providerFailureContinuity) {
+      if (trigger === RefreshTrigger.PROVIDER_SWITCH_OR_FAILURE) {
         await this.#providerFailureContinuity.evaluate(
           `capacity refresh after provider switch or allocation failure${providerIds?.length ? `: ${providerIds.join(", ")}` : ""}`,
         );
@@ -700,11 +703,7 @@ export class CapacityMonitor {
     // NO_VALID_COVERAGE and therefore SURVIVAL — and `RunEngine.dispatch` reads that stored
     // mode before it ever looks at capacity. Without this the observation makes capacity
     // routable while dispatch keeps refusing against a mode nothing has revisited.
-    if (this.#providerFailureContinuity) {
-      await this.#providerFailureContinuity.evaluate(
-        `capacity observation recorded for ${recorded.provider}`,
-      );
-    }
+    await this.#providerFailureContinuity.evaluate(`capacity observation recorded for ${recorded.provider}`);
 
     this.audit.record({
       kind: "CAPACITY_OPERATOR_OBSERVATION",
@@ -785,7 +784,7 @@ export class CapacityMonitor {
     if (target.role !== undefined) {
       const binding = this.providers.capacityBindingForRole(target.provider, target.role);
       const reading = await this.refreshForRole(target.provider, target.role);
-      if (trigger === RefreshTrigger.PROVIDER_SWITCH_OR_FAILURE && this.#providerFailureContinuity) {
+      if (trigger === RefreshTrigger.PROVIDER_SWITCH_OR_FAILURE) {
         await this.#providerFailureContinuity.evaluate(`capacity refresh after provider switch or allocation failure: ${target.provider}`);
       }
       // This guards explicit registry invalidation across awaits, not unannounced

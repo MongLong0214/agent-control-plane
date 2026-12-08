@@ -7,7 +7,7 @@ import { ArtifactKind } from "../domain/types.ts";
 import { fileAtCommitLocal, workflowDigestAtCommitLocal, type LocalWorkflowRead } from "../github/workflow-digest-at-commit.ts";
 import type { WorkflowRevision } from "../registry/contract-change-plan.ts";
 import type { RepositoryDriftCause, RepositoryInspection, RepositoryRegistry } from "../registry/repository-registry.ts";
-import type { SnapshotCanonicalCtoIdentity } from "../snapshot/candidate-snapshot.ts";
+import type { SnapshotCanonicalCtoIdentity } from "../domain/candidate-snapshot.ts";
 
 /**
  * #1255 — what ACP itself reads, when a CONTRACT_CHANGE candidate is frozen, for that candidate's blind

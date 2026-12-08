@@ -15,6 +15,7 @@ import { Db } from "../../src/db/database.ts";
 import { Role, SessionLifecycle, roleKeyFor } from "../../src/domain/types.ts";
 import { ManagedWriteGuard } from "../../src/guard/managed-write-guard.ts";
 import { realWorkspaceProbe } from "../../src/guard/workspace-probe.ts";
+import { supersessionBinding } from "../../src/run/candidate-integration.ts";
 import { TaskGraph } from "../../src/run/task-graph.ts";
 import {
   GuardedInvocationWriteBroker,
@@ -184,9 +185,9 @@ export const seedWorkerWorld = (
     [runId, repositoryId],
   );
 
-  const tasks = new TaskGraph(db, clock, audit, telemetry);
-  tasks.attach({
+  const tasks = new TaskGraph(db, clock, audit, telemetry, {
     capacity: admittingCapacity,
+    supersession: (run, original, correction) => supersessionBinding(db, run, original, correction),
     workerBindings: {
       hasLiveWorkerBinding: (taskId, sessionId) => {
         const binding = bindings.active(roleKeyFor(Role.WORKER, { taskId }));
@@ -205,7 +206,11 @@ export const seedWorkerWorld = (
 
   const worker = bindWorkerSession(core, { taskId, runId, projectId }, options.workerIncarnation);
 
-  const claims = new ClaimRegistry(db, clock, audit, bindings);
+  // No runner answers for the checkout here, so a claim is never handed over.
+  const claims = new ClaimRegistry(db, clock, audit, bindings, {
+    checkoutWriter: () => ({ reason: "no worker runner answers for the checkout", evidence: {} }),
+    candidateBranches: () => new Map(),
+  });
   const acquired = claims.acquire({
     runId,
     ownerSessionId: ctoSessionId,

@@ -13,7 +13,7 @@ import { digestOf } from "../core/digest.ts";
 import { type Decision, deny, isAcpError } from "../core/errors.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
 import type { RunState } from "../domain/types.ts";
-import { SingleInstanceLock } from "../daemon/single-instance.ts";
+import { SingleInstanceLock } from "../db/single-instance.ts";
 import { prepareReviewEvidenceFile } from "../review/review-evidence-file.ts";
 
 /**

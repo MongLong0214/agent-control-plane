@@ -44,4 +44,21 @@ export default [
     files: ["src/cli/**/*.ts", "src/daemon/agentcpd.ts", "src/tools/**/*.ts"],
     rules: { "no-console": "off" },
   },
+  {
+    // #1450 — core, domain and db import only downward. An upward value import can close an
+    // init-order cycle, where which module evaluates first decides whether a `const` is initialised
+    // when the other reads it. Type imports carry no runtime edge. The four modules named are
+    // database.ts's capability brand checks; state-admin.ts is the agentcpd-state bin.
+    files: ["src/core/**/*.ts", "src/domain/**/*.ts", "src/db/**/*.ts"],
+    ignores: ["src/db/state-admin.ts"],
+    rules: {
+      "@typescript-eslint/no-restricted-imports": ["error", {
+        patterns: [{
+          regex: "^\\.\\./(?!(core|domain|db)/|ingress/ingress-guard\\.ts$|registry/canonical-self-claim\\.ts$|outbox/outbox\\.ts$|run/worker-turn\\.ts$)",
+          allowTypeImports: true,
+          message: "core, domain and db value-import only from core, domain and db: an upward value import closes an init-order cycle.",
+        }],
+      }],
+    },
+  },
 ];

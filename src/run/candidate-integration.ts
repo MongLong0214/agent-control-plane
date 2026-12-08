@@ -9,7 +9,7 @@ import { ReasonCode } from "../core/reason-codes.ts";
 import { acpScratchDir } from "../core/scratch-root.ts";
 import type { Db } from "../db/database.ts";
 import { TaskState } from "../domain/types.ts";
-import type { SnapshotIntegration } from "../snapshot/candidate-snapshot.ts";
+import type { SnapshotIntegration } from "../domain/candidate-snapshot.ts";
 import { TASK_CORRECTION_REGISTERED, type TaskRecord, tasksBuildingOn } from "./task-graph.ts";
 import { type StartsFrom, TASK_WRITE_TARGET_RECORDED, recordedWriteTarget, startOf } from "./task-write-target.ts";
 import {
