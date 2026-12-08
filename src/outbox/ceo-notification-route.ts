@@ -1,26 +1,18 @@
 /**
- * The CEO notification history the Buzz route still reads. The canonical notice route (acp-daemon-notice/v1) that wrote
- * most of it is removed: it never delivered a notice (every attempt was refused UNSUPPORTED), so nothing new is written
- * here, and the records it left keep the rows they name off the Buzz route unless granted.
- */
-
-/** A route grant names the exact current holder; it is never inferred from a configuration flag. */
-export const ceoBuzzGrantSql = (alias: "o" | "outbox"): string => `EXISTS (
-  SELECT 1 FROM audit_events ceo_route WHERE ceo_route.kind = 'CEO_NOTIFICATION_BUZZ_ROUTE'
-    AND json_extract(ceo_route.evidence_json, '$.messageId') = ${alias}.message_id
-    AND json_extract(ceo_route.evidence_json, '$.targetSessionId') = ${alias}.target_session_id
-    AND json_extract(ceo_route.evidence_json, '$.bindingGeneration') = ${alias}.binding_generation
-)`;
-
-/**
- * Backlog: a CEO notification recorded withheld because the CEO was a Hermes runtime with its canonical transport detached
- * and no Buzz route (CEO_NOTIFICATION_ROUTE_UNAVAILABLE, reason CANONICAL_TRANSPORT_NOT_ATTACHED, any target) was queued
- * while the CEO was unreachable. Nothing automatic touches it again: not the Buzz sweep, not the canonical transport, not
- * a withdrawal or a settlement. It stays PENDING with its body and history for the CEO's triage. A notice withheld for
- * another reason (a non-Hermes CEO with no Buzz route, a canonical refusal handed to Buzz) still resumes when its route
- * returns, as ACP-R1-03 and ACP-R2-01 have it.
+ * Backlog: a CEO notification recorded withheld with reason CANONICAL_TRANSPORT_NOT_ATTACHED (CEO_NOTIFICATION_ROUTE_UNAVAILABLE,
+ * any target). The removed canonical notice route wrote that reason for a Hermes CEO with no Buzz route; nothing writes it
+ * now. Nothing automatic touches such a row again: not the Buzz sweep, not a withdrawal or a settlement. It stays PENDING
+ * with its body and history for the CEO's triage. A notice withheld as NO_BUZZ_ROUTE still resumes when its route returns
+ * (ACP-R1-03, ACP-R2-01).
+ *
+ * A backlog notice that names an incident (class, `ceo-incident:` correlation and episode) is not backlog (CEO ruling,
+ * #1442): its incident decides it, as for any other notice. It is withdrawn if the incident was resolved, and delivered
+ * over the Buzz route if it is still open. A backlog notice that names no incident stays as it is.
  */
 export const ceoNoticeBacklogSql = (alias: string): string =>
-  `EXISTS (SELECT 1 FROM audit_events ceo_backlog WHERE ceo_backlog.kind = 'CEO_NOTIFICATION_ROUTE_UNAVAILABLE'
-             AND json_extract(ceo_backlog.evidence_json, '$.messageId') = ${alias}.message_id
-             AND json_extract(ceo_backlog.evidence_json, '$.reason') = 'CANONICAL_TRANSPORT_NOT_ATTACHED')`;
+  `(EXISTS (SELECT 1 FROM audit_events ceo_backlog WHERE ceo_backlog.kind = 'CEO_NOTIFICATION_ROUTE_UNAVAILABLE'
+              AND json_extract(ceo_backlog.evidence_json, '$.messageId') = ${alias}.message_id
+              AND json_extract(ceo_backlog.evidence_json, '$.reason') = 'CANONICAL_TRANSPORT_NOT_ATTACHED')
+    AND NOT (json_type(${alias}.payload_json, '$.incidentClass') = 'text'
+             AND json_extract(${alias}.payload_json, '$.correlation') LIKE 'ceo-incident:%'
+             AND json_type(${alias}.payload_json, '$.episode') = 'text'))`;

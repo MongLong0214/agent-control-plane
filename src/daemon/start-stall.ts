@@ -153,7 +153,7 @@ export interface StartStall {
    * `SERVING` is a start that opened its doors and then found, in the checks it defers until it has returned (host,
    * repositories, worktrees, capacity), a finding that would have refused it: told the same way, not held for it.
    */
-  phase: "REFUSED" | "PARKED" | "SERVING";
+  phase: "REFUSED" | "SERVING";
   cause: StartStallCause;
   /** A TRANSIENT stall whose refusal reached the crash-loop threshold: the backoff is not clearing it. */
   crashLoop: boolean;
@@ -352,9 +352,9 @@ const routingOf = (ports: NoticePorts, delivered: ReturnType<typeof deliverIncid
 export const describeStartStall = (
   ports: NoticePorts,
   blockingFindings: readonly BlockingFinding[],
-  phase: "REFUSED" | "PARKED",
   crashLoop: boolean,
 ): StartStall => {
+  const phase = "REFUSED";
   const { db } = ports;
   const findings = blockingFindings
     .map((finding) => classifyStartFinding(finding, phase))
@@ -381,11 +381,9 @@ export const describeStartStall = (
           crashLoop: crashLooping,
           startRefused: true,
           acpActionPath: "NOT_RUNNING",
-          blocker: phase === "PARKED"
-            ? "the daemon start is refused: it is parked on its startup doctor, dispatch is not resumed and ACP's action path is not running; only the operator bootstrap door is open"
-            : crashLooping
-              ? "the daemon start is refused and ACP's action path is not running: its startup doctor keeps blocking on findings the restart backoff has not cleared"
-              : "the daemon start is refused and ACP's action path is not running: its startup doctor blocks on findings no restart clears",
+          blocker: crashLooping
+            ? "the daemon start is refused and ACP's action path is not running: its startup doctor keeps blocking on findings the restart backoff has not cleared"
+            : "the daemon start is refused and ACP's action path is not running: its startup doctor blocks on findings no restart clears",
           findings,
           blockedRunCount: runs.length,
           blockedRuns,

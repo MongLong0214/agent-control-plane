@@ -41,8 +41,6 @@ import { readHostProvisionerReason, recordedResidentExitStatus } from "../runtim
  * relaunch another.
  */
 
-export const CTO_SUBCOMMANDS = ["list", "add", "relaunch", "retire"] as const;
-
 export const CTO_USAGE = `agentctl cto — a project CTO's lifecycle on this host (operator only)
 
   agentctl cto list

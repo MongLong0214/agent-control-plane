@@ -214,13 +214,6 @@ export interface DaemonOptions {
   /** How long the whole capacity refresh may hold startup before it is abandoned. */
   capacityRefreshBudgetMs?: number;
   /**
-   * How often a parked daemon re-reads its own sensors without being asked. The operator door
-   * must not be the only way out of a park: the block it exists for is the one an automatic
-   * collector can also clear, and release-and-exit used to get that re-read for free from the
-   * supervisor's restart.
-   */
-  bootstrapRecheckIntervalMs?: number;
-  /**
    * #734 — how old a persisted system doctor evaluation may be before it is reported `STALE`
    * rather than reused as current. Must be strictly greater than the effective capacity
    * refresh interval; see `assertDoctorFreshnessOrdering`.
@@ -258,8 +251,6 @@ export interface ReconcileReport {
   resumedFinalizations: string[];
   doctorStatus: string;
   blockingFindings: BlockingFinding[];
-  /** Present when this start went through a bootstrap park, so the printed report says so. */
-  bootstrapParked?: boolean;
 }
 
 /** What a serving daemon's failed full integrity_check is told as (`DATABASE_INTEGRITY_FAILED`, start-stall.ts). */
@@ -412,10 +403,6 @@ export const OPERATOR_METHOD = {
    * where it stopped, so its answer is never replayed from the idempotency cache.
    */
   PROJECT_RENAME_REPOSITORY: "project.renameRepository",
-  CONVERSATION_CONTRADICTIONS: "conversation.contradictions",
-  CONVERSATION_ADJUDICATE: "conversation.adjudicate",
-  CONVERSATION_UNRESOLVED: "conversation.unresolved",
-  CONVERSATION_RESOLVE: "conversation.resolve",
   DAEMON_STATUS: "daemon.status",
 } as const;
 
@@ -432,90 +419,12 @@ export const OPERATOR_MUTATION_METHODS: ReadonlySet<OperatorMethod> = new Set([
   OPERATOR_METHOD.PROJECT_REGISTER,
   OPERATOR_METHOD.PROJECT_BIND_REPOSITORY,
   OPERATOR_METHOD.PROJECT_RETIRE,
-  OPERATOR_METHOD.CONVERSATION_ADJUDICATE,
-  OPERATOR_METHOD.CONVERSATION_RESOLVE,
 ]);
 
-/**
- * The method set a *parked* daemon admits, and nothing else. A parked daemon has not passed
- * its startup doctor, so the full operator surface is not merely unnecessary here — it is
- * unsafe: `OWNER_APPROVE` is the human gate, `REPAIR_EXECUTE` is destructive, and the socket's
- * `bootstrap.hermes` extension constitutes CEO. The two admitted methods are the remedy
- * (`capacity.observe`, which writes a reading and touches no dispatch, run or lock state) and
- * the means to see that the remedy has not yet worked (`daemon.status`).
- */
-export const BOOTSTRAP_OPERATOR_METHODS: ReadonlySet<OperatorMethod> = new Set([
-  OPERATOR_METHOD.CAPACITY_OBSERVE,
-  // The two halves of the one operator action a contradicted conversation needs: see what
-  // disagreed, and answer it. Without them the doctor told an operator to record an
-  // adjudication and the daemon that would have accepted one refused to start.
-  OPERATOR_METHOD.CONVERSATION_CONTRADICTIONS,
-  OPERATOR_METHOD.CONVERSATION_ADJUDICATE,
-  // And the two halves of the action an *unresolved* conversation needs. A turn whose permit died
-  // with the process that issued it is not contradicted — its records agree, there is just nothing
-  // to agree with — so the pair above cannot reach it and the doctor named a state no command
-  // could clear. #668.
-  OPERATOR_METHOD.CONVERSATION_UNRESOLVED,
-  OPERATOR_METHOD.CONVERSATION_RESOLVE,
-  OPERATOR_METHOD.DAEMON_STATUS,
-]);
-
-/**
- * Park only for what an operator's capacity observation could actually clear. A parked daemon
- * is a weaker state than a stopped one, so it must not be reachable for a blocking finding
- * that no reading can answer — those keep the release-and-exit path unchanged.
- *
- * An empty list never parks: `start()` only consults this when the doctor blocked, so no
- * blocking findings means the status came from somewhere this door cannot reach.
- */
 export const blockingFindingsOf = (report: { findings: readonly Finding[] }): BlockingFinding[] =>
   report.findings
     .filter((finding) => finding.blocking)
     .map((finding) => ({ code: finding.code, severity: finding.severity, scope: finding.scope }));
-
-/** Folds one reconcile pass into another so a multi-pass start reports all of its own work. */
-const mergeReconciled = (earlier: ReconcileReport, later: ReconcileReport): ReconcileReport => ({
-  ...later,
-  expiredClaims: earlier.expiredClaims + later.expiredClaims,
-  expiredMessages: earlier.expiredMessages + later.expiredMessages,
-  orphanedExecutions: [...earlier.orphanedExecutions, ...later.orphanedExecutions],
-  sessionsMarkedError: [...earlier.sessionsMarkedError, ...later.sessionsMarkedError],
-  reclaimedFinalizationAttempts: [
-    ...earlier.reclaimedFinalizationAttempts,
-    ...later.reclaimedFinalizationAttempts,
-  ],
-  releasedCandidateAttempts: [...earlier.releasedCandidateAttempts, ...later.releasedCandidateAttempts],
-});
-
-export const canParkForBootstrap = (blockingFindings: readonly BlockingFinding[]): boolean =>
-  blockingFindings.length > 0 &&
-  blockingFindings.every(
-    (finding) =>
-      finding.code.startsWith("ROLE_COVERAGE_") ||
-      finding.code.startsWith("CAPACITY_") ||
-      // A contradicted conversation meets this rule the moment a door exists that clears it,
-      // and until one did, the rule read as "park for capacity" rather than as what it says.
-      // Parking does not weaken the quarantine: a claim is refused by the ledger, not by the
-      // daemon's mode, so a parked daemon admits no new turn for that actor either.
-      finding.code.startsWith("CANONICAL_TURN_"),
-  );
-
-/**
- * `BOOTSTRAP` is a daemon that holds its lock and serves the capacity door while its startup
- * doctor still blocks dispatch. It is on the wire because `capacity.observe` returning OK is
- * not on its own evidence that dispatch will resume — the reading may land and leave coverage
- * unroutable, and an operator who cannot tell those apart has had the failure moved, not closed.
- */
-export type DaemonMode = "NORMAL" | "BOOTSTRAP";
-
-/** A door the daemon can open while parked and must be able to close before promoting. */
-export interface BootstrapDoor {
-  close: () => Promise<void>;
-}
-
-export interface DaemonStartOptions {
-  bootstrapDoor?: () => Promise<BootstrapDoor>;
-}
 
 export interface OperatorRequest {
   requestId: string;
@@ -573,8 +482,6 @@ export class Daemon {
    * the close. A daemon that took its own lock gives it back itself, as before.
    */
   #lockIsTheCallers = false;
-  #mode: DaemonMode = "NORMAL";
-  #bootstrapBlocking: BlockingFinding[] = [];
   /** #1189 D1 — what this start is stalled on, in `health.json` until a start succeeds. */
   #startStall: StartStall | null = null;
   /** The checks a start defers until it has returned, and the work they resumed; settled, never rejected. */
@@ -594,9 +501,6 @@ export class Daemon {
   // A counter, not a one-shot waiter: an observation can land while the park is inside its
   // re-check, and a signal delivered to nobody must not be discarded. The park compares the
   // counter against what it last consumed, so it only sleeps when nothing is outstanding.
-  #bootstrapSignal = 0;
-  #bootstrapAbandoned = false;
-  #bootstrapWaiter: (() => void) | null = null;
   #timerFailures = new Map<string, TimerFailure>();
   /** The last failure message recorded for each role whose dead-holder release threw, until it succeeds. */
   #sweepReleaseFailures = new Map<string, string>();
@@ -704,14 +608,7 @@ export class Daemon {
       method: request.method,
       params: request.params,
     });
-    // A parked daemon never uses the idempotency cache. The cache exists to make a retry
-    // idempotent, and while parked that is the wrong property twice over: `capacity.observe`
-    // re-probes runtime health on every call, so the same payload can legitimately produce a
-    // different admission; and a replayed result never reaches `executeOperatorRequest`, so it
-    // would silently skip the re-check the whole park is waiting for. It also stops a
-    // DAEMON_BOOTSTRAP_MODE denial from being pinned to a key the operator retries after
-    // promotion.
-    const key = this.#mode !== "BOOTSTRAP" && OPERATOR_MUTATION_METHODS.has(request.method) && request.idempotencyKey
+    const key = OPERATOR_MUTATION_METHODS.has(request.method) && request.idempotencyKey
       ? `${peer.value.peerId}:${peer.value.incarnation}:${request.idempotencyKey}`
       : undefined;
 
@@ -764,19 +661,6 @@ export class Daemon {
         ReasonCode.DAEMON_LOCK_LOST,
         "agentcpd no longer holds the single-instance lock; operator request refused",
         { method: request.method },
-      );
-    }
-
-    if (this.#mode === "BOOTSTRAP" && !BOOTSTRAP_OPERATOR_METHODS.has(request.method)) {
-      return deny(
-        ReasonCode.DAEMON_BOOTSTRAP_MODE,
-        "agentcpd is parked in bootstrap mode and admits only the capacity observation door",
-        {
-          method: request.method,
-          mode: this.#mode,
-          admittedMethods: [...BOOTSTRAP_OPERATOR_METHODS].sort(),
-          blockingFindings: this.#bootstrapBlocking,
-        },
       );
     }
 
@@ -870,13 +754,8 @@ export class Daemon {
         case OPERATOR_METHOD.CAPACITY_SHOW:
           return allow(ReasonCode.OK, { providers: this.cp.capacity.all() });
 
-        case OPERATOR_METHOD.CAPACITY_OBSERVE: {
-          const observed = await this.observeCapacity(request.params, peer);
-          // Only a reading that was actually persisted can change the doctor's mind, so a
-          // denied observation must not consume the park's wake-up.
-          if (observed.allowed && this.#mode === "BOOTSTRAP") this.wakeBootstrap("OBSERVED");
-          return observed;
-        }
+        case OPERATOR_METHOD.CAPACITY_OBSERVE:
+          return this.observeCapacity(request.params, peer);
 
         case OPERATOR_METHOD.PROJECT_RETIRE: {
           const projectId = requiredOperatorString(request.params,"projectId");if (!projectId.allowed) return projectId;
@@ -910,65 +789,6 @@ export class Daemon {
           return this.cp.repositoryRenames.rename({ projectId: projectId.value, to: to.value, ...(role === undefined ? {} : { role }), apply });
         }
 
-        case OPERATOR_METHOD.CONVERSATION_CONTRADICTIONS:
-          return allow(ReasonCode.OK, this.cp.conversation.contradictions());
-
-        case OPERATOR_METHOD.CONVERSATION_UNRESOLVED:
-          return allow(ReasonCode.OK, this.cp.conversation.unresolvedAcrossActors());
-
-        case OPERATOR_METHOD.CONVERSATION_RESOLVE: {
-          const targetActorId = requiredOperatorString(request.params, "targetActorId");
-          if (!targetActorId.allowed) return targetActorId;
-          const turnRequestId = requiredOperatorString(request.params, "turnRequestId");
-          if (!turnRequestId.allowed) return turnRequestId;
-          const reasonCode = requiredOperatorString(request.params, "reasonCode");
-          if (!reasonCode.allowed) return reasonCode;
-          const evidenceDigest = requiredOperatorString(request.params, "evidenceDigest");
-          if (!evidenceDigest.allowed) return evidenceDigest;
-          const resolved = this.cp.conversation.resolveInDoubt({
-            targetActorId: targetActorId.value,
-            turnRequestId: turnRequestId.value,
-            reasonCode: reasonCode.value,
-            evidenceDigest: evidenceDigest.value,
-            // Only `true` counts. Anything else — absent, "yes", 1 — is not an operator saying they
-            // established the fence, and the refusal it produces is the safe direction.
-            fenceAsserted: request.params?.fenceAsserted === true,
-          });
-          // Same reason as the adjudication below: an operator who follows the doctor's remedy
-          // exactly should not then watch `daemon.status` report the stale finding for a recheck
-          // interval. A denied resolution must not consume the wake-up — nothing changed to see.
-          if (resolved.allowed && this.#mode === "BOOTSTRAP") this.wakeBootstrap("OBSERVED");
-          return resolved;
-        }
-
-        case OPERATOR_METHOD.CONVERSATION_ADJUDICATE: {
-          const targetActorId = requiredOperatorString(request.params, "targetActorId");
-          if (!targetActorId.allowed) return targetActorId;
-          const turnRequestId = requiredOperatorString(request.params, "turnRequestId");
-          if (!turnRequestId.allowed) return turnRequestId;
-          const reasonCode = requiredOperatorString(request.params, "reasonCode");
-          if (!reasonCode.allowed) return reasonCode;
-          const evidenceDigest = requiredOperatorString(request.params, "evidenceDigest");
-          if (!evidenceDigest.allowed) return evidenceDigest;
-          const cited = requiredOperatorIntegerList(request.params, "citedObservationIds");
-          if (!cited.allowed) return cited;
-          const adjudicated = this.cp.conversation.adjudicate({
-            targetActorId: targetActorId.value,
-            turnRequestId: turnRequestId.value,
-            citedObservationIds: cited.value,
-            reasonCode: reasonCode.value,
-            evidenceDigest: evidenceDigest.value,
-          });
-          // Symmetrical with the capacity door above, and for the same reason. Without it an
-          // operator follows the doctor's remedy exactly, both calls succeed, and `daemon.status`
-          // goes on reporting BOOTSTRAP with the stale finding for up to the recheck interval —
-          // four minutes by default, longer if configured. The remedy landed and the report said
-          // it had not, which is the shape this whole door was built to remove. A denied
-          // adjudication must not consume the wake-up: nothing changed for the doctor to see.
-          if (adjudicated.allowed && this.#mode === "BOOTSTRAP") this.wakeBootstrap("OBSERVED");
-          return adjudicated;
-        }
-
         case OPERATOR_METHOD.DAEMON_STATUS:
           return allow(ReasonCode.OK, this.daemonHealthSnapshot());
       }
@@ -985,17 +805,18 @@ export class Daemon {
     lock: unknown;
     databasePath: string;
     health: unknown;
-    mode: DaemonMode;
-    admittedMethods: string[] | null;
+    mode: "NORMAL";
+    admittedMethods: null;
     blockingFindings: BlockingFinding[];
   } {
     return {
       lock: this.lock.read(),
       databasePath: this.cp.config.databasePath,
       health: readJson(join(this.options.stateDir, "health.json")),
-      mode: this.#mode,
-      admittedMethods: this.#mode === "BOOTSTRAP" ? [...BOOTSTRAP_OPERATOR_METHODS].sort() : null,
-      blockingFindings: this.#mode === "BOOTSTRAP" ? this.#bootstrapBlocking : [],
+      // The parked mode is gone; the fields stay so the status shape does not move for its readers.
+      mode: "NORMAL",
+      admittedMethods: null,
+      blockingFindings: [],
     };
   }
 
@@ -1325,12 +1146,7 @@ export class Daemon {
     return allow(ReasonCode.OK, { project, ...registered.value });
   }
 
-  /**
-   * `options.bootstrapDoor` is supplied by the process that owns socket plumbing, not built
-   * here: the daemon decides *whether* a parked door is admissible, the caller decides what a
-   * door is. Omitting it keeps the historical behaviour exactly — deny, release, exit.
-   */
-  async start(options: DaemonStartOptions = {}): Promise<Decision<ReconcileReport>> {
+  async start(): Promise<Decision<ReconcileReport>> {
     const startedAt = this.cp.clock.nowIso();
     // A lock the caller took before it opened anything is this daemon's already, for this one start. A
     // repeat call does not inherit it: it acquires, and `acquire` refuses a lock this instance holds.
@@ -1392,36 +1208,20 @@ export class Daemon {
       await this.reapReviewerEgress();
       // No capacity measurement and no host or git probe here: they run once this start has returned (below), so
       // a provider CLI that hangs or a slow checkout delays no door. The startup doctor reports them as deferred.
-      let report = await this.reconcile({ measureCapacity: false, probeHost: false });
+      const report = await this.reconcile({ measureCapacity: false, probeHost: false });
       this.writeHealth(report);
 
       if (report.doctorStatus === "BLOCKED" || report.doctorStatus === "ERROR") {
         const reasonCode =
           report.doctorStatus === "BLOCKED" ? ReasonCode.DOCTOR_BLOCKED : ReasonCode.DOCTOR_ERROR;
-        const parks = options.bootstrapDoor !== undefined && canParkForBootstrap(report.blockingFindings);
-        // #1189 D1 — before it parks or refuses, while it still holds the lock: what it waits on.
-        const stall = this.recordStartStall(report, parks ? "PARKED" : "REFUSED");
-
-        if (parks && options.bootstrapDoor) {
-          const promoted = await this.parkForBootstrap(report, options.bootstrapDoor);
-          if (promoted) {
-            report = promoted;
-          } else {
-            this.recordStartupFailure(reasonCode, { reconcile: report, stall });
-            this.uninstallContinuityCoordinator();
-            this.cp.doctor.clearSupplementalFindings(this.#doctorSupplier);
-            this.#giveBackLockUnlessCallerHoldsIt();
-            this.#startedAt = null;
-            return deny(reasonCode, "startup doctor did not permit dispatch resume", { reconcile: report });
-          }
-        } else {
-          this.recordStartupFailure(reasonCode, { reconcile: report, stall });
-          this.uninstallContinuityCoordinator();
-          this.cp.doctor.clearSupplementalFindings(this.#doctorSupplier);
-          this.#giveBackLockUnlessCallerHoldsIt();
-          this.#startedAt = null;
-          return deny(reasonCode, "startup doctor did not permit dispatch resume", { reconcile: report });
-        }
+        // #1189 D1 — before it refuses, while it still holds the lock: what it waits on.
+        const stall = this.recordStartStall(report);
+        this.recordStartupFailure(reasonCode, { reconcile: report, stall });
+        this.uninstallContinuityCoordinator();
+        this.cp.doctor.clearSupplementalFindings(this.#doctorSupplier);
+        this.#giveBackLockUnlessCallerHoldsIt();
+        this.#startedAt = null;
+        return deny(reasonCode, "startup doctor did not permit dispatch resume", { reconcile: report });
       }
 
       // From here the doors open before the checks that say whether work may proceed have run: every repository's
@@ -2514,8 +2314,8 @@ export class Daemon {
       startedAt: this.#startedAt,
       at: this.cp.clock.nowIso(),
       continuityMode: this.cp.continuity.mode(),
-      mode: this.#mode,
-      blockingFindings: this.#bootstrapBlocking,
+      mode: "NORMAL",
+      blockingFindings: [],
       startStall: this.#startStall,
       // Whether work may run (`WorkReadiness`): `readyAt` is when the work this start held was first released, its
       // deferred checks and the database's full integrity check having passed; null until then.
@@ -2624,13 +2424,12 @@ export class Daemon {
    * threshold) as a CEO incident. It moves no run. Its notice stays PENDING for the CEO's Buzz route, which a
    * serving daemon runs; a failure here is recorded on the stall and never changes why the start was refused.
    */
-  private recordStartStall(report: ReconcileReport, phase: "REFUSED" | "PARKED"): StartStall | { error: string } {
+  private recordStartStall(report: ReconcileReport): StartStall | { error: string } {
     let stall: StartStall;
     try {
-      // A refusal is the next crash-loop failure; a park holds its lock and is not one.
-      const crashLoop = phase === "REFUSED" &&
-        this.readCrashLoop().failures + 1 >= (this.options.crashLoopThreshold ?? 3);
-      stall = describeStartStall(this.cp, report.blockingFindings, phase, crashLoop);
+      // A refusal is the next crash-loop failure.
+      const crashLoop = this.readCrashLoop().failures + 1 >= (this.options.crashLoopThreshold ?? 3);
+      stall = describeStartStall(this.cp, report.blockingFindings, crashLoop);
     } catch (error) {
       return { error: safeErrorMessage(error) };
     }
@@ -2661,171 +2460,8 @@ export class Daemon {
     return { failures, backoffSeconds: backoffSecondsFor(failures) };
   }
 
-  /**
-   * Hold the lock, serve only the capacity door, and re-run the doctor after each observation
-   * that lands. Returns the promoting report, or null if the park was abandoned.
-   *
-   * Parking rather than exiting is the whole point. The exit path increments the shared
-   * crash-loop record and a later attempt meets DAEMON_ALREADY_RUNNING, so an operator
-   * applying the documented remedy between two exits would be answering a daemon that then
-   * refuses to start for an unrelated reason. No release and no exit also means the invariant
-   * a live socket implies a held lock is preserved rather than restated: `executeOperatorRequest`
-   * still refuses everything when `lock.held()` is false, parked or not.
-   *
-   * The continuity coordinator stays uninstalled for the whole park. A parked daemon has not
-   * passed its doctor, so it must not be reacting to capacity events by moving bindings.
-   */
-  private async parkForBootstrap(
-    blocked: ReconcileReport,
-    open: () => Promise<BootstrapDoor>,
-  ): Promise<ReconcileReport | null> {
-    this.uninstallContinuityCoordinator();
-    this.#mode = "BOOTSTRAP";
-    this.#bootstrapBlocking = blocked.blockingFindings;
-    this.writeHealth(blocked);
-    this.cp.audit.record({
-      kind: "DAEMON_BOOTSTRAP_PARKED",
-      reasonCode: ReasonCode.DAEMON_BOOTSTRAP_MODE,
-      evidence: {
-        pid: process.pid,
-        blockingFindings: blocked.blockingFindings,
-        admittedMethods: [...BOOTSTRAP_OPERATOR_METHODS].sort(),
-      },
-    });
-
-    let door: BootstrapDoor | null = null;
-    // Every pass that mutates contributes to what this start did. A report carrying only the
-    // last sweep says the start did less than it did.
-    let applied = blocked;
-    try {
-      // Arm before the door opens. A door that admits an observation the instant it binds must
-      // not be able to signal a park that has not started counting yet.
-      let consumed = this.#bootstrapSignal;
-      door = await open();
-      for (;;) {
-        if (this.#bootstrapAbandoned) return null;
-        if (this.#bootstrapSignal === consumed) {
-          await this.awaitBootstrapSignal();
-          continue;
-        }
-        // Consume every signal outstanding at this moment, not one: the re-check below reads
-        // current state, so two observations that arrived together are answered by one pass.
-        consumed = this.#bootstrapSignal;
-
-        // The doctor alone, not `reconcile()`. That sweep expires claims and outbox messages,
-        // reclaims finalization leases, marks dead sessions ERROR and abandons orphaned
-        // executions — startup actions a healthy daemon performs exactly once. Repeating them
-        // on every operator observation destroys state a started daemon would have kept, and
-        // the park has neither the delivery timer nor the continuity coordinator that make
-        // those sweeps safe to act on.
-        const doctorReport = await this.cp.doctor.run("system");
-        if (this.#bootstrapAbandoned) return null;
-        let blockingFindings = blockingFindingsOf(doctorReport);
-
-        if (doctorReport.status !== "BLOCKED" && doctorReport.status !== "ERROR") {
-          const swept = await this.reconcile();
-          if (this.#bootstrapAbandoned) return null;
-          if (swept.doctorStatus !== "BLOCKED" && swept.doctorStatus !== "ERROR") {
-            this.cp.audit.record({
-              kind: "DAEMON_BOOTSTRAP_PROMOTED",
-              evidence: { pid: process.pid, doctorStatus: swept.doctorStatus },
-            });
-            // Only here: an abandoned park is followed by stop(), which has already uninstalled.
-            this.installContinuityCoordinator();
-            return { ...mergeReconciled(applied, swept), bootstrapParked: true };
-          }
-          // The sweep ran and the doctor still blocks. Its mutations happened, so they belong
-          // to whatever report this start eventually produces.
-          applied = mergeReconciled(applied, swept);
-          blockingFindings = swept.blockingFindings;
-        }
-
-        // One site, both branches. Re-read the park's own precondition: a block can drift into
-        // one no observation can clear, and the finding this exists for —
-        // CTO_BINDING_POINTS_AT_DEAD_SESSION — is raised only after a session's lifecycle is
-        // ERROR, which is something the sweep above does and the doctor-only pass never can.
-        // Checking only where the finding cannot appear is not checking.
-        if (!canParkForBootstrap(blockingFindings)) {
-          this.cp.audit.record({
-            kind: "DAEMON_BOOTSTRAP_ABANDONED",
-            reasonCode: ReasonCode.DAEMON_BOOTSTRAP_MODE,
-            evidence: { pid: process.pid, blockingFindings },
-          });
-          return null;
-        }
-
-        this.#bootstrapBlocking = blockingFindings;
-        this.writeHealth(null);
-      }
-    } finally {
-      this.#mode = "NORMAL";
-      this.#bootstrapBlocking = [];
-      this.#bootstrapWaiter = null;
-      this.#bootstrapAbandoned = false;
-      this.#bootstrapSignal = 0;
-      // The door closes before this returns, on both exits. The promoting caller opens the
-      // real operator socket on the same path, and an abandoned park must not leave a
-      // restricted listener behind a released lock.
-      await door?.close();
-    }
-  }
-
-  /**
-   * Sleep until an observation arrives, or until the re-check interval expires — whichever is
-   * first. The timeout exists because the operator door must not be the only way out: a
-   * capacity/coverage block is exactly what an automatic collector can also clear, and the
-   * release-and-exit path this replaces got that re-read for free from the supervisor restarting
-   * the process.
-   *
-   * A contradicted conversation parks here too now, and that one the timer cannot clear — only an
-   * adjudication can, which is why that door signals this waiter the way the capacity door does.
-   * The timer is then a re-read that finds the same finding, not a way out.
-   */
-  private async awaitBootstrapSignal(): Promise<void> {
-    const intervalMs = this.options.bootstrapRecheckIntervalMs ?? DEFAULT_CAPACITY_REFRESH_MS;
-    let timer: NodeJS.Timeout | null = null;
-    try {
-      await new Promise<void>((resolve) => {
-        this.#bootstrapWaiter = resolve;
-        timer = setTimeout(() => {
-          void this.refreshCapacitySensors()
-            .catch(() => undefined)
-            .finally(() => this.wakeBootstrap("OBSERVED"));
-        }, intervalMs);
-        // A parked daemon is waiting on a human or a collector, never on this timer.
-        timer.unref?.();
-      });
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
-  }
-
   #giveBackLockUnlessCallerHoldsIt(): void {
     if (!this.#lockIsTheCallers) this.lock.release();
-  }
-
-  /**
-   * The decision to stop, taken before anything else a stop does. A start parked for the bootstrap door
-   * would otherwise go on to promote while the stop drains workers (the abandon was only recorded once the
-   * drain ended): resuming runs, starting timers and writing DAEMON_STARTED after the stop had begun. Marking
-   * the park abandoned first, synchronously, means no promotion can follow; `stop()` records it again, which
-   * changes nothing.
-   */
-  beginStop(): void {
-    this.wakeBootstrap("ABANDONED");
-  }
-
-  /**
-   * Record the signal first, deliver second. `stop()` can land while the park is inside its
-   * re-check with no waiter armed, so the abandon is latched rather than delivered — the loop
-   * reads it on both sides of the re-check, whether that re-check would have slept or promoted.
-   */
-  private wakeBootstrap(reason: "OBSERVED" | "ABANDONED"): void {
-    if (reason === "ABANDONED") this.#bootstrapAbandoned = true;
-    this.#bootstrapSignal += 1;
-    const waiter = this.#bootstrapWaiter;
-    this.#bootstrapWaiter = null;
-    waiter?.();
   }
 
   /**
@@ -2853,7 +2489,6 @@ export class Daemon {
       drainFailure = error;
     }
     const verdictKnown = workers !== null && typeof workers?.gitStopped === "boolean";
-    this.wakeBootstrap("ABANDONED");
     for (const timer of this.#timers) clearInterval(timer);
     this.#timers = [];
     // No daemon serves this control plane once it stops, and what its start set off in the background ends: its full
@@ -3082,29 +2717,6 @@ const requiredOperatorString = (
   return typeof value === "string" && value.length > 0
     ? allow(ReasonCode.OK, value)
     : invalidOperatorParam(name, value);
-};
-
-/**
- * A non-empty list of observation ids, over the wire.
- *
- * Non-empty because an adjudication that cites nothing is the assertion this vocabulary exists to
- * refuse; the coordinator rejects it too, and refusing here tells the operator which parameter was
- * wrong rather than which invariant they tripped.
- */
-const requiredOperatorIntegerList = (
-  params: Record<string, unknown>,
-  name: string,
-): Decision<number[]> => {
-  const value = params[name];
-  if (!Array.isArray(value) || value.length === 0) return invalidOperatorParam(name, value);
-  const out: number[] = [];
-  for (const entry of value) {
-    if (typeof entry !== "number" || !Number.isSafeInteger(entry) || entry < 1) {
-      return invalidOperatorParam(name, entry);
-    }
-    out.push(entry);
-  }
-  return allow(ReasonCode.OK, out);
 };
 
 const operatorStringRecord = (value: unknown): Decision<Record<string, string>> => {

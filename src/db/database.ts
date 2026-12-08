@@ -160,12 +160,10 @@ export interface DbOpenOptions {
   integrityCheck?: "integrity_check" | "quick_check";
 }
 const EVIDENCE_WRITE_MINT: unique symbol = Symbol("evidence-write-mint");
-const TURN_MATERIALIZATION_MINT: unique symbol = Symbol("turn-materialization-mint");
 const RUN_STATE_TRANSITION_MINT: unique symbol = Symbol("run-state-transition-mint");
 
 /** Issuance follows the file rather than a connection, so a second Db cannot remint authority. */
 const ISSUED_EVIDENCE_WRITE_PORTS = new Set<string>();
-const ISSUED_TURN_MATERIALIZATION_AUTHORITIES = new Set<string>();
 const ISSUED_RUN_STATE_TRANSITION_AUTHORITIES = new Set<string>();
 
 /**
@@ -194,39 +192,6 @@ class EvidenceWritePortToken {
 }
 
 export type EvidenceWritePort = EvidenceWritePortToken;
-
-/**
- * Opaque authority held by the turn coordinator, and issued once per database.
- *
- * Without it `materializeTurn` was a public method taking an arbitrary closure and an arbitrary
- * tuple, so anything holding a `Db` could raise the marker for whatever it wanted to write. The
- * trigger then stopped only a caller who wrote settlement columns *without* wrapping the write —
- * which is to say it stopped a mistake and not an untrusted writer. The schema comment claiming
- * it was "in the same shape as the run-state and evidence guards" was describing this class
- * before it existed.
- */
-class TurnMaterializationAuthorityToken {
-  readonly #minted = true;
-  readonly #db: Db;
-
-  constructor(mint: symbol, db: Db) {
-    this.#db = db;
-    if (mint !== TURN_MATERIALIZATION_MINT) {
-      fail(
-        ReasonCode.COMPLETION_AUTHORITY_DENIED,
-        "a turn-materialization authority cannot be constructed outside its issuer",
-        {},
-      );
-    }
-  }
-
-  static belongsTo(value: unknown, db: Db): value is TurnMaterializationAuthority {
-    if (typeof value !== "object" || value === null || !(#minted in value)) return false;
-    return value.#db === db;
-  }
-}
-
-export type TurnMaterializationAuthority = TurnMaterializationAuthorityToken;
 
 /**
  * Opaque authority held by the run engine. It turns on the connection-local marker only
@@ -301,15 +266,6 @@ export class Db {
   #evidenceWriteMarkerDepth = 0;
   #schemaMigrationMarkerDepth = 0;
   #runStateTransitionMarkers: Array<{ runId: string; toState: string }> = [];
-  /**
-   * The turn whose settlement columns may move, and the exact tuple they may move to.
-   *
-   * Bound to both, not just to the turn: a marker that authorised "any update to this row" would
-   * let the materializer's own transaction be the cover for a different write. What the ledger
-   * has to be able to say is that a settlement came from an observation, and the tuple is the
-   * part of that claim a trigger can check.
-   */
-  #turnMaterializationMarkers: Array<{ turnRequestId: string }> = [];
   #ingressClaimMarkers: Array<{ channel: string; nonce: string; claimJson: string }> = [];
   #ingressDeleteMarkers: Array<{ channel: string }> = [];
   /** The one succession a peer-message carry may record, while the self-claim's carry writes. */
@@ -428,10 +384,8 @@ export class Db {
       const marker = this.#runStateTransitionMarkers[this.#runStateTransitionMarkers.length - 1];
       return marker && marker.runId === runId && marker.toState === toState ? 1 : 0;
     });
-    this.#raw.function("acp_turn_materialization_authorized", (turnRequestId: unknown) => {
-      const marker = this.#turnMaterializationMarkers[this.#turnMaterializationMarkers.length - 1];
-      return marker && marker.turnRequestId === turnRequestId ? 1 : 0;
-    });
+    // The canonical turn ledger's writer is gone (#1551); its triggers still call this, and nothing may settle a turn.
+    this.#raw.function("acp_turn_materialization_authorized", () => 0);
     this.#raw.function("acp_ingress_claim_authorized", (channel: unknown, nonce: unknown, claimJson: unknown) => {
       const marker = this.#ingressClaimMarkers[this.#ingressClaimMarkers.length - 1];
       return marker && marker.channel === channel && marker.nonce === nonce && marker.claimJson === claimJson ? 1 : 0;
@@ -991,7 +945,7 @@ export class Db {
 
   /** Claimed by ArtifactStore while the composition root is still being constructed. */
   /** What *this* handle issued, so closing it releases its own slots and nobody else's. */
-  readonly #issuedHere = new Set<"evidence" | "materialization" | "runState">();
+  readonly #issuedHere = new Set<"evidence" | "runState">();
 
   /**
    * Releases registered by capability issuers that live in other modules.
@@ -1021,26 +975,6 @@ export class Db {
     return new EvidenceWritePortToken(EVIDENCE_WRITE_MINT, this);
   }
 
-  /**
-   * Claimed by the turn coordinator at construction; raw callers never receive this capability.
-   *
-   * Issued once per database file, for the same reason the evidence port is: a second holder is a
-   * second materializer, and "the outcome is computed from the observations" stops being a
-   * property of the ledger the moment two things can decide it.
-   */
-  claimTurnMaterializationAuthority(): TurnMaterializationAuthority {
-    if (ISSUED_TURN_MATERIALIZATION_AUTHORITIES.has(this.identity)) {
-      fail(
-        ReasonCode.COMPLETION_AUTHORITY_DENIED,
-        "turn-materialization authority was already issued for this database",
-        {},
-      );
-    }
-    ISSUED_TURN_MATERIALIZATION_AUTHORITIES.add(this.identity);
-    this.#issuedHere.add("materialization");
-    return new TurnMaterializationAuthorityToken(TURN_MATERIALIZATION_MINT, this);
-  }
-
   /** Claimed by RunEngine at construction; raw callers never receive this capability. */
   claimRunStateTransitionAuthority(): RunStateTransitionAuthority {
     if (ISSUED_RUN_STATE_TRANSITION_AUTHORITIES.has(this.identity)) {
@@ -1053,45 +987,6 @@ export class Db {
     ISSUED_RUN_STATE_TRANSITION_AUTHORITIES.add(this.identity);
     this.#issuedHere.add("runState");
     return new RunStateTransitionAuthorityToken(RUN_STATE_TRANSITION_MINT, this);
-  }
-
-  /**
-   * The sole transaction-shaped opening for a state update. Evidence and the outbox envelope
-   * are written before the marker permits `UPDATE runs SET state`, so any failure rolls all
-   * three facts back together rather than leaving a naked state edge behind.
-   */
-  /**
-   * Runs a turn materialization with the marker its trigger requires.
-   *
-   * The marker is connection-local and lives only for this call, so a raw SQL caller can invoke
-   * `acp_turn_materialization_authorized` and cannot make it answer true. That is the same shape
-   * the run-state and evidence guards already use, and the reason the trigger is a property of
-   * the database rather than a rule the coordinator remembers.
-   *
-   * It names the turn and not the columns. Unlike `applyRunStateTransition`, whose marker carries
-   * the target state and so can refuse a transition it did not authorise, one materialization
-   * spans three tables and has no tuple they share. The guarantee is therefore that a
-   * materialization of one turn cannot authorise a write to another — not that the values written
-   * to this one were the right ones.
-   */
-  materializeTurn<T>(
-    authority: TurnMaterializationAuthority,
-    into: { turnRequestId: string },
-    write: () => T,
-  ): T {
-    if (!TurnMaterializationAuthorityToken.belongsTo(authority, this)) {
-      fail(
-        ReasonCode.COMPLETION_AUTHORITY_DENIED,
-        "settling a turn requires the authority held by the turn coordinator",
-        {},
-      );
-    }
-    this.#turnMaterializationMarkers.push(into);
-    try {
-      return write();
-    } finally {
-      this.#turnMaterializationMarkers.pop();
-    }
   }
 
   /** The ingress guard mints a token for one validated row and the exact claim bytes. */
@@ -1384,9 +1279,6 @@ export class Db {
    */
   private releaseIssuedCapabilities(): void {
     if (this.#issuedHere.has("evidence")) ISSUED_EVIDENCE_WRITE_PORTS.delete(this.identity);
-    if (this.#issuedHere.has("materialization")) {
-      ISSUED_TURN_MATERIALIZATION_AUTHORITIES.delete(this.identity);
-    }
     if (this.#issuedHere.has("runState")) ISSUED_RUN_STATE_TRANSITION_AUTHORITIES.delete(this.identity);
     this.#issuedHere.clear();
     for (const release of this.#releases) release();

@@ -82,11 +82,8 @@ credential you manage yourself, such as the token of a foreground daemon you sta
 empty still wins and is refused), refuse anything but a non-empty regular 0600 file you own (no
 symlink), and read nothing when neither variable is set. CTO launch shells unset both variables.
 
-A lock read is weaker evidence than a socket answer in two ways: it does not check that its
-pid is alive, and a parked daemon holds its lock exactly like a dispatching one. A daemon
-reporting `mode: "BOOTSTRAP"` is parked and serving only the capacity door; see
-[provider capacity source](capacity-source.md). `~/.agent-control-plane/health.json` carries
-the same `mode` without needing the token.
+A lock read is weaker evidence than a socket answer: it does not check that its pid is alive.
+`~/.agent-control-plane/health.json` is readable without the token.
 
 ### Reading why a run's review repeated
 

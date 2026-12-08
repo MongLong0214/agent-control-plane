@@ -88,7 +88,7 @@ import {
 } from "../registry/canonical-cto-reattach.ts";
 import { recordedStartIsLive } from "../session/runtime-lineage.ts";
 import { readOneJsonLineRequest } from "./local-socket-framing.ts";
-import type { BuzzMessageIngressOptions, DaemonOwnerReplyConsumer, LocalBuzzMessageIngress } from "../buzz/buzz-daemon.ts";
+import type { BuzzMessageIngressOptions, LocalBuzzMessageIngress } from "../buzz/buzz-daemon.ts";
 import {
   assertBuzzChannelMatchesSubscriberRooms,
   assertCanonicalRoomsAreSubscribed,
@@ -99,7 +99,6 @@ import {
   judgeBuzzMentionIdentity,
   rejudgeBuzzMentionSubscriberOnBindingSwitch,
   startDaemonBuzzMentionSubscriber,
-  startDaemonOwnerReplyConsumer,
   subscribedBuzzRoomsFrom,
   wakeRoleHolder,
 } from "../buzz/buzz-daemon.ts";
@@ -1925,20 +1924,6 @@ export const startOperatorSocket = async (
   };
 };
 
-/**
- * The listener a parked daemon serves. It is the operator socket with the Hermes bootstrap
- * extension withheld: `bootstrap.hermes` constitutes CEO (`hermes-bootstrap.ts`), which is not
- * something a daemon that has not passed its startup doctor may hand out. Every other
- * restriction is the daemon's — `BOOTSTRAP_OPERATOR_METHODS` decides what a parked daemon
- * answers, so the transport never becomes a second, divergent opinion about what is admitted.
- */
-export const startBootstrapOperatorDoor = (
-  daemon: Pick<Daemon, "handleOperatorRequest" | "lock">,
-  stateDir: string,
-  credential: LocalOperatorCredential,
-  options: Omit<LocalOperatorSocketOptions, "bootstrapHermes" | "adoptHermesIncumbent" | "adoptHermesIncumbentOwnerAllowed" | "canonicalCto"> = {},
-): Promise<LocalOperatorListener> => startOperatorSocket(daemon, stateDir, credential, options);
-
 const startMcpSocket = async (
   path: string,
   token: string,
@@ -3704,7 +3689,6 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
       resolve();
     };
   });
-  let ownerReplies: DaemonOwnerReplyConsumer | null = null;
 
   let operator: LocalOperatorListener | null = null;
   let canonicalSelfClaim: CanonicalSelfClaimListener | null = null;
@@ -3728,11 +3712,8 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
       cleanupStarted = true;
       process.stdout.write(`\nshutting down on ${signal}\n`);
       const stopped = await gracefulStop(startTracker, {
-        // The decision to stop closes off a bootstrap promotion first, before the drain below can run.
-        begin: () => daemon.beginStop(),
         closeListeners: async () => {
           if (hermesAutoAdoptionTimer) clearInterval(hermesAutoAdoptionTimer);
-          ownerReplies?.close();
           buzzMentionSubscriber?.close();
           await buzzMessageIngress?.close();
           await buzzActorIngress?.close();
@@ -3798,39 +3779,15 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
     return shuttingDown;
   };
 
-  // Installed before `start()`, not after. A daemon that parks has not returned from `start()`,
-  // and only `daemon.stop()` releases the single-instance lock. Without a handler here a
-  // supervisor's SIGTERM is a default kill that leaves the lock file behind, and
-  // `install-launchd.sh upgrade` and `rollback` both wait for that file to disappear before
-  // they will touch the database — so a parked daemon would fail every deploy on the host this
-  // whole change exists for.
+  // Installed before `start()`, not after: only `daemon.stop()` releases the single-instance lock, and a
+  // supervisor's SIGTERM during a start would otherwise be a default kill that leaves the lock file behind.
   process.on("SIGTERM", () => void shutdown("SIGTERM"));
   process.on("SIGINT", () => void shutdown("SIGINT"));
   // The full handlers are in place before the early ones come off, so there is no instant with none. A stop
   // that arrived while the database was already open is run now, as the stop it was.
   dropEarlyStop();
 
-  const startPromise = startTracker.track(
-    daemon.start({
-      bootstrapDoor: async () => {
-        // Parked: the start now settles only when a stop wakes it. The door's close is the end of the park,
-        // by promotion (the start goes on, and writes) or by abandonment; from then on a stop waits for it.
-        startTracker.park();
-        const door = await startBootstrapOperatorDoor(
-          daemon,
-          stateDir,
-          { token: operatorToken, peerId: `cli:${operatorActor}`, actor: operatorActor },
-          { mcpToken },
-        );
-        return {
-          close: async () => {
-            startTracker.resume();
-            await door.close();
-          },
-        };
-      },
-    }),
-  );
+  const startPromise = startTracker.track(daemon.start());
   // A stop recorded while the database was already open is handed over here, to the one shutdown: it waits
   // for the start just begun, then stops. SIGTERM and SIGINT together are still one shutdown (the guard).
   if (stopRequested) void shutdown("SIGTERM");
@@ -4131,10 +4088,6 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
         }
       }
     }
-    // #1036 — the owner-reply consumer, next to the subscriber it publishes through. Started on
-    // every deployment, subscriber or not: an item it cannot deliver is still recorded as such.
-    ownerReplies = startDaemonOwnerReplyConsumer(cp, buzzMentionSubscriber);
-    process.stdout.write("owner-reply consumer started\n");
     // #1441, #1442, #1445 — rows the removed routes left behind stay as they are until `agentcpd-state expire-stale`
     // classifies them; nothing here reads or moves them.
     const stale = staleRowCount(cp.db);

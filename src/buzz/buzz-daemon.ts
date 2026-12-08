@@ -7,10 +7,8 @@ import type { ControlPlane } from "../app/control-plane.ts";
 import { SELF_CLAIM_EXECUTOR_KIND, canonicalBuzzChannelFor, unsubscribedRoomRefusal, type CanonicalAdoptableSession, type SubscribedBuzzRooms } from "../registry/canonical-self-claim.ts";
 import { BuzzBindChallenges, buzzBindContentOf } from "./buzz-bind-challenge.ts";
 import { watchChannelReceipts, type ChannelQueueDeps } from "./buzz-channel-queue.ts";
-import { BUZZ_MENTION_ADDRESSED_TO, nativeStallReporter, nativeSubscriberScheduler, startBuzzMentionSubscriberFromStateDir, type BuzzMentionAdmission, type BuzzMentionAdmissionReporter, type BuzzMentionAdmissionRequest, type BuzzMentionDeliveryBinding, type BuzzMentionIdentityJudgement, type BuzzMentionRegistry, type BuzzMentionSink, type BuzzMentionStallReport, type BuzzMentionStallReporter, type BuzzMentionStallRouter, type BuzzMentionSubscriberHandle, type BuzzMentionVerdict, type BuzzRelaySocketFactory, type BuzzSubscriberIdentityRooms, type BuzzSubscriberScheduler } from "./buzz-mention-subscriber.ts";
-import { OwnerReplyConsumer, type OwnerReplyTimers } from "../conversation/owner-reply-consumer.ts";
+import { BUZZ_MENTION_ADDRESSED_TO, nativeStallReporter, startBuzzMentionSubscriberFromStateDir, type BuzzMentionAdmission, type BuzzMentionAdmissionReporter, type BuzzMentionAdmissionRequest, type BuzzMentionDeliveryBinding, type BuzzMentionIdentityJudgement, type BuzzMentionRegistry, type BuzzMentionSink, type BuzzMentionStallReport, type BuzzMentionStallReporter, type BuzzMentionStallRouter, type BuzzMentionSubscriberHandle, type BuzzMentionVerdict, type BuzzRelaySocketFactory, type BuzzSubscriberIdentityRooms, type BuzzSubscriberScheduler } from "./buzz-mention-subscriber.ts";
 import { NotificationKind } from "../ceo/production-gate.ts";
-import { canonicalTurnTarget } from "../conversation/canonical-turn-target.ts";
 import { type Decision, allow, deny } from "../core/errors.ts";
 import { readCeoRecord } from "../session/ceo-buzz-identity.ts";
 import { isReasonCode, ReasonCode } from "../core/reason-codes.ts";
@@ -216,19 +214,7 @@ export const createBuzzMessageIngress = (
     throw new Error("Buzz message ingress requires a non-empty signing secret");
   }
 
-  // The second argument is #858's other half. `IngressGuard` stores a claim's canonical target
-  // only when it is given a resolver, and this composition never was -- so the live Buzz claim
-  // (`msg_b4177e7ec603...`, 2026-09-13) carries `deliveryStatus`, three digests and no
-  // `canonicalTarget`, and `canonicalTargetForClaim("buzz", nonce)` can only answer null for it.
-  // Without this line the bridge below is a call that always refuses: a writer that cannot write.
-  const guard = new IngressGuard(cp.db, cp.clock, cp.audit, { buzz: policy }, {
-    canonicalTargetForClaim: (identity) => {
-      const target = canonicalTurnTarget(cp);
-      return target
-        ? { turnRequestId: identity.turnRequestId, promptDigest: identity.promptDigest, ...target }
-        : null;
-    },
-  });
+  const guard = new IngressGuard(cp.db, cp.clock, cp.audit, { buzz: policy });
   // `policy.allowedActors` is the relay credential's list and admits every ACTIVE Buzz channel
   // identity; `ownerActors` is who may speak to the CEO as the owner. Passing the first for the
   // second is the defect this argument exists to make impossible to write by accident.
@@ -389,28 +375,6 @@ export const createBuzzMessageIngress = (
         );
       }
       return allow(enqueued.reasonCode, { messageId: enqueued.value.messageId });
-    },
-    // #858. The ingress claim is the ledger `IngressGuard` writes; this is the one it does not.
-    // The target is read back from the claim rather than resolved a second time -- the guard
-    // stored what was decided, and a binding that fails over between the claim and this call must
-    // not silently retarget the turn.
-    materializeTurn: ({ channel, nonce, prompt, payload }) => {
-      const query = guard.canonicalTargetForClaim(channel, nonce);
-      if (!query) {
-        return deny(
-          ReasonCode.CONVERSATION_TARGET_UNVERIFIED,
-          "the claim names no canonical target, so no canonical turn can name one either",
-          { channel, nonce },
-        );
-      }
-      const claimed = cp.conversation.claim({
-        targetActorId: query.targetActorId,
-        prompt,
-        sources: [{ channel, nonce, attempt: 1, payload }],
-      });
-      return claimed.allowed
-        ? allow(ReasonCode.OK, undefined)
-        : deny(claimed.reasonCode, claimed.message, claimed.evidence);
     },
     wakeRole: async (roleKey) =>
       roleConversation
@@ -1306,54 +1270,6 @@ export const rejudgeBuzzMentionSubscriberOnBindingSwitch = (
       running()?.rejudge();
     });
   });
-};
-
-/** The running owner-reply consumer and the wake-ups wired to it. */
-export interface DaemonOwnerReplyConsumer {
-  readonly consumer: OwnerReplyConsumer;
-  /** The startup sweep, for a caller that wants to wait for it. Main does not. */
-  readonly started: Promise<void>;
-  close(): void;
-}
-
-/**
- * Main's owner-reply consumer (#1036), beside the mention subscriber whose identities and
- * connections it publishes through, so it shares that subscriber's relay and configuration.
- *
- * Woken three ways and no other: when the coordinator commits a settlement that wrote a new item,
- * when an identity's relay connection authenticates (first connect and every reconnect), and once
- * now, at startup. A deployment with no subscriber still runs it, because an owed item must still
- * get its one `OWNER_REPLY_UNDELIVERABLE_NO_TRANSPORT` row.
- */
-export const startDaemonOwnerReplyConsumer = (
-  cp: ControlPlane,
-  subscriber: BuzzMentionSubscriberHandle | null,
-  options: { timers?: OwnerReplyTimers; publishTimeoutMs?: number } = {},
-): DaemonOwnerReplyConsumer => {
-  const replies = subscriber !== null && subscriber.socketCount > 0 ? subscriber.replies : null;
-  const consumer = new OwnerReplyConsumer({
-    db: cp.db,
-    clock: cp.clock,
-    audit: cp.audit,
-    buzz: replies,
-    timers: options.timers ?? nativeSubscriberScheduler(),
-    ...(options.publishTimeoutMs === undefined ? {} : { publishTimeoutMs: options.publishTimeoutMs }),
-    onError: (error) => {
-      process.stderr.write(`owner-reply consumer: ${error instanceof Error ? error.message : String(error)}\n`);
-    },
-  });
-  const stopSettlementWake = cp.conversation.onOwnerReplyEnqueued(() => void consumer.wake("DUE"));
-  const stopRelayWake = replies?.onAuthenticated(() => void consumer.wake("RELAY")) ?? (() => undefined);
-  const started = consumer.start();
-  return {
-    consumer,
-    started,
-    close: () => {
-      stopSettlementWake();
-      stopRelayWake();
-      consumer.close();
-    },
-  };
 };
 
 /**

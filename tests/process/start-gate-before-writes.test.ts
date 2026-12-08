@@ -468,20 +468,16 @@ describe("the gate before the database is opened (judgeStartBeforeOpening)", () 
     process.env["TMPDIR"] = scratch;
     const left = (): string[] => readdirSync(scratch).filter((name) => name.startsWith("acp-db-snapshot-"));
     try {
-      const { withDatabaseSnapshot, withDatabaseSnapshotAsync } = await import("../../src/db/database-snapshot.ts");
+      const { withDatabaseSnapshot } = await import("../../src/db/database-snapshot.ts");
       const user = (copy: Database.Database): number => Number(copy.pragma("user_version", { simple: true }));
 
       expect(withDatabaseSnapshot(database, user)).toBeGreaterThan(0);
       expect(left()).toEqual([]);
-      expect(await withDatabaseSnapshotAsync(database, user)).toBeGreaterThan(0);
-      expect(left()).toEqual([]);
       // A reader that throws, and a file that is not a database.
       expect(() => withDatabaseSnapshot(database, () => { throw new Error("reader failed"); })).toThrow("reader failed");
-      await expect(withDatabaseSnapshotAsync(database, () => { throw new Error("reader failed"); })).rejects.toThrow("reader failed");
       const broken = join(root, "broken.sqlite");
       writeFileSync(broken, "not a database", { mode: 0o600 });
       expect(() => withDatabaseSnapshot(broken, user)).toThrow(/private copy/);
-      await expect(withDatabaseSnapshotAsync(broken, user)).rejects.toThrow(/private copy/);
       expect(left()).toEqual([]);
     } finally {
       if (previous === undefined) delete process.env["TMPDIR"];
