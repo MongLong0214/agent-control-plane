@@ -65,9 +65,10 @@ export interface BootstrapCtoStaffingPorts {
   readonly sessions: Pick<SessionRegistry, "get">;
   readonly lifecycle: Pick<CtoLifecycle, "spawnBootstrapCto" | "probeRoleSession" | "stopRoleSession">;
   readonly runs: { get(runId: string): RunRow | null };
+  readonly recovery: BootstrapCtoRecoveryPorts;
 }
 
-/** What a same-session recovery needs beyond staffing (#246 C1b); attached by the composition root. */
+/** What a same-session recovery needs beyond staffing (#246 C1b). */
 export interface BootstrapCtoRecoveryPorts {
   readonly clock: Clock;
   readonly capacity: { refreshForDispatch(target?: DispatchCapacityTarget): Promise<Decision<void>> };
@@ -126,7 +127,6 @@ interface RecoverableBootstrapCto {
  * CTO's canonical conversation.
  */
 export class BootstrapCtoStaffing {
-  #recovery: BootstrapCtoRecoveryPorts | null = null;
   /** Roles a recovery is running for now: one at a time per role, never two holders. */
   readonly #recovering = new Set<string>();
 
@@ -135,10 +135,6 @@ export class BootstrapCtoStaffing {
     private readonly audit: AuditLog,
     private readonly ports: BootstrapCtoStaffingPorts,
   ) {}
-
-  attach(ports: { recovery?: BootstrapCtoRecoveryPorts }): void {
-    if (ports.recovery) this.#recovery = ports.recovery;
-  }
 
   /** The fixed provider dispatch admission is asked about for a fresh bootstrap CTO. */
   get provider(): string {
@@ -449,10 +445,7 @@ export class BootstrapCtoStaffing {
    * `BOOTSTRAP_CTO_RECOVERY_BACKOFF_MS` rather than spending a provider turn on every pass.
    */
   async recover(roleKey: string): Promise<Decision<RoleBinding>> {
-    const recovery = this.#recovery;
-    if (!recovery) {
-      return deny(ReasonCode.SESSION_RUNTIME_UNAVAILABLE, "no bootstrap CTO recovery is attached", { roleKey });
-    }
+    const recovery = this.ports.recovery;
     if (this.#recovering.has(roleKey)) {
       return deny(ReasonCode.CONFLICT, "a recovery of this bootstrap CTO is already running", { roleKey });
     }
@@ -484,8 +477,7 @@ export class BootstrapCtoStaffing {
    * ago. Read from the ledger, so a restart does not reset it.
    */
   backingOff(roleKey: string): boolean {
-    const clock = this.#recovery?.clock;
-    if (!clock) return false;
+    const clock = this.ports.recovery.clock;
     const refused = this.db.get<{ at: string }>(
       `SELECT refused.at FROM audit_events refused
         WHERE refused.kind = 'BOOTSTRAP_CTO_RECOVERY_REFUSED' AND refused.role_key = ?
@@ -604,8 +596,7 @@ export class BootstrapCtoStaffing {
    * `#recoverable` refuses it on that alone, after every other check has passed. Reads only.
    */
   renewalPossible(roleKey: string, generation: number): boolean {
-    const recovery = this.#recovery;
-    if (!recovery) return false;
+    const recovery = this.ports.recovery;
     if (this.#recovering.has(roleKey)) return true;
     const recoverable = this.#recoverable(recovery, roleKey);
     if (recoverable.allowed) return recoverable.value.pinnedGeneration === generation;

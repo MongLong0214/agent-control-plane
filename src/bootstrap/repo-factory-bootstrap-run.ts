@@ -10,7 +10,7 @@ import { ReasonCode } from "../core/reason-codes.ts";
 import { type ProjectManifest, manifestDigest } from "../contracts/manifest.ts";
 import type { ArtifactStore } from "../db/artifacts.ts";
 import type { Db } from "../db/database.ts";
-import { holderProvenGone } from "../daemon/single-instance.ts";
+import { holderProvenGone } from "../db/single-instance.ts";
 import { ensurePrivateDirectory } from "../db/state-preflight.ts";
 import { ArtifactKind, Role, RunKind, RunState, roleKeyFor, type RoleBinding, type RunRow } from "../domain/types.ts";
 import type { HandoffPackage } from "../cto/cto-lifecycle.ts";

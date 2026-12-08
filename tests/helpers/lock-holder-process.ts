@@ -5,7 +5,7 @@ import { join } from "node:path";
 import Database from "better-sqlite3";
 
 import { Daemon } from "../../src/daemon/daemon.ts";
-import { SingleInstanceLock } from "../../src/daemon/single-instance.ts";
+import { SingleInstanceLock } from "../../src/db/single-instance.ts";
 import { makeHarness } from "./harness.ts";
 
 /**

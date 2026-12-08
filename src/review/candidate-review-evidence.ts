@@ -8,7 +8,7 @@ import { git, readBlob } from "../git/git.ts";
 import { storedManifest } from "../registry/contract-change-plan.ts";
 import type { TaskImport } from "../run/task-import.ts";
 import { WorkerTurnEvent, workerDiffDigest, workerSuccessDigest } from "../run/worker-turn.ts";
-import type { CandidateSnapshot } from "../snapshot/candidate-snapshot.ts";
+import type { CandidateSnapshot } from "../domain/candidate-snapshot.ts";
 import type { VerificationOutputCapture, VerificationReport, VerificationResultRecord } from "../verify/verification-engine.ts";
 
 const TREE_ENTRY_LIMIT = 2000;

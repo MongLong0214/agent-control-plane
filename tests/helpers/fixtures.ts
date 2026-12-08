@@ -39,7 +39,7 @@ export const makeCore = (options: { clock?: ManualClock | Clock } = {}): CoreHar
   const db = makeDb();
   const clock = (options.clock ?? new ManualClock()) as ManualClock;
   const audit = new AuditLog(db, clock);
-  const outbox = new Outbox(db, clock, audit);
+  const outbox = new Outbox(db, clock, audit, () => false);
   const sessions = new SessionRegistry(db, clock, audit);
   return {
     db,

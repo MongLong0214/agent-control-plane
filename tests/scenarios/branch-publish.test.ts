@@ -16,7 +16,7 @@ import {
 import type { BranchPublishLimits } from "../../src/git/branch-objects.ts";
 import { NO_HUMAN_GATE_DIGEST, type GitHubClient } from "../../src/github/github-kernel.ts";
 import { WORK_SCOPE_APPROVED, WORK_SCOPE_GITHUB_TRACKED } from "../../src/run/work-scope-tracking.ts";
-import type { CandidateSnapshot } from "../../src/snapshot/candidate-snapshot.ts";
+import type { CandidateSnapshot } from "../../src/domain/candidate-snapshot.ts";
 import { FakeGitHub } from "../helpers/fake-github.ts";
 import { cleanupTempDirs, commitAll, tempDir, writeFiles } from "../helpers/fixtures.ts";
 import { GitDataGitHub, bareRemoteAt } from "../helpers/git-data-github.ts";

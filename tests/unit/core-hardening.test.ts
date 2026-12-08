@@ -22,7 +22,7 @@ import {
   CANDIDATE_SNAPSHOT_SCHEMA_ID,
   candidateSnapshotDigest,
   type CandidateSnapshot,
-} from "../../src/snapshot/candidate-snapshot.ts";
+} from "../../src/domain/candidate-snapshot.ts";
 import { cleanupTempDirs, makeCore, tempDir, seedActor } from "../helpers/fixtures.ts";
 
 afterAll(cleanupTempDirs);

@@ -7,7 +7,7 @@ import { type Decision, allow, deny } from "../core/errors.ts";
 import { readProcessStartToken } from "../core/process-argv.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
 import type { SessionLaunchCredential } from "../cto/cto-lifecycle.ts";
-import { probeSessionLiveness } from "../daemon/dead-binding-recovery.ts";
+import { probeSessionLiveness } from "../session/session-liveness.ts";
 import type { AuditLog } from "../db/audit.ts";
 import { isTerminal } from "../domain/run-state.ts";
 import { Role, type RoleBinding } from "../domain/types.ts";

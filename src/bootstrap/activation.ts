@@ -38,7 +38,7 @@ import {
 import { commitloreActivationGate } from "./commitlore-observation.ts";
 import type { RepoFactoryResult } from "./repo-factory-result.ts";
 import { parseRepoFactoryResult } from "./repo-factory-result.ts";
-import { type AdoptedCanonicalCto, CanonicalCtoBootstrapAdoptions } from "./canonical-cto-bootstrap-adoption.ts";
+import type { AdoptedCanonicalCto, CanonicalCtoBootstrapAdoptions } from "./canonical-cto-bootstrap-adoption.ts";
 
 /** Integration §13.5 — the activation facts only the control plane may state. */
 export interface ACPBootstrapActivationResult {
@@ -167,19 +167,18 @@ export class BootstrapActivation {
     private readonly doctor: Doctor,
     private readonly ceo: ProductionGate,
     private readonly outbox: Outbox,
+    /** The composition root's one adoption validator, so every door asks the same instance. */
+    adoptions: CanonicalCtoBootstrapAdoptions,
+    completionChain: BootstrapCompletionChainPort,
     private readonly residentProjects?: ResidentProjectProvisioning,
     readonly residentGenesisRequired = true,
   ) {
-    this.#adoptions = new CanonicalCtoBootstrapAdoptions({ db, bindings, sessions, projects });
-  }
-
-  #completionChain: BootstrapCompletionChainPort | null = null;
-  #adoptions: CanonicalCtoBootstrapAdoptions;
-
-  /** The composition root's one adoption validator, so every door asks the same instance. */
-  attachCanonicalAdoptions(adoptions: CanonicalCtoBootstrapAdoptions): void {
     this.#adoptions = adoptions;
+    this.#completionChain = completionChain;
   }
+
+  #completionChain: BootstrapCompletionChainPort;
+  readonly #adoptions: CanonicalCtoBootstrapAdoptions;
 
   /**
    * An adopting bootstrap's target, asked before the first mutation and again in the registration
@@ -218,10 +217,10 @@ export class BootstrapActivation {
    * #246 C3, review 1076-R1-02 — the chain a bootstrap completes on: the approval anchored as its
    * execution's identity and the stored result attributed to the attempt ledger, verified by the Repo
    * Factory runner. The finalizer asks for it itself, inside the CEO completion transaction, so no
-   * caller of the finalizer completes a bootstrap on a WRITTEN row or a stored result alone. With none
-   * attached, nothing is finalized. Returns the port it replaces.
+   * caller of the finalizer completes a bootstrap on a WRITTEN row or a stored result alone. A test
+   * stands one in for a fixture with no runner; returns the port it replaces.
    */
-  attachCompletionChain(chain: BootstrapCompletionChainPort | null): BootstrapCompletionChainPort | null {
+  attachCompletionChain(chain: BootstrapCompletionChainPort): BootstrapCompletionChainPort {
     const replaced = this.#completionChain;
     this.#completionChain = chain;
     return replaced;
@@ -701,12 +700,7 @@ export class BootstrapActivation {
 
     // #246 C3, review 1076-R1-02 — the same verified chain every completion entry requires, asked here
     // in the transaction that completes the run, before anything this finalizer reads or writes.
-    const chain = this.#completionChain;
-    const verified = chain
-      ? chain.verifyCompletionChain(input.runId, input.candidateSnapshotDigest)
-      : deny(ReasonCode.BOOTSTRAP_APPLICATION_NOT_AVAILABLE, "the bootstrap completion chain verifier is not configured", {
-          runId: input.runId,
-        });
+    const verified = this.#completionChain.verifyCompletionChain(input.runId, input.candidateSnapshotDigest);
     if (!verified.allowed) return verified as Decision<ACPBootstrapActivationResult>;
 
     const review = this.reviewForConfirmation(input.runId, input.candidateSnapshotDigest);

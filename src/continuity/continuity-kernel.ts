@@ -17,7 +17,7 @@ import type { Db } from "../db/database.ts";
 import { ensurePrivateDirectory } from "../db/state-preflight.ts";
 import { type FixedRoleRuntime, fixedRuntimes } from "../domain/fixed-role-runtime.ts";
 import { isTerminal } from "../domain/run-state.ts";
-import { probeSessionLiveness } from "../daemon/dead-binding-recovery.ts";
+import { probeSessionLiveness } from "../session/session-liveness.ts";
 import { isContinuityRevocationReason } from "./revocation-reasons.ts";
 import { ContinuityMode, Role, type RoleBinding, RunState, SessionLifecycle, roleKeyFor } from "../domain/types.ts";
 import type { ProjectRegistry } from "../registry/project-registry.ts";
@@ -134,24 +134,21 @@ const PREFERENCE: Readonly<Record<string, readonly string[]>> = {
  * "given the buckets, capabilities and isolation requirements that exist right now,
  * which roles can be staffed at all?" — and only then does anything move.
  */
+export interface ContinuityKernelPorts {
+  /** §15.7 — the new session must be READY *before* the switch. */
+  readiness: { checkSession(sessionId: string): Promise<Decision<void>> };
+  bootstrapRecovery: BootstrapCtoRecoveryPort;
+}
+
 export class ContinuityKernel {
-  #readiness: { checkSession(sessionId: string): Promise<Decision<void>> } | null = null;
   #buzz: { connect(sessionId: string, purpose: string): Promise<Decision<string>> } | null = null;
-  #bootstrapRecovery: BootstrapCtoRecoveryPort | null = null;
 
   /**
-   * §15.7 requires the new session to be READY *before* the switch. Without a readiness
-   * probe and a route, a failover would hand the role to an id nothing can reach, and the
-   * next fenced message would have nowhere to go. Missing ports therefore fail closed.
+   * The daemon attaches the Buzz route. Without it a failover would hand the role to an id nothing
+   * can reach, and the next fenced message would have nowhere to go, so a failover fails closed.
    */
-  attach(ports: {
-    readiness?: { checkSession(sessionId: string): Promise<Decision<void>> };
-    buzz?: { connect(sessionId: string, purpose: string): Promise<Decision<string>> };
-    bootstrapRecovery?: BootstrapCtoRecoveryPort;
-  }): void {
-    if (ports.readiness) this.#readiness = ports.readiness;
-    if (ports.buzz) this.#buzz = ports.buzz;
-    if (ports.bootstrapRecovery) this.#bootstrapRecovery = ports.bootstrapRecovery;
+  attach(ports: { buzz: { connect(sessionId: string, purpose: string): Promise<Decision<string>> } }): void {
+    this.#buzz = ports.buzz;
   }
 
   constructor(
@@ -165,6 +162,7 @@ export class ContinuityKernel {
     private readonly sessions: SessionRegistry,
     private readonly bindings: BindingRegistry,
     private readonly telemetry: Telemetry,
+    private readonly ports: ContinuityKernelPorts,
     private readonly managedRuntimeRoot = join(tmpdir(), "agent-control-plane-runtime"),
   ) {
     ensurePrivateDirectory(this.managedRuntimeRoot);
@@ -884,9 +882,7 @@ export class ContinuityKernel {
       // recovered here, when its fixed runtime covers it again, and only by the recovery port —
       // capacity, a `--resume` probe, a rotated credential delivered and attested, then its run.
       if (assignment.role === Role.BOOTSTRAP_CTO) {
-        const recovered = this.#bootstrapRecovery
-          ? await this.#bootstrapRecovery.recover(assignment.roleKey)
-          : deny(ReasonCode.SESSION_RUNTIME_UNAVAILABLE, "no bootstrap CTO recovery is attached", {});
+        const recovered = await this.ports.bootstrapRecovery.recover(assignment.roleKey);
         if (recovered.allowed) restored.push(assignment.roleKey);
         else deferred.push({ roleKey: assignment.roleKey, reasonCode: recovered.reasonCode });
         continue;
@@ -929,7 +925,7 @@ export class ContinuityKernel {
   restorationNeedRecorded(roleKey: string): boolean {
     // #246 C1b — a bootstrap CTO's need is its recovery, and a recovery that just failed has
     // nothing to gain from another pass before its backoff ends.
-    if (this.#bootstrapRecovery?.backingOff(roleKey) === true) return true;
+    if (this.ports.bootstrapRecovery.backingOff(roleKey)) return true;
     return this.db.get<{ one: number }>(
       `SELECT 1 AS one FROM audit_events
         WHERE kind = 'CONTINUITY_RESTORE_AWAITS_CLAIM' AND role_key = ?
@@ -1253,12 +1249,12 @@ export class ContinuityKernel {
       });
     }
     const buzz = this.#buzz;
-    const readiness = this.#readiness;
-    if (!buzz || !readiness) {
+    const readiness = this.ports.readiness;
+    if (!buzz) {
       return deny(
         ReasonCode.SESSION_NOT_READY,
         "a failover requires both a logical route and an independent readiness probe",
-        { provider, hasBuzz: Boolean(buzz), hasReadiness: Boolean(readiness) },
+        { provider, hasBuzz: false, hasReadiness: true },
       );
     }
     // A fixed role's model is its own, never the adapter's default: Claude's default worker model

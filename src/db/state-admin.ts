@@ -6,8 +6,8 @@ import { fileURLToPath } from "node:url";
 
 import { isAcpError } from "../core/errors.ts";
 import { systemClock } from "../core/clock.ts";
-import { readOwnerIdentities } from "../app/control-plane.ts";
-import { SingleInstanceLock, holderProvenGone } from "../daemon/single-instance.ts";
+import { readOwnerIdentities } from "../ceo/owner-authority.ts";
+import { SingleInstanceLock, holderProvenGone } from "./single-instance.ts";
 import { TERMINAL_RUN_STATES } from "../domain/run-state.ts";
 import { realWorkspaceProbe } from "../guard/workspace-probe.ts";
 import { ManagedWriteGuard } from "../guard/managed-write-guard.ts";

@@ -7,6 +7,7 @@ import { type Decision, allow, deny, fromErrorPayload, isAcpError } from "../cor
 import { parseGitHubIdentity } from "../core/ids.ts";
 import { identityChainJson } from "../registry/repository-identity-chain.ts";
 import { RunState } from "../domain/types.ts";
+import { RESOURCE_CLAIM_LIFECYCLE, transition } from "../domain/lifecycles.ts";
 import { isStalenessReasonCode, ReasonCode } from "../core/reason-codes.ts";
 import { projectManifestSchema, type BranchProfile, type ProjectManifest } from "../contracts/manifest.ts";
 import type { AuditLog } from "../db/audit.ts";
@@ -19,7 +20,7 @@ import type { RunEngine } from "../run/run-engine.ts";
 import type { CiCheck, CiEvidenceSource, VerificationReport } from "../verify/verification-engine.ts";
 import type { ReviewPacket } from "../review/blind-review.ts";
 import { METHOD_REVIEW_STALE, reviewedUnderCurrentMethod } from "../review/frontier-simplify-policy.ts";
-import type { CandidateSnapshot } from "../snapshot/candidate-snapshot.ts";
+import type { CandidateSnapshot } from "../domain/candidate-snapshot.ts";
 import { EVIDENCE_PRODUCERS, OWNER_DECIDE_AGAIN_MESSAGE, ownerDecideAgainEvidence } from "../db/artifacts.ts";
 import {
   WriteOperation,
@@ -476,8 +477,6 @@ export class GitHubKernel {
    * because GitHub has already accepted it but the first caller has not reread it yet.
    */
   private readonly inFlightReservations = new Set<string>();
-  /** `ProductionGate.resolveHumanGate`, through `humanGateBinding`, is the sole human-gate predicate. */
-  private humanGateStatusPort: HumanGateStatusPort | null = null;
   private readonly client: GitHubClient | undefined;
   private readonly postMergePollAttempts: number;
   private readonly postMergePollIntervalMs: number;
@@ -495,6 +494,8 @@ export class GitHubKernel {
     private readonly runs: RunEngine,
     private readonly projects: ProjectRegistry,
     private readonly guard: ManagedWriteGuard,
+    /** `ProductionGate.resolveHumanGate`, through `humanGateBinding`, is the sole human-gate predicate. */
+    private readonly humanGate: HumanGateStatusPort,
     client?: GitHubClient,
     options: GitHubKernelOptions = {},
   ) {
@@ -504,10 +505,6 @@ export class GitHubKernel {
     this.sleep = options.sleep ?? ((milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)));
     this.branchPublishLimits = { ...DEFAULT_BRANCH_PUBLISH_LIMITS, ...options.branchPublishLimits };
     this.checkMergeCommit = options.checkMergeCommit ?? null;
-  }
-
-  attach(ports: { humanGateStatus?: HumanGateStatusPort }): void {
-    if (ports.humanGateStatus) this.humanGateStatusPort = ports.humanGateStatus;
   }
 
   /**
@@ -2143,11 +2140,7 @@ export class GitHubKernel {
       // overdue rows before the guard reads them so the decision and the index agree in
       // the same transaction, including the exact expiry boundary.
       const nowIso = this.clock.nowIso();
-      this.db.run(
-        `UPDATE resource_claims SET status = 'EXPIRED'
-          WHERE status = 'HELD' AND expires_at <= ?`,
-        [nowIso],
-      );
+      transition(this.db, RESOURCE_CLAIM_LIFECYCLE, { from: ["HELD"], to: "EXPIRED", where: "expires_at <= ?", params: [nowIso] });
       const rows = this.db.all<{
         claim_id: string;
         branch: string | null;
@@ -2197,10 +2190,10 @@ export class GitHubKernel {
         );
         if (lapsed && !holder) {
           const renewedUntil = new Date(now + FINALIZATION_CLAIM_RENEWAL_MS).toISOString();
-          this.db.run(
-            `UPDATE resource_claims SET status = 'HELD', expires_at = ?, released_at = NULL WHERE claim_id = ?`,
-            [renewedUntil, lapsed.claim_id],
-          );
+          transition(this.db, RESOURCE_CLAIM_LIFECYCLE, {
+            from: ["EXPIRED"], to: "HELD", set: "expires_at = ?, released_at = NULL", setParams: [renewedUntil],
+            where: "claim_id = ?", params: [lapsed.claim_id],
+          });
           this.audit.record({
             kind: "CLAIM_RENEWED_FOR_FINALIZATION",
             runId,
@@ -4678,13 +4671,7 @@ export class GitHubKernel {
    * named before a decision or the candidate changed names a binding that no longer exists.
    */
   private assertGatePayloadHumanGateStatus(payload: Pick<GatePayload, "runId" | "humanGateDigest">): Decision<void> {
-    const port = this.humanGateStatusPort;
-    if (!port) {
-      return deny(ReasonCode.HUMAN_GATE_UNSATISFIED, "GitHub kernel has no human-gate status port", {
-        runId: payload.runId,
-      });
-    }
-    const status = port.humanGateStatus(payload.runId);
+    const status = this.humanGate.humanGateStatus(payload.runId);
     if (!status.required) return allow(ReasonCode.OK, undefined);
     if (!status.satisfied) {
       const evidence = {

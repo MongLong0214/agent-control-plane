@@ -13,6 +13,7 @@ import { CeoNoticeRoute, ceoBuzzGrantSql, ceoNoticeBacklogSql, recordCeoNoticeRe
 import { ReasonCode } from "../core/reason-codes.ts";
 import type { AuditLog } from "../db/audit.ts";
 import type { Db } from "../db/database.ts";
+import { OUTBOX_LIFECYCLE, transition } from "../domain/lifecycles.ts";
 import { TERMINAL_RUN_STATES, isTerminal } from "../domain/run-state.ts";
 import { FailureClass as FailureClassCode, SessionLifecycle, type FailureClass, type RunState } from "../domain/types.ts";
 import { ownerMessagePointerOf } from "../ingress/buzz-message.ts";
@@ -859,12 +860,11 @@ const supersedeInstruction = (
   const reasonCode = decision.reason === "RUN_TERMINAL" ? ReasonCode.RUN_ALREADY_TERMINAL
     : decision.reason === "BOOTSTRAP_PLAN_CHANGED" ? ReasonCode.SNAPSHOT_DIGEST_MISMATCH
     : ReasonCode.OUTBOX_STALE_GENERATION_REJECTED;
-  const changed = db.run(
-    `UPDATE outbox SET status = 'REJECTED', reason_code = ?, claim_token = NULL, claimed_at = NULL,
-                       retry_eligible = 0, next_attempt_at = NULL
-      WHERE message_id = ? AND status IN ('PENDING','IN_FLIGHT','SENT')`,
-    [reasonCode, row.message_id],
-  ).changes;
+  const changed = transition(db, OUTBOX_LIFECYCLE, {
+    from: ["PENDING", "IN_FLIGHT", "SENT"], to: "REJECTED",
+    set: "reason_code = ?, claim_token = NULL, claimed_at = NULL, retry_eligible = 0, next_attempt_at = NULL",
+    setParams: [reasonCode], where: "message_id = ?", params: [row.message_id],
+  });
   if (changed !== 1) return false;
   audit.record({
     kind: "OUTBOX_INSTRUCTION_SUPERSEDED",
@@ -1080,12 +1080,6 @@ export class Outbox {
   /** The CTO role's wake port, once the daemon's listeners exist; null wakes nothing. */
   #inBandWake: InBandWake | null = null;
   /**
-   * Continuity's answer to "can recovery still renew this role's `generation`?" —
-   * `BootstrapCtoStaffing.renewalPossible`, attached by the composition root. Until it is attached
-   * nothing is held: an ESCALATION_REPLY is held for a renewal only while recovery says one can come.
-   */
-  #renewalPossible: ((roleKey: string, generation: number) => boolean) | null = null;
-  /**
    * When each pending in-band row was last woken for, by message id (clock milliseconds).
    *
    * Memory only, deliberately: it bounds wakes to one per row per `IN_BAND_REWAKE_MS`, which is a
@@ -1098,6 +1092,12 @@ export class Outbox {
     private readonly db: Db,
     private readonly clock: Clock,
     private readonly audit: AuditLog,
+    /**
+     * Continuity's answer to "can recovery still renew this role's `generation`?" —
+     * `BootstrapCtoStaffing.renewalPossible`. An ESCALATION_REPLY is held for a renewal only while
+     * recovery says one can come.
+     */
+    private readonly renewalPossible: (roleKey: string, generation: number) => boolean,
   ) {
     this.settlement = new IngressGuard(db, clock, audit, {});
   }
@@ -1411,14 +1411,15 @@ export class Outbox {
             attempt.finish(outcome);
             // A transport ACK of a notice whose origin was dropped is not the owner's reply: a row with no
             // reason of its own says why; a retargeted one keeps its mark, and the audit row says it for both.
-            const updated = this.db.run(`UPDATE outbox SET status = ?, attempts = attempts + 1, acked_at = ?,
-              reason_code = COALESCE(reason_code, ?)
-            WHERE message_id = ? AND status = 'PENDING' AND binding_generation = ? AND target_session_id = ?
+            const updated = transition(this.db, OUTBOX_LIFECYCLE, {
+              from: ["PENDING"], to: accepted ? "ACKED" : "PENDING",
+              set: "attempts = attempts + 1, acked_at = ?, reason_code = COALESCE(reason_code, ?)",
+              setParams: [accepted ? this.clock.nowIso() : null, accepted && origin.state === "NOT_CURRENT" ? "ORIGIN_NOT_CURRENT" : null],
+              where: `message_id = ? AND binding_generation = ? AND target_session_id = ?
               AND ${liveDeliveryTarget("outbox")}`,
-            [accepted ? "ACKED" : "PENDING", accepted ? this.clock.nowIso() : null,
-              accepted && origin.state === "NOT_CURRENT" ? "ORIGIN_NOT_CURRENT" : null,
-              row.message_id, row.binding_generation, row.target_session_id]);
-            if (updated.changes !== 1) return;
+              params: [row.message_id, row.binding_generation, row.target_session_id],
+            });
+            if (updated !== 1) return;
             this.audit.record({ kind: accepted ? "CEO_NOTIFICATION_ACCEPTED" : "CEO_NOTIFICATION_DELIVERY_FAILED",
             reasonCode,
             roleKey: row.role_key, sessionId: row.target_session_id, runId: row.run_id,
@@ -1591,16 +1592,16 @@ export class Outbox {
       for (const row of rows) {
         if (!this.#resumeReviewAdmitted(row)) continue;
         const token = `clm_${randomUUID().replace(/-/g, "").slice(0, 24)}`;
-        const updated = this.db.run(
-          `UPDATE outbox SET status = 'IN_FLIGHT', claim_token = ?, claimed_at = ?
-            WHERE message_id = ? AND status = 'PENDING'
+        const updated = transition(this.db, OUTBOX_LIFECYCLE, {
+          from: ["PENDING"], to: "IN_FLIGHT", set: "claim_token = ?, claimed_at = ?", setParams: [token, now],
+          where: `message_id = ?
               AND NOT ${inBandRow("outbox")}
               AND (kind <> 'CEO_NOTIFICATION' OR ${ceoBuzzRouteSql("outbox", canonicalCeo, inheritedCeo)})
               AND ${liveDeliveryTarget("outbox")}`,
-          [token, now, row.message_id],
-        );
+          params: [row.message_id],
+        });
         // Compare-and-set: another loop may have taken it between the select and here.
-        if (updated.changes === 1) claimed.push({ ...hydrate(row), claimToken: token });
+        if (updated === 1) claimed.push({ ...hydrate(row), claimToken: token });
       }
       return claimed;
     });
@@ -1680,24 +1681,24 @@ export class Outbox {
       // resolves the *row's* assignment, checking it against the caller's incarnation string —
       // which matches whenever two runtimes happen to share one, and incarnation strings are
       // unique only within a session.
-      const moved = this.db.run(
-        `UPDATE outbox SET status = 'SENT', sent_at = ?, attempts = attempts + 1,
-                           claim_token = NULL, claimed_at = NULL,
-                           retry_eligible = 0, next_attempt_at = NULL
-          WHERE message_id = ? AND status IN ('PENDING','SENT')
+      const moved = transition(this.db, OUTBOX_LIFECYCLE, {
+        from: ["PENDING", "SENT"], to: "SENT",
+        set: `sent_at = ?, attempts = attempts + 1, claim_token = NULL, claimed_at = NULL,
+              retry_eligible = 0, next_attempt_at = NULL`,
+        setParams: [now],
+        where: `message_id = ?
             AND kind IN (${HOLDER_CLAIMED_KIND_SQL})
             AND role_key = ? AND binding_generation = ? AND target_session_id = ?
             AND ${exactHolderTarget("outbox")}
             AND ${handOverEligibleSql("outbox")}`,
-        [
-          now,
+        params: [
           candidate.message_id,
           holder.roleKey,
           holder.bindingGeneration,
           holder.targetSessionId,
           holder.sessionIncarnation,
         ],
-      ).changes;
+      });
       if (moved !== 1) return { claimed: [], unresolved, withheld, hasMore: admitted.length > 0 };
 
       // Re-read rather than patching the candidate: the payload handed over is the one on the row
@@ -1729,21 +1730,20 @@ export class Outbox {
     // exactly the split state this whole path exists to remove. Nested inside the ledger's own
     // decision frame it hands the denial straight back, and the outermost frame does the rollback.
     return this.db.txDecision(() => {
-      const changes = this.db.run(
-        `UPDATE outbox SET status = 'ACKED', acked_at = ?
-          WHERE message_id = ? AND status = 'SENT'
+      const changes = transition(this.db, OUTBOX_LIFECYCLE, {
+        from: ["SENT"], to: "ACKED", set: "acked_at = ?", setParams: [this.clock.nowIso()],
+        where: `message_id = ?
             AND kind IN (${HOLDER_CLAIMED_KIND_SQL})
             AND role_key = ? AND binding_generation = ? AND target_session_id = ?
             AND ${exactHolderTarget("outbox")}`,
-        [
-          this.clock.nowIso(),
+        params: [
           messageId,
           holder.roleKey,
           holder.bindingGeneration,
           holder.targetSessionId,
           holder.sessionIncarnation,
         ],
-      ).changes;
+      });
       if (changes !== 1) return this.holderTerminalReplay(messageId, holder, "ACKED");
       const settled = this.settleHolderClaim(messageId);
       if (!settled.allowed) return settled;
@@ -1762,23 +1762,22 @@ export class Outbox {
     // `txDecision` for the same reason as `completeForHolder`: the rejection and the settlement of
     // the ingress claim it closes are one transition, and half of it is worse than none of it.
     return this.db.txDecision(() => {
-      const changes = this.db.run(
-        `UPDATE outbox SET status = 'REJECTED', reason_code = ?,
-                           claim_token = NULL, claimed_at = NULL,
-                           retry_eligible = 0, next_attempt_at = NULL
-          WHERE message_id = ? AND status IN ('PENDING','SENT')
+      const changes = transition(this.db, OUTBOX_LIFECYCLE, {
+        from: ["PENDING", "SENT"], to: "REJECTED",
+        set: "reason_code = ?, claim_token = NULL, claimed_at = NULL, retry_eligible = 0, next_attempt_at = NULL",
+        setParams: [ReasonCode.OUTBOX_DELIVERY_REJECTED],
+        where: `message_id = ?
             AND kind IN (${HOLDER_CLAIMED_KIND_SQL})
             AND role_key = ? AND binding_generation = ? AND target_session_id = ?
             AND ${exactHolderTarget("outbox")}`,
-        [
-          ReasonCode.OUTBOX_DELIVERY_REJECTED,
+        params: [
           messageId,
           holder.roleKey,
           holder.bindingGeneration,
           holder.targetSessionId,
           holder.sessionIncarnation,
         ],
-      ).changes;
+      });
       if (changes !== 1) return this.holderTerminalReplay(messageId, holder, "REJECTED");
       const settled = this.settleHolderClaim(messageId);
       if (!settled.allowed) return settled;
@@ -1849,12 +1848,11 @@ export class Outbox {
     this.fenceUndeliverable();
     // A CEO notification is never fenced, so a stale claim on one returns to PENDING whatever its
     // target now is, and follows the role's current holder from there (ACP-R1-03).
-    return this.db.run(
-      `UPDATE outbox SET status = 'PENDING', claim_token = NULL, claimed_at = NULL
-        WHERE status = 'IN_FLIGHT' AND claimed_at <= ?
-          AND (${liveDeliveryTarget("outbox")} OR kind = 'CEO_NOTIFICATION')`,
-      [this.staleClaimCutoff(leaseMs)],
-    ).changes;
+    return transition(this.db, OUTBOX_LIFECYCLE, {
+      from: ["IN_FLIGHT"], to: "PENDING", set: "claim_token = NULL, claimed_at = NULL",
+      where: `claimed_at <= ? AND (${liveDeliveryTarget("outbox")} OR kind = 'CEO_NOTIFICATION')`,
+      params: [this.staleClaimCutoff(leaseMs)],
+    });
   }
 
   /** Only the holder of the current claim may complete a delivery. */
@@ -1863,18 +1861,19 @@ export class Outbox {
       const now = this.clock.nowIso();
       // A CEO notification the transport accepted is settled (ACKED), as the canonical route settles it: delivery
       // is the acknowledgement, and no model step is asked to confirm it.
-      const changes = this.db.run(
-        `UPDATE outbox SET status = CASE WHEN kind = 'CEO_NOTIFICATION' THEN 'ACKED' ELSE 'SENT' END,
-                           acked_at = CASE WHEN kind = 'CEO_NOTIFICATION' THEN ? ELSE acked_at END,
+      const ceoNotice = this.db.get(`SELECT 1 FROM outbox WHERE message_id = ? AND kind = 'CEO_NOTIFICATION'`, [messageId]) !== undefined;
+      const changes = transition(this.db, OUTBOX_LIFECYCLE, {
+        from: ["IN_FLIGHT"], to: ceoNotice ? "ACKED" : "SENT",
+        set: `acked_at = CASE WHEN kind = 'CEO_NOTIFICATION' THEN ? ELSE acked_at END,
                            sent_at = ?, attempts = attempts + 1,
                            claim_token = NULL, claimed_at = NULL,
                            retry_eligible = 0, next_attempt_at = NULL,
                            -- A retained kind's transport accepted it: no failure is outstanding.
-                           failure_class = CASE WHEN kind IN (${RETAINED_KIND_SQL}) THEN NULL ELSE failure_class END
-          WHERE message_id = ? AND status = 'IN_FLIGHT' AND claim_token = ?
-            AND ${liveDeliveryTarget("outbox")}`,
-        [now, now, messageId, claimToken],
-      ).changes;
+                           failure_class = CASE WHEN kind IN (${RETAINED_KIND_SQL}) THEN NULL ELSE failure_class END`,
+        setParams: [now, now],
+        where: `message_id = ? AND claim_token = ? AND ${liveDeliveryTarget("outbox")}`,
+        params: [messageId, claimToken],
+      });
       if (changes !== 1) {
         return deny(ReasonCode.OUTBOX_STALE_GENERATION_REJECTED, "claim is no longer held", {
           messageId,
@@ -1930,11 +1929,10 @@ export class Outbox {
    * judged again once that send settles (`sentTo`). Only the holder of the current claim may do this.
    */
   awaitSendInFlight(messageId: string, claimToken: string): Decision<void> {
-    const changes = this.db.run(
-      `UPDATE outbox SET status = 'PENDING', claim_token = NULL, claimed_at = NULL
-        WHERE message_id = ? AND status = 'IN_FLIGHT' AND claim_token = ?`,
-      [messageId, claimToken],
-    ).changes;
+    const changes = transition(this.db, OUTBOX_LIFECYCLE, {
+      from: ["IN_FLIGHT"], to: "PENDING", set: "claim_token = NULL, claimed_at = NULL",
+      where: "message_id = ? AND claim_token = ?", params: [messageId, claimToken],
+    });
     if (changes !== 1) return this.staleClaim(messageId);
     return allow(ReasonCode.OK, undefined, { messageId, awaiting: "IN_FLIGHT_SEND" });
   }
@@ -1963,15 +1961,16 @@ export class Outbox {
         WHERE message_id = ? AND sent_at IS NULL`, [messageId]) ? "PENDING"
         // A CEO notification the relay already accepted is settled, as `markSent` settles it.
         : outcome === "ACCEPTED" && ceoNotice ? "ACKED" : "SENT";
-      const changes = this.db.run(
-        `UPDATE outbox SET status = ?, sent_at = CASE WHEN ? <> 'PENDING' THEN COALESCE(sent_at, ?) ELSE sent_at END,
+      const changes = transition(this.db, OUTBOX_LIFECYCLE, {
+        from: ["IN_FLIGHT"], to: status,
+        set: `sent_at = CASE WHEN ? <> 'PENDING' THEN COALESCE(sent_at, ?) ELSE sent_at END,
                            acked_at = CASE WHEN ? = 'ACKED' THEN ? ELSE acked_at END, claim_token = NULL, claimed_at = NULL,
                            retry_eligible = 0, next_attempt_at = NULL, last_error = ?,
-                           failure_class = ?
-          WHERE message_id = ? AND status = 'IN_FLIGHT' AND claim_token = ?
-            AND ${liveDeliveryTarget("outbox")}`,
-        [status, status, this.clock.nowIso(), status, this.clock.nowIso(), reason, outcome === "ACCEPTED" ? null : "unknown_observed", messageId, claimToken],
-      ).changes;
+                           failure_class = ?`,
+        setParams: [status, this.clock.nowIso(), status, this.clock.nowIso(), reason, outcome === "ACCEPTED" ? null : "unknown_observed"],
+        where: `message_id = ? AND claim_token = ? AND ${liveDeliveryTarget("outbox")}`,
+        params: [messageId, claimToken],
+      });
       if (changes !== 1) return this.staleClaim(messageId);
       // A send that never settled (`sentTo` answered UNKNOWN for a stale in-flight record) is settled
       // as UNKNOWN on record, with its real destination; never as accepted.
@@ -2103,10 +2102,13 @@ export class Outbox {
       const row = this.db.get<RawOutbox>(`SELECT * FROM outbox WHERE message_id = ? AND kind = 'CEO_NOTIFICATION'
         AND status = 'IN_FLIGHT' AND claim_token = ? AND ${liveDeliveryTarget("outbox")}`, [messageId, claimToken]);
       if (!row || !failure.destination || !failure.signerNotRegistered) return null;
-      this.db.run(`UPDATE outbox SET status = 'PENDING', attempts = attempts + 1, last_error = ?,
-        failure_class = 'repairable', reason_code = ?, retry_eligible = 0, next_attempt_at = NULL,
-        claim_token = NULL, claimed_at = NULL WHERE message_id = ?`,
-      [failure.error.slice(0, 500), failure.signerNotRegistered.reasonCode ?? ReasonCode.BUZZ_SIGNER_NOT_REGISTERED, messageId]);
+      transition(this.db, OUTBOX_LIFECYCLE, {
+        from: ["IN_FLIGHT"], to: "PENDING",
+        set: `attempts = attempts + 1, last_error = ?, failure_class = 'repairable', reason_code = ?,
+          retry_eligible = 0, next_attempt_at = NULL, claim_token = NULL, claimed_at = NULL`,
+        setParams: [failure.error.slice(0, 500), failure.signerNotRegistered.reasonCode ?? ReasonCode.BUZZ_SIGNER_NOT_REGISTERED],
+        where: "message_id = ?", params: [messageId],
+      });
       this.#recordSignerNotReady(hydrate(row), failure.destination, failure.signerNotRegistered.signer,
         failure.signerNotRegistered.source, row.attempts + 1, failure.signerNotRegistered.reasonCode, failure.signerNotRegistered.policyBinding);
       return allow(failure.signerNotRegistered.reasonCode ?? ReasonCode.BUZZ_SIGNER_NOT_REGISTERED, undefined,
@@ -2183,14 +2185,15 @@ export class Outbox {
       if (classified.failureClass === "unknown_observed") {
         const status = row.kind === MessageKind.CEO_NOTIFICATION && typeof failure === "object" && failure.buzzSignerReady
           ? "PENDING" : "SENT";
-        const sent = this.db.run(
-          `UPDATE outbox SET status = ?, sent_at = CASE WHEN ? = 'SENT' THEN ? ELSE sent_at END, attempts = ?, last_error = ?, failure_class = ?,
+        const sent = transition(this.db, OUTBOX_LIFECYCLE, {
+          from: ["IN_FLIGHT"], to: status,
+          set: `sent_at = CASE WHEN ? = 'SENT' THEN ? ELSE sent_at END, attempts = ?, last_error = ?, failure_class = ?,
                              retry_eligible = 0, next_attempt_at = NULL, reason_code = NULL,
-                             claim_token = NULL, claimed_at = NULL
-            WHERE message_id = ? AND status = 'IN_FLIGHT' AND claim_token = ?
-              AND ${liveDeliveryTarget("outbox")}`,
-          [status, status, this.clock.nowIso(), attempts, classified.error.slice(0, 500), classified.failureClass, messageId, claimToken],
-        ).changes;
+                             claim_token = NULL, claimed_at = NULL`,
+          setParams: [status, this.clock.nowIso(), attempts, classified.error.slice(0, 500), classified.failureClass],
+          where: `message_id = ? AND claim_token = ? AND ${liveDeliveryTarget("outbox")}`,
+          params: [messageId, claimToken],
+        });
         if (sent !== 1) return this.staleClaim(messageId);
         return allow(ReasonCode.OK, undefined, { messageId, failureClass: classified.failureClass, attempts, retained: true,
           ...outboxDeliveryReadback({ status, failureClass: classified.failureClass }) });
@@ -2207,15 +2210,14 @@ export class Outbox {
       const deferrable = !routeAbsent && RETRYABLE_FAILURE_CLASSES.has(classified.failureClass);
       const base = Number.isSafeInteger(row.retry_backoff_ms) && row.retry_backoff_ms > 0 ? row.retry_backoff_ms : 1000;
       const retainedNext = deferrable ? isoPlus(this.clock.nowIso(), retryDelayMs(attempts, base)) : null;
-      const kept = this.db.run(
-        `UPDATE outbox SET status = 'PENDING', attempts = ?, last_error = ?, failure_class = ?,
-                           retry_eligible = ?, next_attempt_at = ?, reason_code = NULL,
-                           claim_token = NULL, claimed_at = NULL
-          WHERE message_id = ? AND status = 'IN_FLIGHT' AND claim_token = ?
-            AND ${liveDeliveryTarget("outbox")}`,
-        [attempts, classified.error.slice(0, 500), failureClass, deferrable ? 1 : 0, retainedNext,
-          messageId, claimToken],
-      ).changes;
+      const kept = transition(this.db, OUTBOX_LIFECYCLE, {
+        from: ["IN_FLIGHT"], to: "PENDING",
+        set: `attempts = ?, last_error = ?, failure_class = ?, retry_eligible = ?, next_attempt_at = ?, reason_code = NULL,
+                           claim_token = NULL, claimed_at = NULL`,
+        setParams: [attempts, classified.error.slice(0, 500), failureClass, deferrable ? 1 : 0, retainedNext],
+        where: `message_id = ? AND claim_token = ? AND ${liveDeliveryTarget("outbox")}`,
+        params: [messageId, claimToken],
+      });
       if (kept !== 1) return this.staleClaim(messageId);
       return allow(ReasonCode.OK, undefined, {
         messageId,
@@ -2246,24 +2248,21 @@ export class Outbox {
     const terminalReason = retryPolicyIsValid
       ? ReasonCode.OUTBOX_DELIVERY_REJECTED
       : ReasonCode.OUTBOX_RETRY_POLICY_UNAVAILABLE;
-    const changes = this.db.run(
-      `UPDATE outbox SET status = ?, attempts = ?, last_error = ?, failure_class = ?,
-                         retry_eligible = ?, next_attempt_at = ?, reason_code = ?,
-                         claim_token = NULL, claimed_at = NULL
-        WHERE message_id = ? AND status = 'IN_FLIGHT' AND claim_token = ?
-          AND ${liveDeliveryTarget("outbox")}`,
-      [
-        retryable ? "PENDING" : "REJECTED",
+    const changes = transition(this.db, OUTBOX_LIFECYCLE, {
+      from: ["IN_FLIGHT"], to: retryable ? "PENDING" : "REJECTED",
+      set: `attempts = ?, last_error = ?, failure_class = ?, retry_eligible = ?, next_attempt_at = ?, reason_code = ?,
+                         claim_token = NULL, claimed_at = NULL`,
+      setParams: [
         attempts,
         classified.error.slice(0, 500),
         classified.failureClass,
         retryable ? 1 : 0,
         nextAttemptAt,
         retryable ? null : terminalReason,
-        messageId,
-        claimToken,
       ],
-    ).changes;
+      where: `message_id = ? AND claim_token = ? AND ${liveDeliveryTarget("outbox")}`,
+      params: [messageId, claimToken],
+    });
     if (changes !== 1) {
       return this.staleClaim(messageId);
     }
@@ -2429,10 +2428,10 @@ export class Outbox {
       return deny(ReasonCode.SNAPSHOT_DIGEST_MISMATCH, "resume-review instruction is void: attached PLAN changed");
     }
 
-    this.db.run(`UPDATE outbox SET status = 'ACKED', acked_at = ? WHERE message_id = ?`, [
-      this.clock.nowIso(),
-      messageId,
-    ]);
+    transition(this.db, OUTBOX_LIFECYCLE, {
+      from: ["PENDING", "IN_FLIGHT", "SENT"], to: "ACKED", set: "acked_at = ?", setParams: [this.clock.nowIso()],
+      where: "message_id = ?", params: [messageId],
+    });
     return allow(ReasonCode.OK, undefined);
   }
 
@@ -2516,10 +2515,9 @@ export class Outbox {
       return deny(ReasonCode.SNAPSHOT_DIGEST_MISMATCH, "resume-review instruction is void: attached PLAN changed");
     }
     const now = this.clock.nowIso();
-    const changed = this.db.run(
-      `UPDATE outbox SET status = 'ACKED', acked_at = ? WHERE message_id = ? AND status = ?`,
-      [now, messageId, from],
-    ).changes;
+    const changed = transition(this.db, OUTBOX_LIFECYCLE, {
+      from: [from], to: "ACKED", set: "acked_at = ?", setParams: [now], where: "message_id = ?", params: [messageId],
+    });
     if (changed !== 1) {
       return refuse(ReasonCode.OUTBOX_STALE_GENERATION_REJECTED, `message left ${from} before it could be acknowledged`);
     }
@@ -2875,8 +2873,10 @@ export class Outbox {
         if (row.kind === MessageKind.PEER_MESSAGE && toGeneration === fromGeneration &&
             options.holdPeerMessagesAddressedTo?.sessionId === row.target_session_id) continue;
         if (holderClaimed && !this.#handOverEligible(row.message_id)) {
-          this.db.run("UPDATE outbox SET status = 'REJECTED', reason_code = ? WHERE message_id = ?",
-            [ReasonCode.OUTBOX_PAYLOAD_DIGEST_MISMATCH, row.message_id]);
+          transition(this.db, OUTBOX_LIFECYCLE, {
+            from: ["PENDING", "IN_FLIGHT", "SENT"], to: "REJECTED", set: "reason_code = ?",
+            setParams: [ReasonCode.OUTBOX_PAYLOAD_DIGEST_MISMATCH], where: "message_id = ?", params: [row.message_id],
+          });
           this.settleHolderClaimOrThrow(row.message_id);
           rejected.push(row.message_id);
           continue;
@@ -2947,18 +2947,16 @@ export class Outbox {
         retargeted.push(row.message_id);
         if (escalationReply) this.#recordEscalationReplyCarry(row, toGeneration, toSessionId);
       } else {
-        this.db.run(
-          `UPDATE outbox SET status = 'REJECTED', reason_code = ?,
-                             claim_token = NULL, claimed_at = NULL,
-                             retry_eligible = 0, next_attempt_at = NULL
-            WHERE message_id = ?`,
-          [
+        transition(this.db, OUTBOX_LIFECYCLE, {
+          from: ["PENDING", "IN_FLIGHT", "SENT"], to: "REJECTED",
+          set: "reason_code = ?, claim_token = NULL, claimed_at = NULL, retry_eligible = 0, next_attempt_at = NULL",
+          setParams: [
             !holderClaimed && row.expires_at <= now
               ? ReasonCode.OUTBOX_EXPIRED
               : ReasonCode.OUTBOX_STALE_GENERATION_REJECTED,
-            row.message_id,
           ],
-        );
+          where: "message_id = ?", params: [row.message_id],
+        });
         rejected.push(row.message_id);
       }
     }
@@ -3097,17 +3095,13 @@ export class Outbox {
           row = now;
           refusal = this.#peerMessageCarryRefusal(now, succession) ?? PeerMessageCarryRefusal.ALREADY_CLAIMED;
         }
-        const closed = this.db.run(
-          `UPDATE outbox SET status = 'REJECTED', reason_code = ?,
-                             claim_token = NULL, claimed_at = NULL,
-                             retry_eligible = 0, next_attempt_at = NULL
-            WHERE message_id = ? AND status = ? AND role_key = ? AND binding_generation = ?
-              AND target_session_id = ?`,
-          [
-            ReasonCode.OUTBOX_STALE_GENERATION_REJECTED, row.message_id, row.status,
-            roleKey, fromGeneration, row.target_session_id,
-          ],
-        ).changes;
+        const closed = transition(this.db, OUTBOX_LIFECYCLE, {
+          from: [row.status], to: "REJECTED",
+          set: "reason_code = ?, claim_token = NULL, claimed_at = NULL, retry_eligible = 0, next_attempt_at = NULL",
+          setParams: [ReasonCode.OUTBOX_STALE_GENERATION_REJECTED],
+          where: "message_id = ? AND role_key = ? AND binding_generation = ? AND target_session_id = ?",
+          params: [row.message_id, roleKey, fromGeneration, row.target_session_id],
+        });
         if (closed !== 1) continue;
         this.settleHolderClaimOrThrow(row.message_id);
         record(row, refusal);
@@ -3125,22 +3119,17 @@ export class Outbox {
   }
 
   /** Whether a CARRIED record exists for this message: the once-only rule, and nothing else is. */
-  /** Attaches continuity's renewal question; see `#renewalPossible`. */
-  attachRenewalCheck(renewalPossible: (roleKey: string, generation: number) => boolean): void {
-    this.#renewalPossible = renewalPossible;
-  }
-
   /**
    * Whether a held reply stays held: its renewal is still possible. The run is live, still pinned to
    * exactly the generation and session the reply was addressed to, and the escalation it answers is
    * still the one resolved (`#escalationReplyCarriable` at that generation); and continuity's own
-   * recovery admission still renews that generation (`#renewalPossible`). A row for which any of it
+   * recovery admission still renews that generation (`renewalPossible`). A row for which any of it
    * fails can never be carried.
    */
   #stillHeld(row: RawOutbox): boolean {
     return (
       this.#escalationReplyCarriable(row, row.binding_generation, row.target_session_id) &&
-      this.#renewalPossible?.(row.role_key, row.binding_generation) === true
+      this.renewalPossible(row.role_key, row.binding_generation)
     );
   }
 
@@ -3269,12 +3258,12 @@ export class Outbox {
 
   #rejectHeldEscalationReply(row: RawOutbox, now: string, reason: string): void {
     const expired = row.expires_at <= now;
-    this.db.run(
-      `UPDATE outbox SET status = 'REJECTED', reason_code = ?, claim_token = NULL, claimed_at = NULL,
-                         retry_eligible = 0, next_attempt_at = NULL
-        WHERE message_id = ? AND status IN ('PENDING','IN_FLIGHT','SENT')`,
-      [expired ? ReasonCode.OUTBOX_EXPIRED : ReasonCode.OUTBOX_STALE_GENERATION_REJECTED, row.message_id],
-    );
+    transition(this.db, OUTBOX_LIFECYCLE, {
+      from: ["PENDING", "IN_FLIGHT", "SENT"], to: "REJECTED",
+      set: "reason_code = ?, claim_token = NULL, claimed_at = NULL, retry_eligible = 0, next_attempt_at = NULL",
+      setParams: [expired ? ReasonCode.OUTBOX_EXPIRED : ReasonCode.OUTBOX_STALE_GENERATION_REJECTED],
+      where: "message_id = ?", params: [row.message_id],
+    });
     this.audit.record({
       kind: ESCALATION_REPLY_HOLD_REJECTED,
       runId: row.run_id,
@@ -3910,8 +3899,10 @@ export class Outbox {
       const rejected: string[] = [];
       for (const row of rows) {
         if (!this.#handOverEligible(row.message_id)) {
-          this.db.run("UPDATE outbox SET status = 'REJECTED', reason_code = ? WHERE message_id = ?",
-            [ReasonCode.OUTBOX_PAYLOAD_DIGEST_MISMATCH, row.message_id]);
+          transition(this.db, OUTBOX_LIFECYCLE, {
+            from: ["PENDING", "IN_FLIGHT", "SENT"], to: "REJECTED", set: "reason_code = ?",
+            setParams: [ReasonCode.OUTBOX_PAYLOAD_DIGEST_MISMATCH], where: "message_id = ?", params: [row.message_id],
+          });
           this.settleHolderClaimOrThrow(row.message_id);
           rejected.push(row.message_id);
           continue;
@@ -3981,18 +3972,16 @@ export class Outbox {
    * wearing a different word — `claimForHolder`'s two `expires_at` conditions are gone with it.
    */
   expireOverdue(): number {
-    const result = this.db.run(
-      `UPDATE outbox SET status = 'EXPIRED', reason_code = ?,
-                         retry_eligible = 0, next_attempt_at = NULL
-        WHERE status IN ('PENDING','IN_FLIGHT')
-          -- An actionable instruction and a CEO notification end only by ACK or a recorded
-          -- supersession, never by a delivery window (ACP-R1-01, ACP-R2-01).
-          AND kind NOT IN (${HOLDER_CLAIMED_KIND_SQL}, ${RETAINED_KIND_SQL})
+    return transition(this.db, OUTBOX_LIFECYCLE, {
+      from: ["PENDING", "IN_FLIGHT"], to: "EXPIRED",
+      set: "reason_code = ?, retry_eligible = 0, next_attempt_at = NULL", setParams: [ReasonCode.OUTBOX_EXPIRED],
+      // An actionable instruction and a CEO notification end only by ACK or a recorded
+      // supersession, never by a delivery window (ACP-R1-01, ACP-R2-01).
+      where: `kind NOT IN (${HOLDER_CLAIMED_KIND_SQL}, ${RETAINED_KIND_SQL})
           AND NOT ${inBandRow("outbox")}
           AND expires_at <= ?`,
-      [ReasonCode.OUTBOX_EXPIRED, this.clock.nowIso()],
-    );
-    return result.changes;
+      params: [this.clock.nowIso()],
+    });
   }
 
   byIdempotencyKey(key: string): OutboxMessage | null {
@@ -4064,19 +4053,17 @@ export class Outbox {
           ORDER BY o.created_at, o.rowid`,
         [JSON.stringify(stillHeld)],
       ), "FENCE");
-      const changes = this.db.run(
-        `UPDATE outbox SET status = 'REJECTED', reason_code = ?, claim_token = NULL, claimed_at = NULL,
-                           retry_eligible = 0, next_attempt_at = NULL
-          WHERE (
-                  (status IN ('PENDING','IN_FLIGHT')
-                    AND kind NOT IN (${HOLDER_CLAIMED_KIND_SQL}, 'CEO_NOTIFICATION')
-                    AND NOT ${inBandRow("outbox")}
-                    AND NOT ${handoverInstructionRowSql("outbox")})
-                  )
+      const changes = transition(this.db, OUTBOX_LIFECYCLE, {
+        from: ["PENDING", "IN_FLIGHT"], to: "REJECTED",
+        set: "reason_code = ?, claim_token = NULL, claimed_at = NULL, retry_eligible = 0, next_attempt_at = NULL",
+        setParams: [ReasonCode.OUTBOX_STALE_GENERATION_REJECTED],
+        where: `kind NOT IN (${HOLDER_CLAIMED_KIND_SQL}, 'CEO_NOTIFICATION')
+            AND NOT ${inBandRow("outbox")}
+            AND NOT ${handoverInstructionRowSql("outbox")}
             AND NOT ${liveDeliveryTarget("outbox")}
             AND message_id NOT IN (SELECT value FROM json_each(?))`,
-        [ReasonCode.OUTBOX_STALE_GENERATION_REJECTED, JSON.stringify(stillHeld)],
-      ).changes;
+        params: [JSON.stringify(stillHeld)],
+      });
       return changes + heldRejected + unheld.superseded.length;
     });
   }

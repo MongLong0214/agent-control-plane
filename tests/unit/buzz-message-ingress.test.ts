@@ -7,10 +7,15 @@ import { finalizeEvent, generateSecretKey, getPublicKey } from "nostr-tools/pure
 import { afterAll, describe, expect, it } from "vitest";
 
 import {
+  channelQueueDepsFor,
+} from "../../src/ingress/owner-message-ledger.ts";
+import {
   assertBuzzChannelMatchesSubscriberRooms,
+  startDaemonBuzzMentionSubscriber,
+} from "../../src/buzz/buzz-daemon.ts";
+import {
   startBuzzActorIngressListener,
   startBuzzMessageIngressListener,
-  startDaemonBuzzMentionSubscriber,
   startDaemonBuzzMessageIngress,
   startLocalMcpListeners,
 } from "../../src/daemon/agentcpd.ts";
@@ -1308,6 +1313,7 @@ describe("the daemon's Buzz message ingress", () => {
       buzzStateDir,
       { allowedActors: [ownerPubkey, NON_OWNER], secret: SECRET },
       ingress,
+      channelQueueDepsFor(harness.cp),
       { openSocket: relay.factory, scheduler: clock.scheduler },
     );
 
@@ -1481,7 +1487,7 @@ describe("the daemon's Buzz message ingress", () => {
     );
     const relay = manualRelay();
     const clock = steppedClock();
-    const subscriber = startDaemonBuzzMentionSubscriber(harness.cp, buzzStateDir, policy, ingress, {
+    const subscriber = startDaemonBuzzMentionSubscriber(harness.cp, buzzStateDir, policy, ingress, channelQueueDepsFor(harness.cp), {
       openSocket: relay.factory,
       scheduler: clock.scheduler,
     });

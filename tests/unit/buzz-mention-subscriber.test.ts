@@ -24,7 +24,7 @@ import {
   assertCanonicalRoomsAreSubscribed,
   buzzMentionSubscriberRegistry,
   subscribedBuzzRoomsFrom,
-} from "../../src/daemon/agentcpd.ts";
+} from "../../src/buzz/buzz-daemon.ts";
 import { Role, SessionLifecycle, roleKeyFor } from "../../src/domain/types.ts";
 import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
 import { makeHarness } from "../helpers/harness.ts";

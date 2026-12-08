@@ -8,7 +8,7 @@ import type { ProjectRegistry } from "../registry/project-registry.ts";
 import type { ReviewPacket } from "../review/blind-review.ts";
 import { METHOD_REVIEW_STALE, reviewedUnderCurrentMethod } from "../review/frontier-simplify-policy.ts";
 import type { RunEngine } from "../run/run-engine.ts";
-import type { CandidateSnapshot } from "../snapshot/candidate-snapshot.ts";
+import type { CandidateSnapshot } from "../domain/candidate-snapshot.ts";
 import type { VerificationReport } from "../verify/verification-engine.ts";
 import {
   NO_HUMAN_GATE_DIGEST,

@@ -22,7 +22,7 @@ import { afterAll, describe, expect, it } from "vitest";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
 import { Daemon } from "../../src/daemon/daemon.ts";
 import type { StartGateConfig } from "../../src/daemon/start-gate.ts";
-import { SingleInstanceLock } from "../../src/daemon/single-instance.ts";
+import { SingleInstanceLock } from "../../src/db/single-instance.ts";
 import { Db } from "../../src/db/database.ts";
 import { cleanupTempDirs, gitSync, makeRepo, tempDir } from "../helpers/fixtures.ts";
 import { DIGEST, LIVE, adoptedFixture } from "../helpers/adopted-ceo.ts";

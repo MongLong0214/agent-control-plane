@@ -1,5 +1,5 @@
 import type { Db } from "../db/database.ts";
-import { type SnapshotPathHistory, candidateSnapshotSchema } from "../snapshot/candidate-snapshot.ts";
+import { type SnapshotPathHistory, candidateSnapshotSchema } from "../domain/candidate-snapshot.ts";
 
 /** #1457 — how many of the project's runs are read, newest first, the current run not among them. */
 export const PATH_HISTORY_RUN_WINDOW = 50;

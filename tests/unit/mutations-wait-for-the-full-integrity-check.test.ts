@@ -135,7 +135,7 @@ describe("the reviewer's corruption: one byte of an outbox_idempotency entry", (
       // Through the index, the row is not there: a replay would run again and its duplicate key commit.
       expect(db.get("SELECT message_id FROM outbox WHERE idempotency_key = ?", [key])).toBeUndefined();
       // The outbox's replay lookup reads the table until the full check has passed.
-      const outbox = new Outbox(db, h.clock, new AuditLog(db, h.clock));
+      const outbox = new Outbox(db, h.clock, new AuditLog(db, h.clock), () => false);
       expect(outbox.byIdempotencyKey(key)).toMatchObject({ idempotencyKey: key });
     } finally {
       db.close();

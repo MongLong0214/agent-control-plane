@@ -21,7 +21,7 @@ import {
   type ConfirmedMergePlan,
   type ConfirmedMergePorts,
 } from "../github/confirmed-merge-operation.ts";
-import type { CandidateSnapshot } from "../snapshot/candidate-snapshot.ts";
+import type { CandidateSnapshot } from "../domain/candidate-snapshot.ts";
 import { verifySnapshotFreshness } from "../snapshot/candidate-snapshot.ts";
 import { residentBaseClone } from "../registry/resident-repositories.ts";
 import type { CompletionAuthority } from "../run/run-engine.ts";

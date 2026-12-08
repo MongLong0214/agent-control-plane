@@ -7,6 +7,8 @@
  * decision is checked against this list. An empty list fails closed — an unconfigured
  * deployment has no owner, rather than an implicit one.
  */
+import { existsSync, readFileSync } from "node:fs";
+
 import { digestOf } from "../core/digest.ts";
 import { type Decision, allow, deny } from "../core/errors.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
@@ -19,6 +21,24 @@ export interface OwnerIdentity {
   /** Channel-scoped actor id: telegram user id, buzz pubkey, OS user for the CLI. */
   actor: string;
 }
+
+/**
+ * Reads the deployment's declared owner identities, one `channel:actor` per line. Exported
+ * so an acceptance run can authorise against the host's real declaration rather than a
+ * list the test invented for itself (§21, §42 #3).
+ */
+export const readOwnerIdentities = (file: string): OwnerIdentity[] => {
+  if (!existsSync(file)) return [];
+  return readFileSync(file, "utf8")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !line.startsWith("#"))
+    .flatMap((line) => {
+      const at = line.indexOf(":");
+      if (at <= 0) return [];
+      return [{ channel: line.slice(0, at), actor: line.slice(at + 1) }];
+    });
+};
 
 export interface OwnerAuthorityPort {
   isAllowedActor(channel: string, actor: string): boolean;

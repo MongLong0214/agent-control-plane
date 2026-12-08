@@ -5,6 +5,7 @@ import {
 import { digestOf } from "../core/digest.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
 import type { Db } from "../db/database.ts";
+import { OUTBOX_LIFECYCLE, transition } from "../domain/lifecycles.ts";
 import { TERMINAL_RUN_STATES } from "../domain/run-state.ts";
 import { ceoNoticeBacklogSql } from "../outbox/ceo-notification-route.ts";
 import { outboxDeliveryReadback } from "../outbox/outbox.ts";
@@ -305,12 +306,11 @@ const withdrawObsoleteRouteNotices = (ports: NoticePorts): void => {
   );
   for (const row of rows) {
     ports.db.tx(() => {
-      const changed = ports.db.run(
-        `UPDATE outbox SET status = 'REJECTED', reason_code = ?, claim_token = NULL, claimed_at = NULL,
-                           retry_eligible = 0, next_attempt_at = NULL
-          WHERE message_id = ? AND ${owed}`,
-        [ReasonCode.EVIDENCE_STALE, row.message_id, staleClaim],
-      ).changes;
+      const changed = transition(ports.db, OUTBOX_LIFECYCLE, {
+        from: ["PENDING", "IN_FLIGHT", "SENT"], to: "REJECTED",
+        set: "reason_code = ?, claim_token = NULL, claimed_at = NULL, retry_eligible = 0, next_attempt_at = NULL",
+        setParams: [ReasonCode.EVIDENCE_STALE], where: `message_id = ? AND ${owed}`, params: [row.message_id, staleClaim],
+      });
       if (changed !== 1) return;
       ports.audit.record({
         kind: CEO_NOTIFICATION_WITHDRAWN,

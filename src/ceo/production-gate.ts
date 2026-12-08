@@ -10,7 +10,7 @@ import {
   enqueueCeoNotice,
   runEndedSince,
 } from "./ceo-incident-notices.ts";
-import { deriveHumanGate } from "../snapshot/blast-radius.ts";
+import { deriveHumanGate } from "../domain/blast-radius.ts";
 import { admitOwnerDecisionReason } from "./owner-decision-reason.ts";
 import {
   bootstrapPlanIntentTasks,
@@ -64,7 +64,7 @@ import {
   expectedCheckoutHead,
   type CandidateSnapshot,
   type SnapshotPathHistory,
-} from "../snapshot/candidate-snapshot.ts";
+} from "../domain/candidate-snapshot.ts";
 
 /** PRD §19.1 — what Hermes receives by default. */
 export interface ProductionReadyPacket {
@@ -242,14 +242,18 @@ export type ManifestGrantsPort = Pick<
   "admitConfirm" | "issue" | "bindConsumer" | "issueFirst" | "isFirstActivation"
 >;
 
+export interface ProductionGatePorts {
+  continuity: Required<Pick<ContinuityGate, "assertCompletionAllowed">>;
+  ownerAuthority: OwnerAuthorityPort;
+  bootstrapActivation: BootstrapActivationFinalizer;
+  bootstrapApplications: BootstrapApplicationsPort;
+  bootstrapCompletionChain: BootstrapCompletionChainPort;
+  sourceReadLeases: SourceReadLeasePort;
+  manifestGrants: ManifestGrantsPort;
+}
+
 export class ProductionGate {
-  #continuity: ContinuityGate | null = null;
-  #ownerAuthority: OwnerAuthorityPort | null = null;
-  #bootstrapApplications: BootstrapApplicationsPort | null = null;
-  #bootstrapCompletionChain: BootstrapCompletionChainPort | null = null;
-  #bootstrapActivation: BootstrapActivationFinalizer | null = null;
-  #sourceReadLeases: SourceReadLeasePort | null = null;
-  #manifestGrants: ManifestGrantsPort | null = null;
+  readonly #ports: ProductionGatePorts;
 
   constructor(
     private readonly db: Db,
@@ -265,24 +269,9 @@ export class ProductionGate {
     private readonly bindings: BindingRegistry,
     private readonly outbox: Outbox,
     private readonly telemetry: Telemetry,
-  ) {}
-
-  attach(ports: {
-    continuity?: ContinuityGate;
-    ownerAuthority?: OwnerAuthorityPort;
-    bootstrapActivation?: BootstrapActivationFinalizer;
-    bootstrapApplications?: BootstrapApplicationsPort;
-    bootstrapCompletionChain?: BootstrapCompletionChainPort;
-    sourceReadLeases?: SourceReadLeasePort;
-    manifestGrants?: ManifestGrantsPort;
-  }): void {
-    if (ports.continuity) this.#continuity = ports.continuity;
-    if (ports.ownerAuthority) this.#ownerAuthority = ports.ownerAuthority;
-    if (ports.bootstrapActivation) this.#bootstrapActivation = ports.bootstrapActivation;
-    if (ports.bootstrapApplications) this.#bootstrapApplications = ports.bootstrapApplications;
-    if (ports.bootstrapCompletionChain) this.#bootstrapCompletionChain = ports.bootstrapCompletionChain;
-    if (ports.sourceReadLeases) this.#sourceReadLeases = ports.sourceReadLeases;
-    if (ports.manifestGrants) this.#manifestGrants = ports.manifestGrants;
+    ports: ProductionGatePorts,
+  ) {
+    this.#ports = ports;
   }
 
   /**
@@ -334,12 +323,7 @@ export class ProductionGate {
     const snapshot = this.requireCandidateSnapshot(input.runId, input.candidateSnapshotDigest);
     if (!snapshot.allowed) return snapshot as Decision<ProductionReadyPacket>;
 
-    const sourceLeases = this.#sourceReadLeases;
-    if (!sourceLeases) {
-      return deny(ReasonCode.SOURCE_READ_LEASE_REQUIRED, "production gate has no source-read lease authority", {
-        runId: input.runId,
-      });
-    }
+    const sourceLeases = this.#ports.sourceReadLeases;
     const acquired = input.sourceReadLeaseId
       ? null
       : sourceLeases.acquireSourceReadLease(
@@ -657,14 +641,7 @@ export class ProductionGate {
         }
 
         if (input.decision === "CONFIRM" && isBootstrap) {
-          const finalizer = this.#bootstrapActivation;
-          if (!finalizer) {
-            return deny(
-              ReasonCode.BOOTSTRAP_ACTIVATION_INCOMPLETE,
-              "bootstrap activation finalizer is not configured",
-              { runId: input.runId },
-            );
-          }
+          const finalizer = this.#ports.bootstrapActivation;
           // #246 C3, review 1076-R1-02 — the verified chain was asked by `admitCeoDecision` above, with nothing
           // awaited since.
           const finalized = finalizer.finalizeBootstrapActivationConfirm({
@@ -716,19 +693,15 @@ export class ProductionGate {
         let grantDigest: string | null = null;
         let firstActivation = false;
         if (input.decision === "CONFIRM" && isContractChange) {
-          const grants = this.#manifestGrants;
-          firstActivation = grants?.isFirstActivation(input.runId) ?? false;
+          const grants = this.#ports.manifestGrants;
+          firstActivation = grants.isFirstActivation(input.runId);
           const request = {
             runId: input.runId,
             candidateSnapshotDigest: input.candidateSnapshotDigest,
             ceoSessionId: input.ceoSessionId,
             ...(input.ingress === undefined ? {} : { ingress: input.ingress }),
           };
-          const issued: Decision<{ grantDigest: string }> = grants
-            ? firstActivation
-              ? grants.issueFirst(request)
-              : grants.issue(request)
-            : deny(ReasonCode.MANIFEST_ACTIVATION_GRANT_MISSING, "manifest activation grants are not configured", { runId: input.runId });
+          const issued: Decision<{ grantDigest: string }> = firstActivation ? grants.issueFirst(request) : grants.issue(request);
           if (!issued.allowed) throw acpError(issued.reasonCode, issued.message, issued.evidence);
           grantDigest = issued.value.grantDigest;
         }
@@ -736,12 +709,7 @@ export class ProductionGate {
         // #246 C3 — the application that produced this activation is COMPLETED with the run, in
         // this transaction; a refusal here undoes the run's COMPLETED as well.
         if (input.decision === "CONFIRM" && isBootstrap) {
-          const applications = this.#bootstrapApplications;
-          const completed = applications
-            ? applications.markCompleted(input.runId, input.candidateSnapshotDigest)
-            : deny(ReasonCode.BOOTSTRAP_APPLICATION_NOT_AVAILABLE, "the bootstrap application record is not configured", {
-                runId: input.runId,
-              });
+          const completed = this.#ports.bootstrapApplications.markCompleted(input.runId, input.candidateSnapshotDigest);
           if (!completed.allowed) throw acpError(completed.reasonCode, completed.message, completed.evidence);
         }
 
@@ -870,10 +838,7 @@ export class ProductionGate {
     if (!holds.allowed) return holds as Decision<{ state: RunState }>;
     const independence = this.bindings.assertFinalCeoIndependence(input.runId, input.ceoSessionId);
     if (!independence.allowed) return independence as Decision<{ state: RunState }>;
-    const grants = this.#manifestGrants;
-    if (!grants) {
-      return deny(ReasonCode.MANIFEST_ACTIVATION_GRANT_MISSING, "manifest activation grants are not configured", { runId: input.runId });
-    }
+    const grants = this.#ports.manifestGrants;
     return this.db.txDecision(() => {
       const bound = grants.bindConsumer({
         runId: input.runId,
@@ -1069,7 +1034,7 @@ export class ProductionGate {
     // itself completes the run only on the WRITTEN application of the candidate it names, so a
     // CONFIRM that skipped that path completes nothing.
     if (isBootstrap && input.decision === "CONFIRM" && stage === "decide") {
-      const application = this.#bootstrapApplications?.get(input.runId) ?? null;
+      const application = this.#ports.bootstrapApplications.get(input.runId);
       if (application?.phase !== "WRITTEN" || application.candidateSnapshotDigest !== input.candidateSnapshotDigest) {
         return deny(
           ReasonCode.BOOTSTRAP_APPLICATION_NOT_AVAILABLE,
@@ -1085,12 +1050,7 @@ export class ProductionGate {
       }
       // Review 1076-R1-02 — the WRITTEN phase is a row; the chain behind it is what completes the run,
       // the same chain the runner requires: the anchored approval and the result the ledger attributes.
-      const chain = this.#bootstrapCompletionChain;
-      const verified = chain
-        ? chain.verifyCompletionChain(input.runId, input.candidateSnapshotDigest)
-        : deny(ReasonCode.BOOTSTRAP_APPLICATION_NOT_AVAILABLE, "the bootstrap completion chain verifier is not configured", {
-            runId: input.runId,
-          });
+      const verified = this.#ports.bootstrapCompletionChain.verifyCompletionChain(input.runId, input.candidateSnapshotDigest);
       if (!verified.allowed) return verified as Decision<{ isBootstrap: boolean }>;
     }
     // CEO 1792120860 — a project-less bootstrap CONFIRM settles the run's one task from the create
@@ -1103,21 +1063,18 @@ export class ProductionGate {
     // #246 C3 — the contract freeze: once an external write of the application may have happened,
     // the run cannot be sent back for another plan.
     if (isBootstrap && input.decision === "FINAL_REVISE") {
-      const frozen = this.#bootstrapApplications?.assertNotFrozen(input.runId, "FINAL_REVISE");
-      if (frozen !== undefined && !frozen.allowed) return frozen as Decision<{ isBootstrap: boolean }>;
+      const frozen = this.#ports.bootstrapApplications.assertNotFrozen(input.runId, "FINAL_REVISE");
+      if (!frozen.allowed) return frozen as Decision<{ isBootstrap: boolean }>;
     }
 
     // #246 B2-b — a CONTRACT_CHANGE CONFIRM issues the run's activation grant, so it is admitted only
     // while its base is still the active manifest (CEO ruling 1), no other CONTRACT_CHANGE of the
     // project is confirmed and finalizing, and the candidate still binds its PLAN and its packet.
     if (run.kind === RunKind.CONTRACT_CHANGE && input.decision === "CONFIRM") {
-      const grants = this.#manifestGrants;
-      const admissible = grants
-        ? grants.admitConfirm(input.runId, input.candidateSnapshotDigest, {
-            ceoSessionId: input.ceoSessionId,
-            ...(input.ingress === undefined ? {} : { ingress: input.ingress }),
-          })
-        : deny(ReasonCode.MANIFEST_ACTIVATION_GRANT_MISSING, "manifest activation grants are not configured", { runId: input.runId });
+      const admissible = this.#ports.manifestGrants.admitConfirm(input.runId, input.candidateSnapshotDigest, {
+        ceoSessionId: input.ceoSessionId,
+        ...(input.ingress === undefined ? {} : { ingress: input.ingress }),
+      });
       if (!admissible.allowed) return admissible as Decision<{ isBootstrap: boolean }>;
     }
 
@@ -1310,16 +1267,8 @@ export class ProductionGate {
     return allow(ReasonCode.OK, undefined);
   }
 
-  /** A completion is not safe when the continuity evaluator has not been wired. */
   private assertCompletionAllowed(runId: string): Decision<void> {
-    if (!this.#continuity?.assertCompletionAllowed) {
-      return deny(
-        ReasonCode.CONTINUITY_SURVIVAL_NO_COMPLETION,
-        "completion requires a current continuity evaluation",
-        { runId },
-      );
-    }
-    return this.#continuity.assertCompletionAllowed(runId);
+    return this.#ports.continuity.assertCompletionAllowed(runId);
   }
 
   /** Require the stored, self-consistent snapshot that every packet claims to summarize. */
@@ -1625,14 +1574,7 @@ export class ProductionGate {
     receipt?: unknown;
     owner?: { channel: string; actor: string };
   }): Decision<OwnerApprovalReceipt> {
-    const authority = this.#ownerAuthority;
-    if (!authority) {
-      return deny(
-        ReasonCode.OWNER_AUTHORITY_NOT_DELEGABLE,
-        "no owner authority is configured, so an owner decision cannot be attributed",
-        { runId: input.runId },
-      );
-    }
+    const authority = this.#ports.ownerAuthority;
 
     const receipt = input.receipt;
     if (!isOwnerApprovalReceipt(receipt)) {
