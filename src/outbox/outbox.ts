@@ -91,53 +91,6 @@ export interface HolderIdentity {
   sessionIncarnation: string;
 }
 
-/**
- * A message handed over to a previous holder whose outcome was never recorded.
- *
- * **There is deliberately no `payload` field.** "Never the payload twice" is enforced by this type
- * having nowhere to put one, rather than by every call site remembering not to. A successor sees
- * that something was taken and not acknowledged, which is what it needs to reconcile, and learns
- * nothing about what it said.
- */
-export interface UnresolvedOwnerMessage {
-  messageId: string;
-  roleKey: string;
-  bindingGeneration: number;
-  targetSessionId: string;
-  kind: MessageKind;
-  payloadDigest: string;
-  sentAt: string | null;
-  attempts: number;
-  createdAt: string;
-}
-
-export interface HolderClaimResult {
-  /**
-   * The row this call moved `PENDING -> SENT`, and the only thing here that carries a payload.
-   *
-   * At most one, and an array rather than a nullable single because the caller's shape should not
-   * have to change if a future kind is drained differently.
-   */
-  claimed: OutboxMessage[];
-  /** Rows already `SENT` and never acknowledged. Metadata only. */
-  unresolved: UnresolvedOwnerMessage[];
-  /**
-   * `PENDING` rows this holder is addressed by and may not be handed, because the caller's
-   * `admits` refused them or their stored payload is not readable (#1044). Metadata only, and
-   * nothing was written for them: the holder may reject one, by id, through `rejectForHolder`,
-   * which is the one write that retires it.
-   */
-  withheld: UnresolvedOwnerMessage[];
-  /**
-   * Whether a claimable message remains that this call did not hand over.
-   *
-   * This is how the holder drains a backlog: it wakes again rather than asking for a batch. It is
-   * also true while `unresolved` is blocking the queue, which is the honest answer — there is work
-   * waiting, and settling the unknown outcome is what releases it.
-   */
-  hasMore: boolean;
-}
-
 export interface DeliveryFailure {
   failureClass: FailureClass;
   retryable: boolean;
@@ -257,7 +210,7 @@ export const HOLDER_CLAIMED_KIND_SQL = [...HOLDER_CLAIMED_KINDS]
  * back that way reads exactly like one nobody was handed. `outbox_holder_message_departs` records
  * the first departure from `PENDING` of every row, whatever its kind and whoever writes it — the
  * kind is just as rewritable — and nothing removes a departure. So every path that hands a
- * holder-claimed row to someone — the holder's claim, a takeover's retarget, a runtime move, a
+ * holder-claimed row to someone — its channel's delivery, a takeover's retarget, a runtime move, a
  * restart's carry — asserts this, in the statement that moves the row as well as in the read that
  * chose it. Product code never moves a holder-claimed row back to `PENDING`. Nothing else reads the
  * departures: the generic sweep, its retry and the lease reclaim move a generic row out of and back
@@ -265,18 +218,6 @@ export const HOLDER_CLAIMED_KIND_SQL = [...HOLDER_CLAIMED_KINDS]
  */
 const neverDepartedSql = (alias: string): string =>
   `NOT EXISTS (SELECT 1 FROM holder_message_departures departed WHERE departed.message_id = ${alias}.message_id)`;
-
-/**
- * The daemon has the notice `alias` names (an OWED row of `peer_message_refusal_notices`) in hand:
- * its delivery is in doubt or settled, and not failed (acp-daemon-notice/v1, amendment 1). Such a
- * notice is the daemon's to tell; a holder is neither shown it nor allowed to report it.
- */
-const daemonHoldsNoticeSql = (alias: string): string =>
-  `EXISTS (SELECT 1 FROM peer_message_notice_deliveries held
-     WHERE held.kind = 'NOTICE' AND held.entry = 'IN_DOUBT' AND held.message_id = ${alias}.message_id
-       AND held.role_key = ${alias}.role_key AND held.reason = ${alias}.reason
-       AND NOT EXISTS (SELECT 1 FROM peer_message_notice_deliveries ended
-                        WHERE ended.event_id = held.event_id AND ended.entry = 'FAILED'))`;
 
 /** Why an admitted event is spent, as `holder_message_source_departures` records it. */
 export type SourceSpentReason = "MESSAGE_DEPARTED" | "TURN_TERMINAL";
@@ -1275,8 +1216,7 @@ export class Outbox {
             -- Holder-claimed kinds are invisible to this sweep. BuzzAdapter.deliverPending
             -- transmits whatever comes back from here to the target's Buzz address, so a row that
             -- appeared in this result would have its payload sent over a channel that never
-            -- authenticated the holder — the exact disclosure the separate claim path exists to
-            -- prevent. The holder takes these through claimForHolder instead.
+            -- authenticated the holder. The holder's own Buzz channel delivers these instead.
             AND o.kind NOT IN (${HOLDER_CLAIMED_KIND_SQL})
             -- A CEO notification is this sweep's only when its route is Buzz (ACP-R1-03): an
             -- adopted Hermes CEO's goes through the canonical transport, and one with no route is
@@ -1330,111 +1270,27 @@ export class Outbox {
   }
 
   /**
-   * At most one oldest message for the authenticated current holder. An unACKed SENT row is
-   * redelivered with the same message ID; ACKed/rejected IDs and spent source aliases cannot
-   * replay. A crash before ACK therefore retains work instead of terminally disposing of it.
+   * The CTO's Buzz channel wrote this message into its holder's session: `PENDING -> SENT`, for the exact
+   * holder the row is addressed to, through `transition`. The channel decided what to show; this records
+   * that it was shown. A message already delivered, gone terminal, or addressed to another holder is not
+   * moved, and the caller is told so.
    */
-  claimForHolder(
-    holder: HolderIdentity,
-    admits: (candidate: OutboxMessage) => boolean = withholdsIdentityBound,
-    only?: string,
-  ): HolderClaimResult {
-    return this.db.tx(() => {
-      const now = this.clock.nowIso();
-      const tuple = [
-        holder.roleKey,
-        holder.bindingGeneration,
-        holder.targetSessionId,
-        holder.sessionIncarnation,
-      ];
-
-      // Only unreadable or terminally deduped SENT rows are reported without their payload.
-      const unresolved = this.db
-        .all<RawOutbox>(
-          `SELECT o.* FROM outbox o
-            WHERE o.kind IN (${HOLDER_CLAIMED_KIND_SQL})
-              AND o.status = 'SENT'
-              AND NOT ${handOverEligibleSql("o")}
-              AND o.role_key = ? AND o.binding_generation = ? AND o.target_session_id = ?
-              AND ${exactHolderTarget("o")}
-            ORDER BY o.created_at, o.message_id`,
-          tuple,
-        )
-        .map(unresolvedOwnerMessage);
-
-
-      // Read all candidates in arrival order; one withheld row must not block readable mail.
-      const queued = this.db.all<RawOutbox & { never_departed: number }>(
-        `SELECT o.*, ${handOverEligibleSql("o")} AS never_departed
-           FROM outbox o
-          WHERE o.kind IN (${HOLDER_CLAIMED_KIND_SQL})
-            AND o.status IN ('PENDING','SENT')
-            AND o.role_key = ? AND o.binding_generation = ? AND o.target_session_id = ?
-            AND ${exactHolderTarget("o")}
-          ORDER BY o.created_at, o.rowid`,
-        tuple,
-      );
-      const admitted: RawOutbox[] = [];
-      const withheld: UnresolvedOwnerMessage[] = [];
-      for (const { never_departed: neverDeparted, ...row } of queued) {
-        const message = neverDeparted === 1 && this.#payloadHandOverEligible(row.payload_json, row.message_id)
-          ? readableMessage(row)
-          : null;
-        if (message !== null && admits(message)) admitted.push(row);
-        else withheld.push(unresolvedOwnerMessage(row));
-      }
-
-      // The block. An outstanding unknown outcome is exactly the state in which handing out more
-      // work is wrong, so the holder is told what is unsettled and that work is waiting, and is
-      // given neither payload until it settles the first.
-      if (unresolved.length > 0) {
-        return { claimed: [], unresolved, withheld, hasMore: admitted.length > 0 };
-      }
-
-      // `only` names the one message a channel emission put in front of the holder: the hand-over
-      // is that row or nothing, and it has to pass every gate the oldest-first claim does.
-      const candidate = only === undefined ? admitted[0] : admitted.find((row) => row.message_id === only);
-      if (!candidate) return { claimed: [], unresolved, withheld, hasMore: false };
-
-      // Compare-and-set, asserting the full caller tuple rather than the row id and a status.
-      // `role_key`, `binding_generation` and `target_session_id` are the caller's values, not the
-      // candidate's, so a row that stopped being this caller's between the read above and this
-      // write changes nothing. Without them the `EXISTS` correlates on the row's own columns and
-      // resolves the *row's* assignment, checking it against the caller's incarnation string —
-      // which matches whenever two runtimes happen to share one, and incarnation strings are
-      // unique only within a session.
-      const moved = transition(this.db, OUTBOX_LIFECYCLE, {
-        from: ["PENDING", "SENT"], to: "SENT",
-        set: `sent_at = ?, attempts = attempts + 1, claim_token = NULL, claimed_at = NULL,
-              retry_eligible = 0, next_attempt_at = NULL`,
-        setParams: [now],
-        where: `message_id = ?
-            AND kind IN (${HOLDER_CLAIMED_KIND_SQL})
-            AND role_key = ? AND binding_generation = ? AND target_session_id = ?
-            AND ${exactHolderTarget("outbox")}
-            AND ${handOverEligibleSql("outbox")}`,
-        params: [
-          candidate.message_id,
-          holder.roleKey,
-          holder.bindingGeneration,
-          holder.targetSessionId,
-          holder.sessionIncarnation,
-        ],
-      });
-      if (moved !== 1) return { claimed: [], unresolved, withheld, hasMore: admitted.length > 0 };
-
-      // Re-read rather than patching the candidate: the payload handed over is the one on the row
-      // this statement actually moved, and so are the attempts and the hand-over instant.
-      const handed = this.db.get<RawOutbox>(`SELECT * FROM outbox WHERE message_id = ?`, [
-        candidate.message_id,
-      ]);
-      return {
-        claimed: handed ? [hydrate(handed)] : [],
-        unresolved,
-        withheld,
-        hasMore: admitted.length > 1,
-      };
+  deliverForHolder(messageId: string, holder: HolderIdentity): Decision<void> {
+    const moved = transition(this.db, OUTBOX_LIFECYCLE, {
+      from: ["PENDING"], to: "SENT",
+      set: `sent_at = ?, attempts = attempts + 1, claim_token = NULL, claimed_at = NULL,
+            retry_eligible = 0, next_attempt_at = NULL`,
+      setParams: [this.clock.nowIso()],
+      where: `message_id = ?
+          AND kind IN (${HOLDER_CLAIMED_KIND_SQL})
+          AND role_key = ? AND binding_generation = ? AND target_session_id = ?
+          AND ${exactHolderTarget("outbox")}
+          AND ${handOverEligibleSql("outbox")}`,
+      params: [messageId, holder.roleKey, holder.bindingGeneration, holder.targetSessionId, holder.sessionIncarnation],
     });
+    return moved === 1
+      ? allow(ReasonCode.OK, undefined)
+      : deny(ReasonCode.RESOURCE_COLLISION, "the message is not pending for this holder", { messageId });
   }
 
   /**
@@ -1474,42 +1330,6 @@ export class Outbox {
   }
 
   /**
-   * The holder refuses one of its own owner-messages: terminal, and exact-holder like the claim.
-   *
-   * Reachable from `SENT` and from `PENDING`: a holder may decline a message it has taken, and the
-   * failover path below may decline one that was never taken. Both end `REJECTED`, which no other
-   * transition here moves out of.
-   */
-  rejectForHolder(messageId: string, holder: HolderIdentity): Decision<void> {
-    // `txDecision` for the same reason as `completeForHolder`: the rejection and the settlement of
-    // the ingress claim it closes are one transition, and half of it is worse than none of it.
-    return this.db.txDecision(() => {
-      const changes = transition(this.db, OUTBOX_LIFECYCLE, {
-        from: ["PENDING", "SENT"], to: "REJECTED",
-        set: "reason_code = ?, claim_token = NULL, claimed_at = NULL, retry_eligible = 0, next_attempt_at = NULL",
-        setParams: [ReasonCode.OUTBOX_DELIVERY_REJECTED],
-        where: `message_id = ?
-            AND kind IN (${HOLDER_CLAIMED_KIND_SQL})
-            AND role_key = ? AND binding_generation = ? AND target_session_id = ?
-            AND ${exactHolderTarget("outbox")}`,
-        params: [
-          messageId,
-          holder.roleKey,
-          holder.bindingGeneration,
-          holder.targetSessionId,
-          holder.sessionIncarnation,
-        ],
-      });
-      if (changes !== 1) return this.holderTerminalReplay(messageId, holder, "REJECTED");
-      const settled = this.settleHolderClaim(messageId);
-      if (!settled.allowed) return settled;
-      const rejected = this.db.get<RawOutbox>("SELECT * FROM outbox WHERE message_id = ?", [messageId]);
-      if (rejected?.kind === MessageKind.PEER_MESSAGE) this.#owePeerMessageNotice(rejected, PeerMessageNoticeReason.REVOKED);
-      return allow(ReasonCode.OK, undefined);
-    });
-  }
-
-  /**
    * Why an exact-holder transition changed no row — an idempotent repeat, or a refusal.
    *
    * The distinction is the whole point: a holder retrying a lost acknowledgement and a stranger
@@ -1527,7 +1347,7 @@ export class Outbox {
   private holderTerminalReplay(
     messageId: string,
     holder: HolderIdentity,
-    want: "ACKED" | "REJECTED",
+    want: "ACKED",
   ): Decision<void> {
     const row = this.db.get<RawOutbox>(`SELECT * FROM outbox WHERE message_id = ?`, [messageId]);
     if (!row) return deny(ReasonCode.NOT_FOUND, "unknown message", { messageId });
@@ -2325,26 +2145,7 @@ export class Outbox {
   }
 
   /**
-   * The roles this exact session and incarnation holds mail for that it reads with
-   * `role_owner_message_claim`: owner and peer (Buzz) messages, which are claimed by the holder and
-   * so are never in `pendingInBandFor`. Read-only; a row the holder's claim would withhold counts,
-   * because the claim is what shows it (as withheld) to the holder.
-   */
-  pendingHolderMessageRolesFor(sessionId: string, sessionIncarnation: string): string[] {
-    return this.db.all<{ role_key: string }>(
-      `SELECT DISTINCT o.role_key FROM outbox o
-        WHERE o.kind IN (${HOLDER_CLAIMED_KIND_SQL})
-          AND o.status IN ('PENDING','SENT')
-          AND o.target_session_id = ?
-          AND ${exactHolderTarget("o")}
-        ORDER BY o.role_key`,
-      [sessionId, sessionIncarnation],
-    ).map((row) => row.role_key);
-  }
-
-  /**
-   * The ids of everything pending for this exact holder (in-band rows, owner and peer mail, owed
-   * refusal notices), sorted and joined, or "" when nothing is. A wake is for work, so the daemon
+   * The ids of everything pending for this exact holder (in-band rows, owner and peer mail), sorted and joined, or "" when nothing is. A wake is for work, so the daemon
    * sends one only when this is not empty and not the same as the work its last wake announced.
    */
   pendingWorkSignatureFor(holder: HolderIdentity): string {
@@ -2358,23 +2159,7 @@ export class Outbox {
           AND ${exactHolderTarget("o")}`,
       [holder.roleKey, holder.bindingGeneration, holder.targetSessionId, holder.sessionIncarnation],
     )) ids.add(row.message_id);
-    for (const notice of this.peerMessageRefusalNoticesFor(holder)) ids.add(`notice:${notice.message_id}`);
     return [...ids].sort().join(",");
-  }
-
-  /** Whether this exact authenticated holder has owner/peer mail to drain. */
-  hasHolderMessagesFor(holder: HolderIdentity): boolean {
-    const queued = this.db.get<{ queued: number }>(
-      `SELECT EXISTS (
-         SELECT 1 FROM outbox o
-          WHERE o.kind IN (${HOLDER_CLAIMED_KIND_SQL})
-            AND o.status IN ('PENDING','SENT')
-            AND o.role_key = ? AND o.binding_generation = ? AND o.target_session_id = ?
-            AND ${exactHolderTarget("o")}
-       ) AS queued`,
-      [holder.roleKey, holder.bindingGeneration, holder.targetSessionId, holder.sessionIncarnation],
-    );
-    return queued?.queued === 1;
   }
 
   /**
@@ -3193,7 +2978,7 @@ export class Outbox {
    * Bytes `JSON.parse` refuses are refused here too, not taken to name no event: SQLite may still
    * read a pointer from them (it stops at a NUL that `JSON.parse` rejects), and a takeover or a
    * runtime move would otherwise re-address a message no holder can read. A parse with no Buzz
-   * pointer names no event to check; `ownerMessageLedger` refuses a message that carries none.
+   * pointer names no event to check.
    */
   #payloadHandOverEligible(payloadJson: string, messageId?: string): boolean {
     let parsed: unknown;
@@ -3269,93 +3054,6 @@ export class Outbox {
           this.clock.nowIso(),
         ],
       ));
-  }
-
-  /**
-   * The notices the CEO is still owed for this role's rejected peer messages (ACP-RESTART-04), as
-   * the role's current holder is shown them — whoever holds the role now, the carry successor or
-   * not. Every OWED entry of the role with no REPORTED one, oldest first, and nothing at all unless
-   * `holder` is the exact current holder (`exactHolderTarget`): a former holder's tuple is shown
-   * nothing. Metadata only. Only reads.
-   */
-  peerMessageRefusalNoticesFor(holder: HolderIdentity): PeerMessageRefusalNoticeRow[] {
-    if (!this.#isExactHolder(holder)) return [];
-    return this.db.all<PeerMessageRefusalNoticeRow>(
-      `SELECT n.message_id, n.reason, n.sender, n.source_channel, n.source_nonce
-         FROM peer_message_refusal_notices n
-        WHERE n.role_key = ? AND n.entry = 'OWED'
-          AND NOT EXISTS (
-            SELECT 1 FROM peer_message_refusal_notices r
-             WHERE r.message_id = n.message_id AND r.entry = 'REPORTED'
-          )
-          -- One channel per notice (amendment 1): one the daemon is telling the CEO itself is not shown.
-          AND NOT ${daemonHoldsNoticeSql("n")}
-        ORDER BY n.created_at, n.message_id`,
-      [holder.roleKey],
-    );
-  }
-
-  /**
-   * The role's current holder reports that it told the CEO about one rejected peer message
-   * (ACP-RESTART-04), which retires that notice for every later holder. Exact current holder only,
-   * and only for a notice this role is owed; a repeat by any current holder answers OK and writes
-   * nothing, so a lost acknowledgement can be retried.
-   */
-  reportPeerMessageRefusal(messageId: string, holder: HolderIdentity): Decision<void> {
-    return this.db.txDecision(() => {
-      if (!this.#isExactHolder(holder)) {
-        return deny(ReasonCode.OUTBOX_STALE_GENERATION_REJECTED, "only the role's current holder may report a refusal notice", {
-          messageId,
-        });
-      }
-      const owed = this.db.get<{ present: number }>(
-        `SELECT 1 AS present FROM peer_message_refusal_notices
-          WHERE message_id = ? AND entry = 'OWED' AND role_key = ?`,
-        [messageId, holder.roleKey],
-      );
-      if (!owed) {
-        return deny(ReasonCode.NOT_FOUND, "this role is owed no refusal notice for that message", { messageId });
-      }
-      if (this.db.get(
-        `SELECT 1 AS present FROM peer_message_refusal_notices WHERE message_id = ? AND entry = 'REPORTED'`,
-        [messageId],
-      )) {
-        return allow(ReasonCode.OK, undefined);
-      }
-      // One channel per notice (amendment 1). The report is the holder taking the telling on itself,
-      // made before it tells the CEO; a notice the daemon has in doubt or settled is the daemon's, and
-      // the holder must not tell it too. Decided in this transaction, which the daemon's IN_DOUBT
-      // write serializes against, so exactly one of the two claims lands.
-      if (this.db.get(
-        `SELECT 1 AS present FROM peer_message_refusal_notices n
-          WHERE n.message_id = ? AND n.entry = 'OWED' AND n.role_key = ? AND ${daemonHoldsNoticeSql("n")}`,
-        [messageId, holder.roleKey],
-      )) {
-        return deny(ReasonCode.CONFLICT,
-          "the daemon is telling the CEO about this refused peer message itself; do not tell the CEO", { messageId });
-      }
-      this.#writePeerMessageNotice({
-        messageId,
-        entry: "REPORTED",
-        roleKey: holder.roleKey,
-        reason: null,
-        sender: null,
-        sourceChannel: null,
-        sourceNonce: null,
-        bindingGeneration: holder.bindingGeneration,
-        sessionId: holder.targetSessionId,
-        sessionIncarnation: holder.sessionIncarnation,
-      });
-      return allow(ReasonCode.OK, undefined);
-    });
-  }
-
-  /** `exactHolderTarget` for a caller-supplied holder tuple. Only reads. */
-  #isExactHolder(holder: HolderIdentity): boolean {
-    return this.db.get<{ held: number }>(
-      `SELECT ${exactHolderTarget("bound")} AS held`,
-      [holder.roleKey, holder.bindingGeneration, holder.targetSessionId, holder.sessionIncarnation],
-    )?.held === 1;
   }
 
   /**
@@ -3519,15 +3217,14 @@ export class Outbox {
    *
    * `enqueue` stamps every row with `DEFAULT_TTL_MS` unless the caller names one, so an
    * `OWNER_MESSAGE` used to become `EXPIRED` thirty minutes after it was written — silently, on the
-   * next `claimDeliverable` or `Daemon.reconcile`, and terminally: `claimForHolder` requires
+   * next `claimDeliverable` or `Daemon.reconcile`, and terminally: `deliverForHolder` requires
    * `PENDING`, `fenceUndeliverable` skips a row that is neither `PENDING`/`IN_FLIGHT` nor `SENT`,
    * and the holder never learned the message existed.
    *
    * A TTL is a statement about a *delivery attempt* — after this instant, stop trying to send. An
    * owner-message is not sent; it is queued for a holder that comes and takes it, and there is no
    * instant after which an owner's words stop being addressed to the role. So the kinds are
-   * excluded here, and — because a status the claim path refuses to look at is the same strand
-   * wearing a different word — `claimForHolder`'s two `expires_at` conditions are gone with it.
+   * excluded here.
    */
   expireOverdue(): number {
     return transition(this.db, OUTBOX_LIFECYCLE, {
@@ -3748,20 +3445,10 @@ export interface PeerMessageNoticeEntry {
   readonly sessionIncarnation: string | null;
 }
 
-/** An owed notice as `peerMessageRefusalNoticesFor` reads it. */
-export interface PeerMessageRefusalNoticeRow {
-  message_id: string;
-  reason: string;
-  sender: string | null;
-  source_channel: string | null;
-  source_nonce: string | null;
-}
-
 /**
  * The capability to write one refusal-notice entry (ACP-RESTART-04).
  *
- * Minted only inside this module — at the fence that rejects a queued peer message and at the
- * current holder's report — for exactly the entry it is about to write; the class is not exported,
+ * Minted only inside this module — at the fence that rejects a queued peer message — for exactly the entry it is about to write; the class is not exported,
  * so no other module can make one, and `Db.withPeerMessageNotice` checks the brand before it raises
  * the marker the entry's insert trigger requires. The same pattern as the carry authority.
  */
@@ -3812,38 +3499,6 @@ interface RawOutbox {
   claim_token?: string | null;
   reason_code?: string | null;
 }
-
-/**
- * Projects a raw row onto the no-payload shape. `payload_json` is read off the row and simply
- * never copied — the destination type has no field for it.
- */
-/** The row as a message, or null when its stored payload is not readable JSON. */
-const readableMessage = (row: RawOutbox): OutboxMessage | null => {
-  try {
-    return hydrate(row);
-  } catch {
-    return null;
-  }
-};
-
-/**
- * `claimForHolder`'s default: hand over no `IDENTITY_BOUND_KINDS` row (#1044). A peer message is
- * handed over only to a caller that supplies the predicate proving its proof still current.
- */
-const withholdsIdentityBound = (candidate: OutboxMessage): boolean =>
-  !IDENTITY_BOUND_KINDS.has(candidate.kind);
-
-const unresolvedOwnerMessage = (row: RawOutbox): UnresolvedOwnerMessage => ({
-  messageId: row.message_id,
-  roleKey: row.role_key,
-  bindingGeneration: row.binding_generation,
-  targetSessionId: row.target_session_id,
-  kind: row.kind as MessageKind,
-  payloadDigest: row.payload_digest,
-  sentAt: row.sent_at ?? null,
-  attempts: row.attempts,
-  createdAt: row.created_at,
-});
 
 /** A stored payload for an in-band reader; one that is not readable JSON is shown as null. */
 const readPayload = (payloadJson: string): unknown => {

@@ -4,7 +4,6 @@ import { InMemoryBuzzTransport, BuzzAdapter } from "../../src/buzz/buzz-adapter.
 import { ReasonCode } from "../../src/core/reason-codes.ts";
 import { Role, SessionLifecycle } from "../../src/domain/types.ts";
 import { HOLDER_CLAIMED_KINDS, MessageKind, RETARGETABLE_KINDS } from "../../src/outbox/envelope.ts";
-import { handOverEligibleSql, Outbox } from "../../src/outbox/outbox.ts";
 import type { HolderIdentity } from "../../src/outbox/outbox.ts";
 import { cleanupTempDirs, makeCore, makeRepo, seedActor, seedRun } from "../helpers/fixtures.ts";
 
@@ -12,7 +11,7 @@ afterAll(cleanupTempDirs);
 
 /**
  * `#760` Q1 — an owner's message addressed to a role lives in the durable outbox, and only the
- * exact runtime currently holding that role may take it.
+ * exact runtime currently holding that role is delivered it (by its Buzz channel) and settles it.
  *
  * The Hermes receipt route this replaces could not be built: `ReceiptLookupQuery` is structurally a
  * Hermes target-bind tuple, and the CTO's MCP socket peer has no attestation and no way to acquire
@@ -194,20 +193,19 @@ describe("an owner-message is taken by its exact holder, and by nothing else", (
     for (const kind of HOLDER_CLAIMED_KINDS) expect(RETARGETABLE_KINDS.has(kind)).toBe(false);
   });
 
-  it("redelivers an unACKed message with the same ID and dedupes it durably after ACK", () => {
+  it("delivers a message once, by its id, and dedupes it durably after ACK", () => {
     const { core, seeded } = seededCore();
-    const owner = enqueueOwnerMessage(core, seeded, "retry this same ID");
+    const owner = enqueueOwnerMessage(core, seeded, "deliver this once");
     if (!owner.allowed) throw new Error(owner.message);
     const holder = holderOf(seeded);
-    const first = core.outbox.claimForHolder(holder).claimed[0]!;
-    const second = core.outbox.claimForHolder(holder).claimed[0]!;
-    expect(second.messageId).toBe(first.messageId);
-    expect(second.payload).toEqual(first.payload);
-    expect(core.outbox.completeForHolder(first.messageId, holder).allowed).toBe(true);
-    expect(core.outbox.claimForHolder(holder).claimed).toEqual([]);
+    const id = owner.value.messageId;
+    expect(core.outbox.deliverForHolder(id, holder).allowed).toBe(true);
+    expect(core.outbox.get(id)?.status).toBe("SENT");
+    expect(core.outbox.deliverForHolder(id, holder).allowed).toBe(false);
+    expect(core.outbox.completeForHolder(id, holder).allowed).toBe(true);
     // Resetting mutable delivery state cannot erase the durable terminal ID.
-    core.db.run("UPDATE outbox SET status = 'SENT' WHERE message_id = ?", [first.messageId]);
-    expect(core.outbox.claimForHolder(holder).claimed).toEqual([]);
+    core.db.run("UPDATE outbox SET status = 'PENDING' WHERE message_id = ?", [id]);
+    expect(core.outbox.deliverForHolder(id, holder).allowed).toBe(false);
   });
 
   /**
@@ -215,14 +213,14 @@ describe("an owner-message is taken by its exact holder, and by nothing else", (
    * becoming a different runtime, so a predicate that checked only the three columns already on
    * the outbox row would let the new runtime settle the old one's message.
    *
-   * The last row here is the one the *replay* path gets wrong on its own. The claim, complete and
-   * reject writes all assert a live holder — an `ACTIVE` assignment joined to a session that is
+   * The last row here is the one the *replay* path gets wrong on its own. The delivery and complete
+   * writes both assert a live holder — an `ACTIVE` assignment joined to a session that is
    * `READY` or `DRAINING`. The replay read-back is the only place that predicate was written out a
    * second time, and the second copy stopped at `assignments`; a `STOPPED` session keeps its
    * `ACTIVE` assignment row, so that copy answers "same holder" for a runtime that is gone and
    * hands it a settled-successfully verdict.
    */
-  it("refuses a claim, a completion and a rejection from a mismatched incarnation", () => {
+  it("refuses a delivery and a completion from a mismatched incarnation", () => {
     const { core, seeded } = seededCore();
     const owner = enqueueOwnerMessage(core, seeded, "for this runtime only");
     expect(owner.allowed).toBe(true);
@@ -231,20 +229,14 @@ describe("an owner-message is taken by its exact holder, and by nothing else", (
     // Same role key, same generation, same session id — only the incarnation differs.
     const impostor: HolderIdentity = { ...holder, sessionIncarnation: "inc-2" };
 
-    expect(core.outbox.claimForHolder(impostor).claimed).toEqual([]);
+    expect(core.outbox.deliverForHolder(owner.value.messageId, impostor).allowed).toBe(false);
     expect(core.outbox.get(owner.value.messageId)?.status).toBe("PENDING");
 
-    const taken = core.outbox.claimForHolder(holder);
-    expect(taken.claimed).toHaveLength(1);
+    expect(core.outbox.deliverForHolder(owner.value.messageId, holder).allowed).toBe(true);
 
     const stolen = core.outbox.completeForHolder(owner.value.messageId, impostor);
     expect(stolen.allowed).toBe(false);
     expect(stolen.reasonCode).toBe(ReasonCode.OUTBOX_STALE_GENERATION_REJECTED);
-    expect(core.outbox.get(owner.value.messageId)?.status).toBe("SENT");
-
-    const stolenReject = core.outbox.rejectForHolder(owner.value.messageId, impostor);
-    expect(stolenReject.allowed).toBe(false);
-    expect(stolenReject.reasonCode).toBe(ReasonCode.OUTBOX_STALE_GENERATION_REJECTED);
     expect(core.outbox.get(owner.value.messageId)?.status).toBe("SENT");
 
     // The real holder still can, and a retry of its own acknowledgement is idempotent rather than
@@ -255,12 +247,6 @@ describe("an owner-message is taken by its exact holder, and by nothing else", (
     const again = core.outbox.completeForHolder(owner.value.messageId, holder);
     expect(again.allowed).toBe(true);
     expect(again.reasonCode).toBe(ReasonCode.OUTBOX_DUPLICATE_SUPPRESSED);
-
-    // ACKED is terminal in the other direction too — a rejection cannot rewrite it.
-    const late = core.outbox.rejectForHolder(owner.value.messageId, holder);
-    expect(late.allowed).toBe(false);
-    expect(late.reasonCode).toBe(ReasonCode.RESOURCE_COLLISION);
-    expect(core.outbox.get(owner.value.messageId)?.status).toBe("ACKED");
 
     // The holder does not change for this last row. The identical call that was just answered
     // `OUTBOX_DUPLICATE_SUPPRESSED` two assertions above is made again with the same tuple, and
@@ -290,9 +276,6 @@ describe("an owner-message is taken by its exact holder, and by nothing else", (
     const afterStop = core.outbox.completeForHolder(owner.value.messageId, holder);
     expect(afterStop.allowed).toBe(false);
     expect(afterStop.reasonCode).toBe(ReasonCode.OUTBOX_STALE_GENERATION_REJECTED);
-    const rejectAfterStop = core.outbox.rejectForHolder(owner.value.messageId, holder);
-    expect(rejectAfterStop.allowed).toBe(false);
-    expect(rejectAfterStop.reasonCode).toBe(ReasonCode.OUTBOX_STALE_GENERATION_REJECTED);
     expect(core.outbox.get(owner.value.messageId)?.status).toBe("ACKED");
   });
 
@@ -301,7 +284,7 @@ describe("an owner-message is taken by its exact holder, and by nothing else", (
     const first = enqueueOwnerMessage(core, seeded, "taken before crash");
     const next = enqueueOwnerMessage(core, seeded, "still queued");
     if (!first.allowed || !next.allowed) throw new Error("enqueue refused");
-    core.outbox.claimForHolder(holderOf(seeded));
+    expect(core.outbox.deliverForHolder(first.value.messageId, holderOf(seeded)).allowed).toBe(true);
     const successor = core.sessions.create({ provider: "claude", model: "successor" });
     core.sessions.transition(successor.sessionId, SessionLifecycle.READY, "test");
     const moved = core.outbox.retargetOrReject(seeded.roleKey, seeded.generation, seeded.generation + 1, successor.sessionId);
@@ -309,180 +292,17 @@ describe("an owner-message is taken by its exact holder, and by nothing else", (
     expect(moved.rejected).toEqual([]);
     expect(core.outbox.get(first.value.messageId)).toMatchObject({ status: "SENT", targetSessionId: successor.sessionId });
     expect(core.outbox.get(next.value.messageId)).toMatchObject({ status: "PENDING", targetSessionId: successor.sessionId });
-    expect(core.outbox.claimForHolder(holderOf(seeded)).claimed).toEqual([]);
-  });
-
-  /**
-   * One message per call, oldest first — the batch size is not the caller's to choose.
-   *
-   * A caller-supplied `limit` is a caller-supplied blast radius: every row it names moves to
-   * `SENT` before the caller has done anything with any of them, so a holder that asked for
-   * twenty-five and then died lost twenty-five owner-messages to the unknown-outcome path
-   * instead of one. `hasMore` plus another wake is how the rest is drained, and it is asserted
-   * against the actual remaining count rather than as a constant `true`.
-   */
-  it("claims exactly the oldest one message per call and reports the rest through hasMore", () => {
-    const { core, seeded } = seededCore();
-    const holder = holderOf(seeded);
-    const words = ["first", "second", "third"];
-    const queued = words.map((text) => {
-      const message = enqueueOwnerMessage(core, seeded, text);
-      core.clock.advance(1_000);
-      expect(message.allowed).toBe(true);
-      return message;
-    });
-    if (!queued.every((m) => m.allowed)) return;
-    const ids = queued.map((m) => (m.allowed ? m.value.messageId : ""));
-
-    const taken: string[] = [];
-    const more: boolean[] = [];
-    for (let wake = 0; wake < words.length; wake += 1) {
-      const claim = core.outbox.claimForHolder(holder);
-      expect(claim.claimed).toHaveLength(1);
-      // Nothing beyond the one claimed row was disturbed: the others are still queued.
-      expect(JSON.stringify(claim)).not.toContain(words[wake + 1] ?? "\0");
-      taken.push(claim.claimed[0]?.messageId ?? "");
-      more.push(claim.hasMore);
-      expect(core.outbox.completeForHolder(taken[wake] ?? "", holder).allowed).toBe(true);
-    }
-
-    // Oldest first, one per wake, and `hasMore` false only on the wake that emptied the queue.
-    expect(taken).toEqual(ids);
-    expect(more).toEqual([true, true, false]);
-
-    const drained = core.outbox.claimForHolder(holder);
-    expect(drained.claimed).toEqual([]);
-    expect(drained.unresolved).toEqual([]);
-    expect(drained.hasMore).toBe(false);
-  });
-
-  /**
-   * The compare-and-set must carry the identity it asserts, not stand next to a check of it.
-   *
-   * The candidate read and the write are two statements, and between them a row can stop being
-   * this caller's. This row produces that interleaving at the database seam — the read returns a
-   * row belonging to a *different* holder — and asserts the write refuses it.
-   *
-   * The substituted row is not exotic. `session_incarnation` is unique only within a session, so
-   * two runtimes routinely carry the same incarnation string; a predicate correlated on the
-   * *row's* own `role_key`/`target_session_id` therefore resolves the row's own assignment and
-   * checks it against the *caller's* incarnation string, which matches. The caller is then handed
-   * another holder's owner-message. Binding the write to the caller's tuple is what closes it.
-   */
-  it("refuses a candidate the compare-and-set cannot re-assert as the caller's own", () => {
-    const { core, seeded } = seededCore();
-    const holder = holderOf(seeded);
-
-    // A second live holder in the same deployment, carrying the same incarnation string.
-    const otherSession = core.sessions.create({
-      provider: "claude",
-      model: "another-runtime",
-      incarnation: SEEDED_INCARNATION,
-    });
-    expect(
-      core.sessions.transition(otherSession.sessionId, SessionLifecycle.READY, "seed").allowed,
-    ).toBe(true);
-    const otherRoleKey = `WORKER:${seeded.projectId}`;
-    const otherActor = seedActor(core.db, "WORKER", otherSession.sessionId, SEEDED_INCARNATION);
-    core.db.run(
-      `INSERT INTO assignments (assignment_id, role_key, role, project_id, actor_id,
-                                session_id, session_incarnation, binding_generation, mode, status,
-                                created_at)
-       VALUES (?, ?, 'WORKER', ?, ?, ?, ?, 1, 'PREFERRED', 'ACTIVE', ?)`,
-      [
-        "asg_other_holder",
-        otherRoleKey,
-        seeded.projectId,
-        otherActor,
-        otherSession.sessionId,
-        SEEDED_INCARNATION,
-        core.clock.nowIso(),
-      ],
-    );
-
-    const theirs = core.outbox.enqueue({
-      idempotencyKey: `owner:${crypto.randomUUID()}`,
-      roleKey: otherRoleKey,
-      bindingGeneration: 1,
-      targetSessionId: otherSession.sessionId,
-      runId: null,
-      kind: MessageKind.OWNER_MESSAGE,
-      payload: { text: "addressed to the other holder" },
-    });
-    const mine = enqueueOwnerMessage(core, seeded, "addressed to me");
-    expect(theirs.allowed && mine.allowed).toBe(true);
-    if (!theirs.allowed || !mine.allowed) return;
-
-    const foreignRow = core.db.get<Record<string, unknown>>(
-      `SELECT o.*, ${handOverEligibleSql("o")} AS never_departed
-         FROM outbox o WHERE o.message_id = ?`,
-      [theirs.value.messageId],
-    );
-    expect(foreignRow).toBeDefined();
-    expect(foreignRow?.never_departed).toBe(1);
-
-    // The seam: the candidate read hands back a row that is no longer the caller's, exactly as a
-    // concurrent retarget between the two statements would. Only the candidate read is
-    // substituted — the write, and every other statement, runs against the real database.
-    let substitute = true;
-    let substitutions = 0;
-    let compareAndSets = 0;
-    const isCandidateRead = (sql: string): boolean =>
-      sql.trimStart().startsWith("SELECT o.*") &&
-      sql.includes("'PENDING'") &&
-      sql.includes(MessageKind.OWNER_MESSAGE) &&
-      sql.includes("ORDER BY");
-    const racingDb = new Proxy(core.db, {
-      get(target, prop): unknown {
-        const value: unknown = Reflect.get(target, prop, target);
-        if (typeof value !== "function") return value;
-        const bound = (value as (...args: unknown[]) => unknown).bind(target);
-        if (prop === "run") {
-          return (sql: string, params?: unknown[]): unknown => {
-            if (sql.trimStart().startsWith("UPDATE outbox SET status = ?") && params?.[0] === "SENT") {
-              compareAndSets += 1;
-            }
-            return bound(sql, params);
-          };
-        }
-        if (prop !== "all" && prop !== "get") return bound;
-        return (sql: string, params?: unknown[]): unknown => {
-          if (substitute && isCandidateRead(sql)) {
-            substitutions += 1;
-            return prop === "all" ? [foreignRow] : foreignRow;
-          }
-          return bound(sql, params);
-        };
-      },
-    });
-    const racing = new Outbox(racingDb, core.clock, core.audit, () => false);
-
-    const raced = racing.claimForHolder(holder);
-    // The seam actually fired. Without this the row would go quietly vacuous the moment the
-    // candidate read changed shape, and assert nothing at all.
-    expect(substitutions).toBeGreaterThan(0);
-    expect(compareAndSets).toBe(1);
-    expect(raced.claimed).toEqual([]);
-    expect(JSON.stringify(raced)).not.toContain("addressed to the other holder");
-    // The other holder's message was neither handed over nor moved.
-    expect(core.outbox.get(theirs.value.messageId)?.status).toBe("PENDING");
-
-    // Positive control: the same proxied outbox, reading truthfully, does claim the caller's own
-    // message — so the refusal above is the identity binding and not a broken harness.
-    substitute = false;
-    const honest = racing.claimForHolder(holder);
-    expect(honest.claimed.map((m) => m.messageId)).toEqual([mine.value.messageId]);
+    expect(core.outbox.deliverForHolder(next.value.messageId, holderOf(seeded)).allowed).toBe(false);
   });
 
   it("retains handed-over mail when its target stops", () => {
     const { core, seeded } = seededCore();
     const owner = enqueueOwnerMessage(core, seeded, "unACKed");
     if (!owner.allowed) throw new Error(owner.message);
-    core.outbox.claimForHolder(holderOf(seeded));
+    expect(core.outbox.deliverForHolder(owner.value.messageId, holderOf(seeded)).allowed).toBe(true);
     core.sessions.transition(seeded.sessionId, SessionLifecycle.STOPPED, "restart");
     expect(core.outbox.fenceUndeliverable()).toBe(0);
     expect(core.outbox.get(owner.value.messageId)?.status).toBe("SENT");
-    expect(core.outbox.claimForHolder(holderOf(seeded)).claimed).toEqual([]);
   });
 
   /**
@@ -491,9 +311,9 @@ describe("an owner-message is taken by its exact holder, and by nothing else", (
    *
    * Excluding the kind from `expireOverdue` alone produces a *subtler* strand than the one it
    * removes: the row keeps `status = 'PENDING'`, so nothing sweeps it and nothing reports it, while
-   * the two `expires_at > ?` conditions inside `claimForHolder` mean no holder can ever be handed
-   * it. A state that looks healthy and delivers nothing is worse than one that is visibly expired,
-   * so the claim is exercised here rather than only the status.
+   * a delivery that read `expires_at` would never hand it over. A state that looks healthy and
+   * delivers nothing is worse than one that is visibly expired, so the delivery is exercised here
+   * rather than only the status.
    *
    * The `RUN_DISPATCH` is the positive control: the sweep really did run on this call, so the
    * owner-message surviving it is the exclusion working and not an expiry that never fired.
@@ -515,22 +335,19 @@ describe("an owner-message is taken by its exact holder, and by nothing else", (
     expect(core.outbox.get(dispatch.value.messageId)?.status).toBe("EXPIRED");
     expect(core.outbox.get(owner.value.messageId)?.status).toBe("PENDING");
 
-    // And the claim path agrees with the sweep. Both of its `expires_at` conditions are exercised:
-    // the candidate select by the hand-over, and the queued count by `hasMore`.
-    const taken = core.outbox.claimForHolder(holderOf(seeded));
-    expect(taken.claimed.map((m) => m.messageId)).toEqual([owner.value.messageId]);
-    expect(taken.claimed[0]?.payload).toEqual({ text: "still queued an hour later" });
-    expect(taken.hasMore).toBe(false);
+    // And the delivery agrees with the sweep.
+    expect(core.outbox.deliverForHolder(owner.value.messageId, holderOf(seeded)).allowed).toBe(true);
+    expect(core.outbox.get(owner.value.messageId)?.status).toBe("SENT");
   });
 
   /**
    * A takeover moves a queued owner-message to the successor through the production path, and the
-   * successor is handed it exactly once.
+   * successor is delivered it exactly once.
    *
    * Entered at `BindingRegistry.switchTo` rather than at `retargetOrReject`, because the successor's
    * `ACTIVE` assignment — the thing `exactHolderTarget` joins against — is created by the switch and
    * not by the outbox. A row that called `retargetOrReject` directly would move the columns and
-   * never establish that anybody can claim the result.
+   * never establish that anybody can be delivered the result.
    */
   it("hands an unACKed owner-message to the successor with its stable ID after a takeover", () => {
     const { core, seeded } = seededCore();
@@ -569,17 +386,10 @@ describe("an owner-message is taken by its exact holder, and by nothing else", (
       targetSessionId: successor.sessionId,
       sessionIncarnation: core.sessions.require(successor.sessionId).incarnation,
     };
-    const first = core.outbox.claimForHolder(successorHolder);
-    expect(first.claimed.map((m) => m.messageId)).toEqual([owner.value.messageId]);
-    expect(first.claimed[0]?.payload).toEqual({ text: "for whoever holds the role" });
-
-    // A lost ACK causes at-least-once delivery with the same message ID.
-    const second = core.outbox.claimForHolder(successorHolder);
-    expect(second.claimed.map((m) => m.messageId)).toEqual([owner.value.messageId]);
-    expect(second.unresolved).toEqual([]);
-
-    // And the runtime it was addressed to before the switch is handed nothing.
-    expect(core.outbox.claimForHolder(holderOf(seeded)).claimed).toEqual([]);
+    // The runtime it was addressed to before the switch is delivered nothing.
+    expect(core.outbox.deliverForHolder(owner.value.messageId, holderOf(seeded)).allowed).toBe(false);
+    expect(core.outbox.deliverForHolder(owner.value.messageId, successorHolder).allowed).toBe(true);
+    expect(core.outbox.get(owner.value.messageId)?.status).toBe("SENT");
   });
 
   it("carries queued mail through any number of takeovers until ACK", () => {
@@ -600,7 +410,7 @@ describe("an owner-message is taken by its exact holder, and by nothing else", (
       expect(core.outbox.get(owner.value.messageId)).toMatchObject({ status: "PENDING", targetSessionId: session.sessionId });
       expect(turnClaim(core, nonce).noReplyAt).toBeUndefined();
     }
-    expect(core.outbox.claimForHolder(holder).claimed.map((row) => row.messageId)).toEqual([owner.value.messageId]);
+    expect(core.outbox.deliverForHolder(owner.value.messageId, holder).allowed).toBe(true);
     expect(core.outbox.completeForHolder(owner.value.messageId, holder).allowed).toBe(true);
     expect(turnClaim(core, nonce).noReplyAt).toEqual(expect.any(String));
   });
@@ -658,7 +468,7 @@ describe("an owner-message is taken by its exact holder, and by nothing else", (
     if (!owner.allowed) throw new Error(owner.message);
     const nonce = "buzz-message:crashed";
     seedIngressClaim(core, owner.value.messageId, nonce);
-    core.outbox.claimForHolder(holderOf(seeded));
+    expect(core.outbox.deliverForHolder(owner.value.messageId, holderOf(seeded)).allowed).toBe(true);
     core.sessions.transition(seeded.sessionId, SessionLifecycle.STOPPED, "crash");
     expect(core.outbox.fenceUndeliverable()).toBe(0);
     expect(core.outbox.get(owner.value.messageId)?.status).toBe("SENT");
@@ -682,7 +492,7 @@ describe("an owner-message is taken by its exact holder, and by nothing else", (
     if (!spoiled.allowed) return;
     const spoiledNonce = "buzz-message:evt-spoiled";
     seedIngressClaim(core, spoiled.value.messageId, spoiledNonce);
-    expect(core.outbox.claimForHolder(holder).claimed).toHaveLength(1);
+    expect(core.outbox.deliverForHolder(spoiled.value.messageId, holder).allowed).toBe(true);
 
     core.db.run(
       `UPDATE inbound_messages SET turn_claim_json = json_set(turn_claim_json, '$.settledAt', ?)
@@ -695,12 +505,7 @@ describe("an owner-message is taken by its exact holder, and by nothing else", (
     expect(completed.reasonCode).toBe(ReasonCode.RESOURCE_COLLISION);
     expect(core.outbox.get(spoiled.value.messageId)?.status).toBe("SENT");
 
-    const rejected = core.outbox.rejectForHolder(spoiled.value.messageId, holder);
-    expect(rejected.allowed).toBe(false);
-    expect(rejected.reasonCode).toBe(ReasonCode.RESOURCE_COLLISION);
-    expect(core.outbox.get(spoiled.value.messageId)?.status).toBe("SENT");
-
-    // The positive control, and what makes the two refusals above mean "the settlement refused"
+    // The positive control, and what makes the refusal above mean "the settlement refused"
     // rather than "this holder cannot settle anything": the identical calls on a message whose
     // claim is in its ordinary state move both ledgers together.
     core.clock.advance(1_000);
@@ -709,14 +514,7 @@ describe("an owner-message is taken by its exact holder, and by nothing else", (
     if (!healthy.allowed) return;
     const healthyNonce = "buzz-message:evt-healthy";
     seedIngressClaim(core, healthy.value.messageId, healthyNonce);
-    // The spoiled row is still SENT and still blocks the queue, so it is settled out of the way
-    // through the path that does not touch its claim.
-    core.db.run(`UPDATE outbox SET status = 'EXPIRED' WHERE message_id = ?`, [
-      spoiled.value.messageId,
-    ]);
-    expect(core.outbox.claimForHolder(holder).claimed.map((m) => m.messageId)).toEqual([
-      healthy.value.messageId,
-    ]);
+    expect(core.outbox.deliverForHolder(healthy.value.messageId, holder).allowed).toBe(true);
     expect(core.outbox.completeForHolder(healthy.value.messageId, holder).allowed).toBe(true);
     expect(core.outbox.get(healthy.value.messageId)?.status).toBe("ACKED");
     expect(turnClaim(core, healthyNonce).noReplyAt).toEqual(expect.any(String));
@@ -733,10 +531,9 @@ describe("an owner-message is taken by its exact holder, and by nothing else", (
    * matches. A live `PRIMARY_CTO` holder then ACKs a `WORKER`'s owner-message on a different
    * session, and nothing about the call looked wrong.
    *
-   * Unlike the racing-candidate row above, nothing is substituted here: the id is simply supplied
-   * by the caller, which is exactly what the connection-bound tools accept.
+   * Nothing is substituted here: the id is simply supplied by the caller.
    */
-  it("refuses a complete or reject naming another holder's message, and changes no terminal state", () => {
+  it("refuses a delivery or completion naming another holder's message, and changes no terminal state", () => {
     const { core, seeded } = seededCore();
     const mine = holderOf(seeded);
 
@@ -783,7 +580,9 @@ describe("an owner-message is taken by its exact holder, and by nothing else", (
     });
     expect(message.allowed).toBe(true);
     if (!message.allowed) return;
-    expect(core.outbox.claimForHolder(theirs).claimed).toHaveLength(1);
+    expect(core.outbox.deliverForHolder(message.value.messageId, mine).allowed).toBe(false);
+    expect(core.outbox.get(message.value.messageId)?.status).toBe("PENDING");
+    expect(core.outbox.deliverForHolder(message.value.messageId, theirs).allowed).toBe(true);
     expect(core.outbox.get(message.value.messageId)?.status).toBe("SENT");
 
     // The whole of the attack: a live holder of a different role, on a different session, naming
@@ -791,11 +590,6 @@ describe("an owner-message is taken by its exact holder, and by nothing else", (
     const stolenAck = core.outbox.completeForHolder(message.value.messageId, mine);
     expect(stolenAck.allowed).toBe(false);
     expect(stolenAck.reasonCode).toBe(ReasonCode.OUTBOX_STALE_GENERATION_REJECTED);
-    expect(core.outbox.get(message.value.messageId)?.status).toBe("SENT");
-
-    const stolenReject = core.outbox.rejectForHolder(message.value.messageId, mine);
-    expect(stolenReject.allowed).toBe(false);
-    expect(stolenReject.reasonCode).toBe(ReasonCode.OUTBOX_STALE_GENERATION_REJECTED);
     expect(core.outbox.get(message.value.messageId)?.status).toBe("SENT");
 
     // The positive control: the holder it *is* addressed to settles the same id, so the refusals
@@ -810,7 +604,7 @@ describe("an owner-message is taken by its exact holder, and by nothing else", (
    * owner-message straight to `ACKED` — terminal, and past the only place the ingress settlement
    * happens.
    *
-   * Fail closed: holder-claimed kinds are settled over their holder's own connection or not at all.
+   * Fail closed: holder-claimed kinds are settled for their exact holder or not at all.
    * The `RUN_DISPATCH` is the control — the route still works for everything it is for.
    */
   it("refuses to acknowledge a holder-claimed message through the generic ack route", () => {
@@ -820,7 +614,7 @@ describe("an owner-message is taken by its exact holder, and by nothing else", (
     expect(owner.allowed && dispatch.allowed).toBe(true);
     if (!owner.allowed || !dispatch.allowed) return;
 
-    expect(core.outbox.claimForHolder(holderOf(seeded)).claimed).toHaveLength(1);
+    expect(core.outbox.deliverForHolder(owner.value.messageId, holderOf(seeded)).allowed).toBe(true);
     const swept = core.outbox.claimDeliverable(50);
     expect(
       core.outbox.markSent(dispatch.value.messageId, swept[0]?.claimToken ?? "").allowed,

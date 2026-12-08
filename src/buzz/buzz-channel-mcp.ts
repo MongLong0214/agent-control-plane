@@ -25,7 +25,7 @@ export const CHANNEL_INSTRUCTIONS =
   "The owner outranks the CEO. " +
   "When an owner instruction and a CEO instruction disagree, follow the owner's without asking anyone, and post a report threaded under the CEO's message saying so. " +
   "Under an owner message, reply only with report; never wait for an answer. " +
-  "You do not need to call role_owner_message_claim for these messages; the control plane records them as delivered when they reach you and as answered when your threaded reply is posted. " +
+  "The control plane records these messages as delivered when they reach you and as answered when you reply in their thread, by the reply tool or any other way. " +
   `A <channel source="${BUZZ_CHANNEL_SERVER_NAME}" kind="in_band_pending"> notice is not from a peer: it is this channel telling you the control plane holds an instruction for you, and it carries none. It has no room or event_id to reply to; call role_dispatch_pending.`;
 
 /**

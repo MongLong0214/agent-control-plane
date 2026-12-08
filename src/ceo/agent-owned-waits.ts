@@ -555,7 +555,7 @@ export class AgentOwnedWaits {
   /**
    * A stalled message of a holder-claimed kind (`HOLDER_CLAIMED_KINDS`) is never pushed: the delivery pass
    * does not pick it up and a delivery retry cannot deliver it, so its recovery is its receiving session's
-   * claim. It names the session and binding generation the row is addressed to, and whether that session is
+   * Buzz channel. It names the session and binding generation the row is addressed to, and whether that session is
    * live.
    */
   #holderClaimedStall(stall: WatchdogStall): Pick<OwnerlessStall, "owner" | "recoveryAction"> {
@@ -566,8 +566,8 @@ export class AgentOwnedWaits {
       [stall.id],
     );
     const role = row?.role_key ?? stall.roleKey ?? null;
-    const claim = `the receiving session claims it (role_owner_message_claim); if its relay or attachment is gone, ` +
-      `it reconnects and then claims it. A ${stall.messageKind} is delivered only by its holder's claim, never by the ` +
+    const claim = `the receiving session's Buzz channel delivers it once that session runs with its channel connected. ` +
+      `A ${stall.messageKind} is delivered only by its holder's channel, never by the ` +
       `delivery pass, so a delivery retry cannot deliver it; a delivery timeout does not fail the run`;
     if (!row) return { owner: { role, sessionId: null, generation: null }, recoveryAction: `${claim}. Its row is no longer readable` };
     const current = this.ports.bindings.active(row.role_key);

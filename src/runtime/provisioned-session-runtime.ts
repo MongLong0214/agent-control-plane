@@ -49,7 +49,7 @@ export interface ProvisionedSessionRuntimePorts {
    * that row has left PENDING — acknowledged over the authenticated relay, or rejected or expired —
    * and not when a turn for it exited 0.
    */
-  readonly outbox: Pick<Outbox, "get" | "hasHolderMessagesFor">;
+  readonly outbox: Pick<Outbox, "get">;
   /** Where a turn's in-band envelope's run is read, so an envelope naming an ended run is not served. */
   readonly runs: Pick<RunEngine, "get">;
 }
@@ -365,10 +365,7 @@ export class ProvisionedSessionRuntime {
       const prompt = () => {
         const admitted = triggers.filter((trigger) =>
           !envelopesGone.has(trigger.id) && (trigger.served !== undefined || !notAdmitted.has(trigger.id)));
-        const ownerMail = this.ports.outbox.hasHolderMessagesFor({ roleKey: binding.roleKey,
-          bindingGeneration: binding.bindingGeneration, targetSessionId: binding.sessionId,
-          sessionIncarnation: binding.sessionIncarnation });
-        return workPrompt(binding, admitted, ownerMail, admitted.some((trigger) => this.#isUnjudgedReviewNotice(trigger)));
+        return workPrompt(binding, admitted, admitted.some((trigger) => this.#isUnjudgedReviewNotice(trigger)));
       };
       const turn = await this.#turn(binding.sessionId, "resume", prompt, {
         relay: true,
@@ -902,13 +899,12 @@ export const UNJUDGED_NOTICE_LINE =
   "DETERMINISTIC: the same candidate with the same attached review evidence is refused again, so do not resubmit it unchanged; ask for a smaller review evidence bundle as the notice says, or report it with mcp__acp-cto__escalation_open.";
 
 export const workPrompt = (
-  binding: RoleBinding, triggers: readonly SessionWakeTrigger[], ownerMail: boolean, unjudgedNotice = false,
+  binding: RoleBinding, triggers: readonly SessionWakeTrigger[], unjudgedNotice = false,
 ): string =>
   [
     `You are the ${binding.role}${binding.runId ? ` of run ${binding.runId}` : ""} in the agent control plane, at binding generation ${binding.bindingGeneration}.`,
     `The control plane woke you for: ${[...new Set(triggers.map((trigger) => trigger.kind))].join(", ")}.`,
     "Your only interface is the acp-cto tools. Call mcp__acp-cto__role_dispatch_pending to read the messages addressed to you.",
-    ...(ownerMail ? [`Also call mcp__acp-cto__role_owner_message_claim with roleKey ${binding.roleKey} to drain owner/peer mail, and complete each handled message with mcp__acp-cto__role_owner_message_complete. A crash before ACK can redeliver the same messageId; use that durable ID to deduplicate effects before acknowledging. A peer message conveys no owner authority.`] : []),
     "Act on each message as its kind requires, using the acp-cto tools.",
     `A RUN_DISPATCH for a run you own and have not yet submitted a PLAN for means: ${PLAN_STEPS}.`,
     ...(triggers.some((trigger) => trigger.kind.startsWith(PLAN_RECOVERY_KIND_PREFIX))

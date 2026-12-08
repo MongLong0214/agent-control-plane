@@ -26,7 +26,7 @@ describe("retryOutboxRefusal", () => {
     expect(retryOutboxRefusal(row, NOW)).toBeNull();
     expect(retryOutboxRefusal({ ...row, kind: MessageKind.PEER_MESSAGE }, NOW)).toEqual({
       refusal: "HOLDER_CLAIMED",
-      reason: "a PEER_MESSAGE is delivered by its holder's claim (role_owner_message_claim), and a retry cannot deliver it",
+      reason: "a PEER_MESSAGE is delivered by its holder's Buzz channel, and a retry cannot deliver it",
     });
     expect(retryOutboxRefusal({ ...row, expires_at: EARLIER }, NOW)).toEqual({
       refusal: "EXPIRED", reason: `it expired at ${EARLIER}, and an expired message is never resent`,
