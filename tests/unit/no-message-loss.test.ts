@@ -7,7 +7,6 @@ import { createBuzzMessageIngress, buzzMentionInputFor, createCeoNotificationSen
   createConfiguredHermesGatewayDaemonNoticeTarget, ownerMessageLedger } from "../../src/daemon/agentcpd.ts";
 import { buzzMessageSigningRequest, deliverBuzzMessage } from "../../src/ingress/buzz-message.ts";
 import { ingressSignature } from "../../src/ingress/ingress-guard.ts";
-import { CeoConversationPort } from "../../src/mcp/ceo-conversation.ts";
 import { MessageKind } from "../../src/outbox/envelope.ts";
 import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
 import { makeHarness } from "../helpers/harness.ts";
@@ -45,7 +44,7 @@ it("#4 stores one signed room broadcast and independently delivers, dedupes, cla
       return bound.value.roleKey;
     });
     const seam = createBuzzMessageIngress(h.cp, { allowedActors: [owner.pubkey], secret: SECRET }, {
-      ownerActors: [owner.pubkey], ceoConversation: new CeoConversationPort(),
+      ownerActors: [owner.pubkey],
     });
     seam.port.wakeRole = async () => allow(ReasonCode.OK, undefined);
     h.clock.advance(1000);
@@ -86,7 +85,7 @@ it("#5 admits offline mail against the stable role floor and retains the same ID
     h.clock.advance(1000);
     const createdAt = Math.floor(h.clock.now().getTime() / 1000);
     const seam = createBuzzMessageIngress(h.cp, { allowedActors: ["owner"], secret: SECRET }, {
-      ownerActors: ["owner"], ceoConversation: new CeoConversationPort(),
+      ownerActors: ["owner"],
     });
     seam.port.wakeRole = async () => allow(ReasonCode.OK, undefined);
     const takeover = (n: number) => {
@@ -124,7 +123,7 @@ it("#6 retains a refused wake but a replay creates neither a second wake nor a d
     const session = ready(h, "wake-replay", "cto");
     expect(h.cp.bindings.bind({ role: Role.PRIMARY_CTO, projectId: "wake-replay", sessionId: session.sessionId }).allowed).toBe(true);
     const seam = createBuzzMessageIngress(h.cp, { allowedActors: ["owner"], secret: SECRET }, {
-      ownerActors: ["owner"], ceoConversation: new CeoConversationPort(),
+      ownerActors: ["owner"],
     });
     let attempts = 0;
     seam.port.wakeRole = async () => ++attempts === 1 ? deny(ReasonCode.ROLE_PEER_FAILED, "proxy forward failed") : allow(ReasonCode.OK, undefined);

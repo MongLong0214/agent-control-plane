@@ -3,7 +3,6 @@ import { createConnection, createServer, type Server, type Socket } from "node:n
 import { join } from "node:path";
 
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
 import { finalizeEvent, generateSecretKey, getPublicKey } from "nostr-tools/pure";
 import { afterAll, describe, expect, it } from "vitest";
 
@@ -23,7 +22,7 @@ import {
   type BuzzSubscriberScheduler,
 } from "../../src/buzz/buzz-mention-subscriber.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
-import { allow } from "../../src/core/errors.ts";
+import { allow, deny } from "../../src/core/errors.ts";
 import { digestOf } from "../../src/core/digest.ts";
 import { Role, SessionLifecycle, roleKeyFor } from "../../src/domain/types.ts";
 import {
@@ -39,9 +38,7 @@ import {
   ownerMessagePointerOf,
   type BuzzMentionRouter,
 } from "../../src/ingress/buzz-message.ts";
-import { CeoConversationPort } from "../../src/mcp/ceo-conversation.ts";
-import type { GatewayEventSource } from "../../src/runtime/hermes-gateway-conversation.ts";
-import type { CeoTurnOutcome } from "../../src/mcp/ceo-conversation.ts";
+import type { CeoTurnOutcome, GatewayEventSource } from "../../src/runtime/hermes-gateway-conversation.ts";
 import {
   RoleConversationPort,
 } from "../../src/mcp/role-conversation.ts";
@@ -67,20 +64,18 @@ const NON_OWNER = "npub-not-the-owner";
 /** The relay allowlist as production composes it: the owner is on it, and so is everyone else. */
 const RELAY_ACTORS = [OWNER, NON_OWNER];
 
-/** Stands in for the per-request authenticator every inbound CEO tool call already runs. */
-const stillCeo = (): McpPeerAuthenticator => () =>
-  allow(ReasonCode.OK, { sessionId: "s", sessionIncarnation: "i", sessionSecret: "x" } as never);
-
 interface FakeCeoPeer {
   calls: string[];
   answer: string;
 }
 
+type GatewayConversation = (text: string, source: GatewayEventSource) => Promise<CeoTurnOutcome>;
+
 /**
- * The port touches exactly two members of the SDK server, and both are ones a real peer drives
- * over the wire (see `tests/unit/ceo-conversation.test.ts`, which stands the same fake up).
+ * A peer that answers: as the CEO's Gateway turn transport (`gateway`), or as an MCP connection a
+ * role port can attach (`server`). Every text it was asked is in `peer.calls`.
  */
-const fakeCeoPeer = (answer: string): { peer: FakeCeoPeer; server: McpServer } => {
+const fakeCeoPeer = (answer: string): { peer: FakeCeoPeer; server: McpServer; gateway: GatewayConversation } => {
   const peer: FakeCeoPeer = { calls: [], answer };
   const server = {
     server: {
@@ -91,7 +86,11 @@ const fakeCeoPeer = (answer: string): { peer: FakeCeoPeer; server: McpServer } =
       },
     },
   } as unknown as McpServer;
-  return { peer, server };
+  const gateway: GatewayConversation = async (text) => {
+    peer.calls.push(text);
+    return { contact: "REACHED", answered: allow(ReasonCode.OK, peer.answer) };
+  };
+  return { peer, server, gateway };
 };
 
 const exchangeSocketLines = (
@@ -159,15 +158,14 @@ const sessionIds = (harness: ReturnType<typeof makeHarness>): string[] =>
 
 const startMessageListener = async (
   harness: ReturnType<typeof makeHarness>,
-  ceoConversation: CeoConversationPort,
+  gatewayConversation?: GatewayConversation,
   roleConversation?: RoleConversationPort,
-  gatewayConversation?: (text: string, source: GatewayEventSource) => Promise<CeoTurnOutcome>,
 ) =>
   startBuzzMessageIngressListener(
     harness.cp,
     tempDir("acp-buzz-message-"),
     { allowedActors: RELAY_ACTORS, secret: SECRET },
-    { ceoConversation, ownerActors: [OWNER], roleConversation, gatewayConversation },
+    { ownerActors: [OWNER], roleConversation, gatewayConversation },
   );
 
 /**
@@ -532,14 +530,11 @@ const listeningWakeEndpoint = async (
 };
 
 describe("the daemon's Buzz message ingress", () => {
-  it("uses the configured Gateway sender with signed provenance, not the attached MCP peer", async () => {
+  it("uses the configured Gateway sender with signed provenance", async () => {
     const harness = makeHarness();
     bindCeo(harness);
-    const conversation = new CeoConversationPort();
-    const { peer, server } = fakeCeoPeer("MCP must not answer");
-    conversation.attach(server, stillCeo());
     const calls: { text: string; source: GatewayEventSource }[] = [];
-    const listener = await startMessageListener(harness, conversation, undefined, async (text, source) => {
+    const listener = await startMessageListener(harness, async (text, source) => {
       calls.push({ text, source });
       return { contact: "REACHED", answered: allow(ReasonCode.OK, "Gateway answered") };
     });
@@ -552,7 +547,6 @@ describe("the daemon's Buzz message ingress", () => {
       expect(calls).toEqual([{ text: "진행 상황", source: {
         eventId: "evt-gateway", actor: OWNER, conversation: "buzz-ceo-room",
       } }]);
-      expect(peer.calls).toEqual([]);
     } finally {
       await listener.close();
     }
@@ -564,10 +558,8 @@ describe("the daemon's Buzz message ingress", () => {
     const before = sessionIds(harness);
     const childrenBefore = process.getActiveResourcesInfo().filter((r) => r === "ChildProcess").length;
 
-    const conversation = new CeoConversationPort();
-    const { peer, server } = fakeCeoPeer("돌고 있어");
-    conversation.attach(server, stillCeo());
-    const listener = await startMessageListener(harness, conversation);
+    const { peer, gateway } = fakeCeoPeer("돌고 있어");
+    const listener = await startMessageListener(harness, gateway);
 
     try {
       const received = await exchangeSocketLines(
@@ -603,10 +595,8 @@ describe("the daemon's Buzz message ingress", () => {
   it("passes authenticated event provenance to the daemon CEO delivery interface", async () => {
     const harness = makeHarness();
     bindCeo(harness);
-    const conversation = new CeoConversationPort();
-    const { peer, server } = fakeCeoPeer("답");
-    conversation.attach(server, stillCeo());
-    const listener = await startMessageListener(harness, conversation);
+    const { peer, gateway } = fakeCeoPeer("답");
+    const listener = await startMessageListener(harness, gateway);
     const original = listener.seam.port.deliverToCeo;
     const provenance: unknown[] = [];
     listener.seam.port.deliverToCeo = async (text, source) => {
@@ -633,10 +623,8 @@ describe("the daemon's Buzz message ingress", () => {
     bindCeo(harness);
     const generation = harness.cp.bindings.active(roleKeyFor(Role.CEO))!.bindingGeneration;
 
-    const conversation = new CeoConversationPort();
-    const { server } = fakeCeoPeer("답");
-    conversation.attach(server, stillCeo());
-    const listener = await startMessageListener(harness, conversation);
+    const { gateway } = fakeCeoPeer("답");
+    const listener = await startMessageListener(harness, gateway);
 
     try {
       const first = await exchangeSocketLines(
@@ -678,10 +666,8 @@ describe("the daemon's Buzz message ingress", () => {
   it("refuses a forged signature, a channel identity that is not allowlisted, and a message not addressed to the CEO", async () => {
     const harness = makeHarness();
     bindCeo(harness);
-    const conversation = new CeoConversationPort();
-    const { peer, server } = fakeCeoPeer("답");
-    conversation.attach(server, stillCeo());
-    const listener = await startMessageListener(harness, conversation);
+    const { peer, gateway } = fakeCeoPeer("답");
+    const listener = await startMessageListener(harness, gateway);
 
     try {
       const forged = await exchangeSocketLines(
@@ -726,12 +712,11 @@ describe("the daemon's Buzz message ingress", () => {
     }
   });
 
-  it("tells the owner when no CEO peer is connected instead of starting one", async () => {
+  it("tells the owner when the CEO cannot be reached instead of starting one", async () => {
     const harness = makeHarness();
     bindCeo(harness);
-    const conversation = new CeoConversationPort();
     const before = sessionIds(harness);
-    const listener = await startMessageListener(harness, conversation);
+    const listener = await startMessageListener(harness);
 
     try {
       const received = await exchangeSocketLines(
@@ -760,17 +745,10 @@ describe("the daemon's Buzz message ingress", () => {
   it("leaves the claim outstanding when the turn reached the CEO and no answer came back", async () => {
     const harness = makeHarness();
     bindCeo(harness);
-    const conversation = new CeoConversationPort();
-    const slowPeer = {
-      server: {
-        getClientCapabilities: () => ({ sampling: {} }),
-        createMessage: async () => {
-          throw new McpError(ErrorCode.RequestTimeout, "budget expired");
-        },
-      },
-    } as unknown as McpServer;
-    conversation.attach(slowPeer, stillCeo());
-    const listener = await startMessageListener(harness, conversation);
+    // The Gateway took the turn and its answer did not come back in time.
+    const listener = await startMessageListener(harness, async () => ({
+      contact: "REACHED", answered: deny(ReasonCode.CEO_CONVERSATION_TIMEOUT, "budget expired"),
+    }));
 
     try {
       const received = await exchangeSocketLines(
@@ -822,11 +800,9 @@ describe("the daemon's Buzz message ingress", () => {
     const harness = makeHarness();
     bindCeo(harness);
     const session = harness.cp.sessions.create({ provider: "scripted", model: "scripted-buzz-peer" });
-    const conversation = new CeoConversationPort();
-    const { server } = fakeCeoPeer("답");
-    conversation.attach(server, stillCeo());
+    const { gateway } = fakeCeoPeer("답");
 
-    const message = await startMessageListener(harness, conversation);
+    const message = await startMessageListener(harness, gateway);
     const binding = await startBuzzActorIngressListener(harness.cp, tempDir("acp-buzz-bind-"), {
       allowedActors: [OWNER],
       secret: SECRET,
@@ -866,11 +842,9 @@ describe("the daemon's Buzz message ingress", () => {
     const harness = makeHarness();
     bindCeo(harness);
     const session = harness.cp.sessions.create({ provider: "scripted", model: "scripted-buzz-peer" });
-    const conversation = new CeoConversationPort();
-    const { peer, server } = fakeCeoPeer("답");
-    conversation.attach(server, stillCeo());
+    const { peer, gateway } = fakeCeoPeer("답");
 
-    const message = await startMessageListener(harness, conversation);
+    const message = await startMessageListener(harness, gateway);
     const binding = await startBuzzActorIngressListener(harness.cp, tempDir("acp-buzz-bind-"), {
       allowedActors: [OWNER],
       secret: SECRET,
@@ -915,10 +889,8 @@ describe("the daemon's Buzz message ingress", () => {
   it("refuses an ACTIVE non-owner's otherwise valid CEO envelope, and still delivers the owner's identical one", async () => {
     const harness = makeHarness();
     bindCeo(harness);
-    const conversation = new CeoConversationPort();
-    const { peer, server } = fakeCeoPeer("owner에게만 답한다");
-    conversation.attach(server, stillCeo());
-    const listener = await startMessageListener(harness, conversation);
+    const { peer, gateway } = fakeCeoPeer("owner에게만 답한다");
+    const listener = await startMessageListener(harness, gateway);
     const before = sessionIds(harness);
 
     try {
@@ -975,9 +947,7 @@ describe("the daemon's Buzz message ingress", () => {
     const roleConversation = roleConversationFor(harness);
     roleConversation.attach(fakeRolePeer(), stillHeldBy(first));
     const ceo = fakeCeoPeer("CEO가 답하면 안 된다");
-    const ceoConversation = new CeoConversationPort();
-    ceoConversation.attach(ceo.server, stillCeo());
-    const listener = await startMessageListener(harness, ceoConversation, roleConversation);
+    const listener = await startMessageListener(harness, ceo.gateway, roleConversation);
     const before = sessionIds(harness);
 
     try {
@@ -1066,7 +1036,7 @@ describe("the daemon's Buzz message ingress", () => {
     const session = readyBoundSession(harness, "cto-peer", CTO_MENTION, [projectId]);
     const roleConversation = roleConversationFor(harness);
     roleConversation.attach(fakeRolePeer(), stillHeldBy(session));
-    const listener = await startMessageListener(harness, new CeoConversationPort(), roleConversation);
+    const listener = await startMessageListener(harness, undefined, roleConversation);
 
     try {
       // A configured owner string is not authentication. Signature verification is the authority
@@ -1175,9 +1145,7 @@ describe("the daemon's Buzz message ingress", () => {
     const rolePeer = fakeCeoPeer("CTO는 이걸 받으면 안 된다");
     roleConversation.attach(rolePeer.server, stillHeldBy(session));
     const ceo = fakeCeoPeer("CEO 답");
-    const ceoConversation = new CeoConversationPort();
-    ceoConversation.attach(ceo.server, stillCeo());
-    const listener = await startMessageListener(harness, ceoConversation, roleConversation);
+    const listener = await startMessageListener(harness, ceo.gateway, roleConversation);
 
     try {
       // A genuine CEO envelope, captured whole. Its signature is not recomputed below — the same
@@ -1583,7 +1551,7 @@ describe("the daemon's Buzz message ingress", () => {
     const session = readyBoundSession(harness, "cto-peer", CTO_MENTION, [projectId]);
     const roleConversation = roleConversationFor(harness);
     roleConversation.attach(fakeRolePeer(), stillHeldBy(session));
-    const listener = await startMessageListener(harness, new CeoConversationPort(), roleConversation);
+    const listener = await startMessageListener(harness, undefined, roleConversation);
 
     try {
       // Everything about this envelope is valid except who sent it — including, now, a `p` tag
@@ -1726,10 +1694,8 @@ describe("#858 the Buzz route writes the canonical ledger too", () => {
     bindCeo(harness);
     const actorId = canonicalTargetFor(harness);
 
-    const conversation = new CeoConversationPort();
-    const { server } = fakeCeoPeer("기록됨");
-    conversation.attach(server, stillCeo());
-    const listener = await startMessageListener(harness, conversation);
+    const { gateway } = fakeCeoPeer("기록됨");
+    const listener = await startMessageListener(harness, gateway);
 
     try {
       const received = await exchangeSocketLines(

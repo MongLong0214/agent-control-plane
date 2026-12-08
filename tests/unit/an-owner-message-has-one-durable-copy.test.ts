@@ -11,7 +11,6 @@ import {
   buzzMessageSigningRequest,
 } from "../../src/ingress/buzz-message.ts";
 import { IngressGuard, ingressSignature } from "../../src/ingress/ingress-guard.ts";
-import { CeoConversationPort } from "../../src/mcp/ceo-conversation.ts";
 import { RoleConversationPort } from "../../src/mcp/role-conversation.ts";
 import type { McpPeerAuthenticator } from "../../src/mcp/shared.ts";
 import { MessageKind, RETARGETABLE_KINDS } from "../../src/outbox/envelope.ts";
@@ -181,7 +180,7 @@ describe("an owner's message has exactly one durable copy, and admission produce
       harness.cp,
       tempDir("acp-owner-message-"),
       { allowedActors: RELAY_ACTORS, secret: SECRET },
-      { ceoConversation: new CeoConversationPort(), ownerActors: [OWNER], roleConversation },
+      { ownerActors: [OWNER], roleConversation },
     );
 
     const text = "CTO, 이 한 문장은 한 번만 저장된다";
@@ -248,7 +247,7 @@ describe("an owner's message has exactly one durable copy, and admission produce
       harness.cp,
       tempDir("acp-owner-message-"),
       { allowedActors: RELAY_ACTORS, secret: SECRET },
-      { ceoConversation: new CeoConversationPort(), ownerActors: [OWNER], roleConversation },
+      { ownerActors: [OWNER], roleConversation },
     );
 
     // The collision: this event id's idempotency key is already taken by a row with a different
@@ -319,7 +318,7 @@ describe("an owner's message has exactly one durable copy, and admission produce
       harness.cp,
       tempDir("acp-owner-message-"),
       { allowedActors: RELAY_ACTORS, secret: SECRET },
-      { ceoConversation: new CeoConversationPort(), ownerActors: [OWNER], roleConversation },
+      { ownerActors: [OWNER], roleConversation },
     );
 
     const text = "이 문장은 한 번만 건네진다";
@@ -408,7 +407,7 @@ describe("an owner's message has exactly one durable copy, and admission produce
       harness.cp,
       tempDir("acp-owner-message-"),
       { allowedActors: RELAY_ACTORS, secret: SECRET },
-      { ceoConversation: new CeoConversationPort(), ownerActors: [OWNER], roleConversation },
+      { ownerActors: [OWNER], roleConversation },
     );
 
     try {
@@ -494,7 +493,7 @@ describe("an owner's message has exactly one durable copy, and admission produce
       harness.cp,
       tempDir("acp-owner-message-"),
       { allowedActors: RELAY_ACTORS, secret: SECRET },
-      { ceoConversation: new CeoConversationPort(), ownerActors: [OWNER], roleConversation },
+      { ownerActors: [OWNER], roleConversation },
     );
 
     try {
@@ -573,7 +572,7 @@ describe("an owner's message has exactly one durable copy, and admission produce
       harness.cp,
       tempDir("acp-owner-message-"),
       { allowedActors: RELAY_ACTORS, secret: SECRET },
-      { ceoConversation: new CeoConversationPort(), ownerActors: [OWNER], roleConversation },
+      { ownerActors: [OWNER], roleConversation },
     );
 
     const sent = envelope({ eventId: "evt-reused", text: "한 번만 전달된다" });

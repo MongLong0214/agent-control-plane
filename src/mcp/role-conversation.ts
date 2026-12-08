@@ -10,11 +10,8 @@ import type { AuthenticatedMcpPeer, McpPeerAuthenticator } from "./shared.ts";
 /**
  * The daemon's destination for a message addressed to a **role** (`#760` Part B / B2).
  *
- * The CEO already had one: `hermes.mcp.sock`'s handler ends with `ceoConversation.attach`, so
- * whoever currently holds the CEO binding is reachable without spawning anything. `cto.mcp.sock`
- * is served by the same `startMcpSocket`, under the same role authentication, and had no
- * equivalent — a message addressed to the CTO had no destination inside the daemon at all, and a
- * person stood in for it.
+ * `cto.mcp.sock` is served by `startMcpSocket` under role authentication, and before this a message
+ * addressed to the CTO had no destination inside the daemon at all, and a person stood in for it.
  *
  * **The address is the role, not the session** (B0). A session holding a role is replaced
  * routinely — that is normal operation, not an incident — so nothing here keys on a session id,
@@ -24,10 +21,6 @@ import type { AuthenticatedMcpPeer, McpPeerAuthenticator } from "./shared.ts";
  * and the event stays where it was. This port never spawns a substitute and never polls; a
  * durable queue in front of it is `#750`'s `inbound_messages`, and the reconnecting peer drains
  * it. Refusing here is what lets that queue stay the single truth.
- *
- * This is deliberately narrower than `CeoConversationPort`. That port carries a Telegram turn's
- * budget, its one-at-a-time rule and its `REACHED`/`NEVER_REACHED` contact fact, all of which
- * belong to the owner-conversation route.
  *
  * **Nothing is pushed at the peer, and nothing knocks on it.** The daemon used to hand the text
  * over `sampling/createMessage`, and then to send the session a constant contentless frame so that

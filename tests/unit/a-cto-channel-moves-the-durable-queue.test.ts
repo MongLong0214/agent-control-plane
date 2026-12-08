@@ -17,7 +17,6 @@ import { BUZZ_CHANNEL_MISSED_AFTER_MS, BUZZ_CHANNEL_PENDING_AFTER_MS } from "../
 import { Role, SessionLifecycle, roleKeyFor } from "../../src/domain/types.ts";
 import { buzzMessageSigningRequest } from "../../src/ingress/buzz-message.ts";
 import { ingressSignature } from "../../src/ingress/ingress-guard.ts";
-import { CeoConversationPort } from "../../src/mcp/ceo-conversation.ts";
 import { RoleConversationPort } from "../../src/mcp/role-conversation.ts";
 import type { McpPeerAuthenticator } from "../../src/mcp/shared.ts";
 import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
@@ -267,7 +266,7 @@ describe("over a real admitted message", () => {
       harness.cp,
       tempDir("acp-channel-queue-"),
       { allowedActors: [OWNER], secret: SECRET },
-      { ceoConversation: new CeoConversationPort(), ownerActors: [OWNER], roleConversation },
+      { ownerActors: [OWNER], roleConversation },
     );
     const status = (id: string) => harness.cp.db.get<{ status: string }>("SELECT status FROM outbox WHERE message_id = ?", [id])?.status;
     const rows = () => harness.cp.db.all<{ message_id: string; status: string }>("SELECT message_id, status FROM outbox ORDER BY created_at, rowid", []);

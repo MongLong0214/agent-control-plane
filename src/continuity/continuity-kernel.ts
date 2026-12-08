@@ -22,7 +22,6 @@ import { isContinuityRevocationReason } from "./revocation-reasons.ts";
 import { ContinuityMode, Role, type RoleBinding, RunState, SessionLifecycle, roleKeyFor } from "../domain/types.ts";
 import type { ProjectRegistry } from "../registry/project-registry.ts";
 import type { ProviderRegistry } from "../runtime/provider.ts";
-import { drivenModeOf } from "../runtime/provisioned-session-runtime.ts";
 import { hermesCanonicalRuntimeSql } from "../outbox/outbox.ts";
 import { isAdoptedCanonicalRuntime } from "../registry/canonical-self-claim.ts";
 import type { RunEngine } from "../run/run-engine.ts";
@@ -540,14 +539,10 @@ export class ContinuityKernel {
     // be a new conversation with no credential its runtime could present. Owner loss revokes and
     // pauses instead (the daemon's refusal path), and `restore()` recovers the same session.
     if (role === Role.BOOTSTRAP_CTO) return bootstrapCtoNotReplaceable(roleKey);
-    // #246 C4-R2 — nor is a PRIMARY_CTO whose holder has a driven-spawn record: its conversation lives
-    // in its own session.
     // The holder read here, whatever the role, is the one this failover may replace: fenced before the
     // first await, so a binding that arrives while evaluation or admission is awaited is refused, never
     // replaced.
     const holder = this.bindings.active(roleKey);
-    const fenced = role === Role.PRIMARY_CTO ? holder : null;
-    if (fenced && drivenModeOf(this.db, fenced.sessionId) !== "NONE") return drivenPrimaryNotReplaceable(roleKey, fenced.sessionId);
     // Nor, whatever the role, a holder whose runtime an adoption bound and no provider launched
     // (`holdsAdoptedRuntime`). A failover would start a fresh session and move the actor onto it: a
     // canonical CTO's own restart could then not prove its predecessor gone, the session recording no
@@ -644,11 +639,6 @@ export class ContinuityKernel {
     }
 
     const current = this.bindings.active(roleKey);
-    // #246 C4-R2 — first, a holder with a driven-spawn record is never replaced, however it came to hold.
-    if (role === Role.PRIMARY_CTO && current && drivenModeOf(this.db, current.sessionId) !== "NONE") {
-      await this.#retireUnusedReplacement(provisioned.value.sessionId, role, "the holder is a driven primary CTO");
-      return drivenPrimaryNotReplaceable(roleKey, current.sessionId);
-    }
 
     // This catches a newer binding that arrived while session creation, route connection,
     // or readiness was awaited. #246 C4-R2 — for a PRIMARY_CTO, the whole holder (assignment,
@@ -1404,14 +1394,6 @@ export class ContinuityKernel {
 
 
 }
-
-/** #246 C4-R2 — continuity's answer for replacing a driven PRIMARY_CTO: it is recovered on its own session. */
-const drivenPrimaryNotReplaceable = <T>(roleKey: string, sessionId: string): Decision<T> =>
-  deny(
-    ReasonCode.ROLE_RUNTIME_SUBSTITUTION_REFUSED,
-    "a driven primary CTO is never failed over to another session; it is recovered on its own",
-    { roleKey, sessionId },
-  );
 
 /**
  * Whether a holder's runtime is one an adoption bound and no provider launched: a canonical CTO's own

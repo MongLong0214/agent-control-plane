@@ -9,10 +9,8 @@ import { ReasonCode } from "../core/reason-codes.ts";
 import type { SessionLaunchCredential } from "../cto/cto-lifecycle.ts";
 import { probeSessionLiveness } from "../daemon/dead-binding-recovery.ts";
 import type { AuditLog } from "../db/audit.ts";
-import type { Db } from "../db/database.ts";
-import { fixedRuntimes } from "../domain/fixed-role-runtime.ts";
 import { isTerminal } from "../domain/run-state.ts";
-import { Role, type RoleBinding, RunKind, SessionLifecycle } from "../domain/types.ts";
+import { Role, type RoleBinding } from "../domain/types.ts";
 import { HOLDER_CLAIMED_KINDS, MessageKind } from "../outbox/envelope.ts";
 import type { Outbox } from "../outbox/outbox.ts";
 import type { RunEngine } from "../run/run-engine.ts";
@@ -51,11 +49,8 @@ export interface ProvisionedSessionRuntimePorts {
    * that row has left PENDING — acknowledged over the authenticated relay, or rejected or expired —
    * and not when a turn for it exited 0.
    */
-  readonly outbox: Pick<Outbox, "get" | "drivenModeOf" | "drivenSpawnRecordOf" | "hasHolderMessagesFor">;
-  /**
-   * #512 — where a turn's in-band envelope's run is read, so that the STANDARD_WORK directive is
-   * written only into a turn that concerns a STANDARD_WORK run (CEO 07b5b0df).
-   */
+  readonly outbox: Pick<Outbox, "get" | "hasHolderMessagesFor">;
+  /** Where a turn's in-band envelope's run is read, so an envelope naming an ended run is not served. */
   readonly runs: Pick<RunEngine, "get">;
 }
 
@@ -65,32 +60,6 @@ export interface ProvisionedSessionRuntimeOptions {
 
 /** What a turn is for; each has its own conditions, read again immediately before the provider call. */
 export type TurnPurpose = "attestation" | "probe" | "work";
-
-/**
- * #246 C4 — the one spawn attestation a driven PRIMARY_CTO's own spawn runs. It is the only thing
- * that lets a turn run for a session not yet bound (`PENDING`), and every field must equal the
- * current state exactly: the purpose it permits, the project and role key and the creation
- * generation its spawn record names, and the session row, incarnation and credential epoch the spawn
- * created. No partial match counts — an incarnation is not unique, and only the session id names one
- * row. No actor or assignment exists yet to name: the bind mints them after READY, as the assignment
- * at this role key and creation generation, and the bind re-checks that assignment and its actor.
- */
-export interface SpawnAttestation {
-  purpose: "spawn-attestation";
-  projectId: string;
-  roleKey: string;
-  sessionId: string;
-  incarnation: string;
-  credentialEpoch: number;
-  creationGeneration: number;
-}
-
-/** What a session's one driven-spawn record names, if it has exactly one. */
-export interface DrivenSpawnRecord {
-  projectId: string | null;
-  roleKey: string | null;
-  creationGeneration: number | null;
-}
 
 /** One reason a role's session is woken; `id` is what makes a second wake for it a duplicate. */
 export interface SessionWakeTrigger {
@@ -118,105 +87,6 @@ export interface SessionWakeTrigger {
 
 /** The roles all of whose sessions this runtime drives: a run's BOOTSTRAP_CTO. Never a canonical role. */
 const DRIVEN_ROLES: ReadonlySet<Role> = new Set([Role.BOOTSTRAP_CTO]);
-
-/**
- * #246 C4 — the audit kind that records a PRIMARY_CTO session spawned, for a bootstrap activation,
- * to be driven by this runtime. Written by `CtoLifecycle.spawn` in the transaction that creates the
- * session row, before its credential is adopted or anything can refuse it, and attributed there to
- * its project (`project_id`), role key (`role_key`), session (`session_id`) and the binding
- * generation it is created for (`evidence.creationGeneration`). The actor does not exist yet in that
- * transaction — the bind mints it after the session is READY — so the record names the creation
- * assignment instead, and that immutable row (`assignments_generation_immutable`) carries the actor.
- *
- * It proves the driving mode and nothing else: execution still needs the ACTIVE binding, a READY
- * session and a current attestation. `audit_events` is append only (`audit_events_append_only`,
- * `audit_events_no_delete`), so the fact can neither be added later nor taken back.
- *
- * An append-only spawn record rather than a new column or the shape of the session's workdir: the
- * schema is not changed for this, and a path is not a fact anybody recorded.
- */
-export const DRIVEN_PRIMARY_CTO_SPAWN_RECORD = "PRIMARY_CTO_DRIVEN_SESSION_SPAWNED";
-
-/**
- * What a session's spawn record says about driving it, read the same way by every reader.
- *
- * - `NONE`: no record. Never driven here; an interactive or canonical CTO's own path.
- * - `PENDING`: exactly one record, and the session holds no binding and its creation generation has
- *   not been granted yet: spawned driven, not yet bound. Only the spawn's own custody accepts it.
- * - `DRIVEN`: exactly one record; the creation assignment it names (role key, creation generation)
- *   was granted to this very session in its project; and the role's ACTIVE binding is held by this
- *   session for that assignment's actor, at the creation generation or a later one. A credential
- *   epoch change touches none of that, and neither does a renewal on the same session and actor.
- * - `CONTRADICTED`: a record that is anything else — a second one, another session's creation,
- *   another generation, another project, a session that no longer holds the role. Every reader
- *   fails closed on it: it is neither driven nor taken for interactive.
- */
-export type DrivenMode = "NONE" | "PENDING" | "DRIVEN" | "CONTRADICTED";
-
-/** SQL: the `DrivenMode` of the session `sessionExpr` names. */
-export const drivenModeSql = (sessionExpr: string): string => `(CASE
-  WHEN NOT EXISTS (
-    SELECT 1 FROM audit_events dm_any
-     WHERE dm_any.kind = '${DRIVEN_PRIMARY_CTO_SPAWN_RECORD}' AND dm_any.session_id = ${sessionExpr}
-  ) THEN 'NONE'
-  WHEN (
-    SELECT COUNT(*) FROM audit_events dm_n
-     WHERE dm_n.kind = '${DRIVEN_PRIMARY_CTO_SPAWN_RECORD}' AND dm_n.session_id = ${sessionExpr}
-  ) <> 1 THEN 'CONTRADICTED'
-  WHEN EXISTS (
-    SELECT 1 FROM audit_events dm
-      JOIN assignments dm_c
-        ON dm_c.role_key = dm.role_key
-       AND dm_c.binding_generation = json_extract(dm.evidence_json, '$.creationGeneration')
-       AND dm_c.role = 'PRIMARY_CTO'
-       AND dm_c.project_id = dm.project_id
-       AND dm_c.session_id = dm.session_id
-      JOIN assignments dm_a
-        ON dm_a.role_key = dm.role_key
-       AND dm_a.status = 'ACTIVE'
-       AND dm_a.actor_id = dm_c.actor_id
-       AND dm_a.binding_generation >= dm_c.binding_generation
-      LEFT JOIN conversational_actors dm_h ON dm_h.actor_id = dm_a.actor_id
-     WHERE dm.kind = '${DRIVEN_PRIMARY_CTO_SPAWN_RECORD}' AND dm.session_id = ${sessionExpr}
-       AND COALESCE(dm_h.current_session_id, dm_a.session_id) = dm.session_id
-  ) THEN 'DRIVEN'
-  WHEN EXISTS (
-    SELECT 1 FROM audit_events dm
-     WHERE dm.kind = '${DRIVEN_PRIMARY_CTO_SPAWN_RECORD}' AND dm.session_id = ${sessionExpr}
-       AND dm.project_id IS NOT NULL
-       AND dm.role_key = 'PRIMARY_CTO:' || dm.project_id
-       AND json_type(dm.evidence_json, '$.creationGeneration') = 'integer'
-       AND NOT EXISTS (SELECT 1 FROM assignments dm_x WHERE dm_x.session_id = dm.session_id)
-       AND NOT EXISTS (SELECT 1 FROM conversational_actors dm_y WHERE dm_y.current_session_id = dm.session_id)
-       AND NOT EXISTS (
-         SELECT 1 FROM assignments dm_z
-          WHERE dm_z.role_key = dm.role_key
-            AND dm_z.binding_generation >= json_extract(dm.evidence_json, '$.creationGeneration')
-       )
-  ) THEN 'PENDING'
-  ELSE 'CONTRADICTED'
-END)`;
-
-/** What the session's one driven-spawn record names, or null when it has none or more than one. */
-export const drivenSpawnRecordOf = (db: Pick<Db, "all">, sessionId: string): DrivenSpawnRecord | null => {
-  const records = db.all<{ project_id: string | null; role_key: string | null; generation: unknown }>(
-    `SELECT project_id, role_key, json_extract(evidence_json, '$.creationGeneration') AS generation
-       FROM audit_events WHERE kind = '${DRIVEN_PRIMARY_CTO_SPAWN_RECORD}' AND session_id = ?`,
-    [sessionId],
-  );
-  const [only] = records;
-  if (records.length !== 1 || !only) return null;
-  return {
-    projectId: only.project_id,
-    roleKey: only.role_key,
-    creationGeneration: typeof only.generation === "number" ? only.generation : null,
-  };
-};
-
-/** `drivenModeSql` for one session id. */
-export const drivenModeOf = (db: Pick<Db, "get">, sessionId: string): DrivenMode =>
-  db.get<{ mode: DrivenMode }>(`SELECT ${drivenModeSql("q.sid")} AS mode FROM (SELECT ? AS sid) q`, [sessionId])
-    ?.mode ?? "CONTRADICTED";
 
 interface HeldCredential {
   role: Role;
@@ -309,75 +179,9 @@ export class ProvisionedSessionRuntime {
     private readonly options: ProvisionedSessionRuntimeOptions = {},
   ) {}
 
-  /**
-   * Whether every session of this role is driven here (a run's BOOTSTRAP_CTO). A PRIMARY_CTO is
-   * driven per session, never per role: ask `drivesSession`.
-   */
+  /** Whether every session of this role is driven here: a run's BOOTSTRAP_CTO, and no other role. */
   static drives(role: Role): boolean {
     return DRIVEN_ROLES.has(role);
-  }
-
-  /**
-   * Whether this runtime drives `sessionId` holding `role`: every BOOTSTRAP_CTO, and a PRIMARY_CTO
-   * only when its spawn record makes it `DRIVEN` — a missing or contradicted record never does.
-   */
-  /** #246 C4 — the session's `DrivenMode`, read as the outbox reads it. */
-  drivenModeOf(sessionId: string): DrivenMode {
-    return this.ports.outbox.drivenModeOf(sessionId);
-  }
-
-  drivesSession(sessionId: string, role: Role): boolean {
-    if (DRIVEN_ROLES.has(role)) return true;
-    return role === Role.PRIMARY_CTO && this.ports.outbox.drivenModeOf(sessionId) === "DRIVEN";
-  }
-
-  /**
-   * #246 C4 — whether a turn for `purpose` may run on this session now, read from current state and
-   * never carried over from an earlier answer: `#turn` asks it immediately before the provider call,
-   * after every awaited preparation; `wake` and `attest` ask it first, so a refusal costs nothing;
-   * and `attest` asks it once more before it counts the turn.
-   *
-   * A session with no driven-spawn record (a run's BOOTSTRAP_CTO) keeps the contract C1b shipped and
-   * is answered yes. A driven PRIMARY_CTO's turn needs its record to be `DRIVEN` — the current
-   * creation and actor, holding the role's ACTIVE binding — and a READY or DRAINING session; work
-   * uses the held current credential. The one exception is `PENDING`: only readiness for a new
-   * conversation, carrying the exact `SpawnAttestation` of the spawn that created this STARTING
-   * session, may run on it. No work, no probe, and no other session or spawn.
-   */
-  turnEligibility(
-    sessionId: string,
-    purpose: TurnPurpose,
-    conversation: ConversationStep = "resume",
-    spawn: SpawnAttestation | null = null,
-  ): Decision<void> {
-    const mode = this.ports.outbox.drivenModeOf(sessionId);
-    if (mode === "NONE" && spawn === null) return allow(ReasonCode.OK, undefined);
-    const session = this.ports.sessions.get(sessionId);
-    const refuse = (reasonCode: ReasonCode, message: string): Decision<void> =>
-      deny(reasonCode, message, { sessionId, purpose, drivenMode: mode, lifecycle: session?.lifecycle ?? null });
-    if (!session) return refuse(ReasonCode.NOT_FOUND, "unknown session");
-    if (mode === "PENDING") {
-      const record = this.ports.outbox.drivenSpawnRecordOf(sessionId);
-      const own = spawn !== null && record !== null && purpose === "attestation" && conversation === "new" &&
-        session.lifecycle === SessionLifecycle.STARTING &&
-        spawn.purpose === "spawn-attestation" &&
-        spawn.projectId === record.projectId &&
-        spawn.roleKey === record.roleKey &&
-        spawn.sessionId === sessionId &&
-        spawn.incarnation === session.incarnation &&
-        spawn.credentialEpoch === session.credentialEpoch &&
-        spawn.creationGeneration === record.creationGeneration;
-      return own
-        ? allow(ReasonCode.OK, undefined)
-        : refuse(ReasonCode.CONFLICT, "a driven session not yet bound runs only the attestation of the spawn that created it");
-    }
-    if (mode !== "DRIVEN" || spawn !== null) {
-      return refuse(ReasonCode.CONFLICT, "the session's driven-spawn record does not name a binding it holds");
-    }
-    if (session.lifecycle !== SessionLifecycle.READY && session.lifecycle !== SessionLifecycle.DRAINING) {
-      return refuse(ReasonCode.SESSION_NOT_READY, "the session is not READY");
-    }
-    return allow(ReasonCode.OK, undefined);
   }
 
   /** The daemon's launch channel and socket paths. Until both are attached no turn can run. */
@@ -411,12 +215,10 @@ export class ProvisionedSessionRuntime {
    * rotation just replaced it with. Replaces any earlier one for the session.
    */
   adopt(sessionId: string, role: Role, sessionSecret: string, credentialEpoch: number): Decision<void> {
-    const mode = role === Role.PRIMARY_CTO ? this.ports.outbox.drivenModeOf(sessionId) : null;
-    if (!DRIVEN_ROLES.has(role) && mode !== "PENDING" && mode !== "DRIVEN") {
-      return deny(ReasonCode.SESSION_RUNTIME_UNAVAILABLE, "this runtime drives provisioned sessions only: a bootstrap CTO, or a primary CTO spawned driven", {
+    if (!DRIVEN_ROLES.has(role)) {
+      return deny(ReasonCode.SESSION_RUNTIME_UNAVAILABLE, "this runtime drives provisioned sessions only: a bootstrap CTO", {
         sessionId,
         role,
-        drivenMode: mode,
       });
     }
     this.#held.set(sessionId, { role, sessionSecret, credentialEpoch });
@@ -431,14 +233,8 @@ export class ProvisionedSessionRuntime {
   }
 
   /** Authenticate the current credential and check runtime liveness without a model turn. */
-  async attest(
-    sessionId: string,
-    conversation: ConversationStep,
-    spawn: SpawnAttestation | null = null,
-  ): Promise<Decision<void>> {
+  async attest(sessionId: string, conversation: ConversationStep): Promise<Decision<void>> {
     return this.#serialized(sessionId, async () => {
-      const eligible = this.turnEligibility(sessionId, "attestation", conversation, spawn);
-      if (!eligible.allowed) return eligible;
       const session = this.ports.sessions.get(sessionId);
       const held = this.#held.get(sessionId);
       if (!session || !held || held.credentialEpoch !== session.credentialEpoch || !this.#delivery || !this.#route) {
@@ -453,8 +249,6 @@ export class ProvisionedSessionRuntime {
       if (this.#held.get(sessionId) !== held) {
         return deny(ReasonCode.SESSION_CREDENTIAL_EPOCH_STALE, "runtime credential custody changed", { sessionId });
       }
-      const current = this.turnEligibility(sessionId, "attestation", conversation, spawn);
-      if (!current.allowed) return current;
       if (conversation === "new" || !this.#turnAttempted(sessionId)) {
         this.#newConversations.add(sessionId);
       }
@@ -465,12 +259,9 @@ export class ProvisionedSessionRuntime {
   /** Recovery checks runtime liveness directly; it never spends a model turn proving readiness. */
   async probe(sessionId: string): Promise<Decision<void>> {
     return this.#serialized(sessionId, async () => {
-      const eligible = this.turnEligibility(sessionId, "probe");
-      if (!eligible.allowed) return eligible;
       const session = this.ports.sessions.get(sessionId);
       if (!session) return deny(ReasonCode.NOT_FOUND, "unknown session", { sessionId });
-      const role = this.#held.get(sessionId)?.role ??
-        (this.drivenModeOf(sessionId) === "NONE" ? Role.BOOTSTRAP_CTO : Role.PRIMARY_CTO);
+      const role = this.#held.get(sessionId)?.role ?? Role.BOOTSTRAP_CTO;
       const live = await this.#runtimeLiveness(session, role, true);
       return live;
     });
@@ -508,7 +299,7 @@ export class ProvisionedSessionRuntime {
    */
   wake(roleKey: string, triggers: readonly SessionWakeTrigger[]): Decision<"STARTED" | "COALESCED"> {
     const binding = this.ports.bindings.active(roleKey);
-    if (!binding || !this.drivesSession(binding.sessionId, binding.role)) {
+    if (!binding || !DRIVEN_ROLES.has(binding.role)) {
       return deny(ReasonCode.SESSION_RUNTIME_UNAVAILABLE, "no provisioned session holds this role", { roleKey });
     }
     if (!this.holds(binding.sessionId)) {
@@ -517,11 +308,6 @@ export class ProvisionedSessionRuntime {
         sessionId: binding.sessionId,
       });
     }
-    // #246 C4 — a driven PRIMARY_CTO only, rather than every provisioned role: a BOOTSTRAP_CTO's
-    // turns keep the contract C1b shipped, and widening the gate to it is that role's change to make.
-    // Admission only: the turn asks again when it runs (`#turn`).
-    const eligible = this.turnEligibility(binding.sessionId, "work");
-    if (!eligible.allowed) return eligible as Decision<"STARTED" | "COALESCED">;
     const settled = this.#turnInDoubt(binding.sessionId);
     if (!settled.allowed) return settled as Decision<"STARTED" | "COALESCED">;
     const lane = this.#lane(binding.sessionId);
@@ -582,8 +368,7 @@ export class ProvisionedSessionRuntime {
         const ownerMail = this.ports.outbox.hasHolderMessagesFor({ roleKey: binding.roleKey,
           bindingGeneration: binding.bindingGeneration, targetSessionId: binding.sessionId,
           sessionIncarnation: binding.sessionIncarnation });
-        return workPrompt(binding, admitted, admitted.some((trigger) => this.#concernsStandardWork(trigger)), ownerMail,
-          admitted.some((trigger) => this.#isUnjudgedReviewNotice(trigger)));
+        return workPrompt(binding, admitted, ownerMail, admitted.some((trigger) => this.#isUnjudgedReviewNotice(trigger)));
       };
       const turn = await this.#turn(binding.sessionId, "resume", prompt, {
         relay: true,
@@ -650,16 +435,6 @@ export class ProvisionedSessionRuntime {
         }
       }
     }
-  }
-
-  /**
-   * #512 (CEO 07b5b0df) — whether a trigger concerns a STANDARD_WORK run: an in-band envelope (a
-   * RUN_DISPATCH, REVISION_REQUEST or ESCALATION_REPLY) whose run is one. Only such a turn's prompt carries the STANDARD_WORK directive, so the prompt of a
-   * turn for a bootstrap or CONTRACT_CHANGE run is exactly what it was before that directive existed.
-   */
-  #concernsStandardWork(trigger: SessionWakeTrigger): boolean {
-    const runId = this.ports.outbox.get(trigger.id)?.runId ?? null;
-    return runId !== null && this.ports.runs.get(runId)?.kind === RunKind.STANDARD_WORK;
   }
 
   /**
@@ -759,7 +534,6 @@ export class ProvisionedSessionRuntime {
       relay: boolean;
       timeoutMs: number;
       purpose: TurnPurpose;
-      spawn?: SpawnAttestation | null;
       /** Whether the turn's triggers still want it, asked last before the provider call; a refusal is the turn's. */
       admissible?: () => Decision<void>;
     },
@@ -776,12 +550,8 @@ export class ProvisionedSessionRuntime {
     const session = this.ports.sessions.get(sessionId);
     if (!session) return deny(ReasonCode.NOT_FOUND, "unknown session", { sessionId });
     const held = this.#held.get(sessionId);
-    // With no credential held (a recovery's `probe`), the adapter is the one for the role the session
-    // was spawned for: a driven PRIMARY_CTO's own role-scoped adapter, never the bootstrap CTO's.
-    const adapter = this.#adapterFor(
-      session,
-      held?.role ?? (this.ports.outbox.drivenModeOf(sessionId) === "NONE" ? Role.BOOTSTRAP_CTO : Role.PRIMARY_CTO),
-    );
+    // With no credential held (a recovery's `probe`), the adapter is the bootstrap CTO's, the one role driven here.
+    const adapter = this.#adapterFor(session, held?.role ?? Role.BOOTSTRAP_CTO);
     if (!adapter.allowed) return adapter as Decision<SessionTurnResult>;
     const provider = adapter.value;
     if (!provider.runSessionTurn) {
@@ -835,11 +605,6 @@ export class ProvisionedSessionRuntime {
           currentEpoch: current?.credentialEpoch ?? null,
         }));
       }
-    }
-    const now = this.turnEligibility(sessionId, turn.purpose, conversation, turn.spawn ?? null);
-    if (!now.allowed) {
-      if (delivered) this.#delivery!.withdraw(handle.externalSessionId);
-      return refused(now);
     }
     // O4 (D2) — never a second turn of a conversation while an earlier runtime's turn of it may still run.
     const settled = this.#turnInDoubt(sessionId);
@@ -1128,58 +893,6 @@ export const reviewRetryTriggerId = (
   unavailableEventId: number,
 ): string => `bootstrap-review-retry:${runId}:${bindingGeneration}:${candidateSnapshotDigest}:${unavailableEventId}`;
 
-/** The provider this prompt tells the caller to name. Staffing still refuses any name the worker table does not list. */
-const STANDARD_WORK_WORKER_PROVIDER = fixedRuntimes(Role.WORKER).find((runtime) => runtime.provider === "claude")!.provider;
-
-/**
- * #512 — what carrying a STANDARD_WORK run past its accepted PLAN means, in the words both its
- * directive and the continuation wake's line use. The run's record, as `contract_get` answers it
- * (each task's state, spec, worker and executions), decides every step, never what the conversation
- * kept (CEO e64aa10b). Every task is taken whatever its state (CEO 07b5b0df): its existing execution,
- * if it has one, is read by its id first, and a RUNNING one is read until it settles; one that
- * SUCCEEDED leaves the task done, and one that did not succeed or cannot be read is escalated, never
- * retried. Only a READY task with no execution gets a first execution: its worker reused if it has
- * one, otherwise staffed; the claim takes the write target recorded in the task's spec, with the
- * registered checkout as its worktree: the control plane records it when it provisions the task's
- * worker (#512 S-TB, CEO 0a16329c) and `task_worker_run` makes or re-enters that branch on that
- * checkout; no branch is chosen here. Once every task SUCCEEDED, the result is submitted, which runs
- * the blind review.
- */
-const STANDARD_WORK_STEPS =
-  "staffing no more workers at once than its contract allows, one at a time when it states no limit, first read mcp__acp-cto__contract_get for that run: its tasks list each task's taskId, state, spec, worker and executions, and they are the record to go by, whatever this conversation remembers. " +
-  "Then take every task of the run, whatever its state, in turn. " +
-  "First, if the task has executions, read its newest execution with mcp__acp-cto__task_execution_get by that executionId; while that execution is RUNNING, read it again until it is not; " +
-  "an execution that SUCCEEDED leaves its task done; an execution that did not succeed, or one you cannot read, is reported for that run with mcp__acp-cto__escalation_open, its task is never run again, and no result is submitted. " +
-  "Only a READY task with no execution gets a first execution: reuse its worker if it has one and never provision another (a worker whose state is not ACTIVE is reported with mcp__acp-cto__escalation_open), " +
-  "except that a worker contract_get marks replacementRequired runs a retired model and is not reused: staff its task with mcp__acp-cto__task_worker_provision, using a new idempotencyKey, no model, and the provider contract_get names as its replacementProvider rather than the one below (the replacement stays on the provider the retired worker ran), which replaces it whether that worker is ACTIVE or not; " +
-  `otherwise staff it with mcp__acp-cto__task_worker_provision, using a new idempotencyKey and provider "${STANDARD_WORK_WORKER_PROVIDER}" with no model (the control plane fixes it); ` +
-  "then claim its write target with mcp__acp-cto__resource_claim exactly as its spec's writeTarget names it: repositoryIdentity, branch and paths as declaredPaths, with that repository's checkoutPath from contract_get's repositories as the worktreeId (the control plane records a task's writeTarget when it provisions the task's worker and answers task_worker_provision with it, so after provisioning take it from that answer or read contract_get again); " +
-  "task_worker_run then creates that branch at the run's pinned base and checks it out, or continues on it, and refuses a checkout that is not clean, so never choose, derive, create or change a branch yourself; when the spec names no writeTarget, report it with mcp__acp-cto__escalation_open (task_worker_provision answers writeTargetRefused when the control plane cannot record one); " +
-  "start that first execution with mcp__acp-cto__task_worker_run, naming the task and the claimId resource_claim returned for that worktree, and read the execution it returns as above. " +
-  "A task with no execution that is not READY is left as it is. " +
-  "A CANCELLED task was superseded by a later PLAN: skip it, it is never run and does not hold back the result. " +
-  "Once every task of the run that is not CANCELLED has SUCCEEDED, submit the run's result with mcp__acp-cto__result_submit and a new idempotencyKey; result_submit runs the blind review itself and answers when it is done. " +
-  "A refused provision, claim or task_worker_run is reported for that run with mcp__acp-cto__escalation_open, and no result is submitted: never run an execution again or retry one on your own. " +
-  "Never submit that run's PLAN again to carry it on: a second plan_submit adds its tasks again; " +
-  "only a new PLAN that replaces earlier tasks names their taskIds in its plan's supersedesTaskIds, which cancels exactly those, and is refused if any of them ever had an execution or a task that stays depends on one; " +
-  "besides that, only a PLAN that declares or re-links a Repo Factory project's workUnits, with tasks omitted, may be submitted again, and it supersedes nothing";
-
-/**
- * #512 — what a STANDARD_WORK run's PLAN gives each task, so that its claim later takes a declared
- * write target rather than one chosen at claim time (CEO e64aa10b). The branch is the control plane's
- * to derive (S-TB, CEO f5879479) unless the run's contract names one.
- */
-const STANDARD_PLAN_WRITE_TARGET =
-  "When you plan such a run, give each task's spec a writeTarget: repositoryIdentity (one of the repositories contract_get returned), paths (the repository-relative paths the task changes) and branch only when the run's contract names a work branch for that repository; otherwise leave branch out rather than choose one: the control plane derives the task's branch and records the whole writeTarget when it provisions the task's worker";
-
-/**
- * #1240 — what a Repo Factory project's STANDARD_WORK PLAN also declares: its tasks' responsibility
- * units, each linked to a GitHub issue and milestone (`WorkScopeTracking`). Adoption comes first; one
- * deliverable's tasks share a unit; a re-link PLAN carries no tasks.
- */
-const STANDARD_PLAN_WORK_UNITS =
-  "For a Repo Factory project (plan_submit refuses WORK_UNITS_MISSING without it) the PLAN also declares plan.workUnits, each {key, tasks: [this PLAN's task keys or the run's task ids], issue: {number} | {new: {title, body}}, milestone: {number} | {new: {title}}}: adopt the existing issue and milestone by number first, and declare new only for work no issue covers; the tasks of one deliverable (its implementation, review and correction) share one unit, and every live task is in exactly one (a task the PLAN supersedes is in none); a plan_submit that only declares or re-links workUnits omits tasks";
-
 /** F1 — the driven CTO's reading of a review-unavailable notice; see `#isUnjudgedReviewNotice`. */
 export const UNJUDGED_NOTICE_LINE =
   "A REVISION_REQUEST whose payload stage is review-unavailable is a notice, never a revision: its review did not judge the product. " +
@@ -1189,7 +902,7 @@ export const UNJUDGED_NOTICE_LINE =
   "DETERMINISTIC: the same candidate with the same attached review evidence is refused again, so do not resubmit it unchanged; ask for a smaller review evidence bundle as the notice says, or report it with mcp__acp-cto__escalation_open.";
 
 export const workPrompt = (
-  binding: RoleBinding, triggers: readonly SessionWakeTrigger[], standardWork: boolean, ownerMail: boolean, unjudgedNotice = false,
+  binding: RoleBinding, triggers: readonly SessionWakeTrigger[], ownerMail: boolean, unjudgedNotice = false,
 ): string =>
   [
     `You are the ${binding.role}${binding.runId ? ` of run ${binding.runId}` : ""} in the agent control plane, at binding generation ${binding.bindingGeneration}.`,
@@ -1205,13 +918,6 @@ export const workPrompt = (
       : []),
     `For a run whose contract_get returned a bootstrapPlanGuide, once its PLAN is accepted and the run is ACTIVE, unless that PLAN's result was already submitted: ${RESULT_STEPS}.`,
     "For an administrative CONTRACT_CHANGE with repositoryContentChange:false, submit the manifest PLAN and activation task, then result_submit for independent review. ACP settles that task after CEO CONFIRM and verified activation; do not fabricate a worker change.",
-    // #512 — only a PRIMARY_CTO owns a STANDARD_WORK run, and only a turn that concerns one carries
-    // its directive (CEO 07b5b0df): a bootstrap or CONTRACT_CHANGE run's turn is written as before.
-    ...(binding.role === Role.PRIMARY_CTO && standardWork
-      ? [
-          `For a STANDARD_WORK run (contract_get's run.kind), a missing bootstrapPlanGuide is no reason to stop: once its PLAN is accepted and the run is ACTIVE, unless its result was already submitted: ${STANDARD_WORK_STEPS}. ${STANDARD_PLAN_WRITE_TARGET}. ${STANDARD_PLAN_WORK_UNITS}.`,
-        ]
-      : []),
     `A REVISION_REQUEST for a run whose contract_get returned a bootstrapPlanGuide carries why its PLAN was sent back (the CEO's rationale, or the blind review's findings): for that run, ${PLAN_STEPS}, writing the new PLAN so that it addresses that reason. If the run is ACTIVE, submit the new PLAN's result first, as above; a run the CEO sent back is ACTIVE again with its next RUN_DISPATCH.`,
     ...(unjudgedNotice ? [UNJUDGED_NOTICE_LINE] : []),
     "An ESCALATION_REPLY is the CEO's resolution of the escalation it names (its escalationId) for a run you are the current owner of: act on it only when it is addressed to you as that run's current owner and names that run's escalation, and then only for that run. " +

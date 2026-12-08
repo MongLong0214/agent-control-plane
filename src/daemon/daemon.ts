@@ -1,6 +1,5 @@
 import { resumeRetirements, retireProject } from '../registry/project-retirement.ts';
 import { projectCi } from '../registry/project-ci.ts';
-import { drainingRotationFor } from "../registry/canonical-cto-rotation.ts";
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -830,10 +829,7 @@ export class Daemon {
     this.lock = options.lock ?? new SingleInstanceLock(join(options.stateDir, "agentcpd.lock"));
     this.#lockHandedOver = options.lock?.held() === true;
     this.#lockIsTheCallers = options.lock !== undefined;
-    // #1336 R-1 — the same custody rule the MCP sockets apply (`drivenCredentialNotHeld` in agentcpd.ts):
-    // an attachment is scoped to a PRIMARY_CTO, which is driven when its spawn record says DRIVEN.
-    this.attachments = new RoleAttachmentCredentials(cp.sessions, cp.bindings, cp.clock, (sessionId) =>
-      cp.sessionRuntime.drivesSession(sessionId, Role.PRIMARY_CTO) && !cp.sessionRuntime.holds(sessionId));
+    this.attachments = new RoleAttachmentCredentials(cp.sessions, cp.bindings, cp.clock);
     this.#finalizer = new ApprovedRunFinalizer(cp, undefined, authorities);
     this.#agentWaits = new AgentOwnedWaits(
       {
@@ -2276,18 +2272,11 @@ export class Daemon {
         // to replace an existing authority, not forge generation 1 for an absent one.
         if (!current) continue;
 
-        // #1532 — the holder a pending canonical switchover was prepared from keeps its binding until the
-        // named conversation's claim moves it. It is DRAINING for that whole window, which every check below
-        // reads as a lost runtime, so it is left here as it is: no revocation, failover or coverage hold.
-        if (drainingRotationFor(this.cp.db, current) !== null) continue;
-
         // #246 C1b — a provisioned session holds its authority through a credential only this
         // daemon's memory carries. One this daemon does not hold (a restart dropped it) can run no
         // turn and authenticate nothing, however healthy its provider is: its run is paused and
         // its binding revoked as owed, and the restore pass recovers the same session with a
         // rotated credential. Its row is left READY; nothing about the conversation is lost.
-        // A PRIMARY_CTO with a driven-spawn record is left as it is: its conversation lives in its own session.
-        if (required.role === Role.PRIMARY_CTO && this.cp.sessionRuntime.drivenModeOf(current.sessionId) !== "NONE") continue;
         if (ProvisionedSessionRuntime.drives(required.role)) {
           if (!this.cp.sessionRuntime.holds(current.sessionId)) {
             pausedRuns.push(...this.pauseAffectedRuns(required, CONTINUITY_RUNTIME_CREDENTIAL_LOST_REASON));
@@ -2922,7 +2911,6 @@ export class Daemon {
       };
       if (!this.#bootstrapPlanOwnerStands(runId, owner)) continue;
       if (
-        !runtime.drivesSession(owner.sessionId, Role.BOOTSTRAP_CTO) ||
         !runtime.holds(owner.sessionId) ||
         !runtime.attachedToDaemon() ||
         runtime.turnInProgress(owner.sessionId)
@@ -3066,8 +3054,7 @@ export class Daemon {
           // is not a spent retry. Re-present the same deterministic trigger; the runtime coalesces
           // an in-progress copy and releases a failed one.
           if (
-            !runtime.drivesSession(owner.sessionId, Role.BOOTSTRAP_CTO) ||
-            !runtime.holds(owner.sessionId) ||
+                !runtime.holds(owner.sessionId) ||
             !runtime.attachedToDaemon() ||
             runtime.turnInProgress(owner.sessionId)
           ) {
@@ -3082,7 +3069,6 @@ export class Daemon {
         }
       }
       if (
-        !runtime.drivesSession(owner.sessionId, Role.BOOTSTRAP_CTO) ||
         !runtime.holds(owner.sessionId) ||
         !runtime.attachedToDaemon() ||
         runtime.turnInProgress(owner.sessionId)
