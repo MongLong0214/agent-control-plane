@@ -2,8 +2,10 @@ import { randomUUID } from 'node:crypto';
 import { canonicalJson } from '../core/digest.ts';
 import { type Decision, allow, deny } from '../core/errors.ts';
 import { ReasonCode } from '../core/reason-codes.ts';
+import type { AuditLog } from '../db/audit.ts';
 import type { Db } from '../db/database.ts';
 import { TERMINAL_RUN_STATES } from '../domain/run-state.ts';
+import { Role, roleKeyFor } from '../domain/types.ts';
 import type { CanonicalAdoptableSession } from './canonical-self-claim.ts';
 
 /** One row of `canonical_entitlement_transfers` (v57). */
@@ -239,3 +241,31 @@ export class CanonicalSessionRegistry {
   }
   fingerprint(): string { return canonicalJson({entitlements:this.db.all(`SELECT * FROM canonical_session_entitlements ORDER BY project_id`),retirements:this.db.all(`SELECT * FROM project_retirements ORDER BY project_id`),transfers:this.db.all(`SELECT * FROM canonical_entitlement_transfers ORDER BY transfer_id`)}); }
 }
+
+/**
+ * v57 — a PENDING transfer (`CanonicalSessionRegistry.transfer`) in one transaction with its audit row. The CEO asks for
+ * one with cto_entitlement_transfer, the operator with canonicalCto.transfer (`agentctl cto relaunch --fresh`); either
+ * way the old conversation keeps everything until the new one's self-claim takes the role and its runs.
+ */
+export const transferCanonicalEntitlementAudited = (
+  source: { db: Db; audit: Pick<AuditLog, 'record'>; clock: { nowIso(): string } },
+  input: CanonicalEntitlementTransferRequest,
+  requestedBy: string,
+): Decision<CanonicalEntitlementTransfer> =>
+  source.db.txDecision(() => {
+    const transferred = new CanonicalSessionRegistry(source.db).transfer(input, requestedBy, source.clock.nowIso());
+    if (!transferred.allowed) return transferred;
+    const { value } = transferred;
+    const recorded = source.audit.record({
+      kind: 'CANONICAL_ENTITLEMENT_TRANSFERRED',
+      reasonCode: ReasonCode.OK,
+      projectId: value.projectId,
+      roleKey: roleKeyFor(Role.PRIMARY_CTO, { projectId: value.projectId }),
+      actor: requestedBy,
+      evidence: {
+        transferId: value.transferId, fromSessionUuid: value.fromSessionUuid, toSessionUuid: value.toSessionUuid,
+        expectedBindingGeneration: value.expectedBindingGeneration, buzzActorId: value.buzzActorId,
+      },
+    });
+    return recorded.allowed ? transferred : recorded as Decision<never>;
+  });
