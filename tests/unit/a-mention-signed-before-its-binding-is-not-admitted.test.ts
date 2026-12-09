@@ -14,7 +14,7 @@ import {
 } from "../../src/buzz/buzz-mention-subscriber.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
 import { channelQueueDepsFor } from "../../src/ingress/owner-message-ledger.ts";
-import { queuedBuzzBacklog } from "../../src/buzz/buzz-channel-daemon-reads.ts";
+import { windowBacklog } from "../../src/buzz/buzz-channel-daemon-reads.ts";
 import {
   startBuzzMessageIngressListener,
 } from "../../src/daemon/agentcpd.ts";
@@ -398,7 +398,7 @@ describe("a Buzz mention signed before its role's binding generation", () => {
 
       // The holder's channel reads its queue: the message sent while it was away, and only that.
       const projectId = f.holder().roleKey.split(":")[1]!;
-      expect(queuedBuzzBacklog(f.h.cp.db, projectId).map((item) => item.event.content)).toEqual(["자리 비운 동안 보낸 지시"]);
+      expect(windowBacklog(f.h.cp.db, projectId).map((item) => item.event?.content)).toEqual(["자리 비운 동안 보낸 지시"]);
     } finally {
       await f.close();
     }

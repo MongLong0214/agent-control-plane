@@ -7,6 +7,7 @@ import {
   type ChannelScheduler,
   type ChannelState,
   type ChannelStateStore,
+  type WindowRow,
 } from "../../src/buzz/buzz-channel.ts";
 import type { BuzzRelaySocketFactory } from "../../src/buzz/buzz-mention-subscriber.ts";
 
@@ -187,13 +188,13 @@ const harness = async (options: { relayModel: RelayModel; state?: ChannelState }
     };
   };
   const store: ChannelStateStore = { load: () => options.state ?? null, save: (s) => saved.push(s) };
+  const rows: WindowRow[] = [];
   const relay = new BuzzChannelRelay({
     relayUrl: RELAY,
     projectId: "demo",
     secretKey: cto,
     rooms: [ROOM],
-    ceoPubkeys: () => [ceoPub],
-    ownerPubkeys: [ownerPub],
+    backlog: () => rows,
     onNotification: async () => undefined,
     openSocket,
     scheduler: clock,
@@ -205,9 +206,11 @@ const harness = async (options: { relayModel: RelayModel; state?: ChannelState }
   const auth = sent.find((f) => f[0] === "AUTH") as [string, { id: string }];
   push(["OK", auth[1].id, true, ""]);
   await relay.settled();
-  const deliver = async (event: unknown) => {
-    push(["EVENT", "acp-channel-" + ctoPub.slice(0, 12), event]);
-    await relay.settled();
+  /** The daemon routes the message to the window and rings it; the owner's is an OWNER_MESSAGE, the CEO's a PEER_MESSAGE. */
+  const deliver = async (event: Signed) => {
+    const owner = event.pubkey === ownerPub;
+    rows.push({ messageId: `msg_${event.id.slice(0, 8)}`, kind: owner ? "OWNER_MESSAGE" : "PEER_MESSAGE", principal: owner ? "owner" : "ceo", runId: null, event });
+    await relay.drain();
   };
   const lookups = () => sent.filter((f) => f[0] === "REQ" && Array.isArray((f[2] as { ids?: unknown }).ids));
   return { relay, sent, saved, clock, deliver, lookups, push };
@@ -286,7 +289,7 @@ describe("a reply carries the thread markers the relay requires", () => {
   it("asks the relay for the parent when the root it remembers was guessed by an earlier version, and then threads right", async () => {
     const { model, root, ceoAnswer } = liveThread();
     // The saved state an earlier channel wrote: it never saw the CTO's own post, so it took the answer for its own root.
-    const state: ChannelState = { cursor: 1_990, failed: [], events: [[ceoAnswer.id, 1_990, ceoPub, ROOM, ceoAnswer.id, true]] };
+    const state: ChannelState = { events: [[ceoAnswer.id, 1_990, ceoPub, ROOM, ceoAnswer.id, true]] };
     const h = await harness({ relayModel: model, state });
 
     const result = await h.relay.reply({ room: ROOM, eventId: ceoAnswer.id, kind: "report", text: "@ceo 수신 확인." });
@@ -333,7 +336,7 @@ describe("an event that carries only a root marker starts its own thread", () =>
 
   it("is answered with the reply marker alone when it is restored from a saved state and the relay is asked for it", async () => {
     const { model, lone } = loneRoot();
-    const state: ChannelState = { cursor: 1_990, failed: [], events: [[lone.id, 1_990, ceoPub, ROOM, lone.id, true]] };
+    const state: ChannelState = { events: [[lone.id, 1_990, ceoPub, ROOM, lone.id, true]] };
     const h = await harness({ relayModel: model, state });
 
     const result = await h.relay.reply({ room: ROOM, eventId: lone.id, kind: "report", text: "acknowledged" });
@@ -349,7 +352,7 @@ describe("the relay's own words reach the session", () => {
     const { model, ceoAnswer } = liveThread();
     // A relay that cannot answer the lookup: the channel sends the root it remembers, which here is the guessed one.
     model.silentOnLookups = true;
-    const state: ChannelState = { cursor: 1_990, failed: [], events: [[ceoAnswer.id, 1_990, ceoPub, ROOM, ceoAnswer.id, true]] };
+    const state: ChannelState = { events: [[ceoAnswer.id, 1_990, ceoPub, ROOM, ceoAnswer.id, true]] };
     const h = await harness({ relayModel: model, state });
 
     const pending = h.relay.reply({ room: ROOM, eventId: ceoAnswer.id, kind: "report", text: "@ceo 수신 확인." });
@@ -379,7 +382,7 @@ describe("the relay's own words reach the session", () => {
 });
 
 describe("what the relay says about a parent is believed only when it is the parent", () => {
-  const legacy = (ceoAnswer: Signed): ChannelState => ({ cursor: 1_990, failed: [], events: [[ceoAnswer.id, 1_990, ceoPub, ROOM, ceoAnswer.id, true]] });
+  const legacy = (ceoAnswer: Signed): ChannelState => ({ events: [[ceoAnswer.id, 1_990, ceoPub, ROOM, ceoAnswer.id, true]] });
 
   it.each([
     ["another event than the one asked for", (_a: Signed, other: Signed) => [other]],

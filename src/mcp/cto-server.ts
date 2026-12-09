@@ -28,6 +28,7 @@ import type { Doctor } from "../doctor/doctor.ts";
 import { currentBindingOf } from "../domain/fixed-role-runtime.ts";
 import { ArtifactKind, Role, RunKind, roleKeyFor } from "../domain/types.ts";
 import type { Outbox } from "../outbox/outbox.ts";
+import { windowBacklog } from "../buzz/buzz-channel-daemon-reads.ts";
 import { ContractChangeRefusal, contractChangePlanForSubmission, isContractChangeRun } from "../registry/contract-change-plan.ts";
 import { contractChangeRevertFactsOf, firstActivationFactsOf } from "../registry/manifest-activation-grants.ts";
 import type { ProjectRegistry } from "../registry/project-registry.ts";
@@ -212,6 +213,14 @@ export const createCtoMcpPort = (source: CtoMcpSource) => {
     // as they are handed over (a HANDOFF_PACKAGE excepted: handoff_ack settles it).
     takeInBandDispatch: (sessionId: string, sessionIncarnation: string) =>
       source.outbox.takeInBandFor(sessionId, sessionIncarnation),
+    // #1441 — the channel's pull fallback: the owner and CEO messages waiting in this session's PRIMARY_CTO windows, in the
+    // channel's shape, each marked delivered to this exact holder as it is handed over.
+    takeWindowMessages: (sessionId: string, sessionIncarnation: string) =>
+      source.bindings.activePrimaryCtos().filter((binding) => binding.sessionId === sessionId && binding.projectId !== null)
+        .flatMap((binding) => windowBacklog(source.db, binding.projectId!).filter((row) => row.principal !== "acp" &&
+          source.outbox.deliverForHolder(row.messageId, {
+            roleKey: binding.roleKey, bindingGeneration: binding.bindingGeneration, targetSessionId: sessionId, sessionIncarnation,
+          }).allowed)),
     // The connection authenticates as its own current session.
     attestSession: (peer: AttestingPeer) => source.sessionAttestations.attest(peer),
     contractForRun: (runId: string) => {
@@ -611,7 +620,7 @@ const createCtoServerFromPort = (
     "role_dispatch_pending",
     {
       description:
-        "The pending control-plane messages (dispatch, revision, resume review, escalation reply, drain, cancel, bootstrap handoff) addressed in band to this exact session at its active generation. Returned messages are settled; act on each by its kind. A HANDOFF_PACKAGE is settled with handoff_ack, and a DRAIN_REQUEST to a draining session stays listed until its replacement. Buzz messages (owner and peer) are not listed here: they arrive on the acp-buzz-channel. " +
+        "The pending control-plane messages (dispatch, revision, resume review, escalation reply, drain, cancel, bootstrap handoff) addressed in band to this exact session at its active generation. Returned messages are settled; act on each by its kind. A HANDOFF_PACKAGE is settled with handoff_ack, and a DRAIN_REQUEST to a draining session stays listed until its replacement. The acp-buzz-channel shows all of these as they arrive; this is the fallback for a window started without it. buzzMessages are the owner's (principal owner) and the CEO's (principal ceo) Buzz messages the channel has not shown yet, marked delivered as they are returned: answer one in its room. " +
         "A REVISION_REQUEST whose payload stage is review-unavailable is a notice, never a revision: its review did not judge the product, so change no PLAN, task or code for it, and take only its nextStep (RESUBMIT: one new result_submit once the attempt it names has answered, while unjudgedAttempts is below unjudgedAttemptLimit; ESCALATE: escalation_open for that run, no resubmit; DETERMINISTIC: the review was refused before any reviewer ran and will be refused again, so no unchanged resubmit: ask for smaller review evidence as the notice says, or escalation_open). " +
         "A REVISION_REQUEST whose reasonCode is REVIEW_EVIDENCE_INSUFFICIENT names no defect and spends no revision budget: supply every item in its missingEvidence, then one new result_submit. It is the run's one supplement round; if the next review still cannot judge, the run stops and is escalated to the CEO.",
       inputSchema: {},
@@ -629,8 +638,10 @@ const createCtoServerFromPort = (
           sessionId: peer.sessionId,
         }));
       }
-      // Buzz owner and peer messages arrive on the session's Buzz channel, not here.
-      return ok({ messages: port.takeInBandDispatch(peer.sessionId, peer.sessionIncarnation) });
+      return ok({
+        messages: port.takeInBandDispatch(peer.sessionId, peer.sessionIncarnation),
+        buzzMessages: port.takeWindowMessages(peer.sessionId, peer.sessionIncarnation),
+      });
     }),
   );
   server.registerTool(

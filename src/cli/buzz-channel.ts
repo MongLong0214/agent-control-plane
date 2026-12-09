@@ -7,13 +7,8 @@ import { fileURLToPath } from "node:url";
 import { BuzzChannelRelay, channelCarryOf, type ChannelCarry, type ChannelNotification } from "../buzz/buzz-channel.ts";
 import { CHANNEL_WORKER_ENV, runBuzzChannelFront, type WorkerToFront } from "../buzz/buzz-channel-front.ts";
 import { buildChannelMcpServer, emitChannelNotification } from "../buzz/buzz-channel-mcp.ts";
-import { answeredSinceReader, backlogReader, ceoRecordReader, inBandPendingReader } from "../buzz/buzz-channel-daemon-reads.ts";
-import {
-  appendChannelReceipt,
-  fileChannelStateStore,
-  readBuzzOwnerPubkeys,
-  trimChannelReceipts,
-} from "../buzz/buzz-channel-files.ts";
+import { windowReader } from "../buzz/buzz-channel-daemon-reads.ts";
+import { appendChannelReceipt, emittedIds, fileChannelStateStore, trimChannelReceipts, watchChannelInbox } from "../buzz/buzz-channel-files.ts";
 import { loadBuzzSubscriberKey, readBuzzSubscriberConfig } from "../buzz/buzz-mention-subscriber.ts";
 
 /**
@@ -25,14 +20,15 @@ import { loadBuzzSubscriberKey, readBuzzSubscriberConfig } from "../buzz/buzz-me
  * channel capability (`experimental["claude/channel"]`) and one tool, `reply`.
  *
  * It speaks to the daemon only through files beneath the daemon's state directory (receipts it
- * appends, a cursor it keeps), never over a socket the daemon authenticates: it has no credential
- * to the control plane and asks for none. Everything on stderr is a closed vocabulary of
+ * appends, the inbox the daemon rings, the events it keeps) and a read-only look at the daemon's
+ * database, never over a socket the daemon authenticates: it has no credential to the control plane
+ * and asks for none. Everything on stderr is a closed vocabulary of
  * conditions; a key, a token or an event body is never written there.
  *
  * The process Claude Code starts is the front (`src/buzz/buzz-channel-front.ts`): it keeps the session's stdio and runs this
  * same entry, with the same arguments, as a worker from the generation `current` names, starting another when a deploy moves
- * it. `runBuzzChannel` is the worker: it serves MCP over its stdio from the start, and runs the relay only while the front
- * says it serves the session (`activate`, until `release`). Run on its own, with no front, it serves at once.
+ * it. `runBuzzChannel` is the worker: it serves MCP over its stdio from the start, and shows rows and replies only while the
+ * front says it serves the session (`activate`, until `release`). Run on its own, with no front, it serves at once.
  */
 
 const USAGE =
@@ -121,10 +117,10 @@ export const runBuzzChannel = async (argv: readonly string[]): Promise<number> =
   let registering = false;
   // Claude Code completing the MCP handshake is the moment it has the server and its channel capability. A CTO with nothing
   // queued emits no message, so this receipt, carrying the launch id, is what lets the launcher tell the channel came up.
-  // The in-band reminders start then too, not before: the client is listening now, and they need nothing from the relay.
+  // The first drain runs then too, not before: a notification sent before it reaches a client that is not listening yet.
   const begin = (): void => {
     if (relay === null || !initialized) return;
-    relay.startInBandNotices();
+    void relay.drain();
     if (!registering) return;
     registering = false;
     try {
@@ -141,27 +137,21 @@ export const runBuzzChannel = async (argv: readonly string[]): Promise<number> =
     },
   );
 
+  /** Rings this worker's relay while it serves the session; stopped when it hands the session on. */
+  let inbox = null as { close(): void } | null;
   /** Serves the session from the saved state and what the worker before this one handed over (`null`: there was none). */
   const activate = (carry: ChannelCarry | null): void => {
     trimChannelReceipts(args.stateDir, args.projectId);
-    // Who the CEO is, and whether it may be delivered to now, are read from the daemon's one CEO record when an event is
-    // decided, never cached or pinned: a rotation or a re-claim is followed at once. The database is opened for each read and
-    // closed again, so this process holds nothing of the daemon's between reads and a deploy finds no holder.
-    const ceoRecord = ceoRecordReader(args.stateDir);
     relay = new BuzzChannelRelay({
       relayUrl,
       projectId: args.projectId,
       secretKey,
       rooms: args.rooms,
-      ceoRecord,
-      ownerPubkeys: readBuzzOwnerPubkeys(args.stateDir),
       store: fileChannelStateStore(args.stateDir, args.projectId),
-      // What the daemon's queue still holds for this role: read when the relay accepts the channel and on every poll, each delivered once, oldest first.
-      backlog: backlogReader(args.stateDir, args.projectId),
-      // In-band instructions never travel as Buzz messages: the channel tells the session one is waiting, and the session pulls it.
-      pendingInBand: inBandPendingReader(args.stateDir, args.projectId),
-      // This CTO's own replies are asked for back to the oldest message still queued, so one posted by any path completes it.
-      answeredSince: answeredSinceReader(args.stateDir, args.projectId),
+      // What the daemon routed to this window, read from its database (opened for each read and closed again, so a deploy
+      // finds no holder) at the first drain and whenever the daemon rings the inbox.
+      backlog: windowReader(args.stateDir, args.projectId),
+      emitted: () => emittedIds(args.stateDir, args.projectId),
       ...(args.historyBefore === null ? {} : { historyBefore: args.historyBefore }),
       ...(carry === null ? {} : { carry }),
       onNotification: (n: ChannelNotification) => emitChannelNotification(server, n),
@@ -177,6 +167,9 @@ export const runBuzzChannel = async (argv: readonly string[]): Promise<number> =
       onDiagnostic: log,
     });
     relay.start();
+    inbox = watchChannelInbox(args.stateDir, args.projectId, () => {
+      if (initialized) void relay?.drain();
+    }, () => log("the inbox watch failed; rows wait for the next start or ring"));
     registering = carry === null;
     begin();
   };
@@ -208,13 +201,15 @@ export const runBuzzChannel = async (argv: readonly string[]): Promise<number> =
       const serving = relay as BuzzChannelRelay | null;
       const deadline = Date.now() + ACCEPTED_WAIT_MS;
       const accepted = (): void => {
-        if (serving?.status().subscribed === false && Date.now() < deadline) setTimeout(accepted, 50);
+        if (serving?.status().authenticated === false && Date.now() < deadline) setTimeout(accepted, 50);
         else answer({ type: "activated" });
       };
       accepted();
     } else if (type === "release") {
       const giving = relay;
       relay = null;
+      inbox?.close();
+      inbox = null;
       void (giving === null ? Promise.resolve(null) : giving.handover()).then((carry) => answer({ type: "released", carry }));
     }
   });
@@ -222,6 +217,7 @@ export const runBuzzChannel = async (argv: readonly string[]): Promise<number> =
   process.stdin.once("close", () => done(0));
   front?.once("disconnect", () => done(0));
   const code = await finished;
+  inbox?.close();
   relay?.close();
   return code;
 };

@@ -1,4 +1,4 @@
-import { closeSync, constants as fsConstants, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, constants as fsConstants, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, watch, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 
 import { verifyEvent } from "nostr-tools/pure";
@@ -7,20 +7,26 @@ import { isChannelReceipt, type ChannelEventEntry, type ChannelReceipt, type Cha
 
 /**
  * The files a CTO's channel server shares with the daemon, all beneath the daemon's own state
- * directory: the receipts it appends (read, never written, by the daemon) and the cursor it keeps
- * for itself. Nothing here is a credential.
+ * directory: the receipts it appends (read, never written, by the daemon), the inbox the daemon
+ * rings (written, never read, by the daemon) and the events it keeps for itself. Nothing here is a credential.
  */
 export const BUZZ_CHANNEL_DIRNAME = "buzz-channel";
 export const BUZZ_CHANNEL_RECEIPT_SUFFIX = ".receipts.jsonl";
+export const BUZZ_CHANNEL_INBOX_SUFFIX = ".inbox.jsonl";
 
 const PROJECT_SHAPE = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/u;
 
 export const channelDir = (stateDir: string): string => join(stateDir, BUZZ_CHANNEL_DIRNAME);
 
-export const channelReceiptPath = (stateDir: string, projectId: string): string => {
+const projectFile = (stateDir: string, projectId: string, suffix: string): string => {
   if (!PROJECT_SHAPE.test(projectId)) throw new Error("project id is not a file-safe name");
-  return join(channelDir(stateDir), `${projectId}${BUZZ_CHANNEL_RECEIPT_SUFFIX}`);
+  return join(channelDir(stateDir), `${projectId}${suffix}`);
 };
+
+export const channelReceiptPath = (stateDir: string, projectId: string): string => projectFile(stateDir, projectId, BUZZ_CHANNEL_RECEIPT_SUFFIX);
+
+/** `<stateDir>/buzz-channel/<projectId>.inbox.jsonl`: the daemon appends a line per row it routes to the window. */
+export const channelInboxPath = (stateDir: string, projectId: string): string => projectFile(stateDir, projectId, BUZZ_CHANNEL_INBOX_SUFFIX);
 
 const ensureDir = (stateDir: string): void => {
   mkdirSync(channelDir(stateDir), { recursive: true, mode: 0o700 });
@@ -35,7 +41,7 @@ const identityOf = (receipt: ChannelReceipt, stampedLaunchId: unknown): string =
   return receipt.type === "registered"
     ? `registered|${receipt.registeredAt}|${launch}`
     : receipt.type === "emitted"
-      ? `emitted|${receipt.room}|${receipt.eventId}|${launch}`
+      ? "messageId" in receipt ? `emitted|${receipt.messageId}|${launch}` : `emitted|${receipt.room}|${receipt.eventId}|${launch}`
       : `replied|${receipt.room}|${receipt.event.id}`;
 };
 
@@ -124,15 +130,56 @@ export const appendChannelReceipt = (
   }
 };
 
-/** Keeps a long-lived receipt file bounded: at start, an oversized file keeps only its newest lines. */
-export const trimChannelReceipts = (stateDir: string, projectId: string, maxBytes = 256 * 1024, keepLines = 200): void => {
-  const path = channelReceiptPath(stateDir, projectId);
+/** Keeps a long-lived line file bounded: an oversized one keeps only its newest lines. */
+const trimLines = (path: string, maxBytes: number, keepLines: number): void => {
   if (!existsSync(path) || statSync(path).size <= maxBytes) return;
   const lines = readFileSync(path, "utf8").split("\n").filter((line) => line.length > 0).slice(-keepLines);
   const staging = `${path}.${process.pid}.tmp`;
   writeFileSync(staging, `${lines.join("\n")}\n`, { mode: 0o600 });
   renameSync(staging, path);
 };
+
+/** Keeps a long-lived receipt file bounded: at start, an oversized file keeps only its newest lines. */
+export const trimChannelReceipts = (stateDir: string, projectId: string, maxBytes = 256 * 1024, keepLines = 200): void =>
+  trimLines(channelReceiptPath(stateDir, projectId), maxBytes, keepLines);
+
+/**
+ * Rings the window's channel: one `{messageId}` line per row the daemon routed to it, never its text (the row and the
+ * admitted message stay the one durable copy). The channel reads nothing from the line; a line is what wakes its watch.
+ */
+export const appendChannelInbox = (stateDir: string, projectId: string, messageIds: readonly string[]): void => {
+  if (messageIds.length === 0) return;
+  const path = channelInboxPath(stateDir, projectId);
+  ensureDir(stateDir);
+  trimLines(path, 64 * 1024, 200);
+  const fd = openSync(path, fsConstants.O_WRONLY | fsConstants.O_APPEND | fsConstants.O_CREAT | fsConstants.O_NOFOLLOW, 0o600);
+  try {
+    writeSync(fd, messageIds.map((messageId) => `${JSON.stringify({ messageId })}\n`).join(""));
+  } finally {
+    closeSync(fd);
+  }
+};
+
+/** Calls `ring` whenever the daemon rings this project's inbox; a watch that cannot start is reported and rings nothing. */
+export const watchChannelInbox = (stateDir: string, projectId: string, ring: () => void, onError: (error: unknown) => void = () => undefined): { close(): void } => {
+  const inbox = `${projectId}${BUZZ_CHANNEL_INBOX_SUFFIX}`;
+  try {
+    ensureDir(stateDir);
+    const watcher = watch(channelDir(stateDir), { persistent: false }, (_event, name) => {
+      if (name === null || name === inbox) ring();
+    });
+    watcher.on("error", onError);
+    return { close: () => watcher.close() };
+  } catch (error) {
+    onError(error);
+    return { close: () => undefined };
+  }
+};
+
+/** The message and event ids an `emitted` receipt in this project's file names, whatever launch wrote it. */
+export const emittedIds = (stateDir: string, projectId: string): Set<string> =>
+  new Set(readChannelReceipts(channelReceiptPath(stateDir, projectId)).receipts.flatMap((receipt) =>
+    receipt.type !== "emitted" ? [] : "messageId" in receipt ? [receipt.messageId] : [receipt.eventId]));
 
 /**
  * Every well-formed receipt in one file, oldest first, and the 1-based numbers of the lines that were not.
@@ -172,49 +219,22 @@ const receiptsIn = (text: string): { receipts: ChannelReceipt[]; skipped: number
   return { receipts, skipped };
 };
 
-/** The cursor, the failed events and the remembered events a restarted channel server resumes from. Atomic, owner-only. */
+/** The events a restarted channel server can still answer. Atomic, owner-only. */
 export const fileChannelStateStore = (stateDir: string, projectId: string): ChannelStateStore => {
-  if (!PROJECT_SHAPE.test(projectId)) throw new Error("project id is not a file-safe name");
-  const path = join(channelDir(stateDir), `${projectId}.state.json`);
+  const path = projectFile(stateDir, projectId, ".state.json");
   return {
     load: (): ChannelState | null => {
       try {
-        const value = JSON.parse(readFileSync(path, "utf8")) as Partial<{ held: unknown; discarded: unknown; cursor: unknown; failed: unknown; events: unknown; seen: unknown; threads: unknown }>;
-        if (typeof value.cursor !== "number") return null;
-        const cursor = value.cursor;
-        const failed = (Array.isArray(value.failed) ? value.failed : []).flatMap((entry): [string, number][] =>
-          Array.isArray(entry) && entry.length === 2 && typeof entry[0] === "string" && typeof entry[1] === "number" ? [[entry[0], entry[1]]] : []);
-        if (Array.isArray(value.events)) {
-          // An entry that is not exactly an event is dropped, not guessed at; the entries around it are kept.
-          const events = value.events.flatMap((entry): ChannelEventEntry[] =>
-            Array.isArray(entry) && entry.length === 6 && typeof entry[0] === "string" && typeof entry[1] === "number" &&
-            typeof entry[2] === "string" && typeof entry[3] === "string" && typeof entry[4] === "string" && typeof entry[5] === "boolean"
-              ? [[entry[0], entry[1], entry[2], entry[3], entry[4], entry[5]]] : []);
-          const discarded = (Array.isArray(value.discarded) ? value.discarded : []).flatMap((entry): [string, number][] =>
-            Array.isArray(entry) && entry.length === 2 && typeof entry[0] === "string" && typeof entry[1] === "number" ? [[entry[0], entry[1]]] : []);
-          return { cursor, failed, events, ...(Array.isArray(value.held) && value.held.length > 0 ? { held: value.held } : {}), ...(discarded.length > 0 ? { discarded } : {}) };
-        }
-        // The previous revision kept delivered ids and parents in two lists, and one event can be in both. They are
-        // merged by id: it was shown if either list says so (ids with no time are kept at the cursor), and it keeps
-        // the room, author and root the thread list gave it. Two-element threads carried no room, so they cannot
-        // say a reply is in the thread's room: dropped.
-        if (!Array.isArray(value.seen) || !Array.isArray(value.threads)) return null;
-        const merged = new Map<string, [id: string, at: number, author: string, room: string, root: string, delivered: boolean]>();
-        for (const entry of value.seen) {
-          const id = typeof entry === "string" ? entry : Array.isArray(entry) && typeof entry[0] === "string" ? entry[0] : null;
-          if (id === null) continue;
-          const at = typeof entry === "string" ? cursor : typeof entry[1] === "number" ? entry[1] : null;
-          if (at === null) continue;
-          const earlier = merged.get(id);
-          merged.set(id, [id, earlier === undefined ? at : Math.max(earlier[1], at), "", "", "", true]);
-        }
-        for (const entry of value.threads) {
-          if (!Array.isArray(entry) || entry.length !== 4 || !entry.every((member) => typeof member === "string")) continue;
-          const [id, author, room, root] = entry as [string, string, string, string];
-          const shown = merged.get(id);
-          merged.set(id, [id, shown?.[1] ?? cursor, author, room, root, shown?.[5] ?? false]);
-        }
-        return { cursor, failed: [], events: [...merged.values()] };
+        const value = JSON.parse(readFileSync(path, "utf8")) as { events?: unknown };
+        if (!Array.isArray(value.events)) return null;
+        // An entry that is not exactly an event is dropped, not guessed at; the entries around it are kept.
+        return {
+          events: value.events.flatMap((entry): ChannelEventEntry[] =>
+            Array.isArray(entry) && (entry.length === 6 || (entry.length === 7 && typeof entry[6] === "string")) &&
+            typeof entry[0] === "string" && typeof entry[1] === "number" && typeof entry[2] === "string" &&
+            typeof entry[3] === "string" && typeof entry[4] === "string" && typeof entry[5] === "boolean"
+              ? [entry as unknown as ChannelEventEntry] : []),
+        };
       } catch {
         return null;
       }
@@ -226,18 +246,4 @@ export const fileChannelStateStore = (stateDir: string, projectId: string): Chan
       renameSync(staging, path);
     },
   };
-};
-
-/** `buzz:<pubkey>` lines of the deployment's `owner-identities`, the same declaration the daemon's ingress reads. */
-export const readBuzzOwnerPubkeys = (stateDir: string): string[] => {
-  const file = join(stateDir, "owner-identities");
-  if (!existsSync(file)) return [];
-  const owners: string[] = [];
-  for (const raw of readFileSync(file, "utf8").split("\n")) {
-    const line = raw.trim();
-    if (line.length === 0 || line.startsWith("#")) continue;
-    const at = line.indexOf(":");
-    if (at > 0 && line.slice(0, at) === "buzz") owners.push(line.slice(at + 1).trim());
-  }
-  return [...new Set(owners.filter((pubkey) => /^[0-9a-f]{64}$/u.test(pubkey)))];
 };

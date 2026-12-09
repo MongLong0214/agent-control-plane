@@ -73,6 +73,7 @@ describe("a stored reply receipt counts as written only when the daemon would ac
     const deps: ChannelQueueDeps = {
       messages: () => [{ messageId: "m1", delivery: outboxDeliveryReadback({ status: "SENT", failureClass: null }), holder, eventId: E1, room: ROOM }],
       boundActor: () => ctoPub,
+      settleInBand: () => allow(ReasonCode.OK, false),
       deliver: () => ok,
       complete: () => ok,
     };

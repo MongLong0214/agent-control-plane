@@ -432,7 +432,7 @@ const inBandDispatchOf = (row: RawOutbox): InBandDispatch => ({
  * An instruction (an in-band kind) naming a run that has ended, in any terminal state: neither the in-band read nor
  * the delivery sweep hands it to a CTO. Its row stays as it is; nothing else reads this.
  */
-const endedRunInstruction = (outboxAlias: "o" | "outbox"): string =>
+export const endedRunInstruction = (outboxAlias: "o" | "outbox"): string =>
   `(${outboxAlias}.kind IN (${IN_BAND_KIND_SQL}) AND EXISTS (SELECT 1 FROM runs ended
      WHERE ended.run_id = ${outboxAlias}.run_id AND ended.state IN (${TERMINAL_RUN_STATES.map((state) => `'${state}'`).join(", ")})))`;
 
@@ -446,6 +446,14 @@ export const inBandRow = (outboxAlias: "o" | "outbox"): string =>
      AND ${adoptedCanonicalRuntimeSql(`${outboxAlias}.target_session_id`)})
     OR (${outboxAlias}.kind IN (${PROVISIONED_IN_BAND_KIND_SQL})
      AND ${provisionedRuntimeSql(`${outboxAlias}.target_session_id`)}))`;
+
+/**
+ * #1441 — a row the CTO's window takes and the Buzz send sweep never does: an owner or CEO message (its holder's channel
+ * shows it) or an in-band row (`inBandRow`). A Buzz send of either would be signed with the daemon's key, which the room's
+ * sender refuses, and nothing here may transmit what only its exact target may read. `claimDeliverable`'s one routing exclusion.
+ */
+const windowRow = (outboxAlias: "o" | "outbox"): string =>
+  `(${outboxAlias}.kind IN (${HOLDER_CLAIMED_KIND_SQL}) OR ${inBandRow(outboxAlias)})`;
 
 /**
  * #246 C1b — a provisioned session on the headless runtime: the current holder of an ACTIVE
@@ -1182,21 +1190,11 @@ export class Outbox {
       const rows = this.db.all<RawOutbox>(
         `SELECT o.* FROM outbox o
           WHERE o.status = 'PENDING'
-            -- Holder-claimed kinds are invisible to this sweep. BuzzAdapter.deliverPending
-            -- transmits whatever comes back from here to the target's Buzz address, so a row that
-            -- appeared in this result would have its payload sent over a channel that never
-            -- authenticated the holder. The holder's own Buzz channel delivers these instead.
-            AND o.kind NOT IN (${HOLDER_CLAIMED_KIND_SQL})
+            -- What the CTO's window takes is never this sweep's (windowRow): its channel shows it.
+            AND NOT ${windowRow("o")}
             -- A CEO notification is this sweep's only when its CEO has a Buzz route (ACP-R1-03); one
             -- with no route is withheld PENDING rather than handed to a send that would reject it.
             AND (o.kind <> 'CEO_NOTIFICATION' OR ${ceoBuzzRouteSql("o", inheritedCeo)})
-            -- So is an in-band row: a role-level kind addressed to an adopted canonical CTO. A
-            -- Buzz send to it would be signed with the daemon's key, which the room's sender
-            -- refuses — the row would go REJECTED before the CTO could acknowledge it — and the
-            -- CTO already holds an authenticated connection to this daemon. It stays PENDING and
-            -- the CTO reads it in band (pendingInBandFor), for the same reason as the line above:
-            -- nothing here may transmit what only its exact target may read.
-            AND NOT ${inBandRow("o")}
             -- Nor is an instruction for a run that has ended: no CTO is handed work its run no longer has.
             AND NOT ${endedRunInstruction("o")}
             -- An instruction or a CEO notification has no delivery TTL to miss: it is never expired
@@ -1225,7 +1223,7 @@ export class Outbox {
         const updated = transition(this.db, OUTBOX_LIFECYCLE, {
           from: ["PENDING"], to: "IN_FLIGHT", set: "claim_token = ?, claimed_at = ?", setParams: [token, now],
           where: `message_id = ?
-              AND NOT ${inBandRow("outbox")}
+              AND NOT ${windowRow("outbox")}
               AND (kind <> 'CEO_NOTIFICATION' OR ${ceoBuzzRouteSql("outbox", inheritedCeo)})
               AND ${liveDeliveryTarget("outbox")}`,
           params: [row.message_id],
@@ -2088,10 +2086,7 @@ export class Outbox {
    */
   takeInBandFor(sessionId: string, sessionIncarnation: string): InBandDispatch[] {
     return this.db.tx(() => {
-      const draining = this.db.get<{ lifecycle: string }>(
-        `SELECT lifecycle FROM sessions WHERE session_id = ?`, [sessionId])?.lifecycle === SessionLifecycle.DRAINING;
-      const settles = (kind: string): boolean =>
-        kind !== MessageKind.HANDOFF_PACKAGE && !(draining && kind === MessageKind.DRAIN_REQUEST);
+      const settles = (kind: string): boolean => this.#settlesOnHandOver(kind, sessionId);
       const pending = this.pendingInBandFor(sessionId, sessionIncarnation).filter((message) => {
         if (!settles(message.kind)) return true;
         const row = this.db.get<RawOutbox>(`SELECT * FROM outbox WHERE message_id = ?`, [message.messageId]);
@@ -2109,6 +2104,29 @@ export class Outbox {
       ).filter((row) => settles(row.kind) && this.#resumeReviewAdmitted(row)
         && this.#acknowledgeInBandInTx(row, sessionId, sessionIncarnation, { from: "SENT" }).allowed);
       return [...pending, ...sent.map(inBandDispatchOf)];
+    });
+  }
+
+  /** Whether handing a row to its session settles it: not a HANDOFF_PACKAGE (`handoff_ack` does), nor a drain request to a draining session. */
+  #settlesOnHandOver(kind: string, sessionId: string): boolean {
+    return kind !== MessageKind.HANDOFF_PACKAGE && !(kind === MessageKind.DRAIN_REQUEST && this.db.get<{ lifecycle: string }>(
+      `SELECT lifecycle FROM sessions WHERE session_id = ?`, [sessionId])?.lifecycle === SessionLifecycle.DRAINING);
+  }
+
+  /**
+   * #1441 — the CTO window's channel showed this in-band row and said so with an `emitted` receipt: it is settled as
+   * `takeInBandFor` settles what it hands over, through `#acknowledgeInBandInTx`, for the session the row is addressed to
+   * at that session's current incarnation. `true` when it moved; `false` when there is nothing left to move (it is not
+   * pending any more, or handing it over does not settle it).
+   */
+  settleShownInBand(messageId: string): Decision<boolean> {
+    return this.db.tx(() => {
+      const row = this.db.get<RawOutbox>(`SELECT * FROM outbox WHERE message_id = ? AND status = 'PENDING'`, [messageId]);
+      const incarnation = row && this.db.get<{ incarnation: string }>(
+        `SELECT incarnation FROM sessions WHERE session_id = ?`, [row.target_session_id])?.incarnation;
+      if (!row || incarnation === undefined || !this.#settlesOnHandOver(row.kind, row.target_session_id)) return allow(ReasonCode.OK, false);
+      const settled = this.#acknowledgeInBandInTx(row, row.target_session_id, incarnation);
+      return settled.allowed ? allow(ReasonCode.OK, true) : deny(settled.reasonCode, settled.message, settled.evidence);
     });
   }
 

@@ -63,6 +63,7 @@ describe("the rules for what a receipt may move", () => {
     const deps: ChannelQueueDeps = {
       messages: message,
       boundActor: () => ctoPub,
+      settleInBand: () => allow(ReasonCode.OK, false),
       deliver: () => {
         calls.push("deliver");
         state.status = "SENT";
@@ -149,6 +150,7 @@ describe("a reply completes exactly the message it answers, settled per message"
     const deps: ChannelQueueDeps = {
       messages: () => [...rows].map(([messageId, row]) => ({ messageId, delivery: outboxDeliveryReadback({ status: row.status, failureClass: null }), holder, eventId: row.eventId, room: ROOM })),
       boundActor: () => ctoPub,
+      settleInBand: () => allow(ReasonCode.OK, false),
       deliver: (m) => { rows.get(m.messageId)!.status = "SENT"; return allow(ReasonCode.OK, undefined); },
       complete: (m) => { rows.delete(m.messageId); completed.push(m.messageId); return allow(ReasonCode.OK, undefined); },
     };
@@ -169,6 +171,7 @@ describe("a malformed receipt is skipped and does not stop the batch", () => {
     const deps: ChannelQueueDeps = {
       messages: () => [{ messageId: "m1", delivery: outboxDeliveryReadback({ status: state.status, failureClass: null }), holder, eventId: "evt-1", room: ROOM }],
       boundActor: () => ctoPub,
+      settleInBand: () => allow(ReasonCode.OK, false),
       deliver: () => {
         state.status = "SENT";
         return allow(ReasonCode.OK, undefined);

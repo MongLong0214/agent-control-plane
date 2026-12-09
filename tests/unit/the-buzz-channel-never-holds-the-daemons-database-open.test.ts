@@ -8,9 +8,8 @@ import ts from "typescript";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 
 import {
-  backlogReader,
-  ceoRecordReader,
   readDaemonDb,
+  windowReader,
   type DaemonDbOpener,
   type DaemonReads,
 } from "../../src/buzz/buzz-channel-daemon-reads.ts";
@@ -23,7 +22,7 @@ afterAll(cleanupTempDirs);
  * process beside every CTO session, and it read the database through one handle it opened once and kept: its file, its
  * -wal and its -shm stayed open for as long as the session lived (deploy136 aborted on two of them: "DB writers still open
  * after the stop"). The channel now opens the database for one read and closes it again in a `finally`; between reads it
- * holds nothing, and what it remembers (the CEO's key, for five seconds) is a value in memory.
+ * holds nothing.
  */
 
 const Database = createRequire(import.meta.url)("better-sqlite3") as new (
@@ -86,35 +85,17 @@ describe("a read opens the daemon's database for itself and closes it again", ()
   });
 });
 
-describe("the CEO record is read for each decision, remembered nowhere", () => {
-  it("opens and closes for every read, so a rotation is followed at once and nothing is held between", () => {
-    const c = countingOpener();
-    const ceo = ceoRecordReader("/state", c.opener);
-    expect(ceo()).toBeNull();
-    ceo();
-    ceo();
-    expect(c.state).toMatchObject({ opened: 3, closed: 3, open: 0, mostAtOnce: 1 });
-  });
-
-  it("names nobody and decides nothing (runtime-lost), holding nothing, when a read fails or the database cannot be opened", () => {
-    const failing: DaemonDbOpener = () => ({ reads: { get: () => { throw new Error("locked"); }, all: () => [] }, close: () => undefined });
-    expect(ceoRecordReader("/state", failing)()).toMatchObject({ identity: null, standing: "runtime-lost" });
-    const none = countingOpener({ cannotOpen: true });
-    expect(ceoRecordReader("/state", none.opener)()).toMatchObject({ identity: null, standing: "runtime-lost" });
-  });
-});
-
 describe("the queue is read the same way", () => {
   it("opens for the one read and closes it, every time it is asked", () => {
     const c = countingOpener();
-    const backlog = backlogReader("/state", "demo", c.opener);
+    const backlog = windowReader("/state", "demo", c.opener);
     expect(backlog()).toEqual([]);
     expect(backlog()).toEqual([]);
     expect(c.state).toMatchObject({ opened: 2, closed: 2, open: 0, mostAtOnce: 1 });
   });
 
   it("is an empty queue when the database cannot be opened", () => {
-    expect(backlogReader("/state", "demo", countingOpener({ cannotOpen: true }).opener)()).toEqual([]);
+    expect(windowReader("/state", "demo", countingOpener({ cannotOpen: true }).opener)()).toEqual([]);
   });
 });
 
@@ -192,15 +173,13 @@ describe("against a real SQLite database in WAL mode, as the daemon keeps it", (
     expect(held(dir)).toEqual([]);
   });
 
-  it.skipIf(!hasLsof)("holds no descriptor between reads however many it makes, the CEO's key and the queue alike", async () => {
+  it.skipIf(!hasLsof)("holds no descriptor between reads however many it makes", async () => {
     const dir = realpathSync(tempDir("acp-channel-db-"));
     await daemonProcess(join(dir, "state.sqlite"));
-    const ceoKeys = ceoRecordReader(dir);
-    const backlog = backlogReader(dir, "demo");
+    const backlog = windowReader(dir, "demo");
     for (let i = 0; i < 4; i += 1) {
-      // The stand-in daemon has no queue tables, so both queries fail inside SQLite: the CEO's key is then nobody's, and
-      // the queue's error goes to its caller (the relay reports it and carries on). Either way nothing stays open.
-      expect(ceoKeys()).toMatchObject({ identity: null, standing: "runtime-lost" });
+      // The stand-in daemon has no queue tables, so the query fails inside SQLite and the error goes to its caller (the
+      // channel reports it and carries on). Nothing stays open.
       expect(() => backlog()).toThrow(/no such table/u);
       expect(held(dir)).toEqual([]);
     }
@@ -358,8 +337,7 @@ describe("no other path of the channel keeps the database", () => {
   it("never keeps what the opener returns: the entry has no handle variable, only readers that open for one read", () => {
     const entry = readFileSync(join(root, "src", "cli", "buzz-channel.ts"), "utf8");
     expect(entry).not.toMatch(/openDaemon|\bdaemon\s*(:|=|\?\?=)/u);
-    expect(entry).toMatch(/ceoRecordReader\(/u);
-    expect(entry).toMatch(/backlogReader\(/u);
+    expect(entry).toMatch(/windowReader\(/u);
     const reads = readFileSync(join(root, readsModule), "utf8");
     // The one call of the opener (counted by the census above) is inside the function that closes what it opened.
     expect(reads).toMatch(/finally\s*\{[^}]*close\(\)/u);

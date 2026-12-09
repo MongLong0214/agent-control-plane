@@ -120,7 +120,7 @@ describe("the channel server over stdio", () => {
     expect(offenders).toEqual([]);
   });
 
-  it("has no way to pin the CEO's key: the daemon's record is the only source, so --ceo-pubkey is an unknown argument", () => {
+  it("takes no CEO key: who a message is from is the daemon's row, so --ceo-pubkey is an unknown argument", () => {
     const f = files();
     const run = spawnSync(process.execPath, args(f, ["--ceo-pubkey", f.pubkey]), { encoding: "utf8", timeout: 20_000 });
     expect(run.status).toBe(2);
