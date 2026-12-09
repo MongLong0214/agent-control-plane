@@ -1133,9 +1133,10 @@ export const startDaemonBuzzMentionSubscriber = (
     routeStall: buzzMentionStallRoute(cp),
 
   }, process.env["ACP_BUZZ_RELAY_URL"]);
-  // The file remains the deployment baseline; resident allocations are merged dynamically.
-  const baseline = readBuzzSubscriberConfig(stateDir)?.identities ?? [];
+  // The file remains the deployment baseline; resident allocations are merged dynamically. #1593 — read again on every
+  // reconcile: retirement removes a retired identity from the file when it moves that key aside.
   const reconcileManaged = (): boolean => {
+    const baseline = readBuzzSubscriberConfig(stateDir)?.identities ?? [];
     const rows = cp.db.all<{allocation_json:string;steps_json:string}>(`SELECT allocation_json,steps_json FROM resident_project_provisioning WHERE status IN ('PENDING','COMPLETE') ORDER BY run_id`);
     const managed = rows.flatMap(row => {
       const a = JSON.parse(row.allocation_json) as {privateKeyFile?:string;roomId?:string};

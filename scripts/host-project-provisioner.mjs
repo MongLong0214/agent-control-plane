@@ -200,12 +200,14 @@ try {
   // down to member, which it does only after the room's id is recorded, so an unrecorded room is one it owns and a
   // recorded one is one it is in, in either role.
   const createdRooms = (name, pk, recorded) => roomsUnder(name,undefined,room => memberOf(room,undefined,m => m.pubkey === pk && (recorded || m.role === 'owner')));
-  // Whether room `room` is archived: its id among the archived rooms a search under `name`, its current name, returns.
-  const roomArchived = (name, room = a.roomId, keyFile) => {
+  // Room `room` as a search under `name`, archived rooms included, returns it; null when the search does not find it.
+  const searched = (name, room = a.roomId, keyFile) => {
     const found = buzz(['channels','search','--query',name,'--exact','--include-archived'],keyFile);
     check(Array.isArray(found),'invalid channel search');
-    return found.some(c => (c.channel_id ?? c.id) === room && c.archived === true);
+    return found.find(c => (c.channel_id ?? c.id) === room) ?? null;
   };
+  // Whether room `room` is archived: its id among the archived rooms a search under `name`, its current name, returns.
+  const roomArchived = (name, room = a.roomId, keyFile) => searched(name,room,keyFile)?.archived === true;
   // #1251 C8 — retirement's view of the rooms a key of this run may have left active: the room recorded for it, and every
   // active room under its name that key is in, as owner or any other role. A key that lost ownership proves nothing about
   // the room's archive; only no active room here settles it.
@@ -213,8 +215,8 @@ try {
   // `name` only finds rooms that have no record: one that key is in is this run's unless the roster routes it to another
   // project, whose room retirement never asks to archive (C9-2).
   // #1251 C10 — a recorded room this key cannot read (`channels get` answers null: an archived room it lost membership
-  // of, or one that was deleted) is never treated as settled either; it refuses, naming the room and how an owner
-  // restores visibility, before any host write.
+  // of) is never treated as settled either; it refuses, naming the room and how an owner restores visibility, before
+  // any host write. #1593 — one a search under its name does not find either is gone from the relay and blocks nothing.
   // #1251 C11 — the only remedy offered is one that actually changes what this key's rerun will see: restoring its
   // membership. An owner reading the room with their own key proves nothing to a rerun, which still queries with this
   // key; offering it as an alternative left an identical refusal (C11-1). If membership cannot be restored (the room
@@ -226,6 +228,7 @@ try {
     const found = roomsUnder(name,keyFile,room => room !== recorded && !elsewhere(room) && memberOf(room,keyFile,m => m.pubkey === pk));
     if (typeof recorded !== 'string') return found;
     const room = buzz(['channels','get','--channel',recorded],keyFile);
+    if (room === null && searched(name,recorded,keyFile) === null) return found;
     if (!(object(room) && room.channel_id === recorded && typeof room.name === 'string' && room.name.length > 0))
       refuseWithOrder(`this run's earlier key (pubkey ${pk}), moved aside to ${dirname(keyFile)}, cannot read its recorded Buzz room ${recorded}: it may have lost membership of that room, archived or not, or the room may have been deleted, in which case retirement cannot verify it and this needs a CEO decision, not a rerun`,
         `have an owner add pubkey ${pk} back to room ${recorded} as a member (buzz channels add-member --channel ${recorded} --pubkey ${pk} --role member) so retirement can read it and verify its archive`);
@@ -284,7 +287,20 @@ try {
   // the key. Moved aside together into a fresh 0700 directory, never deleted and never overwritten.
   const intentFile = ceoSigner ? null : join(state,`buzz-room-${a.projectId}.json`);
   const keyProvenanceFile = ceoSigner ? null : join(state,`buzz-key-${a.projectId}.json`);
+  // #1593 — the daemon's subscriber config never names a key that is not at its path: the identity leaves the config
+  // before its key moves, on every attempt (a rerun after the key moved still drops it), and the file goes with its last one.
+  const subscriberFile = join(state,'buzz-nostr-subscriber.json');
+  const dropSubscriberIdentity = () => {
+    if (!existsSync(subscriberFile)) return;
+    const config = read(subscriberFile);
+    check(object(config) && Array.isArray(config.identities),'invalid subscriber config');
+    const kept = config.identities.filter(entry => !(object(entry) && entry.privateKeyFile === a.privateKeyFile));
+    if (kept.length === config.identities.length) return;
+    if (kept.length === 0) {rmSync(subscriberFile);return;}
+    atomic(subscriberFile,JSON.stringify({...config,identities:kept},null,2)+'\n');
+  };
   const moveIdentityAside = () => {
+    dropSubscriberIdentity();
     const present = [a.privateKeyFile,pubFile,intentFile,keyProvenanceFile].filter(file => existsSync(file));
     if (!present.length) return null;
     const parent = join(state,'retired-buzz-identities');
@@ -464,24 +480,28 @@ try {
     // may exist must be archived already or archivable by this identity; anything else refuses before anything moves.
     const intentRoom = existsSync(intentFile) ? read(intentFile).roomId : undefined;
     const roomArchiveFile = join(state,`retired-buzz-room-${a.projectId}.json`);
-    const roomArchiveReceipt = (() => {
+    // #1593 — the receipt of an archived room, or of one gone from the relay, settles it with no relay read: a rerun
+    // after the key moved aside finds it here.
+    const roomReceipt = (() => {
       try {
         const receipt = read(roomArchiveFile);
-        return object(receipt) && receipt.version === 1 && receipt.projectId === a.projectId && receipt.roomId === a.roomId && receipt.archived === true;
-      } catch { return false; }
+        return object(receipt) && receipt.version === 1 && receipt.projectId === a.projectId && receipt.roomId === a.roomId && (receipt.archived === true || receipt.gone === true) ? receipt : null;
+      } catch { return null; }
     })();
     // #1251 C-P2 — the placeholder of an unbound allocation is never looked up: it names no room.
     if (unbound && unbound.roomId === null) return {resident,archive,unbound,room:{state:'none'}};
+    if (roomReceipt) return {resident,archive,unbound,room:{state:roomReceipt.gone === true ? 'gone' : 'archived',archiveReceipt:roomArchiveFile}};
     const pk = unbound ? unbound.pk : existsSync(a.privateKeyFile) ? pub() : null;
     const room = pk === null ? null : buzz(['channels','get','--channel',a.roomId]);
     if (room !== null) check(object(room) && room.channel_id === a.roomId && typeof room.name === 'string' && room.name.length > 0,'retiring Buzz room readback mismatch');
     const recorded = plannedRoute?.acp_project_id === a.projectId || intentRoom === a.roomId;
-    if (roomArchiveReceipt) return {resident,archive,unbound,room:{state:'archived',archiveReceipt:roomArchiveFile}};
     if (!recorded && room === null && a.roomLifecycle === 'never-created') return {resident,archive,unbound,room:{state:'none'}};
     const owner = plannedRoute?.peer?.pubkey ?? 'not recorded';
     if (pk === null && unbound) refuseWithOrder(`Buzz room ${a.roomId} of ${a.projectId} cannot be archived: the key this run minted (pubkey ${unbound.missing.pubkey}) is not at ${a.privateKeyFile}`,...unbound.missing.steps);
     if (pk === null) refuseWithOrder(`Buzz room ${a.roomId} cannot be archived: no key for ${a.identityName} at ${a.privateKeyFile}`,
       `put the key of room ${a.roomId}'s owner (pubkey ${owner} per the roster) at ${a.privateKeyFile}; retirement archives the room with it and then moves it aside`);
+    // #1593 — not visible to this identity and not found by a search under its name: gone from the relay, recorded as gone.
+    if (room === null && searched(a.roomName ?? a.projectId) === null) return {resident,archive,unbound,room:{state:'gone'}};
     if (room === null) refuseWithOrder(`Buzz room ${a.roomId} is not visible to ${a.identityName} (${pk})`,
       `have an owner add pubkey ${pk} back to room ${a.roomId} as a member (buzz channels add-member --channel ${a.roomId} --pubkey ${pk} --role member) so retirement can read it, or put the key the roster names for that room (pubkey ${owner}) at ${a.privateKeyFile}`);
     const members = buzz(['channels','members','--channel',a.roomId]);
@@ -757,7 +777,7 @@ try {
       }
       if (room.state !== 'none') {
         hostChanged = true;
-        atomic(join(state,`retired-buzz-room-${a.projectId}.json`),JSON.stringify({version:1,projectId:a.projectId,roomId:a.roomId,archived:true})+'\n');
+        atomic(join(state,`retired-buzz-room-${a.projectId}.json`),JSON.stringify({version:1,projectId:a.projectId,roomId:a.roomId,...(room.state === 'gone' ? {gone:true} : {archived:true})})+'\n');
       }
       hostChanged = true;
       rmSync(join(dirname(a.bootPacket),`${a.fleetName}.resident.json`),{force:true});
@@ -771,7 +791,7 @@ try {
       if (existsSync(a.clonePath)) {mkdirSync(dirname(archive),{recursive:true,mode:0o700});renameSync(a.clonePath,archive);}
       // #1251 C5-1 — an unbound allocation moves aside only this run's identity; whatever else is at the path stays as it is.
       const identityArchive = unbound && unbound.pk === null ? null : moveIdentityAside();
-      result = {retired:true,buzzRoom:room.state === 'none' ? 'none' : 'archived',...(existsSync(archive) ? {retirementArchivePath:archive} : {}),...(identityArchive ? {identityArchivePath:identityArchive} : {})}; break;
+      result = {retired:true,buzzRoom:['none','gone'].includes(room.state) ? 'none' : 'archived',...(existsSync(archive) ? {retirementArchivePath:archive} : {}),...(identityArchive ? {identityArchivePath:identityArchive} : {})}; break;
     }
     default: throw new Error('unknown operation');
   }
@@ -795,7 +815,7 @@ try {
     // stopped, the provisioner's own reason and the order that lets retirement complete.
     if (operation === 'retire' || operation === 'verify-retire') process.stderr.write(JSON.stringify({retirementOutcome:{
       hostChanged,
-      reason:error instanceof ProvisionerRefusal || error instanceof ProvisionerExecutionFailure ? error.message : 'host step failed',
+      reason:error instanceof ProvisionerRefusal || error instanceof ProvisionerExecutionFailure ? error.message : `host step failed${typeof error?.code === 'string' ? ` (${error.code})` : ''}`,
       requiredOrder:error instanceof RetirementOrderRefusal ? error.requiredOrder : [rerun],
     }})+'\n');
   }
