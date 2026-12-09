@@ -85,10 +85,12 @@ async function retire(cp:ControlPlane,projectId:string,suspended:boolean,reason:
   };
   // What a refusal before the host step leaves: nothing, or a retirement already pending from an earlier attempt.
   const unchanged = ():string => pending() ? 'project remains suspended and its retirement resumes' : 'nothing was changed';
+  // #1593 — every stop names its reason: the host's own refusal, or the error that stopped the step.
+  const reasonOf = (error:unknown):string => error instanceof HostRetirementRefusal ? error.reason : error instanceof Error ? error.message : String(error);
   try {await cp.residentProjects.verifyRetirement(projectId);} catch (error) {
     unmark();
     if (error instanceof HostRetirementRefusal) return deny(ReasonCode.CONFLICT,`host retirement refused: ${error.reason}; ${unchanged()}`,{projectId,refusal:error.reason,requiredOrder:[...error.requiredOrder]});
-    return deny(ReasonCode.CONFLICT,`host retirement could not be verified; ${unchanged()}`,{projectId,requiredOrder:[rerun]});
+    return deny(ReasonCode.CONFLICT,`host retirement could not be verified: ${reasonOf(error)}; ${unchanged()}`,{projectId,refusal:reasonOf(error),requiredOrder:[rerun]});
   }
   const work = cp.db.all<{run_id:string;state:string}>(`SELECT run_id,state FROM runs WHERE (project_id = ? OR run_id IN (SELECT run_id FROM bootstrap_applications WHERE project_id = ?)) AND state NOT IN ('COMPLETED','CANCELLED','FAILED') ORDER BY created_at,run_id`,[projectId,projectId]);
   // Confirmed/merged effects must settle through their own finalizer; cancellation never erases them.
@@ -144,8 +146,8 @@ async function retire(cp:ControlPlane,projectId:string,suspended:boolean,reason:
       return deny(ReasonCode.CONFLICT,`host retirement refused: ${error.reason}; the host and the project's retirement state are as they were`,{projectId,refusal:error.reason,requiredOrder:[...error.requiredOrder],cancelledRuns});
     }
     commitPending();
-    return deny(ReasonCode.CONFLICT,`host retirement stopped after changing the host${error instanceof HostRetirementRefusal ? `: ${error.reason}` : ''}; project remains suspended and its retirement resumes`,
-      {projectId,...(error instanceof HostRetirementRefusal ? {refusal:error.reason,requiredOrder:[...error.requiredOrder]} : {})});
+    return deny(ReasonCode.CONFLICT,`host retirement stopped after changing the host: ${reasonOf(error)}; project remains suspended and its retirement resumes`,
+      {projectId,refusal:reasonOf(error),requiredOrder:error instanceof HostRetirementRefusal ? [...error.requiredOrder] : [rerun]});
   }
   commitPending();
   return cp.db.txDecision(() => {

@@ -196,6 +196,12 @@ export class ResidentProjectProvisioning {
     if (!this.host) throw new Error('retirement host unavailable');
     if (!(await this.host.invoke('verify-retire',allocation)).retirementVerified) throw new Error('retirement not verifiable');
   }
+  /** #1593 — the subscriber lets go of a retired identity; a failure is named as that step's, after the host retired. */
+  private async dropSubscription(allocation:ProjectAllocation):Promise<void> {
+    try {await this.#reconcile(allocation,'');} catch (error) {
+      throw new Error(`the host retired ${allocation.projectId}, but the Buzz subscriber could not drop ${allocation.identityName}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
   async retire(projectId:string):Promise<void> {
     const row = this.db.get<ProvisioningRow>(`SELECT * FROM resident_project_provisioning WHERE project_id = ?`,[projectId]);
     if (!row) {
@@ -203,7 +209,7 @@ export class ResidentProjectProvisioning {
       if (!allocation) return;
       if (!this.host) throw new Error('legacy retirement host unavailable');
       if (!(await this.host.invoke('retire',allocation)).retired) throw new Error('legacy retirement incomplete');
-      await this.#reconcile(allocation,'');
+      await this.dropSubscription(allocation);
       return;
     }
     if (row.status === 'RETIRED') return;
@@ -219,7 +225,7 @@ export class ResidentProjectProvisioning {
       }
       if (!observation.retired) throw new Error('retirement not verified');
       this.save(row.run_id,'retire',observation);
-      await this.#reconcile(a,'');
+      await this.dropSubscription(a);
     }
     this.db.run(`UPDATE resident_project_provisioning SET status = 'RETIRED' WHERE run_id = ?`,[row.run_id]);
   }
