@@ -24,6 +24,7 @@ import { isRetiredModel } from "../domain/fixed-role-runtime.ts";
 import { Role, RunState, SessionLifecycle, roleKeyFor } from "../domain/types.ts";
 import type { GitHubKernel } from "../github/github-kernel.ts";
 import { git, isClean, tryRevParse } from "../git/git.ts";
+import { normalizeRemoteIdentity } from "../core/ids.ts";
 import { HOLDER_CLAIMED_KIND_SQL, type Outbox, sourceNeverSpentSql } from "../outbox/outbox.ts";
 import { isAdoptedCanonicalRuntime } from "../registry/canonical-self-claim.ts";
 import { type ProjectCi, projectCi } from "../registry/project-ci.ts";
@@ -2002,33 +2003,48 @@ export class Doctor {
       // `git()` gained a time bound these two calls can *refuse* rather than hang — a slow
       // checkout now throws `GIT_TIMEOUT` — and without this the throw leaves `doctor.run()`
       // carrying every unrelated finding already collected with it (#859).
+      // #1593 (CEO ruling) — a work checkout whose HEAD or branch moved, or that carries uncommitted work, is not drift.
+      // Drift is what would send execution elsewhere: an origin naming another repository than the registered one, the
+      // registered branch missing from the checkout, or that branch no longer containing the approved base. The approved
+      // base (`lastObservedHead`) is never moved here to silence it.
       let head: string | null;
       let clean: boolean;
       let branch: string | null;
+      let originIdentity: string | null = null;
+      const causes: Array<"REPOSITORY_MISMATCH" | "REGISTERED_BRANCH_MISSING" | "BASE_DIVERGED"> = [];
       const defaultBranch = repository.projectId
         ? this.projects.activeManifest(repository.projectId)?.manifest.branchProfile.defaultBranch
         : undefined;
+      // Each probe gets what is left of the deadline, re-read from the clock: the probes before it spent part of it.
+      const left = (): number => Math.max(1, deadlineMs - this.clock.now().getTime());
+      const checkout = repository.checkoutPath;
       try {
-        head = await tryRevParse(repository.checkoutPath, "HEAD", { timeoutMs: remainingMs });
-        // Re-read the clock rather than reusing `remainingMs`: the first probe has already spent
-        // part of it, and handing the same number twice is how a two-probe repository costs twice
-        // the share the deadline allotted it.
-        clean = head
-          ? await isClean(repository.checkoutPath, {
-              timeoutMs: Math.max(1, deadlineMs - this.clock.now().getTime()),
-            })
-          : false;
-        const branchProbe = await git(repository.checkoutPath, ["symbolic-ref", "--quiet", "--short", "HEAD"], {
-          allowFailure: true, timeoutMs: Math.max(1, deadlineMs - this.clock.now().getTime()),
+        head = await tryRevParse(checkout, "HEAD", { timeoutMs: remainingMs });
+        // Uncommitted work is not drift, but a checkout whose status git cannot read is a failed probe (#1032).
+        clean = head ? await isClean(checkout, { timeoutMs: left() }) : false;
+        const branchProbe = await git(checkout, ["symbolic-ref", "--quiet", "--short", "HEAD"], {
+          allowFailure: true, timeoutMs: left(),
         });
         branch = branchProbe.exitCode === 0 ? branchProbe.stdout.trim() : null;
+        if (head !== null) {
+          // A checkout with no origin may carry its registered identity; one with an origin may never contradict it.
+          const origin = await git(checkout, ["remote", "get-url", "origin"], { allowFailure: true, timeoutMs: left() });
+          originIdentity = origin.exitCode === 0 ? normalizeRemoteIdentity(origin.stdout.trim()) : null;
+          if (originIdentity !== null && originIdentity !== repository.identity) causes.push("REPOSITORY_MISMATCH");
+          const target = defaultBranch ? await tryRevParse(checkout, `refs/heads/${defaultBranch}`, { timeoutMs: left() }) : head;
+          if (target === null) causes.push("REGISTERED_BRANCH_MISSING");
+          else if (repository.lastObservedHead !== null) {
+            const contains = await git(checkout, ["merge-base", "--is-ancestor", repository.lastObservedHead, target], {
+              allowFailure: true, timeoutMs: left(),
+            });
+            if (contains.exitCode !== 0) causes.push("BASE_DIVERGED");
+          }
+        }
       } catch (err) {
         findings.push(repositoryProbeFailedFinding(repository, safeErrorMessage(err), this.repositoryProjectSuspended(repository.projectId)));
         continue;
       }
-      const driftState =
-        head === null ? "UNKNOWN" : head === repository.lastObservedHead && clean &&
-          (!defaultBranch || branch === defaultBranch) ? "IN_SYNC" : "DRIFTED";
+      const driftState = head === null ? "UNKNOWN" : causes.length === 0 ? "IN_SYNC" : "DRIFTED";
 
       if (driftState === "DRIFTED") {
         findings.push({
@@ -2038,6 +2054,8 @@ export class Doctor {
           blocking: false,
           confidence: "MEDIUM",
           observedEvidence: {
+            causes,
+            originIdentity,
             branch,
             defaultBranch,
             acknowledgedHead: repository.lastObservedHead,
@@ -2045,7 +2063,7 @@ export class Doctor {
             clean,
             checkoutPath: repository.checkoutPath,
           },
-          recommendedAction: "reconcile the checkout, or treat pending candidates as stale",
+          recommendedAction: "point the checkout back at its registered repository and branch, or treat pending candidates as stale",
         });
       }
       if (driftState === "UNKNOWN") {
