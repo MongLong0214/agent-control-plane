@@ -70,6 +70,26 @@ const fail = (why) => {
   process.exit(1);
 };
 
+// 0. Only this repository's own CTO merges here (#1592 M4: on 2026-10-29 another project's CTO session merged nine
+//    ACP pull requests). A caller is a project CTO when its nearest claude ancestor was launched with the
+//    acp-buzz-channel, whose argv names `--project-id`; that project must be ACP's own or the repo-factory CTO's,
+//    which runs ACP work. A caller with no CTO ancestor (the owner's shell, launchd, CI) is not limited here.
+const MERGING_PROJECTS = new Set(["prj_18bf4645eedd45f6a1e2b429", "prj_ce75bb8671a64a348507d85a"]);
+const callerProject = (() => {
+  let pid = process.ppid;
+  for (let depth = 0; depth < 12 && pid > 1; depth += 1) {
+    let args = "";
+    try { args = execFileSync("ps", ["-ww", "-o", "args=", "-p", String(pid)], { encoding: "utf8" }).trim(); } catch { return null; }
+    const named = args.match(/"--project-id","([^"]+)"/u);
+    if (named && args.includes("acp-buzz-channel")) return named[1];
+    try { pid = Number(execFileSync("ps", ["-o", "ppid=", "-p", String(pid)], { encoding: "utf8" }).trim()); } catch { return null; }
+  }
+  return null;
+})();
+if (callerProject !== null && !MERGING_PROJECTS.has(callerProject)) {
+  fail(`the calling session is the CTO of ${callerProject}, not of this repository; another project's CTO does not merge here.`);
+}
+
 // 1. The head this merge would take and the base it would land on. Both are read back after the
 //    merge as its two parents, so each must be one full sha.
 let pr;
