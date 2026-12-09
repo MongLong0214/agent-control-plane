@@ -205,10 +205,17 @@ export class CanonicalSessionRegistry {
     if (!holder || holder.sessionUuid !== row.fromSessionUuid) {
       return deny(ReasonCode.CONFLICT, "the transfer's predecessor no longer holds the project", { transferId, projectId: row.projectId });
     }
-    // The CEO authorized the move from the role at exactly `expectedBindingGeneration`; a claim at any generation
-    // but the next one means the role moved since (the old conversation recovered into a later one), and the
-    // transfer is stale: the CEO cancels it and issues it again.
-    if (bindingGeneration !== row.expectedBindingGeneration + 1) {
+    // The CEO authorized the move from the role at exactly `expectedBindingGeneration`. #1596 — a generation the
+    // transfer's own predecessor conversation took since (it restarted, or the liveness sweep released its binding
+    // and it claimed again) leaves that authorization standing: the role is still that conversation's to hand over.
+    // A generation any other conversation held means the role moved, and the transfer is stale: the CEO cancels it
+    // and issues it again.
+    const movedAway = bindingGeneration <= row.expectedBindingGeneration || this.db.get(
+      `SELECT 1 FROM assignments a WHERE a.role_key = ? AND a.binding_generation > ? AND a.binding_generation < ?
+          AND NOT EXISTS (SELECT 1 FROM actor_target_bindings t
+                           WHERE t.target_actor_id = a.actor_id AND t.executor_kind = 'claude-cli' AND t.target_locator = ?)`,
+      [`PRIMARY_CTO:${row.projectId}`, row.expectedBindingGeneration, bindingGeneration, row.fromSessionUuid]) !== undefined;
+    if (movedAway) {
       return deny(ReasonCode.BINDING_GENERATION_STALE, 'the entitlement transfer is stale: the role moved since it was authorized', {
         refusal: 'TRANSFER_GENERATION_STALE', transferId, expectedBindingGeneration: row.expectedBindingGeneration, claimedGeneration: bindingGeneration,
       });

@@ -5,6 +5,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import type { Decision } from "../core/errors.ts";
+import { type LockInfo, SingleInstanceLock } from "../db/single-instance.ts";
 import { readProcessStartToken } from "../core/process-argv.ts";
 import {
   CTO_PROCESS_TABLE_UNREADABLE, assertNoOtherCtoProcess, ctoProcessesFor, ctoRoleScope, snapshotCtoProcesses, systemCtoProcessReader,
@@ -67,7 +68,8 @@ export const CTO_USAGE = `agentctl cto — a project CTO's lifecycle on this hos
       (canonicalCto.transfer), point a resident's request and fleet entry at it, stop the old claude and
       start the new one with the channel (same folder, model, effort, name, remote-control name); its
       own claim takes the role and the live runs. --apply runs in the background (the CTO that asks for
-      its own replacement is stopped by it) and writes its lines to <state>/cto-fresh-<project>.log
+      its own replacement is stopped by it) and writes its lines to <state>/cto-fresh-<project>.log. One
+      runs per project at a time: another --apply while one runs changes nothing and names its pid and log
   agentctl cto retire <project> --reason <text> [--delete-repo --yes-delete-repo <owner/name>] [--apply]
       wait for an idle CTO, then agentctl project retire (stops the session, releases the binding,
       archives its room, retires its roster route, takes it off the fleet), confirm the session,
@@ -1307,14 +1309,32 @@ export const runCtoCommand = async (args: readonly string[], ports: CtoPorts): P
     if (record.kind === "none") return refuse(ports, `project ${projectId} has no CTO allocation or entitlement to relaunch`);
     if (!flags.has("--fresh")) return executeCtoPlan(ports, { command: "relaunch", project: projectId, kind: record.kind }, relaunchPlan(ports, record), apply, rerun);
     if (!record.conversation || !UUID.test(record.conversation)) return refuse(ports, `project ${projectId}'s CTO has no conversation to replace`);
-    // The CTO that asks for its own replacement is the process the plan stops, and its shell's children go with it, so an
-    // applied run goes on in its own session; the command it was asked from returns at once.
-    if (apply && ports.detach && !ports.env["ACP_CTO_FRESH_DETACHED"]) {
-      const log = join(ports.stateDir, `cto-fresh-${projectId}.log`);
-      ports.write({ command: "relaunch", project: projectId, fresh: true, detached: ports.detach(log), log });
+    const header = { command: "relaunch", project: projectId, kind: record.kind, fresh: true };
+    if (!apply) return executeCtoPlan(ports, header, freshPlan(ports, record), apply, rerun);
+    // #1596 — one applied run per project at a time: two at once each stopped the old claude and each started the new
+    // conversation. The lock is the daemon's own kind (an open exclusive SQLite transaction), which the kernel ends with
+    // its holder however it exits, so a crashed run leaves nothing to clear. A run that cannot take it changes nothing.
+    const log = join(ports.stateDir, `cto-fresh-${projectId}.log`);
+    const lock = new SingleInstanceLock(join(ports.stateDir, `cto-fresh-${projectId}.lock`));
+    const taken = lock.acquire(new Date(ports.now()).toISOString());
+    if (!taken.allowed) {
+      const holder = (taken.evidence["holder"] ?? null) as LockInfo | null;
+      if (holder === null) return refuse(ports, `the relaunch --fresh lock of ${projectId} could not be taken (${taken.reasonCode}); see ${log}`);
+      ports.write({ command: "relaunch", project: projectId, fresh: true, alreadyRunning: { pid: holder.pid, since: holder.startedAt }, log, nothingChanged: true });
       return 0;
     }
-    return executeCtoPlan(ports, { command: "relaunch", project: projectId, kind: record.kind, fresh: true }, freshPlan(ports, record), apply, rerun);
+    try {
+      // The CTO that asks for its own replacement is the process the plan stops, and its shell's children go with it, so an
+      // applied run goes on in its own session, which takes the lock again; the command it was asked from returns at once.
+      if (ports.detach && !ports.env["ACP_CTO_FRESH_DETACHED"]) {
+        lock.release();
+        ports.write({ command: "relaunch", project: projectId, fresh: true, detached: ports.detach(log), log });
+        return 0;
+      }
+      return await executeCtoPlan(ports, header, freshPlan(ports, record), apply, rerun);
+    } finally {
+      lock.release();
+    }
   }
   // retire
   const reason = value("--reason");
