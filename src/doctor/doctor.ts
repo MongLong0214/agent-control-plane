@@ -745,7 +745,7 @@ export class Doctor {
         blocking: false,
         confidence: "HIGH",
         observedEvidence: { conversation, generation: binding.bindingGeneration, bytes: measure.bytes, compactions: measure.compactions, reasons, limits },
-        recommendedAction: "nothing is requested of anyone: the project keeps this one conversation, and Claude Code compacts it as it grows; agentctl cto relaunch <project> --apply resumes this same conversation",
+        recommendedAction: "at its next idle point the CTO writes a handoff (≤2KB) to ~/.claude/watchers/fleet/acp-<project>.handoff.md and runs agentctl cto relaunch <project> --fresh --apply once: a new conversation takes the role on the same channel and the old one is kept (owner directive 2026-11-20); the rotation hook also tells it at turn start",
       });
     }
     return findings;
