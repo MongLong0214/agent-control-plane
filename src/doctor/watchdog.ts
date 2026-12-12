@@ -418,7 +418,9 @@ export class Watchdog {
 
     const reports: DoctorReport[] = [];
     for (const [key, scope] of scopes) {
-      reports.push(await this.doctor.run(scope.scope, scope.target ?? undefined, stallFindings.get(key)));
+      // Capacity has its own refresh tick. Measuring it here ran Claude's /usage twice a minute for as long as any
+      // row stayed overdue (2026-12-12: ~150 spawns an hour, a tenth of them timing out under load).
+      reports.push(await this.doctor.run(scope.scope, scope.target ?? undefined, stallFindings.get(key), { measureCapacity: false }));
     }
 
     if (overdue.length > 0) {
