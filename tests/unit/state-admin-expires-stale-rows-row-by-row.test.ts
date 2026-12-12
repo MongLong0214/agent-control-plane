@@ -123,6 +123,34 @@ describe("agentcpd-state expire-stale", () => {
     expect(byId(rows, late)).toBeUndefined();
   });
 
+  it("expires a CEO notice about a CTO whose project is retired, and keeps an undelivered one about an ended run", () => {
+    const { core, insert } = setup();
+    const { runId: liveRunId, projectId } = core.db.get<{ runId: string; projectId: string }>(
+      `SELECT run_id AS runId, project_id AS projectId FROM runs LIMIT 1`)!;
+    // An ended run, as a copy of the live one: a run only reaches CANCELLED through the daemon's transition authority.
+    const runId = "run_ended000000000000000000";
+    const columns = core.db.all<{ name: string }>(`PRAGMA table_info(runs)`).map((c) => c.name);
+    core.db.run(`INSERT INTO runs (${columns.join(", ")}) SELECT ${columns.map((c) =>
+      c === "run_id" ? "?" : c === "state" ? "'CANCELLED'" : c).join(", ")} FROM runs WHERE run_id = ?`, [runId, liveRunId]);
+    const failure = { notification: "CRITICAL_SYSTEM_FAILURE", failureReasonCode: "MERGE_CLAIM_INVALID" };
+    const forRun = insert({ kind: "CEO_NOTIFICATION", status: "PENDING", createdAt: "2026-11-15T23:31:19.239Z",
+      roleKey: "CEO", runId, payload: { ...failure, runId } });
+    const forLiveRun = insert({ kind: "CEO_NOTIFICATION", status: "PENDING", createdAt: "2026-11-15T23:31:20.000Z",
+      roleKey: "CEO", runId: liveRunId, payload: { ...failure, runId: liveRunId } });
+    const stale = { notification: "CRITICAL_SYSTEM_FAILURE", code: "BUZZ_MENTION_SUBSCRIBER_STALE", roleKey: `PRIMARY_CTO:${projectId}` };
+    const forProject = insert({ kind: "CEO_NOTIFICATION", status: "PENDING", createdAt: "2026-11-14T21:37:46.752Z",
+      roleKey: "CEO", payload: stale });
+    // A live run's notice stays, and so does the project's while it is not retired.
+    let rows = classifyStaleRows(core.db, { events: [], superseded: new Map() });
+    expect(byId(rows, forLiveRun)).toMatchObject({ verdict: "KEEP" });
+    expect(byId(rows, forProject)).toMatchObject({ verdict: "KEEP" });
+    core.db.run(`UPDATE projects SET retired_at = '2026-11-20T00:14:16.703Z' WHERE project_id = ?`, [projectId]);
+    rows = classifyStaleRows(core.db, { events: [], superseded: new Map() });
+    // An undelivered failure notice is kept even after its run ended (CEO 2026-12-12).
+    expect(byId(rows, forRun)).toMatchObject({ verdict: "KEEP", reason: "UNDELIVERED" });
+    expect(byId(rows, forProject)).toMatchObject({ verdict: "EXPIRE", reason: "TARGET_PROJECT_RETIRED" });
+  });
+
   it("moves only EXPIRE rows to EXPIRED, from the status they were read in, with one audit record per batch", () => {
     const { core, insert, ownerMail } = setup();
     const queued = ownerMail("PENDING", "2026-11-30T23:09:03.450Z", event(ceoKey, 1_796_000_000, []));
