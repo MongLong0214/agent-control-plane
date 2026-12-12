@@ -1,4 +1,6 @@
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
+
+import { dispatch } from "../../src/cli/agentctl.ts";
 
 import { ReasonCode } from "../../src/core/reason-codes.ts";
 import { CEO_NOTIFICATION_WITHDRAWN } from "../../src/ceo/ceo-incident-notices.ts";
@@ -16,6 +18,9 @@ afterAll(cleanupTempDirs);
  */
 
 const OP = "withdraw_backlog_ceo_notice";
+const UNDELIVERED =
+  "the row was never delivered: no attempt, no sent_at, no acked_at, and no delivery attempt, failure or unknown outcome recorded for it";
+const BACKLOG = "the row is backlog: withheld CANONICAL_TRANSPORT_NOT_ATTACHED, with no incidentClass, correlation or episode in its payload";
 
 const setup = (runState: "CANCELLED" | "ACTIVE" = "CANCELLED") => {
   const harness = makeHarness();
@@ -119,7 +124,7 @@ describe("withdraw_backlog_ceo_notice", () => {
       },
     });
     for (const messageId of [notWithheld, incident]) {
-      expect(unmet(await withdraw({ messageId }))).toEqual(["the row is backlog (ceoNoticeBacklogSql)"]);
+      expect(unmet(await withdraw({ messageId }))).toEqual([BACKLOG]);
     }
 
     const noRun = notice("backlog:no-run", { runId: null });
@@ -152,7 +157,7 @@ describe("withdraw_backlog_ceo_notice", () => {
     for (const messageId of [attempted, sent]) {
       const refused = await withdraw({ messageId });
       expect(refused.reasonCode).toBe(ReasonCode.REPAIR_PRECONDITION_UNMET);
-      expect(unmet(refused)).toEqual(["the row was never delivered: no attempt, no sent_at, no acked_at"]);
+      expect(unmet(refused)).toEqual([UNDELIVERED]);
       expect(row(messageId)!.status).toBe("PENDING");
     }
     expect(withdrawals()).toEqual([]);
@@ -173,8 +178,76 @@ describe("withdraw_backlog_ceo_notice", () => {
     }) as typeof db.txDecision;
     const refused = await withdraw({ messageId });
     expect(refused.reasonCode).toBe(ReasonCode.REPAIR_PRECONDITION_UNMET);
-    expect((refused.evidence as { unmet: string[] }).unmet).toEqual(["the row was never delivered: no attempt, no sent_at, no acked_at"]);
+    expect((refused.evidence as { unmet: string[] }).unmet).toEqual([UNDELIVERED]);
     expect(row(messageId)!.status).toBe("PENDING");
     expect(withdrawals()).toEqual([]);
+  });
+
+  it("refuses a backlog row with a recorded delivery attempt, failure or unknown outcome", async () => {
+    const { harness, notice, row, withdraw, withdrawals } = setup();
+    for (const kind of ["CEO_NOTIFICATION_CANONICAL_ATTEMPT", "CEO_NOTIFICATION_DELIVERY_FAILED", "CEO_NOTIFICATION_LEGACY_OUTCOME_UNKNOWN"]) {
+      const messageId = notice(`backlog:history:${kind}`);
+      harness.cp.audit.record({ kind, evidence: { messageId } });
+      const refused = await withdraw({ messageId });
+      expect(refused.reasonCode).toBe(ReasonCode.REPAIR_PRECONDITION_UNMET);
+      expect(unmet(refused)).toEqual([UNDELIVERED]);
+      const evidence = (refused.evidence as { preconditions: Array<{ evidence: { deliveryRecords: number } }> }).preconditions[0]!.evidence;
+      expect(evidence.deliveryRecords).toBe(1);
+      expect(row(messageId)!.status).toBe("PENDING");
+    }
+    expect(withdrawals()).toEqual([]);
+  });
+
+  it("refuses a withheld notice carrying any one incident field", async () => {
+    const { notice, row, withdraw, withdrawals } = setup();
+    for (const field of [
+      { incidentClass: "DELIVERY_STALLED" },
+      { correlation: "ceo-incident:DELIVERY_STALLED:PRIMARY_CTO:p" },
+      { episode: "2026-11-13T00:00:00.000Z" },
+      { incidentClass: 7 },
+    ]) {
+      const messageId = notice(`backlog:partial:${Object.keys(field)[0]}:${String(Object.values(field)[0])}`, {
+        payload: { notification: "CRITICAL_SYSTEM_FAILURE", ...field },
+      });
+      const refused = await withdraw({ messageId });
+      expect(unmet(refused)).toEqual([BACKLOG]);
+      const evidence = (refused.evidence as { preconditions: Array<{ evidence: { incidentFields: string | null } }> }).preconditions[0]!.evidence;
+      expect(evidence.incidentFields).toBe(Object.keys(field)[0]);
+      expect(row(messageId)!.status).toBe("PENDING");
+    }
+    expect(withdrawals()).toEqual([]);
+  });
+
+  it("refuses a request naming a run that does not exist, dry run or not, with nothing changed", async () => {
+    const { harness, notice, row, withdrawals } = setup();
+    const messageId = notice("backlog:missing-run");
+    for (const dryRun of [true, false]) {
+      const refused = await harness.cp.repair.execute({
+        operationId: OP, parameters: { messageId }, authorizedBy: "HERMES", dryRun, runId: "run_missing",
+      });
+      expect(refused.reasonCode).toBe(ReasonCode.REPAIR_PRECONDITION_UNMET);
+      expect(refused.evidence).toEqual({ operationId: OP, runId: "run_missing" });
+    }
+    expect(row(messageId)!.status).toBe("PENDING");
+    expect(withdrawals()).toEqual([]);
+    expect(harness.cp.db.all(`SELECT 1 FROM audit_events WHERE kind = 'REPAIR_REFUSED' AND run_id = 'run_missing'`)).toHaveLength(2);
+    expect(harness.cp.db.all(`SELECT 1 FROM audit_events WHERE kind IN ('REPAIR_DRY_RUN', 'REPAIR_EXECUTED')`)).toEqual([]);
+  });
+});
+
+describe("agentctl repair parameters", () => {
+  it("refuses a repeated parameter key before contacting the daemon", async () => {
+    const request = vi.fn();
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    try {
+      for (const sub of ["dry-run", "execute"]) {
+        const code = await dispatch({ request }, "repair", [sub, OP, "messageId=a", "messageId=b"], false);
+        expect(code).toBe(2);
+      }
+      expect(request).not.toHaveBeenCalled();
+      expect(String(stderr.mock.calls[0]?.[0])).toContain("repeated repair parameter: messageId");
+    } finally {
+      stderr.mockRestore();
+    }
   });
 });

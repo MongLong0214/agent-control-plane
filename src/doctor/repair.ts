@@ -12,7 +12,6 @@ import type { Db } from "../db/database.ts";
 import { ArtifactKind, type RunState, TaskState } from "../domain/types.ts";
 import { OUTBOX_LIFECYCLE, TASK_EXECUTION_LIFECYCLE, TASK_LIFECYCLE, transition } from "../domain/lifecycles.ts";
 import { HOLDER_CLAIMED_KINDS, MessageKind } from "../outbox/envelope.ts";
-import { ceoNoticeBacklogSql } from "../outbox/ceo-notification-route.ts";
 import { CEO_NOTIFICATION_WITHDRAWN } from "../ceo/ceo-incident-notices.ts";
 import type { CandidateSnapshot } from "../domain/candidate-snapshot.ts";
 import { isTerminal, TERMINAL_RUN_STATES } from "../domain/run-state.ts";
@@ -174,8 +173,8 @@ export class RepairService {
         "messageId is the only parameter and names an outbox row",
         "the row is a CEO_NOTIFICATION",
         "the row is PENDING",
-        "the row was never delivered: no attempt, no sent_at, no acked_at",
-        "the row is backlog (ceoNoticeBacklogSql)",
+        "the row was never delivered: no attempt, no sent_at, no acked_at, and no delivery attempt, failure or unknown outcome recorded for it",
+        "the row is backlog: withheld CANONICAL_TRANSPORT_NOT_ATTACHED, with no incidentClass, correlation or episode in its payload",
         "the row names a run in a terminal state",
       ],
     },
@@ -295,6 +294,15 @@ export class RepairService {
       const admitted = this.ports.ownerAuthority.assertApproval(request.ownerApproval);
       if (!admitted.allowed) return admitted as Decision<RepairReceipt>;
       ownerReceipt = request.ownerApproval;
+    }
+
+    // A named run must exist: a receipt for a run that does not is refused by its foreign key after the repair has acted.
+    if (request.runId != null && this.db.get(`SELECT 1 FROM runs WHERE run_id = ?`, [request.runId]) === undefined) {
+      this.audit.record({ kind: "REPAIR_REFUSED", reasonCode: ReasonCode.REPAIR_PRECONDITION_UNMET,
+        runId: request.runId, actor: request.authorizedBy, evidence: { operationId: operation.id, runFound: false } });
+      return deny(ReasonCode.REPAIR_PRECONDITION_UNMET, "the repair names a run that does not exist; nothing changed", {
+        operationId: operation.id, runId: request.runId,
+      });
     }
 
     if (operation.id === "restore_refused_cancel_bootstrap_task") {
@@ -944,14 +952,28 @@ export class RepairService {
 
   private readBacklogCeoNotice(operation: RepairOperation, parameters: Record<string, string>) {
     const messageId = parameters["messageId"] ?? "";
-    // The backlog rule is NULL, not 1, for a withheld notice with no incident field (SQL's three-valued NOT); `IS NOT 0`
-    // reads it as the delivery path does, which excludes exactly these rows with `NOT ceoNoticeBacklogSql`.
+    // Backlog here is narrower than `ceoNoticeBacklogSql`, which is NULL (SQL's three-valued NOT) for a withheld notice with
+    // no incident field: withheld CANONICAL_TRANSPORT_NOT_ATTACHED and no incident field at all, so a notice with partial
+    // incident metadata is refused. The delivery records are the ones `ceoBuzzRouteSql` (outbox.ts) holds a row back for.
     const row = this.db.get<{
       message_id: string; kind: string; status: string; attempts: number; sent_at: string | null; acked_at: string | null;
-      run_id: string | null; role_key: string; target_session_id: string; backlog: number; run_state: RunState | null;
+      run_id: string | null; role_key: string; target_session_id: string; run_state: RunState | null;
+      withheld: number; incident_fields: string | null; delivery_records: number;
     }>(
       `SELECT o.message_id, o.kind, o.status, o.attempts, o.sent_at, o.acked_at, o.run_id, o.role_key, o.target_session_id,
-              (${ceoNoticeBacklogSql("o")}) IS NOT 0 AS backlog, r.state AS run_state
+              r.state AS run_state,
+              EXISTS (SELECT 1 FROM audit_events w WHERE w.kind = 'CEO_NOTIFICATION_ROUTE_UNAVAILABLE'
+                        AND json_extract(w.evidence_json, '$.messageId') = o.message_id
+                        AND json_extract(w.evidence_json, '$.reason') = 'CANONICAL_TRANSPORT_NOT_ATTACHED') AS withheld,
+              CASE WHEN json_valid(o.payload_json) THEN
+                (SELECT group_concat(f.name) FROM (SELECT 'incidentClass' AS name, '$.incidentClass' AS path
+                   UNION ALL SELECT 'correlation', '$.correlation' UNION ALL SELECT 'episode', '$.episode') f
+                  WHERE json_type(o.payload_json, f.path) IS NOT NULL)
+              ELSE 'payload not JSON' END AS incident_fields,
+              (SELECT COUNT(*) FROM audit_events h
+                WHERE h.kind IN ('CEO_NOTIFICATION_CANONICAL_ATTEMPT', 'CEO_NOTIFICATION_DELIVERY_FAILED',
+                                 'CEO_NOTIFICATION_LEGACY_OUTCOME_UNKNOWN')
+                  AND json_extract(h.evidence_json, '$.messageId') = o.message_id) AS delivery_records
          FROM outbox o LEFT JOIN runs r ON r.run_id = o.run_id
         WHERE o.message_id = ?`,
       [messageId],
@@ -965,7 +987,9 @@ export class RepairService {
       attempts: row?.attempts ?? null,
       sentAt: row?.sent_at ?? null,
       ackedAt: row?.acked_at ?? null,
-      backlog: row?.backlog === 1,
+      deliveryRecords: row?.delivery_records ?? null,
+      withheld: row?.withheld === 1,
+      incidentFields: row?.incident_fields ?? null,
       runId: row?.run_id ?? null,
       runState: row?.run_state ?? null,
       role: row?.role_key ?? null,
@@ -976,8 +1000,9 @@ export class RepairService {
       checked(named!, Object.keys(parameters).join(",") === "messageId" && row !== undefined, evidence),
       checked(kind!, row?.kind === MessageKind.CEO_NOTIFICATION, evidence),
       checked(pending!, row?.status === "PENDING", evidence),
-      checked(undelivered!, row !== undefined && row.attempts === 0 && row.sent_at === null && row.acked_at === null, evidence),
-      checked(backlog!, row?.backlog === 1, evidence),
+      checked(undelivered!, row !== undefined && row.attempts === 0 && row.sent_at === null && row.acked_at === null &&
+        row.delivery_records === 0, evidence),
+      checked(backlog!, row?.withheld === 1 && row.incident_fields === null, evidence),
       checked(ended!, row?.run_state != null && isTerminal(row.run_state), evidence),
     ];
     return { row, evidence, checks };

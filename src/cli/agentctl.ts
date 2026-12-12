@@ -439,6 +439,8 @@ export const dispatch = async (
     const parameters: Record<string, string> = {};
     for (const param of params) {
       const [key, ...value] = param.split("=");
+      // A repeated key would silently keep only its last value, so the operator would act on a parameter they did not see.
+      if (key && Object.hasOwn(parameters, key)) return fail(`repeated repair parameter: ${key}`);
       if (key) parameters[key] = value.join("=");
     }
     return call(`repair.${sub}`, {
