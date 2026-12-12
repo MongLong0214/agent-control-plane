@@ -19,7 +19,7 @@ afterAll(cleanupTempDirs);
 
 const OP = "withdraw_backlog_ceo_notice";
 const UNDELIVERED =
-  "the row was never delivered: no attempt, no sent_at, no acked_at, and no delivery attempt, failure or unknown outcome recorded for it";
+  "the row was never delivered: no attempt, no sent_at, no acked_at, no relay destination, and no delivery attempt, failure or unknown outcome recorded for it";
 const BACKLOG = "the row is backlog: withheld CANONICAL_TRANSPORT_NOT_ATTACHED, with no incidentClass, correlation or episode in its payload";
 
 const setup = (runState: "CANCELLED" | "ACTIVE" = "CANCELLED") => {
@@ -195,6 +195,50 @@ describe("withdraw_backlog_ceo_notice", () => {
       expect(evidence.deliveryRecords).toBe(1);
       expect(row(messageId)!.status).toBe("PENDING");
     }
+    expect(withdrawals()).toEqual([]);
+  });
+
+  it("refuses a backlog row the relay recorded a destination for, whatever its outcome", async () => {
+    const { harness, notice, row, withdraw, withdrawals } = setup();
+    for (const outcome of ["PENDING_SEND", "ACCEPTED", "UNKNOWN"]) {
+      const messageId = notice(`backlog:destination:${outcome}`);
+      harness.cp.db.run(
+        `INSERT INTO outbox_sent_destinations (message_id, room, recipient, outcome, sent_at) VALUES (?, 'ceo-room', 'actor:ceo', ?, ?)`,
+        [messageId, outcome, harness.clock.nowIso()],
+      );
+      const refused = await withdraw({ messageId });
+      expect(refused.reasonCode).toBe(ReasonCode.REPAIR_PRECONDITION_UNMET);
+      expect(unmet(refused)).toEqual([UNDELIVERED]);
+      const evidence = (refused.evidence as { preconditions: Array<{ evidence: { sentDestinations: number } }> }).preconditions[0]!.evidence;
+      expect(evidence.sentDestinations).toBe(1);
+      expect(row(messageId)!.status).toBe("PENDING");
+    }
+    expect(withdrawals()).toEqual([]);
+  });
+
+  it("refuses a same-session CEO rebind landing between the plan and the write", async () => {
+    const { harness, notice, row, withdraw, withdrawals } = setup();
+    const messageId = notice("backlog:rebound");
+    const before = harness.cp.db.get<{ binding_generation: number; target_session_id: string }>(
+      `SELECT binding_generation, target_session_id FROM outbox WHERE message_id = ?`, [messageId],
+    )!;
+    const db = harness.cp.db;
+    const txDecision = db.txDecision.bind(db);
+    db.txDecision = ((fn) => {
+      db.run(`UPDATE outbox SET binding_generation = binding_generation + 1 WHERE message_id = ?`, [messageId]);
+      return txDecision(fn);
+    }) as typeof db.txDecision;
+    const refused = await withdraw({ messageId });
+    expect(refused.reasonCode).toBe(ReasonCode.REPAIR_PRECONDITION_UNMET);
+    const { planned, observed, unmet: failed } = refused.evidence as {
+      planned: { bindingGeneration: number; targetSessionId: string };
+      observed: { bindingGeneration: number; targetSessionId: string };
+      unmet: string[];
+    };
+    expect(failed).toEqual([]);
+    expect(planned).toMatchObject({ bindingGeneration: before.binding_generation, targetSessionId: before.target_session_id });
+    expect(observed).toMatchObject({ bindingGeneration: before.binding_generation + 1, targetSessionId: before.target_session_id });
+    expect(row(messageId)!.status).toBe("PENDING");
     expect(withdrawals()).toEqual([]);
   });
 

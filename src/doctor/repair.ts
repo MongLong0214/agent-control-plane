@@ -173,7 +173,7 @@ export class RepairService {
         "messageId is the only parameter and names an outbox row",
         "the row is a CEO_NOTIFICATION",
         "the row is PENDING",
-        "the row was never delivered: no attempt, no sent_at, no acked_at, and no delivery attempt, failure or unknown outcome recorded for it",
+        "the row was never delivered: no attempt, no sent_at, no acked_at, no relay destination, and no delivery attempt, failure or unknown outcome recorded for it",
         "the row is backlog: withheld CANONICAL_TRANSPORT_NOT_ATTACHED, with no incidentClass, correlation or episode in its payload",
         "the row names a run in a terminal state",
       ],
@@ -954,14 +954,15 @@ export class RepairService {
     const messageId = parameters["messageId"] ?? "";
     // Backlog here is narrower than `ceoNoticeBacklogSql`, which is NULL (SQL's three-valued NOT) for a withheld notice with
     // no incident field: withheld CANONICAL_TRANSPORT_NOT_ATTACHED and no incident field at all, so a notice with partial
-    // incident metadata is refused. The delivery records are the ones `ceoBuzzRouteSql` (outbox.ts) holds a row back for.
+    // incident metadata is refused. The delivery records are the ones `ceoBuzzRouteSql` (outbox.ts) holds a row back for; a
+    // relay destination is written (outbox_sent_destinations) before the outbox row is updated, so it counts as delivery too.
     const row = this.db.get<{
       message_id: string; kind: string; status: string; attempts: number; sent_at: string | null; acked_at: string | null;
-      run_id: string | null; role_key: string; target_session_id: string; run_state: RunState | null;
-      withheld: number; incident_fields: string | null; delivery_records: number;
+      run_id: string | null; role_key: string; target_session_id: string; binding_generation: number; run_state: RunState | null;
+      withheld: number; incident_fields: string | null; delivery_records: number; sent_destinations: number;
     }>(
       `SELECT o.message_id, o.kind, o.status, o.attempts, o.sent_at, o.acked_at, o.run_id, o.role_key, o.target_session_id,
-              r.state AS run_state,
+              o.binding_generation, r.state AS run_state,
               EXISTS (SELECT 1 FROM audit_events w WHERE w.kind = 'CEO_NOTIFICATION_ROUTE_UNAVAILABLE'
                         AND json_extract(w.evidence_json, '$.messageId') = o.message_id
                         AND json_extract(w.evidence_json, '$.reason') = 'CANONICAL_TRANSPORT_NOT_ATTACHED') AS withheld,
@@ -973,7 +974,8 @@ export class RepairService {
               (SELECT COUNT(*) FROM audit_events h
                 WHERE h.kind IN ('CEO_NOTIFICATION_CANONICAL_ATTEMPT', 'CEO_NOTIFICATION_DELIVERY_FAILED',
                                  'CEO_NOTIFICATION_LEGACY_OUTCOME_UNKNOWN')
-                  AND json_extract(h.evidence_json, '$.messageId') = o.message_id) AS delivery_records
+                  AND json_extract(h.evidence_json, '$.messageId') = o.message_id) AS delivery_records,
+              (SELECT COUNT(*) FROM outbox_sent_destinations d WHERE d.message_id = o.message_id) AS sent_destinations
          FROM outbox o LEFT JOIN runs r ON r.run_id = o.run_id
         WHERE o.message_id = ?`,
       [messageId],
@@ -988,12 +990,15 @@ export class RepairService {
       sentAt: row?.sent_at ?? null,
       ackedAt: row?.acked_at ?? null,
       deliveryRecords: row?.delivery_records ?? null,
+      sentDestinations: row?.sent_destinations ?? null,
       withheld: row?.withheld === 1,
       incidentFields: row?.incident_fields ?? null,
       runId: row?.run_id ?? null,
       runState: row?.run_state ?? null,
       role: row?.role_key ?? null,
       targetSessionId: row?.target_session_id ?? null,
+      // Compared by the transaction's recheck with the rest, so a same-session CEO rebind after the plan is refused.
+      bindingGeneration: row?.binding_generation ?? null,
     };
     const [named, kind, pending, undelivered, backlog, ended] = operation.preconditions;
     const checks = [
@@ -1001,7 +1006,7 @@ export class RepairService {
       checked(kind!, row?.kind === MessageKind.CEO_NOTIFICATION, evidence),
       checked(pending!, row?.status === "PENDING", evidence),
       checked(undelivered!, row !== undefined && row.attempts === 0 && row.sent_at === null && row.acked_at === null &&
-        row.delivery_records === 0, evidence),
+        row.delivery_records === 0 && row.sent_destinations === 0, evidence),
       checked(backlog!, row?.withheld === 1 && row.incident_fields === null, evidence),
       checked(ended!, row?.run_state != null && isTerminal(row.run_state), evidence),
     ];
