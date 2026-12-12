@@ -2839,6 +2839,15 @@ export type CodexPacketReviewerScope = PacketReviewerScope & {
  * Codex CLI adapter. Preferred runtime for the blind reviewer (GPT-6.2 Sol at xhigh
  * effort, §18.1) and for mechanical worker tasks.
  */
+/**
+ * The one model a Codex session or turn may run (owner, 2026-12-12). Any other, named by a caller, a binding or an
+ * old receipt, is refused at both entry points below, so no older model is reached through a path that bypasses
+ * `isRetiredModel`. The Claude adapter is unaffected.
+ */
+export const CODEX_MODEL = "gpt-6.3-astra";
+const codexModelRefusal = (model: string): string =>
+  `codex model ${model} is not allowed; ACP runs Codex only on ${CODEX_MODEL}`;
+
 export class CodexCliAdapter implements ProviderAdapter {
   readonly provider = "gpt";
   readonly isProduction = true;
@@ -2846,10 +2855,10 @@ export class CodexCliAdapter implements ProviderAdapter {
   readonly requiresReviewerProviderSessionProof = true;
   readonly supportsReviewerEffortAttestation = true;
   readonly defaultModels = {
-    reviewer: "gpt-6.3-astra",
-    ceo: "gpt-6.3-astra",
-    worker: "gpt-6.3-astra",
-    cto: "gpt-6.3-astra",
+    reviewer: CODEX_MODEL,
+    ceo: CODEX_MODEL,
+    worker: CODEX_MODEL,
+    cto: CODEX_MODEL,
   } as const;
 
   readonly #binary: string;
@@ -2983,6 +2992,7 @@ export class CodexCliAdapter implements ProviderAdapter {
   }
 
   async startSession(spec: SessionSpec): Promise<SessionHandle> {
+    if (spec.model !== CODEX_MODEL) throw new Error(codexModelRefusal(spec.model));
     if (spec.isolation) return this.startPacketReviewerSession(spec);
     const handle: SessionHandle = {
       externalSessionId: randomUUID(),
@@ -3009,7 +3019,7 @@ export class CodexCliAdapter implements ProviderAdapter {
 
   /** `CODEX_REVIEWER_INPUT_MAX_BYTES` for the model it is derived for; no bound for any other. */
   reviewerInputMaxBytes(model: string): number | undefined {
-    return model === "gpt-6.3-astra" ? CODEX_REVIEWER_INPUT_MAX_BYTES : undefined;
+    return model === CODEX_MODEL ? CODEX_REVIEWER_INPUT_MAX_BYTES : undefined;
   }
 
   /** A packet reviewer's request reaches `codex exec resume` as one string on stdin (`invokePacketReviewer`). */
@@ -3034,6 +3044,8 @@ export class CodexCliAdapter implements ProviderAdapter {
 
   async invoke(request: InvocationRequest): Promise<InvocationResult> {
     const started = Date.now();
+    const model = request.model ?? this.defaultModels.reviewer;
+    if (model !== CODEX_MODEL) return refusedInvocation(request, this.provider, model, started, codexModelRefusal(model));
     if (request.isolation) {
       return this.invokePacketReviewer(request, started);
     }

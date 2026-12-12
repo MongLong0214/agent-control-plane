@@ -28,11 +28,11 @@ export const FIXED_ROLE_RUNTIME: Readonly<Partial<Record<Role, readonly FixedRol
 });
 
 /**
- * A model the owner retired: every `gpt-6.1-*` (2026-11-21) and `gpt-6.2-sol` (2026-12-12, "codex 모델은 6.3 astra
- * xhigh"). Nothing is staffed, reviewed or launched on one; what still names one is refused or released, and the
- * replacement is `gpt-6.3-astra`.
+ * A model the owner retired: since 2026-12-12 every GPT model but `gpt-6.3-astra` (earlier: `gpt-6.1-*`, 2026-11-21).
+ * Nothing is staffed, reviewed or launched on one; what still names one is refused or released, and the replacement is
+ * `gpt-6.3-astra`. Claude models are not GPT models and are never retired here.
  */
-export const isRetiredModel = (model: string): boolean => /^gpt-6\.1-/.test(model) || model === "gpt-6.2-sol";
+export const isRetiredModel = (model: string): boolean => model.startsWith("gpt-") && model !== "gpt-6.3-astra";
 
 /**
  * The retired session a binding runs on, or null: not retired, or no such session. A binding runs on its
