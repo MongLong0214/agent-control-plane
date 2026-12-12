@@ -679,7 +679,7 @@ export class TaskGraph {
     if (retired !== undefined) {
       return deny(
         ReasonCode.INVALID_ARGUMENT,
-        `the execution's model ${retired} is retired; provision a gpt-6.2-sol worker for this task`,
+        `the execution's model ${retired} is retired; provision a gpt-6.3-astra worker for this task`,
         {
           runId: input.runId,
           taskId: input.taskId,

@@ -191,9 +191,9 @@ export interface ControlPlaneConfig {
   commitlore?: CommitLorePort;
 }
 
-/** The blind reviewer a deployment gets without naming one: gpt-6.2-sol at xhigh, with Claude Opus behind it (§18.1). */
+/** The blind reviewer a deployment gets without naming one: gpt-6.3-astra at xhigh, with Claude Opus behind it (§18.1). */
 const DEFAULT_REVIEWER: { preferred: ReviewerPreference; fallbacks: ReviewerPreference[] } = {
-  preferred: { provider: "gpt", model: "gpt-6.2-sol", effort: "xhigh" },
+  preferred: { provider: "gpt", model: "gpt-6.3-astra", effort: "xhigh" },
   fallbacks: [{ provider: "claude", model: "opus", effort: null }],
 };
 
@@ -660,7 +660,7 @@ export class ControlPlane {
           evidence,
         });
       }
-      // An entry naming a reviewer other than gpt-6.2-sol is ignored, not refused: its project reviews on
+      // An entry naming a reviewer other than gpt-6.3-astra is ignored, not refused: its project reviews on
       // the global preferred reviewer. Recorded, so the file that still names it can be fixed.
       const globalReviewer = (config.reviewer ?? DEFAULT_REVIEWER).preferred;
       for (const [projectId, ignored] of projectReviewers.ignored ?? []) {
