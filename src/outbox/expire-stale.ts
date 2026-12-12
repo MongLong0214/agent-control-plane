@@ -193,6 +193,15 @@ const ceoNoticeRows = (db: Reads): StaleRow[] => {
     const same = key === null ? undefined
       : delivered.find((notice) => notice.created_at > read.created_at && contentKey(notice.payload_json, notice.run_id) === key);
     if (same) return row(read, "CEO_NOTICE", "EXPIRE", "SAME_CONTENT_DELIVERED", { deliveredAs: same.message_id });
+    // A notice about a CTO whose project is retired reports a delivery path that no longer exists: the CTO it was
+    // about is gone. Kept, such notices stayed overdue for weeks (2026-12-12: 7 from 2026-11-14..15). A notice about a
+    // run is kept even when the run has ended (CEO 2026-12-12): an undelivered final result or failure is not lost.
+    const roleKey = parse(read.payload_json)?.roleKey;
+    const projectId = typeof roleKey === "string" && roleKey.startsWith("PRIMARY_CTO:") ? roleKey.slice("PRIMARY_CTO:".length) : null;
+    if (projectId !== null) {
+      const project = db.get<{ retired_at: string | null }>(`SELECT retired_at FROM projects WHERE project_id = ?`, [projectId]);
+      if (project?.retired_at) return row(read, "CEO_NOTICE", "EXPIRE", "TARGET_PROJECT_RETIRED", { retiredAt: project.retired_at });
+    }
     return row(read, "CEO_NOTICE", "KEEP", incident === null ? "UNDELIVERED" : "UNDELIVERED_OPEN_INCIDENT");
   });
 };
