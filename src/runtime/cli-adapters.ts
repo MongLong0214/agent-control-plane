@@ -2601,32 +2601,34 @@ const removeTurnScratch = (root: string): TurnScratchListing["cleanup"] => {
 };
 
 /**
- * Grounded: Codex CLI 0.169.0's model catalogue gives gpt-6.2-sol `context_window` 500,000 tokens and
- * `effective_context_window_percent` 95, so 475,000 usable tokens.
+ * Grounded: Codex CLI 0.177.3's model catalogue gives gpt-6.3-astra `context_window` 272,000 tokens and
+ * `effective_context_window_percent` 95, so 258,400 usable tokens.
  */
-const CODEX_GPT_6_2_SOL_USABLE_TOKENS = (500_000 * 95) / 100;
+const CODEX_GPT_6_3_ASTRA_USABLE_TOKENS = (272_000 * 95) / 100;
 /**
- * Grounded: the same catalogue's instructions for gpt-6.2-sol (`model_messages`) measure 63,250 bytes
+ * Grounded: the same catalogue's instructions for gpt-6.3-astra (`model_messages`) measure 66,040 bytes
  * serialized, and a byte-level tokenizer's token covers at least one byte, so they take at most that
  * many tokens.
  */
-const CODEX_GPT_6_2_SOL_INSTRUCTION_BYTES = 63_250;
-/** Estimated, not measured: the model's reasoning and answer at xhigh effort. */
-const CODEX_REVIEWER_OUTPUT_RESERVE_TOKENS = 128_000;
+const CODEX_GPT_6_3_ASTRA_INSTRUCTION_BYTES = 66_040;
+/**
+ * Estimated, not measured: the model's reasoning and answer at xhigh effort. Was 128,000 against GPT-6.2 Sol's
+ * 500,000-token window; at that size the 272,000-token window left a 27 KB input, which refused most reviews
+ * (owner 2026-12-12: gpt-6.3-astra xhigh, reserves shrunk).
+ */
+const CODEX_REVIEWER_OUTPUT_RESERVE_TOKENS = 48_000;
 /** Estimated, not measured: the tool definitions and response schema the CLI adds beside its instructions. */
-const CODEX_REVIEWER_TOOL_SCHEMA_RESERVE_TOKENS = 34_000;
+const CODEX_REVIEWER_TOOL_SCHEMA_RESERVE_TOKENS = 20_000;
 
 /**
- * The reviewer input bound for GPT-6.2 Sol through `codex exec`, whose packet reviewer input goes on
+ * The reviewer input bound for GPT-6.3 Astra through `codex exec`, whose packet reviewer input goes on
  * stdin, so no argv limit applies: the usable window less the CLI's instructions and the two
- * estimated reserves, rounded down to a thousand. Every input token covers at least one byte, so an
+ * estimated reserves, rounded down to a thousand (124,000). Every input token covers at least one byte, so an
  * input of at most this many UTF-8 bytes is at most this many tokens. Measured once, for one size on
- * this path only, with the retired GPT-6.1 Sol model: a 180,587-byte reviewer input holding a
- * synthetic 154,859-byte lockfile, sent through codex-cli 0.164.0 at xhigh, was answered from its
- * middle and its end (the CLI reported 118,941 input tokens). Not re-measured on GPT-6.2 Sol. Nothing
- * here detects a provider that silently truncates an input.
+ * this path only, with the retired GPT-6.1 Sol model: a 180,587-byte reviewer input was answered from its middle
+ * and its end. Not re-measured on GPT-6.3 Astra. Nothing here detects a provider that silently truncates an input.
  */
-export const CODEX_REVIEWER_INPUT_MAX_BYTES = Math.floor((CODEX_GPT_6_2_SOL_USABLE_TOKENS - CODEX_GPT_6_2_SOL_INSTRUCTION_BYTES -
+export const CODEX_REVIEWER_INPUT_MAX_BYTES = Math.floor((CODEX_GPT_6_3_ASTRA_USABLE_TOKENS - CODEX_GPT_6_3_ASTRA_INSTRUCTION_BYTES -
   CODEX_REVIEWER_OUTPUT_RESERVE_TOKENS - CODEX_REVIEWER_TOOL_SCHEMA_RESERVE_TOKENS) / 1_000) * 1_000;
 
 /**
@@ -2837,6 +2839,15 @@ export type CodexPacketReviewerScope = PacketReviewerScope & {
  * Codex CLI adapter. Preferred runtime for the blind reviewer (GPT-6.2 Sol at xhigh
  * effort, §18.1) and for mechanical worker tasks.
  */
+/**
+ * The one model a Codex session or turn may run (owner, 2026-12-12). Any other, named by a caller, a binding or an
+ * old receipt, is refused at both entry points below, so no older model is reached through a path that bypasses
+ * `isRetiredModel`. The Claude adapter is unaffected.
+ */
+export const CODEX_MODEL = "gpt-6.3-astra";
+const codexModelRefusal = (model: string): string =>
+  `codex model ${model} is not allowed; ACP runs Codex only on ${CODEX_MODEL}`;
+
 export class CodexCliAdapter implements ProviderAdapter {
   readonly provider = "gpt";
   readonly isProduction = true;
@@ -2844,10 +2855,10 @@ export class CodexCliAdapter implements ProviderAdapter {
   readonly requiresReviewerProviderSessionProof = true;
   readonly supportsReviewerEffortAttestation = true;
   readonly defaultModels = {
-    reviewer: "gpt-6.2-sol",
-    ceo: "gpt-6.2-sol",
-    worker: "gpt-5.6-luna-max",
-    cto: "gpt-6.2-sol",
+    reviewer: CODEX_MODEL,
+    ceo: CODEX_MODEL,
+    worker: CODEX_MODEL,
+    cto: CODEX_MODEL,
   } as const;
 
   readonly #binary: string;
@@ -2981,6 +2992,7 @@ export class CodexCliAdapter implements ProviderAdapter {
   }
 
   async startSession(spec: SessionSpec): Promise<SessionHandle> {
+    if (spec.model !== CODEX_MODEL) throw new Error(codexModelRefusal(spec.model));
     if (spec.isolation) return this.startPacketReviewerSession(spec);
     const handle: SessionHandle = {
       externalSessionId: randomUUID(),
@@ -3007,7 +3019,7 @@ export class CodexCliAdapter implements ProviderAdapter {
 
   /** `CODEX_REVIEWER_INPUT_MAX_BYTES` for the model it is derived for; no bound for any other. */
   reviewerInputMaxBytes(model: string): number | undefined {
-    return model === "gpt-6.2-sol" ? CODEX_REVIEWER_INPUT_MAX_BYTES : undefined;
+    return model === CODEX_MODEL ? CODEX_REVIEWER_INPUT_MAX_BYTES : undefined;
   }
 
   /** A packet reviewer's request reaches `codex exec resume` as one string on stdin (`invokePacketReviewer`). */
@@ -3032,6 +3044,8 @@ export class CodexCliAdapter implements ProviderAdapter {
 
   async invoke(request: InvocationRequest): Promise<InvocationResult> {
     const started = Date.now();
+    const model = request.model ?? this.defaultModels.reviewer;
+    if (model !== CODEX_MODEL) return refusedInvocation(request, this.provider, model, started, codexModelRefusal(model));
     if (request.isolation) {
       return this.invokePacketReviewer(request, started);
     }

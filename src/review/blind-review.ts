@@ -335,11 +335,11 @@ export interface ReviewerPreference {
 export const PROJECT_REVIEWER_FILE = "reviewer-preferences.json";
 
 /**
- * The one reviewer a project may name (owner rule of 2026-11-21): the GPT reviewer is always gpt-6.2-sol, and
+ * The one reviewer a project may name (owner rule of 2026-11-21, model of 2026-12-12): the GPT reviewer is always gpt-6.3-astra, and
  * Claude Opus is the global fallback when it is unavailable, never a project's choice.
  */
 const PROJECT_REVIEWER_PROVIDER = "gpt";
-const PROJECT_REVIEWER_MODEL = "gpt-6.2-sol";
+const PROJECT_REVIEWER_MODEL = "gpt-6.3-astra";
 
 /** That file's bytes: `text` null when it does not exist, `unreadable` when it exists and could not be read. */
 export interface ProjectReviewerFile {
@@ -362,7 +362,7 @@ export interface ProjectReviewerPreferences {
   refused: { path: string; reason: string } | null;
   refusedProjects: ReadonlyMap<string, RefusedProjectReviewer>;
   /**
-   * Entries that named any reviewer but gpt-6.2-sol, ignored: the project reviews on the global
+   * Entries that named any reviewer but gpt-6.3-astra, ignored: the project reviews on the global
    * preferred reviewer instead, and the caller records that it did. Absent when none did.
    */
   ignored?: ReadonlyMap<string, RefusedProjectReviewer & { model: string }>;
@@ -388,7 +388,7 @@ const projectReviewerEntries = z.record(
  * file: refusing the file let that project's reviews run on the global reviewer — a provider the entry
  * did not name.
  *
- * Every other entry that does not name gpt-6.2-sol (Claude Opus, a retired gpt-6.1-*, any other model) is
+ * Every other entry that does not name gpt-6.3-astra (Claude Opus, a retired gpt-6.1-*, any other model) is
  * ignored and reported in `ignored`: that project takes the global preferred reviewer and its normal
  * fallback, so a project preference can never select Opus while GPT is available, and no `-m gpt-6.1-*`
  * can reach a reviewer through this file.

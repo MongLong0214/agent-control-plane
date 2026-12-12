@@ -69,7 +69,7 @@ export interface WorkerStaffingPorts {
  * `BINDING_REVOKED`, because replacing a worker belongs to continuity or a claim, not to a second
  * provisioning. The one exception is a worker session on a retired model (`isRetiredModel`, owner
  * directive of 2026-11-21, #1477): execution start already refuses it and says to provision a
- * gpt-6.2-sol worker, so such a binding, active or already revoked, does not hold the role. Its
+ * gpt-6.3-astra worker, so such a binding, active or already revoked, does not hold the role. Its
  * replacement is generation N + 1, and an active one is revoked in the same transaction that binds it.
  *
  * The worker is its own session, never the CTO's: `BindingRegistry.bind` refuses a WORKER on a
