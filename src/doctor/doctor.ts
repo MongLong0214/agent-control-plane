@@ -2270,6 +2270,19 @@ const cpuCountSafe = async (): Promise<number> => {
 };
 
 const memoryPressurePercent = async (): Promise<number | null> => {
+  // On macOS os.freemem() is only the free page list: inactive and purgeable pages the kernel
+  // reclaims on demand count as used, so the figure sat at 85-98% on a host with half its memory
+  // available and the doctor read DEGRADED all the time. memory_pressure reports the kernel's own
+  // available percentage.
+  if (process.platform === "darwin") {
+    try {
+      const { stdout } = await exec("memory_pressure", [], { encoding: "utf8", timeout: 5_000 });
+      const free = /System-wide memory free percentage:\s*(\d+)%/.exec(stdout)?.[1];
+      if (free !== undefined) return 100 - Number.parseInt(free, 10);
+    } catch {
+      // fall through to the os figure
+    }
+  }
   const { freemem, totalmem: total } = await import("node:os");
   const totalBytes = total();
   if (totalBytes === 0) return null;
