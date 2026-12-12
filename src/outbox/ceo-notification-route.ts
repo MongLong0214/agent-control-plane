@@ -2,8 +2,9 @@
  * Backlog: a CEO notification recorded withheld with reason CANONICAL_TRANSPORT_NOT_ATTACHED (CEO_NOTIFICATION_ROUTE_UNAVAILABLE,
  * any target). The removed canonical notice route wrote that reason for a Hermes CEO with no Buzz route; nothing writes it
  * now. Nothing automatic touches such a row again: not the Buzz sweep, not a withdrawal or a settlement. It stays PENDING
- * with its body and history for the CEO's triage. A notice withheld as NO_BUZZ_ROUTE still resumes when its route returns
- * (ACP-R1-03, ACP-R2-01).
+ * with its body and history until the operator's repair `withdraw_backlog_ceo_notice` settles it, one message at a time
+ * and only once its run has ended; that is the only thing that settles the backlog. A notice withheld as NO_BUZZ_ROUTE
+ * still resumes when its route returns (ACP-R1-03, ACP-R2-01).
  *
  * A backlog notice that names an incident (class, `ceo-incident:` correlation and episode) is not backlog (CEO ruling,
  * #1442): its incident decides it, as for any other notice. It is withdrawn if the incident was resolved, and delivered

@@ -10,8 +10,9 @@ import { type AuditLog, type AuditRow, RECORDED_REFUSAL_KINDS, redact } from "..
 import type { ArtifactStore } from "../db/artifacts.ts";
 import type { Db } from "../db/database.ts";
 import { ArtifactKind, type RunState, TaskState } from "../domain/types.ts";
-import { TASK_EXECUTION_LIFECYCLE, TASK_LIFECYCLE, transition } from "../domain/lifecycles.ts";
-import { HOLDER_CLAIMED_KINDS } from "../outbox/envelope.ts";
+import { OUTBOX_LIFECYCLE, TASK_EXECUTION_LIFECYCLE, TASK_LIFECYCLE, transition } from "../domain/lifecycles.ts";
+import { HOLDER_CLAIMED_KINDS, MessageKind } from "../outbox/envelope.ts";
+import { CEO_NOTIFICATION_WITHDRAWN } from "../ceo/ceo-incident-notices.ts";
 import type { CandidateSnapshot } from "../domain/candidate-snapshot.ts";
 import { isTerminal, TERMINAL_RUN_STATES } from "../domain/run-state.ts";
 import { isClean, tryRevParse } from "../git/git.ts";
@@ -157,6 +158,26 @@ export class RepairService {
       undo: "none; delivery remains idempotent",
       preconditions: ["messages are PENDING and unexpired"],
     },
+    // A backlog CEO notice (`ceoNoticeBacklogSql`) is touched by nothing automatic, so the watchdog reports it as a
+    // stall for good. This withdraws the one `messageId` names, once its run has ended and nothing of it was delivered.
+    withdraw_backlog_ceo_notice: {
+      id: "withdraw_backlog_ceo_notice",
+      risk: "LOW",
+      authorization: "HERMES",
+      description:
+        "Withdraw one backlog CEO notice (withheld CANONICAL_TRANSPORT_NOT_ATTACHED, naming no incident) of an ended run: parameter messageId",
+      expectedEffect:
+        "exactly that notice becomes REJECTED with its body kept, a CEO_NOTIFICATION_WITHDRAWN record is written, and the watchdog stops reporting it",
+      undo: "none; the notice was never delivered, and its body and history stay in the outbox",
+      preconditions: [
+        "messageId is the only parameter and names an outbox row",
+        "the row is a CEO_NOTIFICATION",
+        "the row is PENDING",
+        "the row was never delivered: no attempt, no sent_at, no acked_at, no relay destination, and no delivery attempt, failure or unknown outcome recorded for it",
+        "the row is backlog: withheld CANONICAL_TRANSPORT_NOT_ATTACHED, with no incidentClass, correlation or episode in its payload",
+        "the row names a run in a terminal state",
+      ],
+    },
     prune_orphan_worktrees: {
       id: "prune_orphan_worktrees",
       risk: "HIGH",
@@ -273,6 +294,15 @@ export class RepairService {
       const admitted = this.ports.ownerAuthority.assertApproval(request.ownerApproval);
       if (!admitted.allowed) return admitted as Decision<RepairReceipt>;
       ownerReceipt = request.ownerApproval;
+    }
+
+    // A named run must exist: a receipt for a run that does not is refused by its foreign key after the repair has acted.
+    if (request.runId != null && this.db.get(`SELECT 1 FROM runs WHERE run_id = ?`, [request.runId]) === undefined) {
+      this.audit.record({ kind: "REPAIR_REFUSED", reasonCode: ReasonCode.REPAIR_PRECONDITION_UNMET,
+        runId: request.runId, actor: request.authorizedBy, evidence: { operationId: operation.id, runFound: false } });
+      return deny(ReasonCode.REPAIR_PRECONDITION_UNMET, "the repair names a run that does not exist; nothing changed", {
+        operationId: operation.id, runId: request.runId,
+      });
     }
 
     if (operation.id === "restore_refused_cancel_bootstrap_task") {
@@ -581,6 +611,8 @@ export class RepairService {
           },
         };
       }
+      case "withdraw_backlog_ceo_notice":
+        return this.withdrawBacklogCeoNotice(operation, request);
       case "prune_orphan_worktrees": {
         const taskLive = new Set(
           this.db
@@ -863,6 +895,122 @@ export class RepairService {
         return { changes, evidence };
       },
     };
+  }
+
+  /**
+   * withdraw_backlog_ceo_notice: every precondition is read again in the transaction that writes, and a row that no
+   * longer reads exactly as the plan saw it is refused with nothing changed. The body stays in the row.
+   */
+  private withdrawBacklogCeoNotice(operation: RepairOperation, request: RepairRequest): RepairPlan {
+    const planned = this.readBacklogCeoNotice(operation, request.parameters);
+    return {
+      preconditions: planned.checks,
+      perform: async (dryRun) => {
+        if (dryRun) return { changes: 1, evidence: planned.evidence };
+        const withdrawn = this.db.txDecision((): Decision<void> => {
+          const current = this.readBacklogCeoNotice(operation, request.parameters);
+          const unmet = current.checks.filter((check) => !check.satisfied).map((check) => check.precondition);
+          if (current.row === undefined || unmet.length > 0 || digestOf(current.evidence) !== digestOf(planned.evidence)) {
+            return deny(ReasonCode.REPAIR_PRECONDITION_UNMET, "the backlog notice changed before it was withdrawn; nothing changed", {
+              planned: planned.evidence, observed: current.evidence, unmet,
+            });
+          }
+          const row = current.row;
+          const changed = transition(this.db, OUTBOX_LIFECYCLE, {
+            from: ["PENDING"], to: "REJECTED",
+            set: "reason_code = ?, claim_token = NULL, claimed_at = NULL, retry_eligible = 0, next_attempt_at = NULL",
+            setParams: [ReasonCode.CEO_NOTICE_BACKLOG_WITHDRAWN],
+            where: "message_id = ? AND kind = 'CEO_NOTIFICATION'", params: [row.message_id],
+          });
+          if (changed !== 1) {
+            return deny(ReasonCode.REPAIR_PRECONDITION_UNMET, "the backlog notice was not withdrawn; nothing changed", {
+              messageId: row.message_id, changed,
+            });
+          }
+          const recorded = this.audit.record({
+            kind: CEO_NOTIFICATION_WITHDRAWN,
+            reasonCode: ReasonCode.CEO_NOTICE_BACKLOG_WITHDRAWN,
+            runId: row.run_id,
+            roleKey: row.role_key,
+            sessionId: row.target_session_id,
+            evidence: {
+              messageId: row.message_id,
+              status: row.status,
+              runState: row.run_state,
+              attempts: row.attempts,
+              sentAt: row.sent_at,
+              backlogReason: "CANONICAL_TRANSPORT_NOT_ATTACHED",
+            },
+          });
+          return recorded.allowed ? allow(ReasonCode.CEO_NOTICE_BACKLOG_WITHDRAWN, undefined) : (recorded as unknown as Decision<void>);
+        });
+        if (!withdrawn.allowed) return { changes: 0, evidence: planned.evidence, refusal: withdrawn as Decision<never> };
+        return { changes: 1, evidence: planned.evidence };
+      },
+    };
+  }
+
+  private readBacklogCeoNotice(operation: RepairOperation, parameters: Record<string, string>) {
+    const messageId = parameters["messageId"] ?? "";
+    // Backlog here is narrower than `ceoNoticeBacklogSql`, which is NULL (SQL's three-valued NOT) for a withheld notice with
+    // no incident field: withheld CANONICAL_TRANSPORT_NOT_ATTACHED and no incident field at all, so a notice with partial
+    // incident metadata is refused. The delivery records are the ones `ceoBuzzRouteSql` (outbox.ts) holds a row back for; a
+    // relay destination is written (outbox_sent_destinations) before the outbox row is updated, so it counts as delivery too.
+    const row = this.db.get<{
+      message_id: string; kind: string; status: string; attempts: number; sent_at: string | null; acked_at: string | null;
+      run_id: string | null; role_key: string; target_session_id: string; binding_generation: number; run_state: RunState | null;
+      withheld: number; incident_fields: string | null; delivery_records: number; sent_destinations: number;
+    }>(
+      `SELECT o.message_id, o.kind, o.status, o.attempts, o.sent_at, o.acked_at, o.run_id, o.role_key, o.target_session_id,
+              o.binding_generation, r.state AS run_state,
+              EXISTS (SELECT 1 FROM audit_events w WHERE w.kind = 'CEO_NOTIFICATION_ROUTE_UNAVAILABLE'
+                        AND json_extract(w.evidence_json, '$.messageId') = o.message_id
+                        AND json_extract(w.evidence_json, '$.reason') = 'CANONICAL_TRANSPORT_NOT_ATTACHED') AS withheld,
+              CASE WHEN json_valid(o.payload_json) THEN
+                (SELECT group_concat(f.name) FROM (SELECT 'incidentClass' AS name, '$.incidentClass' AS path
+                   UNION ALL SELECT 'correlation', '$.correlation' UNION ALL SELECT 'episode', '$.episode') f
+                  WHERE json_type(o.payload_json, f.path) IS NOT NULL)
+              ELSE 'payload not JSON' END AS incident_fields,
+              (SELECT COUNT(*) FROM audit_events h
+                WHERE h.kind IN ('CEO_NOTIFICATION_CANONICAL_ATTEMPT', 'CEO_NOTIFICATION_DELIVERY_FAILED',
+                                 'CEO_NOTIFICATION_LEGACY_OUTCOME_UNKNOWN')
+                  AND json_extract(h.evidence_json, '$.messageId') = o.message_id) AS delivery_records,
+              (SELECT COUNT(*) FROM outbox_sent_destinations d WHERE d.message_id = o.message_id) AS sent_destinations
+         FROM outbox o LEFT JOIN runs r ON r.run_id = o.run_id
+        WHERE o.message_id = ?`,
+      [messageId],
+    );
+    // Keys the audit record keeps: none ends in `key`, which it redacts.
+    const evidence = {
+      messageId,
+      found: row !== undefined,
+      kind: row?.kind ?? null,
+      status: row?.status ?? null,
+      attempts: row?.attempts ?? null,
+      sentAt: row?.sent_at ?? null,
+      ackedAt: row?.acked_at ?? null,
+      deliveryRecords: row?.delivery_records ?? null,
+      sentDestinations: row?.sent_destinations ?? null,
+      withheld: row?.withheld === 1,
+      incidentFields: row?.incident_fields ?? null,
+      runId: row?.run_id ?? null,
+      runState: row?.run_state ?? null,
+      role: row?.role_key ?? null,
+      targetSessionId: row?.target_session_id ?? null,
+      // Compared by the transaction's recheck with the rest, so a same-session CEO rebind after the plan is refused.
+      bindingGeneration: row?.binding_generation ?? null,
+    };
+    const [named, kind, pending, undelivered, backlog, ended] = operation.preconditions;
+    const checks = [
+      checked(named!, Object.keys(parameters).join(",") === "messageId" && row !== undefined, evidence),
+      checked(kind!, row?.kind === MessageKind.CEO_NOTIFICATION, evidence),
+      checked(pending!, row?.status === "PENDING", evidence),
+      checked(undelivered!, row !== undefined && row.attempts === 0 && row.sent_at === null && row.acked_at === null &&
+        row.delivery_records === 0 && row.sent_destinations === 0, evidence),
+      checked(backlog!, row?.withheld === 1 && row.incident_fields === null, evidence),
+      checked(ended!, row?.run_state != null && isTerminal(row.run_state), evidence),
+    ];
+    return { row, evidence, checks };
   }
 
   private repairWorktreeAuthorization(
