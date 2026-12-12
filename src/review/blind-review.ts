@@ -863,6 +863,16 @@ export type PacketReviewerScopePort = (provider: string) => (PacketReviewerScope
   readonly verifyReviewerEgress?: () => Promise<void>;
 }) | null;
 
+/**
+ * The reviewers a selection may try, in order. CEO 2026-12-12: a Codex reviewer is never followed by another model,
+ * whatever fallbacks a configuration names; when it cannot run, the selection ends with no reviewer and the review
+ * stays blocked. Any other preferred reviewer keeps its configured fallbacks.
+ */
+export const reviewerSelectionOrder = (
+  preferred: ReviewerPreference,
+  fallbacks: readonly ReviewerPreference[],
+): ReviewerPreference[] => (preferred.provider === "gpt" ? [preferred] : [preferred, ...fallbacks]);
+
 export class BlindReviewGate {
   readonly #pipelineCapability = Symbol("blind-review-control-plane");
   #servingRuntimeEventId: number | null = null;
@@ -1560,7 +1570,7 @@ export class BlindReviewGate {
     const preferred = projectPreferred ?? this.preferences.preferred;
     const source = projectPreferred === undefined ? {} : { reviewerSource: "PROJECT_PREFERENCE", projectId };
 
-    for (const preference of [preferred, ...this.preferences.fallbacks]) {
+    for (const preference of reviewerSelectionOrder(preferred, this.preferences.fallbacks)) {
       const isPreferred = preference === preferred;
       // Unknown registry scope is not an availability proof authorizing fallback.
       const scope = this.reviewerScope(preference.provider);

@@ -191,10 +191,13 @@ export interface ControlPlaneConfig {
   commitlore?: CommitLorePort;
 }
 
-/** The blind reviewer a deployment gets without naming one: gpt-6.3-astra at xhigh, with Claude Opus behind it (§18.1). */
-const DEFAULT_REVIEWER: { preferred: ReviewerPreference; fallbacks: ReviewerPreference[] } = {
+/**
+ * The blind reviewer a deployment gets without naming one: the Codex model at xhigh, with nothing behind it. CEO
+ * 2026-12-12: Codex work never falls back to another model; when the Codex reviewer cannot run, the review is blocked.
+ */
+export const DEFAULT_REVIEWER: { preferred: ReviewerPreference; fallbacks: ReviewerPreference[] } = {
   preferred: { provider: "gpt", model: "gpt-6.3-astra", effort: "xhigh" },
-  fallbacks: [{ provider: "claude", model: "opus", effort: null }],
+  fallbacks: [],
 };
 
 export const defaultConfig = (root = join(homedir(), ".agent-control-plane")): ControlPlaneConfig => ({
