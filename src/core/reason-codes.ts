@@ -809,6 +809,8 @@ export const ReasonCode = {
   CEO_INCIDENT_RESOLVED: "CEO_INCIDENT_RESOLVED",
   /** A CEO notice whose exact request an official record concluded: settled, which is not receipt, ACK or delivery. */
   CEO_NOTIFICATION_COVERED: "CEO_NOTIFICATION_COVERED",
+  /** A backlog CEO notice (`ceoNoticeBacklogSql`) of a terminal run, withdrawn by the operator's repair, one at a time. */
+  CEO_NOTICE_BACKLOG_WITHDRAWN: "CEO_NOTICE_BACKLOG_WITHDRAWN",
 
   // --- claim admission -----------------------------------------------------
   CLAIM_OWNER_NOT_RUN_OWNER: "CLAIM_OWNER_NOT_RUN_OWNER",
