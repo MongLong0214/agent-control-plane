@@ -4,7 +4,6 @@ import { ReasonCode } from "../core/reason-codes.ts";
 import { answeredEventOf } from "../buzz/buzz-channel.ts";
 import { incidentOfNotice, resolutionOf } from "../ceo/ceo-incident-notices.ts";
 import { OUTBOX_LIFECYCLE, transition } from "../domain/lifecycles.ts";
-import { TERMINAL_RUN_STATES } from "../domain/run-state.ts";
 import type { AuditLog } from "../db/audit.ts";
 import type { Db } from "../db/database.ts";
 
@@ -194,15 +193,9 @@ const ceoNoticeRows = (db: Reads): StaleRow[] => {
     const same = key === null ? undefined
       : delivered.find((notice) => notice.created_at > read.created_at && contentKey(notice.payload_json, notice.run_id) === key);
     if (same) return row(read, "CEO_NOTICE", "EXPIRE", "SAME_CONTENT_DELIVERED", { deliveredAs: same.message_id });
-    // A notice about a run that has ended, or about a CTO whose project is retired, asks the CEO to act on something
-    // that can no longer be acted on. Kept, it stayed overdue for weeks and every watchdog tick ran a full doctor
-    // pass for it (2026-12-12: 9 such notices from 2026-11-14..16).
-    if (read.run_id !== null) {
-      const run = db.get<{ state: string }>(`SELECT state FROM runs WHERE run_id = ?`, [read.run_id]);
-      if (run && (TERMINAL_RUN_STATES as readonly string[]).includes(run.state)) {
-        return row(read, "CEO_NOTICE", "EXPIRE", "RUN_ENDED", { runState: run.state });
-      }
-    }
+    // A notice about a CTO whose project is retired reports a delivery path that no longer exists: the CTO it was
+    // about is gone. Kept, such notices stayed overdue for weeks (2026-12-12: 7 from 2026-11-14..15). A notice about a
+    // run is kept even when the run has ended (CEO 2026-12-12): an undelivered final result or failure is not lost.
     const roleKey = parse(read.payload_json)?.roleKey;
     const projectId = typeof roleKey === "string" && roleKey.startsWith("PRIMARY_CTO:") ? roleKey.slice("PRIMARY_CTO:".length) : null;
     if (projectId !== null) {

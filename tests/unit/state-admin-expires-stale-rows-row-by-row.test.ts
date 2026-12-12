@@ -123,7 +123,7 @@ describe("agentcpd-state expire-stale", () => {
     expect(byId(rows, late)).toBeUndefined();
   });
 
-  it("expires a CEO notice about a run that has ended or a CTO whose project is retired", () => {
+  it("expires a CEO notice about a CTO whose project is retired, and keeps an undelivered one about an ended run", () => {
     const { core, insert } = setup();
     const { runId: liveRunId, projectId } = core.db.get<{ runId: string; projectId: string }>(
       `SELECT run_id AS runId, project_id AS projectId FROM runs LIMIT 1`)!;
@@ -146,7 +146,8 @@ describe("agentcpd-state expire-stale", () => {
     expect(byId(rows, forProject)).toMatchObject({ verdict: "KEEP" });
     core.db.run(`UPDATE projects SET retired_at = '2026-11-20T00:14:16.703Z' WHERE project_id = ?`, [projectId]);
     rows = classifyStaleRows(core.db, { events: [], superseded: new Map() });
-    expect(byId(rows, forRun)).toMatchObject({ verdict: "EXPIRE", reason: "RUN_ENDED", proof: { runState: "CANCELLED" } });
+    // An undelivered failure notice is kept even after its run ended (CEO 2026-12-12).
+    expect(byId(rows, forRun)).toMatchObject({ verdict: "KEEP", reason: "UNDELIVERED" });
     expect(byId(rows, forProject)).toMatchObject({ verdict: "EXPIRE", reason: "TARGET_PROJECT_RETIRED" });
   });
 
