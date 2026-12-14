@@ -135,6 +135,7 @@ export const runBuzzChannel = async (argv: readonly string[]): Promise<number> =
       initialized = true;
       begin();
     },
+    (input) => relay?.acknowledge(input) ?? { ok: false, reason: "the channel is changing over to a new version; acknowledge it again" },
   );
 
   /** Rings this worker's relay while it serves the session; stopped when it hands the session on. */

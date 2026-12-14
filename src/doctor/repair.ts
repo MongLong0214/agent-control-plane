@@ -13,6 +13,7 @@ import { ArtifactKind, type RunState, TaskState } from "../domain/types.ts";
 import { OUTBOX_LIFECYCLE, TASK_EXECUTION_LIFECYCLE, TASK_LIFECYCLE, transition } from "../domain/lifecycles.ts";
 import { HOLDER_CLAIMED_KINDS, MessageKind } from "../outbox/envelope.ts";
 import { CEO_NOTIFICATION_WITHDRAWN } from "../ceo/ceo-incident-notices.ts";
+import { IngressGuard } from "../ingress/ingress-guard.ts";
 import type { CandidateSnapshot } from "../domain/candidate-snapshot.ts";
 import { isTerminal, TERMINAL_RUN_STATES } from "../domain/run-state.ts";
 import { isClean, tryRevParse } from "../git/git.ts";
@@ -47,6 +48,11 @@ import {
 } from "../bootstrap/repo-factory-bootstrap-run.ts";
 
 export type RepairAuthorization = "HERMES" | "OWNER";
+
+/** settle_unknown_turn: a turn claimed this recently may still be answered, so it is not the operator's to settle yet. */
+const UNKNOWN_TURN_MIN_AGE_MS = 24 * 60 * 60 * 1000;
+/** settle_unknown_turn: the evidence note is short, identifying text, not a transcript. */
+const UNKNOWN_TURN_NOTE_MAX = 200;
 
 // Orphan pruning is destructive, so an unfamiliar future run state is retained by
 // default. The run-state machine is the single authority for deciding which states
@@ -176,6 +182,25 @@ export class RepairService {
         "the row was never delivered: no attempt, no sent_at, no acked_at, no relay destination, and no delivery attempt, failure or unknown outcome recorded for it",
         "the row is backlog: withheld CANONICAL_TRANSPORT_NOT_ATTACHED, with no incidentClass, correlation or episode in its payload",
         "the row names a run in a terminal state",
+      ],
+    },
+    // A Buzz turn its CTO never answered nor acknowledged stays TURN_OUTCOME_UNKNOWN for good (#1605). This settles the one
+    // `nonce` names, with the operator's classification of it and the evidence for that: never on age alone, never in bulk.
+    settle_unknown_turn: {
+      id: "settle_unknown_turn",
+      risk: "LOW",
+      authorization: "HERMES",
+      description:
+        "Settle one Buzz turn whose outcome was never recorded: parameters nonce, classification (INFORMATIONAL or SUPERSEDED) and note (the evidence, e.g. the later event that covered it)",
+      expectedEffect:
+        "exactly that turn's claim gets settledAt and an OPERATOR_SETTLED_UNKNOWN_TURN settlement with the classification and note, an INGRESS_TURN_SETTLED record is written, and the doctor stops counting it; its owner or peer message, when still SENT, becomes ACKED with it (one EXPIRED or otherwise terminal is left as it is)",
+      undo: "none; the claim, its identity, the admitted payload and the message body stay in their rows",
+      preconditions: [
+        "nonce, classification and note are the only parameters, and nonce names a claimed Buzz turn",
+        `classification is INFORMATIONAL or SUPERSEDED, and note is not blank and at most ${UNKNOWN_TURN_NOTE_MAX} characters`,
+        "the turn has no repliedAt, noReplyAt or settledAt",
+        "the turn was claimed more than 24 hours ago",
+        "the turn's message (outbox message_id = its turnRequestId), when there is one, was delivered or is terminal: SENT, ACKED, EXPIRED or REJECTED, never PENDING or IN_FLIGHT; a turn with no such row (a direct-to-CEO request) has nothing left to deliver",
       ],
     },
     prune_orphan_worktrees: {
@@ -613,6 +638,8 @@ export class RepairService {
       }
       case "withdraw_backlog_ceo_notice":
         return this.withdrawBacklogCeoNotice(operation, request);
+      case "settle_unknown_turn":
+        return this.settleUnknownTurn(operation, request);
       case "prune_orphan_worktrees": {
         const taskLive = new Set(
           this.db
@@ -948,6 +975,103 @@ export class RepairService {
         return { changes: 1, evidence: planned.evidence };
       },
     };
+  }
+
+  /**
+   * settle_unknown_turn: as `withdrawBacklogCeoNotice`, every precondition is read again in the transaction that writes, and
+   * a turn that no longer reads exactly as the plan saw it is refused with nothing changed. The settlement and its record
+   * are `IngressGuard.settleTurn`'s, the one writer of a named settlement; the admitted payload stays in the row.
+   */
+  private settleUnknownTurn(operation: RepairOperation, request: RepairRequest): RepairPlan {
+    const planned = this.readUnknownTurn(operation, request.parameters);
+    return {
+      preconditions: planned.checks,
+      perform: async (dryRun) => {
+        if (dryRun) return { changes: planned.acksMessage ? 2 : 1, evidence: planned.evidence };
+        const settled = this.db.txDecision((): Decision<void> => {
+          const current = this.readUnknownTurn(operation, request.parameters);
+          const unmet = current.checks.filter((check) => !check.satisfied).map((check) => check.precondition);
+          if (unmet.length > 0 || digestOf(current.evidence) !== digestOf(planned.evidence)) {
+            return deny(ReasonCode.REPAIR_PRECONDITION_UNMET, "the turn changed before it was settled; nothing changed", {
+              planned: planned.evidence, observed: current.evidence, unmet,
+            });
+          }
+          // The whole delivery closes, as an acknowledgement closes it: a message still SENT for this turn becomes ACKED
+          // beside the settlement. Not through `completeForHolder`, whose exact-holder fence refuses a row whose holder
+          // session has since gone, which is what an old turn's usually is. An EXPIRED or other terminal row stays.
+          if (current.acksMessage) {
+            const acked = transition(this.db, OUTBOX_LIFECYCLE, {
+              from: ["SENT"], to: "ACKED", set: "acked_at = ?", setParams: [this.clock.nowIso()],
+              where: "message_id = ?", params: [current.evidence.turnRequestId],
+            });
+            if (acked !== 1) {
+              return deny(ReasonCode.REPAIR_PRECONDITION_UNMET, "the turn's message was not acknowledged; nothing changed", {
+                messageId: current.evidence.turnRequestId, acked,
+              });
+            }
+          }
+          return new IngressGuard(this.db, this.clock, this.audit, {}).settleTurn("buzz", current.evidence.nonce, {
+            kind: "OPERATOR_SETTLED_UNKNOWN_TURN",
+            classification: current.evidence.classification as "INFORMATIONAL" | "SUPERSEDED",
+            note: current.evidence.rationale,
+          });
+        });
+        if (!settled.allowed) return { changes: 0, evidence: planned.evidence, refusal: settled as Decision<never> };
+        return { changes: planned.acksMessage ? 2 : 1, evidence: planned.evidence };
+      },
+    };
+  }
+
+  private readUnknownTurn(operation: RepairOperation, parameters: Record<string, string>) {
+    const nonce = parameters["nonce"] ?? "";
+    const classification = parameters["classification"] ?? "";
+    const note = (parameters["note"] ?? "").trim();
+    const row = this.db.get<{ received_at: string; turn_claim_json: string | null }>(
+      `SELECT received_at, turn_claim_json FROM inbound_messages WHERE channel = 'buzz' AND nonce = ?`,
+      [nonce],
+    );
+    let claim: Record<string, unknown> | null = null;
+    try {
+      const parsed = row?.turn_claim_json ? (JSON.parse(row.turn_claim_json) as unknown) : null;
+      claim = parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null;
+    } catch {
+      claim = null;
+    }
+    const turnRequestId = typeof claim?.["turnRequestId"] === "string" ? claim["turnRequestId"] : null;
+    // The owner or peer message this turn was delivered as: its id is the claim's turn request id.
+    const message = turnRequestId === null ? undefined : this.db.get<{ kind: string; status: string }>(
+      `SELECT kind, status FROM outbox WHERE message_id = ?`, [turnRequestId],
+    );
+    // The note under `rationale`, which the audit log scrubs rather than refuses: it is free text.
+    const evidence = {
+      nonce,
+      found: row !== undefined,
+      claimed: claim !== null,
+      turnRequestId,
+      messageKind: message?.kind ?? null,
+      messageStatus: message?.status ?? null,
+      receivedAt: row?.received_at ?? null,
+      repliedAt: claim?.["repliedAt"] ?? null,
+      noReplyAt: claim?.["noReplyAt"] ?? null,
+      settledAt: claim?.["settledAt"] ?? null,
+      classification,
+      rationale: note,
+    };
+    const [named, classified, unresolved, old, delivered] = operation.preconditions;
+    const claimedBefore = new Date(Date.parse(this.clock.nowIso()) - UNKNOWN_TURN_MIN_AGE_MS).toISOString();
+    const checks = [
+      checked(named!, Object.keys(parameters).sort().join(",") === "classification,nonce,note" && claim !== null, evidence),
+      checked(classified!, (classification === "INFORMATIONAL" || classification === "SUPERSEDED") &&
+        note.length > 0 && note.length <= UNKNOWN_TURN_NOTE_MAX, evidence),
+      checked(unresolved!, claim !== null && claim["repliedAt"] === undefined && claim["noReplyAt"] === undefined &&
+        claim["settledAt"] === undefined, evidence),
+      checked(old!, row !== undefined && row.received_at < claimedBefore, evidence),
+      // A message not yet delivered can still be shown to the CTO (`windowBacklog` reads PENDING rows), so settling its turn
+      // would close an instruction the CTO may yet act on.
+      checked(delivered!, message === undefined || ["SENT", "ACKED", "EXPIRED", "REJECTED"].includes(message.status), evidence),
+    ];
+    const acksMessage = message?.status === "SENT" && HOLDER_CLAIMED_KINDS.has(message.kind as MessageKind);
+    return { evidence, checks, acksMessage };
   }
 
   private readBacklogCeoNotice(operation: RepairOperation, parameters: Record<string, string>) {

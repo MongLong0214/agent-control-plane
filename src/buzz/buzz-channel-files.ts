@@ -3,7 +3,16 @@ import { join } from "node:path";
 
 import { verifyEvent } from "nostr-tools/pure";
 
-import { isChannelReceipt, type ChannelEventEntry, type ChannelReceipt, type ChannelState, type ChannelStateStore } from "./buzz-channel.ts";
+import {
+  ACKNOWLEDGE_PROOF_KIND,
+  ACKNOWLEDGE_TAG,
+  isChannelReceipt,
+  type ChannelEventEntry,
+  type ChannelReceipt,
+  type ChannelState,
+  type ChannelStateStore,
+  type SignedEvent,
+} from "./buzz-channel.ts";
 
 /**
  * The files a CTO's channel server shares with the daemon, all beneath the daemon's own state
@@ -34,7 +43,8 @@ const ensureDir = (stateDir: string): void => {
 
 /**
  * What makes two receipts the same one, by what reads them: the launcher matches `registered` and `emitted` receipts on the
- * launch id they carry, so those are per launch (a registration also by its time); the daemon settles a reply by its event.
+ * launch id they carry, so those are per launch (a registration also by its time); the daemon settles a reply by its event,
+ * and an acknowledgement by its room, the event it names and its signer: one signed by another key is not this one.
  */
 const identityOf = (receipt: ChannelReceipt, stampedLaunchId: unknown): string => {
   const launch = typeof stampedLaunchId === "string" ? stampedLaunchId : "";
@@ -42,7 +52,8 @@ const identityOf = (receipt: ChannelReceipt, stampedLaunchId: unknown): string =
     ? `registered|${receipt.registeredAt}|${launch}`
     : receipt.type === "emitted"
       ? "messageId" in receipt ? `emitted|${receipt.messageId}|${launch}` : `emitted|${receipt.room}|${receipt.eventId}|${launch}`
-      : `replied|${receipt.room}|${receipt.event.id}`;
+      : receipt.type === "acknowledged" ? `acknowledged|${receipt.room}|${receipt.eventId}|${receipt.event.pubkey}`
+        : `replied|${receipt.room}|${receipt.event.id}`;
 };
 
 /**
@@ -59,26 +70,49 @@ export const replyReceiptVerifies = (receipt: Extract<ChannelReceipt, { type: "r
     rooms.length === 1 &&
     rooms[0] === receipt.room &&
     (receipt.ack === "ACCEPTED" || receipt.ack === "DUPLICATE") &&
-    // A fresh seven-field copy: `verifyEvent` caches its verdict on the object it is given, and a
-    // spread of an already-verified event carries that verdict over a body that was changed after.
-    verifyEvent({
-      id: event.id,
-      pubkey: event.pubkey,
-      created_at: event.created_at,
-      kind: event.kind,
-      tags: event.tags.map((tag) => [...tag]),
-      content: event.content,
-      sig: event.sig,
-    })
+    signatureVerifies(event)
   );
 };
+
+/**
+ * The same of an `acknowledged` receipt: its proof is a reaction in exactly the receipt's room to exactly the event it
+ * names, carrying the signed `acp-ack` marker for that event (so an ordinary ✅ reaction the actor posted is not one),
+ * whose id and signature verify. The signer is checked against the session's bound actor by the daemon.
+ */
+export const acknowledgeReceiptVerifies = (receipt: Extract<ChannelReceipt, { type: "acknowledged" }>): boolean => {
+  const event = receipt.event;
+  const values = (name: string) => event.tags.filter((tag) => tag[0] === name).map((tag) => tag[1]);
+  const rooms = values("h");
+  const targets = values("e");
+  const marks = values(ACKNOWLEDGE_TAG);
+  return event.kind === ACKNOWLEDGE_PROOF_KIND && rooms.length === 1 && rooms[0] === receipt.room &&
+    targets.length === 1 && targets[0] === receipt.eventId && marks.length === 1 && marks[0] === receipt.eventId &&
+    signatureVerifies(event);
+};
+
+/** What the daemon would refuse of a receipt before it looks for its message: a signed proof that does not verify. */
+export const receiptVerifies = (receipt: ChannelReceipt): boolean =>
+  receipt.type === "replied" ? replyReceiptVerifies(receipt) : receipt.type === "acknowledged" ? acknowledgeReceiptVerifies(receipt) : true;
+
+// A fresh seven-field copy: `verifyEvent` caches its verdict on the object it is given, and a
+// spread of an already-verified event carries that verdict over a body that was changed after.
+const signatureVerifies = (event: SignedEvent): boolean =>
+  verifyEvent({
+    id: event.id,
+    pubkey: event.pubkey,
+    created_at: event.created_at,
+    kind: event.kind,
+    tags: event.tags.map((tag) => [...tag]),
+    content: event.content,
+    sig: event.sig,
+  });
 
 /**
  * One receipt as one line, stamped with the launch the server was started by; `O_APPEND` makes concurrent writers' lines whole.
  *
  * It returns only when this receipt reads back from the file through `readChannelReceipts`, the daemon's own reader, and
  * throws otherwise, so a caller that records "written" on a return records something the daemon will see. A receipt counts
- * as there only when it is the same one by `identityOf` and, for a reply, passes `replyReceiptVerifies`: a stored copy the
+ * as there only when it is the same one by `identityOf` and passes `receiptVerifies` (a reply's or an acknowledgement's signed proof): a stored copy the
  * daemon would refuse does not stop a valid one being written.
  *   - a receipt already there for the same event (and launch, for the kinds the launcher reads by launch) is success and writes nothing, so a retry never doubles it;
  *   - a last line with no newline is a writer that died mid-line: this receipt starts on a new line, so the fragment stays one
@@ -106,7 +140,7 @@ export const appendChannelReceipt = (
   const matches = (value: unknown): boolean =>
     isChannelReceipt(value) &&
     identityOf(value, (value as { launchId?: unknown }).launchId) === want &&
-    (value.type !== "replied" || replyReceiptVerifies(value));
+    receiptVerifies(value);
   if (!matches(JSON.parse(line) as unknown)) throw new Error("the receipt would not read back");
   ensureDir(stateDir);
   const path = channelReceiptPath(stateDir, projectId);

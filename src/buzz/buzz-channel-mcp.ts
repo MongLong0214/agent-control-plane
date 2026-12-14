@@ -6,6 +6,8 @@ import {
   BUZZ_CHANNEL_SERVER_NAME,
   MAX_THREAD_REPLIES,
   REPLY_KINDS,
+  type AcknowledgeInput,
+  type AcknowledgeOutcome,
   type ChannelNotification,
   type ReplyInput,
   type ReplyKind,
@@ -25,16 +27,19 @@ export const CHANNEL_INSTRUCTIONS =
   "The owner outranks the CEO. " +
   "When an owner instruction and a CEO instruction disagree, follow the owner's without asking anyone, and post a report threaded under the CEO's message saying so. " +
   "Under an owner message, reply only with report; never wait for an answer. " +
-  "The control plane records each message as delivered when it reaches you, and an owner or ceo message as answered when you reply to it with the reply tool.";
+  "The control plane records each message as delivered when it reaches you, and an owner or ceo message as answered when you reply to it with the reply tool. " +
+  "A reply answers only the event you name: when it also answers earlier messages, name their event_ids in also_answers. " +
+  "A message that needs no answer is closed with the acknowledge tool, which posts nothing. A message you neither answer nor acknowledge stays open.";
 
 /**
- * The MCP surface of a CTO's Buzz channel: the channel capability, its instructions, and the one
- * `reply` tool. Transport-agnostic; the stdio entry connects it, a test connects it in memory.
+ * The MCP surface of a CTO's Buzz channel: the channel capability, its instructions, the `reply` tool and, when
+ * wired, the `acknowledge` tool. Transport-agnostic; the stdio entry connects it, a test connects it in memory.
  */
 export const buildChannelMcpServer = (
   reply: (input: ReplyInput) => Promise<ReplyOutcome>,
   /** Called once the client has completed the MCP initialize handshake with this server: the channel is connected and listed. */
   onInitialized?: () => void,
+  acknowledge?: (input: AcknowledgeInput) => AcknowledgeOutcome | Promise<AcknowledgeOutcome>,
 ): Server<Request, Notification, Result> => {
   const server = new Server<Request, Notification, Result>(
     { name: BUZZ_CHANNEL_SERVER_NAME, version: "1.0.0" },
@@ -75,15 +80,44 @@ export const buildChannelMcpServer = (
               description:
                 `true: post a new top-level message in the room, naming the old thread and still answering event_id. Use it when the thread already holds ${MAX_THREAD_REPLIES} replies, with a summary of that thread as the text.`,
             },
+            also_answers: {
+              type: "array",
+              items: { type: "string" },
+              description:
+                "The event_ids of earlier messages in the same room that this reply also answers. Each is recorded as answered by this reply; a message not named stays open.",
+            },
           },
           required: ["room", "event_id", "kind", "text"],
         },
       },
+      ...(acknowledge === undefined ? [] : [{
+        name: "acknowledge",
+        description:
+          "Record that a message which arrived on this channel needs no answer, such as information only. Posts nothing. Refused for an event that was not delivered to you here.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            room: { type: "string", description: "The room attribute of the <channel> tag" },
+            event_id: { type: "string", description: "The event_id attribute of the <channel> tag" },
+          },
+          required: ["room", "event_id"],
+        },
+      }]),
     ],
   }));
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
+    if (request.params.name === "acknowledge" && acknowledge !== undefined) {
+      const ack = request.params.arguments as { room?: unknown; event_id?: unknown } | undefined;
+      if (typeof ack?.room !== "string" || typeof ack.event_id !== "string") {
+        return { isError: true, content: [{ type: "text", text: "room and event_id are required strings" }] };
+      }
+      const acknowledged = await acknowledge({ room: ack.room, eventId: ack.event_id });
+      return acknowledged.ok
+        ? { content: [{ type: "text", text: `acknowledged ${ack.event_id}` }] }
+        : { isError: true, content: [{ type: "text", text: acknowledged.reason }] };
+    }
     if (request.params.name !== "reply") throw new Error(`unknown tool: ${request.params.name}`);
-    const input = request.params.arguments as { room?: unknown; event_id?: unknown; kind?: unknown; text?: unknown; new_thread?: unknown } | undefined;
+    const input = request.params.arguments as { room?: unknown; event_id?: unknown; kind?: unknown; text?: unknown; new_thread?: unknown; also_answers?: unknown } | undefined;
     if (typeof input?.room !== "string" || typeof input.event_id !== "string" || typeof input.text !== "string") {
       return { isError: true, content: [{ type: "text", text: "room, event_id, kind and text are required strings" }] };
     }
@@ -93,6 +127,10 @@ export const buildChannelMcpServer = (
     if (input.new_thread !== undefined && typeof input.new_thread !== "boolean") {
       return { isError: true, content: [{ type: "text", text: "new_thread is true or false" }] };
     }
+    const alsoAnswers = input.also_answers;
+    if (alsoAnswers !== undefined && !(Array.isArray(alsoAnswers) && alsoAnswers.every((id) => typeof id === "string"))) {
+      return { isError: true, content: [{ type: "text", text: "also_answers is a list of event_id strings" }] };
+    }
     // The relay judges which strings are kinds; whatever it is given is checked there, before anything is signed.
     const outcome = await reply({
       room: input.room,
@@ -100,6 +138,7 @@ export const buildChannelMcpServer = (
       kind: input.kind as ReplyKind,
       text: input.text,
       ...(input.new_thread === true ? { newThread: true } : {}),
+      ...(alsoAnswers === undefined || alsoAnswers.length === 0 ? {} : { alsoAnswers: alsoAnswers as string[] }),
     });
     if (outcome.ok) return { content: [{ type: "text", text: `posted ${outcome.eventId}` }] };
     return { isError: true, content: [{ type: "text", text: outcome.reasonCode === undefined ? outcome.reason : `${outcome.reasonCode}: ${outcome.reason}` }] };
