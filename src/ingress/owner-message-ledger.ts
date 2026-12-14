@@ -11,6 +11,6 @@ export const channelQueueDepsFor = (cp: ControlPlane): ChannelQueueDeps => ({
   messages: channelQueueMessages(cp.db, (sessionId) => cp.sessions.get(sessionId)?.incarnation ?? null),
   boundActor: (holder) => cp.sessions.get(holder.targetSessionId)?.buzzActorId ?? null,
   deliver: (message) => cp.outbox.deliverForHolder(message.messageId, message.holder),
-  complete: (message) => cp.outbox.completeForHolder(message.messageId, message.holder),
+  complete: (message, settlement) => cp.outbox.completeForHolder(message.messageId, message.holder, settlement),
   settleInBand: (messageId) => cp.outbox.settleShownInBand(messageId),
 });

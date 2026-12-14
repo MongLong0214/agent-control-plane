@@ -594,6 +594,8 @@ export const ReasonCode = {
    * hide every occurrence of the second inside the first.
    */
   INGRESS_TURN_OUTCOME_UNKNOWN: "INGRESS_TURN_OUTCOME_UNKNOWN",
+  /** #1605 — one claimed turn closed without a reply of its own, by an explicit, named settlement (`TurnSettlement`). */
+  INGRESS_TURN_SETTLED: "INGRESS_TURN_SETTLED",
   UNTRUSTED_CONTENT_IS_DATA: "UNTRUSTED_CONTENT_IS_DATA",
   /**
    * Recovery for MCP_REPLAY_UNVERIFIABLE and MCP_MUTATION_OUTCOME_UNKNOWN:

@@ -52,7 +52,7 @@ describe("the channel server over stdio", () => {
     await client.connect(transport);
     try {
       expect(client.getServerCapabilities()?.experimental).toEqual({ "claude/channel": {} });
-      expect((await client.listTools()).tools.map((t) => t.name)).toEqual(["reply"]);
+      expect((await client.listTools()).tools.map((t) => t.name)).toEqual(["reply", "acknowledge"]);
       const refused = await client.callTool({ name: "reply", arguments: { room: ROOM, event_id: "ab".repeat(32), kind: "report", text: "x" } });
       expect(refused.isError).toBe(true);
     } finally {
@@ -106,7 +106,7 @@ describe("the channel server over stdio", () => {
     await client.connect(transport);
     try {
       expect(client.getServerCapabilities()?.experimental).toEqual({ "claude/channel": {} });
-      expect((await client.listTools()).tools.map((t) => t.name)).toEqual(["reply"]);
+      expect((await client.listTools()).tools.map((t) => t.name)).toEqual(["reply", "acknowledge"]);
     } finally {
       await client.close();
     }

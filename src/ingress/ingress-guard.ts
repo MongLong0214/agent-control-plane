@@ -706,6 +706,50 @@ export class IngressGuard {
     });
   }
 
+  /**
+   * Closes one claimed turn that no reply of its own closed, naming why (#1605, `TurnSettlement`), with an audit record
+   * in the same transaction. Per turn and explicit: the caller names this nonce and the cause.
+   *
+   * Writes `settledAt` and the settlement, never `repliedAt` (no transport accepted a reply to this message; see
+   * `resolveTurn`) and never `noReplyAt` (that is a handler's own decision about its own turn). A claim that already holds
+   * any terminal fact is refused untouched. A settled turn is a resolved one like any other: a re-delivery of its nonce
+   * is a replay (`admit`), never a new turn.
+   */
+  settleTurn(channel: string, nonce: string, settlement: TurnSettlement): Decision<void> {
+    return this.db.txDecision(() => {
+      const current = this.db.get<{ turn_claim_json: string | null }>(
+        `SELECT turn_claim_json FROM inbound_messages WHERE channel = ? AND nonce = ?`,
+        [channel, nonce],
+      );
+      if (!current?.turn_claim_json) {
+        return deny(ReasonCode.NOT_FOUND, "no claimed turn to settle", { channel, nonce });
+      }
+      if (!unresolvedClaim(current.turn_claim_json)) {
+        return deny(ReasonCode.RESOURCE_COLLISION, "the turn already holds a terminal fact", { channel, nonce });
+      }
+      const updated = this.db.run(
+        `UPDATE inbound_messages
+            SET turn_claim_json = json_set(turn_claim_json, '$.settledAt', ?, '$.settlement', json(?))
+          WHERE channel = ? AND nonce = ? AND json_valid(turn_claim_json) = 1
+            AND json_extract(turn_claim_json, '$.repliedAt') IS NULL
+            AND json_extract(turn_claim_json, '$.noReplyAt') IS NULL
+            AND json_extract(turn_claim_json, '$.settledAt') IS NULL`,
+        [this.clock.nowIso(), JSON.stringify(settlement), channel, nonce],
+      );
+      if (updated.changes !== 1) {
+        return deny(ReasonCode.RESOURCE_COLLISION, "the turn could not be settled", { channel, nonce });
+      }
+      // The note is free text: under `rationale`, which the audit log scrubs rather than refuses.
+      const { note, ...named } = settlement as TurnSettlement & { note?: string };
+      const recorded = this.audit.record({
+        kind: "INGRESS_TURN_SETTLED",
+        reasonCode: ReasonCode.INGRESS_TURN_SETTLED,
+        evidence: { channel, nonce, ...named, ...(note === undefined ? {} : { rationale: note }) },
+      });
+      return recorded.allowed ? allow(ReasonCode.INGRESS_TURN_SETTLED, undefined) : (recorded as unknown as Decision<void>);
+    });
+  }
+
   /** Whether this row's turn claim already carries a receipt's settlement. Only reads. */
   #settledHere(channel: string, nonce: string): boolean {
     const current = this.db.get<{ turn_claim_json: string | null }>(
@@ -1078,8 +1122,24 @@ export interface TurnClaim extends TurnIdentity {
   noReplyAt?: string;
   settledAt?: string;
   /** `REPLY_OUTBOX`: a target receipt proved the turn completed and its reply is queued (#1036). */
-  settlement?: "UNANSWERABLE" | "UNRESOLVED" | "REPLY_OUTBOX";
+  settlement?: "UNANSWERABLE" | "UNRESOLVED" | "REPLY_OUTBOX" | TurnSettlement;
 }
+
+/**
+ * Why one claimed turn was closed without a reply of its own (#1605), always named for that one turn by whoever closed
+ * it. Nothing infers it: a later reply in the same conversation says nothing about an earlier message it does not name.
+ *   - `ANSWERED_BY_REPLY`: the CTO's reply `replyEventId` named this message in its `also_answers`.
+ *   - `ACKNOWLEDGED`: the CTO marked this message as needing no answer (`acknowledge`); `ackEventId` is its signed proof.
+ *   - `OPERATOR_SETTLED_UNKNOWN_TURN`: the operator's `settle_unknown_turn` repair, with its classification and evidence.
+ */
+export type TurnSettlement =
+  | { readonly kind: "ANSWERED_BY_REPLY"; readonly replyEventId: string }
+  | { readonly kind: "ACKNOWLEDGED"; readonly ackEventId: string }
+  | {
+      readonly kind: "OPERATOR_SETTLED_UNKNOWN_TURN";
+      readonly classification: "INFORMATIONAL" | "SUPERSEDED";
+      readonly note: string;
+    };
 
 /**
  * The states a turn may be claimed from: nothing recorded, or admitted and not yet run. The

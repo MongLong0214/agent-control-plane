@@ -365,7 +365,7 @@ describe("a channel whose runtime's current link moves", () => {
     const w = await world({});
     await w.sendRaw(FRONT_INITIALIZE_ID, "tools/list");
     await until("the answer to that request", () => w.raw.some((m) => m.id === FRONT_INITIALIZE_ID), 15_000);
-    expect(w.raw.find((m) => m.id === FRONT_INITIALIZE_ID)).toMatchObject({ result: { tools: [expect.objectContaining({ name: "reply" })] } });
+    expect(w.raw.find((m) => m.id === FRONT_INITIALIZE_ID)).toMatchObject({ result: { tools: [expect.objectContaining({ name: "reply" }), expect.objectContaining({ name: "acknowledge" })] } });
   }, 120_000);
 
   it("writes every answer it owes before it exits, when the serving worker dies with thousands of requests outstanding", async () => {

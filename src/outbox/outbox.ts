@@ -18,7 +18,7 @@ import { TERMINAL_RUN_STATES, isTerminal } from "../domain/run-state.ts";
 import { FailureClass as FailureClassCode, SessionLifecycle, type FailureClass, type RunState } from "../domain/types.ts";
 import { ownerMessagePointerOf } from "../ingress/buzz-message.ts";
 import { ceoNotificationBuzzDestination, inheritedCeoBuzzHolder } from "../session/ceo-buzz-identity.ts";
-import { IngressGuard } from "../ingress/ingress-guard.ts";
+import { IngressGuard, type TurnSettlement } from "../ingress/ingress-guard.ts";
 import {
   type PeerMessageCarryAuthority,
   type PeerMessageSuccession,
@@ -943,7 +943,7 @@ export class Outbox {
    * nothing open, which is the same thing `completeNoReplyAndResolveTurn` says for a message that
    * claimed no turn.
    */
-  private settleHolderClaim(messageId: string, by: "HOLDER" | "FENCE" = "HOLDER"): Decision<void> {
+  private settleHolderClaim(messageId: string, by: "HOLDER" | "FENCE" = "HOLDER", settlement?: TurnSettlement): Decision<void> {
     const claim = this.db.get<{ channel: string; nonce: string }>(
       `SELECT channel, nonce FROM inbound_messages
         WHERE turn_claim_json IS NOT NULL
@@ -958,6 +958,8 @@ export class Outbox {
     if (by === "FENCE" && this.#sourceSpent(claim.channel, claim.nonce, ["TURN_TERMINAL"])) {
       return allow(ReasonCode.OK, undefined);
     }
+    // A holder that named why it closed this turn (#1605): that settlement, not the no-reply fact.
+    if (settlement !== undefined) return this.settlement.settleTurn(claim.channel, claim.nonce, settlement);
     return this.settlement.completeNoReplyAndResolveTurn(claim.channel, claim.nonce, {
       keepSettled: by === "FENCE",
     });
@@ -1266,8 +1268,12 @@ export class Outbox {
    * holder that retries it is doing the right thing — but only for the same holder. `ACKED` is
    * re-reported as success; every other terminal state is a collision, because moving `REJECTED`
    * or `EXPIRED` to `ACKED` would rewrite a decision something else already recorded.
+   *
+   * `settlement` is the holder naming why it closed this message without answering it in a reply of
+   * its own (#1605): its turn is settled with that cause (`IngressGuard.settleTurn`) instead of the
+   * no-reply fact, and a turn already closed refuses, taking the `ACKED` with it.
    */
-  completeForHolder(messageId: string, holder: HolderIdentity): Decision<void> {
+  completeForHolder(messageId: string, holder: HolderIdentity, settlement?: TurnSettlement): Decision<void> {
     // `txDecision`, not `tx`: this body writes and can then decide against itself, because the
     // settlement below is the second half of one transition. A denial there has to take the
     // `ACKED` with it — an outbox row settled beside an ingress claim still reading unresolved is
@@ -1289,7 +1295,7 @@ export class Outbox {
         ],
       });
       if (changes !== 1) return this.holderTerminalReplay(messageId, holder, "ACKED");
-      const settled = this.settleHolderClaim(messageId);
+      const settled = this.settleHolderClaim(messageId, "HOLDER", settlement);
       if (!settled.allowed) return settled;
       return allow(ReasonCode.OK, undefined);
     });

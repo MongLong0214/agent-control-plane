@@ -3,10 +3,11 @@ import { join } from "node:path";
 
 import type { Decision } from "../core/errors.ts";
 import { buzzMessageEventId, ownerMessagePointerOf } from "../ingress/buzz-message.ts";
+import type { TurnSettlement } from "../ingress/ingress-guard.ts";
 import { outboxDeliveryReadback, type HolderIdentity, type OutboxMessage } from "../outbox/outbox.ts";
 import type { ChannelReceipt } from "./buzz-channel.ts";
-import { answeredEventOf, isChannelReceipt } from "./buzz-channel.ts";
-import { BUZZ_CHANNEL_RECEIPT_SUFFIX, channelDir, readChannelReceipts, replyReceiptVerifies } from "./buzz-channel-files.ts";
+import { alsoAnsweredOf, answeredEventOf, isChannelReceipt } from "./buzz-channel.ts";
+import { BUZZ_CHANNEL_RECEIPT_SUFFIX, channelDir, readChannelReceipts, receiptVerifies } from "./buzz-channel-files.ts";
 
 /**
  * The daemon's half of a CTO's Buzz channel: what the durable queue does with a channel's receipts.
@@ -22,7 +23,11 @@ import { BUZZ_CHANNEL_RECEIPT_SUFFIX, channelDir, readChannelReceipts, replyRece
  *     It completes exactly one message: the one whose event the reply answers by its NIP-10 `reply`
  *     marker, when the reply is a signed kind-9 by the identity this session is bound to as its Buzz
  *     actor, in the room the message came from. A reply is settled per message it completed, never as
- *     a whole receipt, so a message admitted after its reply was read is still completed.
+ *     a whole receipt, so a message admitted after its reply was read is still completed. Each earlier message
+ *     the reply names in an `acp-also-answers` tag is completed too, by the same checks, its turn settled as
+ *     answered by that reply (#1605); a message the reply does not name is never completed by it.
+ *   - `acknowledged`: the CTO marked one message as needing no answer. It is completed by the same checks as a
+ *     reply (its proof signed by the bound actor, in the message's room), its turn settled as acknowledged.
  *
  * A receipt is a claim by a file anyone running as this user can append to, so none of it is trusted
  * for what it says about itself: the message is found from the daemon's own rows, the reply's
@@ -50,7 +55,8 @@ export interface ChannelQueueDeps {
   boundActor(holder: HolderIdentity): string | null;
   /** Marks exactly this message delivered to its holder (`PENDING -> SENT`). */
   deliver(message: ChannelQueueMessage): Decision<unknown>;
-  complete(message: ChannelQueueMessage): Decision<void>;
+  /** Completes exactly this message (`SENT -> ACKED`) with its turn; `settlement` names why when no reply of its own answered it. */
+  complete(message: ChannelQueueMessage, settlement?: TurnSettlement): Decision<void>;
   /** Settles an in-band row the channel showed its holder: `true` when it moved, `false` when nothing was left to move. */
   settleInBand(messageId: string): Decision<boolean>;
 }
@@ -67,6 +73,7 @@ export interface ChannelApplyResult {
 const receiptKey = (receipt: ChannelReceipt): string =>
   receipt.type === "registered" ? `registered|${receipt.registeredAt}`
     : receipt.type === "replied" ? `replied|${receipt.room}|${receipt.event.id}`
+      : receipt.type === "acknowledged" ? `acknowledged|${receipt.room}|${receipt.eventId}`
       : "messageId" in receipt ? `emitted|${receipt.messageId}` : `emitted|${receipt.room}|${receipt.eventId}`;
 
 /** A reply is settled for the one message it completed: its key, then the message id after this separator. */
@@ -109,12 +116,18 @@ export const applyChannelReceipts = (
     if (receipt.type === "registered") continue;
     const key = receiptKey(receipt);
     try {
-      if (receipt.type === "replied") {
-        const parent = answeredEventOf(receipt.event);
-        const target = parent === null ? undefined : queued().get(parent);
-        if (target === undefined) result.ignored += 1;
-        else if (!settled.has(`${key}${ROW}${target.messageId}`) && applyReply(deps, receipt, target, result, queued())) {
-          settled.add(`${key}${ROW}${target.messageId}`);
+      if (receipt.type === "replied" || receipt.type === "acknowledged") {
+        // The message a reply answers closes with its own turn; each one it or an acknowledgement names closes as that says.
+        const named: [string | null, TurnSettlement | undefined][] = receipt.type === "acknowledged"
+          ? [[receipt.eventId, { kind: "ACKNOWLEDGED", ackEventId: receipt.event.id }]]
+          : [[answeredEventOf(receipt.event), undefined],
+              ...alsoAnsweredOf(receipt.event).map((id): [string, TurnSettlement] => [id, { kind: "ANSWERED_BY_REPLY", replyEventId: receipt.event.id }])];
+        for (const [eventId, settlement] of named) {
+          const target = eventId === null ? undefined : queued().get(eventId);
+          if (target === undefined) result.ignored += 1;
+          else if (!settled.has(`${key}${ROW}${target.messageId}`) && applyReply(deps, receipt, target, result, queued(), settlement)) {
+            settled.add(`${key}${ROW}${target.messageId}`);
+          }
         }
         continue;
       }
@@ -158,27 +171,29 @@ const applyOne = (
 
 /**
  * Whether a CTO's posted reply completed `message`, the one whose event its `reply` marker names (or, on a top-level post
- * that continues a full thread, its `acp-continues` tag): a signed kind-9 by the holder's bound Buzz actor, in the message's
- * room. Naming the event's id is the proof it answered that message.
+ * that continues a full thread, its `acp-continues` tag, or one of its `acp-also-answers` tags), or an acknowledgement
+ * completed the one it names: signed by the holder's bound Buzz actor, in the message's room. Naming the event's id is the
+ * proof it answered or acknowledged that message.
  */
 const applyReply = (
   deps: ChannelQueueDeps,
-  receipt: Extract<ChannelReceipt, { type: "replied" }>,
+  receipt: Extract<ChannelReceipt, { type: "replied" | "acknowledged" }>,
   message: ChannelQueueMessage,
   result: ChannelApplyResult,
   queue: Map<string, ChannelQueueMessage>,
+  settlement?: TurnSettlement,
 ): boolean => {
   if (
     message.room === null ||
     message.room !== receipt.room ||
     receipt.event.pubkey !== deps.boundActor(message.holder) ||
     // The rest is the check the receipt writer applies too, so a stored copy it counts as written is one accepted here.
-    !replyReceiptVerifies(receipt)
+    !receiptVerifies(receipt)
   ) {
     result.ignored += 1;
     return false;
   }
-  return settleOne(deps, message, true, result, queue);
+  return settleOne(deps, message, true, result, queue, settlement);
 };
 
 /** Delivers `message` when it has not been, then completes it when asked to. A message whose outcome is unknown, or held from automatic resend, is not this module's to move. */
@@ -188,6 +203,7 @@ const settleOne = (
   complete: boolean,
   result: ChannelApplyResult,
   queue: Map<string, ChannelQueueMessage>,
+  settlement?: TurnSettlement,
 ): boolean => {
   let current = message;
   if (current.delivery.automaticResendHeld) {
@@ -206,7 +222,7 @@ const settleOne = (
   }
   if (!complete) return true;
   if (current.delivery.delivered && !current.delivery.completed) {
-    if (!deps.complete(current).allowed) {
+    if (!deps.complete(current, settlement).allowed) {
       result.ignored += 1;
       return false;
     }

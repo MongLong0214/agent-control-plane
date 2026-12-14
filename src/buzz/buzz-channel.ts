@@ -109,6 +109,17 @@ export type ChannelReceipt = (
     }
   | {
       /**
+       * The CTO marked the message `eventId` as needing no answer (`acknowledge`). Nothing was posted: `event` is a ✅
+       * reaction to it signed with this CTO's key and never sent, so the daemon checks who acknowledged it as it checks a reply.
+       */
+      readonly type: "acknowledged";
+      readonly event: SignedEvent;
+      readonly room: string;
+      readonly eventId: string;
+      readonly acknowledgedAt: number;
+    }
+  | {
+      /**
        * Claude Code finished the MCP handshake with this server, which declared `claude/channel`. Written whether or not
        * a message ever follows, so a CTO with an empty queue can still prove its launch's channel came up. Moves no message.
        */
@@ -144,15 +155,23 @@ export const isChannelReceipt = (value: unknown): value is ChannelReceipt => {
       (isString(r["messageId"]) || (isString(r["eventId"]) && isString(r["room"]) && isString(r["senderPubkey"])));
   }
   if (r["type"] === "registered") return isCount(r["registeredAt"]);
+  if (r["type"] === "acknowledged") {
+    return isSignedEventShape(r["event"]) && isString(r["room"]) && isString(r["eventId"]) && isCount(r["acknowledgedAt"]);
+  }
   if (r["type"] !== "replied") return false;
-  const e = r["event"];
+  return (
+    isSignedEventShape(r["event"]) &&
+    isString(r["room"]) && isString(r["parentEventId"]) && (r["ack"] === "ACCEPTED" || r["ack"] === "DUPLICATE") && isCount(r["repliedAt"])
+  );
+};
+
+const isSignedEventShape = (e: unknown): boolean => {
   if (typeof e !== "object" || e === null || Array.isArray(e)) return false;
   const event = e as Record<string, unknown>;
   return (
     isString(event["id"]) && isString(event["pubkey"]) && isString(event["sig"]) && isString(event["content"]) &&
     Number.isSafeInteger(event["created_at"]) && Number.isSafeInteger(event["kind"]) &&
-    Array.isArray(event["tags"]) && event["tags"].every((tag) => Array.isArray(tag) && tag.every(isString)) &&
-    isString(r["room"]) && isString(r["parentEventId"]) && (r["ack"] === "ACCEPTED" || r["ack"] === "DUPLICATE") && isCount(r["repliedAt"])
+    Array.isArray(event["tags"]) && event["tags"].every((tag) => Array.isArray(tag) && tag.every(isString))
   );
 };
 
@@ -254,6 +273,15 @@ export const REPLY_KIND_TAG = "acp-kind";
  */
 export const THREAD_CONTINUES_TAG = "acp-continues";
 
+/**
+ * On a reply that also answers earlier messages the CTO names (`also_answers`): one `["acp-also-answers", <event id>]` each.
+ * The daemon settles each named message's turn as answered by this reply (#1605); a message the reply does not name stays open.
+ */
+export const ALSO_ANSWERS_TAG = "acp-also-answers";
+
+/** The kind of an acknowledgement's signed proof: a NIP-25 reaction, never posted. */
+export const ACKNOWLEDGE_PROOF_KIND = 7;
+
 export interface ReplyInput {
   readonly room: string;
   readonly eventId: string;
@@ -261,7 +289,16 @@ export interface ReplyInput {
   readonly text: string;
   /** Post a new top-level message in the room instead of a threaded reply, still answering `eventId`. */
   readonly newThread?: boolean;
+  /** Earlier messages shown on this channel, in the same room, that this reply also answers. */
+  readonly alsoAnswers?: readonly string[];
 }
+
+export interface AcknowledgeInput {
+  readonly room: string;
+  readonly eventId: string;
+}
+
+export type AcknowledgeOutcome = { readonly ok: true } | { readonly ok: false; readonly reason: string };
 
 export type ReplyOutcome =
   | { readonly ok: true; readonly eventId: string; readonly ack: "ACCEPTED" | "DUPLICATE" }
@@ -358,6 +395,13 @@ export const replyParentOf = (event: { readonly tags: readonly (readonly string[
  */
 export const answeredEventOf = (event: { readonly tags: readonly (readonly string[])[] }): string | null =>
   replyParentOf(event) ?? event.tags.find((tag) => tag[0] === THREAD_CONTINUES_TAG && EVENT_ID_SHAPE.test(tag[2] ?? ""))?.[2] ?? null;
+
+/** The earlier messages a CTO's post names in its `acp-also-answers` tags, once each, the one it answers left out. */
+export const alsoAnsweredOf = (event: { readonly tags: readonly (readonly string[])[] }): string[] => {
+  const answered = answeredEventOf(event);
+  return [...new Set(event.tags.filter((tag) => tag[0] === ALSO_ANSWERS_TAG && EVENT_ID_SHAPE.test(tag[1] ?? "")).map((tag) => tag[1]!))]
+    .filter((id) => id !== answered);
+};
 
 /**
  * What the relay says refused a publish, as one short line: its own text, control characters made spaces, cut at a bound.
@@ -585,6 +629,11 @@ export class BuzzChannelRelay {
     if (input.kind !== "report" && parent.principal === "owner") {
       return { ok: false, reason: "under an owner's message the only kind is report: nothing is asked of the owner" };
     }
+    const alsoAnswers = [...new Set(input.alsoAnswers ?? [])].filter((id) => id !== input.eventId);
+    for (const id of alsoAnswers) {
+      const refused = this.#notShownHere(id, input.room);
+      if (refused !== null) return { ok: false, reason: `also_answers ${id}: ${refused}` };
+    }
     if (this.#socket === null || !this.#authenticated) return { ok: false, reason: "the relay connection is not up" };
     // The relay holds a thread under its real root, and a reply to a reply must name it. A root read from the event's own
     // markers is that root; one read back from a saved state may be a guess, so the relay is asked what the event says.
@@ -612,6 +661,7 @@ export class BuzzChannelRelay {
         ["p", recipient],
         [REPLY_KIND_TAG, input.kind],
         ...(newThread ? [[THREAD_CONTINUES_TAG, root, input.eventId]] : []),
+        ...alsoAnswers.map((id) => [ALSO_ANSWERS_TAG, id]),
       ],
       content: input.text,
     });
@@ -680,6 +730,40 @@ export class BuzzChannelRelay {
       this.#o.onDiagnostic?.("a reply receipt could not be written; the message it answers stays delivered, not answered");
     }
     return { ok: true, eventId: event.id, ack: ack.status };
+  }
+
+  /**
+   * Marks a message shown on this channel as needing no answer: posts nothing, and writes an `acknowledged` receipt whose
+   * signed ✅ reaction (never sent) proves this CTO's key made it. The daemon settles that message's turn as acknowledged.
+   */
+  acknowledge(input: AcknowledgeInput): AcknowledgeOutcome {
+    if (!this.#o.rooms.includes(input.room)) return { ok: false, reason: "room is not one of this CTO's rooms" };
+    const refused = this.#notShownHere(input.eventId, input.room);
+    if (refused !== null) return { ok: false, reason: refused };
+    const event = finalizeEvent({
+      kind: ACKNOWLEDGE_PROOF_KIND,
+      created_at: this.#sched.nowSeconds(),
+      tags: [["h", input.room], ["e", input.eventId], ["p", this.#events.get(input.eventId)!.author]],
+      content: "✅",
+    }, this.#o.secretKey);
+    let written: void | boolean;
+    try {
+      written = this.#o.onReceipt?.({ type: "acknowledged", event, room: input.room, eventId: input.eventId, acknowledgedAt: this.#sched.nowSeconds() });
+    } catch {
+      written = false;
+    }
+    if (written === false || this.#o.onReceipt === undefined) return { ok: false, reason: "the acknowledgement could not be recorded; the message stays open" };
+    return { ok: true };
+  }
+
+  /** Why `eventId` is not a message this channel showed the session in `room`, or `null` when it is one. */
+  #notShownHere(eventId: string, room: string): string | null {
+    if (!HEX64.test(eventId)) return "not a Buzz event id";
+    const shown = this.#events.get(eventId);
+    if (shown === undefined || !shown.delivered || shown.author === "" || shown.author === this.pubkey) {
+      return "that event was not delivered to this CTO on this channel";
+    }
+    return shown.room === room ? null : "that event was written in another room";
   }
 
   /** Sends `event` and records it as pending until the relay's verdict on it, or `PUBLISH_TIMEOUT_MS` without one. */
