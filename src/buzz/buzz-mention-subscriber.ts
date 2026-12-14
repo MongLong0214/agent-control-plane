@@ -41,6 +41,9 @@ export const BUZZ_SUBSCRIBER_CONFIG_FILENAME = "buzz-nostr-subscriber.json";
 /** Buzz carries a chat message as a NIP-C7 `kind 9`. Nothing else is subscribed to. */
 export const BUZZ_MENTION_KIND = 9;
 
+/** How far back an identity's own posts are asked for (#1608): a direct reply older than this closes nothing on a start. */
+export const OWN_POST_WINDOW_SECONDS = 30 * 24 * 60 * 60;
+
 /**
  * What a subscriber-sourced envelope declares as its recipient class.
  *
@@ -643,6 +646,11 @@ export interface BuzzMentionSink {
    * all leave that event counted as missed, never as delivered.
    */
   held?(request: { readonly roleKey: string; readonly eventId: string }): boolean;
+  /**
+   * A verified post this identity signed itself, seen on its own subscription (#1608). Never a mention: the sink may
+   * close the one turn its `reply` marker names. Its failure is its own and never stops the subscription.
+   */
+  ownPost?(request: { readonly roleKey: string; readonly event: BuzzMentionEvent }): void;
 }
 
 /**
@@ -1262,6 +1270,8 @@ type BuzzMentionRejection =
    */
   | "event-room-not-bound"
   | "role-not-held"
+  /** A post this identity signed itself (#1608): handed to `BuzzMentionSink.ownPost`, never admitted. */
+  | "own-post"
 ;
 
 /** A rejection as the tally keys it: one of the fixed reasons, or a refusal with its reason code. */
@@ -2290,6 +2300,15 @@ class BuzzMentionSubscription {
         ...bounds,
       });
     }
+    // This identity's own posts (#1608): a direct reply it sent outside its channel's reply tool closes the turn it names.
+    // Bounded to a recent window, so a start does not replay every post it ever made.
+    filters.push({
+      kinds: [BUZZ_MENTION_KIND],
+      authors: [this.#pubkey],
+      "#h": this.#rooms,
+      ...bounds,
+      since: Math.max(since ?? 0, this.#deps.scheduler.nowSeconds() - OWN_POST_WINDOW_SECONDS),
+    });
     return filters;
   }
 
@@ -2466,6 +2485,8 @@ class BuzzMentionSubscription {
       return rejected(reasonCode);
     };
     if (event.kind !== BUZZ_MENTION_KIND) return refuseEvent("event-wrong-kind");
+    // This identity's own post, whatever it p-tags: never admitted as a mention to itself (#1608).
+    if (event.pubkey === this.#pubkey) return this.#ownPost(event);
     // With no `p` tag at all, only a declared owner's message may address this room's CTO.
     // An `e` reply tag does not change that. Any `p` tag keeps the existing mention rule.
     // Exactly one `p`, and it is this identity. The `p` filter is the relay's promise; this is the
@@ -2610,6 +2631,17 @@ class BuzzMentionSubscription {
     if (admission === "ALREADY_DURABLE") return { rejected: "admission-already-durable", admission };
     if (admission === "PRECEDES_BINDING") return { rejected: "admission-precedes-binding", admission };
     return { rejected: null, admission };
+  }
+
+  /** A verified post of this identity's own, for the role it holds; it moves no window and keeps the connection. */
+  #ownPost(event: RelayEvent): BuzzMentionFrameOutcome {
+    const roleKey = this.#binding?.roleKey;
+    try {
+      if (roleKey !== undefined) this.#deps.sink.ownPost?.({ roleKey, event: deepFreeze(event) });
+    } catch {
+      /* the sink reports its own failures; the turn stays as it was */
+    }
+    return rejected("own-post");
   }
 
 }
