@@ -6,7 +6,7 @@ import { afterAll, describe, expect, it } from "vitest";
 
 import { REPLY_KIND_TAG } from "../../src/buzz/buzz-channel.ts";
 import { startDaemonBuzzMentionSubscriber } from "../../src/buzz/buzz-daemon.ts";
-import { BUZZ_SUBSCRIBER_CONFIG_FILENAME, type BuzzRelaySocketHandlers, type BuzzSubscriberScheduler } from "../../src/buzz/buzz-mention-subscriber.ts";
+import { BUZZ_SUBSCRIBER_CONFIG_FILENAME, OWN_POST_WINDOW_SECONDS, type BuzzRelaySocketHandlers, type BuzzSubscriberScheduler } from "../../src/buzz/buzz-mention-subscriber.ts";
 import { startBuzzMessageIngressListener } from "../../src/daemon/agentcpd.ts";
 import { Role, SessionLifecycle, roleKeyFor } from "../../src/domain/types.ts";
 import { IngressGuard } from "../../src/ingress/ingress-guard.ts";
@@ -92,14 +92,29 @@ const start = async () => {
     relay().onFrame(JSON.stringify(["EVENT", req[1], event]));
     await subscriber.settled();
   };
-  /** An owner message admitted for this CTO and shown to it (`SENT`), its turn claimed and unresolved. */
-  const message = async (text: string) => {
+  /** An owner message admitted for this CTO, its turn claimed and unresolved, and unless `show` is false shown to it (`SENT`). */
+  const message = async (text: string, show = true) => {
     const event = finalizeEvent({ kind: 9, created_at: scheduler.nowSeconds(), tags: [["p", ctoPub], ["h", ROOM]], content: text }, owner);
     await relayDelivers(event);
     const queued = deps.messages(roleKey).find((one) => one.eventId === event.id);
     if (queued === undefined) throw new Error("the mention was not admitted");
-    expect(deps.deliver(queued).allowed).toBe(true);
+    if (show) expect(deps.deliver(queued).allowed).toBe(true);
     return { event, messageId: queued.messageId };
+  };
+  /** The CTO restarts: a new session takes the role under a new binding generation and the same Buzz identity. */
+  const rebind = () => {
+    h.clock.advance(1_000);
+    const next = h.cp.sessions.create({ provider: "scripted", model: "cto-next", buzzAddress: ROOM });
+    h.cp.sessions.transition(next.sessionId, SessionLifecycle.READY, "test");
+    const switched = h.cp.bindings.switchTo({ role: Role.PRIMARY_CTO, projectId, sessionId: next.sessionId, reason: "restart", conversation: "REPLACED" });
+    if (!switched.allowed) throw new Error(`rebind failed: ${switched.message}`);
+    h.cp.sessions.transition(session.sessionId, SessionLifecycle.STOPPED, "replaced");
+    const moved = h.cp.sessions.bindBuzzActor(
+      { sessionId: next.sessionId, sessionSecret: next.sessionSecret!, buzzActorId: ctoPub },
+      { isAllowedActor: () => true },
+    );
+    if (!moved.allowed) throw new Error(`actor rebind failed: ${moved.message}`);
+    return next.sessionId;
   };
   /** A post signed by `key`, answering nothing unless its tags say so; it p-tags the owner, as a reply to them does. */
   const post = (key: Uint8Array, tags: string[][], room = ROOM) =>
@@ -114,14 +129,14 @@ const start = async () => {
     subscriber.close();
     await ingress.close();
   };
-  return { h, cto, ctoPub, owner, filters: req.slice(2) as Record<string, unknown>[], relayDelivers, message, post, status, claimRow, claim, settledRecords, rejections: () => subscriber.counters().rejections, close };
+  return { h, cto, ctoPub, owner, sessionId: session.sessionId, rebind, now: () => scheduler.nowSeconds(), filters: req.slice(2) as Record<string, unknown>[], relayDelivers, message, post, status, claimRow, claim, settledRecords, rejections: () => subscriber.counters().rejections, close };
 };
 
 describe("a CTO's direct reply closes the one turn it names", () => {
   it("asks the relay for this identity's own posts on the connection it already holds", async () => {
     const s = await start();
     try {
-      expect(s.filters).toContainEqual({ kinds: [9], authors: [s.ctoPub], "#h": [ROOM] });
+      expect(s.filters).toContainEqual({ kinds: [9], authors: [s.ctoPub], "#h": [ROOM], since: s.now() - OWN_POST_WINDOW_SECONDS });
     } finally {
       await s.close();
     }
@@ -145,11 +160,38 @@ describe("a CTO's direct reply closes the one turn it names", () => {
     }
   }, 30_000);
 
-  it("leaves the turn open for a reply to another message, a root-only tag, another signer, another room, a bad signature or a reply-tool post", async () => {
+  it("closes a turn delivered to an earlier session after the CTO restarted into a new one", async () => {
+    const s = await start();
+    try {
+      const a = await s.message("A: delivered to the first session");
+      const holderOf = () => s.h.cp.db.get<{ binding_generation: number; target_session_id: string }>(
+        "SELECT binding_generation, target_session_id FROM outbox WHERE message_id = ?", [a.messageId])!;
+      const first = holderOf();
+      expect(first.target_session_id).toBe(s.sessionId);
+      const next = s.rebind();
+      expect(next).not.toBe(s.sessionId);
+      // The row stays with the session it was delivered to, as a canonical recovery leaves CEO peer mail on the previous
+      // holder until its carry (`deferPeerMailUntilCarry`): no live holder can complete it any more.
+      s.h.cp.db.run("UPDATE outbox SET binding_generation = ?, target_session_id = ? WHERE message_id = ?",
+        [first.binding_generation, first.target_session_id, a.messageId]);
+      expect(s.status(a.messageId)).toBe("SENT");
+      expect(open(s.claim(a.messageId))).toEqual(OPEN);
+
+      const reply = s.post(s.cto, [["e", a.event.id, "", "reply"]]);
+      await s.relayDelivers(reply);
+      expect(s.status(a.messageId)).toBe("ACKED");
+      expect(s.claim(a.messageId)).toMatchObject({ settledAt: expect.any(String), settlement: { kind: "ANSWERED_BY_REPLY", replyEventId: reply.id } });
+    } finally {
+      await s.close();
+    }
+  }, 30_000);
+
+  it("leaves the turn open for a reply to another message, a root-only tag, another signer, another room, a bad signature, a reply-tool post, or a message not yet delivered", async () => {
     const s = await start();
     try {
       const a = await s.message("A: implement the retry for the relay");
       const b = await s.message("B: what is the status?");
+      const pending = await s.message("P: not shown yet", false);
       const stranger = generateSecretKey();
       const tampered = { ...s.post(s.cto, [["e", a.event.id, "", "reply"]]), content: "edited after signing" };
       for (const event of [
@@ -163,10 +205,12 @@ describe("a CTO's direct reply closes the one turn it names", () => {
         tampered,
         // The reply tool's own post: its receipt, not this path, closes what it answers.
         s.post(s.cto, [["e", a.event.id, "", "reply"], [REPLY_KIND_TAG, "report"]]),
+        s.post(s.cto, [["e", pending.event.id, "", "reply"]]),
       ]) await s.relayDelivers(event);
 
-      expect([s.status(a.messageId), s.status(b.messageId)]).toEqual(["SENT", "ACKED"]);
+      expect([s.status(a.messageId), s.status(b.messageId), s.status(pending.messageId)]).toEqual(["SENT", "ACKED", "PENDING"]);
       expect(open(s.claim(a.messageId))).toEqual(OPEN);
+      expect(open(s.claim(pending.messageId))).toEqual(OPEN);
       expect(s.settledRecords()).toHaveLength(1);
     } finally {
       await s.close();

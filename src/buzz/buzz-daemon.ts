@@ -7,9 +7,10 @@ import { basename, dirname } from "node:path";
 import type { ControlPlane } from "../app/control-plane.ts";
 import { SELF_CLAIM_EXECUTOR_KIND, canonicalBuzzChannelFor, unsubscribedRoomRefusal, type CanonicalAdoptableSession, type SubscribedBuzzRooms } from "../registry/canonical-self-claim.ts";
 import { BuzzBindChallenges, buzzBindContentOf } from "./buzz-bind-challenge.ts";
-import { applyDirectReply, watchChannelReceipts, type ChannelQueueDeps } from "./buzz-channel-queue.ts";
+import { watchChannelReceipts, type ChannelQueueDeps } from "./buzz-channel-queue.ts";
+import { REPLY_KIND_TAG, replyParentOf } from "./buzz-channel.ts";
 import { appendChannelInbox } from "./buzz-channel-files.ts";
-import { BUZZ_MENTION_ADDRESSED_TO, nativeStallReporter, startBuzzMentionSubscriberFromStateDir, type BuzzMentionAdmission, type BuzzMentionAdmissionReporter, type BuzzMentionAdmissionRequest, type BuzzMentionDeliveryBinding, type BuzzMentionIdentityJudgement, type BuzzMentionRegistry, type BuzzMentionSink, type BuzzMentionStallReport, type BuzzMentionStallReporter, type BuzzMentionStallRouter, type BuzzMentionSubscriberHandle, type BuzzMentionVerdict, type BuzzRelaySocketFactory, type BuzzSubscriberIdentityRooms, type BuzzSubscriberScheduler } from "./buzz-mention-subscriber.ts";
+import { BUZZ_MENTION_ADDRESSED_TO, nativeStallReporter, startBuzzMentionSubscriberFromStateDir, type BuzzMentionAdmission, type BuzzMentionAdmissionReporter, type BuzzMentionAdmissionRequest, type BuzzMentionDeliveryBinding, type BuzzMentionEvent, type BuzzMentionIdentityJudgement, type BuzzMentionRegistry, type BuzzMentionSink, type BuzzMentionStallReport, type BuzzMentionStallReporter, type BuzzMentionStallRouter, type BuzzMentionSubscriberHandle, type BuzzMentionVerdict, type BuzzRelaySocketFactory, type BuzzSubscriberIdentityRooms, type BuzzSubscriberScheduler } from "./buzz-mention-subscriber.ts";
 import { NotificationKind } from "../ceo/production-gate.ts";
 import { type Decision, allow, deny } from "../core/errors.ts";
 import { readCeoRecord } from "../session/ceo-buzz-identity.ts";
@@ -17,7 +18,8 @@ import { isReasonCode, ReasonCode } from "../core/reason-codes.ts";
 import { wholeSecondFloor } from "../db/migrations.ts";
 import { IngressGuard, ingressSignature, type IngressPolicy } from "../ingress/ingress-guard.ts";
 import { BuzzMessageIngress, buzzMessageNonce, buzzMessageSigningRequest, deliverBuzzMessage, ownerMessagePointerOf, type BuzzMentionRouter, type BuzzMessageIngressInput, type BuzzMessageTurnPort, type BuzzPeerRegistry, type CeoTurnDelivery } from "../ingress/buzz-message.ts";
-import { Role, SessionLifecycle, roleKeyFor, type RoleBinding } from "../domain/types.ts";
+import { Role, SessionLifecycle, roleKeyFor, type FailureClass, type RoleBinding } from "../domain/types.ts";
+import { OUTBOX_LIFECYCLE, transition, type OutboxStatus } from "../domain/lifecycles.ts";
 import type { CeoTurnOutcome, GatewayEventSource } from "../runtime/hermes-gateway-conversation.ts";
 import type { RoleConversationPort } from "../mcp/role-conversation.ts";
 import { digestOf, sha256 } from "../core/digest.ts";
@@ -1073,6 +1075,57 @@ const buzzMentionStallRoute = (cp: ControlPlane): BuzzMentionStallRouter => {
   };
 };
 
+/**
+ * #1608 — a CTO's own post seen on its relay subscription, whatever sent it (the buzz CLI, or a reply after the channel forgot
+ * the event), closes the one turn its NIP-10 `reply` marker names, as answered by that post: the turn still unresolved, its
+ * message addressed to `roleKey` and written in the post's room, and the post signed by the Buzz actor that role is bound to.
+ * Never through the holder's session: the turns this is for are old ones whose CTO has since restarted. So, as
+ * `settle_unknown_turn` does, a message still SENT becomes ACKED beside the settlement in one transaction; one not yet
+ * delivered stays open. A lone `root` marker, a reply to another message, or a reply-tool post (`acp-kind`, closed by its own
+ * receipt) closes nothing. A replayed post costs one indexed lookup of its reply target among the unresolved turns.
+ */
+export const settleDirectReply = (cp: ControlPlane, roleKey: string, event: BuzzMentionEvent): boolean => {
+  const parent = replyParentOf(event);
+  const rooms = event.tags.filter((tag) => tag[0] === "h");
+  if (parent === null || rooms.length !== 1 || event.tags.some((tag) => tag[0] === REPLY_KIND_TAG)) return false;
+  const settled = cp.db.txDecision((): Decision<boolean> => {
+    const turn = cp.db.get<{ nonce: string; payload_json: string | null; message_id: string; status: OutboxStatus; failure_class: FailureClass | null }>(
+      `SELECT i.nonce, i.payload_json, o.message_id, o.status, o.failure_class
+         FROM inbound_messages i
+         JOIN outbox o ON o.message_id = json_extract(i.turn_claim_json, '$.turnRequestId')
+        WHERE i.channel = 'buzz' AND i.nonce IN (?, ?) AND json_valid(i.turn_claim_json) = 1
+          AND json_extract(i.turn_claim_json, '$.repliedAt') IS NULL
+          AND json_extract(i.turn_claim_json, '$.noReplyAt') IS NULL
+          AND json_extract(i.turn_claim_json, '$.settledAt') IS NULL
+          AND o.role_key = ? AND o.kind IN ('OWNER_MESSAGE','PEER_MESSAGE')`,
+      [buzzMessageNonce(parent, roleKey), buzzMessageNonce(parent), roleKey],
+    );
+    if (turn === undefined) return allow(ReasonCode.OK, false);
+    let room: unknown = null;
+    try {
+      room = turn.payload_json === null ? null : (JSON.parse(turn.payload_json) as { conversation?: unknown }).conversation;
+    } catch {
+      room = null;
+    }
+    const holder = cp.bindings.active(roleKey);
+    const actor = holder === null ? null : cp.sessions.get(holder.sessionId)?.buzzActorId ?? null;
+    const delivery = outboxDeliveryReadback({ status: turn.status, failureClass: turn.failure_class });
+    // Not yet delivered (PENDING, IN_FLIGHT, or held with its outcome unknown): the CTO may still be shown it.
+    const deliverable = !delivery.delivered && turn.status !== "EXPIRED" && turn.status !== "REJECTED";
+    if (room !== rooms[0]![1] || actor === null || actor !== event.pubkey || deliverable) return allow(ReasonCode.OK, false);
+    if (delivery.delivered && !delivery.completed) {
+      const acked = transition(cp.db, OUTBOX_LIFECYCLE, {
+        from: ["SENT"], to: "ACKED", set: "acked_at = ?", setParams: [cp.clock.nowIso()],
+        where: "message_id = ?", params: [turn.message_id],
+      });
+      if (acked !== 1) return deny(ReasonCode.RESOURCE_COLLISION, "the turn's message was not acknowledged", { messageId: turn.message_id });
+    }
+    const closed = new IngressGuard(cp.db, cp.clock, cp.audit, {}).settleTurn("buzz", turn.nonce, { kind: "ANSWERED_BY_REPLY", replyEventId: event.id });
+    return closed.allowed ? allow(ReasonCode.OK, true) : (closed as unknown as Decision<boolean>);
+  });
+  return settled.allowed && settled.value;
+};
+
 export const startDaemonBuzzMentionSubscriber = (
   cp: ControlPlane,
   stateDir: string,
@@ -1113,9 +1166,8 @@ export const startDaemonBuzzMentionSubscriber = (
       channelQueue.request();
       return verdict;
     },
-    // A CTO's own direct reply closes the one turn it names (#1608), by the same deps the channel's receipts use.
     ownPost: ({ roleKey, event }) => {
-      applyDirectReply(channelQueueDeps, roleKey, event);
+      settleDirectReply(cp, roleKey, event);
     },
   };
   const handle = startBuzzMentionSubscriberFromStateDir(stateDir, {

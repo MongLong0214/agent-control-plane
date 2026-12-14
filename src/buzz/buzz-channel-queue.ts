@@ -6,7 +6,7 @@ import { buzzMessageEventId, ownerMessagePointerOf } from "../ingress/buzz-messa
 import type { TurnSettlement } from "../ingress/ingress-guard.ts";
 import { outboxDeliveryReadback, type HolderIdentity, type OutboxMessage } from "../outbox/outbox.ts";
 import type { ChannelReceipt } from "./buzz-channel.ts";
-import { REPLY_KIND_TAG, alsoAnsweredOf, answeredEventOf, isChannelReceipt, replyParentOf } from "./buzz-channel.ts";
+import { alsoAnsweredOf, answeredEventOf, isChannelReceipt } from "./buzz-channel.ts";
 import { BUZZ_CHANNEL_RECEIPT_SUFFIX, channelDir, readChannelReceipts, receiptVerifies } from "./buzz-channel-files.ts";
 
 /**
@@ -245,28 +245,6 @@ const settleOne = (
     queue.delete(current.eventId);
   }
   return true;
-};
-
-/**
- * A post the CTO signed itself, seen on its relay connection whatever sent it: the buzz CLI, or a reply after the channel
- * forgot the event (#1608). Its NIP-10 `reply` marker alone names the message it answers; that message's turn closes as
- * answered by this post, by a reply receipt's checks (signed by the holder's bound actor, in the message's room), and
- * only once the message reached the CTO (its row SENT). A lone `root` marker or a reply to another message closes nothing,
- * and neither does a post of the reply tool (`acp-kind`), whose own receipt closes what it answers.
- */
-export const applyDirectReply = (
-  deps: ChannelQueueDeps,
-  roleKey: string,
-  event: { readonly id: string; readonly pubkey: string; readonly tags: readonly (readonly string[])[] },
-): boolean => {
-  const parent = replyParentOf(event);
-  const rooms = event.tags.filter((tag) => tag[0] === "h");
-  if (parent === null || rooms.length !== 1 || event.tags.some((tag) => tag[0] === REPLY_KIND_TAG)) return false;
-  const message = deps.messages(roleKey).find((queued) => queued.eventId === parent);
-  if (message === undefined || message.room !== rooms[0]![1] || !message.delivery.delivered || event.pubkey !== deps.boundActor(message.holder)) {
-    return false;
-  }
-  return deps.complete(message, { kind: "ANSWERED_BY_REPLY", replyEventId: event.id }).allowed;
 };
 
 /** Every receipt file beneath the daemon's state directory: its project, its well-formed receipts, and the numbers of the lines skipped. */

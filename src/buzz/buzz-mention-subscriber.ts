@@ -41,6 +41,9 @@ export const BUZZ_SUBSCRIBER_CONFIG_FILENAME = "buzz-nostr-subscriber.json";
 /** Buzz carries a chat message as a NIP-C7 `kind 9`. Nothing else is subscribed to. */
 export const BUZZ_MENTION_KIND = 9;
 
+/** How far back an identity's own posts are asked for (#1608): a direct reply older than this closes nothing on a start. */
+export const OWN_POST_WINDOW_SECONDS = 30 * 24 * 60 * 60;
+
 /**
  * What a subscriber-sourced envelope declares as its recipient class.
  *
@@ -2298,11 +2301,13 @@ class BuzzMentionSubscription {
       });
     }
     // This identity's own posts (#1608): a direct reply it sent outside its channel's reply tool closes the turn it names.
+    // Bounded to a recent window, so a start does not replay every post it ever made.
     filters.push({
       kinds: [BUZZ_MENTION_KIND],
       authors: [this.#pubkey],
       "#h": this.#rooms,
       ...bounds,
+      since: Math.max(since ?? 0, this.#deps.scheduler.nowSeconds() - OWN_POST_WINDOW_SECONDS),
     });
     return filters;
   }
