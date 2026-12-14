@@ -200,7 +200,7 @@ export class RepairService {
         `classification is INFORMATIONAL or SUPERSEDED, and note is not blank and at most ${UNKNOWN_TURN_NOTE_MAX} characters`,
         "the turn has no repliedAt, noReplyAt or settledAt",
         "the turn was claimed more than 24 hours ago",
-        "the turn's message (outbox message_id = its turnRequestId) was delivered or is terminal: SENT, ACKED, EXPIRED or REJECTED, never PENDING or IN_FLIGHT",
+        "the turn's message (outbox message_id = its turnRequestId), when there is one, was delivered or is terminal: SENT, ACKED, EXPIRED or REJECTED, never PENDING or IN_FLIGHT; a turn with no such row (a direct-to-CEO request) has nothing left to deliver",
       ],
     },
     prune_orphan_worktrees: {
@@ -1068,7 +1068,7 @@ export class RepairService {
       checked(old!, row !== undefined && row.received_at < claimedBefore, evidence),
       // A message not yet delivered can still be shown to the CTO (`windowBacklog` reads PENDING rows), so settling its turn
       // would close an instruction the CTO may yet act on.
-      checked(delivered!, ["SENT", "ACKED", "EXPIRED", "REJECTED"].includes(message?.status ?? ""), evidence),
+      checked(delivered!, message === undefined || ["SENT", "ACKED", "EXPIRED", "REJECTED"].includes(message.status), evidence),
     ];
     const acksMessage = message?.status === "SENT" && HOLDER_CLAIMED_KINDS.has(message.kind as MessageKind);
     return { evidence, checks, acksMessage };

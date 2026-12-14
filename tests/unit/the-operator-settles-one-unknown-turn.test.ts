@@ -22,7 +22,7 @@ const NAMED = "nonce, classification and note are the only parameters, and nonce
 const CLASSIFIED = "classification is INFORMATIONAL or SUPERSEDED, and note is not blank and at most 200 characters";
 const UNRESOLVED = "the turn has no repliedAt, noReplyAt or settledAt";
 const OLD = "the turn was claimed more than 24 hours ago";
-const DELIVERED = "the turn's message (outbox message_id = its turnRequestId) was delivered or is terminal: SENT, ACKED, EXPIRED or REJECTED, never PENDING or IN_FLIGHT";
+const DELIVERED = "the turn's message (outbox message_id = its turnRequestId), when there is one, was delivered or is terminal: SENT, ACKED, EXPIRED or REJECTED, never PENDING or IN_FLIGHT; a turn with no such row (a direct-to-CEO request) has nothing left to deliver";
 
 const setup = () => {
   const harness = makeHarness();
@@ -122,7 +122,7 @@ describe("settle_unknown_turn", () => {
     const old = s.turn("buzz-old");
     s.harness.clock.advance(DAY + 60_000);
 
-    expect(unmet(await s.settle({ nonce: "buzz-missing", classification: "INFORMATIONAL", note: "x" }))).toEqual([NAMED, UNRESOLVED, OLD, DELIVERED]);
+    expect(unmet(await s.settle({ nonce: "buzz-missing", classification: "INFORMATIONAL", note: "x" }))).toEqual([NAMED, UNRESOLVED, OLD]);
     expect(unmet(await s.settle({ nonce: old, note: "x" }))).toEqual([NAMED, CLASSIFIED]);
     expect(unmet(await s.settle({ nonce: old, classification: "ANSWERED", note: "x" }))).toEqual([CLASSIFIED]);
     expect(unmet(await s.settle({ nonce: old, classification: "INFORMATIONAL", note: "   " }))).toEqual([CLASSIFIED]);
@@ -178,7 +178,7 @@ describe("settle_unknown_turn", () => {
     expect(s.claim(nonce)).toMatchObject({ settledAt: expect.any(String), settlement: { kind: "OPERATOR_SETTLED_UNKNOWN_TURN", classification: "INFORMATIONAL" } });
   });
 
-  it("refuses a turn whose message is still PENDING, or has no message at all: the CTO may yet be shown it", async () => {
+  it("refuses a turn whose message is still PENDING: the CTO may yet be shown it; settles one with no message row, which has nothing left to deliver", async () => {
     const s = setup();
     const pending = s.turn("buzz-pending", "PENDING");
     const messageId = s.claim(pending)["turnRequestId"] as string;
@@ -187,10 +187,11 @@ describe("settle_unknown_turn", () => {
     const before = s.row(pending)!.turn_claim_json;
 
     expect(unmet(await s.settle({ nonce: pending, classification: "INFORMATIONAL", note: "an FYI" }))).toEqual([DELIVERED]);
-    expect(unmet(await s.settle({ nonce: missing, classification: "INFORMATIONAL", note: "an FYI" }))).toEqual([DELIVERED]);
     expect(s.message(messageId)!.status).toBe("PENDING");
     expect(s.row(pending)!.turn_claim_json).toBe(before);
     expect(s.records()).toEqual([]);
+    expect((await s.settle({ nonce: missing, classification: "INFORMATIONAL", note: "an FYI" })).reasonCode).toBe(ReasonCode.OK);
+    expect(s.claim(missing)).toMatchObject({ settledAt: expect.any(String), settlement: { kind: "OPERATOR_SETTLED_UNKNOWN_TURN" } });
   });
 
   it("a re-delivery of an operator-settled nonce is a replay, and its turn cannot be claimed again", async () => {
