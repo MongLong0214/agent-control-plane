@@ -84,6 +84,11 @@ export const windowPrincipalOf = (kind: string): ChannelPrincipal =>
  * role's known history in its room (the floor the daemon refuses an older mention by: `role_room_memberships.joined_at`,
  * rounded up to the next whole second because Buzz signs whole seconds, else the binding's own creation). An in-band row
  * carries its payload.
+ *
+ * Also an owner or CEO message the daemon holds SENT to the binding's session from before that session's incarnation began
+ * (an earlier incarnation was shown it, and a transfer or restart carried it here with the same id), while the turn its
+ * admission claimed is still open (#1610). It is listed as `redelivered`, for this incarnation and with when it was first
+ * shown, so the channel shows it again: the same row, nonce and turn, nothing re-admitted or reset.
  */
 export const windowBacklog = (db: DaemonReads, projectId: string): WindowRow[] => {
   const roleKey = roleKeyFor(Role.PRIMARY_CTO, { projectId });
@@ -92,14 +97,24 @@ export const windowBacklog = (db: DaemonReads, projectId: string): WindowRow[] =
     [roleKey],
   );
   if (!binding) return [];
+  type Row = { message_id: string; kind: string; run_id: string | null; payload_json: string; created_at: string; seq: number };
   // Read on every ring: role, generation and status by equality and no ORDER BY, through `outbox_role` and never through
   // `outbox_pending` and every project's pending rows. The few rows found are put in order here.
-  const rows = db.all<{ message_id: string; kind: string; run_id: string | null; payload_json: string; created_at: string; seq: number }>(
+  const pending = db.all<Row>(
     `SELECT o.message_id, o.kind, o.run_id, o.payload_json, o.created_at, o.rowid AS seq FROM outbox o
       WHERE o.role_key = ? AND o.binding_generation = ? AND o.status = 'PENDING'
         AND (o.kind IN (${HOLDER_CLAIMED_KIND_SQL}) OR (${inBandRow("o")} AND NOT ${endedRunInstruction("o")}))`,
     [roleKey, binding.binding_generation],
-  ).sort((a, b) => (a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : a.seq - b.seq));
+  );
+  const shownBefore = db.all<Row & { sent_at: string; incarnation: string }>(
+    `SELECT o.message_id, o.kind, o.run_id, o.payload_json, o.created_at, o.rowid AS seq, o.sent_at, s.incarnation FROM outbox o
+       JOIN sessions s ON s.session_id = o.target_session_id
+      WHERE o.role_key = ? AND o.binding_generation = ? AND o.status = 'SENT' AND o.kind IN (${HOLDER_CLAIMED_KIND_SQL})
+        AND o.sent_at < s.created_at`,
+    [roleKey, binding.binding_generation],
+  );
+  const rows: (Row & { sent_at?: string; incarnation?: string })[] = [...pending, ...shownBefore]
+    .sort((a, b) => (a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : a.seq - b.seq));
   const floors = new Map<string, number>();
   const floorOf = (room: string): number => {
     const known = floors.get(room);
@@ -128,6 +143,7 @@ export const windowBacklog = (db: DaemonReads, projectId: string): WindowRow[] =
     }
     const pointer = ownerMessagePointerOf(payload);
     if (pointer === null) continue;
+    if (row.incarnation !== undefined && !turnOpen(db, pointer.sourceChannel, pointer.sourceNonce)) continue;
     const eventId = buzzMessageEventId(pointer.sourceNonce);
     if (seen.has(eventId)) continue;
     const retained = db.get<{ payload_json: string }>("SELECT payload_json FROM buzz_events WHERE event_id = ?", [eventId]);
@@ -142,7 +158,28 @@ export const windowBacklog = (db: DaemonReads, projectId: string): WindowRow[] =
     const room = rooms.length === 1 ? rooms[0]! : "";
     if (room === "" || typeof event.created_at !== "number" || event.created_at < floorOf(room)) continue;
     seen.add(eventId);
-    out.push({ messageId: row.message_id, kind: row.kind, principal, runId: null, event });
+    out.push({
+      messageId: row.message_id, kind: row.kind, principal, runId: null, event,
+      ...(row.incarnation === undefined ? {} : { redelivered: { incarnation: row.incarnation, firstShownAt: row.sent_at! } }),
+    });
   }
   return out;
+};
+
+/**
+ * Whether the turn a Buzz message's admission claimed is still open: claimed, and holding none of `repliedAt`, `noReplyAt` or
+ * `settledAt`. A claim that does not parse is read as open, as the ingress guard reads it.
+ */
+const turnOpen = (db: DaemonReads, channel: string, nonce: string): boolean => {
+  const claimed = db.get<{ turn_claim_json: string | null }>(
+    "SELECT turn_claim_json FROM inbound_messages WHERE channel = ? AND nonce = ?",
+    [channel, nonce],
+  )?.turn_claim_json;
+  if (!claimed) return false;
+  try {
+    const claim = JSON.parse(claimed) as { repliedAt?: unknown; noReplyAt?: unknown; settledAt?: unknown };
+    return claim.repliedAt === undefined && claim.noReplyAt === undefined && claim.settledAt === undefined;
+  } catch {
+    return true;
+  }
 };

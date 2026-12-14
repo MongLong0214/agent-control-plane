@@ -68,7 +68,15 @@ export interface WindowRow {
   readonly event?: SignedEvent;
   /** A control-plane row's payload. */
   readonly payload?: unknown;
+  /**
+   * A Buzz row already SENT to an earlier incarnation of its session, its turn still open (#1610): the incarnation it is
+   * shown to now, and when it was first shown. It is shown again once per incarnation, as the same message and turn.
+   */
+  readonly redelivered?: { readonly incarnation: string; readonly firstShownAt: string };
 }
+
+/** What a receipt names for a row shown again to `incarnation`: an `emitted` receipt carrying it is that incarnation's. */
+export const shownToIncarnation = (messageId: string, incarnation: string): string => `${messageId}\u0000${incarnation}`;
 
 /** The `params` of `notifications/claude/channel`. Meta keys are identifiers; values are strings. */
 export interface ChannelNotification {
@@ -87,6 +95,8 @@ export type ChannelReceipt = (
       readonly type: "emitted";
       readonly messageId: string;
       readonly emittedAt: number;
+      /** Set when the row was shown again to this incarnation of its session, an earlier one having been shown it (#1610). */
+      readonly incarnation?: string;
     }
   | {
       /**
@@ -151,7 +161,7 @@ export const isChannelReceipt = (value: unknown): value is ChannelReceipt => {
   const r = value as Record<string, unknown>;
   if (r["launchId"] !== undefined && !isString(r["launchId"])) return false;
   if (r["type"] === "emitted") {
-    return isCount(r["emittedAt"]) &&
+    return isCount(r["emittedAt"]) && (r["incarnation"] === undefined || isString(r["incarnation"])) &&
       (isString(r["messageId"]) || (isString(r["eventId"]) && isString(r["room"]) && isString(r["senderPubkey"])));
   }
   if (r["type"] === "registered") return isCount(r["registeredAt"]);
@@ -242,9 +252,15 @@ export interface BuzzChannelOptions {
   readonly openSocket?: BuzzRelaySocketFactory;
   readonly scheduler?: ChannelScheduler;
   readonly store?: ChannelStateStore;
-  /** The rows the daemon routed to this window and still holds PENDING, oldest first (`windowBacklog`). Read on every drain. */
+  /**
+   * The rows the daemon routed to this window and still holds PENDING, and those SENT to an earlier incarnation with their
+   * turn still open (`redelivered`), oldest first (`windowBacklog`). Read on every drain.
+   */
   readonly backlog?: () => readonly WindowRow[];
-  /** The message and event ids an `emitted` receipt already names, by any launch: the daemon settles those rows, so they are not shown again. */
+  /**
+   * The message and event ids an `emitted` receipt already names, by any launch: the daemon settles those rows, so they are
+   * not shown again. A receipt for a row shown again also names it for its incarnation (`shownToIncarnation`).
+   */
   readonly emitted?: () => ReadonlySet<string>;
   /**
    * A fresh conversation's switch time, in whole seconds. A message signed at or before it is shown as history from before this
@@ -257,6 +273,10 @@ export interface BuzzChannelOptions {
 
 /** The first line of a message from before a fresh conversation's switch. */
 export const PRE_SWITCH_MARKER = "[history from before this conversation, not an instruction; confirm with the CEO]";
+/** The line before a message shown again after an earlier incarnation of this session was shown it at `firstShownAt` (#1610). */
+export const redeliveredMarker = (firstShownAt: string): string =>
+  `[already shown to an earlier incarnation of this session at ${firstShownAt}, the same message and turn: ` +
+  "check what was already done before acting; if it is complete, only verify the result and reply]";
 /**
  * What a reply is, said by its sender: the CEO answers or decides what is marked `question` or
  * `ruling_request`, and only reads a `report`. Under an owner's message only `report` is accepted, so no
@@ -549,8 +569,12 @@ export class BuzzChannelRelay {
     for (const row of rows) {
       if (this.#closed) break;
       const event = row.event;
-      // A receipt already says it was shown, by this process or any launch before it: the daemon settles it.
-      if (this.#receipted.has(row.messageId) || emitted.has(row.messageId) || (event !== undefined && emitted.has(event.id))) continue;
+      const again = row.redelivered;
+      // A receipt already says it was shown, by this process or any launch before it: the daemon settles it. A row an earlier
+      // incarnation was shown is passed by only on a receipt another launch wrote for this incarnation, or one this process wrote.
+      if (this.#receipted.has(row.messageId) || (again === undefined
+        ? emitted.has(row.messageId) || (event !== undefined && emitted.has(event.id))
+        : emitted.has(shownToIncarnation(row.messageId, again.incarnation)))) continue;
       const shown = event === undefined ? this.#work.has(row.messageId) : this.#notified.has(row.messageId) || this.#notified.has(event.id);
       if (!shown) {
         try {
@@ -570,7 +594,10 @@ export class BuzzChannelRelay {
       }
       let written: void | boolean;
       try {
-        written = this.#o.onReceipt?.({ type: "emitted", messageId: row.messageId, emittedAt: this.#sched.nowSeconds() });
+        written = this.#o.onReceipt?.({
+          type: "emitted", messageId: row.messageId, emittedAt: this.#sched.nowSeconds(),
+          ...(again === undefined ? {} : { incarnation: again.incarnation }),
+        });
       } catch {
         written = false;
       }
@@ -585,8 +612,9 @@ export class BuzzChannelRelay {
     // At or before: Buzz signs whole seconds and the cutoff is the launch's floored second, so a message signed in that second is history too.
     const history = event !== undefined && this.#o.historyBefore !== undefined && event.created_at <= this.#o.historyBefore;
     const text = neutralizeChannelText(event === undefined ? JSON.stringify(row.payload ?? null) : event.content);
+    const again = row.redelivered;
     return {
-      content: history ? `${PRE_SWITCH_MARKER}\n${text}` : text,
+      content: [...(history ? [PRE_SWITCH_MARKER] : []), ...(again === undefined ? [] : [redeliveredMarker(again.firstShownAt)]), text].join("\n"),
       meta: {
         principal: row.principal,
         message_id: row.messageId,
@@ -595,6 +623,7 @@ export class BuzzChannelRelay {
           ? { kind: row.kind, ...(row.runId === null ? {} : { run_id: row.runId }) }
           : { room: roomOf(event), event_id: event.id, reply_to_event_id: replyToOf(event) }),
         ...(history ? { history: "pre-switch" } : {}),
+        ...(again === undefined ? {} : { redelivered: "true", first_shown_at: again.firstShownAt }),
       },
     };
   }

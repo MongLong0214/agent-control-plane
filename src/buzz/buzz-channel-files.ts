@@ -7,6 +7,7 @@ import {
   ACKNOWLEDGE_PROOF_KIND,
   ACKNOWLEDGE_TAG,
   isChannelReceipt,
+  shownToIncarnation,
   type ChannelEventEntry,
   type ChannelReceipt,
   type ChannelState,
@@ -51,7 +52,9 @@ const identityOf = (receipt: ChannelReceipt, stampedLaunchId: unknown): string =
   return receipt.type === "registered"
     ? `registered|${receipt.registeredAt}|${launch}`
     : receipt.type === "emitted"
-      ? "messageId" in receipt ? `emitted|${receipt.messageId}|${launch}` : `emitted|${receipt.room}|${receipt.eventId}|${launch}`
+      ? "messageId" in receipt
+        ? `emitted|${receipt.messageId}|${launch}${receipt.incarnation === undefined ? "" : `|${receipt.incarnation}`}`
+        : `emitted|${receipt.room}|${receipt.eventId}|${launch}`
       : receipt.type === "acknowledged" ? `acknowledged|${receipt.room}|${receipt.eventId}|${receipt.event.pubkey}`
         : `replied|${receipt.room}|${receipt.event.id}`;
 };
@@ -210,10 +213,14 @@ export const watchChannelInbox = (stateDir: string, projectId: string, ring: () 
   }
 };
 
-/** The message and event ids an `emitted` receipt in this project's file names, whatever launch wrote it. */
+/**
+ * The message and event ids an `emitted` receipt in this project's file names, whatever launch wrote it, and for a row shown
+ * again to an incarnation (#1610) that row for that incarnation (`shownToIncarnation`).
+ */
 export const emittedIds = (stateDir: string, projectId: string): Set<string> =>
   new Set(readChannelReceipts(channelReceiptPath(stateDir, projectId)).receipts.flatMap((receipt) =>
-    receipt.type !== "emitted" ? [] : "messageId" in receipt ? [receipt.messageId] : [receipt.eventId]));
+    receipt.type !== "emitted" ? [] : !("messageId" in receipt) ? [receipt.eventId]
+      : receipt.incarnation === undefined ? [receipt.messageId] : [receipt.messageId, shownToIncarnation(receipt.messageId, receipt.incarnation)]));
 
 /**
  * Every well-formed receipt in one file, oldest first, and the 1-based numbers of the lines that were not.
