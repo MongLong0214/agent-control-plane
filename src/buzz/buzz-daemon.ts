@@ -24,7 +24,7 @@ import type { CeoTurnOutcome, GatewayEventSource } from "../runtime/hermes-gatew
 import type { RoleConversationPort } from "../mcp/role-conversation.ts";
 import { digestOf, sha256 } from "../core/digest.ts";
 import { MessageKind } from "../outbox/envelope.ts";
-import { outboxDeliveryReadback } from "../outbox/outbox.ts";
+import { HOLDER_CLAIMED_KIND_SQL, outboxDeliveryReadback } from "../outbox/outbox.ts";
 
 /** #1449 — the daemon's Buzz wiring: mention admission, the subscriber, message ingress and room checks, over the composition root. */
 
@@ -71,6 +71,31 @@ const ringWindow = (databasePath: string, projectId: string, messageIds: readonl
   } catch {
     process.stderr.write("Buzz channel inbox: a ring could not be written; the rows stay pending\n");
   }
+};
+
+/**
+ * Rings a PRIMARY_CTO window's channel after every committed switch that leaves the role ACTIVE (#1610). A switch carries the
+ * role's PENDING and SENT owner and CEO messages to the new holder by id, and the new holder's channel can have run its first
+ * drain before the switch committed: rung, it reads them again. Off the committing call stack; nothing to carry, no ring.
+ */
+export const ringWindowOnBindingSwitch = (cp: Pick<ControlPlane, "bindings" | "config" | "db">): void => {
+  cp.bindings.onSwitch((binding) => {
+    if (binding.role !== Role.PRIMARY_CTO || binding.projectId === null || binding.status !== "ACTIVE") return;
+    const projectId = binding.projectId;
+    setImmediate(() => {
+      let carried: string[];
+      try {
+        carried = cp.db.all<{ message_id: string }>(
+          `SELECT message_id FROM outbox WHERE role_key = ? AND binding_generation = ? AND status IN ('PENDING','SENT')
+              AND kind IN (${HOLDER_CLAIMED_KIND_SQL})`,
+          [binding.roleKey, binding.bindingGeneration],
+        ).map((row) => row.message_id);
+      } catch {
+        return;
+      }
+      ringWindow(cp.config.databasePath, projectId, carried);
+    });
+  });
 };
 
 /** A daemon-owned local hop from the authenticated Buzz relay to the CEO conversation port. */
