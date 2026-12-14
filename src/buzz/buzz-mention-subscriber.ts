@@ -2485,6 +2485,8 @@ class BuzzMentionSubscription {
       return rejected(reasonCode);
     };
     if (event.kind !== BUZZ_MENTION_KIND) return refuseEvent("event-wrong-kind");
+    // This identity's own post, whatever it p-tags: never admitted as a mention to itself (#1608).
+    if (event.pubkey === this.#pubkey) return this.#ownPost(event);
     // With no `p` tag at all, only a declared owner's message may address this room's CTO.
     // An `e` reply tag does not change that. Any `p` tag keeps the existing mention rule.
     // Exactly one `p`, and it is this identity. The `p` filter is the relay's promise; this is the
@@ -2501,7 +2503,6 @@ class BuzzMentionSubscription {
     const recipients = tagValues(event, "p");
     const unmentionedOwner = recipients.length === 0 && this.#deps.ownerAuthors.has(event.pubkey);
     if (!unmentionedOwner && (recipients.length !== 1 || recipients[0] !== this.#pubkey)) {
-      if (event.pubkey === this.#pubkey) return this.#ownPost(event);
       return refuseEvent("event-not-addressed");
     }
     // Exactly one `h`, non-empty. The `h` tag is the Buzz room, and the room is what the answer

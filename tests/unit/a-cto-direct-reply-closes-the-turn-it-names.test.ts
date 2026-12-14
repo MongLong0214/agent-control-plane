@@ -2,13 +2,15 @@ import { chmodSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { finalizeEvent, generateSecretKey, getPublicKey } from "nostr-tools/pure";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 
 import { REPLY_KIND_TAG } from "../../src/buzz/buzz-channel.ts";
+import { appendChannelReceipt } from "../../src/buzz/buzz-channel-files.ts";
 import { startDaemonBuzzMentionSubscriber } from "../../src/buzz/buzz-daemon.ts";
 import { BUZZ_SUBSCRIBER_CONFIG_FILENAME, OWN_POST_WINDOW_SECONDS, type BuzzRelaySocketHandlers, type BuzzSubscriberScheduler } from "../../src/buzz/buzz-mention-subscriber.ts";
 import { startBuzzMessageIngressListener } from "../../src/daemon/agentcpd.ts";
 import { Role, SessionLifecycle, roleKeyFor } from "../../src/domain/types.ts";
+import { buzzMessageNonce } from "../../src/ingress/buzz-message.ts";
 import { IngressGuard } from "../../src/ingress/ingress-guard.ts";
 import { channelQueueDepsFor } from "../../src/ingress/owner-message-ledger.ts";
 import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
@@ -116,9 +118,11 @@ const start = async () => {
     if (!moved.allowed) throw new Error(`actor rebind failed: ${moved.message}`);
     return next.sessionId;
   };
-  /** A post signed by `key`, answering nothing unless its tags say so; it p-tags the owner, as a reply to them does. */
-  const post = (key: Uint8Array, tags: string[][], room = ROOM) =>
-    finalizeEvent({ kind: 9, created_at: scheduler.nowSeconds(), tags: [["h", room], ...tags, ["p", ownerPub]], content: "answered" }, key);
+  /** A post signed by `key`, answering nothing unless its tags say so; it p-tags the owner, as a reply to them does, unless `p` says otherwise. */
+  const post = (key: Uint8Array, tags: string[][], room = ROOM, p = ownerPub) =>
+    finalizeEvent({ kind: 9, created_at: scheduler.nowSeconds(), tags: [["h", room], ...tags, ["p", p]], content: "answered" }, key);
+  /** The channel's `emitted` receipt for a row, as it writes one once it showed the row: the daemon's watcher applies it. */
+  const emitted = (messageId: string) => appendChannelReceipt(dir, projectId, { type: "emitted", messageId, emittedAt: scheduler.nowSeconds() });
   const status = (messageId: string) => h.cp.db.get<{ status: string }>("SELECT status FROM outbox WHERE message_id = ?", [messageId])?.status;
   const claimRow = (messageId: string) => h.cp.db.get<{ nonce: string; turn_claim_json: string }>(
     "SELECT nonce, turn_claim_json FROM inbound_messages WHERE json_extract(turn_claim_json, '$.turnRequestId') = ?", [messageId])!;
@@ -129,7 +133,7 @@ const start = async () => {
     subscriber.close();
     await ingress.close();
   };
-  return { h, cto, ctoPub, owner, sessionId: session.sessionId, rebind, now: () => scheduler.nowSeconds(), filters: req.slice(2) as Record<string, unknown>[], relayDelivers, message, post, status, claimRow, claim, settledRecords, rejections: () => subscriber.counters().rejections, close };
+  return { h, cto, ctoPub, owner, roleKey, emitted, sessionId: session.sessionId, rebind, now: () => scheduler.nowSeconds(), filters: req.slice(2) as Record<string, unknown>[], relayDelivers, message, post, status, claimRow, claim, settledRecords, rejections: () => subscriber.counters().rejections, close };
 };
 
 describe("a CTO's direct reply closes the one turn it names", () => {
@@ -244,6 +248,67 @@ describe("a CTO's direct reply closes the one turn it names", () => {
       expect(s.claimRow(b.messageId).turn_claim_json).toBe(closed);
       expect(outboxRows()).toBe(rows);
       expect(s.settledRecords().map((record) => record["kind"])).toEqual(["OPERATOR_SETTLED_UNKNOWN_TURN", "ANSWERED_BY_REPLY"]);
+    } finally {
+      await s.close();
+    }
+  }, 30_000);
+
+  it("closes the turn a self-addressed post names, and never admits that post as a mention", async () => {
+    const s = await start();
+    try {
+      const a = await s.message("A: an FYI");
+      const counts = () => s.h.cp.db.get<{ inbound: number; outbox: number }>(
+        "SELECT (SELECT COUNT(*) FROM inbound_messages) AS inbound, (SELECT COUNT(*) FROM outbox) AS outbox")!;
+      const before = counts();
+      const reply = s.post(s.cto, [["e", a.event.id, "", "reply"]], ROOM, s.ctoPub);
+      await s.relayDelivers(reply);
+
+      expect(s.status(a.messageId)).toBe("ACKED");
+      expect(s.claim(a.messageId)).toMatchObject({ settlement: { kind: "ANSWERED_BY_REPLY", replyEventId: reply.id } });
+      expect(counts()).toEqual(before);
+      expect(s.h.cp.db.get("SELECT 1 FROM inbound_messages WHERE nonce IN (?, ?)", [buzzMessageNonce(reply.id), buzzMessageNonce(reply.id, s.roleKey)])).toBeUndefined();
+    } finally {
+      await s.close();
+    }
+  }, 30_000);
+
+  it("closes the turn once the receipt path delivers its row, when the reply came while the row was still PENDING", async () => {
+    const s = await start();
+    try {
+      // The channel showed P, the CTO answered it directly, and the emitted receipt is applied only after.
+      const p = await s.message("P: shown, its receipt not yet applied", false);
+      const reply = s.post(s.cto, [["e", p.event.id, "", "reply"]]);
+      await s.relayDelivers(reply);
+      expect(s.status(p.messageId)).toBe("PENDING");
+      expect(open(s.claim(p.messageId))).toEqual(OPEN);
+
+      s.emitted(p.messageId);
+      const deadline = Date.now() + 5_000;
+      while (s.status(p.messageId) !== "ACKED" && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(s.status(p.messageId)).toBe("ACKED");
+      expect(s.claim(p.messageId)).toMatchObject({ settledAt: expect.any(String), settlement: { kind: "ANSWERED_BY_REPLY", replyEventId: reply.id } });
+    } finally {
+      await s.close();
+    }
+  }, 30_000);
+
+  it("takes no write transaction for a replayed reply with nothing left to close", async () => {
+    const s = await start();
+    try {
+      const a = await s.message("A: a question");
+      const reply = s.post(s.cto, [["e", a.event.id, "", "reply"]]);
+      await s.relayDelivers(reply);
+      expect(s.status(a.messageId)).toBe("ACKED");
+
+      const transactions = vi.spyOn(s.h.cp.db, "txDecision");
+      try {
+        // The same reply replayed, and a reply naming an event no turn is waiting on.
+        await s.relayDelivers(reply);
+        await s.relayDelivers(s.post(s.cto, [["e", "ab".repeat(32), "", "reply"]]));
+        expect(transactions).not.toHaveBeenCalled();
+      } finally {
+        transactions.mockRestore();
+      }
     } finally {
       await s.close();
     }
