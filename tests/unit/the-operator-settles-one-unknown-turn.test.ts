@@ -22,13 +22,18 @@ const NAMED = "nonce, classification and note are the only parameters, and nonce
 const CLASSIFIED = "classification is INFORMATIONAL or SUPERSEDED, and note is not blank and at most 200 characters";
 const UNRESOLVED = "the turn has no repliedAt, noReplyAt or settledAt";
 const OLD = "the turn was claimed more than 24 hours ago";
+const DELIVERED = "the turn's message (outbox message_id = its turnRequestId) was delivered or is terminal: SENT, ACKED, EXPIRED or REJECTED, never PENDING or IN_FLIGHT";
 
 const setup = () => {
   const harness = makeHarness();
   const guard = new IngressGuard(harness.cp.db, harness.clock, harness.cp.audit, { buzz: { allowedActors: [OWNER] } });
   const request = (nonce: string) => ({ channel: "buzz" as const, actor: OWNER, conversation: "room", nonce, payload: { type: "BUZZ_MESSAGE", text: nonce } });
-  /** One admitted Buzz message whose turn was claimed and never resolved, delivered as `messageId` when one is named. */
-  const turn = (nonce: string, messageId = `msg_${nonce}`): string => {
+  /** One admitted Buzz message whose turn was claimed and never resolved: its peer message is in `status`, or there is none. */
+  const turn = (nonce: string, status: "SENT" | "PENDING" | "EXPIRED" | null = "SENT"): string => {
+    const messageId = status === null ? `msg_${nonce}` : peerMessage(`peer:${nonce}`);
+    if (status !== null && status !== "PENDING") {
+      harness.cp.db.run("UPDATE outbox SET status = ?, sent_at = ? WHERE message_id = ?", [status, harness.clock.nowIso(), messageId]);
+    }
     expect(guard.admit(request(nonce)).allowed).toBe(true);
     const claimed = guard.claimTurn("buzz", nonce, { turnRequestId: messageId, sessionDigest: "s", promptDigest: "p", bindingDigest: "b" });
     expect(claimed.allowed).toBe(true);
@@ -44,14 +49,17 @@ const setup = () => {
   const unknownTurns = async () =>
     (await harness.cp.doctor.run("system")).findings.find((finding) => finding.code === "TURN_OUTCOME_UNKNOWN")?.observedEvidence["outstanding"] ?? 0;
   /** A peer message for a turn, queued to a bound session: its id is what the turn's claim names. */
+  let target: { roleKey: string; bindingGeneration: number; targetSessionId: string } | null = null;
   const peerMessage = (key: string): string => {
-    const holder = harness.cp.sessions.create({ provider: "scripted", model: "holder" });
-    expect(harness.cp.sessions.transition(holder.sessionId, SessionLifecycle.READY, "test").reasonCode).toBe(ReasonCode.OK);
-    const bound = harness.cp.bindings.bind({ roleKey: roleKeyFor(Role.CEO), role: Role.CEO, sessionId: holder.sessionId });
-    if (!bound.allowed) throw new Error(`binding failed: ${bound.message}`);
+    if (target === null) {
+      const holder = harness.cp.sessions.create({ provider: "scripted", model: "holder" });
+      expect(harness.cp.sessions.transition(holder.sessionId, SessionLifecycle.READY, "test").reasonCode).toBe(ReasonCode.OK);
+      const bound = harness.cp.bindings.bind({ roleKey: roleKeyFor(Role.CEO), role: Role.CEO, sessionId: holder.sessionId });
+      if (!bound.allowed) throw new Error(`binding failed: ${bound.message}`);
+      target = { roleKey: bound.value.roleKey, bindingGeneration: bound.value.bindingGeneration, targetSessionId: holder.sessionId };
+    }
     const queued = harness.cp.outbox.enqueue({
-      idempotencyKey: key, roleKey: bound.value.roleKey, bindingGeneration: bound.value.bindingGeneration,
-      targetSessionId: holder.sessionId, runId: null, kind: MessageKind.PEER_MESSAGE, payload: { text: key },
+      idempotencyKey: key, ...target, runId: null, kind: MessageKind.PEER_MESSAGE, payload: { text: key },
     });
     if (!queued.allowed) throw new Error(`enqueue failed: ${queued.message}`);
     return queued.value.messageId;
@@ -78,15 +86,15 @@ describe("settle_unknown_turn", () => {
 
     const dry = await s.settle({ nonce: first, classification: "SUPERSEDED", note }, true);
     expect(dry.reasonCode).toBe(ReasonCode.OK);
-    expect(dry.allowed && dry.value.changes).toBe(1);
+    expect(dry.allowed && dry.value.changes).toBe(2);
     expect(s.claim(first)["settledAt"]).toBeUndefined();
     expect(s.records()).toEqual([]);
 
     const done = await s.settle({ nonce: first, classification: "SUPERSEDED", note });
     expect(done.reasonCode).toBe(ReasonCode.OK);
-    expect(done.allowed && done.value.changes).toBe(1);
+    expect(done.allowed && done.value.changes).toBe(2);
     expect(s.claim(first)).toMatchObject({
-      turnRequestId: `msg_${first}`,
+      turnRequestId: expect.stringMatching(/^msg_/u),
       settledAt: expect.any(String),
       settlement: { kind: "OPERATOR_SETTLED_UNKNOWN_TURN", classification: "SUPERSEDED", note },
     });
@@ -114,7 +122,7 @@ describe("settle_unknown_turn", () => {
     const old = s.turn("buzz-old");
     s.harness.clock.advance(DAY + 60_000);
 
-    expect(unmet(await s.settle({ nonce: "buzz-missing", classification: "INFORMATIONAL", note: "x" }))).toEqual([NAMED, UNRESOLVED, OLD]);
+    expect(unmet(await s.settle({ nonce: "buzz-missing", classification: "INFORMATIONAL", note: "x" }))).toEqual([NAMED, UNRESOLVED, OLD, DELIVERED]);
     expect(unmet(await s.settle({ nonce: old, note: "x" }))).toEqual([NAMED, CLASSIFIED]);
     expect(unmet(await s.settle({ nonce: old, classification: "ANSWERED", note: "x" }))).toEqual([CLASSIFIED]);
     expect(unmet(await s.settle({ nonce: old, classification: "INFORMATIONAL", note: "   " }))).toEqual([CLASSIFIED]);
@@ -135,9 +143,8 @@ describe("settle_unknown_turn", () => {
 
   it("a turn whose message is still SENT closes whole: the message becomes ACKED in the same settlement", async () => {
     const s = setup();
-    const messageId = s.peerMessage("peer:sent");
-    s.harness.cp.db.run("UPDATE outbox SET status = 'SENT', sent_at = ? WHERE message_id = ?", [s.harness.clock.nowIso(), messageId]);
-    const nonce = s.turn("buzz-sent", messageId);
+    const nonce = s.turn("buzz-sent", "SENT");
+    const messageId = s.claim(nonce)["turnRequestId"] as string;
     s.harness.clock.advance(DAY + 60_000);
     const body = s.message(messageId)!.payload_json;
 
@@ -160,9 +167,8 @@ describe("settle_unknown_turn", () => {
 
   it("a turn whose message already EXPIRED is settled and the message is left as it is", async () => {
     const s = setup();
-    const messageId = s.peerMessage("peer:expired");
-    s.harness.cp.db.run("UPDATE outbox SET status = 'EXPIRED' WHERE message_id = ?", [messageId]);
-    const nonce = s.turn("buzz-expired", messageId);
+    const nonce = s.turn("buzz-expired", "EXPIRED");
+    const messageId = s.claim(nonce)["turnRequestId"] as string;
     s.harness.clock.advance(DAY + 60_000);
 
     const done = await s.settle({ nonce, classification: "INFORMATIONAL", note: "an FYI" });
@@ -170,6 +176,21 @@ describe("settle_unknown_turn", () => {
     expect(done.allowed && done.value.changes).toBe(1);
     expect(s.message(messageId)).toMatchObject({ status: "EXPIRED", acked_at: null });
     expect(s.claim(nonce)).toMatchObject({ settledAt: expect.any(String), settlement: { kind: "OPERATOR_SETTLED_UNKNOWN_TURN", classification: "INFORMATIONAL" } });
+  });
+
+  it("refuses a turn whose message is still PENDING, or has no message at all: the CTO may yet be shown it", async () => {
+    const s = setup();
+    const pending = s.turn("buzz-pending", "PENDING");
+    const messageId = s.claim(pending)["turnRequestId"] as string;
+    const missing = s.turn("buzz-no-message", null);
+    s.harness.clock.advance(DAY + 60_000);
+    const before = s.row(pending)!.turn_claim_json;
+
+    expect(unmet(await s.settle({ nonce: pending, classification: "INFORMATIONAL", note: "an FYI" }))).toEqual([DELIVERED]);
+    expect(unmet(await s.settle({ nonce: missing, classification: "INFORMATIONAL", note: "an FYI" }))).toEqual([DELIVERED]);
+    expect(s.message(messageId)!.status).toBe("PENDING");
+    expect(s.row(pending)!.turn_claim_json).toBe(before);
+    expect(s.records()).toEqual([]);
   });
 
   it("a re-delivery of an operator-settled nonce is a replay, and its turn cannot be claimed again", async () => {

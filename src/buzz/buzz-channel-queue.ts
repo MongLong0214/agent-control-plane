@@ -28,6 +28,8 @@ import { BUZZ_CHANNEL_RECEIPT_SUFFIX, channelDir, readChannelReceipts, receiptVe
  *     answered by that reply (#1605); a message the reply does not name is never completed by it.
  *   - `acknowledged`: the CTO marked one message as needing no answer. It is completed by the same checks as a
  *     reply (its proof signed by the bound actor, in the message's room), its turn settled as acknowledged.
+ *   An `acp-also-answers` or acknowledged message is completed only once it reached this CTO: its row already SENT,
+ *   or an `emitted` receipt for it in the file. Until then it is left PENDING and looked at again on a later pass.
  *
  * A receipt is a claim by a file anyone running as this user can append to, so none of it is trusted
  * for what it says about itself: the message is found from the daemon's own rows, the reply's
@@ -73,7 +75,7 @@ export interface ChannelApplyResult {
 const receiptKey = (receipt: ChannelReceipt): string =>
   receipt.type === "registered" ? `registered|${receipt.registeredAt}`
     : receipt.type === "replied" ? `replied|${receipt.room}|${receipt.event.id}`
-      : receipt.type === "acknowledged" ? `acknowledged|${receipt.room}|${receipt.eventId}`
+      : receipt.type === "acknowledged" ? `acknowledged|${receipt.room}|${receipt.eventId}|${receipt.event.pubkey}`
       : "messageId" in receipt ? `emitted|${receipt.messageId}` : `emitted|${receipt.room}|${receipt.eventId}`;
 
 /** A reply is settled for the one message it completed: its key, then the message id after this separator. */
@@ -106,6 +108,15 @@ export const applyChannelReceipts = (
     }
     return queue;
   };
+  // What an `emitted` receipt in this batch says the channel showed: rows by message id, and a pre-#1441 one by room and event.
+  let shown: Set<string> | null = null;
+  const shownHere = (message: ChannelQueueMessage): boolean => {
+    if (shown === null) {
+      shown = new Set(receipts.flatMap((receipt) => !isChannelReceipt(receipt) || receipt.type !== "emitted" ? []
+        : "messageId" in receipt ? [receipt.messageId] : [`${receipt.room}${ROW}${receipt.eventId}`]));
+    }
+    return shown.has(message.messageId) || shown.has(`${message.room}${ROW}${message.eventId}`);
+  };
   for (const receipt of receipts) {
     // One receipt that is not a receipt, or that the queue cannot make sense of, never stops the others.
     if (!isChannelReceipt(receipt)) {
@@ -125,6 +136,9 @@ export const applyChannelReceipts = (
         for (const [eventId, settlement] of named) {
           const target = eventId === null ? undefined : queued().get(eventId);
           if (target === undefined) result.ignored += 1;
+          // A message closed by naming it rather than by answering it must have reached this CTO first, by the daemon's
+          // own record (its row already SENT) or by the channel's `emitted` receipt for it; until then it waits.
+          else if (settlement !== undefined && !target.delivery.delivered && !shownHere(target)) result.ignored += 1;
           else if (!settled.has(`${key}${ROW}${target.messageId}`) && applyReply(deps, receipt, target, result, queued(), settlement)) {
             settled.add(`${key}${ROW}${target.messageId}`);
           }

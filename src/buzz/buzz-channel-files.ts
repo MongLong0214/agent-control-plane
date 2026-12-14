@@ -5,6 +5,7 @@ import { verifyEvent } from "nostr-tools/pure";
 
 import {
   ACKNOWLEDGE_PROOF_KIND,
+  ACKNOWLEDGE_TAG,
   isChannelReceipt,
   type ChannelEventEntry,
   type ChannelReceipt,
@@ -42,7 +43,8 @@ const ensureDir = (stateDir: string): void => {
 
 /**
  * What makes two receipts the same one, by what reads them: the launcher matches `registered` and `emitted` receipts on the
- * launch id they carry, so those are per launch (a registration also by its time); the daemon settles a reply by its event.
+ * launch id they carry, so those are per launch (a registration also by its time); the daemon settles a reply by its event,
+ * and an acknowledgement by its room, the event it names and its signer: one signed by another key is not this one.
  */
 const identityOf = (receipt: ChannelReceipt, stampedLaunchId: unknown): string => {
   const launch = typeof stampedLaunchId === "string" ? stampedLaunchId : "";
@@ -50,7 +52,7 @@ const identityOf = (receipt: ChannelReceipt, stampedLaunchId: unknown): string =
     ? `registered|${receipt.registeredAt}|${launch}`
     : receipt.type === "emitted"
       ? "messageId" in receipt ? `emitted|${receipt.messageId}|${launch}` : `emitted|${receipt.room}|${receipt.eventId}|${launch}`
-      : receipt.type === "acknowledged" ? `acknowledged|${receipt.room}|${receipt.eventId}`
+      : receipt.type === "acknowledged" ? `acknowledged|${receipt.room}|${receipt.eventId}|${receipt.event.pubkey}`
         : `replied|${receipt.room}|${receipt.event.id}`;
 };
 
@@ -74,14 +76,18 @@ export const replyReceiptVerifies = (receipt: Extract<ChannelReceipt, { type: "r
 
 /**
  * The same of an `acknowledged` receipt: its proof is a reaction in exactly the receipt's room to exactly the event it
- * names, whose id and signature verify. The signer is checked against the session's bound actor by the daemon.
+ * names, carrying the signed `acp-ack` marker for that event (so an ordinary ✅ reaction the actor posted is not one),
+ * whose id and signature verify. The signer is checked against the session's bound actor by the daemon.
  */
 export const acknowledgeReceiptVerifies = (receipt: Extract<ChannelReceipt, { type: "acknowledged" }>): boolean => {
   const event = receipt.event;
-  const rooms = event.tags.filter((tag) => tag[0] === "h").map((tag) => tag[1]);
-  const targets = event.tags.filter((tag) => tag[0] === "e").map((tag) => tag[1]);
+  const values = (name: string) => event.tags.filter((tag) => tag[0] === name).map((tag) => tag[1]);
+  const rooms = values("h");
+  const targets = values("e");
+  const marks = values(ACKNOWLEDGE_TAG);
   return event.kind === ACKNOWLEDGE_PROOF_KIND && rooms.length === 1 && rooms[0] === receipt.room &&
-    targets.length === 1 && targets[0] === receipt.eventId && signatureVerifies(event);
+    targets.length === 1 && targets[0] === receipt.eventId && marks.length === 1 && marks[0] === receipt.eventId &&
+    signatureVerifies(event);
 };
 
 /** What the daemon would refuse of a receipt before it looks for its message: a signed proof that does not verify. */

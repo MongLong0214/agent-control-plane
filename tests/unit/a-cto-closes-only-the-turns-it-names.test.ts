@@ -5,7 +5,8 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { finalizeEvent, generateSecretKey, getPublicKey } from "nostr-tools/pure";
 import { afterAll, describe, expect, it } from "vitest";
 
-import { ALSO_ANSWERS_TAG, BuzzChannelRelay, type ChannelReceipt, type SignedEvent, type WindowRow } from "../../src/buzz/buzz-channel.ts";
+import { ACKNOWLEDGE_TAG, ALSO_ANSWERS_TAG, BuzzChannelRelay, type ChannelReceipt, type SignedEvent, type WindowRow } from "../../src/buzz/buzz-channel.ts";
+import { acknowledgeReceiptVerifies, appendChannelReceipt, channelReceiptPath, readChannelReceipts } from "../../src/buzz/buzz-channel-files.ts";
 import { buildChannelMcpServer } from "../../src/buzz/buzz-channel-mcp.ts";
 import { applyChannelReceipts } from "../../src/buzz/buzz-channel-queue.ts";
 import type { BuzzRelaySocketHandlers } from "../../src/buzz/buzz-mention-subscriber.ts";
@@ -128,12 +129,14 @@ const setup = async () => {
   /** The daemon applies every receipt the channel has written so far. */
   const apply = (extra: ChannelReceipt[] = []) => applyChannelReceipts(deps, roleKey, [...receipts, ...extra]);
   /** A CEO-room message admitted for this CTO and shown on its channel: the signed event and its outbox row. */
-  const message = async (text: string, room = ROOM): Promise<{ event: SignedEvent; messageId: string; nonce: string }> => {
+  const message = async (text: string, room = ROOM, show = true): Promise<{ event: SignedEvent; messageId: string; nonce: string }> => {
     const event = finalizeEvent({ kind: 9, created_at: Math.floor(Date.now() / 1000), tags: [["h", room], ["p", ctoPub]], content: text }, ceo);
     expect(JSON.parse((await exchange(listener.socketPath, envelope(event.id, text))).trim())).toMatchObject({ ok: true });
     const row = harness.cp.db.all<{ message_id: string }>("SELECT message_id FROM outbox ORDER BY created_at, rowid").at(-1)!;
-    rows.push({ messageId: row.message_id, kind: "OWNER_MESSAGE", principal: "owner", runId: null, event });
-    await relay.drain();
+    if (show) {
+      rows.push({ messageId: row.message_id, kind: "OWNER_MESSAGE", principal: "owner", runId: null, event });
+      await relay.drain();
+    }
     const nonce = harness.cp.db.get<{ nonce: string }>(
       "SELECT nonce FROM inbound_messages WHERE json_extract(turn_claim_json, '$.turnRequestId') = ?", [row.message_id])!.nonce;
     return { event, messageId: row.message_id, nonce };
@@ -243,12 +246,16 @@ describe("a CTO's turn closes only for the message it names", () => {
       expect(s.claim(a.messageId).repliedAt).toBeUndefined();
       expect(s.settledRecords()).toEqual([{ channel: "buzz", nonce: a.nonce, kind: "ACKNOWLEDGED", ackEventId }]);
 
-      // An acknowledgement of B signed by another key, or whose proof names another event, closes nothing.
-      const proof = (key: Uint8Array, eventId: string) =>
-        finalizeEvent({ kind: 7, created_at: 1_700_000_000, tags: [["h", ROOM], ["e", eventId], ["p", ctoPub]], content: "✅" }, key);
+      // An acknowledgement of B signed by another key, or whose proof names another event, closes nothing; nor does an
+      // ordinary ✅ reaction the bound actor signed to B, which carries no signed `acp-ack` marker.
+      const proof = (key: Uint8Array, eventId: string, marked = true) =>
+        finalizeEvent({ kind: 7, created_at: 1_700_000_000, tags: [["h", ROOM], ["e", eventId], ["p", ctoPub], ...(marked ? [[ACKNOWLEDGE_TAG, eventId]] : [])], content: "✅" }, key);
+      const reaction = { type: "acknowledged", event: proof(cto, b.event.id, false), room: ROOM, eventId: b.event.id, acknowledgedAt: 1 } as const;
+      expect(acknowledgeReceiptVerifies(reaction)).toBe(false);
       s.apply([
         { type: "acknowledged", event: proof(ceo, b.event.id), room: ROOM, eventId: b.event.id, acknowledgedAt: 1 },
         { type: "acknowledged", event: proof(cto, a.event.id), room: ROOM, eventId: b.event.id, acknowledgedAt: 1 },
+        reaction,
       ]);
       expect(s.status(b.messageId)).toBe("SENT");
       expect(open(s.claim(b.messageId))).toEqual(OPEN);
@@ -256,6 +263,50 @@ describe("a CTO's turn closes only for the message it names", () => {
       await s.close();
     }
   }, 30_000);
+
+  it("also_answers and acknowledge wait for a message the daemon has not seen reach this CTO, and close it once it has", async () => {
+    const s = await setup();
+    try {
+      const c = await s.message("C: a question");
+      // Admitted for this CTO, never shown on its channel: no emitted receipt, its row still PENDING.
+      const hidden = await s.message("H: not shown yet", ROOM, false);
+      const other = await s.message("O: not shown either", ROOM, false);
+      const reply = finalizeEvent({ kind: 9, created_at: 1_700_000_000, tags: [["h", ROOM], ["e", c.event.id, "", "reply"], [ALSO_ANSWERS_TAG, hidden.event.id]], content: "answered" }, cto);
+      const ack = finalizeEvent({ kind: 7, created_at: 1_700_000_000, tags: [["h", ROOM], ["e", other.event.id], ["p", ctoPub], [ACKNOWLEDGE_TAG, other.event.id]], content: "✅" }, cto);
+      const named: ChannelReceipt[] = [
+        { type: "replied", event: reply, room: ROOM, parentEventId: c.event.id, ack: "ACCEPTED", repliedAt: 1 },
+        { type: "acknowledged", event: ack, room: ROOM, eventId: other.event.id, acknowledgedAt: 1 },
+      ];
+      s.apply(named);
+      expect([s.status(c.messageId), s.status(hidden.messageId), s.status(other.messageId)]).toEqual(["ACKED", "PENDING", "PENDING"]);
+      expect(open(s.claim(hidden.messageId))).toEqual(OPEN);
+      expect(open(s.claim(other.messageId))).toEqual(OPEN);
+
+      // Once the channel says it showed them, the same receipts close them.
+      s.apply([...named, ...[hidden, other].map((m): ChannelReceipt => ({ type: "emitted", messageId: m.messageId, emittedAt: 2 }))]);
+      expect([s.status(hidden.messageId), s.status(other.messageId)]).toEqual(["ACKED", "ACKED"]);
+      expect(s.claim(hidden.messageId)).toMatchObject({ settlement: { kind: "ANSWERED_BY_REPLY", replyEventId: reply.id } });
+      expect(s.claim(other.messageId)).toMatchObject({ settlement: { kind: "ACKNOWLEDGED", ackEventId: ack.id } });
+    } finally {
+      await s.close();
+    }
+  }, 30_000);
+
+  it("an acknowledgement on file signed by another key does not stand in for this CTO's own", () => {
+    const stateDir = tempDir("acp-ack-receipts-");
+    const target = "ab".repeat(32);
+    const proof = (key: Uint8Array) =>
+      finalizeEvent({ kind: 7, created_at: 1_700_000_000, tags: [["h", ROOM], ["e", target], ["p", ctoPub], [ACKNOWLEDGE_TAG, target]], content: "✅" }, key);
+    const receipt = (key: Uint8Array): ChannelReceipt => ({ type: "acknowledged", event: proof(key), room: ROOM, eventId: target, acknowledgedAt: 1 });
+    appendChannelReceipt(stateDir, "p", receipt(ceo));
+    appendChannelReceipt(stateDir, "p", receipt(cto));
+    appendChannelReceipt(stateDir, "p", receipt(cto));
+    const stored = readChannelReceipts(channelReceiptPath(stateDir, "p")).receipts;
+    expect(stored.map((r) => (r as { event: SignedEvent }).event.pubkey)).toEqual([getPublicKey(ceo), ctoPub]);
+    // An ordinary reaction, with no `acp-ack` marker signed into it, is not written as an acknowledgement at all.
+    const plain = finalizeEvent({ kind: 7, created_at: 1_700_000_000, tags: [["h", ROOM], ["e", target], ["p", ctoPub]], content: "✅" }, cto);
+    expect(() => appendChannelReceipt(stateDir, "p", { type: "acknowledged", event: plain, room: ROOM, eventId: target, acknowledgedAt: 1 })).toThrow();
+  });
 
   it("the session reaches both through the channel's MCP tools: also_answers on reply, and acknowledge", async () => {
     const s = await setup();

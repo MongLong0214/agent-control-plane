@@ -282,6 +282,12 @@ export const ALSO_ANSWERS_TAG = "acp-also-answers";
 /** The kind of an acknowledgement's signed proof: a NIP-25 reaction, never posted. */
 export const ACKNOWLEDGE_PROOF_KIND = 7;
 
+/**
+ * On an acknowledgement's signed proof: `["acp-ack", <event id>]`. What makes the proof an acknowledgement rather than any
+ * reaction the same actor signed to the same event: the daemon accepts only a proof that carries it.
+ */
+export const ACKNOWLEDGE_TAG = "acp-ack";
+
 export interface ReplyInput {
   readonly room: string;
   readonly eventId: string;
@@ -743,7 +749,7 @@ export class BuzzChannelRelay {
     const event = finalizeEvent({
       kind: ACKNOWLEDGE_PROOF_KIND,
       created_at: this.#sched.nowSeconds(),
-      tags: [["h", input.room], ["e", input.eventId], ["p", this.#events.get(input.eventId)!.author]],
+      tags: [["h", input.room], ["e", input.eventId], ["p", this.#events.get(input.eventId)!.author], [ACKNOWLEDGE_TAG, input.eventId]],
       content: "✅",
     }, this.#o.secretKey);
     let written: void | boolean;

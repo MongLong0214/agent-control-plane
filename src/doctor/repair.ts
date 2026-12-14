@@ -200,6 +200,7 @@ export class RepairService {
         `classification is INFORMATIONAL or SUPERSEDED, and note is not blank and at most ${UNKNOWN_TURN_NOTE_MAX} characters`,
         "the turn has no repliedAt, noReplyAt or settledAt",
         "the turn was claimed more than 24 hours ago",
+        "the turn's message (outbox message_id = its turnRequestId) was delivered or is terminal: SENT, ACKED, EXPIRED or REJECTED, never PENDING or IN_FLIGHT",
       ],
     },
     prune_orphan_worktrees: {
@@ -1056,7 +1057,7 @@ export class RepairService {
       classification,
       rationale: note,
     };
-    const [named, classified, unresolved, old] = operation.preconditions;
+    const [named, classified, unresolved, old, delivered] = operation.preconditions;
     const claimedBefore = new Date(Date.parse(this.clock.nowIso()) - UNKNOWN_TURN_MIN_AGE_MS).toISOString();
     const checks = [
       checked(named!, Object.keys(parameters).sort().join(",") === "classification,nonce,note" && claim !== null, evidence),
@@ -1065,6 +1066,9 @@ export class RepairService {
       checked(unresolved!, claim !== null && claim["repliedAt"] === undefined && claim["noReplyAt"] === undefined &&
         claim["settledAt"] === undefined, evidence),
       checked(old!, row !== undefined && row.received_at < claimedBefore, evidence),
+      // A message not yet delivered can still be shown to the CTO (`windowBacklog` reads PENDING rows), so settling its turn
+      // would close an instruction the CTO may yet act on.
+      checked(delivered!, ["SENT", "ACKED", "EXPIRED", "REJECTED"].includes(message?.status ?? ""), evidence),
     ];
     const acksMessage = message?.status === "SENT" && HOLDER_CLAIMED_KINDS.has(message.kind as MessageKind);
     return { evidence, checks, acksMessage };
