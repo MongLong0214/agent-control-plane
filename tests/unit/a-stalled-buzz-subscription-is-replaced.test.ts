@@ -377,11 +377,13 @@ describe("a Buzz subscription that stops being answered on an open connection (#
       expect(f.relay.connections).toHaveLength(1);
       const probes = connection.requests.slice(1);
       expect(probes).toHaveLength(12);
-      // The subscription's own two filters, from the probe's floor: the window its first backlog's
-      // durable answers left, here nothing at all. One page each, bounded by the page limit.
+      // The subscription's own three filters (mentions, the owner's, its own posts), from the probe's
+      // floor: the window its first backlog's durable answers left, here nothing at all. One page
+      // each, bounded by the page limit.
       expect(probes[0]!.filters).toEqual([
         { kinds: [9], "#p": [f.cto.pubkey], "#h": [ROOM], since: 0, limit: LIVENESS_PROBE_PAGE_LIMIT },
         { kinds: [9], authors: [f.owner.pubkey], "#h": [ROOM], since: 0, limit: LIVENESS_PROBE_PAGE_LIMIT },
+        { kinds: [9], authors: [f.cto.pubkey], "#h": [ROOM], since: 0, limit: LIVENESS_PROBE_PAGE_LIMIT },
       ]);
       // Each probe is closed once the relay ends it; the subscription itself stays open.
       expect(connection.closes).toEqual(probes.map((probe) => probe.id));

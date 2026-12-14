@@ -643,6 +643,11 @@ export interface BuzzMentionSink {
    * all leave that event counted as missed, never as delivered.
    */
   held?(request: { readonly roleKey: string; readonly eventId: string }): boolean;
+  /**
+   * A verified post this identity signed itself, seen on its own subscription (#1608). Never a mention: the sink may
+   * close the one turn its `reply` marker names. Its failure is its own and never stops the subscription.
+   */
+  ownPost?(request: { readonly roleKey: string; readonly event: BuzzMentionEvent }): void;
 }
 
 /**
@@ -1262,6 +1267,8 @@ type BuzzMentionRejection =
    */
   | "event-room-not-bound"
   | "role-not-held"
+  /** A post this identity signed itself (#1608): handed to `BuzzMentionSink.ownPost`, never admitted. */
+  | "own-post"
 ;
 
 /** A rejection as the tally keys it: one of the fixed reasons, or a refusal with its reason code. */
@@ -2290,6 +2297,13 @@ class BuzzMentionSubscription {
         ...bounds,
       });
     }
+    // This identity's own posts (#1608): a direct reply it sent outside its channel's reply tool closes the turn it names.
+    filters.push({
+      kinds: [BUZZ_MENTION_KIND],
+      authors: [this.#pubkey],
+      "#h": this.#rooms,
+      ...bounds,
+    });
     return filters;
   }
 
@@ -2482,6 +2496,7 @@ class BuzzMentionSubscription {
     const recipients = tagValues(event, "p");
     const unmentionedOwner = recipients.length === 0 && this.#deps.ownerAuthors.has(event.pubkey);
     if (!unmentionedOwner && (recipients.length !== 1 || recipients[0] !== this.#pubkey)) {
+      if (event.pubkey === this.#pubkey) return this.#ownPost(event);
       return refuseEvent("event-not-addressed");
     }
     // Exactly one `h`, non-empty. The `h` tag is the Buzz room, and the room is what the answer
@@ -2610,6 +2625,17 @@ class BuzzMentionSubscription {
     if (admission === "ALREADY_DURABLE") return { rejected: "admission-already-durable", admission };
     if (admission === "PRECEDES_BINDING") return { rejected: "admission-precedes-binding", admission };
     return { rejected: null, admission };
+  }
+
+  /** A verified post of this identity's own, for the role it holds; it moves no window and keeps the connection. */
+  #ownPost(event: RelayEvent): BuzzMentionFrameOutcome {
+    const roleKey = this.#binding?.roleKey;
+    try {
+      if (roleKey !== undefined) this.#deps.sink.ownPost?.({ roleKey, event: deepFreeze(event) });
+    } catch {
+      /* the sink reports its own failures; the turn stays as it was */
+    }
+    return rejected("own-post");
   }
 
 }

@@ -7,7 +7,7 @@ import { basename, dirname } from "node:path";
 import type { ControlPlane } from "../app/control-plane.ts";
 import { SELF_CLAIM_EXECUTOR_KIND, canonicalBuzzChannelFor, unsubscribedRoomRefusal, type CanonicalAdoptableSession, type SubscribedBuzzRooms } from "../registry/canonical-self-claim.ts";
 import { BuzzBindChallenges, buzzBindContentOf } from "./buzz-bind-challenge.ts";
-import { watchChannelReceipts, type ChannelQueueDeps } from "./buzz-channel-queue.ts";
+import { applyDirectReply, watchChannelReceipts, type ChannelQueueDeps } from "./buzz-channel-queue.ts";
 import { appendChannelInbox } from "./buzz-channel-files.ts";
 import { BUZZ_MENTION_ADDRESSED_TO, nativeStallReporter, startBuzzMentionSubscriberFromStateDir, type BuzzMentionAdmission, type BuzzMentionAdmissionReporter, type BuzzMentionAdmissionRequest, type BuzzMentionDeliveryBinding, type BuzzMentionIdentityJudgement, type BuzzMentionRegistry, type BuzzMentionSink, type BuzzMentionStallReport, type BuzzMentionStallReporter, type BuzzMentionStallRouter, type BuzzMentionSubscriberHandle, type BuzzMentionVerdict, type BuzzRelaySocketFactory, type BuzzSubscriberIdentityRooms, type BuzzSubscriberScheduler } from "./buzz-mention-subscriber.ts";
 import { NotificationKind } from "../ceo/production-gate.ts";
@@ -1112,6 +1112,10 @@ export const startDaemonBuzzMentionSubscriber = (
       const verdict = await baseSink.admit(request);
       channelQueue.request();
       return verdict;
+    },
+    // A CTO's own direct reply closes the one turn it names (#1608), by the same deps the channel's receipts use.
+    ownPost: ({ roleKey, event }) => {
+      applyDirectReply(channelQueueDeps, roleKey, event);
     },
   };
   const handle = startBuzzMentionSubscriberFromStateDir(stateDir, {
