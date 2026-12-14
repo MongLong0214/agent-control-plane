@@ -1,7 +1,9 @@
 import { afterAll, describe, expect, it } from "vitest";
 
 import { ReasonCode } from "../../src/core/reason-codes.ts";
+import { Role, SessionLifecycle, roleKeyFor } from "../../src/domain/types.ts";
 import { IngressGuard } from "../../src/ingress/ingress-guard.ts";
+import { MessageKind } from "../../src/outbox/envelope.ts";
 import { cleanupTempDirs } from "../helpers/fixtures.ts";
 import { makeHarness } from "../helpers/harness.ts";
 
@@ -25,10 +27,10 @@ const setup = () => {
   const harness = makeHarness();
   const guard = new IngressGuard(harness.cp.db, harness.clock, harness.cp.audit, { buzz: { allowedActors: [OWNER] } });
   const request = (nonce: string) => ({ channel: "buzz" as const, actor: OWNER, conversation: "room", nonce, payload: { type: "BUZZ_MESSAGE", text: nonce } });
-  /** One admitted Buzz message whose turn was claimed and never resolved. */
-  const turn = (nonce: string): string => {
+  /** One admitted Buzz message whose turn was claimed and never resolved, delivered as `messageId` when one is named. */
+  const turn = (nonce: string, messageId = `msg_${nonce}`): string => {
     expect(guard.admit(request(nonce)).allowed).toBe(true);
-    const claimed = guard.claimTurn("buzz", nonce, { turnRequestId: `msg_${nonce}`, sessionDigest: "s", promptDigest: "p", bindingDigest: "b" });
+    const claimed = guard.claimTurn("buzz", nonce, { turnRequestId: messageId, sessionDigest: "s", promptDigest: "p", bindingDigest: "b" });
     expect(claimed.allowed).toBe(true);
     return nonce;
   };
@@ -41,7 +43,22 @@ const setup = () => {
     "SELECT reason_code, evidence_json FROM audit_events WHERE kind = 'INGRESS_TURN_SETTLED' ORDER BY event_id");
   const unknownTurns = async () =>
     (await harness.cp.doctor.run("system")).findings.find((finding) => finding.code === "TURN_OUTCOME_UNKNOWN")?.observedEvidence["outstanding"] ?? 0;
-  return { harness, guard, request, turn, row, claim, settle, records, unknownTurns };
+  /** A peer message for a turn, queued to a bound session: its id is what the turn's claim names. */
+  const peerMessage = (key: string): string => {
+    const holder = harness.cp.sessions.create({ provider: "scripted", model: "holder" });
+    expect(harness.cp.sessions.transition(holder.sessionId, SessionLifecycle.READY, "test").reasonCode).toBe(ReasonCode.OK);
+    const bound = harness.cp.bindings.bind({ roleKey: roleKeyFor(Role.CEO), role: Role.CEO, sessionId: holder.sessionId });
+    if (!bound.allowed) throw new Error(`binding failed: ${bound.message}`);
+    const queued = harness.cp.outbox.enqueue({
+      idempotencyKey: key, roleKey: bound.value.roleKey, bindingGeneration: bound.value.bindingGeneration,
+      targetSessionId: holder.sessionId, runId: null, kind: MessageKind.PEER_MESSAGE, payload: { text: key },
+    });
+    if (!queued.allowed) throw new Error(`enqueue failed: ${queued.message}`);
+    return queued.value.messageId;
+  };
+  const message = (messageId: string) => harness.cp.db.get<{ status: string; acked_at: string | null; payload_json: string }>(
+    "SELECT status, acked_at, payload_json FROM outbox WHERE message_id = ?", [messageId]);
+  return { harness, guard, request, turn, row, claim, settle, records, unknownTurns, peerMessage, message };
 };
 
 /** The preconditions a refusal reports unsatisfied. */
@@ -114,6 +131,45 @@ describe("settle_unknown_turn", () => {
       .toBe(ReasonCode.RESOURCE_COLLISION);
     expect(s.row(answered)!.turn_claim_json).toBe(before);
     expect(s.records()).toEqual([]);
+  });
+
+  it("a turn whose message is still SENT closes whole: the message becomes ACKED in the same settlement", async () => {
+    const s = setup();
+    const messageId = s.peerMessage("peer:sent");
+    s.harness.cp.db.run("UPDATE outbox SET status = 'SENT', sent_at = ? WHERE message_id = ?", [s.harness.clock.nowIso(), messageId]);
+    const nonce = s.turn("buzz-sent", messageId);
+    s.harness.clock.advance(DAY + 60_000);
+    const body = s.message(messageId)!.payload_json;
+
+    const dry = await s.settle({ nonce, classification: "SUPERSEDED", note: "answered in a later thread" }, true);
+    expect(dry.allowed && dry.value.changes).toBe(2);
+    expect(s.message(messageId)!.status).toBe("SENT");
+
+    // The message's status is part of what the plan read, so the in-transaction re-read compares it too.
+    expect(dry.allowed && dry.value.preconditionsChecked[0]!.evidence).toMatchObject({ messageKind: MessageKind.PEER_MESSAGE, messageStatus: "SENT" });
+
+    const done = await s.settle({ nonce, classification: "SUPERSEDED", note: "answered in a later thread" });
+    expect(done.reasonCode).toBe(ReasonCode.OK);
+    expect(done.allowed && done.value.changes).toBe(2);
+    expect(s.message(messageId)).toEqual({ status: "ACKED", acked_at: expect.any(String), payload_json: body });
+    expect(s.claim(nonce)).toMatchObject({
+      settledAt: expect.any(String), settlement: { kind: "OPERATOR_SETTLED_UNKNOWN_TURN", classification: "SUPERSEDED" },
+    });
+    expect(s.records()).toHaveLength(1);
+  });
+
+  it("a turn whose message already EXPIRED is settled and the message is left as it is", async () => {
+    const s = setup();
+    const messageId = s.peerMessage("peer:expired");
+    s.harness.cp.db.run("UPDATE outbox SET status = 'EXPIRED' WHERE message_id = ?", [messageId]);
+    const nonce = s.turn("buzz-expired", messageId);
+    s.harness.clock.advance(DAY + 60_000);
+
+    const done = await s.settle({ nonce, classification: "INFORMATIONAL", note: "an FYI" });
+    expect(done.reasonCode).toBe(ReasonCode.OK);
+    expect(done.allowed && done.value.changes).toBe(1);
+    expect(s.message(messageId)).toMatchObject({ status: "EXPIRED", acked_at: null });
+    expect(s.claim(nonce)).toMatchObject({ settledAt: expect.any(String), settlement: { kind: "OPERATOR_SETTLED_UNKNOWN_TURN", classification: "INFORMATIONAL" } });
   });
 
   it("a re-delivery of an operator-settled nonce is a replay, and its turn cannot be claimed again", async () => {

@@ -193,8 +193,8 @@ export class RepairService {
       description:
         "Settle one Buzz turn whose outcome was never recorded: parameters nonce, classification (INFORMATIONAL or SUPERSEDED) and note (the evidence, e.g. the later event that covered it)",
       expectedEffect:
-        "exactly that turn's claim gets settledAt and an OPERATOR_SETTLED_UNKNOWN_TURN settlement with the classification and note, an INGRESS_TURN_SETTLED record is written, and the doctor stops counting it",
-      undo: "none; the claim, its identity and the admitted payload stay in the row",
+        "exactly that turn's claim gets settledAt and an OPERATOR_SETTLED_UNKNOWN_TURN settlement with the classification and note, an INGRESS_TURN_SETTLED record is written, and the doctor stops counting it; its owner or peer message, when still SENT, becomes ACKED with it (one EXPIRED or otherwise terminal is left as it is)",
+      undo: "none; the claim, its identity, the admitted payload and the message body stay in their rows",
       preconditions: [
         "nonce, classification and note are the only parameters, and nonce names a claimed Buzz turn",
         `classification is INFORMATIONAL or SUPERSEDED, and note is not blank and at most ${UNKNOWN_TURN_NOTE_MAX} characters`,
@@ -986,7 +986,7 @@ export class RepairService {
     return {
       preconditions: planned.checks,
       perform: async (dryRun) => {
-        if (dryRun) return { changes: 1, evidence: planned.evidence };
+        if (dryRun) return { changes: planned.acksMessage ? 2 : 1, evidence: planned.evidence };
         const settled = this.db.txDecision((): Decision<void> => {
           const current = this.readUnknownTurn(operation, request.parameters);
           const unmet = current.checks.filter((check) => !check.satisfied).map((check) => check.precondition);
@@ -995,6 +995,20 @@ export class RepairService {
               planned: planned.evidence, observed: current.evidence, unmet,
             });
           }
+          // The whole delivery closes, as an acknowledgement closes it: a message still SENT for this turn becomes ACKED
+          // beside the settlement. Not through `completeForHolder`, whose exact-holder fence refuses a row whose holder
+          // session has since gone, which is what an old turn's usually is. An EXPIRED or other terminal row stays.
+          if (current.acksMessage) {
+            const acked = transition(this.db, OUTBOX_LIFECYCLE, {
+              from: ["SENT"], to: "ACKED", set: "acked_at = ?", setParams: [this.clock.nowIso()],
+              where: "message_id = ?", params: [current.evidence.turnRequestId],
+            });
+            if (acked !== 1) {
+              return deny(ReasonCode.REPAIR_PRECONDITION_UNMET, "the turn's message was not acknowledged; nothing changed", {
+                messageId: current.evidence.turnRequestId, acked,
+              });
+            }
+          }
           return new IngressGuard(this.db, this.clock, this.audit, {}).settleTurn("buzz", current.evidence.nonce, {
             kind: "OPERATOR_SETTLED_UNKNOWN_TURN",
             classification: current.evidence.classification as "INFORMATIONAL" | "SUPERSEDED",
@@ -1002,7 +1016,7 @@ export class RepairService {
           });
         });
         if (!settled.allowed) return { changes: 0, evidence: planned.evidence, refusal: settled as Decision<never> };
-        return { changes: 1, evidence: planned.evidence };
+        return { changes: planned.acksMessage ? 2 : 1, evidence: planned.evidence };
       },
     };
   }
@@ -1022,12 +1036,19 @@ export class RepairService {
     } catch {
       claim = null;
     }
+    const turnRequestId = typeof claim?.["turnRequestId"] === "string" ? claim["turnRequestId"] : null;
+    // The owner or peer message this turn was delivered as: its id is the claim's turn request id.
+    const message = turnRequestId === null ? undefined : this.db.get<{ kind: string; status: string }>(
+      `SELECT kind, status FROM outbox WHERE message_id = ?`, [turnRequestId],
+    );
     // The note under `rationale`, which the audit log scrubs rather than refuses: it is free text.
     const evidence = {
       nonce,
       found: row !== undefined,
       claimed: claim !== null,
-      turnRequestId: typeof claim?.["turnRequestId"] === "string" ? claim["turnRequestId"] : null,
+      turnRequestId,
+      messageKind: message?.kind ?? null,
+      messageStatus: message?.status ?? null,
       receivedAt: row?.received_at ?? null,
       repliedAt: claim?.["repliedAt"] ?? null,
       noReplyAt: claim?.["noReplyAt"] ?? null,
@@ -1045,7 +1066,8 @@ export class RepairService {
         claim["settledAt"] === undefined, evidence),
       checked(old!, row !== undefined && row.received_at < claimedBefore, evidence),
     ];
-    return { evidence, checks };
+    const acksMessage = message?.status === "SENT" && HOLDER_CLAIMED_KINDS.has(message.kind as MessageKind);
+    return { evidence, checks, acksMessage };
   }
 
   private readBacklogCeoNotice(operation: RepairOperation, parameters: Record<string, string>) {
