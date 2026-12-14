@@ -93,6 +93,7 @@ import {
   currentBindingsForRoles,
   judgeBuzzMentionIdentity,
   rejudgeBuzzMentionSubscriberOnBindingSwitch,
+  ringWindowOnBindingSwitch,
   startDaemonBuzzMentionSubscriber,
   subscribedBuzzRoomsFrom,
   wakeRoleHolder,
@@ -255,6 +256,8 @@ export const startDaemonMcpListeners = async (
     ids: messageIds ?? [],
   }));
   void cp.outbox.wakeInBandPending();
+  // A switch carries the role's owner and CEO messages to the new holder: its window's channel is rung to read them (#1610).
+  ringWindowOnBindingSwitch(cp);
   return listeners;
 };
 

@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { BuzzChannelRelay, channelCarryOf, type ChannelCarry, type ChannelNotification } from "../buzz/buzz-channel.ts";
 import { CHANNEL_WORKER_ENV, runBuzzChannelFront, type WorkerToFront } from "../buzz/buzz-channel-front.ts";
 import { buildChannelMcpServer, emitChannelNotification } from "../buzz/buzz-channel-mcp.ts";
-import { windowReader } from "../buzz/buzz-channel-daemon-reads.ts";
+import { redeliveryReader, windowReader } from "../buzz/buzz-channel-daemon-reads.ts";
 import { appendChannelReceipt, emittedIds, fileChannelStateStore, trimChannelReceipts, watchChannelInbox } from "../buzz/buzz-channel-files.ts";
 import { loadBuzzSubscriberKey, readBuzzSubscriberConfig } from "../buzz/buzz-mention-subscriber.ts";
 
@@ -152,6 +152,7 @@ export const runBuzzChannel = async (argv: readonly string[]): Promise<number> =
       // What the daemon routed to this window, read from its database (opened for each read and closed again, so a deploy
       // finds no holder) at the first drain and whenever the daemon rings the inbox.
       backlog: windowReader(args.stateDir, args.projectId),
+      redeliverable: redeliveryReader(args.stateDir),
       emitted: () => emittedIds(args.stateDir, args.projectId),
       ...(args.historyBefore === null ? {} : { historyBefore: args.historyBefore }),
       ...(carry === null ? {} : { carry }),

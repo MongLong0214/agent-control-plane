@@ -1,14 +1,14 @@
-import { chmodSync, writeFileSync } from "node:fs";
+import { chmodSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { finalizeEvent, generateSecretKey, getPublicKey } from "nostr-tools/pure";
 import { afterAll, describe, expect, it } from "vitest";
 
 import { BuzzChannelRelay, nativeChannelScheduler, type ChannelNotification, type ChannelState, type ChannelStateStore, type SignedEvent } from "../../src/buzz/buzz-channel.ts";
-import { windowBacklog } from "../../src/buzz/buzz-channel-daemon-reads.ts";
-import { appendChannelReceipt, channelReceiptPath, emittedIds, readChannelReceipts } from "../../src/buzz/buzz-channel-files.ts";
+import { stillRedelivered, windowBacklog } from "../../src/buzz/buzz-channel-daemon-reads.ts";
+import { appendChannelReceipt, channelInboxPath, channelReceiptPath, emittedIds, readChannelReceipts, watchChannelInbox } from "../../src/buzz/buzz-channel-files.ts";
 import { applyChannelReceipts } from "../../src/buzz/buzz-channel-queue.ts";
-import { startDaemonBuzzMentionSubscriber } from "../../src/buzz/buzz-daemon.ts";
+import { ringWindowOnBindingSwitch, startDaemonBuzzMentionSubscriber } from "../../src/buzz/buzz-daemon.ts";
 import { BUZZ_SUBSCRIBER_CONFIG_FILENAME, type BuzzRelaySocketHandlers, type BuzzSubscriberScheduler } from "../../src/buzz/buzz-mention-subscriber.ts";
 import { startBuzzMessageIngressListener } from "../../src/daemon/agentcpd.ts";
 import { Role, SessionLifecycle, roleKeyFor } from "../../src/domain/types.ts";
@@ -46,7 +46,11 @@ const start = async () => {
   const ownerPub = getPublicKey(owner);
   const cto = generateSecretKey();
   const ctoPub = getPublicKey(cto);
-  const h = makeHarness({ ownerIdentities: [{ channel: "buzz", actor: ownerPub }] });
+  // The daemon's state directory is the channel's: the window's inbox and receipts sit beside its database.
+  const dir = tempDir("acp-reshow-");
+  chmodSync(dir, 0o700);
+  const h = makeHarness({ root: dir, ownerIdentities: [{ channel: "buzz", actor: ownerPub }] });
+  ringWindowOnBindingSwitch(h.cp);
   const { projectId } = await registerFixtureProject(h);
   const roleKey = roleKeyFor(Role.PRIMARY_CTO, { projectId });
   const session = h.cp.sessions.create({ provider: "scripted", model: "cto", buzzAddress: ROOM });
@@ -57,8 +61,6 @@ const start = async () => {
   }
   h.clock.advance(2_000);
 
-  const dir = tempDir("acp-reshow-");
-  chmodSync(dir, 0o700);
   const keyFile = join(dir, "cto.nostr.key");
   writeFileSync(keyFile, `${Buffer.from(cto).toString("hex")}\n`, { mode: 0o600 });
   writeFileSync(join(dir, BUZZ_SUBSCRIBER_CONFIG_FILENAME), JSON.stringify({
@@ -102,8 +104,16 @@ const start = async () => {
     return { event, messageId: queued.messageId };
   };
 
-  /** One launch of the CTO's channel, reading the daemon's rows and writing the receipts the daemon applies. */
-  const channel = async (launchId: string, store: ChannelStateStore = memoryStore()) => {
+  const watches: { close(): void }[] = [];
+  /**
+   * One launch of the CTO's channel, reading the daemon's rows and writing the receipts the daemon applies; with `watch`, its
+   * inbox rings it as the entry's does. `onShown` runs as each notification is written, before the next is.
+   */
+  const channel = async (
+    launchId: string,
+    options: { store?: ChannelStateStore; watch?: boolean; onShown?: (notification: ChannelNotification) => void } = {},
+  ) => {
+    const store = options.store ?? memoryStore();
     const shown: ChannelNotification[] = [];
     let handlers!: BuzzRelaySocketHandlers;
     const instance = new BuzzChannelRelay({
@@ -116,8 +126,10 @@ const start = async () => {
       scheduler: { ...nativeChannelScheduler, nowSeconds: scheduler.nowSeconds },
       backlog: () => windowBacklog(h.cp.db, projectId),
       emitted: () => emittedIds(dir, projectId),
+      redeliverable: (messageId) => stillRedelivered(h.cp.db, messageId),
       onNotification: async (notification) => {
         shown.push(notification);
+        options.onShown?.(notification);
       },
       onReceipt: (receipt) => {
         appendChannelReceipt(dir, projectId, receipt, launchId);
@@ -138,17 +150,23 @@ const start = async () => {
     instance.start();
     handlers.onFrame(JSON.stringify(["AUTH", "challenge"]));
     await instance.settled();
+    if (options.watch === true) watches.push(watchChannelInbox(dir, projectId, () => void instance.drain()));
     await instance.drain();
     return { relay: instance, shown, store };
   };
   /** The daemon applies every receipt the channels have written. */
   const apply = () => applyChannelReceipts(deps, roleKey, readChannelReceipts(channelReceiptPath(dir, projectId)).receipts);
 
-  /** A canonical entitlement transfer: a new incarnation takes the role, and the role's SENT mail is carried to it by id. */
-  const transfer = () => {
-    h.clock.advance(1_000);
+  /** The session a transfer hands the role to, started before the transfer commits. */
+  const successor = () => {
     const next = h.cp.sessions.create({ provider: "scripted", model: "cto-next", buzzAddress: ROOM });
     h.cp.sessions.transition(next.sessionId, SessionLifecycle.READY, "test");
+    return next;
+  };
+  /** A canonical entitlement transfer: a new incarnation takes the role, and the role's SENT mail is carried to it by id. */
+  const transfer = (prepared?: ReturnType<typeof successor>) => {
+    if (prepared === undefined) h.clock.advance(1_000);
+    const next = prepared ?? successor();
     const switched = h.cp.bindings.switchTo({ role: Role.PRIMARY_CTO, projectId, sessionId: next.sessionId, reason: "entitlement transfer", conversation: "REPLACED" });
     if (!switched.allowed) throw new Error(`transfer failed: ${switched.message}`);
     h.cp.sessions.transition(session.sessionId, SessionLifecycle.STOPPED, "replaced");
@@ -167,10 +185,23 @@ const start = async () => {
   const counts = () => h.cp.db.get<{ inbound: number; outbox: number }>(
     "SELECT (SELECT COUNT(*) FROM inbound_messages) AS inbound, (SELECT COUNT(*) FROM outbox) AS outbox")!;
   const close = async () => {
+    for (const watch of watches) watch.close();
     subscriber.close();
     await ingress.close();
   };
-  return { h, projectId, sessionId: session.sessionId, message, relayDelivers, channel, apply, transfer, row, claims, claim, counts, close };
+  const settle = (messageId: string) => new IngressGuard(h.cp.db, h.clock, h.cp.audit, {}).settleTurn("buzz", claims(messageId)[0]!.nonce, {
+    kind: "OPERATOR_SETTLED_UNKNOWN_TURN", classification: "INFORMATIONAL", note: "covered elsewhere",
+  });
+  /** The rows the daemon rang this window's inbox for, oldest first. */
+  const rung = (): string[] => {
+    try {
+      return readFileSync(channelInboxPath(dir, projectId), "utf8").split("\n").filter((line) => line !== "")
+        .map((line) => (JSON.parse(line) as { messageId: string }).messageId);
+    } catch {
+      return [];
+    }
+  };
+  return { h, projectId, sessionId: session.sessionId, rung, message, relayDelivers, channel, apply, successor, transfer, settle, row, claims, claim, counts, close };
 };
 
 describe("a message shown to an earlier incarnation is shown again, as the same turn", () => {
@@ -233,10 +264,7 @@ describe("a message shown to an earlier incarnation is shown again, as the same 
       const pendingTurn = await s.message("B: still open");
       await s.channel("launch-one");
       s.apply();
-      const nonce = s.claims(settled.messageId)[0]!.nonce;
-      expect(new IngressGuard(s.h.cp.db, s.h.clock, s.h.cp.audit, {}).settleTurn("buzz", nonce, {
-        kind: "OPERATOR_SETTLED_UNKNOWN_TURN", classification: "INFORMATIONAL", note: "covered elsewhere",
-      }).allowed).toBe(true);
+      expect(s.settle(settled.messageId).allowed).toBe(true);
       expect(s.row(settled.messageId).status).toBe("SENT");
 
       s.transfer();
@@ -264,8 +292,8 @@ describe("a message shown to an earlier incarnation is shown again, as the same 
       s.apply();
 
       // The same incarnation's channel restarted, by another launch and by the same one: nothing is shown again.
-      const three = await s.channel("launch-three", two.store);
-      const four = await s.channel("launch-two", two.store);
+      const three = await s.channel("launch-three", { store: two.store });
+      const four = await s.channel("launch-two", { store: two.store });
       expect([three.shown, four.shown]).toEqual([[], []]);
 
       expect(await three.relay.reply({ room: ROOM, eventId: b.event.id, kind: "report", text: "in progress; A is under way", alsoAnswers: [a.event.id] })).toMatchObject({ ok: true });
@@ -273,6 +301,89 @@ describe("a message shown to an earlier incarnation is shown again, as the same 
       s.apply();
       expect([a, b, c].map((m) => s.row(m.messageId).status)).toEqual(["ACKED", "ACKED", "ACKED"]);
       expect([a, b, c].map((m) => s.claims(m.messageId).length)).toEqual([1, 1, 1]);
+    } finally {
+      await s.close();
+    }
+  }, 30_000);
+
+  it("a successor channel that drained before the transfer committed is rung by the switch and shows the carried row", async () => {
+    const s = await start();
+    try {
+      const a = await s.message("A: shown to the predecessor");
+      await s.channel("launch-one");
+      s.apply();
+      // The successor's channel is up, and has drained, while the role is still the predecessor's. A watch reports a change
+      // made before it started late, so what admission rang is let through first.
+      const two = await s.channel("launch-two", { watch: true });
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      expect(two.shown).toEqual([]);
+      const before = s.rung().length;
+
+      s.transfer();
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(s.rung().slice(before)).toEqual([a.messageId]);
+      const deadline = Date.now() + 5_000;
+      while (two.shown.length === 0 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(two.shown.map((n) => [n.meta["event_id"], n.meta["redelivered"]])).toEqual([[a.event.id, "true"]]);
+    } finally {
+      await s.close();
+    }
+  }, 30_000);
+
+  it("remembers a message shown again from when it was shown again, so one signed over a day before stays answerable", async () => {
+    const s = await start();
+    try {
+      const a = await s.message("A: an instruction from yesterday");
+      await s.channel("launch-one");
+      s.apply();
+      s.h.clock.advance(25 * 60 * 60 * 1_000);
+      s.transfer();
+
+      const two = await s.channel("launch-two");
+      expect(two.shown).toHaveLength(1);
+      expect(await two.relay.reply({ room: ROOM, eventId: a.event.id, kind: "report", text: "verified" })).toMatchObject({ ok: true });
+      s.apply();
+      expect(s.row(a.messageId).status).toBe("ACKED");
+    } finally {
+      await s.close();
+    }
+  }, 30_000);
+
+  it("does not show a message whose turn was settled while the channel was showing the ones before it", async () => {
+    const s = await start();
+    try {
+      const a = await s.message("A: open");
+      const b = await s.message("B: settled while A is being shown");
+      await s.channel("launch-one");
+      s.apply();
+      s.transfer();
+
+      const two = await s.channel("launch-two", {
+        onShown: (notification) => {
+          if (notification.meta["event_id"] === a.event.id) expect(s.settle(b.messageId).allowed).toBe(true);
+        },
+      });
+      expect(two.shown.map((n) => n.meta["event_id"])).toEqual([a.event.id]);
+      await two.relay.drain();
+      expect(two.shown).toHaveLength(1);
+    } finally {
+      await s.close();
+    }
+  }, 30_000);
+
+  it("shows a message the predecessor received after the successor's session already existed, in the same instant", async () => {
+    const s = await start();
+    try {
+      // The successor's session is created first; the predecessor is then shown A in the same clock instant.
+      const next = s.successor();
+      const a = await s.message("A: received by the predecessor after its successor was created");
+      await s.channel("launch-one");
+      s.apply();
+      expect(s.row(a.messageId).sent_at <= s.h.cp.sessions.require(next.sessionId).createdAt).toBe(true);
+      s.transfer(next);
+
+      const two = await s.channel("launch-two");
+      expect(two.shown.map((n) => [n.meta["event_id"], n.meta["redelivered"]])).toEqual([[a.event.id, "true"]]);
     } finally {
       await s.close();
     }

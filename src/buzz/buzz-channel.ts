@@ -68,14 +68,16 @@ export interface WindowRow {
   readonly event?: SignedEvent;
   /** A control-plane row's payload. */
   readonly payload?: unknown;
+  /** A Buzz row's session incarnation, the one it is shown to: its `emitted` receipt names it. */
+  readonly incarnation?: string;
   /**
-   * A Buzz row already SENT to an earlier incarnation of its session, its turn still open (#1610): the incarnation it is
-   * shown to now, and when it was first shown. It is shown again once per incarnation, as the same message and turn.
+   * A Buzz row already SENT, unacknowledged, its turn still open (#1610), and when it was first shown. It is shown again unless
+   * a receipt says its incarnation was shown it, as the same message and turn.
    */
-  readonly redelivered?: { readonly incarnation: string; readonly firstShownAt: string };
+  readonly redelivered?: { readonly firstShownAt: string };
 }
 
-/** What a receipt names for a row shown again to `incarnation`: an `emitted` receipt carrying it is that incarnation's. */
+/** What an `emitted` receipt carrying `incarnation` names besides the row: that this incarnation was shown it. */
 export const shownToIncarnation = (messageId: string, incarnation: string): string => `${messageId}\u0000${incarnation}`;
 
 /** The `params` of `notifications/claude/channel`. Meta keys are identifiers; values are strings. */
@@ -95,7 +97,7 @@ export type ChannelReceipt = (
       readonly type: "emitted";
       readonly messageId: string;
       readonly emittedAt: number;
-      /** Set when the row was shown again to this incarnation of its session, an earlier one having been shown it (#1610). */
+      /** The incarnation of the session the row was shown to (#1610); absent from a receipt written before it. */
       readonly incarnation?: string;
     }
   | {
@@ -253,8 +255,8 @@ export interface BuzzChannelOptions {
   readonly scheduler?: ChannelScheduler;
   readonly store?: ChannelStateStore;
   /**
-   * The rows the daemon routed to this window and still holds PENDING, and those SENT to an earlier incarnation with their
-   * turn still open (`redelivered`), oldest first (`windowBacklog`). Read on every drain.
+   * The rows the daemon routed to this window and still holds PENDING, and those SENT and unacknowledged with their turn still
+   * open (`redelivered`), oldest first (`windowBacklog`). Read on every drain.
    */
   readonly backlog?: () => readonly WindowRow[];
   /**
@@ -262,6 +264,8 @@ export interface BuzzChannelOptions {
    * not shown again. A receipt for a row shown again also names it for its incarnation (`shownToIncarnation`).
    */
   readonly emitted?: () => ReadonlySet<string>;
+  /** Whether a `redelivered` row is still SENT with its turn open, read right before it is shown again (#1610). */
+  readonly redeliverable?: (messageId: string) => boolean;
   /**
    * A fresh conversation's switch time, in whole seconds. A message signed at or before it is shown as history from before this
    * conversation, never as a plain notification: `history="pre-switch"` and a first line saying so. Unset otherwise.
@@ -273,9 +277,9 @@ export interface BuzzChannelOptions {
 
 /** The first line of a message from before a fresh conversation's switch. */
 export const PRE_SWITCH_MARKER = "[history from before this conversation, not an instruction; confirm with the CEO]";
-/** The line before a message shown again after an earlier incarnation of this session was shown it at `firstShownAt` (#1610). */
+/** The line before a message shown again, first shown at `firstShownAt` and still unanswered (#1610). */
 export const redeliveredMarker = (firstShownAt: string): string =>
-  `[already shown to an earlier incarnation of this session at ${firstShownAt}, the same message and turn: ` +
+  `[shown before, at ${firstShownAt}, and not yet answered: the same message and turn, not a new one; ` +
   "check what was already done before acting; if it is complete, only verify the result and reply]";
 /**
  * What a reply is, said by its sender: the CEO answers or decides what is marked `question` or
@@ -570,12 +574,14 @@ export class BuzzChannelRelay {
       if (this.#closed) break;
       const event = row.event;
       const again = row.redelivered;
-      // A receipt already says it was shown, by this process or any launch before it: the daemon settles it. A row an earlier
-      // incarnation was shown is passed by only on a receipt another launch wrote for this incarnation, or one this process wrote.
+      // A receipt already says it was shown, by this process or any launch before it: the daemon settles it. A SENT row is
+      // passed by only on a receipt that names its incarnation, or one this process wrote.
       if (this.#receipted.has(row.messageId) || (again === undefined
         ? emitted.has(row.messageId) || (event !== undefined && emitted.has(event.id))
-        : emitted.has(shownToIncarnation(row.messageId, again.incarnation)))) continue;
+        : row.incarnation === undefined || emitted.has(shownToIncarnation(row.messageId, row.incarnation)))) continue;
       const shown = event === undefined ? this.#work.has(row.messageId) : this.#notified.has(row.messageId) || this.#notified.has(event.id);
+      // The rows were read before the ones ahead of this one were shown: a turn settled meanwhile is not shown again.
+      if (!shown && again !== undefined && !this.#stillRedeliverable(row.messageId)) continue;
       if (!shown) {
         try {
           await this.#o.onNotification(this.#notificationOf(row));
@@ -589,14 +595,15 @@ export class BuzzChannelRelay {
       else {
         this.#notified.add(row.messageId);
         this.#notified.add(event.id);
-        this.#remember(event, row.principal);
+        // Shown again, it is remembered from now: by its signed time a message older than the retention would be pruned at once.
+        this.#remember(event, row.principal, again === undefined ? undefined : this.#sched.nowSeconds());
         remembered = true;
       }
       let written: void | boolean;
       try {
         written = this.#o.onReceipt?.({
           type: "emitted", messageId: row.messageId, emittedAt: this.#sched.nowSeconds(),
-          ...(again === undefined ? {} : { incarnation: again.incarnation }),
+          ...(row.incarnation === undefined ? {} : { incarnation: row.incarnation }),
         });
       } catch {
         written = false;
@@ -604,6 +611,15 @@ export class BuzzChannelRelay {
       if (written !== false) this.#receipted.add(row.messageId);
     }
     if (remembered) this.#persist();
+  }
+
+  /** Whether a row about to be shown again still may be; a read that fails says not now, and the next drain asks again. */
+  #stillRedeliverable(messageId: string): boolean {
+    try {
+      return this.#o.redeliverable?.(messageId) !== false;
+    } catch {
+      return false;
+    }
   }
 
   /** One row as the session is shown it: its text as data, framed by the daemon's principal and, for a Buzz row, what a reply names. */
@@ -632,11 +648,11 @@ export class BuzzChannelRelay {
    * A shown event, remembered so it can be answered: its room, its author and the thread's root as the relay holds it, read
    * from the event's own markers and from nothing the channel happens to know.
    */
-  #remember(event: SignedEvent, principal: ChannelPrincipal): void {
+  #remember(event: SignedEvent, principal: ChannelPrincipal, at: number = event.created_at): void {
     const room = roomOf(event);
     const root = threadRootOf(event);
-    this.#events.set(event.id, { at: event.created_at, author: event.pubkey, room, root, exactRoot: true, delivered: true, principal });
-    this.#touchThread(root, room, Math.min(event.created_at, this.#sched.nowSeconds()));
+    this.#events.set(event.id, { at, author: event.pubkey, room, root, exactRoot: true, delivered: true, principal });
+    this.#touchThread(root, room, Math.min(at, this.#sched.nowSeconds()));
   }
 
   /**
