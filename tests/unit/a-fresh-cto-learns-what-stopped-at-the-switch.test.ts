@@ -85,7 +85,11 @@ const transcriptOf = (now: number, runs: string): string => {
   return [
     // This conversation's own first prompt, from the switch before: not the owner's.
     user(300, `You are ${PROJECT}'s CTO, a fresh conversation replacing one whose context filled up.\n--- handoff ---\nolder notes\n--- end handoff ---`),
-    ...[1, 2, 3, 4, 5, 6].map((n) => owner(240 - n * 10, `owner message ${n}`)),
+    ...[1, 2, 3, 4].map((n) => owner(240 - n * 10, `owner message ${n}`)),
+    // Typed in the terminal or through Remote Control, the owner's words often arrive as text blocks.
+    ...[5, 6].map((n) => user(240 - n * 10, [{ type: "text", text: `owner message ${n}` }])),
+    user(175, "This session is being continued from a previous conversation that ran out of context. Summary...", { isCompactSummary: true }),
+    user(165, "Another Claude session sent a message:\n<cross-session-message from=\"uds:/x.sock\">done</cross-session-message>"),
     owner(150, `owner message 7 ${"x".repeat(400)}`),
     user(140, `<channel source="acp-buzz-channel" principal="owner">render the trailer</channel>`, { isMeta: true, origin: { kind: "channel" } }),
     tool(130, "toolu_d1", "Bash", { command: `W=${runs}; cd /tmp && ~/.local/bin/detach-run $W/render-a $W/render-a.log python3 render.py --final`, description: "Start the final render" }),

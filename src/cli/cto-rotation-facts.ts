@@ -103,7 +103,7 @@ const readTranscript = (ports: FactsPorts, path: string, projectId: string): Tra
   const text = ports.files.tail ? ports.files.tail(path, TAIL_BYTES) : ports.files.read(path).slice(-TAIL_BYTES);
   const read: Transcript = { uses: [], ends: new Map(), results: new Map(), owner: [] };
   for (const line of text.split("\n")) {
-    let entry: { type?: unknown; timestamp?: unknown; isMeta?: unknown; cwd?: unknown; origin?: { kind?: unknown }; message?: { content?: unknown } };
+    let entry: { type?: unknown; timestamp?: unknown; isMeta?: unknown; isCompactSummary?: unknown; cwd?: unknown; origin?: { kind?: unknown }; message?: { content?: unknown } };
     try { entry = JSON.parse(line) as typeof entry; } catch { continue; }
     if (entry === null || typeof entry !== "object") continue;
     const content = entry.message?.content;
@@ -127,10 +127,16 @@ const readTranscript = (ports: FactsPorts, path: string, projectId: string): Tra
       const status = /<status>(completed|failed|killed)<\/status>/.exec(note)?.[1];
       if (id && status) read.ends.set(id, { status, at });
     }
-    const owner = typeof content === "string" ? content.trim() : "";
+    // What the owner types arrives as a string or, as often, as an array of text blocks; an array that carries a
+    // tool_result is the tool's answer, not the owner. A compaction summary and a relayed peer message are not the owner.
+    const typed = typeof content === "string" ? content
+      : Array.isArray(content) && !(content as Array<{ type?: unknown }>).some((block) => block?.type === "tool_result") ? textOf(content) : "";
+    const owner = typed.trim();
     const kind = entry.origin?.kind;
-    if (owner && entry.isMeta !== true && (kind === undefined || kind === "human") && !/^[<[]/.test(owner) && !owner.includes("<task-notification>")
-      && !owner.includes("--- handoff ---") && !owner.startsWith(`You are ${projectId} CTO.`)) read.owner.push({ at, text: owner });
+    if (owner && entry.isMeta !== true && entry.isCompactSummary !== true && (kind === undefined || kind === "human") && !/^[<[]/.test(owner)
+      && !owner.includes("<task-notification>") && !owner.includes("--- handoff ---") && !owner.startsWith(`You are ${projectId} CTO.`)
+      && !owner.startsWith("This session is being continued from a previous conversation")
+      && !owner.startsWith("Another Claude session sent a message")) read.owner.push({ at, text: owner });
   }
   return read;
 };
