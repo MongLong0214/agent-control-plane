@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -19,6 +19,7 @@ import {
   launchFolderTrust, tmuxChannelDriver,
 } from "../runtime/cto-channel-launch.ts";
 import { readHostProvisionerReason, recordedResidentExitStatus } from "../runtime/host-provisioner-reason.ts";
+import { type SwitchFactsRecorder, switchFactsRecorder } from "./cto-rotation-facts.ts";
 
 /**
  * `agentctl cto` — one operator command group for a project CTO's whole life on this host: list, add, relaunch and
@@ -99,6 +100,8 @@ export interface CtoFiles {
   /** Removes a file or a directory tree. */
   remove(path: string): void;
   mtimeMs(path: string): number | null;
+  /** At most the last `maxBytes` of a file. Without it the file is read whole and cut. */
+  tail?(path: string, maxBytes: number): string;
   /** The path with every symlink resolved, and whether it is a directory; null when it does not exist. Without it a path is taken as given. */
   real?(path: string): { path: string; directory: boolean } | null;
 }
@@ -382,15 +385,17 @@ const idleStep = (ports: CtoPorts, projectId: string, waitMs = 0): CtoStep => {
  * resident's one matched process), then its exit confirmed by its native start token changing. Nothing found by
  * command text is ever signalled. `keepChanneled` leaves a target that already carries the channel running (cto add
  * brings a CTO up; it does not restart one that is up). The stopped identity goes to `stopped`, which the launch's
- * pre-launch check excuses (pid and start token) and nothing else.
+ * pre-launch check excuses (pid and start token) and nothing else. `jobs` (`--fresh`) notes the Bash tool's jobs under
+ * the process before the signal and counts after the exit which ended, kept running or cannot be read; it never refuses.
  */
 const stopStep = (
-  ports: CtoPorts, projectId: string, id = "stop", keepChanneled = false, stopped: ExpectedProcess[] = [],
+  ports: CtoPorts, projectId: string, id = "stop", keepChanneled = false, stopped: ExpectedProcess[] = [], jobs?: SwitchFactsRecorder,
 ): CtoStep => ({
   id,
-  plan: keepChanneled
+  plan: (keepChanneled
     ? "unless the CTO already runs with the acp-buzz-channel, send SIGTERM to its bound session's process (the recorded pid, checked by its native start token), nothing else, and wait for it to exit"
-    : "send SIGTERM to the CTO's bound session's process (the recorded pid, checked by its native start token; for an unbound resident, the one process the shared one-CTO check matches), nothing else, and wait for it to exit",
+    : "send SIGTERM to the CTO's bound session's process (the recorded pid, checked by its native start token; for an unbound resident, the one process the shared one-CTO check matches), nothing else, and wait for it to exit") +
+    (jobs ? "; first note the Bash tool's background jobs under it (one ps), and once it exits count how many ended, kept running or cannot be read, for the new conversation's first prompt" : ""),
   done: async () => {
     const role = await roleProcesses(ports, projectId);
     const target = await stopTargetOf(ports, fresh(ports, projectId), role);
@@ -402,6 +407,8 @@ const stopStep = (
     const target = await stopTargetOf(ports, fresh(ports, projectId), role);
     if (target === null) return ok({ running: false });
     if ("refused" in target) return refused(target.refused);
+    // Before the token is read again for the signal, so the ps does not widen that gap.
+    await jobs?.before(target.pid);
     // Exited is proven only by the kernel: the pid gone, or a readable token that is another process's.
     const exited = async (): Promise<boolean | null> => {
       const live = await livenessOf(ports, target.pid);
@@ -427,7 +434,7 @@ const stopStep = (
       await ports.sleep(POLL_MS);
     }
     stopped.push({ pid: target.pid, startedAt: target.startToken });
-    return ok({ pid: target.pid, tmux: target.tmux });
+    return ok({ pid: target.pid, tmux: target.tmux, ...(jobs ? { jobs: jobs.after() } : {}) });
   },
 });
 
@@ -561,7 +568,7 @@ const readLegacyLauncher = (ports: CtoPorts, projectId: string): { tmux: string 
  * transfer's new one, `claude --session-id <it>` with the handoff as its first prompt (`--resume` once it has a
  * transcript), whose claim takes the transfer.
  */
-interface FreshTarget { prefix: CtoStep[]; next: () => string | null; prompt: () => string | null }
+interface FreshTarget { prefix: CtoStep[]; next: () => string | null; prompt: () => string | null; jobs?: SwitchFactsRecorder }
 const canonicalResumeSteps = (ports: CtoPorts, projectId: string, restart: boolean, freshTarget?: FreshTarget): CtoStep[] => {
   const planned = fresh(ports, projectId);
   const wanted = (record: CtoRecord | null): string | null => (freshTarget ? freshTarget.next() : record?.conversation ?? null);
@@ -716,7 +723,7 @@ const canonicalResumeSteps = (ports: CtoPorts, projectId: string, restart: boole
       if (added.status !== 0) return refused(`claude mcp add acp-cto failed: ${firstLine(added.stderr)}`);
       return ok();
     },
-  }, stopStep(ports, projectId, "stop", !restart, stopped), {
+  }, stopStep(ports, projectId, "stop", !restart, stopped, freshTarget?.jobs), {
     id: "launch",
     plan: `check with the shared one-CTO rule that no process of the role runs but the one this run stopped, then start ${launcher} in tmux and confirm the acp-buzz-channel came up, pressing nothing but its development-channels warning`,
     done: async () => {
@@ -732,7 +739,9 @@ const canonicalResumeSteps = (ports: CtoPorts, projectId: string, restart: boole
       // This launch's own id, in the script tmux is about to start and so in its channel server's every receipt.
       const launchId = ports.newUuid();
       const historyBefore = planned.resume[0] === "--session-id" ? Math.floor(ports.now() / 1000) : undefined;
-      const argv = writeCanonicalLauncher(ports, projectId, planned, launchId, historyBefore);
+      // --fresh: the first prompt (the launcher step's last argument) is made again, now with what the stop found.
+      const prompt = freshTarget && planned.resume[0] === "--session-id" ? freshTarget.prompt() : null;
+      const argv = writeCanonicalLauncher(ports, projectId, prompt === null ? planned : { ...planned, resume: [...planned.resume.slice(0, -1), prompt] }, launchId, historyBefore);
       const tmuxRun = (args: string[]): CtoExecResult => ports.run("tmux", args, { timeoutMs: 10_000 });
       const inSession = tmuxExists(ports, planned.tmux);
       const started = inSession
@@ -917,7 +926,9 @@ const FRESH_IDLE_WAIT_MS = 15 * 60_000;
  * old claude is stopped and the new one started with the channel and the handoff as its first prompt; its acp-cto
  * relay claims, and that claim takes the transfer, the role and the live runs. A canonical CTO is started by its
  * launcher, as relaunch starts it; a resident by ensure-resident, once its request and fleet entry name the new
- * conversation, which fleet recovery then resumes. Running it again continues with the same pending transfer.
+ * conversation, which fleet recovery then resumes. Running it again continues with the same pending transfer. A canonical
+ * CTO's first prompt also carries what ACP read at the switch (`cto-rotation-facts.ts`): the jobs the stop ended or left
+ * running, background subagents that never finished, and the owner's last messages.
  */
 const freshPlan = (ports: CtoPorts, record: CtoRecord): CtoStep[] => {
   const projectId = record.projectId;
@@ -934,6 +945,10 @@ const freshPlan = (ports: CtoPorts, record: CtoRecord): CtoStep[] => {
     if (pending?.from === old) next = pending.to;
     return next;
   };
+  const cwd = cwdOf(record);
+  const jobs = switchFactsRecorder(ports, {
+    projectId, file: join(ports.stateDir, `cto-fresh-${projectId}.jobs.json`), transcript: cwd ? transcriptOf(ports, cwd, old) : null, to: nextOf,
+  });
   const prefix: CtoStep[] = [{
     id: "handoff",
     plan: `read the handoff the CTO wrote to ${handoffFile} (at most ${CTO_HANDOFF_MAX_BYTES} bytes), the new conversation's first prompt`,
@@ -955,10 +970,11 @@ const freshPlan = (ports: CtoPorts, record: CtoRecord): CtoStep[] => {
   }];
   if (record.kind !== "resident") {
     return canonicalResumeSteps(ports, projectId, true, {
-      prefix, next: nextOf, prompt: () => { const text = handoff(); return text === null ? null : freshConversationPrompt(projectId, text); },
+      prefix, next: nextOf, prompt: () => { const text = handoff(); return text === null ? null : freshConversationPrompt(projectId, text, jobs.facts()); }, jobs,
     });
   }
   const requestFile = residentRequestOf(ports, projectId);
+  const factsFile = join(ports.stateDir, `cto-fresh-${projectId}.facts.json`);
   const manifest = join(fleetDir(ports), "manifest.tsv");
   const pointsAt = (conversation: string, line: string): string => {
     const fields = line.split("\t");
@@ -984,7 +1000,15 @@ const freshPlan = (ports: CtoPorts, record: CtoRecord): CtoStep[] => {
       if (ports.files.exists(manifest)) ports.files.replace(manifest, ports.files.read(manifest).split("\n").map((line) => pointsAt(conversation, line)).join("\n"));
       return ok({ conversation });
     },
-  }, stopStep(ports, projectId), residentLaunchStep(ports, projectId),
+  }, stopStep(ports, projectId, "stop", false, [], jobs), {
+    // ensure-resident's provisioner makes a resident's first prompt; it reads these facts when they name its conversation.
+    id: "facts",
+    plan: `write what the stop found to ${factsFile} for the new conversation's first prompt`,
+    run: () => {
+      try { ports.files.replace(factsFile, JSON.stringify({ to: nextOf(), facts: jobs.facts() })); } catch { /* the prompt goes without them */ }
+      return ok({ file: factsFile });
+    },
+  }, residentLaunchStep(ports, projectId),
   claimedStep(ports, projectId, "wait for the new conversation to claim the PRIMARY_CTO role through the pending transfer", nextOf)];
 };
 
@@ -1488,6 +1512,15 @@ export const createCtoPorts = async (input: {
       move: (from, to) => { mkdirSync(dirname(to), { recursive: true, mode: 0o700 }); renameSync(from, to); },
       remove: (path) => rmSync(path, { recursive: true, force: true }),
       mtimeMs: (path) => { try { return statSync(path).mtimeMs; } catch { return null; } },
+      tail: (path, maxBytes) => {
+        const fd = openSync(path, "r");
+        try {
+          const size = fstatSync(fd).size;
+          const bytes = Buffer.alloc(Math.min(size, maxBytes));
+          readSync(fd, bytes, 0, bytes.length, size - bytes.length);
+          return bytes.toString("utf8");
+        } finally { closeSync(fd); }
+      },
       real: (path) => { try { const at = realpathSync(path); return { path: at, directory: statSync(at).isDirectory() }; } catch { return null; } },
     },
     publicKeyOf: (keyFile) => { try { return daemonBuzzSigner(readFileSync(keyFile, "utf8")); } catch { return null; } },
