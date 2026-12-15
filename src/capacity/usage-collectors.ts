@@ -59,8 +59,14 @@ export interface NonInteractiveUsageProbe {
  * chosen without reference to this number is a deadline that happens to be large enough on a
  * healthy day. Measured 2026-08-19 with three healthy providers: 7.4s.
  */
-export const COLLECTOR_TIMEOUT_MS = 45_000;/** The non-interactive read is a local command with no model turn; it answered in ~2s measured. */
-const NON_INTERACTIVE_TIMEOUT_MS = 20_000;
+export const COLLECTOR_TIMEOUT_MS = 45_000;
+/**
+ * The non-interactive read is a local command with no model turn. It answered in ~2 s when measured first; on
+ * 2026-12-15 `claude -p /usage` also printed its session-usage insights and took 19.4 s (24 s wall) on the
+ * deployment host, past the old 20 s, so every reading failed as CAPACITY_SENSOR_FAILED. 35 s leaves room under the
+ * 45 s collector bound together with the two identity reads, whose sum stays capped at COLLECTOR_TIMEOUT_MS.
+ */
+const NON_INTERACTIVE_TIMEOUT_MS = 35_000;
 
 /**
  * `claude -p "/usage"` prints the account windows and spends nothing: measured `num_turns: 0`,
