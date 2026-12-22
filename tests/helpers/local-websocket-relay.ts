@@ -15,8 +15,9 @@ import type { BuzzMentionEvent } from "../../src/buzz/buzz-mention-subscriber.ts
  * connection: `silent` answers and delivers nothing at all, and `noLivePush` still answers every
  * request but stops pushing newly published events to the subscriptions already open on it. A
  * subscription limit and a store-only publish cover the review's other cases: a relay that refuses
- * every probe, and one event the live push skipped while later ones arrived. `until` and `limit`
- * are honoured, so a probe that pages is answered page by page.
+ * every probe, and one event the live push skipped while later ones arrived. `withholdEose` answers
+ * a request's stored events and keeps its `EOSE` until a test releases it: a probe answered late, or
+ * never. `until` and `limit` are honoured, so a probe that pages is answered page by page.
  */
 export interface LocalRelayConnection {
   readonly socket: Socket;
@@ -32,6 +33,12 @@ export interface LocalRelayConnection {
   readonly closes: string[];
   /** Every `REQ` the relay ended with `CLOSED` for the subscription limit, by subscription id. */
   readonly refused: string[];
+  /** How many of the next `REQ`s get their stored events but not their `EOSE`, which waits in `withheld`. */
+  withholdEose: number;
+  /** The `REQ`s whose `EOSE` is withheld, by subscription id, oldest first. */
+  readonly withheld: string[];
+  /** Sends the `EOSE` withheld from `id`. */
+  release(id: string): void;
 }
 
 export interface LocalWebSocketRelay {
@@ -174,7 +181,12 @@ export const startLocalWebSocketRelay = async (
       connection.requests.push({ id, filters });
       connection.subscriptions.set(id, filters);
       for (const event of answer(filters)) say(connection, ["EVENT", id, event]);
-      say(connection, ["EOSE", id]);
+      if (connection.withholdEose > 0) {
+        connection.withholdEose -= 1;
+        connection.withheld.push(id);
+      } else {
+        say(connection, ["EOSE", id]);
+      }
     } else if (message[0] === "EVENT" && relay.onEvent !== null) {
       const event = message[1] as BuzzMentionEvent;
       const answer = relay.onEvent(event, connection);
@@ -206,6 +218,9 @@ export const startLocalWebSocketRelay = async (
       requests: [],
       closes: [],
       refused: [],
+      withholdEose: 0,
+      withheld: [],
+      release: (id) => say(connection, ["EOSE", id]),
     };
     connections.push(connection);
     const state = { buffer: Buffer.alloc(0) };

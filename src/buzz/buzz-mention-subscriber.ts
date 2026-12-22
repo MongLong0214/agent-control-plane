@@ -149,11 +149,25 @@ export const PRECEDES_BINDING_RECORD_LIMIT = 64;
  * None of those three facts is read here. What is read is an answer on this connection: the
  * subscription's own `EOSE` and events, and the `EOSE` of a probe `REQ` sent on the daemon's
  * health tick (`checkLiveness`, every 30 seconds). A probe the relay ends with `CLOSED` (its
- * subscription limit, say) is not one: it says nothing about delivery, so it ages into a stall
- * exactly as a probe never answered does. Three ticks, so one slow answer is not a stall, and an
- * identity that stays unanswered past it is `STALE` in health and doctor.
+ * subscription limit, say) is not one: it says nothing about delivery. It is retired, as is a probe
+ * still unanswered at the next tick (`LIVENESS_PROBE_RETRY_SECONDS`), and the next tick asks again,
+ * so one refused or lost probe is not a stall. The bound counts from the relay's last answer, not
+ * from any probe: three ticks are three chances, and a connection the relay has stopped answering
+ * is replaced at the same bound however many probes it was sent. An identity that stays unanswered
+ * past it is `STALE` in health and doctor.
  */
 export const SUBSCRIPTION_LIVENESS_BOUND_SECONDS = 90;
+
+/**
+ * How long a probe may go unanswered before the next tick retires it and asks again: less than the
+ * tick, so a probe sent just after one tick (a sweep page follows its head check at once) is retired
+ * at the next one. A retired probe whose `EOSE` still comes answers its page if that page is still
+ * the one being asked, and its copies are closed; otherwise it answers nothing.
+ */
+export const LIVENESS_PROBE_RETRY_SECONDS = 20;
+
+/** The most of a relay's `CLOSED` reason a probe refusal report carries. */
+const PROBE_REFUSAL_REASON_MAX = 200;
 
 /**
  * How recently a stored event may have been signed and still not count against the subscription
@@ -820,9 +834,31 @@ export interface BuzzMentionStallReport {
   readonly boundSeconds: number;
   /** Local seconds the outage was found: the episode's identity, until a clean probe sweep ends it. */
   readonly outageSinceSeconds: number;
+  /**
+   * For `UNANSWERED`: the newest probe still waiting for its answer on the connection, its age and how
+   * many frames the relay sent on that connection after it was sent; `null` when none was waiting.
+   */
+  readonly probe: BuzzMentionProbeState | null;
+}
+
+/** One liveness probe as a report names it: never its filters. */
+export interface BuzzMentionProbeState {
+  readonly kind: "HEAD" | "SWEEP";
+  readonly ageSeconds: number;
+  readonly framesSince: number;
 }
 
 export type BuzzMentionStallReporter = (report: BuzzMentionStallReport) => void;
+
+/** A probe the relay ended with `CLOSED`, and the reason it gave, bounded and with control characters replaced. */
+export interface BuzzMentionProbeRefusal {
+  readonly identity: string;
+  readonly kind: "HEAD" | "SWEEP";
+  readonly ageSeconds: number;
+  readonly reason: string;
+}
+
+export type BuzzMentionProbeRefusalReporter = (refusal: BuzzMentionProbeRefusal) => void;
 
 /**
  * Where an outage is routed as an incident (#1283). The route keeps what it owes, durably: a notice
@@ -1082,13 +1118,26 @@ const nativeAdmissionReporter: BuzzMentionAdmissionReporter = (change) => {
  * silence this report exists to end, spelled differently. Health and doctor carry the rest.
  */
 export const nativeStallReporter: BuzzMentionStallReporter = (report) => {
+  const probe = report.probe === null
+    ? "no probe was waiting for an answer"
+    : `its ${report.probe.kind} probe had waited ${report.probe.ageSeconds}s, ` +
+      `and ${report.probe.framesSince} frame(s) arrived on the connection after it was sent`;
   process.stderr.write(
-    `Buzz mention subscriber: ${report.identity} (${report.identityPubkey}) ` +
+    `${new Date().toISOString()} Buzz mention subscriber: ${report.identity} (${report.identityPubkey}) ` +
       (report.cause === "UNANSWERED"
-        ? `had no answer from the relay for ${report.quietSeconds}s on an open connection`
+        ? `had no answer from the relay for ${report.quietSeconds}s on an open connection; ${probe}`
         : "was not delivered stored mentions a liveness probe found on the relay") +
       ` (bound ${report.boundSeconds}s); reconnecting from its preserved window so missed mentions ` +
       "are asked for again.\n",
+  );
+};
+
+/** `process.stderr`: why the relay refused a probe, which nothing else records. */
+export const nativeProbeRefusalReporter: BuzzMentionProbeRefusalReporter = (refusal) => {
+  process.stderr.write(
+    `${new Date().toISOString()} Buzz mention subscriber: ${refusal.identity}'s ${refusal.kind} liveness probe was ` +
+      `refused by the relay after ${refusal.ageSeconds}s with CLOSED: ${JSON.stringify(refusal.reason)}; ` +
+      "the next tick asks again.\n",
   );
 };
 
@@ -1397,6 +1446,23 @@ export type BuzzEventRefusalReporter = (refusal: {
   reasonCode: string;
 }) => void;
 
+/** What a page of a head check or sweep has judged, shared by every probe that asks it. */
+interface ProbeCycle {
+  readonly judged: Set<string>;
+  missedFrom: number | null;
+}
+
+/** One liveness probe `REQ` on one connection (`BuzzMentionSubscription.#probe`). */
+interface LivenessProbe {
+  readonly id: string;
+  readonly kind: "HEAD" | "SWEEP";
+  readonly cycle: ProbeCycle;
+  readonly until: number | null;
+  readonly sentAt: number;
+  readonly framesAtSend: number;
+  readonly returned: Map<string, number>;
+}
+
 interface SubscriptionDeps {
   readonly reportEventRefusal?: BuzzEventRefusalReporter;
   readonly ownerAuthors: ReadonlySet<string>;
@@ -1407,6 +1473,7 @@ interface SubscriptionDeps {
   readonly scheduler: BuzzSubscriberScheduler;
   readonly reportRoleNotHeld: BuzzMentionRoleNotHeldReporter;
   readonly reportStall: BuzzMentionStallReporter;
+  readonly reportProbeRefusal: BuzzMentionProbeRefusalReporter;
   readonly routeStall: BuzzMentionStallRouter | null;
   /** Re-judges one excluded identity against the registry and its siblings; the judgement timer's work. */
   readonly rejudge: (subscription: BuzzMentionSubscription) => void;
@@ -1498,18 +1565,21 @@ class BuzzMentionSubscription {
   /** Local seconds this identity last became admitted: the health anchor before any answer. */
   #admittedAt: number | null = null;
   /**
-   * The probe outstanding on the current connection, if any, one at a time: the tick's head check
-   * (`HEAD`) or the page of the historical sweep that follows it (`SWEEP`). `missedFrom` is the oldest
-   * `created_at` among the stored events it returned that the subscription is not known to have
-   * delivered; `returned` holds every returned event's `created_at` by id, for paging.
+   * The probe the current connection is asking now, if any, one at a time: a page of the tick's head
+   * check (`HEAD`) or of the historical sweep that follows it (`SWEEP`). `cycle` is the head check or
+   * sweep it asks a page of and `until` that page's: two probes with both equal ask the same page.
+   * `returned` holds every returned event's `created_at` by id, for paging. `framesAtSend` is how many
+   * frames the connection had carried when it was sent.
    */
-  #probe: {
-    readonly id: string;
-    readonly kind: "HEAD" | "SWEEP";
-    readonly sentAt: number;
-    missedFrom: number | null;
-    readonly returned: Map<string, number>;
-  } | null = null;
+  #probe: LivenessProbe | null = null;
+  /**
+   * Probes on the current connection the tick retired unanswered after `LIVENESS_PROBE_RETRY_SECONDS`,
+   * for at most the bound. One may still be answered: its events are judged into its own cycle, and
+   * its `EOSE` answers its page while that page is still the one asked. A page's go when it is answered.
+   */
+  readonly #retired = new Map<string, LivenessProbe>();
+  /** Frames the current connection has carried, for what a stall report says about its probe. */
+  #frames = 0;
   #probes = 0;
   /**
    * A probe's subscription id is this, then `h` (a head check) or `s` (a sweep page) and its number; it
@@ -1549,6 +1619,8 @@ class BuzzMentionSubscription {
     readonly sentAt: number;
     readonly judged: Set<string>;
     uncertified: number | null;
+    /** The oldest stored event a probe of its current page found undelivered (`#onProbeEvent`). */
+    missedFrom: number | null;
   } | null = null;
   /**
    * The sweep in progress: the `since` every page of it asks from, the `until` of its next page
@@ -1563,6 +1635,8 @@ class BuzzMentionSubscription {
     readonly startedAt: number;
     readonly judged: Set<string>;
     uncertified: number | null;
+    /** The oldest stored event a probe of its current page found undelivered (`#onProbeEvent`). */
+    missedFrom: number | null;
   } | null = null;
   /** Whether the current connection's subscription has reached `EOSE`; a probe waits for it. */
   #caughtUp = false;
@@ -1773,6 +1847,8 @@ class BuzzMentionSubscription {
     // A sweep or a head check runs on one connection: the replacement's starts again from the newest
     // page.
     this.#probe = null;
+    this.#retired.clear();
+    this.#frames = 0;
     this.#sweep = null;
     this.#head = null;
     // Claimed before the socket exists, so every callback the factory registers is already fenced
@@ -1864,6 +1940,7 @@ class BuzzMentionSubscription {
     this.#caughtUp = false;
     this.#authEventId = null;
     this.#probe = null;
+    this.#retired.clear();
     // The adapter's own retire path: listeners off, socket closed once, and deliberately no
     // notification back — this drop *is* the subscriber's decision, and being told about it would
     // schedule a reconnect for a connection the subscriber itself just ended.
@@ -1884,6 +1961,7 @@ class BuzzMentionSubscription {
     this.#caughtUp = false;
     this.#authEventId = null;
     this.#probe = null;
+    this.#retired.clear();
     if (this.#stopped || this.#timer !== null) return;
     const step = Math.min(this.#attempt, RELAY_RECONNECT_BACKOFF_MS.length - 1);
     const delay = RELAY_RECONNECT_BACKOFF_MS[step] ?? 30_000;
@@ -1995,13 +2073,37 @@ class BuzzMentionSubscription {
     const now = this.#deps.scheduler.nowSeconds();
     const quiet = now - this.#heardAt;
     if (quiet >= SUBSCRIPTION_LIVENESS_BOUND_SECONDS) {
-      // A probe that returned missed events and was then never ended still names them.
-      this.#stalled(generation, "UNANSWERED", quiet, this.#probe?.missedFrom ?? null);
+      // Probes that returned missed events and were then never ended still name them.
+      const missed = [this.#head?.missedFrom, this.#sweep?.missedFrom].filter((one): one is number => typeof one === "number");
+      const waiting = [this.#probe, ...this.#retired.values()].filter((one): one is LivenessProbe => one !== null)
+        .sort((a, b) => b.sentAt - a.sentAt)[0];
+      this.#stalled(generation, "UNANSWERED", quiet, missed.length === 0 ? null : Math.min(...missed),
+        waiting === undefined ? null : { kind: waiting.kind, ageSeconds: now - waiting.sentAt, framesSince: this.#frames - waiting.framesAtSend });
       return;
     }
+    // One probe asked at a time. One unanswered since before this tick is retired, and this tick asks
+    // again: the head check's page it was on, or, after a sweep page, a new head check, which sends
+    // that sweep page again once it comes back clean. One the relay refused was dropped when it was.
+    // Neither moves the stall anchor, so the bound above still finds a relay that answers nothing. A
+    // retired probe is closed once it is older than the bound, so a relay that ignores probes while
+    // it pushes events is not left holding one more open request every tick.
+    const asked = this.#probe;
+    if (asked !== null && now - asked.sentAt >= LIVENESS_PROBE_RETRY_SECONDS) {
+      this.#retired.set(asked.id, asked);
+      this.#probe = null;
+    }
+    for (const old of [...this.#retired.values()].filter((one) => now - one.sentAt >= SUBSCRIPTION_LIVENESS_BOUND_SECONDS)) {
+      this.#retired.delete(old.id);
+      try {
+        this.#send(generation, JSON.stringify(["CLOSE", old.id]));
+      } catch {
+        // A socket that refuses the write is not a connection anything arrives on.
+        this.#reconnect(generation);
+        return;
+      }
+    }
     // Before the subscription has delivered its stored events there is nothing to compare a probe
-    // with; the bound above still covers a handshake or a backlog the relay never finishes. One
-    // probe at a time: an unanswered or refused one, head or sweep page, ages into a stall.
+    // with; the bound above still covers a handshake or a backlog the relay never finishes.
     if (!this.#caughtUp || this.#probe !== null || this.#probeFloor === null) return;
     this.#sendProbe(generation, "HEAD", now);
   }
@@ -2020,10 +2122,12 @@ class BuzzMentionSubscription {
     if (floor === null) return;
     let since: number;
     let until: number | null = null;
+    let cycle: ProbeCycle;
     if (kind === "HEAD") {
-      this.#head ??= { since: this.#headSince ?? floor, until: null, sentAt: now, judged: new Set(), uncertified: null };
+      this.#head ??= { since: this.#headSince ?? floor, until: null, sentAt: now, judged: new Set(), uncertified: null, missedFrom: null };
       since = this.#head.since;
       until = this.#head.until;
+      cycle = this.#head;
     } else {
       if (this.#sweep === null) {
         const from = this.#lookbackFrom ?? now;
@@ -2034,14 +2138,18 @@ class BuzzMentionSubscription {
           startedAt: now,
           judged: new Set(),
           uncertified: null,
+          missedFrom: null,
         };
       }
       since = this.#sweep.since;
       until = this.#sweep.until;
+      cycle = this.#sweep;
     }
+    // One asked at a time: one still being asked when the next is sent is retired, never dropped.
+    if (this.#probe !== null) this.#retired.set(this.#probe.id, this.#probe);
     this.#probes += 1;
     const id = `${this.#probePrefix}${kind === "HEAD" ? "h" : "s"}${this.#probes}`;
-    this.#probe = { id, kind, sentAt: now, missedFrom: null, returned: new Map() };
+    this.#probe = { id, kind, cycle, until, sentAt: now, framesAtSend: this.#frames, returned: new Map() };
     try {
       this.#send(generation, JSON.stringify(["REQ", id, ...this.#filters(since, { limit: LIVENESS_PROBE_PAGE_LIMIT, until })]));
     } catch {
@@ -2112,7 +2220,13 @@ class BuzzMentionSubscription {
    * does for the inclusive boundary event on every reconnect. Moved here, after the old connection
    * is fenced and before the replacement asks, so no admission on either can raise it in between.
    */
-  #stalled(generation: number, cause: BuzzMentionStallCause, quietSeconds: number, missedFrom: number | null): void {
+  #stalled(
+    generation: number,
+    cause: BuzzMentionStallCause,
+    quietSeconds: number,
+    missedFrom: number | null,
+    probe: BuzzMentionProbeState | null = null,
+  ): void {
     const now = this.#deps.scheduler.nowSeconds();
     this.#stalls += 1;
     this.#lastStall = { atSeconds: now, cause };
@@ -2128,6 +2242,7 @@ class BuzzMentionSubscription {
         quietSeconds,
         boundSeconds: SUBSCRIPTION_LIVENESS_BOUND_SECONDS,
         outageSinceSeconds: now,
+        probe,
       };
       this.#deps.reportStall(report);
       // Offered once: the route records it as owed and keeps offering it, from its own durable
@@ -2145,6 +2260,11 @@ class BuzzMentionSubscription {
     return id.startsWith(this.#probePrefix);
   }
 
+  /** The probe `id` names while its answer still counts: the one being asked, or one retired. */
+  #outstanding(id: string): LivenessProbe | null {
+    return this.#probe?.id === id ? this.#probe : this.#retired.get(id) ?? null;
+  }
+
   /**
    * A stored event the probe returned. Not admitted from here: the subscription is the one path to
    * the seam, and the probe only asks whether the subscription delivered it. One signed long
@@ -2152,8 +2272,8 @@ class BuzzMentionSubscription {
    * record nor the seam's durable one shows delivered, is a mention the subscription missed.
    */
   #onProbeEvent(id: string, raw: unknown): BuzzMentionFrameOutcome {
-    const probe = this.#probe;
-    if (probe === null || probe.id !== id) return ACCEPTED;
+    const probe = this.#outstanding(id);
+    if (probe === null) return ACCEPTED;
     const event = plainEventOf(raw);
     if (event === null || !validateEvent(event)) return ACCEPTED;
     // Every well-formed event counts toward the relay's page limit, whoever signed it.
@@ -2163,11 +2283,12 @@ class BuzzMentionSubscription {
     if (!verifyEvent(event)) return ACCEPTED;
     if (event.created_at > probe.sentAt - LIVENESS_PROBE_GRACE_SECONDS) return ACCEPTED;
     // The inclusive `until` hands a sweep's or a head check's last page's oldest second back; what it
-    // judged there is not judged again.
-    const judged = probe.kind === "SWEEP" ? this.#sweep?.judged : this.#head?.judged;
-    if (judged?.has(event.id) === true) return ACCEPTED;
-    judged?.add(event.id);
-    if (!this.#delivered(event)) probe.missedFrom = Math.min(probe.missedFrom ?? event.created_at, event.created_at);
+    // judged there is not judged again. Judged against the probe's own head check or sweep, so a
+    // retired probe answering late never judges against a later one's window.
+    const judged = probe.cycle.judged;
+    if (judged.has(event.id)) return ACCEPTED;
+    judged.add(event.id);
+    if (!this.#delivered(event)) probe.cycle.missedFrom = Math.min(probe.cycle.missedFrom ?? event.created_at, event.created_at);
     return ACCEPTED;
   }
 
@@ -2194,15 +2315,26 @@ class BuzzMentionSubscription {
    * looks back from when this one began.
    */
   #onProbeEnd(id: string, generation: number): BuzzMentionFrameOutcome {
-    const probe = this.#probe;
-    if (probe === null || probe.id !== id || !this.#isCurrent(generation)) return ACCEPTED;
-    this.#probe = null;
-    this.#send(generation, JSON.stringify(["CLOSE", id]));
+    const probe = this.#outstanding(id);
+    if (probe === null || !this.#isCurrent(generation)) return ACCEPTED;
+    // Every probe asking this page, the one that ended included, is done with. What any of them found
+    // missed is the page's (`cycle.missedFrom`), because the events they share are judged by whichever
+    // saw them first.
+    for (const copy of [this.#probe, ...this.#retired.values()]) {
+      if (copy === null || copy.kind !== probe.kind || copy.cycle !== probe.cycle || copy.until !== probe.until) continue;
+      if (copy === this.#probe) this.#probe = null;
+      else this.#retired.delete(copy.id);
+      this.#send(generation, JSON.stringify(["CLOSE", copy.id]));
+    }
+    // A page no longer asked (its head check or sweep is over) has nothing left to answer.
+    const asking = probe.kind === "HEAD" ? this.#head : this.#sweep;
+    if (asking === null || asking !== probe.cycle || asking.until !== probe.until) return ACCEPTED;
     const now = this.#deps.scheduler.nowSeconds();
-    if (probe.missedFrom !== null) {
+    if (asking.missedFrom !== null) {
+      const missedFrom = asking.missedFrom;
       this.#sweep = null;
       this.#head = null;
-      this.#stalled(generation, "MISSED_EVENTS", now - this.#heardAt, probe.missedFrom);
+      this.#stalled(generation, "MISSED_EVENTS", now - this.#heardAt, missedFrom);
       return ACCEPTED;
     }
     if (probe.kind === "HEAD") {
@@ -2317,6 +2449,7 @@ class BuzzMentionSubscription {
     generation: number,
     receipt: BuzzPeerBinding | null,
   ): Promise<BuzzMentionFrameOutcome> {
+    if (this.#isCurrent(generation)) this.#frames += 1;
     if (Buffer.byteLength(raw, "utf8") > MAX_RELAY_FRAME_BYTES) {
       this.#reconnect(generation);
       return rejected("frame-too-large");
@@ -2443,10 +2576,22 @@ class BuzzMentionSubscription {
       return rejected("frame-not-a-message");
     }
     // A probe the relay refused (its subscription limit, say) does not end the subscription it asked
-    // about, and is not an answer about it either: it says nothing about delivery. So it stays
-    // outstanding, no second probe follows on this connection, and it ages into a stall exactly as
-    // a probe the relay never answered does.
-    if (this.#isProbe(frame[1])) return ACCEPTED;
+    // about, and is not an answer about it either: it says nothing about delivery, so the stall
+    // anchor stays. It is dropped, what it found missed staying with its page, the next tick asks
+    // again, and why the relay refused it is reported, since nothing else records it.
+    if (this.#isProbe(frame[1])) {
+      const probe = this.#outstanding(frame[1]);
+      if (probe === null || !this.#isCurrent(generation)) return ACCEPTED;
+      if (probe === this.#probe) this.#probe = null;
+      else this.#retired.delete(probe.id);
+      this.#deps.reportProbeRefusal({
+        identity: this.#ordinal,
+        kind: probe.kind,
+        ageSeconds: this.#deps.scheduler.nowSeconds() - probe.sentAt,
+        reason: frame[2].replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, PROBE_REFUSAL_REASON_MAX),
+      });
+      return ACCEPTED;
+    }
     if (frame[1] !== this.#subscriptionId) return rejected("unknown-subscription");
     this.#reconnect(generation);
     return rejected("unknown-subscription");
@@ -2794,6 +2939,8 @@ export interface BuzzMentionSubscriberOptions {
   readonly reportAdmission?: BuzzMentionAdmissionReporter;
   /** Defaulted for the same reason: a stalled subscription is the silence #1283 was. */
   readonly reportStall?: BuzzMentionStallReporter;
+  /** Defaulted for the same reason: why the relay refused a probe is recorded nowhere else. */
+  readonly reportProbeRefusal?: BuzzMentionProbeRefusalReporter;
   /** Where an outage is routed as an incident, and owed until it is taken (#1283). None when absent. */
   readonly routeStall?: BuzzMentionStallRouter;
 
@@ -2867,6 +3014,7 @@ export const startBuzzMentionSubscriber = (
     scheduler: options.scheduler ?? nativeSubscriberScheduler(),
     reportRoleNotHeld: options.reportRoleNotHeld ?? nativeRoleNotHeldReporter,
     reportStall: options.reportStall ?? nativeStallReporter,
+    reportProbeRefusal: options.reportProbeRefusal ?? nativeProbeRefusalReporter,
     routeStall: options.routeStall ?? null,
     rejudge: (subscription) => {
       if (!closed) apply(subscription, subscription.judge());

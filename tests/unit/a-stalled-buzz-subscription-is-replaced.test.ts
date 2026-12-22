@@ -8,6 +8,7 @@ import {
   nativeRelaySocketFactory,
   type BuzzMentionEvent,
   type BuzzMentionLivenessSnapshot,
+  type BuzzMentionProbeRefusal,
   type BuzzMentionStallReport,
   type BuzzSubscriberScheduler,
 } from "../../src/buzz/buzz-mention-subscriber.ts";
@@ -125,12 +126,14 @@ const start = async (ctos: readonly CtoSpec[] = ONE_CTO, options: { readonly ceo
   h.clock.advance(1_000);
   const openedAt = nowSeconds();
   const stalls: BuzzMentionStallReport[] = [];
+  const refusals: BuzzMentionProbeRefusal[] = [];
   const startSubscriber = () => startDaemonBuzzMentionSubscriber(h.cp, dir, policy, { seam }, channelQueueDepsFor(h.cp), {
     // The configured relay is a `wss` address; the socket dials the local server instead.
     openSocket: (_url, handlers) => nativeRelaySocketFactory(relay.url, handlers),
     scheduler,
     reportAdmission: () => undefined,
     reportStall: (report) => stalls.push(report),
+    reportProbeRefusal: (refusal) => refusals.push(refusal),
   });
   // Replaced by `restart`: a new subscriber over the same control plane, with nothing in memory.
   let subscriber = startSubscriber();
@@ -181,6 +184,7 @@ const start = async (ctos: readonly CtoSpec[] = ONE_CTO, options: { readonly ceo
     },
     get wakes() { return delivered(); },
     stalls,
+    refusals,
     openedAt,
     owner,
     cto,
@@ -562,10 +566,11 @@ describe("a stalled Buzz subscription's recovery, under the probe's review (#128
 
       // Within the bound's three ticks the refused connection is a stall like an unanswered one.
       for (let tick = 0; tick < 3; tick += 1) await f.tick();
-      expect(f.stalls).toEqual([expect.objectContaining({ cause: "UNANSWERED" })]);
+      expect(f.stalls).toEqual([expect.objectContaining({ cause: "UNANSWERED", probe: null })]);
       expect(f.liveness()?.identities[0]).toMatchObject({ state: "STALE", stalls: 1 });
-      // One probe, refused, and no second one sent on the strength of the refusal.
-      expect(f.relay.connections[0]!.refused).toHaveLength(1);
+      // A probe each tick until the bound, each refused, and none taken as an answer.
+      expect(f.relay.connections[0]!.refused).toHaveLength(2);
+      expect(f.refusals).toEqual([0, 1].map(() => ({ identity: "identities[0]", kind: "HEAD", ageSeconds: 0, reason: "restricted: too many subscriptions" })));
 
       // The replacement asks from the preserved window, so the mention is delivered; but no probe
       // has been answered, so the identity is still not LIVE.
@@ -575,7 +580,7 @@ describe("a stalled Buzz subscription's recovery, under the probe's review (#128
 
       // Still refused on the replacement: replaced again within the bound, still one report.
       for (let tick = 0; tick < 3; tick += 1) await f.tick();
-      expect(f.relay.connections[1]!.refused).toHaveLength(1);
+      expect(f.relay.connections[1]!.refused).toHaveLength(2);
       expect(f.liveness()?.identities[0]).toMatchObject({ state: "STALE", stalls: 2 });
       expect(f.stalls).toHaveLength(1);
       expect(f.relay.connections).toHaveLength(2);
@@ -680,6 +685,151 @@ describe("a stalled Buzz subscription's recovery, under the probe's review (#128
         first,
         { runId: null, payload: expect.objectContaining({ notification: "CRITICAL_SYSTEM_FAILURE", outageSinceSeconds: f.stalls[1]!.outageSinceSeconds }) },
       ]);
+    } finally {
+      await f.close();
+    }
+  });
+});
+
+describe("one probe the relay refuses or leaves unanswered is asked again, within the same bound", () => {
+  it("a probe refused once and answered at the next tick is no stall, and why it was refused is reported", async () => {
+    const f = await start();
+    try {
+      const connection = f.relay.connections[0]!;
+      // The relay's subscription limit refuses the first probe, and only it.
+      f.relay.maxSubscriptionsPerConnection = 1;
+      await f.tick();
+      expect(connection.refused).toHaveLength(1);
+      expect(f.refusals).toEqual([{ identity: "identities[0]", kind: "HEAD", ageSeconds: 0, reason: "restricted: too many subscriptions" }]);
+      f.relay.maxSubscriptionsPerConnection = null;
+
+      await f.tick();
+      await f.waitFor("the next tick's head check and sweep page answered", () => connection.closes.length === 2);
+      for (let tick = 0; tick < 3; tick += 1) await f.tick();
+      expect(f.stalls).toEqual([]);
+      expect(f.relay.connections).toHaveLength(1);
+      expect(f.liveness()?.identities[0]).toMatchObject({ state: "LIVE", stalls: 0 });
+    } finally {
+      await f.close();
+    }
+  });
+
+  it("a probe left unanswered for a tick is asked again, and the next tick's answer is no stall", async () => {
+    const f = await start();
+    try {
+      const connection = f.relay.connections[0]!;
+      connection.withholdEose = 1;
+      await f.tick();
+      expect(connection.withheld).toHaveLength(1);
+      await f.tick();
+      await f.waitFor("the probe asked in its place answered", () => connection.closes.length === 3);
+      // The unanswered probe is closed once its page is answered.
+      expect(connection.closes).toContain(connection.withheld[0]);
+      for (let tick = 0; tick < 3; tick += 1) await f.tick();
+      expect(f.stalls).toEqual([]);
+      expect(f.relay.connections).toHaveLength(1);
+      expect(f.liveness()?.identities[0]).toMatchObject({ state: "LIVE", stalls: 0 });
+    } finally {
+      await f.close();
+    }
+  });
+
+  it("a relay that answers no probe is still found at the bound, having been asked on every tick", async () => {
+    const f = await start();
+    try {
+      const connection = f.relay.connections[0]!;
+      connection.withholdEose = 99;
+      await f.tick();
+      await f.tick();
+      expect(f.stalls).toEqual([]);
+      await f.tick();
+      expect(f.stalls).toEqual([expect.objectContaining({
+        cause: "UNANSWERED", quietSeconds: 90, probe: { kind: "HEAD", ageSeconds: 30, framesSince: 0 },
+      })]);
+      // The subscription, then one probe a tick until the bound.
+      expect(connection.requests).toHaveLength(3);
+      expect(f.relay.connections).toHaveLength(1);
+      f.fireTimers();
+      await f.waitFor("a replacement connection", () => f.relay.connections[1]?.requests.length === 1);
+    } finally {
+      await f.close();
+    }
+  });
+
+  it("a retired probe's late EOSE answers its page, closes the probe asked in its place, and moves the bound", async () => {
+    const f = await start();
+    try {
+      const connection = f.relay.connections[0]!;
+      // The relay answers no probe on time from here on; it ends only the first, late.
+      connection.withholdEose = 99;
+      await f.tick();
+      await f.tick();
+      const [first, second] = connection.withheld;
+      connection.release(first!);
+      await f.waitFor("the probe asked in its place closed", () => connection.closes.includes(second!));
+      expect(connection.closes).toEqual(expect.arrayContaining([first, second]));
+      // Its head check came back clean, so the sweep's page was sent.
+      expect(connection.requests).toHaveLength(4);
+      // The bound now counts from that answer: two more ticks without one are not a stall.
+      await f.tick();
+      await f.tick();
+      expect(f.stalls).toEqual([]);
+      // The second probe's own EOSE, after it was closed with its page answered, answers nothing.
+      connection.release(second!);
+      await f.settle();
+      // So the third tick without an answer is the stall.
+      await f.tick();
+      expect(f.stalls).toEqual([expect.objectContaining({ cause: "UNANSWERED", quietSeconds: 90 })]);
+    } finally {
+      await f.close();
+    }
+  });
+
+  it("a relay that pushes events but never ends a probe is not left holding one more open probe every tick", async () => {
+    const f = await start();
+    try {
+      const connection = f.relay.connections[0]!;
+      connection.withholdEose = 99;
+      for (let tick = 0; tick < 8; tick += 1) {
+        await f.tick();
+        // The live push keeps answering, so the connection is never stalled.
+        const pushed = f.mention(`살아있는 연결 ${tick}`);
+        f.relay.publish(pushed);
+        await f.waitFor(`mention ${tick} admitted`, () => f.inboundFor(pushed.id).length === 1);
+      }
+      expect(f.stalls).toEqual([]);
+      expect(connection.requests).toHaveLength(9);
+      // Each retired probe is closed once it is older than the bound: the subscription and at most three probes stay open.
+      expect(connection.closes).toEqual(connection.requests.slice(1, 6).map((request) => request.id));
+      expect(connection.subscriptions.size).toBe(4);
+    } finally {
+      await f.close();
+    }
+  });
+
+  it("finds a mention missed while the probe that saw it first was retired unanswered", async () => {
+    const f = await start();
+    try {
+      const connection = f.relay.connections[0]!;
+      connection.noLivePush = true;
+      f.h.clock.advance(2_000);
+      const missed = f.mention("늦은 프로브가 본 답장");
+      f.relay.publish(missed);
+      await f.settle();
+      expect(f.inboundFor(missed.id)).toHaveLength(0);
+
+      // The first probe gets the stored mention but no EOSE; the one asked in its place gets both.
+      connection.withholdEose = 1;
+      await f.tick();
+      expect(f.stalls).toEqual([]);
+      await f.tick();
+      await f.waitFor("the probe asked again finding the missed mention", () => f.stalls.length === 1);
+      expect(f.stalls).toEqual([expect.objectContaining({ cause: "MISSED_EVENTS" })]);
+      // Found when the head check asked again ended, before any sweep page was sent to find it.
+      expect(connection.requests).toHaveLength(3);
+      f.fireTimers();
+      await f.waitFor("the missed mention admitted", () => f.inboundFor(missed.id).length === 1);
+      expect(f.wakes).toEqual([missed.id]);
     } finally {
       await f.close();
     }
