@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, cpSync, mkdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, cpSync, mkdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -9,7 +9,7 @@ import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { finalizeEvent, generateSecretKey, getPublicKey } from "nostr-tools/pure";
 
 import { MAX_THREAD_REPLIES } from "../../src/buzz/buzz-channel.ts";
-import { appendChannelInbox } from "../../src/buzz/buzz-channel-files.ts";
+import { appendChannelInbox, channelReceiptPath, readChannelReceipts } from "../../src/buzz/buzz-channel-files.ts";
 import { ManualClock } from "../../src/core/clock.ts";
 import { AuditLog } from "../../src/db/audit.ts";
 import { Db } from "../../src/db/database.ts";
@@ -122,7 +122,11 @@ const childrenOf = (pid: number): number[] =>
 /** The id the front gives the initialize it sends a new worker itself; a client may use any id, this one included. */
 const FRONT_INITIALIZE_ID = "acp-buzz-channel-front:initialize";
 
-const world = async (generations: Record<string, (src: string) => void>) => {
+/**
+ * `transcript`: the session has a transcript the channel confirms by, and the stand-in writes a line for everything it is shown
+ * except the events in `held`, which wait until `release`.
+ */
+const world = async (generations: Record<string, (src: string) => void>, options: { transcript?: boolean } = {}) => {
   const root = tempDir("acp-channel-swap-");
   const state = join(root, "state");
   mkdirSync(state, { recursive: true, mode: 0o700 });
@@ -150,13 +154,26 @@ const world = async (generations: Record<string, (src: string) => void>) => {
   const current = join(root, "current");
   point(current, gens["A"]!);
 
+  const session = "5e55105e-0000-4000-8000-000000000001";
+  const folder = join(root, "claude", "projects", join(root, "work").replace(/[^A-Za-z0-9]/g, "-"));
+  mkdirSync(folder, { recursive: true });
+  const enter = (meta: Record<string, string>) => appendFileSync(join(folder, `${session}.jsonl`), `${JSON.stringify({
+    type: "queue-operation", operation: "enqueue", timestamp: new Date().toISOString(),
+    content: `<channel source="acp-buzz-channel" principal="${meta["principal"]}" message_id="${meta["message_id"]}">x</channel>`,
+  })}\n`);
+  const held = new Set<string>();
+  const waiting: Record<string, string>[] = [];
+  const release = () => waiting.splice(0).forEach(enter);
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [
       ...SOURCE_NODE, join(current, "cli", "buzz-channel.ts"),
       "--project-id", projectId, "--key-file", keyFile, "--room", ROOM, "--state-dir", state, "--relay-url", relay.url,
     ],
-    env: { PATH: process.env["PATH"] ?? "", HOME: process.env["HOME"] ?? "", NODE_EXTRA_CA_CERTS: certPem },
+    env: {
+      PATH: process.env["PATH"] ?? "", HOME: process.env["HOME"] ?? "", NODE_EXTRA_CA_CERTS: certPem,
+      ...(options.transcript ? { CLAUDE_CODE_SESSION_ID: session, CLAUDE_CONFIG_DIR: join(root, "claude"), CLAUDE_PROJECT_DIR: join(root, "work") } : {}),
+    },
     stderr: "pipe",
   });
   let stderr = "";
@@ -167,7 +184,13 @@ const world = async (generations: Record<string, (src: string) => void>) => {
   clients.push(client);
   const shown: Record<string, string>[] = [];
   client.fallbackNotificationHandler = async (notification) => {
-    if (notification.method === "notifications/claude/channel") shown.push((notification.params as { meta: Record<string, string> }).meta);
+    if (notification.method !== "notifications/claude/channel") return;
+    const meta = (notification.params as { meta: Record<string, string> }).meta;
+    shown.push(meta);
+    if (options.transcript) {
+      if (held.has(meta["event_id"] ?? "")) waiting.push(meta);
+      else enter(meta);
+    }
   };
   const clientErrors: string[] = [];
   client.onerror = (error) => void clientErrors.push(error.message);
@@ -205,6 +228,9 @@ const world = async (generations: Record<string, (src: string) => void>) => {
   return {
     gens, current, client, transport, pid, shown, clientErrors, say, timesShown, notices, reply, timesPublished, replyTool, enqueue, raw, sendRaw,
     workers: () => childrenOf(pid!),
+    held, release,
+    receipted: () => readChannelReceipts(channelReceiptPath(state, projectId)).receipts.flatMap((r) => (r.type === "emitted" && "messageId" in r ? [r.messageId] : [])),
+    messageOf: (eventId: string) => shown.find((meta) => meta["event_id"] === eventId)?.["message_id"] ?? "",
     stderr: () => stderr,
     closed: () => closed,
   };
@@ -411,5 +437,28 @@ describe("a channel whose runtime's current link moves", () => {
       shown: [1, 1, 1],
       published: 1,
     });
+  }, 180_000);
+
+  it("with a transcript, never shows again a message the old worker showed that is not in the transcript yet, and receipts it once it is", async () => {
+    const w = await world({ B: (src) => edit(join(src, "buzz", "buzz-channel-mcp.ts"), "\"Post a reply in the project's Buzz room", `"${MARK} Post a reply in the project's Buzz room`) },
+      { transcript: true });
+    const first = w.say("confirmed before the deploy");
+    await until("the mention sent before the deploy", () => w.timesShown(first) === 1);
+    await until("its receipt", () => w.receipted().includes(w.messageOf(first)));
+
+    const pending = w.say("shown, its line late", { ring: false });
+    w.held.add(pending);
+    w.say("rings the window");
+    await until("the late one shown by the old worker", () => w.timesShown(pending) === 1);
+    point(w.current, w.gens["B"]!);
+    await until("the worker of generation B", async () => (await w.replyTool()).includes(MARK));
+    await sleep(2_000);
+    expect(w.timesShown(pending)).toBe(1);
+    expect(w.receipted()).not.toContain(w.messageOf(pending));
+    w.release();
+    await until("the late one's receipt", () => w.receipted().includes(w.messageOf(pending)), 30_000);
+    await sleep(1_000);
+    expect(w.timesShown(pending)).toBe(1);
+    expect(w.receipted().filter((id) => id === w.messageOf(pending))).toHaveLength(1);
   }, 180_000);
 });

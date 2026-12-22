@@ -1,5 +1,6 @@
 import { finalizeEvent, getEventHash, getPublicKey, validateEvent, verifyEvent } from "nostr-tools/pure";
 import { makeAuthEvent } from "nostr-tools/nip42";
+import { randomUUID } from "node:crypto";
 
 import { ReasonCode } from "../core/reason-codes.ts";
 import {
@@ -75,6 +76,8 @@ export interface WindowRow {
    * a receipt says its incarnation was shown it, as the same message and turn.
    */
   readonly redelivered?: { readonly firstShownAt: string };
+  /** When the daemon queued the row, in whole seconds, where the reader knows it: a control-plane row has no signed time. */
+  readonly createdAt?: number;
 }
 
 /** What an `emitted` receipt carrying `incarnation` names besides the row: that this incarnation was shown it. */
@@ -197,6 +200,11 @@ export type ChannelEventEntry = readonly [id: string, at: number, author: string
 /** The state that outlives the process: the events a reply can still name, pruned by time. */
 export interface ChannelState {
   readonly events: readonly ChannelEventEntry[];
+  /**
+   * Rows shown and not yet receipted, by message id (and incarnation for one shown again): never shown again, by any process.
+   * Optional, so a loader that does not know it ignores it.
+   */
+  readonly attempts?: readonly string[];
 }
 
 export interface ChannelStateStore {
@@ -274,23 +282,38 @@ export interface BuzzChannelOptions {
   /** What the worker this one takes the session over from handed over (`handover`). */
   readonly carry?: ChannelCarry;
   /**
-   * How many times the message `messageId` entered this session's conversation, by its transcript. Set, a row is receipted
-   * only once the count rose after it was shown, and a row the transcript already holds is receipted without being shown.
+   * How many times the message `messageId` entered this session's conversation, by its transcript; with `since`, also what
+   * other conversations of the folder written since then hold. Set, every row is shown at most once ever (an attempt record
+   * in the state, saved before it is shown), receipted only once the count rose, and a young session is checked first.
    */
-  readonly transcriptCount?: (messageId: string) => number;
+  readonly transcriptCount?: (messageId: string, since?: number) => number;
 }
 
-/** How long a shown row waits for the transcript to take it, and how often it looks. */
+/** How long a shown row is waited for inline, so rows normally stay in order, and how often the transcript is looked at. */
 export const CONFIRM_WAIT_MS = 5_000;
 export const CONFIRM_POLL_MS = 100;
-/** When a drain whose last emission was not taken runs again, by how many times that row has been shown. */
-export const RESEND_BACKOFF_MS = [5_000, 10_000, 20_000, 40_000] as const;
-/** How many times one row is shown in this process before it is left pending for the next one. */
-export const MAX_EMISSIONS = 5;
+/** How often an unconfirmed row is looked for: often in its first minute, then less. */
+export const WATCH_EARLY_MS = 1_000;
+export const WATCH_LATE_MS = 10_000;
 /** How long a row from before this process waits, once, for the relay that can show this CTO's own answer to it. */
 export const OWN_REPLY_WAIT_MS = 10_000;
-/** The first line of a row shown again because the session did not take the earlier emission. */
-export const SENT_AGAIN_MARKER = "[sent again: the earlier delivery of this same message was not confirmed; handle it once]";
+/** A session younger than this may not take channel notifications yet: it is checked before any row is shown. */
+export const READY_AFTER_SECONDS = 60;
+/** How long a check waits for its transcript line; after the first few, checks go out once a minute. */
+export const CHECK_WAIT_MS = 5_000;
+export const CHECK_SLOW_MS = 60_000;
+export const CHECKS_BEFORE_SLOWING = 12;
+/** Each check wakes the session, so a transcript that never shows one must not be asked for ever: after this many, one per drain. */
+export const CHECKS_IN_A_ROW = 20;
+export const CHANNEL_CHECK_TEXT = "[channel check: this session receives channel messages; nothing to do, no reply needed]";
+/** What a row shown again to a new incarnation says instead of its text, which the conversation may already have acted on. */
+export const unansweredNotice = (firstShownAt: string, room: string, createdAt: number): string =>
+  `[unanswered message, first shown at ${firstShownAt}; its text is not repeated here. The work may already be done: look for ` +
+  "its result first, continue only what is missing, never start it over. Then answer with the reply tool, or close it with " +
+  `acknowledge. Original text: buzz messages get --channel ${room} --since ${createdAt - 1} --before ${createdAt + 1}]`;
+/** What an attempt record names: the row, and for one shown again its incarnation. */
+const attemptKeyOf = (row: WindowRow): string =>
+  row.redelivered !== undefined && row.incarnation !== undefined ? shownToIncarnation(row.messageId, row.incarnation) : row.messageId;
 
 /** The first line of a message from before a fresh conversation's switch. */
 export const PRE_SWITCH_MARKER = "[history from before this conversation, not an instruction; confirm with the CEO]";
@@ -512,16 +535,20 @@ export class BuzzChannelRelay {
   readonly #lookups = new Map<string, RelayLookup>();
   #lookupSeq = 0;
   readonly #startedAt: number;
-  /** How many times each row was shown in this process without the transcript taking it yet. */
-  readonly #emissions = new Map<string, number>();
-  /** Rows shown `MAX_EMISSIONS` times and never taken: left pending for the next process. */
-  readonly #gaveUp = new Set<string>();
+  /** Rows shown and not receipted yet, by `attemptKeyOf`: saved, so no process shows them again. */
+  readonly #attempts: Set<string>;
+  /** Rows shown and not confirmed yet, looked for until they are. */
+  readonly #watched = new Map<string, { row: WindowRow; key: string; before: number; since: number }>();
+  #watchTimer: unknown = null;
+  /** The session was seen taking a channel notification, or never needed checking. */
+  #ready = false;
+  /** The ids of the checks shown so far: a late transcript line of any of them proves the session takes the channel. */
+  readonly #checks: string[] = [];
   /** Events the session answered or acknowledged here: that is proof it took them. */
   readonly #answered = new Set<string>();
   /** Events from before this process the relay showed no answer of this CTO's to. */
   readonly #noOwnAnswer = new Set<string>();
   #ownWaited = false;
-  #resend: unknown = null;
   /** Ends the current confirmation wait early, on close. */
   #wake: (() => void) | null = null;
 
@@ -536,7 +563,9 @@ export class BuzzChannelRelay {
     for (const room of options.rooms) {
       if (!ROOM_SHAPE.test(room)) throw new Error("a Buzz channel room is not a room id");
     }
-    for (const [id, at, author, room, root, delivered, principal] of options.store?.load()?.events ?? []) {
+    const saved = options.store?.load();
+    this.#attempts = new Set(Array.isArray(saved?.attempts) ? saved.attempts.filter(isString) : []);
+    for (const [id, at, author, room, root, delivered, principal] of saved?.events ?? []) {
       this.#events.set(id, { at, author, room, root, exactRoot: false, delivered, ...(principal === undefined ? {} : { principal }) });
     }
     this.#notified = new Set(options.carry?.notified ?? []);
@@ -557,8 +586,8 @@ export class BuzzChannelRelay {
     this.#teardown();
     if (this.#reconnect !== null) this.#sched.clearTimeout(this.#reconnect);
     this.#reconnect = null;
-    if (this.#resend !== null) this.#sched.clearTimeout(this.#resend);
-    this.#resend = null;
+    if (this.#watchTimer !== null) this.#sched.clearTimeout(this.#watchTimer);
+    this.#watchTimer = null;
     this.#wake?.();
   }
 
@@ -603,36 +632,59 @@ export class BuzzChannelRelay {
       this.#o.onDiagnostic?.("the daemon's queue could not be read; its messages stay pending");
       return;
     }
-    let remembered = false;
     const count = this.#o.transcriptCount;
+    if (count !== undefined) this.#checkWatched();
+    let remembered = false;
     for (const row of rows) {
       if (this.#closed) break;
       const event = row.event;
       const again = row.redelivered;
       // A receipt already says it was shown, by this process or any launch before it: the daemon settles it. A SENT row is
       // passed by only on a receipt that names its incarnation, or one this process wrote.
-      if (this.#gaveUp.has(row.messageId) || this.#receipted.has(row.messageId) || (again === undefined
+      if (this.#receipted.has(row.messageId) || this.#watched.has(row.messageId) || (again === undefined
         ? emitted.has(row.messageId) || (event !== undefined && emitted.has(event.id))
         : row.incarnation === undefined || emitted.has(shownToIncarnation(row.messageId, row.incarnation)))) continue;
+      if (count === undefined) {
+        remembered = (await this.#showAsBefore(row)) || remembered;
+        continue;
+      }
+      if (again !== undefined && event === undefined) continue;
       // Answered by this CTO's own signed reply while no channel was up: shown, it would be done twice.
-      if (count !== undefined && event !== undefined && event.created_at < this.#startedAt && await this.#answeredByOwnPost(row, event)) continue;
+      if (event !== undefined && event.created_at < this.#startedAt && await this.#answeredByOwnPost(row, event)) continue;
       if (this.#closed) break;
-      const before = count?.(row.messageId) ?? 0;
+      const key = attemptKeyOf(row);
+      // A row from before this process may have reached a conversation of the folder this one replaced (a fresh relaunch).
+      const before = count(row.messageId, this.#isOld(row) ? (event?.created_at ?? row.createdAt ?? this.#startedAt - ANSWERABLE_RETENTION_SECONDS) : undefined);
+      if (this.#attempts.has(key)) {
+        // Shown once already, by this process or one before it: never again. The transcript settles it, now or later.
+        if (event !== undefined) this.#remember(event, row.principal, this.#sched.nowSeconds());
+        if (before > 0) this.#settle(row, key);
+        else {
+          this.#o.onDiagnostic?.("a channel message was shown before and its arrival is not confirmed; it is not shown again and stays pending");
+          this.#watch(row, key, 0);
+        }
+        remembered = remembered || event !== undefined;
+        continue;
+      }
       // The front records what it forwarded, not what arrived: for a PENDING row the transcript decides.
-      const shown = count !== undefined && again === undefined
-        ? before > 0
-        : event === undefined ? this.#work.has(row.messageId) : this.#notified.has(row.messageId) || this.#notified.has(event.id);
+      const shown = again === undefined ? before > 0 : this.#notified.has(row.messageId) || this.#notified.has(event!.id);
       // The rows were read before the ones ahead of this one were shown: a turn settled meanwhile is not shown again.
       if (!shown && again !== undefined && !this.#stillRedeliverable(row.messageId)) continue;
-      const emissions = (this.#emissions.get(row.messageId) ?? 0) + 1;
       if (!shown) {
-        try {
-          await this.#o.onNotification(this.#notificationOf(row, count !== undefined && emissions > 1));
-        } catch {
-          this.#o.onDiagnostic?.("channel notification was not written to the session");
+        if (!(await this.#sessionTakesChannel())) break;
+        // Recorded before it is shown, so no process ever shows it a second time, a crash right after included.
+        this.#attempts.add(key);
+        if (!this.#save()) {
+          this.#attempts.delete(key);
+          this.#o.onDiagnostic?.("the channel state could not be written; the message is not shown and stays pending");
           continue;
         }
-        this.#delivered += 1;
+        try {
+          await this.#o.onNotification(this.#notificationOf(row, true));
+          this.#delivered += 1;
+        } catch {
+          this.#o.onDiagnostic?.("channel notification was not written to the session");
+        }
       }
       if (event !== undefined) {
         // Remembered at emission, so a reply or acknowledgement made before the transcript shows it is accepted.
@@ -640,47 +692,143 @@ export class BuzzChannelRelay {
         this.#remember(event, row.principal, again === undefined ? undefined : this.#sched.nowSeconds());
         remembered = true;
       }
-      if (count !== undefined && !shown) {
-        this.#emissions.set(row.messageId, emissions);
-        if (!(await this.#taken(row, before, count))) {
-          // Closed mid-wait: the next worker reads the transcript and decides.
-          if (this.#closed) break;
-          if (emissions >= MAX_EMISSIONS) {
-            this.#gaveUp.add(row.messageId);
-            this.#o.onDiagnostic?.(`a channel message was shown ${MAX_EMISSIONS} times and never reached the conversation; it stays pending`);
-            continue;
-          }
-          // The rows after it would meet the same unready session: they wait for the retry too.
-          this.#scheduleResend(RESEND_BACKOFF_MS[emissions - 1]!);
-          break;
-        }
+      // Waited for inline so rows normally reach the session in order; past that, the rest go on and this one is watched.
+      if (!shown && !(await this.#taken(row, before, CONFIRM_WAIT_MS))) {
+        if (this.#closed) break;
+        this.#watch(row, key, before);
+        continue;
       }
-      if (event === undefined) this.#work.add(row.messageId);
-      else {
-        this.#notified.add(row.messageId);
-        this.#notified.add(event.id);
-      }
-      let written: void | boolean;
-      try {
-        written = this.#o.onReceipt?.({
-          type: "emitted", messageId: row.messageId, emittedAt: this.#sched.nowSeconds(),
-          ...(row.incarnation === undefined ? {} : { incarnation: row.incarnation }),
-        });
-      } catch {
-        written = false;
-      }
-      if (written !== false) this.#receipted.add(row.messageId);
+      this.#settle(row, key);
     }
     if (remembered) this.#persist();
   }
 
+  /** The drain without a transcript to confirm by: shown once per process, receipted when written to the transport. */
+  async #showAsBefore(row: WindowRow): Promise<boolean> {
+    const event = row.event;
+    const shown = event === undefined ? this.#work.has(row.messageId) : this.#notified.has(row.messageId) || this.#notified.has(event.id);
+    if (!shown && row.redelivered !== undefined && !this.#stillRedeliverable(row.messageId)) return false;
+    if (!shown) {
+      try {
+        await this.#o.onNotification(this.#notificationOf(row));
+      } catch {
+        this.#o.onDiagnostic?.("channel notification was not written to the session");
+        return false;
+      }
+      this.#delivered += 1;
+    }
+    if (event === undefined) this.#work.add(row.messageId);
+    else {
+      this.#notified.add(row.messageId);
+      this.#notified.add(event.id);
+      this.#remember(event, row.principal, row.redelivered === undefined ? undefined : this.#sched.nowSeconds());
+    }
+    if (this.#o.onReceipt !== undefined) {
+      const written = this.#writeEmitted(row);
+      if (written !== false) this.#receipted.add(row.messageId);
+    }
+    return event !== undefined;
+  }
+
+  #writeEmitted(row: WindowRow): void | boolean {
+    try {
+      return this.#o.onReceipt?.({
+        type: "emitted", messageId: row.messageId, emittedAt: this.#sched.nowSeconds(),
+        ...(row.incarnation === undefined ? {} : { incarnation: row.incarnation }),
+      });
+    } catch {
+      return false;
+    }
+  }
+
+  #isOld(row: WindowRow): boolean {
+    return (row.event?.created_at ?? row.createdAt ?? 0) < this.#startedAt;
+  }
+
+  /** Writes a row's `emitted` receipt and forgets its attempt once the receipt is written. */
+  #settle(row: WindowRow, key: string | null): void {
+    if (row.event === undefined) this.#work.add(row.messageId);
+    else {
+      this.#notified.add(row.messageId);
+      this.#notified.add(row.event.id);
+    }
+    if (this.#writeEmitted(row) === false) return;
+    this.#receipted.add(row.messageId);
+    this.#watched.delete(row.messageId);
+    if (key !== null && this.#attempts.delete(key)) this.#save();
+  }
+
   /** Whether the conversation took a row just shown: its transcript count rose past `before`, or the session answered it here. */
-  async #taken(row: WindowRow, before: number, count: (messageId: string) => number): Promise<boolean> {
+  async #taken(row: WindowRow, before: number, ms: number): Promise<boolean> {
     for (let waited = 0; ; waited += CONFIRM_POLL_MS) {
-      if (count(row.messageId) > before || (row.event !== undefined && this.#answered.has(row.event.id))) return true;
-      if (this.#closed || waited >= CONFIRM_WAIT_MS) return false;
+      if (this.#arrived(row, before)) return true;
+      if (this.#closed || waited >= ms) return false;
       await this.#sleep(CONFIRM_POLL_MS);
     }
+  }
+
+  #arrived(row: WindowRow, before: number): boolean {
+    return (this.#o.transcriptCount?.(row.messageId) ?? 0) > before || (row.event !== undefined && this.#answered.has(row.event.id));
+  }
+
+  /** Keeps looking for an unconfirmed row for as long as this process lives: a late transcript line still earns its receipt. */
+  #watch(row: WindowRow, key: string, before: number): void {
+    if (!this.#watched.has(row.messageId)) this.#watched.set(row.messageId, { row, key, before, since: this.#sched.nowSeconds() });
+    this.#armWatch();
+  }
+
+  #armWatch(): void {
+    if (this.#watchTimer !== null || this.#closed || this.#watched.size === 0) return;
+    const now = this.#sched.nowSeconds();
+    const young = [...this.#watched.values()].some((w) => now - w.since < 60);
+    this.#watchTimer = this.#sched.setTimeout(() => {
+      this.#watchTimer = null;
+      this.#checkWatched();
+      this.#armWatch();
+    }, young ? WATCH_EARLY_MS : WATCH_LATE_MS);
+  }
+
+  #checkWatched(): void {
+    for (const { row, key, before } of [...this.#watched.values()]) if (this.#arrived(row, before)) this.#settle(row, key);
+  }
+
+  /**
+   * Whether this session takes channel notifications. A young session may not have its channel handler yet and drops what
+   * comes before it, so it is shown a harmless check until one reaches its transcript; only then are rows shown. A worker
+   * that took the session over, or a process older than a minute that never needed a check, is past that.
+   */
+  async #sessionTakesChannel(): Promise<boolean> {
+    if (this.#ready) return true;
+    if (this.#o.carry !== undefined || (this.#checks.length === 0 && this.#sched.nowSeconds() - this.#startedAt >= READY_AFTER_SECONDS)) {
+      this.#ready = true;
+      return true;
+    }
+    const count = this.#o.transcriptCount!;
+    const seen = (): boolean => (this.#ready = this.#checks.some((sent) => count(sent) > 0));
+    if (seen()) return true;
+    while (!this.#closed) {
+      const id = `check_${randomUUID()}`;
+      this.#checks.push(id);
+      try {
+        await this.#o.onNotification({
+          content: CHANNEL_CHECK_TEXT,
+          meta: { principal: "acp", message_id: id, project: this.#o.projectId, kind: "CHANNEL_CHECK" },
+        });
+      } catch {
+        this.#o.onDiagnostic?.("a channel check was not written to the session");
+      }
+      const wait = this.#checks.length <= CHECKS_BEFORE_SLOWING ? CHECK_WAIT_MS : CHECK_SLOW_MS;
+      for (let waited = 0; !this.#closed; waited += CONFIRM_POLL_MS) {
+        if (seen()) return true;
+        if (waited >= wait) break;
+        await this.#sleep(CONFIRM_POLL_MS);
+      }
+      if (this.#checks.length >= CHECKS_IN_A_ROW) {
+        this.#o.onDiagnostic?.("no channel check reached the conversation; waiting messages stay pending until the daemon rings again");
+        return false;
+      }
+    }
+    return false;
   }
 
   /** A pause that `close` ends at once. */
@@ -696,14 +844,6 @@ export class BuzzChannelRelay {
         done();
       };
     });
-  }
-
-  #scheduleResend(ms: number): void {
-    if (this.#resend !== null) this.#sched.clearTimeout(this.#resend);
-    this.#resend = this.#sched.setTimeout(() => {
-      this.#resend = null;
-      void this.drain();
-    }, ms);
   }
 
   /**
@@ -752,14 +892,24 @@ export class BuzzChannelRelay {
   }
 
   /** One row as the session is shown it: its text as data, framed by the daemon's principal and, for a Buzz row, what a reply names. */
-  #notificationOf(row: WindowRow, resent = false): ChannelNotification {
+  #notificationOf(row: WindowRow, confirmed = false): ChannelNotification {
     const event = row.event;
     // At or before: Buzz signs whole seconds and the cutoff is the launch's floored second, so a message signed in that second is history too.
     const history = event !== undefined && this.#o.historyBefore !== undefined && event.created_at <= this.#o.historyBefore;
     const text = neutralizeChannelText(event === undefined ? JSON.stringify(row.payload ?? null) : event.content);
     const again = row.redelivered;
+    // With a transcript the conversation may already hold the text and have acted on it: a notice is shown, never the text.
+    if (confirmed && again !== undefined && event !== undefined) {
+      return {
+        content: unansweredNotice(again.firstShownAt, roomOf(event), event.created_at),
+        meta: {
+          principal: row.principal, message_id: row.messageId, project: this.#o.projectId,
+          room: roomOf(event), event_id: event.id, reply_to_event_id: replyToOf(event), redelivered: "unanswered",
+        },
+      };
+    }
     return {
-      content: [...(resent ? [SENT_AGAIN_MARKER] : []), ...(history ? [PRE_SWITCH_MARKER] : []), ...(again === undefined ? [] : [redeliveredMarker(again.firstShownAt)]), text].join("\n"),
+      content: [...(history ? [PRE_SWITCH_MARKER] : []), ...(again === undefined ? [] : [redeliveredMarker(again.firstShownAt)]), text].join("\n"),
       meta: {
         principal: row.principal,
         message_id: row.messageId,
@@ -1190,10 +1340,27 @@ export class BuzzChannelRelay {
 
   #persist(): void {
     this.#prune();
-    this.#o.store?.save({
+    this.#o.store?.save(this.#state());
+  }
+
+  /** Saves the state now, and says whether it was written: a row is shown only once its attempt is on disk. */
+  #save(): boolean {
+    if (this.#o.store === undefined) return true;
+    try {
+      this.#prune();
+      this.#o.store.save(this.#state());
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  #state(): ChannelState {
+    return {
       events: [...this.#events.entries()].map(([id, e]): ChannelEventEntry =>
         e.principal === undefined ? [id, e.at, e.author, e.room, e.root, e.delivered] : [id, e.at, e.author, e.room, e.root, e.delivered, e.principal]),
-    });
+      ...(this.#attempts.size === 0 ? {} : { attempts: [...this.#attempts] }),
+    };
   }
   // ---- keepalive ----------------------------------------------------------------------------
   // A relay that stops answering without closing is the failure a socket close never reports. The
