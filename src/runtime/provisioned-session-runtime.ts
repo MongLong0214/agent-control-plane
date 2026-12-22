@@ -26,6 +26,7 @@ import type {
   SessionTurnResult,
 } from "./provider.ts";
 import type { SessionTurnSpawnRequest } from "./cli-adapters.ts";
+import { CTO_CLAUDE_EFFORT, CTO_CLAUDE_MODEL } from "./cto-channel-launch.ts";
 
 /**
  * The daemon's take-once launch channel, as the runtime driver uses it: open it, offer one
@@ -548,7 +549,8 @@ export class ProvisionedSessionRuntime {
     if (!session) return deny(ReasonCode.NOT_FOUND, "unknown session", { sessionId });
     const held = this.#held.get(sessionId);
     // With no credential held (a recovery's `probe`), the adapter is the bootstrap CTO's, the one role driven here.
-    const adapter = this.#adapterFor(session, held?.role ?? Role.BOOTSTRAP_CTO);
+    const role = held?.role ?? Role.BOOTSTRAP_CTO;
+    const adapter = this.#adapterFor(session, role);
     if (!adapter.allowed) return adapter as Decision<SessionTurnResult>;
     const provider = adapter.value;
     if (!provider.runSessionTurn) {
@@ -557,7 +559,7 @@ export class ProvisionedSessionRuntime {
         provider: session.provider,
       });
     }
-    const handle = handleFor(session);
+    const handle = turnHandleFor(session, role);
     let delivered = false;
     // O4 — the entry this turn's credential waits in on the launch channel, kept so that the turn's own
     // spawn can be pinned in it (`pinTurn`).
@@ -811,6 +813,15 @@ const handleFor = (session: SessionRecord): SessionHandle => ({
   pid: null,
   ...(session.workdir ? { workdir: session.workdir } : {}),
 });
+
+/**
+ * A turn's handle: a CTO's turn on Claude runs the CTO model and effort, whatever model its row recorded. The row keeps
+ * what it was constituted with, because staffing and recovery compare it with the role's fixed runtime.
+ */
+export const turnHandleFor = (session: SessionRecord, role: Role): SessionHandle =>
+  session.provider === "claude" && (role === Role.BOOTSTRAP_CTO || role === Role.PRIMARY_CTO)
+    ? { ...handleFor(session), model: CTO_CLAUDE_MODEL, effort: CTO_CLAUDE_EFFORT }
+    : handleFor(session);
 
 /** How many `plan_submit` calls one turn makes for one run before it stops correcting its PLAN. */
 export const PLAN_SUBMISSIONS_PER_TURN = 4;

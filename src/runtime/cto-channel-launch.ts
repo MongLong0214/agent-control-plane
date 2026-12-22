@@ -16,6 +16,15 @@ import { dirname, join } from "node:path";
 export const BUZZ_CHANNEL_SERVER = "acp-buzz-channel";
 export const CHANNEL_DEV_FLAG = "--dangerously-load-development-channels";
 
+/**
+ * The model and effort every Claude CTO session runs on (owner instruction). The model is named by its id: Claude Code
+ * resolves the `opus` alias to an older model. Every launcher of a CTO sets this pair itself, once, whatever an earlier
+ * launch of the same CTO was given.
+ */
+export const CTO_CLAUDE_MODEL = "claude-opus-5-6";
+export const CTO_CLAUDE_EFFORT = "xhigh";
+export const ctoModelArgs = (): string[] => ["--model", CTO_CLAUDE_MODEL, "--effort", CTO_CLAUDE_EFFORT];
+
 /** The channel entry beside the agentctl entry a runtime ships: `dist/cli/agentctl.js` -> `dist/cli/buzz-channel.js`. */
 export const channelCliPath = (runtimeCli: string): string => join(dirname(runtimeCli), "buzz-channel.js");
 

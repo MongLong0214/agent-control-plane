@@ -2174,6 +2174,7 @@ export class ClaudeCliAdapter implements ProviderAdapter {
       "json",
       "--model",
       handle.model,
+      ...(handle.effort ? ["--effort", handle.effort] : []),
       "--settings",
       sanctionedSettings(),
       "--restricted",
