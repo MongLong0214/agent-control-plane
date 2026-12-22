@@ -10,7 +10,7 @@ import { BuzzBindChallenges, buzzBindContentOf } from "./buzz-bind-challenge.ts"
 import { watchChannelReceipts, type ChannelQueueDeps } from "./buzz-channel-queue.ts";
 import { REPLY_KIND_TAG, replyParentOf } from "./buzz-channel.ts";
 import { appendChannelInbox } from "./buzz-channel-files.ts";
-import { BUZZ_MENTION_ADDRESSED_TO, nativeStallReporter, startBuzzMentionSubscriberFromStateDir, type BuzzMentionAdmission, type BuzzMentionAdmissionReporter, type BuzzMentionAdmissionRequest, type BuzzMentionDeliveryBinding, type BuzzMentionEvent, type BuzzMentionIdentityJudgement, type BuzzMentionRegistry, type BuzzMentionSink, type BuzzMentionStallReport, type BuzzMentionStallReporter, type BuzzMentionStallRouter, type BuzzMentionSubscriberHandle, type BuzzMentionVerdict, type BuzzRelaySocketFactory, type BuzzSubscriberIdentityRooms, type BuzzSubscriberScheduler } from "./buzz-mention-subscriber.ts";
+import { BUZZ_MENTION_ADDRESSED_TO, nativeStallReporter, startBuzzMentionSubscriberFromStateDir, type BuzzMentionAdmission, type BuzzMentionAdmissionReporter, type BuzzMentionAdmissionRequest, type BuzzMentionDeliveryBinding, type BuzzMentionEvent, type BuzzMentionIdentityJudgement, type BuzzMentionRegistry, type BuzzMentionSink, type BuzzMentionProbeRefusalReporter, type BuzzMentionStallReport, type BuzzMentionStallReporter, type BuzzMentionStallRouter, type BuzzMentionSubscriberHandle, type BuzzMentionVerdict, type BuzzRelaySocketFactory, type BuzzSubscriberIdentityRooms, type BuzzSubscriberScheduler } from "./buzz-mention-subscriber.ts";
 import { NotificationKind } from "../ceo/production-gate.ts";
 import { type Decision, allow, deny } from "../core/errors.ts";
 import { readCeoRecord } from "../session/ceo-buzz-identity.ts";
@@ -1191,6 +1191,8 @@ export const startDaemonBuzzMentionSubscriber = (
     reportAdmission?: BuzzMentionAdmissionReporter;
     /** Where a stalled subscription is reported (#1283); the subscriber's own stderr line when absent. */
     reportStall?: BuzzMentionStallReporter;
+    /** Where a probe the relay refused is reported; the subscriber's own stderr line when absent. */
+    reportProbeRefusal?: BuzzMentionProbeRefusalReporter;
 
   } = {},
 ): BuzzMentionSubscriberHandle => {
@@ -1256,6 +1258,7 @@ export const startDaemonBuzzMentionSubscriber = (
     ...(options.scheduler ? { scheduler: options.scheduler } : {}),
     ...(options.reportAdmission ? { reportAdmission: options.reportAdmission } : {}),
     reportStall: options.reportStall ?? nativeStallReporter,
+    ...(options.reportProbeRefusal ? { reportProbeRefusal: options.reportProbeRefusal } : {}),
     routeStall: buzzMentionStallRoute(cp),
 
   }, process.env["ACP_BUZZ_RELAY_URL"]);
