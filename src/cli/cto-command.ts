@@ -15,8 +15,8 @@ import { residentWorkerCheckoutPath } from "../core/resident-allocation-paths.ts
 import { daemonBuzzSigner } from "../outbox/ceo-buzz-signer.ts";
 import { readOperatorToken } from "./operator-token.ts";
 import {
-  CTO_HANDOFF_MAX_BYTES, argvCarriesChannel, channelEmittedBy, channelLaunchArgs, confirmChannelStartup, ctoHandoffFile, freshConversationPrompt,
-  launchFolderTrust, tmuxChannelDriver,
+  CTO_HANDOFF_MAX_BYTES, argvCarriesChannel, channelEmittedBy, channelLaunchArgs, confirmChannelStartup, ctoHandoffFile, ctoModelArgs,
+  freshConversationPrompt, launchFolderTrust, tmuxChannelDriver,
 } from "../runtime/cto-channel-launch.ts";
 import { readHostProvisionerReason, recordedResidentExitStatus } from "../runtime/host-provisioner-reason.ts";
 import { type SwitchFactsRecorder, switchFactsRecorder } from "./cto-rotation-facts.ts";
@@ -67,7 +67,7 @@ export const CTO_USAGE = `agentctl cto — a project CTO's lifecycle on this hos
       ~/.claude/watchers/fleet/acp-<project>.handoff.md: wait (up to 15 minutes) for the CTO to be between
       turns, have the daemon record a pending transfer of the role to the new conversation
       (canonicalCto.transfer), point a resident's request and fleet entry at it, stop the old claude and
-      start the new one with the channel (same folder, model, effort, name, remote-control name); its
+      start the new one with the channel (same folder, name, remote-control name; the CTO model and effort); its
       own claim takes the role and the live runs. --apply runs in the background (the CTO that asks for
       its own replacement is stopped by it) and writes its lines to <state>/cto-fresh-<project>.log. One
       runs per project at a time: another --apply while one runs changes nothing and names its pid and log
@@ -478,8 +478,8 @@ const runtimeCliOf = (ports: CtoPorts): string => join(ports.stateDir, "current"
 /** The acp-cto entry a canonical CTO's claude starts: the same claim, at the role's next generation, from inside it. */
 const acpCtoEntryArgs = (ports: CtoPorts, projectId: string, uuid: string): string[] =>
   [runtimeCliOf(ports), "attach", "canonical-cto", "--claimed-session-id", uuid, "--project-id", projectId, "--expected-binding-generation", "auto"];
-/** The options a running session was started with that its resume keeps: each takes one value. */
-const CARRIED_OPTIONS = new Set(["--model", "--effort", "--name", "--remote-control", "--messaging-socket-path", "--permission-mode"]);
+/** The options a running session was started with that its resume keeps: each takes one value. Model and effort are never kept. */
+const CARRIED_OPTIONS = new Set(["--name", "--remote-control", "--messaging-socket-path", "--permission-mode"]);
 const carriedOptions = (argv: readonly string[]): string[] => {
   const kept: string[] = [];
   for (let i = 1; i < argv.length - 1; i++) {
@@ -513,11 +513,25 @@ const channelOf = (ports: CtoPorts, record: CtoRecord): { keyFile: string; roomI
 interface CanonicalLauncher { tmux: string; cwd: string; claude: string; keyFile: string; roomId: string; resume: string[] }
 const quoteShell = (v: string): string => `'${v.replaceAll("'", "'\\''")}'`;
 /**
+ * A launch's resume with the CTO model and effort (`ctoModelArgs`) once, right after its conversation: a model or effort an
+ * earlier launch, its record or a legacy launcher named is dropped, so a relaunch never keeps another one.
+ */
+const withCtoModel = (resume: readonly string[]): string[] => {
+  const rest: string[] = [];
+  for (let i = 2; i < resume.length; i++) {
+    const one = resume[i]!;
+    if ((one === "--model" || one === "--effort") && i + 1 < resume.length) { i++; continue; }
+    if (!one.startsWith("--model=") && !one.startsWith("--effort=")) rest.push(one);
+  }
+  return [...resume.slice(0, 2), ...ctoModelArgs(), ...rest];
+};
+/**
  * The launcher script for one launch: `launchId` is this launch's own, passed to its channel server. A launch that starts
  * a new conversation (`--session-id`, `relaunch --fresh`) also passes its start as `historyBefore`, so the Buzz messages
  * signed before it are shown to the new conversation as history.
  */
-const writeCanonicalLauncher = (ports: CtoPorts, projectId: string, plan: CanonicalLauncher, launchId?: string, historyBefore?: number): string[] => {
+const writeCanonicalLauncher = (ports: CtoPorts, projectId: string, given: CanonicalLauncher, launchId?: string, historyBefore?: number): string[] => {
+  const plan = { ...given, resume: withCtoModel(given.resume) };
   const argv = [plan.claude,
     ...channelLaunchArgs({
       runtimeNode: runtimeNodeOf(ports), runtimeCli: runtimeCliOf(ports), projectId, keyFile: plan.keyFile, roomId: plan.roomId, stateDir: ports.stateDir,
@@ -661,7 +675,7 @@ const canonicalResumeSteps = (ports: CtoPorts, projectId: string, restart: boole
     },
   }, {
     id: "launcher",
-    plan: `write ${launcher}: claude ${freshTarget ? `--session-id ${uuid} with the handoff as its first prompt` : `--resume ${uuid ?? "<the bound conversation>"}`} with the channel, keeping the running session's model, effort, name, remote-control name, messaging socket and permission mode, to be started in its tmux session`,
+    plan: `write ${launcher}: claude ${freshTarget ? `--session-id ${uuid} with the handoff as its first prompt` : `--resume ${uuid ?? "<the bound conversation>"}`} with the channel and the CTO model and effort, keeping the running session's name, remote-control name, messaging socket and permission mode, to be started in its tmux session`,
     // A launcher an earlier run wrote is kept once nothing runs the conversation: it holds what the stopped session carried.
     done: async () => {
       const record = fresh(ports, projectId);
