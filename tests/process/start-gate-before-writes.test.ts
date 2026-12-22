@@ -100,9 +100,9 @@ const startDaemon = (home: string, env: NodeJS.ProcessEnv = {}): Run => {
     ACP_MCP_TOKEN: "startup-mcp-token",
     ACP_OPERATOR_TOKEN: "startup-operator-token",
     ACP_OPERATOR_ACTOR: "startup-owner",
+    ACP_DAEMON_SUPERVISOR: undefined,
     ...env,
   };
-  delete merged["ACP_DAEMON_SUPERVISOR"];
   const child = spawn(process.execPath, ["--import", "tsx", agentcpd], {
     cwd: repositoryRoot,
     env: merged,
@@ -401,11 +401,15 @@ describe("a start the doctor will refuse leaves the database as it found it (mig
     }
   }, 120_000);
 
-  it("a normal start still writes its usual rows, and a normal stop still records itself", async () => {
+  // Under launchd a stop by signal is not a success, so the job is started again (KeepAlive SuccessfulExit = false).
+  it.each([
+    { supervisor: undefined, status: 0 },
+    { supervisor: "launchd", status: 143 },
+  ])("a normal start still writes its usual rows, and a stop by signal records itself and exits $status (supervisor: $supervisor)", async ({ supervisor, status }) => {
     const { home, root, database } = newHome("/tmp");
     installGitHubAppCredential(root);
 
-    const run = startDaemon(home);
+    const run = startDaemon(home, supervisor === undefined ? {} : { ACP_DAEMON_SUPERVISOR: supervisor });
     try {
       // The database now exists; its first writes are the runtime observation and the doctor's report.
       const deadline = Date.now() + 90_000;
@@ -430,7 +434,7 @@ describe("a start the doctor will refuse leaves the database as it found it (mig
       run.child.kill("SIGTERM");
     }
     const exit = await run.exited;
-    expect(exit.status).toBe(0);
+    expect(exit.status).toBe(status);
     expect(countOf(database, "SELECT COUNT(*) AS n FROM audit_events WHERE kind = 'DAEMON_STOPPED'")).toBe(1);
   }, 180_000);
 });

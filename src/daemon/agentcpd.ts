@@ -3383,7 +3383,7 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
     stopRequested = true;
     if (databaseOpened) return;
     heldLock?.release();
-    process.exit(0);
+    process.exit(signalStopExitCode());
   };
   process.on("SIGTERM", earlyStop);
   process.on("SIGINT", earlyStop);
@@ -3408,7 +3408,7 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
   process.once("exit", () => {
     if (!cleanupStarted) startLock.release();
   });
-  // A turn of the event loop first, so a stop that landed with the lock is dispatched (and leaves, exit 0) before the
+  // A turn of the event loop first, so a stop that landed with the lock is dispatched (and leaves) before the
   // gate judges: the gate reads only files, and its promises settle without the loop turning.
   await new Promise<void>((resolveYield) => setImmediate(resolveYield));
   const refusedBeforeOpening = await refuseStartBeforeOpening(config);
@@ -3433,7 +3433,7 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
   await new Promise<void>((resolveYield) => setImmediate(resolveYield));
   if (stopRequested) {
     startLock.release();
-    process.exit(0);
+    process.exit(signalStopExitCode());
   }
   databaseOpened = true;
   raiseTestSignalAt("after-check");
@@ -3683,7 +3683,7 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
         process.stderr.write("agentcpd: a worker git process group was not confirmed finished; the daemon lock stays fenced\n");
         process.exit(STOP_INCOMPLETE_EXIT_CODE);
       }
-      process.exit(0);
+      process.exit(signalStopExitCode());
     })();
     return shuttingDown;
   };
@@ -4093,6 +4093,13 @@ const STANDING_DATABASE_REFUSALS: ReadonlySet<string> = new Set([ReasonCode.SCHE
 
 /** Whether the rendered launchd plist started this process (deploy/com.agentcontrolplane.agentcpd.plist.template). */
 const supervisedByLaunchd = (env: NodeJS.ProcessEnv): boolean => env["ACP_DAEMON_SUPERVISOR"] === "launchd";
+
+/**
+ * The exit code of a clean stop on a signal. Under launchd it is 143, so `KeepAlive { SuccessfulExit = false }`
+ * starts the daemon again: on 2026-12-22 a stray `pkill` ended it, and its exit 0 left it down until someone
+ * started it by hand. A deliberate stop is `launchctl bootout`, which removes the job, so no code restarts it.
+ */
+const signalStopExitCode = (env: NodeJS.ProcessEnv = process.env): number => (supervisedByLaunchd(env) ? 143 : 0);
 
 export const dispositionForStartupError = (
   err: unknown,
