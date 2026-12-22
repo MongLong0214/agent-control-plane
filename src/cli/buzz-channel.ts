@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { realpathSync } from "node:fs";
-import { isAbsolute, normalize } from "node:path";
+import { homedir } from "node:os";
+import { isAbsolute, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { BuzzChannelRelay, channelCarryOf, type ChannelCarry, type ChannelNotification } from "../buzz/buzz-channel.ts";
@@ -10,6 +11,7 @@ import { buildChannelMcpServer, emitChannelNotification } from "../buzz/buzz-cha
 import { redeliveryReader, windowReader } from "../buzz/buzz-channel-daemon-reads.ts";
 import { appendChannelReceipt, emittedIds, fileChannelStateStore, trimChannelReceipts, watchChannelInbox } from "../buzz/buzz-channel-files.ts";
 import { loadBuzzSubscriberKey, readBuzzSubscriberConfig } from "../buzz/buzz-mention-subscriber.ts";
+import { sessionTranscriptCounter, transcriptFolderOf } from "../buzz/session-transcript.ts";
 
 /**
  * A CTO session's Buzz channel, as the stdio MCP server Claude Code spawns for it.
@@ -110,6 +112,16 @@ export const runBuzzChannel = async (argv: readonly string[]): Promise<number> =
     return 3;
   }
 
+  // A row counts as delivered only once the conversation's transcript shows it: Claude Code drops a notification that comes
+  // before its channel handler is registered. Made once per process, so files of the folder are read from their size now.
+  const sessionId = process.env["CLAUDE_CODE_SESSION_ID"];
+  const transcriptCount = sessionId
+    ? sessionTranscriptCounter(
+        transcriptFolderOf(process.env["CLAUDE_CONFIG_DIR"] ?? join(homedir(), ".claude"), process.env["CLAUDE_PROJECT_DIR"] ?? process.cwd()),
+        sessionId,
+      )
+    : null;
+
   /** The relay, while this worker serves the session; `null` before it is told to and after it has handed the session on. */
   let relay = null as BuzzChannelRelay | null;
   let initialized = false;
@@ -156,6 +168,7 @@ export const runBuzzChannel = async (argv: readonly string[]): Promise<number> =
       emitted: () => emittedIds(args.stateDir, args.projectId),
       ...(args.historyBefore === null ? {} : { historyBefore: args.historyBefore }),
       ...(carry === null ? {} : { carry }),
+      ...(transcriptCount === null ? {} : { transcriptCount }),
       onNotification: (n: ChannelNotification) => emitChannelNotification(server, n),
       onReceipt: (receipt) => {
         try {
