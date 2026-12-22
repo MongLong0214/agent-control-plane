@@ -12,7 +12,7 @@ const CONVERSATION = "77777777-7777-4777-8777-777777777777";
 const CLAUDE = 900_100;
 const CHANNEL_SERVER = `/runtime/dist/bin/node /runtime/dist/cli/buzz-channel.js --project-id ${PROJECT}`;
 
-const list = async (input: { flag: boolean; server: { ppid: number } | null }) => {
+const list = async (input: { flag: boolean; server: { ppid: number; command?: string } | null }) => {
   const argv = ["/opt/claude/claude", "--resume", CONVERSATION, ...(input.flag ? [CHANNEL_DEV_FLAG, `server:${BUZZ_CHANNEL_SERVER}`] : [])];
   const uid = process.getuid!();
   const startedAt = "Tue Dec 22 23:11:00 2026";
@@ -32,7 +32,7 @@ const list = async (input: { flag: boolean; server: { ppid: number } | null }) =
       table: async () => [
         { pid: process.pid, ppid: 1, uid, startedAt, command: "node agentctl" },
         { pid: CLAUDE, ppid: 1, uid, startedAt, command: argv.join(" ") },
-        ...(input.server ? [{ pid: 900_200, ppid: input.server.ppid, uid, startedAt, command: CHANNEL_SERVER }] : []),
+        ...(input.server ? [{ pid: 900_200, ppid: input.server.ppid, uid, startedAt, command: input.server.command ?? CHANNEL_SERVER }] : []),
       ],
       argv: (pid: number) => (pid === CLAUDE ? argv : null),
       cwds: async (pids: readonly number[]) => new Map(pids.map((pid) => [pid, "/work"])),
@@ -52,6 +52,7 @@ describe("agentctl cto list", () => {
     { name: "the flag and its own channel server", flag: true, server: { ppid: CLAUDE }, channel: true },
     { name: "the flag and no channel server", flag: true, server: null, channel: false },
     { name: "the flag and another session's channel server", flag: true, server: { ppid: 900_300 }, channel: false },
+    { name: "the flag and only a shell command that names the server", flag: true, server: { ppid: CLAUDE, command: `/bin/zsh -c pgrep -f '${CHANNEL_SERVER}'` }, channel: false },
     { name: "a channel server and no flag", flag: false, server: { ppid: CLAUDE }, channel: false },
   ])("a session with $name is listed with channel=$channel", async ({ flag, server, channel }) => {
     expect((await list({ flag, server })).session.map((one) => one.channel)).toEqual([channel]);
