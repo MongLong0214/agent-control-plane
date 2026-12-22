@@ -846,11 +846,12 @@ const channelMapStep = (ports: CtoPorts, projectId: string, wantRouted: boolean)
 
 /**
  * Whether a claude was started with the channel and its channel server, its own child, is still running. Claude Code
- * does not start a dead one again, so a session that has only the launch flag receives nothing.
+ * does not start a dead one again, so a session that has only the launch flag receives nothing. The server is a program
+ * whose first argument is the channel script: a shell command of the session that only names that path is not one.
  */
 const channelRuns = (snapshot: CtoProcessSnapshot, pid: number): boolean =>
   argvCarriesChannel(snapshot.claude.get(pid)?.argv) &&
-  snapshot.rows.some((row) => row.ppid === pid && /\/buzz-channel\.js(\s|$)/.test(row.command));
+  snapshot.rows.some((row) => row.ppid === pid && /^\S+\s+\S*\/buzz-channel\.js(\s|$)/.test(row.command));
 
 const listCtos = async (ports: CtoPorts): Promise<number> => {
   const read = await snapshotCtoProcesses(ports.ctoProcesses);
