@@ -1,15 +1,17 @@
 #!/usr/bin/env node
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { realpathSync } from "node:fs";
-import { isAbsolute, normalize } from "node:path";
+import { readFileSync, realpathSync } from "node:fs";
+import { homedir } from "node:os";
+import { isAbsolute, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { BuzzChannelRelay, channelCarryOf, type ChannelCarry, type ChannelNotification } from "../buzz/buzz-channel.ts";
+import { BuzzChannelRelay, channelCarryOf, type ChannelCarry, type ChannelNotification, type ChannelStateStore } from "../buzz/buzz-channel.ts";
 import { CHANNEL_WORKER_ENV, runBuzzChannelFront, type WorkerToFront } from "../buzz/buzz-channel-front.ts";
 import { buildChannelMcpServer, emitChannelNotification } from "../buzz/buzz-channel-mcp.ts";
 import { redeliveryReader, windowReader } from "../buzz/buzz-channel-daemon-reads.ts";
-import { appendChannelReceipt, emittedIds, fileChannelStateStore, trimChannelReceipts, watchChannelInbox } from "../buzz/buzz-channel-files.ts";
+import { appendChannelReceipt, channelDir, emittedIds, fileChannelStateStore, trimChannelReceipts, watchChannelInbox } from "../buzz/buzz-channel-files.ts";
 import { loadBuzzSubscriberKey, readBuzzSubscriberConfig } from "../buzz/buzz-mention-subscriber.ts";
+import { sessionTranscriptCounter, transcriptFolderOf } from "../buzz/session-transcript.ts";
 
 /**
  * A CTO session's Buzz channel, as the stdio MCP server Claude Code spawns for it.
@@ -78,6 +80,26 @@ export const parseBuzzChannelArgs = (argv: readonly string[]): Args => {
   return out;
 };
 
+/**
+ * The channel state store with its attempt records. The shared loader keeps only `events`, which is what lets an older
+ * generation load a file holding attempts; they are read here from the same file. Saving writes the whole state, attempts included.
+ */
+export const withAttempts = (store: ChannelStateStore, path: string): ChannelStateStore => ({
+  load: () => {
+    const state = store.load();
+    if (state === null) return null;
+    let attempts: string[] = [];
+    try {
+      const raw = (JSON.parse(readFileSync(path, "utf8")) as { attempts?: unknown }).attempts;
+      if (Array.isArray(raw)) attempts = raw.filter((id): id is string => typeof id === "string");
+    } catch {
+      /* no attempts readable: none */
+    }
+    return attempts.length === 0 ? state : { ...state, attempts };
+  },
+  save: (state) => store.save(state),
+});
+
 const log = (line: string): void => {
   process.stderr.write(`buzz-channel: ${line}\n`);
 };
@@ -109,6 +131,16 @@ export const runBuzzChannel = async (argv: readonly string[]): Promise<number> =
     log((error as Error).message);
     return 3;
   }
+
+  // A row counts as delivered only once the conversation's transcript shows it: Claude Code drops a notification that comes
+  // before its channel handler is registered. Made once per process, so files of the folder are read from their size now.
+  const sessionId = process.env["CLAUDE_CODE_SESSION_ID"];
+  const transcriptCount = sessionId
+    ? sessionTranscriptCounter(
+        transcriptFolderOf(process.env["CLAUDE_CONFIG_DIR"] ?? join(homedir(), ".claude"), process.env["CLAUDE_PROJECT_DIR"] ?? process.cwd()),
+        sessionId,
+      )
+    : null;
 
   /** The relay, while this worker serves the session; `null` before it is told to and after it has handed the session on. */
   let relay = null as BuzzChannelRelay | null;
@@ -148,7 +180,7 @@ export const runBuzzChannel = async (argv: readonly string[]): Promise<number> =
       projectId: args.projectId,
       secretKey,
       rooms: args.rooms,
-      store: fileChannelStateStore(args.stateDir, args.projectId),
+      store: withAttempts(fileChannelStateStore(args.stateDir, args.projectId), join(channelDir(args.stateDir), `${args.projectId}.state.json`)),
       // What the daemon routed to this window, read from its database (opened for each read and closed again, so a deploy
       // finds no holder) at the first drain and whenever the daemon rings the inbox.
       backlog: windowReader(args.stateDir, args.projectId),
@@ -156,6 +188,7 @@ export const runBuzzChannel = async (argv: readonly string[]): Promise<number> =
       emitted: () => emittedIds(args.stateDir, args.projectId),
       ...(args.historyBefore === null ? {} : { historyBefore: args.historyBefore }),
       ...(carry === null ? {} : { carry }),
+      ...(transcriptCount === null ? {} : { transcriptCount }),
       onNotification: (n: ChannelNotification) => emitChannelNotification(server, n),
       onReceipt: (receipt) => {
         try {
