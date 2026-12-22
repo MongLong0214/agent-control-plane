@@ -46,8 +46,9 @@ import { type SwitchFactsRecorder, switchFactsRecorder } from "./cto-rotation-fa
 export const CTO_USAGE = `agentctl cto — a project CTO's lifecycle on this host (operator only)
 
   agentctl cto list
-      every CTO: project, binding generation, live session (pid, tmux), whether the session carries
-      the acp-buzz-channel, its room, whether the roster routes that room, and its last Buzz activity
+      every CTO: project, binding generation, live session (pid, tmux), whether its acp-buzz-channel
+      server runs, the Buzz messages still queued for it, its room, whether the roster routes that room,
+      and its last Buzz activity
   agentctl cto add <project> [--repo <owner/name>] [--canonical] [--apply]
       register the project if missing (cloning --repo into ~/projects), check its Buzz identity and
       room, bind the roster, rebuild channel-cto.map, and start the CTO with the channel: a resident
@@ -843,6 +844,14 @@ const channelMapStep = (ports: CtoPorts, projectId: string, wantRouted: boolean)
 // ---------------------------------------------------------------------------------------------------------------
 // Subcommands.
 
+/**
+ * Whether a claude was started with the channel and its channel server, its own child, is still running. Claude Code
+ * does not start a dead one again, so a session that has only the launch flag receives nothing.
+ */
+const channelRuns = (snapshot: CtoProcessSnapshot, pid: number): boolean =>
+  argvCarriesChannel(snapshot.claude.get(pid)?.argv) &&
+  snapshot.rows.some((row) => row.ppid === pid && /\/buzz-channel\.js(\s|$)/.test(row.command));
+
 const listCtos = async (ports: CtoPorts): Promise<number> => {
   const read = await snapshotCtoProcesses(ports.ctoProcesses);
   if (!read.ok) { ports.write({ refused: `${CTO_PROCESS_TABLE_UNREADABLE}: ${read.detail}` }); return 1; }
@@ -857,7 +866,8 @@ const listCtos = async (ports: CtoPorts): Promise<number> => {
       kind: record.kind,
       generation: record.generation,
       conversation: record.conversation,
-      session: live.length === 0 ? null : live.map((one) => ({ pid: one.pid, tmux: one.tmuxSession, channel: argvCarriesChannel(read.snapshot.claude.get(one.pid)?.argv), matchedBy: one.matchedBy })),
+      session: live.length === 0 ? null : live.map((one) => ({ pid: one.pid, tmux: one.tmuxSession, channel: channelRuns(read.snapshot, one.pid), matchedBy: one.matchedBy })),
+      queuedMessages: ports.state.queuedMessages?.(record.projectId) ?? [],
       room: record.room,
       roomRouted: routeActive(route) && route!.acp_project_id === record.projectId,
       lastBuzzAt: record.lastBuzzAt,
