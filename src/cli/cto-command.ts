@@ -19,7 +19,7 @@ import {
   freshConversationPrompt, launchFolderTrust, tmuxChannelDriver,
 } from "../runtime/cto-channel-launch.ts";
 import { readHostProvisionerReason, recordedResidentExitStatus } from "../runtime/host-provisioner-reason.ts";
-import { type SwitchFactsRecorder, switchFactsRecorder } from "./cto-rotation-facts.ts";
+import { type SwitchFactsRecorder, runningSubagents, switchFactsRecorder } from "./cto-rotation-facts.ts";
 
 /**
  * `agentctl cto` — one operator command group for a project CTO's whole life on this host: list, add, relaunch and
@@ -65,8 +65,9 @@ export const CTO_USAGE = `agentctl cto — a project CTO's lifecycle on this hos
       (this resident path overlaps #1447, which replaces it)
   agentctl cto relaunch <project> --fresh [--apply]
       replace the CTO's conversation with a new one whose first prompt is the handoff the CTO wrote to
-      ~/.claude/watchers/fleet/acp-<project>.handoff.md: wait (up to 15 minutes) for the CTO to be between
-      turns, have the daemon record a pending transfer of the role to the new conversation
+      ~/.claude/watchers/fleet/acp-<project>.handoff.md: wait (up to 60 minutes) for its running subagents to
+      finish, then (up to 15 minutes) for the CTO to be between turns, have the daemon record a pending transfer
+      of the role to the new conversation
       (canonicalCto.transfer), point a resident's request and fleet entry at it, stop the old claude and
       start the new one with the channel (same folder, name, remote-control name; the CTO model and effort); its
       own claim takes the role and the live runs. --apply runs in the background (the CTO that asks for
@@ -944,6 +945,31 @@ const relaunchPlan = (ports: CtoPorts, record: CtoRecord): CtoStep[] => {
 
 /** How long `relaunch --fresh` waits for the CTO that asked for its replacement to finish its turn. */
 const FRESH_IDLE_WAIT_MS = 15 * 60_000;
+/** How long, and how often, `relaunch --fresh` waits for the old conversation's running subagents before it stops them. */
+const FRESH_AGENTS_WAIT_MS = 60 * 60_000;
+const FRESH_AGENTS_POLL_MS = 10_000;
+
+/**
+ * Before the stop: the old conversation's running subagents (`runningSubagents`) get up to an hour to finish, since the
+ * stop ends them. It never refuses: a transcript that cannot be read, or the hour gone, and the relaunch goes on with
+ * whatever still runs; once no process runs the conversation (a rerun after the stop) there is nothing to wait for.
+ */
+const agentsStep = (ports: CtoPorts, projectId: string, running: (pids: readonly number[]) => string[] | null): CtoStep => ({
+  id: "agents",
+  plan: `wait up to ${FRESH_AGENTS_WAIT_MS / 60_000} minutes for the old conversation's running subagents to finish (the stop ends them), then go on with whatever still runs`,
+  run: async () => {
+    let waitedFor: number | null = null;
+    for (const deadline = ports.now() + FRESH_AGENTS_WAIT_MS; ;) {
+      const role = await roleProcesses(ports, projectId).catch(() => null);
+      if (role !== null && role.matches.length === 0) return ok({ running: false, waitedFor: waitedFor ?? 0, stillRunning: 0 });
+      const now = running(role?.matches.map((one) => one.pid) ?? []);
+      if (now === null) return ok({ transcript: "unreadable", waitedFor: waitedFor ?? 0 });
+      waitedFor ??= now.length;
+      if (now.length === 0 || ports.now() >= deadline) return ok({ waitedFor, stillRunning: now.length, ...(now.length > 0 ? { agents: now } : {}) });
+      await ports.sleep(FRESH_AGENTS_POLL_MS);
+    }
+  },
+});
 
 /**
  * `relaunch --fresh`: the CTO's conversation replaced by a new one, through the claim that already exists. The daemon
@@ -953,7 +979,8 @@ const FRESH_IDLE_WAIT_MS = 15 * 60_000;
  * launcher, as relaunch starts it; a resident by ensure-resident, once its request and fleet entry name the new
  * conversation, which fleet recovery then resumes. Running it again continues with the same pending transfer. A canonical
  * CTO's first prompt also carries what ACP read at the switch (`cto-rotation-facts.ts`): the jobs the stop ended or left
- * running, background subagents that never finished, and the owner's last messages.
+ * running, background subagents that never finished, and every owner message. Before anything changes it waits for the
+ * old conversation's running subagents (`agentsStep`), canonical and resident alike.
  */
 const freshPlan = (ports: CtoPorts, record: CtoRecord): CtoStep[] => {
   const projectId = record.projectId;
@@ -983,7 +1010,9 @@ const freshPlan = (ports: CtoPorts, record: CtoRecord): CtoStep[] => {
         ? refused(`${handoffFile} is missing, empty or larger than ${CTO_HANDOFF_MAX_BYTES} bytes; the CTO writes it before asking for its replacement; nothing was changed`)
         : ok({ file: handoffFile, bytes: Buffer.byteLength(text) });
     },
-  }, idleStep(ports, projectId, FRESH_IDLE_WAIT_MS), {
+  }, agentsStep(ports, projectId, runningSubagents(ports, cwd ? transcriptOf(ports, cwd, old) : null, projectId)),
+  // After the subagents: the CTO handles the last one's report and comes to rest between turns.
+  idleStep(ports, projectId, FRESH_IDLE_WAIT_MS), {
     id: "transfer",
     plan: `have the daemon record a pending transfer of the CTO role from conversation ${old} to a new one (canonicalCto.transfer): the new conversation's own claim takes the role and its live runs, and until then ${old} keeps both`,
     done: () => nextOf() !== null,
