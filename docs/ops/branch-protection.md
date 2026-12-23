@@ -10,10 +10,10 @@ that the repository protect itself before any later wave's "green" means anythin
 
 The CI workflow is `project-ci` (`.github/workflows/ci.yml`), and **the bare `verify` check is the
 required status check context** — that is a job check name GitHub reports, not the workflow name.
-`checks` runs typecheck, lint and build; `tests` runs the suite in four Vitest shards on Node
-22.23.2, the runtime the daemon is deployed on; `verify` needs both, runs under `if: always()`,
-passes only when both succeeded, and joins the shards' reports into the `vitest-results-22.23.2`
-artifact, refusing unless every test file ran exactly once. The component checks are not
+`checks` runs typecheck, lint and build; `tests` runs the whole suite in one macOS job on Node
+22.23.2, the runtime the daemon is deployed on; `verify` needs both, runs under `if: always()`, and
+passes only when both succeeded. On a push to main `tests` is skipped: `pnpm merge` lands only a head
+that contains main and passed, so the tree was tested already. The component checks are not
 branch-protection contexts; the required context remains `verify` with GitHub Actions App id
 `15368`.
 
