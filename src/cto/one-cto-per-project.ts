@@ -369,13 +369,14 @@ const run = async (name: string, system: string, args: string[], timeout: number
 };
 const PS_ROW = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\S+\s+\S+\s+\d+\s+\S+\s+\d+)\s?(.*)$/;
 
+/** macOS pads the lstart column, so the command is read without the blanks before it. */
 export const parseProcessTable = (text: string): CtoProcess[] => {
   const rows: CtoProcess[] = [];
   for (const line of text.split("\n")) {
     const match = PS_ROW.exec(line);
     // A zombie has exited and can write nothing.
     if (match !== null && !match[4]!.startsWith("Z")) {
-      rows.push({ pid: Number(match[1]), ppid: Number(match[2]), uid: Number(match[3]), startedAt: match[5]!, command: match[6]! });
+      rows.push({ pid: Number(match[1]), ppid: Number(match[2]), uid: Number(match[3]), startedAt: match[5]!, command: match[6]!.trimStart() });
     }
   }
   return rows;

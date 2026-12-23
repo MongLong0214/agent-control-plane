@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { type CtoPorts, type CtoRecord, runCtoCommand } from "../../src/cli/cto-command.ts";
+import { parseProcessTable } from "../../src/cto/one-cto-per-project.ts";
 import { BUZZ_CHANNEL_SERVER, CHANNEL_DEV_FLAG } from "../../src/runtime/cto-channel-launch.ts";
 
 /**
@@ -29,11 +30,11 @@ const list = async (input: { flag: boolean; server: { ppid: number; command?: st
       roleScope: () => ({ projectId: PROJECT, conversationIds: [CONVERSATION], checkouts: [], bound: [] }),
     },
     ctoProcesses: {
-      table: async () => [
-        { pid: process.pid, ppid: 1, uid, startedAt, command: "node agentctl" },
-        { pid: CLAUDE, ppid: 1, uid, startedAt, command: argv.join(" ") },
-        ...(input.server ? [{ pid: 900_200, ppid: input.server.ppid, uid, startedAt, command: input.server.command ?? CHANNEL_SERVER }] : []),
-      ],
+      // The rows as `ps` prints them: macOS pads the start time, so blanks stand before the command.
+      table: async () => parseProcessTable([
+        [process.pid, 1, "node agentctl"], [CLAUDE, 1, argv.join(" ")],
+        ...(input.server ? [[900_200, input.server.ppid, input.server.command ?? CHANNEL_SERVER]] : []),
+      ].map(([pid, ppid, command]) => ` ${pid} ${ppid}   ${uid} S+   ${startedAt}     ${command}`).join("\n")),
       argv: (pid: number) => (pid === CLAUDE ? argv : null),
       cwds: async (pids: readonly number[]) => new Map(pids.map((pid) => [pid, "/work"])),
       tmuxPanes: async () => new Map<number, string>(),
