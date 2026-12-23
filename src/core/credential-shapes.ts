@@ -402,12 +402,20 @@ const MARKED = /\uE000(\d+)\uE001/g;
 const boundReferenceOf = (field: EvidenceField | undefined): BoundTest => {
   const registry = field?.site?.registry;
   const packet = isFreeText(field) ? field?.site?.packetDigests : undefined;
-  if (registry?.boundReference === undefined && packet === undefined) return undefined;
+  const approvalText = isApprovalFreeText(field);
+  if (registry?.boundReference === undefined && packet === undefined && !approvalText) return undefined;
   const runId = field?.site?.runId ?? null;
   const bare = field?.site?.prefixedPacketDigestsOnly !== true;
-  return (token) => registry?.boundReference?.(runId, token) === true ||
+  return (token) => (approvalText && token.startsWith(DIGEST_PREFIX)) || registry?.boundReference?.(runId, token) === true ||
     (token.startsWith(DIGEST_PREFIX) ? packet?.has(token) === true : bare && packet?.has(`${DIGEST_PREFIX}${token}`) === true);
 };
+
+/** The APPROVAL writer, by the name the artifact store gives it (db/artifacts.ts writes `writer: kind`). */
+export const APPROVAL_WRITER = "APPROVAL";
+/** The CTO's own text in an APPROVAL (result_submit): an exact `sha256:<64 lowercase hex>` token there is no credential. */
+const APPROVAL_FREE_TEXT_PATHS: ReadonlySet<string> = new Set(["resultSummary", "recommendation", "residualRisk"]);
+const isApprovalFreeText = (field: EvidenceField | undefined): boolean =>
+  field?.store === "artifact" && field.site?.writer === APPROVAL_WRITER && APPROVAL_FREE_TEXT_PATHS.has(field.path.join("."));
 
 const setAside = (text: string, tokens: RegExp | undefined): { text: string; tokens: string[] } => {
   if (tokens === undefined || text.includes(MARK_OPEN) || text.includes(MARK_CLOSE)) return { text, tokens: [] };

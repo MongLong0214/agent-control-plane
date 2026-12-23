@@ -346,9 +346,8 @@ export class ProductionGate {
       let verificationForPacket: ProductionReadyPacket["verification"];
       let reviewForPacket: ProductionReadyPacket["blindReview"];
 
-      // #246 C2 — a project-less bootstrap candidate joins no repository either, but its planned
-      // outputs are reviewed (BOOTSTRAP_PLAN); its packet carries that review, never a not-applicable
-      // one, and is refused without a PASS bound to the PLAN the candidate names.
+      // #246 C2 — a project-less bootstrap candidate joins no repository either and is not blind-reviewed: its
+      // packet is refused only for a PLAN that is no longer the run's, and shows a stored passing review if any.
       const bootstrapReview = noParticipatingRepositories && snapshot.value.bootstrapPlan !== undefined
         ? this.bootstrapPlanReview(input.runId, input.candidateSnapshotDigest, snapshot.value.bootstrapPlan)
         : null;
@@ -369,7 +368,7 @@ export class ProductionGate {
             candidateSnapshotDigest: input.candidateSnapshotDigest,
           }),
         };
-        reviewForPacket = bootstrapReview?.allowed
+        reviewForPacket = bootstrapReview?.allowed && bootstrapReview.value !== null
           ? bootstrapReview.value
           : {
               verdict: "PASS",
@@ -1427,15 +1426,15 @@ export class ProductionGate {
   }
 
   /**
-   * Issue #246 PR-C slice C2 — the BOOTSTRAP_PLAN review a bootstrap candidate's packet summarizes:
-   * written by the review gate for this candidate, by an independent reviewer that held the binding,
-   * a PASS with nothing omitted and no blocker, of exactly the PLAN binding the candidate names.
+   * Issue #246 PR-C slice C2 — a bootstrap candidate's PLAN must still be the run's (refused as stale otherwise). Its
+   * packet shows a stored BLIND_REVIEW only when that one is the review gate's, by an independent reviewer that held
+   * the binding, a PASS with nothing omitted and no blocker, of exactly this PLAN and intent; else null (not applicable).
    */
   private bootstrapPlanReview(
     runId: string,
     candidateSnapshotDigest: string,
     binding: { planDigest: string; projectManifestDigest: string; plannedOutputsDigest: string },
-  ): Decision<ProductionReadyPacket["blindReview"]> {
+  ): Decision<ProductionReadyPacket["blindReview"] | null> {
     // Review round 1 (RF-REVIEW-02) — the candidate's PLAN must still be the run's. A review of the
     // PLAN the candidate names is not a review of a PLAN that replaced it; comparing the review with
     // the frozen candidate alone cannot tell, since both still name the replaced one.
@@ -1450,61 +1449,29 @@ export class ProductionGate {
         current: currentBinding,
       });
     }
-    const reviewArtifact = this.artifacts.latestForSnapshot<ReviewPacket>(
-      runId,
-      ArtifactKind.BLIND_REVIEW,
-      candidateSnapshotDigest,
-    );
-    if (!reviewArtifact || reviewArtifact.producedBy !== "blind-review-gate") {
-      return deny(ReasonCode.REVIEW_REQUIRED, "no bootstrap plan review by the review gate for this candidate", {
-        runId,
-        candidateSnapshotDigest,
-        producedBy: reviewArtifact?.producedBy ?? null,
-      });
-    }
+    // A project-less bootstrap candidate is not blind-reviewed: the packet shows a stored review of exactly this
+    // candidate when one passes every check below, and otherwise says the review does not apply (null).
+    const reviewArtifact = this.artifacts.latestForSnapshot<ReviewPacket>(runId, ArtifactKind.BLIND_REVIEW, candidateSnapshotDigest);
+    if (!reviewArtifact || reviewArtifact.producedBy !== "blind-review-gate") return allow(ReasonCode.OK, null);
     const review = reviewArtifact.content;
-    const provenance = this.reviewerProvenance(runId, review);
-    if (!provenance.allowed) return provenance as Decision<ProductionReadyPacket["blindReview"]>;
     const reviewed = review.bootstrapPlan;
-    if (
-      !reviewed ||
-      reviewed.planDigest !== binding.planDigest ||
-      reviewed.projectManifestDigest !== binding.projectManifestDigest ||
-      reviewed.plannedOutputsDigest !== binding.plannedOutputsDigest
-    ) {
-      return deny(ReasonCode.REVIEW_REQUIRED, "the bootstrap plan review is not of the PLAN this candidate names", {
+    const shown =
+      this.reviewerProvenance(runId, review).allowed &&
+      reviewed !== undefined &&
+      reviewed.planDigest === binding.planDigest &&
+      reviewed.projectManifestDigest === binding.projectManifestDigest &&
+      reviewed.plannedOutputsDigest === binding.plannedOutputsDigest &&
+      bootstrapReviewIntentCurrent({
         runId,
-        candidateSnapshotDigest,
-        reviewed: reviewed ?? null,
-        candidate: binding,
-      });
-    }
-    // The reviewer was shown the PLAN's intent, its one task's included, which no binding digest
-    // covers: the same PLAN submitted again with another task leaves the review stale.
-    const intent = bootstrapReviewIntentCurrent({
-      runId,
-      reviewedIntentDigest: review.bootstrapPlanIntentDigest,
-      planArtifact,
-      tasks: bootstrapPlanIntentTasks(this.db, runId),
-    });
-    if (!intent.allowed) return deny(intent.reasonCode, intent.message, { candidateSnapshotDigest, ...intent.evidence });
-    if (review.verdict !== "PASS") {
-      return deny(ReasonCode.REVIEW_REQUIRED, "blind review has not passed", { verdict: review.verdict });
-    }
-    if (!reviewedUnderCurrentMethod(review)) {
-      return deny(ReasonCode.EVIDENCE_STALE, METHOD_REVIEW_STALE, { runId, candidateSnapshotDigest });
-    }
-    if (review.omittedItems.length > 0) {
-      return deny(ReasonCode.COVERAGE_INCOMPLETE, "blind review reports omitted items", {
-        omittedItems: review.omittedItems,
-      });
-    }
-    const blockers = review.findings.filter((finding) => finding.severity === "BLOCKER");
-    if (blockers.length > 0) {
-      return deny(ReasonCode.REVIEW_BLOCK, "candidate has unresolved blocker findings", {
-        blockers: blockers.map((blocker) => blocker.summary),
-      });
-    }
+        reviewedIntentDigest: review.bootstrapPlanIntentDigest,
+        planArtifact,
+        tasks: bootstrapPlanIntentTasks(this.db, runId),
+      }).allowed &&
+      review.verdict === "PASS" &&
+      reviewedUnderCurrentMethod(review) &&
+      review.omittedItems.length === 0 &&
+      !review.findings.some((finding) => finding.severity === "BLOCKER");
+    if (!shown) return allow(ReasonCode.OK, null);
     return allow(ReasonCode.OK, {
       verdict: review.verdict,
       digest: reviewArtifact.digest,
