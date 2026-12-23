@@ -43,6 +43,7 @@ import {
   type RunRow,
   roleKeyFor,
 } from "../domain/types.ts";
+import { isTerminal } from "../domain/run-state.ts";
 import { MessageKind } from "../outbox/envelope.ts";
 import type { Outbox } from "../outbox/outbox.ts";
 import type { ReviewPacket } from "../review/blind-review.ts";
@@ -1881,9 +1882,11 @@ export class ProductionGate {
       [runId],
     );
     if (!opened) return null;
+    // An answer to a non-blocking escalation (`nonBlocking`) answers only that one, never the blocking one.
     const answered = this.db.get<{ event_id: number }>(
       `SELECT event_id FROM audit_events WHERE run_id = ? AND kind = 'CEO_DECISION' AND event_id > ?
-         AND json_extract(evidence_json, '$.escalation') = 1 LIMIT 1`,
+         AND json_extract(evidence_json, '$.escalation') = 1
+         AND json_extract(evidence_json, '$.nonBlocking') IS NOT 1 LIMIT 1`,
       [runId, opened.event_id],
     );
     if (answered) return null;
@@ -1933,14 +1936,26 @@ export class ProductionGate {
     }
     return allow(ReasonCode.OK, {
       runId: prior.run_id,
-      state: RunState.ACTIVE,
+      state: this.runs.get(prior.run_id)?.state ?? RunState.ACTIVE,
       escalationId: typeof recorded.escalationId === "number" ? recorded.escalationId : null,
       messageId: typeof recorded.messageId === "string" ? recorded.messageId : null,
     });
   }
 
-  /** Why the door refuses to resolve `escalationId` on this run now, or `null` when it may. */
-  #escalationTargetRefusal(run: RunRow, escalationId: number): Decision<EscalationResolution> | null {
+  /** Whether `escalationId` is a non-blocking CTO_ESCALATION opened on this run. */
+  #isNonBlockingEscalation(runId: string, escalationId: number): boolean {
+    return this.db.get<{ event_id: number }>(
+      `SELECT event_id FROM audit_events WHERE event_id = ? AND run_id = ? AND kind = 'CTO_ESCALATION'
+         AND json_extract(evidence_json, '$.blocksCriticalPath') = 0`,
+      [escalationId, runId],
+    ) !== undefined;
+  }
+
+  /**
+   * Why the door refuses to resolve `escalationId` on this run now, or `null` when it may. A non-blocking
+   * escalation never moved the run, so it is answerable while it is unanswered and the run is live, in any state.
+   */
+  #escalationTargetRefusal(run: RunRow, escalationId: number, nonBlocking: boolean): Decision<EscalationResolution> | null {
     const resolved = this.db.get<{ event_id: number }>(
       `SELECT event_id FROM audit_events WHERE run_id = ? AND kind = 'CEO_DECISION'
          AND json_extract(evidence_json, '$.escalation') = 1 AND json_extract(evidence_json, '$.escalationId') = ? LIMIT 1`,
@@ -1952,6 +1967,11 @@ export class ProductionGate {
         escalationId,
         resolved: true,
       });
+    }
+    if (nonBlocking) {
+      return isTerminal(run.state)
+        ? deny(ReasonCode.RUN_TRANSITION_ILLEGAL, `run is ${run.state}`, { runId: run.runId, state: run.state, reason: run.stateReason })
+        : null;
     }
     const open = this.openEscalationOf(run.runId);
     if (open?.escalationId !== escalationId) {
@@ -2017,12 +2037,13 @@ export class ProductionGate {
         const replayed = this.#replayEscalationResolution(target!.idempotencyKey!, request.requestDigest, target?.mcpFingerprint);
         if (replayed) return replayed;
       }
+      const nonBlocking = target !== undefined && this.#isNonBlockingEscalation(runId, target.escalationId);
       if (target) {
-        const refused = this.#escalationTargetRefusal(run, target.escalationId);
+        const refused = this.#escalationTargetRefusal(run, target.escalationId, nonBlocking);
         if (refused) return refused;
       }
       let state = run.state;
-      if (run.state === RunState.BLOCKED) {
+      if (run.state === RunState.BLOCKED && !nonBlocking) {
         const transition = this.runs.transition(runId, RunState.ACTIVE, "escalation resolved");
         if (!transition.allowed) return transition as Decision<EscalationResolution>;
         state = RunState.ACTIVE;
@@ -2055,6 +2076,7 @@ export class ProductionGate {
         evidence: {
           escalation: true,
           escalationId: target?.escalationId ?? null,
+          ...(nonBlocking ? { nonBlocking: true } : {}),
           resolutionDigest: digestOf(resolution),
           resolutionLength: resolution.length,
           messageId,
