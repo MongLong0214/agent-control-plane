@@ -47,6 +47,7 @@ export interface ACPBootstrapActivationResult {
   projectId: string;
   projectRegistration: { registered: boolean; activeManifestDigest: string; supersedesProjectId?: string | null };
   localBindings: Array<{ identity: string; checkoutPath: string; repositoryRole: string }>;
+  /** The passing review shown; null for a project-less candidate that has none (`confirmationBasis`). */
   blindReview: { verdict: string; digest: string } | null;
   ceoConfirm: { decision: string; at: string } | null;
   primaryCtoBinding: { roleKey: string; sessionId: string; bindingGeneration: number; promotedFromBootstrap: boolean } | null;
@@ -146,6 +147,15 @@ interface ApprovedBootstrapPlan {
  * happens here is validation of the result, activation of the contract, and the
  * activation facts that only this runtime may assert.
  */
+/** What a bootstrap CONFIRM rests on (`BootstrapActivation.confirmationBasis`). */
+export interface ConfirmationBasis {
+  /** False for a project-less candidate, which is not blind-reviewed. */
+  reviewRequired: boolean;
+  review: { verdict: string; digest: string } | null;
+  /** The review's digest, or a fixed digest of the unreviewed candidate. */
+  digest: string;
+}
+
 export class BootstrapActivation {
   // PLAN attachments and non-authoritative candidates share storage, never activation handoff authority.
   private activationHandoff<T>(runId: string): StoredArtifact<T> | null {
@@ -423,11 +433,14 @@ export class BootstrapActivation {
       });
     }
 
-    // 4. Blind review is the passing review of the confirmed candidate, bound to the run's current
-    // PLAN (#246 C2) — never merely the run's latest review. CEO confirmation is deliberately not
-    // read here: it is the next ordered phase and builds the final activation result atomically
-    // with the COMPLETED transition.
-    const reviewed = this.boundBootstrapReview(input.runId, this.confirmedCandidate(input.runId, input.candidateSnapshotDigest));
+    // 4. The confirmed candidate and what it rests on (`confirmationBasis`): a project-less candidate bound to the run's
+    // current PLAN, with a stored passing review shown when there is one; any other candidate, its passing review.
+    // CEO confirmation is deliberately not read here: it is the next ordered phase and builds the final activation
+    // result atomically with the COMPLETED transition.
+    const confirmed = this.confirmedCandidate(input.runId, input.candidateSnapshotDigest);
+    const basis = confirmed === null
+      ? deny<ConfirmationBasis>(ReasonCode.BOOTSTRAP_ACTIVATION_INCOMPLETE, "the bootstrap run has no candidate to activate", { runId: input.runId, incomplete: ["blindReview"] })
+      : this.confirmationBasis(input.runId, confirmed);
 
     // 6. Primary CTO: always a fresh session, provisioned only now that the activation target —
     // the project registered above — is decided (issue #246: no promotion). The bootstrap CTO is
@@ -505,7 +518,7 @@ export class BootstrapActivation {
       projectId,
       projectRegistration: { registered: true, activeManifestDigest: approvedDigest, supersedesProjectId: project.supersedesProjectId },
       localBindings,
-      blindReview: reviewed.allowed ? { verdict: reviewed.value.verdict, digest: reviewed.value.digest } : null,
+      blindReview: basis.allowed ? basis.value.review : null,
       ceoConfirm: null,
       primaryCtoBinding,
       ...(provisioning ? {provisioning} : {}),
@@ -521,7 +534,7 @@ export class BootstrapActivation {
       warnings: activationWarnings(input.approvedManifest, commitlore.value.observed),
     };
 
-    const incomplete = this.incompleteness(activation, report);
+    const incomplete = this.incompleteness(activation, report, basis);
     if (incomplete.length > 0) {
       this.audit.record({
         kind: "BOOTSTRAP_ACTIVATION_INCOMPLETE",
@@ -572,75 +585,61 @@ export class BootstrapActivation {
   }
 
   /**
-   * The blind review a bootstrap CONFIRM rests on: a PASS bound to exactly the candidate the CEO
-   * names, by a reviewer independent of this run. Finalization asks this inside the CEO
-   * transaction, and the Repo Factory runner asks it first, before the owner approval is consumed
-   * or GitHub is written (issue #246, RF1050-01): a refusal at finalization cannot undo a write.
-   * It reads the review by the named candidate, never by the run's candidate pointer, so an
-   * unpromoted bootstrap, whose pointer is null, is answered the same way.
+   * What a bootstrap CONFIRM rests on, asked inside the CEO transaction at finalization and first by the Repo Factory
+   * runner, before the owner approval is consumed or GitHub is written (issue #246, RF1050-01): a refusal at
+   * finalization cannot undo a write. It reads by the named candidate, never by the run's candidate pointer.
+   *
+   * A project-less candidate (its stored snapshot names a `bootstrapPlan`) is not blind-reviewed: it must be the
+   * snapshot the CONFIRM names, bound to the binding recomputed from the run's current PLAN. A stored PASS of it that
+   * holds today's checks is shown (`review`); otherwise `review` is null. `digest` is that review's digest, or a fixed
+   * digest of the unreviewed candidate, which the runner binds its reservation and later re-checks to.
+   * Any other candidate keeps the rule it had: a passing, independent review bound to the run's current PLAN.
    */
-  reviewForConfirmation(runId: string, candidateSnapshotDigest: string): Decision<{ digest: string }> {
+  confirmationBasis(runId: string, candidateSnapshotDigest: string): Decision<ConfirmationBasis> {
+    const snapshot = this.artifacts.latestForSnapshot<{ bootstrapPlan?: BootstrapPlanBinding }>(runId, ArtifactKind.CANDIDATE_SNAPSHOT, candidateSnapshotDigest);
+    if (snapshot?.content.bootstrapPlan !== undefined) {
+      const current = currentBootstrapPlan(runId, this.artifacts.latest<unknown>(runId, ArtifactKind.PLAN));
+      if (!current.allowed || !sameBootstrapPlanBinding(snapshot.content.bootstrapPlan, current.value.binding)) {
+        return deny(ReasonCode.BOOTSTRAP_ACTIVATION_INCOMPLETE, "the confirmed candidate names another PLAN, manifest or planned outputs than the run's current ones", {
+          runId, incomplete: ["candidate"], candidateSnapshotDigest, refusal: "BOOTSTRAP_CANDIDATE_NOT_CURRENT",
+          candidate: snapshot.content.bootstrapPlan, current: current.allowed ? current.value.binding : null,
+        });
+      }
+      const passed = this.passingReview(runId, candidateSnapshotDigest);
+      const review = passed.allowed ? { verdict: "PASS", digest: passed.value.digest } : null;
+      return allow(ReasonCode.OK, {
+        reviewRequired: false,
+        review,
+        digest: review?.digest ?? digestOf({ kind: "BOOTSTRAP_PLAN_NOT_REVIEWED", runId, candidateSnapshotDigest }),
+      });
+    }
+    const passed = this.passingReview(runId, candidateSnapshotDigest);
+    if (!passed.allowed) return passed as Decision<ConfirmationBasis>;
+    return allow(ReasonCode.OK, { reviewRequired: true, review: { verdict: "PASS", digest: passed.value.digest }, digest: passed.value.digest });
+  }
+
+  /**
+   * A stored PASS of exactly the candidate named, by a reviewer independent of this run, under the current method,
+   * bound to the run's current PLAN binding (the PLAN, manifest and planned-outputs digests, recomputed from the PLAN)
+   * and its current intent. Shown for a project-less candidate, required for any other.
+   */
+  private passingReview(runId: string, candidateSnapshotDigest: string): Decision<{ digest: string }> {
+    const refuse = (message: string, evidence: Record<string, unknown>) =>
+      deny<{ digest: string }>(ReasonCode.BOOTSTRAP_ACTIVATION_INCOMPLETE, message, { runId, incomplete: ["blindReview"], candidateSnapshotDigest, ...evidence });
     const review = this.artifacts.latestForSnapshot<{
       verdict?: string;
       candidateSnapshotDigest?: string;
       reviewerSessionId?: string;
+      bootstrapPlan?: BootstrapPlanBinding;
+      bootstrapPlanIntentDigest?: string;
     }>(runId, ArtifactKind.BLIND_REVIEW, candidateSnapshotDigest);
-    if (
-      !review ||
-      review.content.verdict !== "PASS" ||
-      review.content.candidateSnapshotDigest !== candidateSnapshotDigest
-    ) {
-      return deny(
-        ReasonCode.BOOTSTRAP_ACTIVATION_INCOMPLETE,
-        "no passing blind review is bound to the candidate this confirmation names",
-        { runId, candidateSnapshotDigest },
-      );
+    if (!review || review.content.verdict !== "PASS" || review.content.candidateSnapshotDigest !== candidateSnapshotDigest) {
+      return refuse("no passing blind review is bound to the candidate this confirmation names", { verdict: review?.content.verdict ?? null });
     }
     const reviewer = review.content.reviewerSessionId
       ? this.bindings.assertReviewerIndependence(runId, review.content.reviewerSessionId)
       : deny(ReasonCode.REVIEWER_NOT_INDEPENDENT, "blind review has no reviewer session", { runId });
     if (!reviewer.allowed) return reviewer as Decision<{ digest: string }>;
-    // #246 C2 — and that PASS is of the run's current plan: a PASS for another PLAN, manifest or
-    // planned outputs is never carried to this one.
-    const bound = this.boundBootstrapReview(runId, candidateSnapshotDigest);
-    if (!bound.allowed) return bound as Decision<{ digest: string }>;
-    return allow(ReasonCode.OK, { digest: review.digest });
-  }
-
-  /** The candidate a confirmation names, or the run's current one when it names none. */
-  private confirmedCandidate(runId: string, named: string | null | undefined): string | null {
-    return named ?? this.runs.currentCandidate(runId);
-  }
-
-  /**
-   * Issue #246 PR-C slice C2 — the PASS a bootstrap's readiness and confirmation rest on: one for the
-   * candidate confirmed, whose review and the run's current PLAN artifact agree on one binding — the
-   * PLAN, manifest and planned-outputs digests, the last two recomputed from the PLAN itself. A PASS
-   * for another plan answers nothing here, whatever the run's latest review says.
-   */
-  private boundBootstrapReview(
-    runId: string,
-    candidateSnapshotDigest: string | null,
-  ): Decision<{ digest: string; verdict: string; binding: BootstrapPlanBinding }> {
-    const refuse = (message: string, evidence: Record<string, unknown>) =>
-      deny<{ digest: string; verdict: string; binding: BootstrapPlanBinding }>(
-        ReasonCode.BOOTSTRAP_ACTIVATION_INCOMPLETE,
-        message,
-        { runId, incomplete: ["blindReview"], candidateSnapshotDigest, ...evidence },
-      );
-    const review = candidateSnapshotDigest === null
-      ? null
-      : this.artifacts.latestForSnapshot<{
-          verdict?: string;
-          candidateSnapshotDigest?: string;
-          bootstrapPlan?: BootstrapPlanBinding;
-          bootstrapPlanIntentDigest?: string;
-        }>(runId, ArtifactKind.BLIND_REVIEW, candidateSnapshotDigest);
-    if (!review || review.content.verdict !== "PASS" || review.content.candidateSnapshotDigest !== candidateSnapshotDigest) {
-      return refuse("activation requires a passing blind review of the bootstrap run", {
-        verdict: review?.content.verdict ?? null,
-      });
-    }
     if (!reviewedUnderCurrentMethod(review.content)) {
       return deny(ReasonCode.EVIDENCE_STALE, METHOD_REVIEW_STALE, { runId, incomplete: ["blindReview"], candidateSnapshotDigest });
     }
@@ -652,8 +651,6 @@ export class BootstrapActivation {
         plan: { reasonCode: current.reasonCode, refusal: current.evidence["refusal"] ?? null },
       });
     }
-    // The review gate wrote this binding from the PLAN artifact the candidate names, after checking
-    // it against that candidate, so it is the candidate's binding too.
     if (!sameBootstrapPlanBinding(review.content.bootstrapPlan, current.value.binding)) {
       return refuse("the passing review is bound to another PLAN, manifest or planned outputs than the run's current ones", {
         refusal: "BOOTSTRAP_REVIEW_NOT_BOUND",
@@ -670,7 +667,12 @@ export class BootstrapActivation {
       tasks: bootstrapPlanIntentTasks(this.db, runId),
     });
     if (!intent.allowed) return refuse(intent.message, intent.evidence);
-    return allow(ReasonCode.OK, { digest: review.digest, verdict: "PASS", binding: current.value.binding });
+    return allow(ReasonCode.OK, { digest: review.digest });
+  }
+
+  /** The candidate a confirmation names, or the run's current one when it names none. */
+  private confirmedCandidate(runId: string, named: string | null | undefined): string | null {
+    return named ?? this.runs.currentCandidate(runId);
   }
 
   /**
@@ -703,8 +705,8 @@ export class BootstrapActivation {
     const verified = this.#completionChain.verifyCompletionChain(input.runId, input.candidateSnapshotDigest);
     if (!verified.allowed) return verified as Decision<ACPBootstrapActivationResult>;
 
-    const review = this.reviewForConfirmation(input.runId, input.candidateSnapshotDigest);
-    if (!review.allowed) return review as Decision<ACPBootstrapActivationResult>;
+    const basis = this.confirmationBasis(input.runId, input.candidateSnapshotDigest);
+    if (!basis.allowed) return basis as Decision<ACPBootstrapActivationResult>;
     const factory = this.artifacts.latest<RepoFactoryResult>(input.runId, ArtifactKind.REPO_FACTORY_RESULT);
     const handoffArtifact = this.activationHandoff<{
       handoffId: string;
@@ -855,7 +857,7 @@ export class BootstrapActivation {
         supersedesProjectId: project?.supersedesProjectId ?? null,
       },
       localBindings,
-      blindReview: { verdict: "PASS", digest: review.value.digest },
+      blindReview: basis.value.review,
       ceoConfirm: { decision: "CONFIRM", at: input.confirmedAt },
       primaryCtoBinding: primary
         ? {
@@ -881,7 +883,7 @@ export class BootstrapActivation {
       // The manifest this bootstrap activated: the project's active one, which the bindings above match.
       warnings: activationWarnings(activeManifest, commitlore.value.observed),
     };
-    const incomplete = this.incompleteness(activation, doctorArtifact.content.report);
+    const incomplete = this.incompleteness(activation, doctorArtifact.content.report, basis);
     if (!activation.ceoConfirm) incomplete.push("ceoConfirm");
     if (incomplete.length > 0) {
       return deny(ReasonCode.BOOTSTRAP_ACTIVATION_INCOMPLETE, "activation changed before CEO confirmation", {
@@ -902,7 +904,7 @@ export class BootstrapActivation {
       sessionId: input.ceoSessionId,
       evidence: {
         candidateSnapshotDigest: input.candidateSnapshotDigest,
-        blindReviewDigest: review.value.digest,
+        blindReviewDigest: basis.value.review?.digest ?? null,
         primaryCtoGeneration: primary?.bindingGeneration ?? null,
         doctorStatus: activation.doctor.status,
         ...(activation.canonicalCtoAdoption ? { adoptedCanonicalCto: { sessionId: activation.canonicalCtoAdoption.sessionId, repositoryNodeId: activation.canonicalCtoAdoption.repositoryNodeId } } : {}),
@@ -1472,8 +1474,12 @@ export class BootstrapActivation {
       });
     }
 
-    const review = this.boundBootstrapReview(runId, this.confirmedCandidate(runId, candidateSnapshotDigest));
-    if (!review.allowed) return review as Decision<void>;
+    const confirmed = this.confirmedCandidate(runId, candidateSnapshotDigest);
+    if (confirmed === null) {
+      return deny(ReasonCode.BOOTSTRAP_ACTIVATION_INCOMPLETE, "the bootstrap run has no candidate to activate", { runId, incomplete: ["blindReview"] });
+    }
+    const basis = this.confirmationBasis(runId, confirmed);
+    if (!basis.allowed) return basis as Decision<void>;
 
     const state = this.runs.get(runId)?.state;
     if (state !== RunState.READY_FOR_CEO_REVIEW) {
@@ -1498,6 +1504,7 @@ export class BootstrapActivation {
   private incompleteness(
     activation: ACPBootstrapActivationResult,
     report: DoctorReport,
+    basis: Decision<ConfirmationBasis>,
   ): string[] {
     const missing: string[] = [];
     if (!activation.projectRegistration.registered) missing.push("projectRegistration");
@@ -1505,7 +1512,8 @@ export class BootstrapActivation {
     // The CEO gate re-checks this activation immediately before its CONFIRM transition.
     // Requiring that future decision here would deadlock the ordered Phase J flow: the
     // gate needs the operational activation facts before it can make that decision.
-    if (activation.blindReview?.verdict !== "PASS") missing.push("blindReview");
+    // A project-less candidate needs no review (`confirmationBasis`): its null `blindReview` is not missing.
+    if (!basis.allowed || (basis.value.reviewRequired && activation.blindReview?.verdict !== "PASS")) missing.push("blindReview");
     if (!activation.primaryCtoBinding) missing.push("primaryCtoBinding");
     // A CTO with no route cannot be handed anything.
     if (!activation.buzz.connected) missing.push("buzz");

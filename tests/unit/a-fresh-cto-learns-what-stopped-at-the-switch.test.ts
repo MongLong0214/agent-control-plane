@@ -40,7 +40,8 @@ const KEPT = "Kept running (detached):";
 const UNKNOWN = "Unknown:";
 const AGENTS = "Background subagents that did not finish";
 const COMPLETED = "Background tasks that completed in the last 2 hours";
-const OWNER = "Owner's last messages, oldest first:";
+const OWNER = "Owner's messages in the old conversation, oldest first:";
+const AGENT_ID = "a1b2c3d4e5f60718";
 const DO_NOT_RESTART = "running — do NOT restart, check its log";
 
 // Fake pids sit above any pid macOS gives, so the kernel never has them; every lower pid is asked of the real kernel.
@@ -80,23 +81,37 @@ const transcriptOf = (now: number, runs: string): string => {
   const tool = (minutes: number, id: string, name: string, input: Record<string, unknown>, cwd = "/work") =>
     ({ type: "assistant", timestamp: ago(minutes), cwd, message: { role: "assistant", content: [{ type: "tool_use", id, name, input }] } });
   const result = (minutes: number, id: string, text: string) => user(minutes, [{ type: "tool_result", tool_use_id: id, content: [{ type: "text", text }] }]);
-  const notified = (minutes: number, id: string, status: string, prefix = "") =>
-    user(minutes, `${prefix}<task-notification>\n<task-id>t-${id}</task-id>\n<tool-use-id>${id}</tool-use-id>\n<status>${status}</status>\n<summary>done</summary>\n</task-notification>`, { origin: { kind: "task-notification" } });
+  const note = (id: string, status: string, summary = "done") => `<task-notification>\n<task-id>t-${id}</task-id>\n<tool-use-id>${id}</tool-use-id>\n<status>${status}</status>\n<summary>${summary}</summary>\n</task-notification>`;
+  const notified = (minutes: number, id: string, status: string, prefix = "", summary?: string) => user(minutes, `${prefix}${note(id, status, summary)}`, { origin: { kind: "task-notification" } });
+  // What arrives while a turn runs: an attachment, not a user entry, its prompt a string or text blocks.
+  const queued = (minutes: number, prompt: unknown, kind: string) =>
+    ({ type: "attachment", timestamp: ago(minutes), attachment: { type: "queued_command", prompt, commandMode: kind === "human" ? "prompt" : kind, origin: { kind } } });
   return [
     // This conversation's own first prompt, from the switch before: not the owner's.
     user(300, `You are ${PROJECT}'s CTO, a fresh conversation replacing one whose context filled up.\n--- handoff ---\nolder notes\n--- end handoff ---`),
-    ...[1, 2, 3, 4].map((n) => owner(240 - n * 10, `owner message ${n}`)),
+    owner(230, "owner message 1"),
+    // More than 8 MB of tool output after the owner's first message: it is still read.
+    result(229, "toolu_big", "z".repeat(9 * 1024 * 1024)),
+    ...[2, 3, 4].map((n) => owner(240 - n * 10, `owner message ${n}`)),
     // Typed in the terminal or through Remote Control, the owner's words often arrive as text blocks.
     ...[5, 6].map((n) => user(240 - n * 10, [{ type: "text", text: `owner message ${n}` }])),
     user(175, "This session is being continued from a previous conversation that ran out of context. Summary...", { isCompactSummary: true }),
     user(165, "Another Claude session sent a message:\n<cross-session-message from=\"uds:/x.sock\">done</cross-session-message>"),
     owner(150, `owner message 7 ${"x".repeat(400)}`),
+    queued(146, [{ type: "text", text: "queued owner 8" }], "human"),
+    queued(145, "relayed from the channel", "channel"),
+    queued(144, "a peer session says hi", "peer"),
+    // The same message in both forms is shown once.
+    queued(143, "owner message 9 twice", "human"),
+    owner(142, "owner message 9 twice"),
     user(140, `<channel source="acp-buzz-channel" principal="owner">render the trailer</channel>`, { isMeta: true, origin: { kind: "channel" } }),
     tool(130, "toolu_d1", "Bash", { command: `W=${runs}; cd /tmp && ~/.local/bin/detach-run $W/render-a $W/render-a.log python3 render.py --final`, description: "Start the final render" }),
     tool(129, "toolu_d2", "Bash", { command: "detach-run render-b render-b.log ./upload-b.sh", description: "Start upload b" }, runs),
     tool(128, "toolu_d3", "Bash", { command: "detach-run $NOWHERE/x x.log ./never.sh", description: "Unresolvable" }),
     tool(120, "toolu_a1", "Agent", { description: "Review scene 3 timing", prompt: "review it" }),
-    result(120, "toolu_a1", "Async agent launched successfully."),
+    result(120, "toolu_a1", `Async agent launched successfully.\nagentId: ${AGENT_ID} (internal ID - do not mention to user.)`),
+    // It stopped to wait for its own background command: notified as completed, and still at work.
+    notified(118, "toolu_a1", "completed", "", `Agent "Review scene 3 timing" is waiting on its own background work`),
     tool(119, "toolu_a2", "Agent", { description: "Draft upload captions", prompt: "draft them", run_in_background: true }),
     result(119, "toolu_a2", "Async agent launched successfully."),
     tool(118, "toolu_a3", "Agent", { description: "Foreground lookup", prompt: "look", run_in_background: false }),
@@ -106,10 +121,14 @@ const transcriptOf = (now: number, runs: string): string => {
     notified(30, "toolu_b2", "completed", "[SYSTEM NOTIFICATION - NOT USER INPUT]\nThis is an automated background-task event.\n\n"),
     tool(50, "toolu_b3", "Bash", { command: "./render.sh --scene 4", description: "Render scene 4", run_in_background: true }),
     notified(10, "toolu_a2", "completed"),
+    // Its completion only in the queued form: finished, not unfinished.
+    tool(9, "toolu_a4", "Agent", { description: "Check captions", prompt: "check", run_in_background: true }),
+    result(9, "toolu_a4", "Async agent launched successfully."),
+    queued(5, note("toolu_a4", "completed"), "task-notification"),
   ].map((entry) => JSON.stringify(entry)).join("\n") + "\n";
 };
 
-const host = (input: { psFails?: boolean } = {}) => {
+const host = (input: { psFails?: boolean; agentEndsAfter?: number; claudeStarted?: number } = {}) => {
   const home = tempDir("acp-cto-switch-");
   const stateDir = join(home, "state");
   const cwd = join(home, "work");
@@ -137,16 +156,36 @@ const host = (input: { psFails?: boolean } = {}) => {
   writeFileSync(join(transcripts, `${OLD}.jsonl`), transcriptOf(clock, runs));
   const quiet = new Date(clock - 120_000);
   utimesSync(join(transcripts, `${OLD}.jsonl`), quiet, quiet);
+  // The unfinished subagent's own transcript: its first entry is its full prompt, its last text what it said last.
+  const subagent = join(transcripts, OLD, "subagents", `agent-${AGENT_ID}.jsonl`);
+  mkdirSync(dirname(subagent), { recursive: true });
+  writeFileSync(subagent, [
+    { type: "user", message: { role: "user", content: "review it" } },
+    { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "checked scenes 1 and 2" }] } },
+    { type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id: "toolu_s1", name: "Read", input: {} }] } },
+  ].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+  utimesSync(subagent, new Date(clock - 3_600_000), new Date(clock - 3_600_000));
+  // The old conversation's agent ends after this many of the agents step's polls: after a wait of its own, the notification
+  // in the CTO's transcript names only the task.
+  let polls = 0;
+  const agentPoll = (): void => {
+    if (++polls !== input.agentEndsAfter) return;
+    const file = join(transcripts, `${OLD}.jsonl`);
+    writeFileSync(file, readFileSync(file, "utf8") + JSON.stringify({ type: "user", timestamp: new Date(clock).toISOString(), origin: { kind: "task-notification" },
+      message: { role: "user", content: `<task-notification>\n<task-id>${AGENT_ID}</task-id>\n<status>completed</status>\n<summary>Agent "Review scene 3 timing" finished</summary>\n</task-notification>` } }) + "\n");
+    utimesSync(file, new Date(clock - 120_000), new Date(clock - 120_000));
+  };
 
+  const started = input.claudeStarted ?? CLAUDE;
   const record: CtoRecord = {
     projectId: PROJECT, name: PROJECT, retiredAt: null, kind: "canonical", repositories: [], conversation: OLD, generation: 4,
-    session: { pid: CLAUDE, startedAt: `darwin-tv:${CLAUDE}.000000`, workdir: cwd }, room: "843af167-67ce-48d8-8ed8-605252611cbc", actorId: ACTOR,
+    session: { pid: CLAUDE, startedAt: `darwin-tv:${started}.000000`, workdir: cwd }, room: "843af167-67ce-48d8-8ed8-605252611cbc", actorId: ACTOR,
     resident: null, lastBuzzAt: null,
   };
   const uid = process.getuid!();
   const alive = new Set([CLAUDE, RENDER_SHELL, RENDER, UPLOAD_SHELL, UPLOAD, MCP, OTHER_SHELL]);
   const claudeArgv = ["/opt/claude/claude", "--resume", OLD, CHANNEL_DEV_FLAG, `server:${BUZZ_CHANNEL_SERVER}`, "--model", "opus"];
-  const startToken = (pid: number): string | null => (isFake(pid) ? (alive.has(pid) ? `darwin-tv:${pid}.000000` : null) : readProcessStartToken(pid));
+  const startToken = (pid: number): string | null => (isFake(pid) ? (alive.has(pid) ? `darwin-tv:${pid === CLAUDE ? started : pid}.000000` : null) : readProcessStartToken(pid));
   const kernelGone = (pid: number): boolean => {
     if (isFake(pid)) return !alive.has(pid);
     try { process.kill(pid, 0); return false; } catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }
@@ -194,7 +233,7 @@ const host = (input: { psFails?: boolean } = {}) => {
     },
     publicKeyOf: () => ACTOR,
     now: () => clock,
-    sleep: async (ms) => { clock += ms; },
+    sleep: async (ms) => { clock += ms; if (ms === 10_000) agentPoll(); },
     newUuid: () => randomUUID(),
     write: (line) => { seen.lines.push(line); },
     node: process.execPath,
@@ -208,7 +247,7 @@ const host = (input: { psFails?: boolean } = {}) => {
     expect(resume.slice(0, 2)).toEqual(["--session-id", NEW]);
     return resume.at(-1)!;
   };
-  return { ports, seen, prompt, cwd, detached, alive };
+  return { ports, seen, prompt, cwd, detached, alive, subagent, start: clock, clock: () => clock };
 };
 
 /** The lines of one facts section, without their "- ". */
@@ -223,7 +262,7 @@ const section = (prompt: string, title: string): string[] | null => {
 const stepLine = (seen: { lines: Record<string, unknown>[] }, step: string, run = 0) => seen.lines.filter((line) => line["step"] === step)[run];
 
 it("the new conversation's first prompt names the jobs the switch ended, those that kept running, unfinished subagents and the owner's last words", async () => {
-  const { ports, seen, prompt, cwd, detached } = host();
+  const { ports, seen, prompt, cwd, detached, subagent } = host();
   expect(await runCtoCommand(FRESH, ports)).toBe(1);
   expect(stepLine(seen, "launch")).toMatchObject({ result: "failed", reason: expect.stringContaining("tmux could not start") });
   // The stop's own output counts them, so the cto-fresh log shows them.
@@ -251,14 +290,20 @@ it("the new conversation's first prompt names the jobs the switch ended, those t
   // Neither the MCP server nor a Bash shell outside the old process, nor what the transcript shows still pending.
   for (const absent of ["mcp-server", "sleep 999", "never.sh", "Render scene 4"]) expect(text).not.toContain(absent);
 
-  expect(section(text, AGENTS)).toEqual(["Review scene 3 timing"]);
+  // The unfinished one with its cwd, last text and own transcript; the one whose completion was only queued is not unfinished.
+  expect(text).toContain("The first entry of each one's transcript is its full original prompt");
+  expect(section(text, AGENTS)).toEqual([`Review scene 3 timing (cwd /work); last said: checked scenes 1 and 2; transcript ${subagent}`]);
   const completed = section(text, COMPLETED)!;
-  expect(completed).toEqual([expect.stringMatching(/^Watch CI \(completed .+\)$/), expect.stringMatching(/^Draft upload captions \(completed .+\)$/)]);
+  expect(completed).toEqual([expect.stringMatching(/^Watch CI \(completed .+\)$/), expect.stringMatching(/^Draft upload captions \(completed .+\)$/),
+    expect.stringMatching(/^Check captions \(completed .+\)$/)]);
   expect(text).not.toContain("Run the unit tests");
 
+  // Every owner message, typed or queued, in time order, the first one 9 MB before the end; a channel or peer message is not the owner's.
   const owner = section(text, OWNER)!;
-  expect(owner.map((line) => line.replace(/^\S+: /, "").slice(0, 15))).toEqual(["owner message 3", "owner message 4", "owner message 5", "owner message 6", "owner message 7"]);
-  expect(owner[4]!.replace(/^\S+: /, "")).toHaveLength(300);
+  expect(owner.map((line) => line.replace(/^\S+: /, "").slice(0, 21))).toEqual([
+    ...[1, 2, 3, 4, 5, 6].map((n) => `owner message ${n}`), `owner message 7 ${"x".repeat(5)}`, "queued owner 8", "owner message 9 twice"]);
+  expect(owner[6]!.replace(/^\S+: /, "")).toHaveLength(416);
+  for (const absent of ["relayed from the channel", "a peer session says hi"]) expect(text).not.toContain(absent);
   expect(text).not.toContain("render the trailer");
   expect(text).not.toContain("older notes");
 });
@@ -310,4 +355,52 @@ it("the facts stay within their cap, the oldest lines going first, and no facts 
   expect(kept.at(-1)).toContain("message 59");
   expect(facts).not.toContain("message 0 ");
   expect(section(facts, ENDED)).toEqual(["original command (for reference): ./render.sh (ran for 1:00)"]);
+});
+
+it("long owner messages are cut to 300 characters before any is dropped", () => {
+  const empty = { ended: [], unknown: [], survived: [], agents: [], completed: [], owner: [] };
+  const owner = Array.from({ length: 15 }, (_, n) => `2026-12-15T00:${String(n).padStart(2, "0")}:00Z: long ${n} ${"w".repeat(990)}`);
+  const facts = freshConversationPrompt(PROJECT, "notes", { ...empty, owner });
+  const kept = section(facts, OWNER)!;
+  expect(kept).toHaveLength(15);
+  expect(kept[0]).toBe(`2026-12-15T00:00:00Z: long 0 ${"w".repeat(292)}…`);
+});
+
+it("about 200 short Korean owner messages: the newest that fit are shown and the block says how many are not", () => {
+  const empty = { ended: [], unknown: [], survived: [], agents: [], completed: [], owner: [] };
+  const owner = Array.from({ length: 200 }, (_, n) => `2026-12-15T00:00:${String(n).padStart(3, "0")}Z: 오너 메시지 ${n} 확인해 주세요 렌더 상태`);
+  const text = freshConversationPrompt(PROJECT, "notes", { ...empty, owner });
+  const facts = text.slice(text.indexOf(HEADER));
+  expect(Buffer.byteLength(facts)).toBeLessThanOrEqual(CTO_SWITCH_FACTS_MAX_BYTES);
+  const kept = section(facts, OWNER)!;
+  const hidden = Number(/^\((\d+) earlier not shown\)$/.exec(kept[0]!)?.[1]);
+  expect(hidden).toBeGreaterThan(0);
+  expect(hidden + kept.length - 1).toBe(200);
+  expect(kept.at(-1)).toContain("메시지 199 ");
+});
+
+it("relaunch --fresh waits while a subagent runs and goes on once it ends, then waits for the turn to end", async () => {
+  const { ports, seen, prompt, start, clock } = host({ agentEndsAfter: 3 });
+  expect(await runCtoCommand(FRESH, ports)).toBe(1);
+  expect(stepLine(seen, "agents")).toMatchObject({ result: "done", detail: { waitedFor: 1, stillRunning: 0 } });
+  expect(seen.lines.findIndex((line) => line["step"] === "agents")).toBeLessThan(seen.lines.findIndex((line) => line["step"] === "idle"));
+  expect(stepLine(seen, "idle")).toMatchObject({ result: "done" });
+  expect(clock() - start).toBeLessThan(5 * 60_000);
+  expect(section(prompt(), AGENTS)).toBeNull();
+});
+
+it("relaunch --fresh goes on after 60 minutes with the subagent still running, and says so", async () => {
+  const { ports, seen, start, clock } = host();
+  expect(await runCtoCommand(FRESH, ports)).toBe(1);
+  expect(stepLine(seen, "agents")).toMatchObject({ result: "done", detail: { waitedFor: 1, stillRunning: 1, agents: ["Review scene 3 timing"] } });
+  expect(clock() - start).toBeGreaterThanOrEqual(60 * 60_000);
+  expect(clock() - start).toBeLessThan(62 * 60_000);
+  expect(stepLine(seen, "stop")).toMatchObject({ result: "done" });
+});
+
+it("relaunch --fresh does not wait for a subagent an earlier process of the conversation started: it ended with it", async () => {
+  const { ports, seen, start, clock } = host({ claudeStarted: Math.floor(Date.now() / 1000) - 60 * 60 });
+  expect(await runCtoCommand(FRESH, ports)).toBe(1);
+  expect(stepLine(seen, "agents")).toMatchObject({ result: "done", detail: { waitedFor: 0, stillRunning: 0 } });
+  expect(clock() - start).toBeLessThan(5 * 60_000);
 });

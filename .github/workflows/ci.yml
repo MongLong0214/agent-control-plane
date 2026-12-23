@@ -37,14 +37,14 @@ jobs:
       - run: pnpm lint
       - run: pnpm build
 
+  # One macOS job, not four: GitHub drops a job it has no macOS runner for after 15 minutes, and every extra job is one
+  # more to be dropped (2026-12-22/23: four runs lost that way). Not on a push to main: `pnpm merge` lands only a head
+  # that contains main and passed here, so main's tree is the tree this already tested. The nightly run still tests main.
   tests:
-    name: vitest (shard ${{ matrix.shard }}/${{ strategy.job-total }})
+    name: vitest
+    if: github.event_name != 'push' || github.ref != 'refs/heads/main'
     runs-on: macos-15
     timeout-minutes: 35
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -55,18 +55,15 @@ jobs:
       - run: pnpm ci:commitlore
       - run: pnpm notes:fetch
       - run: pnpm build
-      - run: node_modules/.bin/vitest list --filesOnly --json=evidence/local/ci-vitest-files.json
-      - run: pnpm test --shard=${{ matrix.shard }}/${{ strategy.job-total }}
+      - run: pnpm test
         env:
           # The real Mach witnesses run here once; an unavailable addon is a failure, never a skip.
           ACP_REQUIRE_SEATBELT: "1"
       - uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4.6.0
         if: always()
         with:
-          name: vitest-results-shard-${{ matrix.shard }}
-          path: |
-            evidence/local/ci-vitest-results.json
-            evidence/local/ci-vitest-files.json
+          name: vitest-results-${{ env.NODE_VERSION }}
+          path: evidence/local/ci-vitest-results.json
           if-no-files-found: error
           overwrite: true
 
@@ -80,16 +77,5 @@ jobs:
     steps:
       - run: |
           echo "checks=${{ needs.checks.result }} tests=${{ needs.tests.result }}"
-          [ "${{ needs.checks.result }}" = success ] && [ "${{ needs.tests.result }}" = success ]
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          pattern: vitest-results-shard-*
-          path: shard-results
-      - run: node scripts/merge-vitest-results.mjs --out evidence/local/ci-vitest-results.json shard-results/*/ci-vitest-results.json
-      - uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4.6.0
-        with:
-          name: vitest-results-${{ env.NODE_VERSION }}
-          path: evidence/local/ci-vitest-results.json
-          if-no-files-found: error
-          overwrite: true
+          [ "${{ needs.checks.result }}" = success ]
+          [ "${{ needs.tests.result }}" = success ] || [ "${{ needs.tests.result }}-${{ github.event_name }}-${{ github.ref }}" = skipped-push-refs/heads/main ]

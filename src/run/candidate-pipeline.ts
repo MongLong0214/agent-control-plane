@@ -20,7 +20,8 @@ import { ReasonCode } from "../core/reason-codes.ts";
 import { commandsForMode, type BranchProfile } from "../contracts/manifest.ts";
 import type { VerificationCommand } from "../contracts/verification-command.ts";
 import { EVIDENCE_PRODUCERS, type ArtifactStore } from "../db/artifacts.ts";
-import type { AuditLog, AuditRow } from "../db/audit.ts";
+import { credentialRefusal, type AuditLog, type AuditRow } from "../db/audit.ts";
+import { registryView } from "../db/registry-view.ts";
 import type { Db } from "../db/database.ts";
 import { OWNERLESS_STALL_OWED, attemptReleasedNoticeKey } from "../doctor/watchdog.ts";
 import { ArtifactKind, ExecutionMode, RunKind, type RunRow, RunState } from "../domain/types.ts";
@@ -956,6 +957,9 @@ export class CandidatePipeline {
       return deny(ReasonCode.RUN_TRANSITION_ILLEGAL, `run is ${owner.value.state}`, { runId: input.runId });
     }
 
+    const freeText = this.freeTextRefusal(input);
+    if (freeText !== null) return freeText;
+
     const attemptId = `attempt_${randomUUID().replace(/-/g, "").slice(0, 24)}`;
     const acquired = this.acquireAttempt(input, attemptId);
     if (!acquired.allowed) return acquired as Decision<PipelineOutcome>;
@@ -1107,6 +1111,25 @@ export class CandidatePipeline {
     return enqueued.allowed ? allow(ReasonCode.OK, enqueued.value.messageId) : (enqueued as Decision<never>);
   }
 
+  /**
+   * result_submit's own text (resultSummary, recommendation, residualRisk) gets the credential check its APPROVAL
+   * store applies, before anything is frozen, verified or reviewed: a refusal names the field, rule and form, never
+   * the text. An exact `sha256:<64 lowercase hex>` token passes there (core/credential-shapes.ts).
+   */
+  private freeTextRefusal(input: SubmitResultInput): Decision<PipelineOutcome> | null {
+    const record = { resultSummary: input.resultSummary, recommendation: input.recommendation, residualRisk: input.residualRisk ?? [] };
+    const site = { writer: ArtifactKind.APPROVAL, runId: input.runId, registry: registryView(this.db), record };
+    for (const [field, value] of Object.entries(record)) {
+      const refused = credentialRefusal(value, 1, [field], site, record);
+      if (refused === null) continue;
+      return deny(ReasonCode.TRUSTED_CREDENTIAL_LEAK_BLOCKED,
+        `result_submit ${field} holds credential-shaped text (rule ${refused.rule}, form ${refused.form}) and was not accepted; nothing was frozen or reviewed. ` +
+        "A digest or id belongs in ACP's own records, not in this text: name it as an exact sha256:<64 lowercase hex> token or leave it out, then call result_submit again with a new idempotencyKey",
+        { runId: input.runId, field, rule: refused.rule, form: refused.form });
+    }
+    return null;
+  }
+
   private async submitResultOnce(input: SubmitResultInput, attemptId: string, signal: AbortSignal): Promise<Decision<PipelineOutcome>> {
     const owner = this.runs.assertOwner(
       input.runId,
@@ -1172,37 +1195,17 @@ export class CandidatePipeline {
     if (snapshot.repositories.length === 0) {
       // The review this candidate had, if any: a refusal at publication records what it refused.
       let reviewedPlan: Decision<ReviewPacket> | null = null;
-      // #246 C2 — except a project-less bootstrap candidate, whose planned outputs are exactly the
-      // blind-review input there is. Its review is as automatic as a candidate's (§18.2): the gate
-      // reloads the outputs from the PLAN artifact, a verdict other than PASS returns the run to its
-      // CTO, and only a PASS reaches the production gate.
+      // A project-less bootstrap candidate is not blind-reviewed (owner order): its PLAN, manifest and planned outputs
+      // were checked deterministically at the freeze (`currentBootstrapPlan`), and the PLAN must still be the run's,
+      // carrying the evidence and CEO decisions in force, before the packet is built below.
       if (snapshot.bootstrapPlan !== undefined) {
-        const contract = this.pinnedContract(input.runId, run.contractDigest);
-        if (!contract.allowed) return contract as Decision<PipelineOutcome>;
-        const reviewed = await this.invokeReview({
-          kind: "BOOTSTRAP_PLAN",
-          runId: input.runId,
-          snapshot,
-          contract: contract.value,
-          contractDigest: run.contractDigest,
-          attemptId,
-          progress,
-          signal,
-        });
-        reviewedPlan = reviewed;
-        // Review rounds 1 and 2 (RF-REVIEW-02) — the review is asynchronous, and `plan_submit` can
-        // replace the PLAN while it runs or while anything after it is awaited. A candidate whose PLAN
-        // was replaced is stale whatever the verdict: a PASS is not P2's review, and a REVISE or BLOCK
-        // is not the CTO's next instruction for P2. So the PLAN is checked after the last await before
-        // each thing this path does — the revision request or unavailable-review record
-        // (`unpassedReview`), and the packet (below) — never only once after the review.
-        // A verdict rests on the review the gate stored, whose intent must still be the run's too
-        // (BPI-R1-01): a task replaced during the await keeps the PLAN binding and changes only that.
-        const unpassed = await this.unpassedReview(input, snapshotDigest, reviewed, attemptId, (verdict) =>
-          this.bootstrapPlanStillCurrent(input.runId, snapshot, verdict ? snapshotDigest : null),
-        );
-        if (unpassed !== null) return unpassed;
+        // Asked before the check below, so nothing is awaited between that check and the packet.
         await this.ports.continuity.evaluate("pre-completion");
+        const planCurrent = this.bootstrapPlanStillCurrent(input.runId, snapshot);
+        if (!planCurrent.allowed) {
+          return allow(ReasonCode.OK, { stage: "CANDIDATE_STALE", reasonCode: planCurrent.reasonCode, snapshotDigest,
+            detail: { message: planCurrent.message, evidence: planCurrent.evidence } });
+        }
       } else if (snapshot.contractChange !== undefined) {
         // #246 B2-a — a no-repository CONTRACT_CHANGE candidate is reviewed as a bootstrap plan is: the
         // manifest its PLAN carries is the review input, and a PLAN replaced since makes it stale. The
@@ -1247,7 +1250,7 @@ export class CandidatePipeline {
             return allow(ReasonCode.OK, { stage: "CANDIDATE_STALE", reasonCode: planAtPublication.reasonCode, snapshotDigest });
           }
         }
-        if (reviewedPlan !== null) {
+        if (reviewedPlan !== null || snapshot.bootstrapPlan !== undefined) {
           const superseded = this.supersededAtPublication(run, snapshot, snapshotDigest, attemptId, reviewedPlan);
           if (superseded !== null) return superseded;
         }
@@ -1659,7 +1662,7 @@ export class CandidatePipeline {
     snapshot: CandidateSnapshot,
     snapshotDigest: string,
     attemptId: string,
-    reviewed: Decision<ReviewPacket>,
+    reviewed: Decision<ReviewPacket> | null,
   ): Decision<PipelineOutcome> | null {
     const current = this.runs.currentCandidate(run.runId);
     let refusal: { message: string; evidence: Evidence } | null = null;

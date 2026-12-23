@@ -150,7 +150,7 @@ export interface RepoFactoryBootstrapRunnerDeps {
   residentProjects?: ResidentProjectProvisioning;
   runs: Pick<RunEngine, "get" | "currentCandidate">;
   artifacts: Pick<ArtifactStore, "latest" | "list" | "put">;
-  bootstrap: Pick<BootstrapActivation, "activate" | "readinessForFactoryResult" | "reviewForConfirmation" | "residentGenesisRequired">;
+  bootstrap: Pick<BootstrapActivation, "activate" | "readinessForFactoryResult" | "confirmationBasis" | "residentGenesisRequired">;
   /** The production composition passes `createBootstrapGitHubWritePort()`; tests pass a double. */
   githubPort: GitHubWritePort;
   /** Each run produces under `<workRoot>/<runId>`. Null means this deployment never configured one. */
@@ -443,7 +443,7 @@ export class RepoFactoryBootstrapRunner {
     const adopting = this.adoptionOf(confirmation.runId) !== null;
     if (current.value.outputs.genesis) {
       if (!adopting && !this.deps.residentProjects?.configured()) return deny(ReasonCode.BOOTSTRAP_ACTIVATION_INCOMPLETE,"resident host provisioner/subscriber is not configured",{});
-      const reviewed = this.deps.bootstrap.reviewForConfirmation(confirmation.runId,confirmation.candidateSnapshotDigest);
+      const reviewed = this.deps.bootstrap.confirmationBasis(confirmation.runId,confirmation.candidateSnapshotDigest);
       if (!reviewed.allowed) return reviewed as Decision<ACPBootstrapActivationResult>;
     }
     const projectId = current.value.manifest.projectId;
@@ -565,8 +565,8 @@ export class RepoFactoryBootstrapRunner {
     if (!ready.allowed) return atStage(ready as Decision<ACPBootstrapActivationResult>, "precondition");
     // RF1050-01 — the candidate the CEO confirms must carry a passing review now, before the
     // approval is consumed or GitHub is written, not only at finalization, which cannot undo a
-    // write. The check is finalization's own `reviewForConfirmation` rather than a copy of it.
-    const reviewed = this.deps.bootstrap.reviewForConfirmation(runId, input.candidateSnapshotDigest);
+    // write. The check is finalization's own `confirmationBasis` rather than a copy of it.
+    const reviewed = this.deps.bootstrap.confirmationBasis(runId, input.candidateSnapshotDigest);
     if (!reviewed.allowed) return atStage(reviewed as Decision<ACPBootstrapActivationResult>, "precondition");
 
     // #246 C3 — the run's owner pin is its ACTIVE BOOTSTRAP_CTO, and the CONFIRM is the CEO's.
@@ -1339,7 +1339,7 @@ export class RepoFactoryBootstrapRunner {
         checked: snapshot.planDigest,
       });
     }
-    const reviewed = this.deps.bootstrap.reviewForConfirmation(runId, snapshot.candidateSnapshotDigest);
+    const reviewed = this.deps.bootstrap.confirmationBasis(runId, snapshot.candidateSnapshotDigest);
     if (!reviewed.allowed || reviewed.value.digest !== snapshot.reviewDigest) {
       return lost(ReasonCode.EVIDENCE_STALE, "REVIEW_CHANGED", "the blind review is no longer the one this CONFIRM was checked against", {
         reviewDigest: reviewed.allowed ? reviewed.value.digest : null,

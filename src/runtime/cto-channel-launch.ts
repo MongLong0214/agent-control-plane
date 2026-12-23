@@ -94,24 +94,35 @@ export interface CtoSwitchFacts {
   unknown: string[];
   /** Jobs still running after the old conversation stopped. */
   survived: string[];
-  /** Background subagents with no completion: they ended with the old conversation. */
+  /** Background subagents with no completion: they ended with the old conversation. Each names its cwd, last text and own transcript. */
   agents: string[];
   /** Background tasks that completed in the last two hours. */
   completed: string[];
-  /** The owner's last messages. */
+  /** Every owner message of the old conversation, typed or queued while a turn ran, each at most 1,000 characters. */
   owner: string[];
 }
-export const CTO_SWITCH_FACTS_MAX_BYTES = 4_096;
+/**
+ * With the handoff's 8,192 this is the first prompt's whole size. Nothing on its way limits it lower: it is one argv
+ * element in the launcher script tmux starts by path (the canonical launcher and the resident provisioner both write
+ * one), and macOS allows 1 MB of argv.
+ */
+export const CTO_SWITCH_FACTS_MAX_BYTES = 12_288;
+/** When the block does not fit, owner messages are first cut to this, and only then are the oldest lines dropped. */
+const OWNER_SHORT_CHARS = 300;
 const SWITCH_SECTIONS: ReadonlyArray<readonly [keyof CtoSwitchFacts, string]> = [
   ["ended", "Ended at the switch, outcome not verified: its pid ended when the old conversation stopped; ACP did not verify what it finished. " +
     "Before rerunning, check the job's real target state (its output files, the upload or remote state it changes) and resume only what is incomplete. Never rerun blindly."],
   ["unknown", "Unknown: ACP could not read whether these still run; check each one's real state before restarting or rerunning anything:"],
   ["survived", "Kept running (detached):"],
-  ["agents", "Background subagents that did not finish (they ended with the old conversation; ACP did not verify what they changed, so check before redoing any of it):"],
+  ["agents", "Background subagents that did not finish (they ended with the old conversation; ACP did not verify what they changed, so check before redoing any of it). " +
+    "The first entry of each one's transcript is its full original prompt, so a replacement can continue from there:"],
   ["completed", "Background tasks that completed in the last 2 hours (nothing to restart):"],
-  ["owner", "Owner's last messages, oldest first:"],
+  ["owner", "Owner's messages in the old conversation, oldest first:"],
 ];
-/** The facts block, at most CTO_SWITCH_FACTS_MAX_BYTES: the oldest lines of the longest list go first. Empty when there are none. */
+/**
+ * The facts block, at most CTO_SWITCH_FACTS_MAX_BYTES. When it does not fit, owner messages are first cut to
+ * OWNER_SHORT_CHARS, then the oldest lines of the longest list go. Empty when there are none.
+ */
 export const switchFactsText = (facts: CtoSwitchFacts | undefined): string => {
   if (!facts) return "";
   const lists = SWITCH_SECTIONS.map(([key]) => [...facts[key]]);
@@ -123,6 +134,15 @@ export const switchFactsText = (facts: CtoSwitchFacts | undefined): string => {
       : `--- ACP facts collected at the switch (machine-read, not the predecessor's notes) ---\n${sections.join("\n")}\n--- end facts ---`;
   };
   let text = render();
+  if (Buffer.byteLength(text) > CTO_SWITCH_FACTS_MAX_BYTES) {
+    const owner = SWITCH_SECTIONS.findIndex(([key]) => key === "owner");
+    // A line is "<timestamp>: <text>"; the text is what is cut.
+    lists[owner] = lists[owner]!.map((line) => {
+      const at = line.indexOf(": ") + 2;
+      return line.length - at > OWNER_SHORT_CHARS ? `${line.slice(0, at + OWNER_SHORT_CHARS - 1)}…` : line;
+    });
+    text = render();
+  }
   while (Buffer.byteLength(text) > CTO_SWITCH_FACTS_MAX_BYTES) {
     const bytes = lists.map((list) => Buffer.byteLength(list.join("\n")));
     const longest = bytes.indexOf(Math.max(...bytes));
