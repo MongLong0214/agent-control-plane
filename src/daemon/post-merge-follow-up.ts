@@ -220,7 +220,8 @@ export const openPostMergeResponsibility = (db: Pick<Db, "get" | "all">, runId: 
       WHERE e.event_id = (SELECT MAX(event_id) FROM audit_events WHERE run_id = ? AND kind = 'CTO_ESCALATION'
                             AND json_extract(evidence_json, '$.blocksCriticalPath') = 1)
         AND NOT EXISTS (SELECT 1 FROM audit_events d WHERE d.run_id = ? AND d.kind = 'CEO_DECISION'
-                          AND d.event_id > e.event_id AND json_extract(d.evidence_json, '$.escalation') = 1)`, [runId, runId]) > 0) {
+                          AND d.event_id > e.event_id AND json_extract(d.evidence_json, '$.escalation') = 1
+                          AND json_extract(d.evidence_json, '$.nonBlocking') IS NOT 1)`, [runId, runId]) > 0) {
     open.push("ESCALATION_OPEN");
   }
   if (run.state === RunState.BLOCKED_POST_MERGE || attempt?.state === "BLOCKED") open.push("RECOVERY_NOT_HANDED_OVER");

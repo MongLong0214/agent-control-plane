@@ -180,116 +180,17 @@ The daemon also refuses to fabricate the following configuration:
 Each absent input should be treated as a non-passing operating condition, not filled with a
 placeholder or a guessed default. The current tracker links are collected in [STATUS.md](STATUS.md).
 
-## Supplying a compiled bootstrap PLAN
+## Creating a new project
 
-This is input delivery through the existing Hermes/CTO MCP authentication and
-`run_artifacts` storage. It creates no owner approval, CONFIRM, application
-reservation or permission to execute an external write.
-
-1. Create the run, then have RF compile the final submission with that run id:
-   UTF-8 JSON `{ "runId": "run_...", "plan": { ... }, "tasks": [ ... ] }`.
-   Keep the resulting bytes; do not parse and reserialize the file for transport.
-   `plan.requestDigest` identifies the RF compile request, independently of ACP's
-   run `contractDigest`. The full manifest, inline genesis, operation id and
-   repository operations must name the intended
-   project and repository. The body limit is 131,072 bytes (128 KiB).
-2. The CEO reviews the complete final body and computes `sha256:<lowercase hex>`
-   over its exact UTF-8 bytes, including whitespace and trailing newlines. Never
-   attach a temporary draft before this review.
-3. On the current CEO's authenticated Hermes **owner or delegated peer turn**, call:
-
-   ```text
-   bootstrap_plan_attach({
-     idempotencyKey, runId, planBody, expectedSha256,
-     contractDigest, bootstrapOperationId, projectId, repositoryIdentity
-   })
-   ```
-
-   Binding identifiers reject C0 control characters and DEL before any artifact,
-   audit event or wake is written; this does not restrict newlines in the body.
-   `planBody` is a string carrying the original file contents. MCP JSON escaping
-   preserves that string; ACP never reserializes its JSON to determine the hash.
-   The `contractDigest` argument must match the current run. The other binding
-   arguments must match the body: `runId`, `bootstrapOperationId`, manifest project
-   id, and the single manifest repository remote / GitHub operation target.
-   `repositoryIdentity` is `github:<owner>/<repo>`.
-   If the CEO cannot transport the body, a current PRIMARY_CTO may first call
-   `bootstrap_plan_stage` with the same binding arguments and original `planBody`.
-   This is a **non-authoritative candidate upload**: no provenance links that CTO
-   to the project-less run, and upload grants no run authority, PLAN, approval,
-   execution permission or wake. The server derives `stagedBy` from the authenticated
-   current PRIMARY_CTO binding and returns `{ digest, stagedBy }`; arguments cannot
-   choose another stager's identity. Candidates are immutable and append-only, with at
-   most one unattached candidate per stager per run. Different bytes may be staged as
-   a replacement only when a current attachment exists and every earlier candidate
-   of that stager was CEO-attached (current or superseded). Replacement staging uses
-   the same current-run, frozen and binding checks as replacement attach. Identical
-   bytes are idempotent; a stager cannot overwrite or read another stager's candidates.
-
-   The CEO's attach is the selection for the target run. Omit `planBody` and pass
-   **`stagedBy: "PRIMARY_CTO:<projectId>"`**, all binding arguments and `expectedSha256`.
-   ACP selects exactly `(runId, stagedBy, expectedSha256)` with no latest, cross-slot
-   or cross-run fallback. The CEO may explicitly select any stager's valid upload.
-   Candidate bytes bind to run, contract, operation, project, repository and stager,
-   without an owner pin. Attach validates the **current** run owner just like inline
-   attach, so a same-session owner generation renewal does not invalidate the upload.
-
-   Peer calls require the same bound Hermes session and lineage, `cron: false`,
-   `delegation_depth: 0`, and a well-formed `peer_grant`, recorded with the attachment.
-   `owner_decision_submit` and `cto_suspend` remain owner-only.
-4. The bound BOOTSTRAP_CTO reads `bootstrap_plan_get({ runId })`, which returns
-   `{ digest, planBody }`. `digest` is the exact-byte SHA-256, and `planBody`
-   decodes to the original bytes. `contract_get` also advertises this digest.
-   Submit with `plan_submit({ idempotencyKey, runId, bootstrapPlanDigest: digest })`,
-   omitting `plan` and `tasks`; ACP resolves both from the stored bytes.
-
-At attach ACP compares `expectedSha256` with the exact bytes and binds them to
-the run, contract, operation and target. At read it checks the immutable artifact
-row's canonical digest, its attachment audit receipt, the exact bytes' SHA-256,
-and the current binding context. At submit it repeats these checks and compares
-`bootstrapPlanDigest` with the current input's exact-byte hash, including on a
-cached mutation retry. It then uses the existing manifest/genesis normalization
-and semantic digest checks. The response's `digest` is the input SHA-256;
-`planDigest` is the separate canonical digest of the normalized PLAN, including
-its `bootstrapPlanDigest` source binding. Neither digest is an execution approval.
-
-Initial attachment is accepted before any PLAN exists while the run is `QUEUED`,
-`ACTIVE` or `BLOCKED`. A queued run may have no owner yet; otherwise the run's
-owner pin must separately match the current binding generation and incarnation.
-An identical retry is idempotent, with one artifact/audit/wake. Different bytes
-are refused unless replacement is explicit. Cancelled/terminal runs and stale
-owners are refused, including cached attach and submit retries. Use the same
-idempotency key for identical retries under the existing MCP fingerprint rules.
-
-For a later final correction, the CEO reviews/hashes the new bytes and calls the
-same attach tool with a new idempotency key and
-`replacesSha256: <current input's exact-byte digest>`. Its run/contract/operation/
-project/repository binding must stay the same. ACP invokes existing candidate
-invalidation and artifact supersession atomically: previous input and PLAN stay
-immutable but superseded; earlier candidate-bound review/approval evidence is
-withdrawn. Old references and submit receipts cannot authorize the replacement.
-The owner must submit the new digest and obtain fresh review and CONFIRM. A
-`REVISION_REQUIRED` run still needs the ordinary CEO redispatch before submit.
-Reserved/confirmed applications remain frozen under the existing guard; a
-superseded input cannot be resurrected. No implicit overwrite or retarget exists.
-
-Attaching enqueues a digest-only `RUN_DISPATCH` using the existing in-band outbox
-and wake. It does not resolve an escalation. For blocked
-`run_284fdfe39d4a405b9b763b10`, after deployment: inspect `run_get` for its current
-owner, contract digest and open escalation; compile/review/attach as above; then
-resolve that **current** escalation with a short read/submit instruction. Do not
-assume historical escalation 142936 or 143182 remains open. The run must be
-`ACTIVE` to submit. Independent blind review, owner approval, CEO CONFIRM, genesis
-PR and exact-head CI gates continue unchanged.
-
-Input uses a versioned `ArtifactKind.HANDOFF` envelope
-(`acp.bootstrap-plan-input.v1`, or `acp.bootstrap-plan-candidate.v1` for inert staging)
-in the existing `run_artifacts` table. Base64
-preserves exact UTF-8 bytes despite canonical JSON newline normalization;
-activation handoff readers exclude this subtype. No schema migration, separate
-store or delivery system is added. Genesis secret screening remains at RF compile
-and ACP normalization. Runs without attachments keep the existing body-based
-contract/`plan_submit` flow.
+The CEO writes a brief from the owner's words and calls `run_create` with kind
+`PROJECT_BOOTSTRAP` and `brief`. In that call ACP compiles the PLAN, stores it with its one task,
+freezes the candidate and puts the run at `READY_FOR_CEO_REVIEW`; the answer carries the run id,
+the candidate digest, the repository, the README and the issues as they will be published. A
+corrected brief goes to `bootstrap_revise` before CONFIRM. CONFIRM is the only approval; genesis
+PR and exact-head CI gates follow unchanged. A bootstrap run created without a brief is planned by
+its session through `plan_submit` with an inline PLAN. Stored inputs of earlier runs
+(`acp.bootstrap-plan-input.v1`, `acp.bootstrap-plan-candidate.v1`) are still read, and activation
+handoff readers exclude them.
 
 The adopted CEO tool server emits one `notifications/tools/list_changed` per
 connection after the client's `notifications/initialized`; `agentctl attach adopted-ceo`

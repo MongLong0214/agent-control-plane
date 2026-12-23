@@ -722,7 +722,26 @@ export const toExternalWriteReceipt = (receipt: GitHubOperationReceipt, owner: L
   verified: true,
 });
 
+/** How often, and how far apart, a readback right after this attempt's own write is asked again. */
+export const READBACK_AFTER_WRITE = Object.freeze({ tries: 5, gapMs: 3_000 });
+const sleepMs = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** The readback after a write, asked again while it answers absent (null), up to `READBACK_AFTER_WRITE.tries` times. */
+export const readBackAfterWrite = async <T>(
+  readback: () => Promise<Decision<T | null>>,
+  sleep: (ms: number) => Promise<void>,
+): Promise<Decision<T | null>> => {
+  let observed = await readback();
+  for (let tried = 1; tried < READBACK_AFTER_WRITE.tries && observed.allowed && observed.value === null; tried += 1) {
+    await sleep(READBACK_AFTER_WRITE.gapMs);
+    observed = await readback();
+  }
+  return observed;
+};
+
 export interface ApplyGitHubOperationsInput {
+  /** Waits between readbacks after a write; real time unless a test passes its own. */
+  sleep?: (ms: number) => Promise<void>;
   execution: GitHubExecutionPlan;
   port: GitHubWritePort;
   checkoutPath: string;
@@ -1921,7 +1940,8 @@ export const applyGitHubOperations = async (
     if (!observed.value) {
       begin(intent);
       const written = await remote(id,() => port.ensureGenesisResources!(target,operation.desiredState,{reconcileExistingLabels})); if (!written.allowed) return written as Decision<Step>;
-      observed = await readback();
+      // GitHub's issue list can lag the issues just created: read again, never write again.
+      observed = await readBackAfterWrite(readback, input.sleep ?? sleepMs);
     }
     if (!observed.allowed) return observed as Decision<Step>;
     if (!observed.value) return stop(ReasonCode.BOOTSTRAP_FACTORY_RESULT_INSUFFICIENT,"REREAD_MISMATCH","genesis resource readback failed",id,{unmet},true);

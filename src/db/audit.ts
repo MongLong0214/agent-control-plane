@@ -191,7 +191,7 @@ const AUDIT_EVIDENCE_KEYS: ReadonlySet<string> = new Set([
   "fromGeneration", "fromSession", "gaps", "generation", "goal", "gotGeneration", "grantId",
   "handoffId", "head", "humanGate", "humanGateDigest", "idempotencyKey", "idempotent", "identity",
   "incomingSessionId", "incomplete", "item", "kind", "knownDigests", "mergeCommitSha", "messageId",
-  "method", "missing", "mode", "model", "name", "nested", "nonce", "notification",
+  "method", "missing", "mode", "model", "name", "nested", "nonBlocking", "nonce", "notification",
   "observedCheckRunId", "observedDigest", "observedHead", "observedInputs", "omittedItems", "operation",
   "operationId", "options", "outcome", "overdue", "ownerApproved", "ownerBindingGeneration", "paths",
   "payloadDigest", "payloadHead", "phase", "pid", "pinnedManifestDigest", "preconditions", "present",

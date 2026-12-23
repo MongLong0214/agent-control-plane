@@ -699,8 +699,9 @@ const escalationReplyStillAnswers = (
   } catch {
     return false;
   }
-  const decision = db.get<{ event_id: number; project_id: string | null; escalation_id: unknown }>(
-    `SELECT event_id, project_id, json_extract(evidence_json, '$.escalationId') AS escalation_id FROM audit_events
+  const decision = db.get<{ event_id: number; project_id: string | null; escalation_id: unknown; non_blocking: unknown }>(
+    `SELECT event_id, project_id, json_extract(evidence_json, '$.escalationId') AS escalation_id,
+            json_extract(evidence_json, '$.nonBlocking') AS non_blocking FROM audit_events
       WHERE run_id = ? AND kind = 'CEO_DECISION' AND json_extract(evidence_json, '$.messageId') = ?
       ORDER BY event_id DESC LIMIT 1`,
     [row.run_id, row.message_id],
@@ -712,7 +713,8 @@ const escalationReplyStillAnswers = (
     [row.run_id],
   )?.event_id ?? null;
   if (typeof escalationId === "number") {
-    if (decision.escalation_id !== escalationId || latest !== escalationId) return false;
+    // A non-blocking escalation's reply answers its own escalation, whatever blocking one came later.
+    if (decision.escalation_id !== escalationId || (decision.non_blocking !== 1 && latest !== escalationId)) return false;
   } else if (escalationId !== undefined || (latest !== null && latest > decision.event_id)) {
     return false;
   }
@@ -2822,8 +2824,9 @@ export class Outbox {
       return false;
     }
     if (typeof escalationId !== "number") return false;
-    const decision = this.db.get<{ project_id: string | null; escalation_id: unknown }>(
-      `SELECT project_id, json_extract(evidence_json, '$.escalationId') AS escalation_id FROM audit_events
+    const decision = this.db.get<{ project_id: string | null; escalation_id: unknown; non_blocking: unknown }>(
+      `SELECT project_id, json_extract(evidence_json, '$.escalationId') AS escalation_id,
+              json_extract(evidence_json, '$.nonBlocking') AS non_blocking FROM audit_events
         WHERE run_id = ? AND kind = 'CEO_DECISION' AND json_extract(evidence_json, '$.messageId') = ?
         ORDER BY event_id DESC LIMIT 1`,
       [row.run_id, row.message_id],
@@ -2834,7 +2837,7 @@ export class Outbox {
           AND json_extract(evidence_json, '$.blocksCriticalPath') = 1`,
       [row.run_id],
     );
-    if (latest?.event_id !== escalationId) return false;
+    if (decision.non_blocking !== 1 && latest?.event_id !== escalationId) return false;
     const scopes = this.db.all<{ binding_generation: number; project_id: string | null }>(
       `SELECT binding_generation, project_id FROM assignments WHERE role_key = ? AND binding_generation IN (?, ?)`,
       [row.role_key, row.binding_generation, toGeneration],

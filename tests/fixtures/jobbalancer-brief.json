@@ -1,0 +1,313 @@
+{
+ "source": "The JobBalancer request's public fields and the files the Repo Factory compiler made for it; private fields are synthetic",
+ "brief": {
+  "repository": {
+   "owner": "MongLong0214",
+   "name": "JobBalancer"
+  },
+  "summary": "JobBalancer shares one computer's CPU cores and memory among the builds, tests and renders that AI coding agents run at the same time, so the whole batch finishes sooner without overloading the machine.",
+  "references": [
+   "https://github.com/anthropics/claude-code/issues/101193",
+   "https://github.com/robosled/robosled",
+   "https://github.com/Nukesor/pueue",
+   "https://www.gnu.org/software/parallel/parallel.html",
+   "https://www.gnu.org/software/make/manual/html_node/POSIX-Jobserver.html",
+   "https://ninja-build.org/manual.html",
+   "https://doc.rust-lang.org/rustc/jobserver.html",
+   "https://developer.apple.com/documentation/dispatch/dispatchsourcememorypressure",
+   "https://developer.apple.com/documentation/apple-silicon/tuning-your-code-s-performance-for-apple-silicon",
+   "https://code.claude.com/docs/en/hooks",
+   "https://github.com/openai/codex/blob/main/codex-rs/hooks/src/schema.rs"
+  ],
+  "requirements": [
+   "No setup: after installation it detects cores and memory by itself, and heavy commands from the Claude and Codex coding agents reach it automatically.",
+   "Dynamic allocation: a job alone gets most cores, overlapping jobs share them, and freed cores are used again. Tools that cannot be adjusted while running are sized at start.",
+   "Faster: the same batch finishes sooner than under a fixed four-slot queue in at least 9 of 10 alternating pairs.",
+   "No overload: no memory kill in that comparison, and swap growth and failure rate no higher than the fixed queue.",
+   "No starvation: every job runs, and the longest wait is no longer than under the fixed queue.",
+   "Transparent: output and exit codes are unchanged, commands still run when JobBalancer is broken, and it never bypasses the user's approval flow.",
+   "Explainable: one status command shows running jobs, their cores and memory, and why others wait.",
+   "Proven in real use: seven days of daily work without a rollback, with a memory-kill rate of at most 0.3 percent.",
+   "Public: a README, installation steps, and the measurement method with aggregate results accompany the first release.",
+   "The first version supports Apple Silicon Macs and the Claude and Codex coding agents, and manages CPU cores and memory. A graphical interface, an MCP server, Linux, Windows, other machines and GPUs come later."
+  ],
+  "milestones": [
+   {
+    "key": "m1",
+    "title": "Prove the premise",
+    "description": "An isolated comparison decides whether dynamic allocation finishes a mixed batch sooner than a fixed four-slot queue. Work on later milestones starts only after this comparison passes. If it does not pass, the result and a proposal for a changed direction come first."
+   },
+   {
+    "key": "m2",
+    "title": "Reliable balancer on one Mac",
+    "description": "Machine discovery, dynamic allocation, fair admission, transparent execution and a status command on Apple Silicon Macs."
+   },
+   {
+    "key": "m3",
+    "title": "Agent integration",
+    "description": "Heavy commands started by the Claude and Codex coding agents reach the balancer without manual setup and without touching the user's approval flow."
+   },
+   {
+    "key": "m4",
+    "title": "Real use and first release",
+    "description": "Seven days of real use, a repeated comparison with the released version, and a documented first release."
+   }
+  ],
+  "workUnits": [
+   {
+    "key": "harness",
+    "title": "Isolated benchmark harness",
+    "acceptance": "- One command runs a fixed batch of real jobs (compiler builds, test suites, numeric Python and a render-like load) at one pinned commit under a chosen policy.\n- The two policies are a fixed four-slot queue with four build jobs per slot, and the dynamic prototype.\n- Every run uses its own state directory, its own build folders and the same cache state. It never reads or writes the state of any other queue on the machine.\n- Each run records total completion time, CPU use, peak physical footprint per job, swap growth, waiting time per job, exit codes and memory kills in a machine-readable result file.\n- For every kind of job it also records how many cores the job really used, so the share of run time that responds to a core limit is known before the comparison is judged.\n- Automated tests cover the recording and the policy switch.",
+    "milestoneKey": "m1",
+    "labels": [
+     "enhancement"
+    ]
+   },
+   {
+    "key": "prototype",
+    "title": "Prototype that sizes cores and memory at job start",
+    "acceptance": "- A job that starts alone gets most of the cores. Jobs that overlap share them, and cores freed by a finished job go to the next one.\n- A job starts only when its predicted peak memory plus a reserve fits beside the running jobs. A job never seen before gets a stated default.\n- Tools whose parallelism can be set (at least swift build, swift test and OpenMP or OpenBLAS Python) receive their share at start. Other tools run unmodified and are counted.\n- The prototype may use Node. The language of the product engine is chosen after the comparison, from its measurements.\n- Automated tests on a simulated machine cover alone, overlapping, freed cores, memory refusal and unknown jobs.",
+    "milestoneKey": "m1",
+    "labels": [
+     "enhancement"
+    ]
+   },
+   {
+    "key": "comparison",
+    "title": "Ten-pair comparison and go or no-go decision",
+    "acceptance": "- The same batch runs as 10 pairs, fixed against dynamic, with the order alternated. Pairs are independent and may run at different times.\n- A pair is void when other heavy work ran on the machine during either of its runs. The rule that detects this is fixed before the first pair and applied without looking at the times. Void pairs are listed and repeated.\n- Pass needs all of these: dynamic finishes the whole batch sooner in at least 9 of the 10 pairs; no memory kill in any scored run, under either policy; swap growth and failure rate no higher than fixed; every job runs; the longest wait no longer than fixed.\n- A memory kill under either policy, the fixed queue alone included, means the comparison does not pass. It is reported with the policy it happened under. A pair with a memory kill is never void, dropped or repeated.\n- A 20 percent shorter total time is the target, not the pass line.\n- Robosled, an existing memory-aware queue, may run the same batch for reference. Its result, or its absence, does not change the pass line or block this issue. If it ran, the report says whether dynamic core allocation adds anything beyond it.\n- The report publishes the method and aggregate numbers only, with every pair listed, including lost, void and aborted ones.\n- If any condition fails, no later milestone starts. The issue then holds the result, the likely reason and a proposed change of direction.",
+    "milestoneKey": "m1",
+    "labels": [
+     "enhancement"
+    ]
+   },
+   {
+    "key": "discovery",
+    "title": "Machine discovery without configuration",
+    "acceptance": "- After installation the performance cores, efficiency cores and physical memory are detected, and no configuration file or question is needed.\n- Free capacity follows memory pressure and swap growth, not the raw percentage of used memory.\n- Automated tests cover machines of different sizes through recorded readings.",
+    "milestoneKey": "m2",
+    "labels": [
+     "enhancement"
+    ]
+   },
+   {
+    "key": "allocation",
+    "title": "Dynamic allocation for real workloads",
+    "acceptance": "- One job alone gets most cores, overlapping jobs share them, and freed cores are used again.\n- For tools that cannot change their parallelism while running, the share is fixed at start. Tools that speak the GNU Make jobserver protocol may gain or give back cores while running.\n- Peak memory is learned from earlier runs of the same command, with a default for commands never seen.\n- Automated tests cover each of these cases.",
+    "milestoneKey": "m2",
+    "labels": [
+     "enhancement"
+    ]
+   },
+   {
+    "key": "fairness",
+    "title": "Every job runs, with a bounded wait",
+    "acceptance": "- Every admitted job eventually starts, including a large job behind a steady stream of small ones.\n- Automated tests replay recorded arrival patterns and check that the longest wait is no longer than under the fixed four-slot policy.\n- A job whose owner process is gone leaves the queue and gives its cores and memory back.",
+    "milestoneKey": "m2",
+    "labels": [
+     "enhancement"
+    ]
+   },
+   {
+    "key": "transparency",
+    "title": "Commands behave as if JobBalancer were not there",
+    "acceptance": "- Standard output, standard error, exit code and signals of a wrapped command are identical to running it directly.\n- When the coordinator is missing, stuck or broken, the command still runs, and it runs exactly once. A command that has already started is never started again, even when the coordinator or its acknowledgement is lost.\n- Automated tests cover large output, binary output, a non-zero exit, a signal, Ctrl-C and a coordinator killed during a run.\n- One test kills the coordinator before the command starts and one after, with a command that appends a line to a file, and checks that exactly one line was written.",
+    "milestoneKey": "m2",
+    "labels": [
+     "enhancement"
+    ]
+   },
+   {
+    "key": "status",
+    "title": "One status command that explains every wait",
+    "acceptance": "- One command lists running jobs with their cores and memory, and waiting jobs with the reason for the wait.\n- It also has a machine-readable output and answers while the machine is busy.",
+    "milestoneKey": "m2",
+    "labels": [
+     "enhancement"
+    ]
+   },
+   {
+    "key": "claude-agent",
+    "title": "Claude agent integration",
+    "acceptance": "- After installation, heavy shell commands started by the Claude coding agent are routed through JobBalancer without further setup, and light commands are untouched.\n- The user's permission rules and prompts decide exactly as before. A command that needed approval still needs it. A test proves this.\n- If the hook fails, before or after handing the command over, the original command runs exactly once. Tests with a visible side effect prove both cases.",
+    "milestoneKey": "m3",
+    "labels": [
+     "enhancement"
+    ]
+   },
+   {
+    "key": "codex-agent",
+    "title": "Codex agent integration",
+    "acceptance": "- After installation, heavy shell commands started by Codex are routed through JobBalancer without further setup, and light commands are untouched.\n- The approval policy and sandbox decide exactly as before. If rewriting a command is only possible by approving it, the integration is reported as not implemented and this issue stays open.\n- If the hook fails, before or after handing the command over, the original command runs exactly once. Tests with a visible side effect prove both cases.",
+    "milestoneKey": "m3",
+    "labels": [
+     "enhancement"
+    ]
+   },
+   {
+    "key": "daily-use",
+    "title": "Seven days of real use",
+    "acceptance": "- JobBalancer handles the real daily work of a multi-agent Mac for seven consecutive days without being rolled back.\n- The share of jobs killed for exceeding memory is at most 0.3 percent, the rate measured for the fixed queue it replaces (38 of 12,789 jobs).\n- Any rollback, even a short one, restarts the seven days.",
+    "milestoneKey": "m4",
+    "labels": [
+     "enhancement"
+    ]
+   },
+   {
+    "key": "release",
+    "title": "First public release",
+    "acceptance": "- The README explains the purpose, installation, removal, supported tools and known limits.\n- The ten-pair comparison is repeated with the release version and meets every pass condition of the ten-pair comparison issue. If any condition fails, this issue stays open and nothing is released. The method and aggregate results are published. No command lines, file paths or project names of the measured machine appear.\n- The first version can be installed from a tagged release by following only the README.",
+    "milestoneKey": "m4",
+    "labels": [
+     "documentation"
+    ]
+   }
+  ],
+  "labels": [
+   {
+    "name": "enhancement",
+    "color": "a2eeef",
+    "description": "New feature or improvement"
+   },
+   {
+    "name": "documentation",
+    "color": "0075ca",
+    "description": "Documentation and release text"
+   },
+   {
+    "name": "bug",
+    "color": "d73a4a",
+    "description": "Something does not work"
+   }
+  ],
+  "private": {
+   "ownerInstructions": [
+    "Build the balancer as a side project; decide the form later."
+   ],
+   "notes": [
+    "The comparison runs in its own state directory, see /private/var/jobbalancer-trial."
+   ]
+  }
+ },
+ "expectedFiles": {
+  ".agent-control-plane/project.json": "sha256:118e3b56f3158fd9c2f70647cb170dd6941d7555bff2bbd43c5d0d612144f27e",
+  ".github/workflows/project-ci.yml": "sha256:b25d3fa557bab83648ddc4dde3ed04ad0bf4988ceb413f773828db7780720408",
+  "AGENTS.md": "sha256:7b22c182afc5a38677784ab734f8cd0a30395b07de930e099ca0d94f62a31dab",
+  "README.md": "sha256:b6fe806006eb19cb03a6aeec74430b2d01e51cfa2c9ca4d2f93e2da6c88feda7",
+  "docs/PRD.md": "sha256:8e3abb64eb91e6d03ae39171c3765bbad7aceb14a9aee677853245e4a06ee577",
+  "index.js": "sha256:7246f483952e34e18d641786a4befa54d6d07afa98c2c0cde062d5d9c90ec22c",
+  "package.json": "sha256:c3fa76effa3941e9d8059d44d01ab27f9cedaf78a5f50e4886511f3da9d99318",
+  "test/smoke.test.js": "sha256:bbf549730f99c128cc44f68a29227b5d7083af194aec2c972d4e8d76ee419187"
+ },
+ "expectedIssues": [
+  {
+   "key": "harness",
+   "title": "Isolated benchmark harness",
+   "body": "- One command runs a fixed batch of real jobs (compiler builds, test suites, numeric Python and a render-like load) at one pinned commit under a chosen policy.\n- The two policies are a fixed four-slot queue with four build jobs per slot, and the dynamic prototype.\n- Every run uses its own state directory, its own build folders and the same cache state. It never reads or writes the state of any other queue on the machine.\n- Each run records total completion time, CPU use, peak physical footprint per job, swap growth, waiting time per job, exit codes and memory kills in a machine-readable result file.\n- For every kind of job it also records how many cores the job really used, so the share of run time that responds to a core limit is known before the comparison is judged.\n- Automated tests cover the recording and the policy switch.\n\nWork unit 1 of 12: harness",
+   "labels": [
+    "enhancement"
+   ],
+   "milestoneKey": "m1"
+  },
+  {
+   "key": "prototype",
+   "title": "Prototype that sizes cores and memory at job start",
+   "body": "- A job that starts alone gets most of the cores. Jobs that overlap share them, and cores freed by a finished job go to the next one.\n- A job starts only when its predicted peak memory plus a reserve fits beside the running jobs. A job never seen before gets a stated default.\n- Tools whose parallelism can be set (at least swift build, swift test and OpenMP or OpenBLAS Python) receive their share at start. Other tools run unmodified and are counted.\n- The prototype may use Node. The language of the product engine is chosen after the comparison, from its measurements.\n- Automated tests on a simulated machine cover alone, overlapping, freed cores, memory refusal and unknown jobs.\n\nWork unit 2 of 12: prototype",
+   "labels": [
+    "enhancement"
+   ],
+   "milestoneKey": "m1"
+  },
+  {
+   "key": "comparison",
+   "title": "Ten-pair comparison and go or no-go decision",
+   "body": "- The same batch runs as 10 pairs, fixed against dynamic, with the order alternated. Pairs are independent and may run at different times.\n- A pair is void when other heavy work ran on the machine during either of its runs. The rule that detects this is fixed before the first pair and applied without looking at the times. Void pairs are listed and repeated.\n- Pass needs all of these: dynamic finishes the whole batch sooner in at least 9 of the 10 pairs; no memory kill in any scored run, under either policy; swap growth and failure rate no higher than fixed; every job runs; the longest wait no longer than fixed.\n- A memory kill under either policy, the fixed queue alone included, means the comparison does not pass. It is reported with the policy it happened under. A pair with a memory kill is never void, dropped or repeated.\n- A 20 percent shorter total time is the target, not the pass line.\n- Robosled, an existing memory-aware queue, may run the same batch for reference. Its result, or its absence, does not change the pass line or block this issue. If it ran, the report says whether dynamic core allocation adds anything beyond it.\n- The report publishes the method and aggregate numbers only, with every pair listed, including lost, void and aborted ones.\n- If any condition fails, no later milestone starts. The issue then holds the result, the likely reason and a proposed change of direction.\n\nWork unit 3 of 12: comparison",
+   "labels": [
+    "enhancement"
+   ],
+   "milestoneKey": "m1"
+  },
+  {
+   "key": "discovery",
+   "title": "Machine discovery without configuration",
+   "body": "- After installation the performance cores, efficiency cores and physical memory are detected, and no configuration file or question is needed.\n- Free capacity follows memory pressure and swap growth, not the raw percentage of used memory.\n- Automated tests cover machines of different sizes through recorded readings.\n\nWork unit 4 of 12: discovery",
+   "labels": [
+    "enhancement"
+   ],
+   "milestoneKey": "m2"
+  },
+  {
+   "key": "allocation",
+   "title": "Dynamic allocation for real workloads",
+   "body": "- One job alone gets most cores, overlapping jobs share them, and freed cores are used again.\n- For tools that cannot change their parallelism while running, the share is fixed at start. Tools that speak the GNU Make jobserver protocol may gain or give back cores while running.\n- Peak memory is learned from earlier runs of the same command, with a default for commands never seen.\n- Automated tests cover each of these cases.\n\nWork unit 5 of 12: allocation",
+   "labels": [
+    "enhancement"
+   ],
+   "milestoneKey": "m2"
+  },
+  {
+   "key": "fairness",
+   "title": "Every job runs, with a bounded wait",
+   "body": "- Every admitted job eventually starts, including a large job behind a steady stream of small ones.\n- Automated tests replay recorded arrival patterns and check that the longest wait is no longer than under the fixed four-slot policy.\n- A job whose owner process is gone leaves the queue and gives its cores and memory back.\n\nWork unit 6 of 12: fairness",
+   "labels": [
+    "enhancement"
+   ],
+   "milestoneKey": "m2"
+  },
+  {
+   "key": "transparency",
+   "title": "Commands behave as if JobBalancer were not there",
+   "body": "- Standard output, standard error, exit code and signals of a wrapped command are identical to running it directly.\n- When the coordinator is missing, stuck or broken, the command still runs, and it runs exactly once. A command that has already started is never started again, even when the coordinator or its acknowledgement is lost.\n- Automated tests cover large output, binary output, a non-zero exit, a signal, Ctrl-C and a coordinator killed during a run.\n- One test kills the coordinator before the command starts and one after, with a command that appends a line to a file, and checks that exactly one line was written.\n\nWork unit 7 of 12: transparency",
+   "labels": [
+    "enhancement"
+   ],
+   "milestoneKey": "m2"
+  },
+  {
+   "key": "status",
+   "title": "One status command that explains every wait",
+   "body": "- One command lists running jobs with their cores and memory, and waiting jobs with the reason for the wait.\n- It also has a machine-readable output and answers while the machine is busy.\n\nWork unit 8 of 12: status",
+   "labels": [
+    "enhancement"
+   ],
+   "milestoneKey": "m2"
+  },
+  {
+   "key": "claude-agent",
+   "title": "Claude agent integration",
+   "body": "- After installation, heavy shell commands started by the Claude coding agent are routed through JobBalancer without further setup, and light commands are untouched.\n- The user's permission rules and prompts decide exactly as before. A command that needed approval still needs it. A test proves this.\n- If the hook fails, before or after handing the command over, the original command runs exactly once. Tests with a visible side effect prove both cases.\n\nWork unit 9 of 12: claude-agent",
+   "labels": [
+    "enhancement"
+   ],
+   "milestoneKey": "m3"
+  },
+  {
+   "key": "codex-agent",
+   "title": "Codex agent integration",
+   "body": "- After installation, heavy shell commands started by Codex are routed through JobBalancer without further setup, and light commands are untouched.\n- The approval policy and sandbox decide exactly as before. If rewriting a command is only possible by approving it, the integration is reported as not implemented and this issue stays open.\n- If the hook fails, before or after handing the command over, the original command runs exactly once. Tests with a visible side effect prove both cases.\n\nWork unit 10 of 12: codex-agent",
+   "labels": [
+    "enhancement"
+   ],
+   "milestoneKey": "m3"
+  },
+  {
+   "key": "daily-use",
+   "title": "Seven days of real use",
+   "body": "- JobBalancer handles the real daily work of a multi-agent Mac for seven consecutive days without being rolled back.\n- The share of jobs killed for exceeding memory is at most 0.3 percent, the rate measured for the fixed queue it replaces (38 of 12,789 jobs).\n- Any rollback, even a short one, restarts the seven days.\n\nWork unit 11 of 12: daily-use",
+   "labels": [
+    "enhancement"
+   ],
+   "milestoneKey": "m4"
+  },
+  {
+   "key": "release",
+   "title": "First public release",
+   "body": "- The README explains the purpose, installation, removal, supported tools and known limits.\n- The ten-pair comparison is repeated with the release version and meets every pass condition of the ten-pair comparison issue. If any condition fails, this issue stays open and nothing is released. The method and aggregate results are published. No command lines, file paths or project names of the measured machine appear.\n- The first version can be installed from a tagged release by following only the README.\n\nWork unit 12 of 12: release",
+   "labels": [
+    "documentation"
+   ],
+   "milestoneKey": "m4"
+  }
+ ],
+ "expectedProjectManifestDigest": "sha256:37d0dd5d2ba503f337ae1b69e3ac5c79ca4d1b277f5fd6246863456409f8cea4"
+}

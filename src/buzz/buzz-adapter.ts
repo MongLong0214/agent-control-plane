@@ -604,7 +604,7 @@ export class BuzzAdapter {
 
   async #policyReadiness(message: OutboxMessage, room: string, recipient: string, signer: string): Promise<BuzzPolicyReadiness> {
     let verdict: BuzzPolicyReadiness = { verdict: "undeterminable", policyDigest: null, signer: null, recipient: null };
-    try { verdict = await this.transport.policyReadiness?.(room, render(message), recipient, signer) ?? verdict; }
+    try { verdict = await this.transport.policyReadiness?.(room, render(message, this.#noticeLine(message, room)), recipient, signer) ?? verdict; }
     catch { /* Unavailable authority cannot grant permission. */ }
     if (verdict.verdict === "allowed" && (verdict.signer !== signer || verdict.recipient !== recipient || !verdict.policyDigest)) {
       return { ...verdict, verdict: "undeterminable" };
@@ -748,6 +748,47 @@ export class BuzzAdapter {
 
   async disconnect(sessionId: string): Promise<void> {
     this.sessions.setBuzzAddress(sessionId, null);
+  }
+
+  /**
+   * One readable line before a CEO notification's envelope naming its project and where an answer goes, since every
+   * notice lands in the CEO's room. Null for any other kind, or a notice with no project or repository name. Built
+   * from the run and the registry only; the payload is unchanged. Send and its policy check render the same text.
+   */
+  #noticeLine(message: OutboxMessage, room: string): string | null {
+    if (message.kind !== MessageKind.CEO_NOTIFICATION || message.runId === null) return null;
+    const run = this.db.get<{ project_id: string | null; name: string | null }>(
+      `SELECT r.project_id, p.name FROM runs r LEFT JOIN projects p ON p.project_id = r.project_id WHERE r.run_id = ?`,
+      [message.runId],
+    );
+    if (!run) return null;
+    const repository = run.project_id === null
+      ? this.db.get<{ identity: string }>(
+        `SELECT r.identity FROM run_repositories rr JOIN repositories r ON r.repository_id = rr.repository_id
+          WHERE rr.run_id = ? ORDER BY r.identity LIMIT 1`, [message.runId])?.identity.split("/").at(-1) ?? null
+      : null;
+    const name = run.name ?? repository;
+    if (!name) return null;
+    const projectRoom = run.project_id === null ? null : this.#ctoRoomOf(run.project_id);
+    const payload = message.payload as Record<string, unknown>;
+    const notification = typeof payload["notification"] === "string" ? payload["notification"] : "CEO notification";
+    if (notification !== "TRUE_ESCALATION" || typeof payload["escalationId"] !== "number") {
+      return `[${name}] ${notification}.${projectRoom ? ` Project room ${projectRoom}.` : ""}`;
+    }
+    const answer = `Answer with escalation_resolve${projectRoom ? `, or in the project's room ${projectRoom}` : ""}.`;
+    const roomOwner = this.db.get<{ name: string }>(
+      `SELECT p.name FROM assignments a JOIN sessions s ON s.session_id = a.session_id JOIN projects p ON p.project_id = a.project_id
+        WHERE a.status = 'ACTIVE' AND a.role_key LIKE 'PRIMARY_CTO:%' AND s.buzz_address = ? LIMIT 1`, [room])?.name;
+    const elsewhere = projectRoom === room ? "" : ` A reply here reaches the ${roomOwner ?? "room's"} CTO, not this one.`;
+    return `[${name}] CTO question, escalation ${payload["escalationId"]}. ${answer}${elsewhere}`;
+  }
+
+  /** The Buzz room the project's current CTO is routed to, or null. */
+  #ctoRoomOf(projectId: string): string | null {
+    return this.db.get<{ buzz_address: string | null }>(
+      `SELECT s.buzz_address FROM assignments a JOIN sessions s ON s.session_id = a.session_id
+        WHERE a.role_key = ? AND a.status = 'ACTIVE' ORDER BY a.binding_generation DESC LIMIT 1`, [`PRIMARY_CTO:${projectId}`],
+    )?.buzz_address || null;
   }
 
   /**
@@ -908,7 +949,7 @@ export class BuzzAdapter {
       // Retain this attempt's policy identity; later bytes belong to resume, not its refusal.
       const policyBinding = message.kind === MessageKind.CEO_NOTIFICATION
         ? this.#policyBinding(message, channel, recipient, readiness?.signer ?? null) : undefined;
-      const content = render(message);
+      const content = render(message, this.#noticeLine(message, channel));
       // Policy readback is asynchronous too: digest equality cannot fence an ordinary CEO.
       // Revalidate the full claim, active binding, lifecycle and exact destination before send.
       // BuzzCliTransport.send spawns messages send synchronously before its first await.
@@ -971,8 +1012,9 @@ export class BuzzAdapter {
  * The wire form carries the fence explicitly, so a receiving session can reject a
  * message that does not match the generation it believes it holds.
  */
-const render = (message: OutboxMessage): string =>
+const render = (message: OutboxMessage, line: string | null = null): string =>
   [
+    ...(line === null ? [] : [`${line}\n`]),
     `<acp-envelope roleKey="${message.roleKey}" bindingGeneration="${message.bindingGeneration}"`,
     ` targetSessionId="${message.targetSessionId}" runId="${message.runId ?? ""}"`,
     ` messageId="${message.messageId}"`,

@@ -12,12 +12,12 @@ import { HERMES_PROVENANCE_META_KEY } from "../../src/mcp/hermes-provenance.ts";
 import { idempotentMcpMutation, ok, type McpMutationRequest } from "../../src/mcp/shared.ts";
 import { isMcpReservationInFlight } from "../../src/ingress/ingress-guard.ts";
 import { cleanupTempDirs, seedRun, tempDir } from "../helpers/fixtures.ts";
-import { bindCeo, bindWorker, bootstrapCtoProvider, dispatchBootstrapRun, makeHarness, reviewerPass, type Harness } from "../helpers/harness.ts";
+import { bindCeo, bindWorker, bootstrapCtoProvider, dispatchBootstrapRun, makeHarness, type Harness } from "../helpers/harness.ts";
 import { callCtoTool } from "../helpers/cto-tool.ts";
 import { callMcpToolOverSocket } from "../helpers/mcp-socket.ts";
 import { genesisPlanFixture } from "../helpers/genesis-github.ts";
 import { TestProductionAdapter } from "../helpers/production-adapter.ts";
-import { bootstrapCoverageKeys, reviewBootstrapPlan, submitBootstrapPlan } from "../helpers/bootstrap-plan.ts";
+import { reviewBootstrapPlan, submitBootstrapPlan } from "../helpers/bootstrap-plan.ts";
 
 afterAll(cleanupTempDirs);
 afterEach(() => vi.restoreAllMocks());
@@ -104,7 +104,6 @@ const cases: Case[] = [
     const session = f.h.cp.sessions.require(dispatched.ownerSessionId!);
     f.peer = { sessionId: session.sessionId, incarnation: session.incarnation };
     await submitBootstrapPlan(f.h, run.runId, genesisPlanFixture().artifact.content);
-    f.h.scripted.script({ match: /Bootstrap plan review/, text: reviewerPass(bootstrapCoverageKeys(f.h, run.runId)) });
     return { first: { runId: run.runId, resultSummary: "first", recommendation: "merge" }, changed: { runId: run.runId, resultSummary: "second", recommendation: "revise" }, spy: vi.spyOn(f.h.cp.pipeline, "submitResult") };
   } },
   { name: "escalation_open", server: "cto", setup(f) {

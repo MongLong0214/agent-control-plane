@@ -648,7 +648,9 @@ export class RunEngine {
   /** `hermesTurn` is the Hermes turn the CEO door admitted, recorded in this call's audit evidence. */
   async dispatch(
     runId: string,
-    options: { hermesTurn?: HermesAdmittedTurn } = {},
+    // `silentOwner` — a bootstrap run ACP plans itself from the CEO's brief (`bootstrap-brief-run.ts`): its
+    // owner is staffed and pinned as usual, but no RUN_DISPATCH is sent, so no turn of it is woken.
+    options: { hermesTurn?: HermesAdmittedTurn; silentOwner?: boolean } = {},
   ): Promise<Decision<RunRow>> {
     const run = this.get(runId);
     if (!run) return deny(ReasonCode.NOT_FOUND, "unknown run", { runId });
@@ -758,7 +760,7 @@ export class RunEngine {
 
     let activated: Decision<RunRow>;
     try {
-      activated = this.activateDispatched(runId, binding, staffed, options.hermesTurn, adoption);
+      activated = this.activateDispatched(runId, binding, staffed, options.hermesTurn, adoption, options.silentOwner === true);
     } catch (error) {
       if (staffed) await this.#ports.bootstrapCto.discard(staffed, "bootstrap dispatch failed");
       throw error;
@@ -790,6 +792,7 @@ export class RunEngine {
     staffed: BootstrapCtoStaffedSession | null,
     hermesTurn: HermesAdmittedTurn | undefined,
     adoption: RecordedBootstrapAdoption | null = null,
+    silentOwner = false,
   ): Decision<RunRow> {
     return this.db.txDecision(() => {
       const fresh = this.require(runId);
@@ -854,7 +857,7 @@ export class RunEngine {
           return allow(ReasonCode.OK, undefined);
         },
         enqueueTransitionEnvelope: () => {
-          if (!binding) return allow(ReasonCode.OK, undefined);
+          if (!binding || silentOwner) return allow(ReasonCode.OK, undefined);
           const enqueued = this.outbox.enqueue({
             idempotencyKey: dispatchIdempotencyKey(runId, binding.bindingGeneration, fresh.revisionCount),
             roleKey: binding.roleKey,
@@ -1425,6 +1428,8 @@ export class RunEngine {
     runId: string,
     reason: string,
     evidence: Record<string, unknown> = {},
+    // false for a run ACP plans itself from the CEO's brief: its owner is never woken.
+    notifyOwner = true,
   ): Decision<RunRow> {
     return this.db.txDecision(() => {
       const run = this.require(runId);
@@ -1445,6 +1450,7 @@ export class RunEngine {
         if (!resumed.allowed) return resumed;
         const active = resumed.value;
         if (
+          notifyOwner &&
           active.ownerSessionId &&
           active.ownerBindingGeneration != null &&
           active.ownerRoleKey

@@ -1,5 +1,6 @@
+import { liveBootstrapRunFor, repositoryInUse } from "../bootstrap/bootstrap-brief-run.ts";
 import { frontierReviewPolicy } from "../review/frontier-simplify-policy.ts";
-import { BOOTSTRAP_REVIEW_EVIDENCE_MAX_BYTES, collectBootstrapReviewEvidence, reviewEvidenceStageAccess, stageBootstrapReviewEvidence, type ReviewEvidenceStageInput } from "../bootstrap/bootstrap-review-evidence.ts";
+import { BOOTSTRAP_REVIEW_EVIDENCE_MAX_BYTES } from "../bootstrap/bootstrap-review-evidence.ts";
 import { stageStandardReviewEvidence, type StandardReviewEvidenceStageInput } from "../review/standard-review-evidence.ts";
 import { collectBootstrapCeoDecisions } from "../bootstrap/bootstrap-ceo-decisions.ts";
 import { BEFORE_CHANGE_MAX_PATHS } from "../bootstrap/commitlore-commit.ts";
@@ -9,7 +10,6 @@ import { dirname } from "node:path";
 import { z } from "zod";
 
 import { submittedPlanSchema, submittedTasksSchema } from "../bootstrap/plan-input-schema.ts";
-import { readBootstrapPlanAttachment, resolveBootstrapPlanInput, bootstrapInputMutationAuthority, validateBootstrapPlanDigests, bootstrapPlanStageAccess, stageBootstrapPlan, type BootstrapPlanStageInput } from "../bootstrap/bootstrap-plan-artifact.ts";
 import type { BootstrapActivation, BootstrapHandoffReceipt } from "../bootstrap/activation.ts";
 import type { BootstrapApplications } from "../bootstrap/bootstrap-applications.ts";
 import { bootstrapPlanGuide, isProjectlessBootstrap, planForSubmission } from "../bootstrap/bootstrap-plan.ts";
@@ -227,10 +227,8 @@ export const createCtoMcpPort = (source: CtoMcpSource) => {
       const run = source.runs.require(runId);
       const manifest = run.pinnedManifestDigest ? source.projects.manifest(run.pinnedManifestDigest) : null;
       const plan = source.artifacts.latest(runId, ArtifactKind.PLAN);
-      const input = run.kind === RunKind.PROJECT_BOOTSTRAP ? readBootstrapPlanAttachment(source, runId) : null;
       const contract = {
         run,
-        ...(input?.allowed ? { bootstrapPlanDigest: input.value.digest } : {}),
         contract: source.artifacts.latest(runId, ArtifactKind.TASK_CONTRACT)?.content ?? null,
         ...(plan ? { plan: plan.content, tasks: standardWorkTasks(source, runId) } : {}),
         pinnedManifestDigest: run.pinnedManifestDigest,
@@ -251,30 +249,15 @@ export const createCtoMcpPort = (source: CtoMcpSource) => {
     // #1456 — what CommitLore holds for the paths the CTO names, at the run's base; never a refusal of a path.
     constraintsForRun: (runId: string, input: { paths: readonly string[]; repositoryIdentity?: string | undefined }) =>
       commitloreConstraintsForRun(source, writeTargets, runId, input),
-    bootstrapInputMutationAuthority: (runId: string, result: boolean) => bootstrapInputMutationAuthority(source, runId, result),
-    bootstrapPlanStageAuthority: (peer: AuthenticatedMcpPeer, input: BootstrapPlanStageInput) => {
-      const checked = bootstrapPlanStageAccess(source, peer, input);
-      return checked.allowed ? allow(ReasonCode.OK, { roleKey: checked.value.primary.roleKey,
-        bindingGeneration: checked.value.primary.bindingGeneration }) : checked;
-    },
-    reviewEvidenceStageAuthority: (peer: AuthenticatedMcpPeer, input: ReviewEvidenceStageInput) => {
-      const checked = reviewEvidenceStageAccess(source, peer, input);
-      return checked.allowed ? allow(ReasonCode.OK, { roleKey: checked.value.roleKey, bindingGeneration: checked.value.bindingGeneration }) : checked;
-    },
-    stageBootstrapReviewEvidence: (peer: AuthenticatedMcpPeer, input: ReviewEvidenceStageInput) => stageBootstrapReviewEvidence(source, peer, input),
     // GAP 2 — a file input is read from the state root the daemon's database lives in, the root agentctl writes to.
     // #1421 — the bundle is held against the review's own sizing of the run's prompt (`privateEvidencePromptProbe`), measured before the transaction.
     stageStandardReviewEvidence: async (owner: { sessionId: string; bindingGeneration: number; roleKey: string }, input: StandardReviewEvidenceStageInput) =>
       stageStandardReviewEvidence(source, owner, input, dirname(source.config.databasePath), await source.review.privateEvidencePromptProbe(input.runId)),
-    stageBootstrapPlan: (peer: AuthenticatedMcpPeer, input: BootstrapPlanStageInput) => stageBootstrapPlan(source, peer, input),
-    bootstrapPlanForRun: (runId: string) => readBootstrapPlanAttachment(source, runId),
-    resolvePlanInput: (runId: string, input: { bootstrapPlanDigest?: string; plan?: Record<string, unknown>; tasks?: z.infer<typeof submittedTasksSchema> }) =>
-      resolveBootstrapPlanInput(source, runId, input),
     // #246 C2 — a project-less bootstrap run's PLAN carries its manifest in full, checked portable
     // and against the digest the PLAN names before anything is stored. #246 B2-a — so does a
     // CONTRACT_CHANGE run's, checked against the run's pinned manifest as well. Any other run's is
     // stored exactly as before.
-    submitPlan: (runId: string, plan: Record<string, unknown>, bootstrapPlanDigest?: string): Decision<{ digest: string }> => {
+    submitPlan: (runId: string, plan: Record<string, unknown>): Decision<{ digest: string }> => {
       // #246 C3 — the contract freeze: once an external write of a bootstrap run's application may
       // have happened, its PLAN is never replaced, so a recovery can only re-apply what was frozen.
       const frozen = source.bootstrapApplications.assertNotFrozen(runId, "plan_submit");
@@ -298,13 +281,15 @@ export const createCtoMcpPort = (source: CtoMcpSource) => {
         ? contractChangePlanForSubmission(run, plan, (digest) => source.projects.manifest(digest), firstActivationFactsOf(source.db, run), contractChangeRevertFactsOf(source.db, run))
         : planForSubmission(run, plan);
       if (!admitted.allowed) return admitted as Decision<{ digest: string }>;
+      // One live bootstrap per repository: a second run's PLAN for it is refused with the first run's id.
+      const remote = (admitted.value["projectManifest"] as { repositories?: Array<{ remote?: unknown }> } | undefined)?.repositories?.[0]?.remote;
+      if (isProjectlessBootstrap(run) && typeof remote === "string") {
+        const held = liveBootstrapRunFor(source.db, remote, runId);
+        if (held) return repositoryInUse(held, remote);
+      }
       // The authority field is ACP-owned. Never retain a producer's claim, even with no CEO replies.
       if (isProjectlessBootstrap(run)) {
         delete admitted.value["reviewEvidence"];
-        try {
-          const evidence = collectBootstrapReviewEvidence(source, runId);
-          if (evidence) admitted.value["reviewEvidence"] = evidence;
-        } catch { return deny(ReasonCode.SNAPSHOT_DIGEST_MISMATCH, "attached review evidence cannot be frozen"); }
         delete admitted.value["authenticatedCeoDecisions"];
         const decisions = collectBootstrapCeoDecisions(source.db, runId);
         if (decisions.length > 0) admitted.value["authenticatedCeoDecisions"] = decisions;
@@ -312,17 +297,17 @@ export const createCtoMcpPort = (source: CtoMcpSource) => {
       const stored = isProjectlessBootstrap(run) && admitted.value["genesis"] !== undefined
         ? {...admitted.value,originatingContract:source.artifacts.latest<unknown>(runId,ArtifactKind.TASK_CONTRACT)?.content ?? null}
         : admitted.value;
-      return allow(ReasonCode.OK, { digest: source.artifacts.put(runId, ArtifactKind.PLAN, bootstrapPlanDigest ? { ...stored, bootstrapPlanDigest } : stored).digest });
+      return allow(ReasonCode.OK, { digest: source.artifacts.put(runId, ArtifactKind.PLAN, stored).digest });
     },
     submitTasks: (runId: string, tasks: Parameters<TaskGraph["submit"]>[1]) => source.tasks.submit(runId, tasks),
     workScope: () => source.tasks.workScope,
     // #1240 review R6 — the PLAN as `acceptWorkUnitsPlan` would store it, its sequence aside, matched against
     // the run's current PLAN: an identical resend answers that PLAN's tasks and stores nothing.
-    workUnitsReplay: (runId: string, plan: Record<string, unknown>, tasks: Parameters<TaskGraph["submit"]>[1], owner: { sessionId: string; bindingGeneration: number }, bootstrapPlanDigest?: string) => {
+    workUnitsReplay: (runId: string, plan: Record<string, unknown>, tasks: Parameters<TaskGraph["submit"]>[1], owner: { sessionId: string; bindingGeneration: number }) => {
       const scope = source.tasks.workScope;
       const admitted = planForSubmission(source.runs.require(runId), plan);
       if (scope === null || !admitted.allowed) return null;
-      return scope.replay(runId, bootstrapPlanDigest ? { ...admitted.value, bootstrapPlanDigest } : admitted.value, tasks, owner);
+      return scope.replay(runId, admitted.value, tasks, owner);
     },
     // #1240 — a Repo Factory PLAN that declares work units is accepted all or nothing: the PLAN, its tasks,
     // the cancel of the earlier tasks it names in `supersedesTaskIds` (#1239) and the approval commit in one
@@ -335,13 +320,12 @@ export const createCtoMcpPort = (source: CtoMcpSource) => {
       tasks: Parameters<TaskGraph["submit"]>[1],
       declaration: WorkScopeDeclaration,
       owner: { sessionId: string; bindingGeneration: number },
-      bootstrapPlanDigest?: string,
     ) =>
       source.db.txDecision((): ReturnType<TaskGraph["submit"]> => {
         const scope = source.tasks.workScope;
         if (scope === null) return deny(ReasonCode.INTERNAL_ERROR, "work-unit tracking is not composed", { runId });
         const submission = (source.db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM run_artifacts WHERE run_id = ? AND kind = 'PLAN'`, [runId])?.n ?? 0) + 1;
-        const stored = port.submitPlan(runId, { ...plan, submission }, bootstrapPlanDigest);
+        const stored = port.submitPlan(runId, { ...plan, submission });
         if (!stored.allowed) return stored as Decision<never>;
         // A PLAN that supersedes earlier tasks adds the ones that replace them: the task graph refuses an
         // empty submission, so a units-only re-submit (tasks omitted) supersedes nothing.
@@ -357,9 +341,9 @@ export const createCtoMcpPort = (source: CtoMcpSource) => {
     // write, the cancel of exactly the named tasks ("superseded by PLAN <digest>") and the new tasks
     // commit in one transaction, and any refusal rolls every one of them back. A PLAN without the field
     // keeps the path below unchanged.
-    submitSupersedingPlan: (runId: string, plan: Record<string, unknown>, tasks: Parameters<TaskGraph["submit"]>[1], bootstrapPlanDigest?: string) =>
+    submitSupersedingPlan: (runId: string, plan: Record<string, unknown>, tasks: Parameters<TaskGraph["submit"]>[1]) =>
       source.db.txDecision((): Decision<unknown> => {
-        const stored = port.submitPlan(runId, plan, bootstrapPlanDigest);
+        const stored = port.submitPlan(runId, plan);
         if (!stored.allowed) return stored;
         return source.tasks.submit(runId, tasks, { planDigest: stored.value.digest, taskIds: plan["supersedesTaskIds"] as string[] });
       }),
@@ -369,9 +353,9 @@ export const createCtoMcpPort = (source: CtoMcpSource) => {
     // supersession of the earlier PLAN's tasks, the one new task and its BOOTSTRAP_PLAN_TASKS binding
     // commit in one transaction, and any refusal rolls every one of them back. BOOT-01 — the graph is
     // one task with no dependency: the repository create that CEO CONFIRM settles from its receipt.
-    submitBootstrapPlan: (runId: string, plan: Record<string, unknown>, tasks: Parameters<TaskGraph["submit"]>[1], bootstrapPlanDigest?: string) =>
+    submitBootstrapPlan: (runId: string, plan: Record<string, unknown>, tasks: Parameters<TaskGraph["submit"]>[1]) =>
       source.db.txDecision((): Decision<unknown> => {
-        const stored = port.submitPlan(runId, plan, bootstrapPlanDigest);
+        const stored = port.submitPlan(runId, plan);
         if (!stored.allowed) return stored;
         // ROUND1-ESCAPE-01 — the artifact store hands back an identical earlier PLAN without making it
         // current, so a re-plan to it would leave the newer PLAN current behind its tasks. It is refused
@@ -391,10 +375,7 @@ export const createCtoMcpPort = (source: CtoMcpSource) => {
             { runId, refusal: "BOOTSTRAP_PLAN_TASK_COUNT", tasks: tasks.length },
           );
         }
-        const submitted = port.submitTasks(runId, tasks);
-        return submitted.allowed && bootstrapPlanDigest
-          ? allow(ReasonCode.OK, { digest: bootstrapPlanDigest, planDigest: current, tasks: submitted.value })
-          : submitted;
+        return port.submitTasks(runId, tasks);
       }),
     ownerRoleKeyForRun: (runId: string) => source.runs.ownerRoleKeyFor(source.runs.require(runId)),
     acquireClaims: (input: Parameters<ClaimRegistry["acquire"]>[0]) => source.claims.acquire(input),
@@ -594,14 +575,6 @@ const createCtoServerFromPort = (
       const fenced = owner(peer, args.runId);
       if (fenced.allowed) {
         current = fenced.value;
-        if (toolName === "plan_submit") {
-          const digests = validateBootstrapPlanDigests({ bootstrapPlanDigest: args.bootstrapPlanDigest as string | undefined });
-          if (!digests.allowed) return digests;
-        }
-        if (toolName === "plan_submit" || toolName === "result_submit") {
-          const input = port.bootstrapInputMutationAuthority(args.runId, toolName === "result_submit");
-          return input.allowed ? allow(ReasonCode.OK, { ...fenced.value, ...input.value }) : input;
-        }
       }
       return fenced;
     }, answersInFlight, durableReplay);
@@ -685,35 +658,10 @@ const createCtoServerFromPort = (
     }),
   );
   server.registerTool(
-    "bootstrap_review_evidence_stage",
-    { description: `Stage one immutable private review evidence bundle (files, path/sha256/origin/grade manifest and explicit missing items) within the ${BOOTSTRAP_REVIEW_EVIDENCE_MAX_BYTES / 1024} KiB UTF-8 staging limit. Current PRIMARY_CTO only. Binds this run, contract and current bootstrapPlanDigest; CEO must select this exact attachment/stager/digest. No verification or approval. No automatic summaries, split uploads or external file references.`,
-      inputSchema: { ...mutation, ...runIdentity, contractDigest: z.string(), bootstrapPlanDigest: z.string(), evidenceBody: z.string(), expectedSha256: z.string() } },
-    async args => write("bootstrap_review_evidence_stage", args, peer => respond(port.stageBootstrapReviewEvidence(peer, args)),
-      peer => port.reviewEvidenceStageAuthority(peer, args)),
-  );
-  server.registerTool(
     "review_evidence_stage",
-    { description: `Stage one immutable private review evidence bundle for a STANDARD_WORK or CONTRACT_CHANGE run you own (the same bundle format and ${BOOTSTRAP_REVIEW_EVIDENCE_MAX_BYTES / 1024} KiB UTF-8 limit as bootstrap_review_evidence_stage): only the minimal excerpts, their source identification and comparison ranges, digests and limits. Binds this run and its contract digest. Send the bundle as evidenceBody, or instead set evidenceFromFile: true to have ACP read <state root>/review-evidence/<runId>/<expectedSha256>, which \`agentctl review-evidence prepare <runId> <bundle-file>\` writes and answers expectedSha256 for; exactly one of the two, and no path is ever an argument. It is attributed data for the reviewer, never a contract change or an approval; the canonical CEO must select it with review_evidence_attach, and the next result_submit freezes it into the candidate's review.`,
+    { description: `Stage one immutable private review evidence bundle for a STANDARD_WORK or CONTRACT_CHANGE run you own (within the ${BOOTSTRAP_REVIEW_EVIDENCE_MAX_BYTES / 1024} KiB UTF-8 limit): only the minimal excerpts, their source identification and comparison ranges, digests and limits. Binds this run and its contract digest. Send the bundle as evidenceBody, or instead set evidenceFromFile: true to have ACP read <state root>/review-evidence/<runId>/<expectedSha256>, which \`agentctl review-evidence prepare <runId> <bundle-file>\` writes and answers expectedSha256 for; exactly one of the two, and no path is ever an argument. It is attributed data for the reviewer, never a contract change or an approval; the canonical CEO must select it with review_evidence_attach, and the next result_submit freezes it into the candidate's review.`,
       inputSchema: { ...mutation, ...runIdentity, contractDigest: z.string(), evidenceBody: z.string().optional(), evidenceFromFile: z.boolean().optional(), expectedSha256: z.string() } },
     async args => writeOwned("review_evidence_stage", args, async (_peer, current) => respond(await port.stageStandardReviewEvidence(current, args))),
-  );
-  server.registerTool(
-    "bootstrap_plan_stage",
-    {
-      description: "Non-authoritative upload of bounded exact UTF-8 PLAN input for a project-less bootstrap run. The server derives stagedBy from the current PRIMARY_CTO roleKey. Candidates are immutable; each stager may have at most one unattached candidate per run. Different bytes may be staged as a replacement only with a current attachment and after all earlier candidates were CEO-attached. Identical bytes are idempotent. No run authority, approval, delivery, wake or submission. Returns digest and stagedBy for explicit CEO selection at attach.",
-      inputSchema: { ...mutation, ...runIdentity, planBody: z.string(), expectedSha256: z.string(),
-        contractDigest: z.string(), bootstrapOperationId: z.string().min(1), projectId: z.string().min(1), repositoryIdentity: z.string().min(1) },
-    },
-    async args => write("bootstrap_plan_stage", args, peer => respond(port.stageBootstrapPlan(peer, args)),
-      peer => port.bootstrapPlanStageAuthority(peer, args)),
-  );
-  server.registerTool(
-    "bootstrap_plan_get",
-    { description: "Read this run's CEO-delivered bootstrap PLAN input and exact-byte digest.", inputSchema: runIdentity },
-    async (args) => read("bootstrap_plan_get", (peer) => {
-      const fenced = owner(peer, args.runId);
-      return fenced.allowed ? respond(port.bootstrapPlanForRun(args.runId)) : respond(fenced);
-    }),
   );
   server.registerTool(
     "plan_submit",
@@ -721,7 +669,6 @@ const createCtoServerFromPort = (
       description: "Submit the lean plan and dynamic task graph. Before you cut it, contract_get with paths returns the CommitLore constraints (Warn, Limit, Ruled-out) for those paths at the run's base, and a path with [blocked] records will refuse its worker turn.",
       inputSchema: {
         ...mutation, ...runIdentity,
-        bootstrapPlanDigest: z.string().optional(),
         plan: submittedPlanSchema.optional(),
         tasks: submittedTasksSchema.optional(),
       },
@@ -735,14 +682,15 @@ const createCtoServerFromPort = (
           runId: args.runId, refusal: "RUN_UNDER_CONTINUITY_HOLD",
         }));
       }
-      const resolved = port.resolvePlanInput(args.runId, args);
-      if (!resolved.allowed) return respond(resolved);
-      const { plan, tasks, bootstrapPlanDigest } = resolved.value;
-      if (port.isProjectlessBootstrapRun(args.runId)) return respond(port.submitBootstrapPlan(args.runId, plan, tasks, bootstrapPlanDigest));
+      // #1240 — a PLAN that declares work units may re-link the run's existing tasks without adding any.
+      if (!args.plan || (!args.tasks && args.plan["workUnits"] === undefined)) return respond(deny(ReasonCode.INVALID_ARGUMENT, "plan_submit requires plan and tasks"));
+      const plan: Record<string, unknown> = args.plan;
+      const tasks = args.tasks ?? [];
+      if (port.isProjectlessBootstrapRun(args.runId)) return respond(port.submitBootstrapPlan(args.runId, plan, tasks));
       // #1240 — a Repo Factory project's PLAN declares its work units; refused before anything is stored.
       const scope = port.workScope();
       // An identical resend of the current work-unit PLAN is a no-op success with its tasks (review R6).
-      const replayed = scope === null ? null : port.workUnitsReplay(args.runId, plan, tasks, fenced, bootstrapPlanDigest);
+      const replayed = scope === null ? null : port.workUnitsReplay(args.runId, plan, tasks, fenced);
       if (scope !== null && replayed !== null) {
         const tracking = await scope.ensure(args.runId);
         return respond(allow(ReasonCode.OK, replayed, {
@@ -755,13 +703,13 @@ const createCtoServerFromPort = (
       const declared = scope === null ? allow(ReasonCode.OK, null) : scope.declare(args.runId, plan, tasks);
       if (!declared.allowed) return respond(declared);
       if (scope === null || declared.value === null) {
-        if (tasks.length === 0) return respond(deny(ReasonCode.INVALID_ARGUMENT, "plan_submit requires plan and tasks, or bootstrapPlanDigest"));
-        if (plan["supersedesTaskIds"] !== undefined) return respond(port.submitSupersedingPlan(args.runId, plan, tasks, bootstrapPlanDigest));
-        const stored = port.submitPlan(args.runId, plan, bootstrapPlanDigest);
+        if (tasks.length === 0) return respond(deny(ReasonCode.INVALID_ARGUMENT, "plan_submit requires plan and tasks"));
+        if (plan["supersedesTaskIds"] !== undefined) return respond(port.submitSupersedingPlan(args.runId, plan, tasks));
+        const stored = port.submitPlan(args.runId, plan);
         if (!stored.allowed) return respond(stored);
         return respond(port.submitTasks(args.runId, tasks));
       }
-      const submitted = port.acceptWorkUnitsPlan(args.runId, plan, tasks, declared.value, fenced, bootstrapPlanDigest);
+      const submitted = port.acceptWorkUnitsPlan(args.runId, plan, tasks, declared.value, fenced);
       if (!submitted.allowed) return respond(submitted);
       // Accepted: the units are synchronized now. GitHub's answer does not undo the accepted PLAN; it is
       // reported beside it, and admission refuses each unit GitHub does not yet hold, naming it.

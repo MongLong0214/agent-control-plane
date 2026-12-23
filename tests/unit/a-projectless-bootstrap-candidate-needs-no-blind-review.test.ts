@@ -2,11 +2,10 @@ import { afterAll, afterEach, expect, it, vi } from "vitest";
 import { deny } from "../../src/core/errors.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
 import { ArtifactKind, RunKind } from "../../src/domain/types.ts";
-import type { TaskContract } from "../../src/run/run-engine.ts";
 import { cleanupTempDirs } from "../helpers/fixtures.ts";
-import { bindCeo, dispatchBootstrapRun, makeHarness, reviewerPass, type Harness } from "../helpers/harness.ts";
+import { bindCeo, dispatchBootstrapRun, makeHarness, type Harness } from "../helpers/harness.ts";
 import { genesisPlanFixture } from "../helpers/genesis-github.ts";
-import { bootstrapCoverageKeys, bootstrapPlan, cleanTreeManifest, submitBootstrapPlan } from "../helpers/bootstrap-plan.ts";
+import { bootstrapPlan, cleanTreeManifest, submitBootstrapPlan } from "../helpers/bootstrap-plan.ts";
 
 afterAll(cleanupTempDirs);
 afterEach(() => vi.restoreAllMocks());
@@ -46,30 +45,6 @@ it("a bootstrap result_submit reaches CEO review with no reviewer, and the packe
     expect(h.cp.runs.require(runId).state).toBe("READY_FOR_CEO_REVIEW");
     const packet = h.cp.artifacts.latest<{ blindReview: { provider: string } }>(runId, ArtifactKind.PRODUCTION_READY_PACKET)!;
     expect(packet.content.blindReview.provider).toBe("not-applicable");
-  } finally { h.cp.close(); }
-});
-
-it("a stored PASS of exactly this candidate is shown in the packet, and no second reviewer runs", async () => {
-  const h = makeHarness();
-  try {
-    const { runId } = await bootstrapRun(h);
-    const frozen = await h.cp.pipeline.freeze(runId);
-    if (!frozen.allowed) throw new Error(frozen.message);
-    const run = h.cp.runs.require(runId);
-    const taskContract = h.cp.artifacts.list<TaskContract>(runId, ArtifactKind.TASK_CONTRACT).find((a) => a.digest === run.contractDigest)!.content;
-    h.scripted.script({ match: /Bootstrap plan review/, text: reviewerPass(bootstrapCoverageKeys(h, runId)) });
-    const passed = await h.cp.review.controlPlaneInvoker()({ kind: "BOOTSTRAP_PLAN", runId, snapshot: frozen.value, contract: taskContract, contractDigest: run.contractDigest! });
-    expect(passed.allowed, JSON.stringify(passed)).toBe(true);
-    const stored = h.cp.artifacts.latest(runId, ArtifactKind.BLIND_REVIEW)!;
-
-    const review = vi.spyOn(h.cp.review, "review");
-    const outcome = await submit(h, runId);
-    expect(outcome.allowed && outcome.value.stage, JSON.stringify(outcome)).toBe("COMPLETED_REVIEW");
-    expect(review).not.toHaveBeenCalled();
-    if (!outcome.allowed || outcome.value.stage !== "COMPLETED_REVIEW") return;
-    expect(outcome.value.snapshotDigest).toBe(stored.candidateSnapshotDigest);
-    expect(outcome.value.packet.blindReview.digest).toBe(stored.digest);
-    expect(h.cp.artifacts.latest<{ candidateSnapshotDigest: string }>(runId, ArtifactKind.APPROVAL)!.content.candidateSnapshotDigest).toBe(stored.candidateSnapshotDigest);
   } finally { h.cp.close(); }
 });
 
@@ -180,25 +155,6 @@ it("CONFIRM's basis for an unreviewed bootstrap candidate needs no review, and i
     const basis = h.cp.bootstrap.confirmationBasis(runId, candidate);
     expect(basis, JSON.stringify(basis)).toMatchObject({ allowed: true, value: { reviewRequired: false, review: null } });
     expect(basis.allowed && basis.value.digest).toMatch(/^sha256:/);
-  } finally { h.cp.close(); }
-});
-
-it("CONFIRM's basis shows a stored PASS of exactly this candidate (the live run's case)", async () => {
-  const h = makeHarness();
-  try {
-    const { runId } = await bootstrapRun(h);
-    const frozen = await h.cp.pipeline.freeze(runId);
-    if (!frozen.allowed) throw new Error(frozen.message);
-    const run = h.cp.runs.require(runId);
-    const taskContract = h.cp.artifacts.list<TaskContract>(runId, ArtifactKind.TASK_CONTRACT).find((a) => a.digest === run.contractDigest)!.content;
-    h.scripted.script({ match: /Bootstrap plan review/, text: reviewerPass(bootstrapCoverageKeys(h, runId)) });
-    expect((await h.cp.review.controlPlaneInvoker()({ kind: "BOOTSTRAP_PLAN", runId, snapshot: frozen.value, contract: taskContract, contractDigest: run.contractDigest! })).allowed).toBe(true);
-    const stored = h.cp.artifacts.latest(runId, ArtifactKind.BLIND_REVIEW)!;
-    const candidate = await readyCandidate(h, runId);
-    expect(candidate).toBe(stored.candidateSnapshotDigest);
-    expect(h.cp.bootstrap.confirmationBasis(runId, candidate)).toMatchObject({
-      allowed: true, value: { reviewRequired: false, review: { verdict: "PASS", digest: stored.digest }, digest: stored.digest },
-    });
   } finally { h.cp.close(); }
 });
 
