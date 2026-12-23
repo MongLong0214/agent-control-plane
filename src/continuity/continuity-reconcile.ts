@@ -1,4 +1,5 @@
 import type { ControlPlane } from "../app/control-plane.ts";
+import { plannedFromBrief } from "../bootstrap/bootstrap-brief-run.ts";
 import { retryDeferredNotices } from "../ceo/ceo-incident-notices.ts";
 import { routeOwnerlessStalls } from "../ceo/ownerless-stalls.ts";
 import { readProcessStartToken } from "../core/process-argv.ts";
@@ -88,6 +89,9 @@ export const runContinuityReconciliation = async (cp: ControlPlane, reason: stri
     // its binding revoked as owed, and the restore pass recovers the same session with a
     // rotated credential. Its row is left READY; nothing about the conversation is lost.
     if (ProvisionedSessionRuntime.drives(required.role)) {
+      // The owner of a run ACP planned from the CEO's brief never runs a turn: it needs no credential, and
+      // pausing and recovering it would wake one. It keeps its binding, so its candidate stays confirmable.
+      if (required.role === Role.BOOTSTRAP_CTO && current.runId !== null && plannedFromBrief(cp.db, current.runId)) continue;
       if (!cp.sessionRuntime.holds(current.sessionId)) {
         pausedRuns.push(...pauseAffectedRuns(cp, required, CONTINUITY_RUNTIME_CREDENTIAL_LOST_REASON));
         // A run held for a revision or a human keeps that hold, and its owner is recovered all

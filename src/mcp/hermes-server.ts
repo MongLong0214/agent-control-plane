@@ -1,15 +1,12 @@
+import { bootstrapBriefSchema } from "../bootstrap/bootstrap-brief.ts";
+import type { BootstrapBriefRunner, BriefRunInput } from "../bootstrap/bootstrap-brief-run.ts";
 import { frontierReviewPolicy } from "../review/frontier-simplify-policy.ts";
 import type { BlindReviewGate } from "../review/blind-review.ts";
-import { attachBootstrapReviewEvidence, reviewEvidenceAttachAccess, reviewEvidenceAttachAuthority, type ReviewEvidenceInput } from "../bootstrap/bootstrap-review-evidence.ts";
+import { reviewEvidenceAttachAuthority } from "../bootstrap/bootstrap-review-evidence.ts";
 import { attachStandardReviewEvidence, standardReviewEvidenceAttachAccess, type StandardReviewEvidenceAttachInput } from "../review/standard-review-evidence.ts";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 
-import {
-  attachBootstrapPlan, bootstrapPlanAttachAccess, bootstrapPlanAttachAuthority, validateBootstrapPlanDigests,
-  BOOTSTRAP_PLAN_MAX_BYTES, type BootstrapPlanAttachInput, bootstrapReviewResumeAccess,
-  replayBootstrapReviewResume, resumeBootstrapReview, type BootstrapReviewResumeInput,
-} from "../bootstrap/bootstrap-plan-artifact.ts";
 import { bootstrapApplicationOf, type BootstrapApplicationPhase, type BootstrapApplications } from "../bootstrap/bootstrap-applications.ts";
 import type { ArtifactStore } from "../db/artifacts.ts";
 import type { AuditLog } from "../db/audit.ts";
@@ -116,6 +113,8 @@ export interface HermesMcpSource extends McpMutationSource {
   readonly tasks: TaskGraph;
   readonly bindings: BindingRegistry;
   readonly bootstrapProducer: Pick<RepoFactoryBootstrapRunner, "produceAndActivateApproved">;
+  /** A new project from the CEO's brief (`run_create` with `brief`, `bootstrap_revise`). */
+  readonly bootstrapBrief?: Pick<BootstrapBriefRunner, "create" | "revise">;
 }
 
 /** Only ports constructed below may be attached to an MCP server. */
@@ -195,26 +194,19 @@ export const createHermesMcpPort = (
       }
       return allow(ReasonCode.OK, { roleKey: binding.roleKey, bindingGeneration: binding.bindingGeneration });
     },
-    replayBootstrapReviewResume: (peer: AuthenticatedMcpPeer, input: BootstrapReviewResumeInput, fingerprint: string) =>
-      replayBootstrapReviewResume(source, peer, input, fingerprint),
-    resumeBootstrapReview: (peer: AuthenticatedMcpPeer, turn: HermesAdmittedTurn | undefined, input: BootstrapReviewResumeInput, fingerprint: string) =>
-      resumeBootstrapReview(source, peer, turn, input, fingerprint),
-    bootstrapReviewResumeAccess: (input: BootstrapReviewResumeInput) => bootstrapReviewResumeAccess(source, input),
-    attachBootstrapReviewEvidence: (peer: AuthenticatedMcpPeer, turn: HermesAdmittedTurn | undefined, input: ReviewEvidenceInput) =>
-      attachBootstrapReviewEvidence(source, peer, turn, input),
-    reviewEvidenceAttachAccess: (input: ReviewEvidenceInput) => reviewEvidenceAttachAccess(source, input),
     // #1421 — the bundle is held against the review's own sizing of the run's prompt (`privateEvidencePromptProbe`), measured before the transaction.
     attachStandardReviewEvidence: async (peer: AuthenticatedMcpPeer, turn: HermesAdmittedTurn | undefined, input: StandardReviewEvidenceAttachInput) =>
       attachStandardReviewEvidence(source, peer, turn, input, await source.review.privateEvidencePromptProbe(input.runId)),
     standardReviewEvidenceAttachAccess: (input: StandardReviewEvidenceAttachInput) => standardReviewEvidenceAttachAccess(source, input),
     reviewEvidenceAttachAuthority: (peer: AuthenticatedMcpPeer, turn: HermesAdmittedTurn | undefined) =>
       reviewEvidenceAttachAuthority(source, peer, turn),
-    attachBootstrapPlan: (peer: AuthenticatedMcpPeer, turn: HermesAdmittedTurn | undefined, input: BootstrapPlanAttachInput) =>
-      attachBootstrapPlan(source, peer, turn, input),
-    bootstrapPlanAttachAuthority: (peer: AuthenticatedMcpPeer, turn: HermesAdmittedTurn | undefined) =>
-      bootstrapPlanAttachAuthority(source, peer, turn),
-    bootstrapPlanAttachAccess: (input: BootstrapPlanAttachInput) => bootstrapPlanAttachAccess(source, input),
     createRun: (input: Parameters<RunEngine["create"]>[0]) => source.runs.create(input),
+    createRunFromBrief: async (input: BriefRunInput): Promise<Decision<unknown>> => source.bootstrapBrief
+      ? source.bootstrapBrief.create(input)
+      : deny(ReasonCode.INTERNAL_ERROR, "planning from a brief is not composed"),
+    reviseBrief: async (runId: string, brief: unknown): Promise<Decision<unknown>> => source.bootstrapBrief
+      ? source.bootstrapBrief.revise(runId, brief)
+      : deny(ReasonCode.INTERNAL_ERROR, "planning from a brief is not composed"),
     dispatchRun: (runId: string, hermesTurn?: HermesAdmittedTurn) =>
       source.runs.dispatch(runId, hermesTurn === undefined ? {} : { hermesTurn }),
     runView: (runId: string) => {
@@ -587,24 +579,7 @@ const createHermesServerFromPort = (
           const access = port.standardReviewEvidenceAttachAccess(args as unknown as StandardReviewEvidenceAttachInput);
           return access.allowed ? authority : access;
         }
-        if (!authority.allowed || (toolName !== "bootstrap_plan_attach" && toolName !== "bootstrap_review_resume" && toolName !== "bootstrap_review_evidence_attach")) return authority;
-        const identity = port.bootstrapPlanAttachAuthority(peer.value, admittedTurnOf(extra));
-        if (!identity.allowed) return identity;
-        if (toolName === "bootstrap_review_evidence_attach") {
-          const ceo = port.reviewEvidenceAttachAuthority(peer.value, admittedTurnOf(extra));
-          if (!ceo.allowed) return ceo;
-          const access = port.reviewEvidenceAttachAccess(args as unknown as ReviewEvidenceInput);
-          return access.allowed ? authority : access;
-        }
-        if (toolName === "bootstrap_review_resume") {
-          const access = port.bootstrapReviewResumeAccess(args as unknown as BootstrapReviewResumeInput);
-          return access.allowed ? authority : access;
-        }
-        const digests = validateBootstrapPlanDigests({ contractDigest: args.contractDigest as string,
-          expectedSha256: args.expectedSha256 as string, replacesSha256: args.replacesSha256 as string | undefined });
-        if (!digests.allowed) return digests;
-        const input = port.bootstrapPlanAttachAccess(args as unknown as BootstrapPlanAttachInput);
-        return input.allowed ? authority : input;
+        return authority;
       },
       provenance: anchor === undefined ? null : { ...anchor, ...admittedTurnOf(extra) },
     });
@@ -626,33 +601,6 @@ const createHermesServerFromPort = (
   });
 
   server.registerTool(
-    "bootstrap_review_resume",
-    {
-      description: "Tell the current owner of an ACTIVE bootstrap run to resubmit the current attached PLAN by digest for a new blind review. Requires current CEO Hermes owner or delegated peer provenance, contract, attachment digest and exact owner session/incarnation/generation. This is not CONFIRM, genesis or workflow approval, or a review PASS. Same key replays one instruction; different keys enqueue separate instructions even while pending.",
-      inputSchema: { ...mutation, runId: z.string(), contractDigest: z.string(), bootstrapPlanDigest: z.string(),
-        ownerSessionId: z.string(), ownerSessionIncarnation: z.string(), ownerBindingGeneration: z.number().int() },
-      annotations: KEYED,
-    },
-    async (args, extra) => write("bootstrap_review_resume", args, extra, fingerprint => {
-      const peer = authenticateMcpPeer(authenticate);
-      return peer.allowed ? respond(port.resumeBootstrapReview(peer.value, admittedTurnOf(extra), args, fingerprint)) : respond(peer);
-    }, fingerprint => {
-      const peer = authenticateMcpPeer(authenticate);
-      if (!peer.allowed) return respond(peer);
-      const replay = port.replayBootstrapReviewResume(peer.value, args, fingerprint);
-      return replay ? respond(replay) : null;
-    }),
-  );
-  server.registerTool(
-    "bootstrap_review_evidence_attach",
-    { description: "Attach the PRIMARY_CTO's private review evidence bundle by exact run/contract/current bootstrapPlanDigest/stager/digest. Current authenticated CEO owner or peer only. Attachment attributes labelled material; it is not independent verification, a PASS or execution approval. The next PLAN submission freezes it for review.",
-      inputSchema: { ...mutation, runId: z.string(), contractDigest: z.string(), bootstrapPlanDigest: z.string(), stagedBy: z.string(), expectedSha256: z.string(), replacesSha256: z.string().optional() }, annotations: KEYED },
-    async (args, extra) => write("bootstrap_review_evidence_attach", args, extra, () => {
-      const peer = authenticateMcpPeer(authenticate);
-      return peer.allowed ? respond(port.attachBootstrapReviewEvidence(peer.value, admittedTurnOf(extra), args)) : respond(peer);
-    }),
-  );
-  server.registerTool(
     "review_evidence_attach",
     { description: "Bind a STANDARD_WORK or CONTRACT_CHANGE run owner's staged private review evidence bundle as this run's review input, by exact run/contract/stager/digest, after checking its sources. Current authenticated CEO owner or peer turn only. It is not owner approval, not a contract change and not a PASS: the bundle is attributed data for the reviewer. The next result_submit freezes it; refused while a submission is in flight. A replacement names replacesSha256 and leaves any earlier review or approval stale for CONFIRM; nothing is deleted.",
       inputSchema: { ...mutation, runId: z.string(), contractDigest: z.string(), stagedBy: z.string(), expectedSha256: z.string(), replacesSha256: z.string().optional() }, annotations: KEYED },
@@ -662,26 +610,16 @@ const createHermesServerFromPort = (
     }),
   );
   server.registerTool(
-    "bootstrap_plan_attach",
-    {
-      description: `Deliver final exact UTF-8 bootstrap input JSON (runId, plan, tasks), at most ${BOOTSTRAP_PLAN_MAX_BYTES} bytes. Omit planBody and provide stagedBy (PRIMARY_CTO:<projectId>) to explicitly select the non-authoritative upload at exactly (runId, stagedBy, expectedSha256); no cross-slot or latest fallback. Input delivery grants no execution approval. Explicit replacesSha256 invalidates previous evidence. Requires the current CEO identity and authenticated Hermes owner or delegated peer provenance.`,
-      // Digest syntax is still strict, but checked after authentication for a structured refusal.
-      inputSchema: { ...mutation, runId: z.string(), planBody: z.string().max(BOOTSTRAP_PLAN_MAX_BYTES).optional(), expectedSha256: z.string(),
-        contractDigest: z.string(), bootstrapOperationId: z.string().min(1),
-        projectId: z.string().min(1), repositoryIdentity: z.string().min(1),
-        replacesSha256: z.string().optional(), stagedBy: z.string().optional() },
-      annotations: KEYED,
-    },
-    async (args, extra) => write("bootstrap_plan_attach", args, extra,
-      () => {
-        const peer = authenticateMcpPeer(authenticate);
-        return peer.allowed ? respond(port.attachBootstrapPlan(peer.value, admittedTurnOf(extra), args)) : respond(peer);
-      }),
-  );
-  server.registerTool(
     "run_create",
     {
-      description: "Create an official managed run from a Hermes task contract.",
+      description: "Create an official managed run from a Hermes task contract. " +
+        "For a new project (kind PROJECT_BOOTSTRAP) write the brief yourself from the owner's words and pass it as `brief`: " +
+        "the repository, the summary, references and requirements, milestones and work units with their acceptance (all public), " +
+        "and the owner's instructions and your notes under `private` (never published). The contract holds the owner's words, the repository, " +
+        "the completion criteria and the reference material. ACP compiles the PLAN, checks it and puts the run at CEO review in this call: " +
+        "the answer has the run id, the candidate digest, the repository, the README and the issues exactly as they will be published. " +
+        "No other CTO prepares anything, and no dispatch is needed. Your CONFIRM of that candidate is the only approval; " +
+        "to correct the brief before it, call bootstrap_revise. A refused brief creates nothing and names the field.",
       inputSchema: {
         ...mutation,
         projectId: z.string().nullable().optional(),
@@ -697,10 +635,18 @@ const createHermesServerFromPort = (
         adoptCanonicalCto: z.object({
           projectId: z.string().min(1), sessionId: z.string().min(1), bindingGeneration: z.number().int().positive(),
         }).strict().optional(),
+        brief: bootstrapBriefSchema.optional(),
       },
       annotations: KEYED,
     },
-    async (args, extra) => write("run_create", args, extra, () => respond(port.createRun({
+    async (args, extra) => write("run_create", args, extra, async () => args.brief !== undefined
+      ? respond(args.kind !== "PROJECT_BOOTSTRAP" || args.projectId || args.adoptCanonicalCto || args.repositories.length > 0
+        ? deny(ReasonCode.INVALID_ARGUMENT, "a brief creates a new project: kind PROJECT_BOOTSTRAP, with no projectId, repositories or adoptCanonicalCto")
+        : await port.createRunFromBrief({
+          brief: args.brief, contract: args.contract, executionMode: args.executionMode as ExecutionMode,
+          ...(admittedTurnOf(extra) === undefined ? {} : { hermesTurn: admittedTurnOf(extra)! }),
+        }))
+      : respond(port.createRun({
       projectId: args.projectId ?? null,
       kind: (args.kind as RunKind | undefined) ?? RunKind.STANDARD_WORK,
       executionMode: args.executionMode as ExecutionMode,
@@ -712,8 +658,19 @@ const createHermesServerFromPort = (
   );
 
   server.registerTool(
+    "bootstrap_revise",
+    {
+      description: "Correct the brief of a new-project run that waits for your CONFIRM: send the whole corrected brief. " +
+        "ACP compiles it again under the same operation id, the earlier candidate is superseded, and the answer is the new candidate digest to CONFIRM.",
+      inputSchema: { ...mutation, runId: z.string(), brief: bootstrapBriefSchema },
+      annotations: KEYED,
+    },
+    async (args, extra) => write("bootstrap_revise", args, extra, async () => respond(await port.reviseBrief(args.runId, args.brief))),
+  );
+
+  server.registerTool(
     "run_dispatch",
-    { description: "Admit a queued run.", inputSchema: { ...mutation, runId: z.string() }, annotations: KEYED },
+    { description: "Admit a queued run. A new-project run created with a brief is already at CEO review and is not dispatched.", inputSchema: { ...mutation, runId: z.string() }, annotations: KEYED },
     async (args, extra) => write("run_dispatch", args, extra, async () =>
       respond(await port.dispatchRun(args.runId, admittedTurnOf(extra)))),
   );

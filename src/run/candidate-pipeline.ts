@@ -10,7 +10,6 @@ import {
 } from "../bootstrap/bootstrap-plan.ts";
 import { BootstrapApplications } from "../bootstrap/bootstrap-applications.ts";
 import { collectBootstrapCeoDecisions, frozenBootstrapCeoDecisions } from "../bootstrap/bootstrap-ceo-decisions.ts";
-import { collectBootstrapReviewEvidence } from "../bootstrap/bootstrap-review-evidence.ts";
 import { isPromptBudgetRefusal } from "../review/review-prompt-budget.ts";
 import { collectStandardReviewEvidence, privateEvidenceAnswer, runHadStandardReviewEvidence } from "../review/standard-review-evidence.ts";
 import type { Clock } from "../core/clock.ts";
@@ -1471,27 +1470,17 @@ export class CandidatePipeline {
    * `bootstrapPlanStillCurrent` asks it again after the review, for what arrived while it ran.
    */
   private bootstrapPlanCarriesCurrentAuthority(runId: string, plan: { digest: string; content: unknown }): Decision<void> {
-    const source = { db: this.db, artifacts: this.artifacts, audit: this.audit, runs: this.runs, bindings: this.bindings };
-    let attached: ReturnType<typeof collectBootstrapReviewEvidence>;
-    // An attachment `plan_submit` cannot freeze (one naming a replaced PLAN input) is refused as there.
-    try { attached = collectBootstrapReviewEvidence(source, runId); }
-    catch { return deny(ReasonCode.SNAPSHOT_DIGEST_MISMATCH, "attached review evidence cannot be frozen", { runId }); }
-    const content = plan.content as { reviewEvidence?: unknown; bootstrapPlanDigest?: unknown };
-    const evidenceUnfrozen = attached !== null
-      && (content.reviewEvidence === undefined || digestOf(content.reviewEvidence) !== digestOf(attached));
     // currentBootstrapPlan has already validated the frozen records this reads.
     const frozen = new Set(frozenBootstrapCeoDecisions(plan.content).map((decision) => decision.digest));
     const decisionsUnfrozen = collectBootstrapCeoDecisions(this.db, runId).filter((decision) => !frozen.has(decision.digest));
-    if (!evidenceUnfrozen && decisionsUnfrozen.length === 0) return allow(ReasonCode.OK, undefined);
+    if (decisionsUnfrozen.length === 0) return allow(ReasonCode.OK, undefined);
     return deny(
       ReasonCode.BOOTSTRAP_PLAN_AUTHORITY_NOT_FROZEN,
-      "this run's current PLAN does not carry the review evidence attached or the CEO decisions admitted since it was submitted, so no review of it is entered or accepted and the run is not made ready for CEO review. Call plan_submit again with the same bootstrapPlanDigest and a NEW idempotencyKey (a key an earlier plan_submit used replays that earlier PLAN and freezes nothing), then result_submit with a new idempotencyKey",
+      "this run's current PLAN does not carry the CEO decisions admitted since it was submitted, so the run is not made ready for CEO review. Call plan_submit again with a NEW idempotencyKey (a key an earlier plan_submit used replays that earlier PLAN and freezes nothing), then result_submit with a new idempotencyKey",
       {
         runId,
         refusal: "BOOTSTRAP_PLAN_AUTHORITY_NOT_FROZEN",
         planDigest: plan.digest,
-        bootstrapPlanDigest: typeof content.bootstrapPlanDigest === "string" ? content.bootstrapPlanDigest : null,
-        unfrozenReviewEvidenceAttachment: evidenceUnfrozen ? attached!.source.attachmentDigest : null,
         unfrozenCeoDecisionEvents: decisionsUnfrozen.map((decision) => decision.source.decisionEventId),
       },
     );

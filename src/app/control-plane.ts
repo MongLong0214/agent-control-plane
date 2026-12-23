@@ -1,5 +1,4 @@
-import { verifyReviewGithubEntry } from "../bootstrap/bootstrap-review-evidence-github.ts";
-import { GhCliGitHubClient } from "../bootstrap/github-write-port.ts";
+import { BootstrapBriefRunner } from "../bootstrap/bootstrap-brief-run.ts";
 import { ResidentProjectProvisioning } from '../bootstrap/resident-project-provisioning.ts';
 import { CanonicalCtoBootstrapAdoptions } from "../bootstrap/canonical-cto-bootstrap-adoption.ts";
 import { ExecFileHostProjectProvisioner, type HostProjectProvisioner } from '../runtime/host-project-provisioner.ts';
@@ -337,6 +336,8 @@ export class ControlPlane {
   readonly bootstrap: BootstrapActivation;
   /** Issue #246 — performs a bootstrap plan's GitHub writes, then hands the result to `bootstrap`. */
   readonly bootstrapProducer: RepoFactoryBootstrapRunner;
+  /** A new project from the CEO's brief: ACP plans the bootstrap run itself (`bootstrap-brief-run.ts`). */
+  readonly bootstrapBrief: BootstrapBriefRunner = new BootstrapBriefRunner(this);
   /** Issue #246 PR-C slice C3 — the durable record of each bootstrap run's application. */
   readonly bootstrapApplications: BootstrapApplications;
 
@@ -689,11 +690,6 @@ export class ControlPlane {
           ...(projectReviewers.refusedProjects.size === 0 ? {} : { refusedProjects: projectReviewers.refusedProjects }),
         },
         {
-          verifyOriginalRecord: file => {
-            const manifest = this.projects.list().map(project => this.projects.activeManifest(project.projectId)?.manifest)
-              .find(manifest => manifest?.repositories.some(repo => repo.remote.toLowerCase() === file.github?.repositoryIdentity.toLowerCase())) ?? null;
-            return verifyReviewGithubEntry(config.githubClient ?? new GhCliGitHubClient(), file, manifest);
-          },
           capacity: { refreshForBlindReview: (target) => this.capacity.refreshForBlindReview(target) },
           packetReviewerScope: (provider) => {
             const adapter = reviewerAdapters.find((candidate) => candidate.provider === provider);
