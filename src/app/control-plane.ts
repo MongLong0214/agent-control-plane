@@ -47,7 +47,8 @@ import { BOOTSTRAP_CTO_RUNTIME, BootstrapCtoStaffing } from "../run/bootstrap-ct
 import { WorkerTurnRunner } from "../run/worker-turn.ts";
 import { WorkerRetirement } from "../run/worker-retirement.ts";
 import { WorkerStaffing } from "../run/worker-staffing.ts";
-import { ClaudeCliAdapter, CodexCliAdapter, type CliAdapterOptions } from "../runtime/cli-adapters.ts";
+import { ClaudeCliAdapter, CodexCliAdapter, resolveExecutable, type CliAdapterOptions } from "../runtime/cli-adapters.ts";
+import { ClaudeUsageCollector, SharedUsageRead } from "../capacity/usage-collectors.ts";
 import {
   GuardedInvocationWriteBroker,
   type ProviderAdapter,
@@ -943,6 +944,13 @@ export class ControlPlane {
     // base is this deployment's configuration, which is what makes the caller unable to lose an
     // option it never mentioned.
     const overrides = this.config.adapterOptions ?? {};
+    // Both Claude adapters run the same binary against the same keychain login (the usage probe
+    // ignores `providerCredentialDir`), so they share one usage read rather than one per role. An
+    // override's own `usageCollector` still wins through the spread below.
+    const sharedClaudeUsage = overrides.claude?.usageCollector ?? new SharedUsageRead(this.clock, new ClaudeUsageCollector({
+      clock: this.clock,
+      binary: resolveExecutable(overrides.claude?.binary ?? process.env["ACP_CLAUDE_BINARY"] ?? "claude"),
+    }));
     // Each adapter's `binary` is the absolute path the launcher resolved for that provider at
     // install time (#785). The daemon's PATH is a fixed set of directories that a provider CLI
     // need not be installed in, and `resolveExecutable` has nowhere else to look, so this
@@ -974,6 +982,7 @@ export class ControlPlane {
           managedWriteBroker,
           reviewerEgress: this.config.reviewerEgress,
           binary: process.env["ACP_CLAUDE_BINARY"],
+          usageCollector: sharedClaudeUsage,
                 ...overrides.claude,
         }),
         roles: CTO_ROLES,
@@ -988,6 +997,7 @@ export class ControlPlane {
           providerCredentialDir: process.env["ACP_CLAUDE_REVIEWER_CONFIG_DIR"],
           reviewerEgress: this.config.reviewerEgress,
           binary: process.env["ACP_CLAUDE_BINARY"],
+          usageCollector: sharedClaudeUsage,
                 ...overrides.claude,
         }),
         roles: REVIEWER_ROLES,

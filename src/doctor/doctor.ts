@@ -7,7 +7,7 @@ import { homedir, totalmem } from "node:os";
 import type { Clock } from "../core/clock.ts";
 import { type Decision, allow, deny } from "../core/errors.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
-import type { CapacityMonitor } from "../capacity/capacity-monitor.ts";
+import type { CapacityMonitor, RoleProviderCapacity } from "../capacity/capacity-monitor.ts";
 import { RefreshTrigger } from "../capacity/capacity-monitor.ts";
 import { BUZZ_BIND_CHALLENGE_TTL_MS } from "../buzz/buzz-bind-challenge.ts";
 import { BUZZ_CHANNEL_SERVER_NAME } from "../buzz/buzz-channel.ts";
@@ -1242,6 +1242,20 @@ export class Doctor {
     }
   }
 
+  /** Every role reading already in memory for a role-scoped provider; no probe is run. */
+  private lastKnownRoleReadings(): RoleProviderCapacity[] {
+    const readings: RoleProviderCapacity[] = [];
+    const providers = new Set(this.providers.list().map((adapter) => adapter.provider));
+    for (const provider of providers) {
+      if (!this.providers.hasRoleScoped(provider)) continue;
+      for (const role of Object.values(Role)) {
+        const reading = this.capacity.currentForRole(provider, role);
+        if (reading) readings.push(reading);
+      }
+    }
+    return readings;
+  }
+
   private async checkCapacity(measure: boolean): Promise<Finding[]> {
     const findings: Finding[] = [];
     // Both refreshes under one deadline, because a budget has to cover the pass rather than one of
@@ -1259,6 +1273,17 @@ export class Doctor {
         roles: await this.continuity.refreshRoleScopedCapacity(),
       }))
       : "DEFERRED" as const;
+    // Off the sweep, a role-scoped provider is represented by its last known role readings and
+    // never by the provider-global unknown `current()` returns for it: that unknown is not an
+    // observation, and it raised a false CAPACITY_SENSOR_FAILED while good role readings sat in
+    // memory. A role with no reading yet is left out; the sweep finding already says nothing was
+    // measured. Each such reading is named in the sweep finding and marked last known below.
+    const lastKnownRoles = typeof swept === "string" ? this.lastKnownRoleReadings() : [];
+    const lastKnownEvidence = lastKnownRoles.map((reading) => ({
+      scope: `provider:${reading.provider}:${reading.binding.role}`,
+      observedAt: reading.observedAt,
+      ageMs: reading.ageMs,
+    }));
     if (swept === "DEFERRED") {
       findings.push({
         code: "CAPACITY_SWEEP_DEFERRED",
@@ -1266,7 +1291,7 @@ export class Doctor {
         scope: "capacity",
         blocking: false,
         confidence: "HIGH",
-        observedEvidence: {},
+        observedEvidence: { lastKnownRoleReadings: lastKnownEvidence },
         recommendedAction:
           "the daemon is starting and measures capacity once its doors are open; the readings below are " +
           "whatever was already known rather than a fresh measurement",
@@ -1279,7 +1304,7 @@ export class Doctor {
         scope: "capacity",
         blocking: false,
         confidence: "HIGH",
-        observedEvidence: { sweepBudgetMs: CAPACITY_SWEEP_BUDGET_MS },
+        observedEvidence: { sweepBudgetMs: CAPACITY_SWEEP_BUDGET_MS, lastKnownRoleReadings: lastKnownEvidence },
         recommendedAction:
           "the capacity sweep ran out of its budget, so the readings below are whatever was already " +
           "known rather than a fresh measurement; a provider slow to answer is the first place to look",
@@ -1287,8 +1312,11 @@ export class Doctor {
     }
     // Whatever is already persisted, rather than nothing: an abandoned sweep is a reason to distrust
     // the freshness of these numbers, not a reason to report the providers as absent.
-    const readings = typeof swept === "string" ? this.capacity.all() : swept.providers;
-    const roleReadings = typeof swept === "string" ? [] : swept.roles;
+    const readings = typeof swept === "string"
+      ? this.capacity.all().filter((reading) => !this.providers.hasRoleScoped(reading.provider))
+      : swept.providers;
+    const roleReadings = typeof swept === "string" ? lastKnownRoles : swept.roles;
+    const lastKnown = typeof swept === "string";
     // A role-scoped provider is absent from `readings` and its provider-global row is never
     // written again, so without this it has no representation in the report at all. Measured
     // 2026-09-16: this deployment's `CAPACITY_LOW` findings went from two to one when `claude`
@@ -1298,9 +1326,10 @@ export class Doctor {
     const scoped = roleReadings.map((reading) => ({
       reading,
       scope: `provider:${reading.provider}:${reading.binding.role}`,
+      lastKnownMark: lastKnown ? { lastKnown: true, observedAt: reading.observedAt } : {},
     }));
-    for (const { reading, scope } of [
-      ...readings.map((reading) => ({ reading, scope: `provider:${reading.provider}` })),
+    for (const { reading, scope, lastKnownMark } of [
+      ...readings.map((reading) => ({ reading, scope: `provider:${reading.provider}`, lastKnownMark: {} })),
       ...scoped,
     ]) {
       // A preserved operator observation keeps the provider *routable* through a collector
@@ -1319,6 +1348,7 @@ export class Doctor {
             error: reading.supersededCollectorError?.error ?? reading.error ?? null,
             source: reading.supersededCollectorError?.source ?? reading.source,
             runtimeHealth: reading.runtimeHealth,
+            ...lastKnownMark,
             ...(reading.supersededCollectorError
               ? {
                 // Said plainly, because "sensor failed" and "provider still routable" read
@@ -1345,6 +1375,7 @@ export class Doctor {
           observedEvidence: {
             advisoryState: reading.advisoryState,
             buckets: reading.buckets.map((b) => ({ id: b.id, remainingPercent: b.remainingPercent, resetAt: b.resetAt })),
+            ...lastKnownMark,
           },
           recommendedAction: "wait for reset or route critical roles to another provider",
         });
