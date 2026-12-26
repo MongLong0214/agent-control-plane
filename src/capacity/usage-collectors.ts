@@ -707,6 +707,49 @@ export const parseCodexRateLimits = (
   return { ok: true, buckets };
 };
 
+/** How long a HEALTHY shared usage reading is handed out again with its original `observedAt`. */
+export const SHARED_USAGE_REUSE_MS = 30_000;
+
+/**
+ * One usage read shared by every adapter that runs the same binary against the same login.
+ *
+ * Claude's `/usage` takes 6-20 s (it also scans a week of local transcripts) and every role's probe
+ * reads the same keychain login, so asking once per role in sequence spent the doctor's whole sweep
+ * budget. Concurrent callers join the read in flight; a HEALTHY reading that finished under
+ * `SHARED_USAGE_REUSE_MS` ago is returned again unchanged, so `refreshForRole` sees the same
+ * observation (same `observedAt`) rather than a new one. A failed or thrown read is never reused.
+ */
+export class SharedUsageRead implements UsageCollector {
+  #inFlight: Promise<CapacityReading> | null = null;
+  #last: { reading: CapacityReading; finishedAtMs: number } | null = null;
+
+  constructor(private readonly clock: Clock, private readonly inner: UsageCollector) {}
+
+  async collect(): Promise<CapacityReading> {
+    const last = this.#last;
+    // A clock set back gives a negative age, which is no evidence of a recent read.
+    const ageMs = last ? this.clock.now().getTime() - last.finishedAtMs : -1;
+    if (last && ageMs >= 0 && ageMs < SHARED_USAGE_REUSE_MS) return structuredClone(last.reading);
+    if (!this.#inFlight) {
+      this.#inFlight = (async () => {
+        try {
+          const reading = await this.inner.collect();
+          this.#last = reading.sensorHealth === "HEALTHY"
+            ? { reading: structuredClone(reading), finishedAtMs: this.clock.now().getTime() }
+            : null;
+          return reading;
+        } catch (error) {
+          this.#last = null;
+          throw error;
+        } finally {
+          this.#inFlight = null;
+        }
+      })();
+    }
+    return structuredClone(await this.#inFlight);
+  }
+}
+
 export class ClaudeUsageCollector implements UsageCollector {
   protected readonly provider = "claude" as const;
 

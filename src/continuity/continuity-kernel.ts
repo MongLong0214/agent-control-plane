@@ -229,6 +229,8 @@ export class ContinuityKernel {
             provider,
             role,
             bindingGeneration: measured.binding.generation,
+            // Rows that share one usage read (`SharedUsageRead`) carry the same instant.
+            observedAt: measured.observedAt,
             sensorHealth: measured.sensorHealth,
             runtimeHealth: measured.runtimeHealth,
             allocationAdmission: measured.allocationAdmission,
