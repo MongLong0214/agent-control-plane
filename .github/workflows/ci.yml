@@ -77,5 +77,8 @@ jobs:
     steps:
       - run: |
           echo "checks=${{ needs.checks.result }} tests=${{ needs.tests.result }}"
+          if [ "${{ needs.tests.result }}" = abandoned ]; then
+            echo "::error title=Tests did not run::GitHub had no macOS runner, so no test ran on this commit. This is not a test failure."
+          fi
           [ "${{ needs.checks.result }}" = success ]
           [ "${{ needs.tests.result }}" = success ] || [ "${{ needs.tests.result }}-${{ github.event_name }}-${{ github.ref }}" = skipped-push-refs/heads/main ]
