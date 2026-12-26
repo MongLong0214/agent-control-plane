@@ -26,7 +26,8 @@ import { isReasonCode, ReasonCode } from "../core/reason-codes.ts";
 import type { CtoLifecycle } from "../cto/cto-lifecycle.ts";
 import { OWNER_ONLY_REASONS } from "../ceo/owner-decision-reason.ts";
 import type { Db } from "../db/database.ts";
-import type { Doctor } from "../doctor/doctor.ts";
+import type { Doctor, DoctorScope } from "../doctor/doctor.ts";
+import { watchdogStallFindings } from "../doctor/watchdog.ts";
 import type { GitHubKernel } from "../github/github-kernel.ts";
 import { readRepositoryBlob, type RepositoryBlobInput } from "../github/repository-blob.ts";
 import { PR_EVIDENCE_DIFF_PAGE_MAX_CHARS, type PrEvidence, type PrEvidenceInput, prEvidenceHeader, readPrEvidence } from "../github/pr-evidence.ts";
@@ -305,7 +306,9 @@ export const createHermesMcpPort = (
     recordOwnerDecision: (input: Parameters<ProductionGate["recordOwnerDecision"]>[0], actor: string) =>
       source.ceo.recordOwnerDecision(input, actor),
     resumeProject: (projectId: string) => source.cto.resumeProject(projectId),
-    doctorRun: (...args: Parameters<Doctor["run"]>) => source.doctor.run(...args),
+    // The same stall findings the watchdog's own doctor would carry for this scope and target now (read-only).
+    doctorRun: (scope?: DoctorScope, target?: string) =>
+      source.doctor.run(scope, target, watchdogStallFindings(source.db, source.clock.nowIso(), scope ?? "system", target)),
     continuityStatus: () => ({
       mode: source.continuity.mode(),
       plan: source.continuity.computeCoveragePlan(),

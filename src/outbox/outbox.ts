@@ -1506,6 +1506,50 @@ export class Outbox {
     });
   }
 
+  /**
+   * CEO notices held because a send timed out (PENDING, `unknown_observed`) with exactly one UNKNOWN destination on
+   * record, which a relay read-back may settle (`settleFromRelayReadBack`). Read-only.
+   */
+  unconfirmedCeoNotices(): Array<OutboxMessage & { room: string; recipient: string; sentAt: string }> {
+    return this.db.all<RawOutbox & { sent_room: string; sent_recipient: string; sent_sent_at: string }>(
+      `SELECT o.*, sent.room AS sent_room, sent.recipient AS sent_recipient, sent.sent_at AS sent_sent_at
+         FROM outbox o JOIN outbox_sent_destinations sent ON sent.message_id = o.message_id AND sent.outcome = 'UNKNOWN'
+        WHERE o.kind = 'CEO_NOTIFICATION' AND o.status = 'PENDING' AND o.failure_class = 'unknown_observed'
+          AND (SELECT COUNT(*) FROM outbox_sent_destinations d WHERE d.message_id = o.message_id) = 1
+        ORDER BY o.created_at`,
+    ).map((row) => ({ ...hydrate(row), room: row.sent_room, recipient: row.sent_recipient, sentAt: row.sent_sent_at }));
+  }
+
+  /**
+   * Settles a CEO notice whose send timed out once its own post was read back from the relay at the recorded room
+   * and recipient: ACKED and ACCEPTED, as `markSent` settles an accepted send. The record says the relay holds the
+   * post; it does not say the CEO read it. Nothing is sent.
+   */
+  settleFromRelayReadBack(messageId: string, destination: SentDestination, eventId: string): Decision<void> {
+    return this.db.tx(() => {
+      const now = this.clock.nowIso();
+      const changes = transition(this.db, OUTBOX_LIFECYCLE, {
+        from: ["PENDING"], to: "ACKED",
+        set: `acked_at = ?, sent_at = COALESCE(sent_at, ?), retry_eligible = 0, next_attempt_at = NULL,
+                           failure_class = NULL, last_error = NULL`,
+        setParams: [now, now],
+        where: `message_id = ? AND kind = 'CEO_NOTIFICATION' AND failure_class = 'unknown_observed'
+                AND EXISTS (SELECT 1 FROM outbox_sent_destinations s WHERE s.message_id = outbox.message_id
+                  AND s.room = ? AND s.recipient = ? AND s.outcome = 'UNKNOWN')`,
+        params: [messageId, destination.room, destination.recipient],
+      });
+      if (changes !== 1) return this.staleClaim(messageId);
+      recordSentDestination(this.db, messageId, destination, "ACCEPTED", now);
+      const row = this.db.get<{ role_key: string; run_id: string | null; target_session_id: string }>(
+        "SELECT role_key, run_id, target_session_id FROM outbox WHERE message_id = ?", [messageId]);
+      this.audit.record({ kind: "CEO_NOTIFICATION_ACCEPTED", reasonCode: ReasonCode.OK, roleKey: row?.role_key ?? null,
+        sessionId: row?.target_session_id ?? null, runId: row?.run_id ?? null,
+        evidence: { messageId, route: "buzz", settledBy: "RELAY_READBACK", eventId, ...destination,
+          observed: "the relay holds this post; this does not record that the CEO read it" } });
+      return allow(ReasonCode.OK, undefined);
+    });
+  }
+
   /** Read-only candidates; a roster response must still match the target when it returns. */
   pendingCeoBuzzSignerRoutes(): OutboxMessage[] {
     return this.db.all<RawOutbox>(`SELECT o.* FROM outbox o WHERE o.kind = 'CEO_NOTIFICATION'

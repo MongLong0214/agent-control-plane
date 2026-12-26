@@ -73,6 +73,10 @@ export interface BuzzTransport {
   localSendPolicyDigest?(): string | null;
   /** Invoke the wrapper's shared evaluator without dispatching a message. */
   policyReadiness?(channel: string, content: string, recipient: string, signer: string): Promise<BuzzPolicyReadiness>;
+  /** Read a room's posts (`messages get`), the newest `limit` of them, inside `window` (unix seconds) when given. Never posts. */
+  readBack?(channel: string, limit: number, window?: { since: number; before: number }): Promise<BuzzCliMessage[]>;
+  /** The pubkey this transport signs with, or null when it has none. */
+  signer?(): string | null;
 }
 
 /**
@@ -168,6 +172,10 @@ export class BuzzCliTransport implements BuzzTransport {
   // Pin the same credential for readback and send, including across an awaited roster read.
   private readonly signingKey = process.env["BUZZ_PRIVATE_KEY"];
   #environment(): NodeJS.ProcessEnv { return { ...process.env, BUZZ_PRIVATE_KEY: this.signingKey ?? "" }; }
+
+  signer(): string | null {
+    return daemonBuzzSigner(this.signingKey);
+  }
 
   async signerReadiness(channel: string): Promise<BuzzSignerReadiness | null> {
     const signer = daemonBuzzSigner(this.signingKey);
@@ -315,10 +323,10 @@ export class BuzzCliTransport implements BuzzTransport {
   }
 
   /** `messages get` — the CLI has no `messages list`. Used to read a delivery back. */
-  async readBack(channel: string, limit = 10): Promise<BuzzCliMessage[]> {
+  async readBack(channel: string, limit = 10, window?: { since: number; before: number }): Promise<BuzzCliMessage[]> {
     const { stdout } = await exec(
       this.binary,
-      BUZZ_CLI_INVOCATIONS.messagesGet(channel, limit),
+      BUZZ_CLI_INVOCATIONS.messagesGet(channel, limit, window),
       { encoding: "utf8", timeout: 30_000, env: this.#environment() },
     );
     const messages = parseJson(stdout, "messages get");
@@ -558,8 +566,9 @@ export const BUZZ_CLI_INVOCATIONS = {
   channelsList: () => ["channels", "list"],
   channelsMembers: (channelId: string) => ["channels", "members", "--channel", channelId],
   channelsGet: (channelId: string) => ["channels", "get", "--channel", channelId],
-  messagesGet: (channel: string, limit: number) =>
-    ["messages", "get", "--channel", channel, "--limit", String(limit)],
+  messagesGet: (channel: string, limit: number, window?: { since: number; before: number }) =>
+    ["messages", "get", "--channel", channel, "--limit", String(limit),
+      ...(window ? ["--since", String(window.since), "--before", String(window.before)] : [])],
   messagesSend: (channel: string, recipients: readonly string[]) => [
     "messages",
     "send",
@@ -581,6 +590,8 @@ export class BuzzAdapter {
    * has not settled — so each keeps its own controller.
    */
   readonly #inFlightSends = new Map<string, Set<AbortController>>();
+  /** When each held CEO notice's room was last read back, so a row is read at most once a minute. */
+  readonly #lastReadBack = new Map<string, number>();
 
   constructor(
     private readonly db: Db,
@@ -805,6 +816,38 @@ export class BuzzAdapter {
   }
 
   /**
+   * A CEO notice whose send timed out may be at the relay already, and nothing else settles it: it never expires and
+   * the CEO has no ack for it. Read the recorded room back (at most once a minute per row, bounded like every other
+   * read) and settle the row only on ACP's own post of exactly this message: the daemon's signer, the recorded room,
+   * a p-tag of the recorded recipient, and an envelope carrying this messageId and payloadDigest. Anything else,
+   * including a failed or malformed read, leaves it held. Never sends. The relay answers with the newest posts, so the
+   * read is bounded on both sides: a notice held for a day is still found behind everything said since.
+   */
+  async #settleUnconfirmedCeoNotices(): Promise<void> {
+    if (!this.transport.readBack) return;
+    const now = Date.parse(this.clock.nowIso());
+    for (const held of this.outbox.unconfirmedCeoNotices()) {
+      const last = this.#lastReadBack.get(held.messageId);
+      if (last !== undefined && now - last < READBACK_INTERVAL_MS) continue;
+      this.#lastReadBack.set(held.messageId, now);
+      let signer: string | null = null;
+      let posts: unknown;
+      try {
+        signer = this.transport.signer?.() ?? null;
+        if (!signer) continue;
+        const sentAt = Math.floor(Date.parse(held.sentAt) / 1000);
+        posts = await this.transport.readBack(held.room, READBACK_LIMIT,
+          { since: sentAt - READBACK_SLACK_SECONDS, before: sentAt + READBACK_SLACK_SECONDS });
+      } catch { return; } // The relay is not answering: the other rows wait for a later pass.
+      if (!Array.isArray(posts)) continue;
+      const match = posts.find((post) => isOwnPost(post, signer!, held));
+      if (!match) continue;
+      const settled = this.outbox.settleFromRelayReadBack(held.messageId, { room: held.room, recipient: held.recipient }, match.id);
+      if (settled.allowed) this.#lastReadBack.delete(held.messageId);
+    }
+  }
+
+  /**
    * Deliver everything currently deliverable. `claimDeliverable` already filters to the
    * generation that is active, so a message addressed to a revoked binding is never
    * transmitted (§27.5).
@@ -998,6 +1041,9 @@ export class BuzzAdapter {
       }
     }
 
+    // After the sends, so a relay that is slow to read delays none of them.
+    await this.#settleUnconfirmedCeoNotices();
+
     if (delivered.length > 0 || failed.length > 0) {
       this.audit.record({
         kind: "BUZZ_DELIVERY",
@@ -1007,6 +1053,25 @@ export class BuzzAdapter {
     return { delivered, failed };
   }
 }
+
+const READBACK_INTERVAL_MS = 60_000;
+const READBACK_SLACK_SECONDS = 120;
+const READBACK_LIMIT = 50;
+
+/** ACP's own post of exactly this message in exactly this room, addressed to exactly this recipient. */
+const isOwnPost = (post: unknown, signer: string,
+  held: { room: string; recipient: string; messageId: string; payloadDigest: string }): post is BuzzCliMessage => {
+  if (typeof post !== "object" || post === null) return false;
+  const p = post as Partial<BuzzCliMessage>;
+  if (typeof p.id !== "string" || !p.id || p.pubkey !== signer || typeof p.content !== "string" || !Array.isArray(p.tags)) return false;
+  const tags = p.tags.filter((t): t is string[] => Array.isArray(t));
+  // A room's posts carry its channel as an `h` tag (`tests/fixtures/buzz-cli/messages-get.json`).
+  if (!tags.some((t) => t[0] === "h" && t[1] === held.room) || tags.some((t) => t[0] === "h" && t[1] !== held.room)) return false;
+  if (!tags.some((t) => t[0] === "p" && t[1] === held.recipient)) return false;
+  const envelope = /<acp-envelope [^>]*>/.exec(p.content)?.[0];
+  return !!envelope && envelope.includes(` messageId="${held.messageId}"`) &&
+    envelope.includes(` payloadDigest="${held.payloadDigest}"`);
+};
 
 /**
  * The wire form carries the fence explicitly, so a receiving session can reject a

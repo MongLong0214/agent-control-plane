@@ -26,6 +26,7 @@ import { receiptProcessIsRunning } from "../run/task-graph.ts";
 import { wakeBootstrapPlanRecovery, wakeBootstrapResultRecovery } from "../bootstrap/bootstrap-plan-recovery.ts";
 import { type ContinuityReconcileReport, routeCeoIncidents, runContinuityReconciliation } from "../continuity/continuity-reconcile.ts";
 import {
+  aggregate,
   resolveDoctorHealth,
   type DoctorHealthAttempt,
   type DoctorHealthSnapshot,
@@ -34,7 +35,7 @@ import {
   type Finding,
 } from "../doctor/doctor.ts";
 import { REPAIR_OWNER_APPROVAL_OPERATION } from "../doctor/repair.ts";
-import type { ReleasedPipelineAttempt } from "../doctor/watchdog.ts";
+import { type ReleasedPipelineAttempt, watchdogStallFindings } from "../doctor/watchdog.ts";
 import { StopFailure } from "./graceful-stop.ts";
 import { type CrashLoopFile, backoffSecondsFor, clearCrashLoopFile, countStartupFailure, readCrashLoopFile } from "./crash-loop.ts";
 import { reapOrphanedReviewerEgress } from "../runtime/reviewer-egress.ts";
@@ -678,10 +679,16 @@ export class Daemon {
           // A caller need not wait for the next tick, or restart the daemon, to force one: this
           // is the on-demand escape hatch. A targeted or non-system call is diagnostic only,
           // exactly as before, and does not touch the persisted snapshot.
+          // The watchdog's stall findings for this scope and target join only what this door answers: they never reach
+          // `runSystemDoctorCheck`, health.json or the start gate, so a stalled message or run never changes the mode.
+          const stalls = watchdogStallFindings(this.cp.db, this.cp.clock.nowIso(), scope, target as string | undefined);
           if (scope === "system" && target === undefined) {
-            return allow(ReasonCode.OK, await this.runSystemDoctorCheck());
+            const report = await this.runSystemDoctorCheck();
+            if (stalls.length === 0) return allow(ReasonCode.OK, report);
+            const findings = [...stalls, ...report.findings];
+            return allow(ReasonCode.OK, { ...report, findings, status: aggregate(findings) });
           }
-          return allow(ReasonCode.OK, await this.cp.doctor.run(scope, target as string | undefined));
+          return allow(ReasonCode.OK, await this.cp.doctor.run(scope, target as string | undefined, stalls));
         }
 
         case OPERATOR_METHOD.RUN_SHOW: {

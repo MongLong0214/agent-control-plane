@@ -831,7 +831,7 @@ export class ControlPlane {
       );
       // An attempt the watchdog releases has its reviewer and verification children stopped, and its run's owner CTO
       // is told (#1344 C1). A restart's reconcile releases only the attempts this process does not run.
-      this.watchdog = new Watchdog(this.db, this.clock, this.audit, this.doctor, this.claims, this.outbox, {
+      this.watchdog = new Watchdog(this.db, this.clock, this.audit, this.doctor, this.outbox, {
         attemptReleased: (attemptId) => this.pipeline.abortAttempt(attemptId),
         attemptRunsHere: (attemptId) => this.pipeline.runsAttempt(attemptId),
         ownerNotice: (released) => this.pipeline.noticeAttemptReleased(released),
