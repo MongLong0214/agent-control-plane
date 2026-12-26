@@ -4,7 +4,7 @@ import { afterAll, describe, expect, it } from "vitest";
 
 import { appendChannelReceipt, channelReceiptPath, readChannelReceipts } from "../../src/buzz/buzz-channel-files.ts";
 import { parseBuzzChannelArgs } from "../../src/cli/buzz-channel.ts";
-import { DEV_CHANNELS_WARNING, channelEmittedBy, channelLaunchArgs, confirmChannelStartup, type ChannelScreenDriver } from "../../src/runtime/cto-channel-launch.ts";
+import { DEV_CHANNELS_WARNING, argvCarriesChannel, channelEmittedBy, channelLaunchArgs, confirmChannelStartup, type ChannelScreenDriver } from "../../src/runtime/cto-channel-launch.ts";
 import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
 
 afterAll(cleanupTempDirs);
@@ -71,6 +71,13 @@ describe("a channel whose backlog floods the screen", () => {
     const state = tempDir("acp-channel-stamp-");
     appendChannelReceipt(state, "logic", { type: "emitted", eventId: "e", room: "room", senderPubkey: "p", emittedAt: 1 }, "this-launch");
     expect(readChannelReceipts(channelReceiptPath(state, "logic")).receipts).toEqual([expect.objectContaining({ type: "emitted", launchId: "this-launch" })]);
+  });
+
+  it("a CTO launch denies the user-scope logic-pro MCP server and still carries its channel", () => {
+    const argv = channelLaunchArgs({ runtimeNode: "/n", runtimeCli: "/d/cli/agentctl.js", projectId: "logic", keyFile: "/k.priv", roomId: "room", stateDir: "/s" });
+    expect(argv.at(-2)).toBe("--settings");
+    expect(JSON.parse(argv.at(-1)!)).toEqual({ deniedMcpServers: [{ serverName: "logic-pro" }] });
+    expect(argvCarriesChannel(["claude", ...argv, "--resume", "11111111-1111-4111-8111-111111111111"])).toBe(true);
   });
 
   it("freshreadme-2: a launch with nothing queued registers through the channel's own registered receipt", async () => {
