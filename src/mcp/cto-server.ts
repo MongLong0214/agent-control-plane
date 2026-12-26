@@ -24,7 +24,8 @@ import type { CtoLifecycle, HandoffAcknowledgement } from "../cto/cto-lifecycle.
 import type { ArtifactStore } from "../db/artifacts.ts";
 import type { AuditLog } from "../db/audit.ts";
 import type { Db } from "../db/database.ts";
-import type { Doctor } from "../doctor/doctor.ts";
+import type { Doctor, DoctorScope } from "../doctor/doctor.ts";
+import { watchdogStallFindings } from "../doctor/watchdog.ts";
 import { currentBindingOf } from "../domain/fixed-role-runtime.ts";
 import { ArtifactKind, Role, RunKind, roleKeyFor } from "../domain/types.ts";
 import type { Outbox } from "../outbox/outbox.ts";
@@ -476,7 +477,9 @@ export const createCtoMcpPort = (source: CtoMcpSource) => {
     refreshCapacity: () => source.capacity.refresh("DOCTOR_CAPACITY_REPORT"),
     capacity: () => source.capacity.all(),
     continuityMode: () => source.continuity.mode(),
-    doctorRun: (...args: Parameters<Doctor["run"]>) => source.doctor.run(...args),
+    // The same stall findings the watchdog's own doctor would carry for this scope and target now (read-only).
+    doctorRun: (scope?: DoctorScope, target?: string) =>
+      source.doctor.run(scope, target, watchdogStallFindings(source.db, source.clock.nowIso(), scope ?? "system", target)),
   });
   CTO_MCP_PORTS.add(port);
   return port;

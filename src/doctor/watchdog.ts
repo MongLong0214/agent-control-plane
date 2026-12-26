@@ -1,7 +1,6 @@
 import type { Clock } from "../core/clock.ts";
 import type { Decision } from "../core/errors.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
-import type { ClaimRegistry } from "../claims/claim-registry.ts";
 import type { AuditLog } from "../db/audit.ts";
 import type { Db } from "../db/database.ts";
 import type { Outbox } from "../outbox/outbox.ts";
@@ -124,6 +123,91 @@ const RUN_PROGRESS_SQL = `SELECT MAX(at) AS at FROM (
 export const runProgressAt = (db: Pick<Db, "get">, runId: string): string | null =>
   db.get<{ at: string | null }>(RUN_PROGRESS_SQL, [runId, runId, runId, runId, runId])?.at ?? null;
 
+/** One resource past its deadline, as both the watchdog and an on-demand doctor see it. */
+interface OverdueStall {
+  key: string;
+  scope: DoctorScope;
+  target: string | null;
+  kind: string;
+  id: string;
+  ageMs: number;
+  deadlineMs: number;
+  stall: Omit<WatchdogStall, "kind" | "id">;
+}
+
+/**
+ * The resources past their deadline now, read-only. `Watchdog.tick` and an on-demand doctor both read them here, so
+ * a doctor someone asks for names the same stalls the watchdog's own doctor does. Writes nothing.
+ */
+const overdueStalls = (db: Pick<Db, "all" | "get">, nowIso: string, deadlines: WatchdogDeadlines): OverdueStall[] => {
+  const now = new Date(nowIso).getTime();
+  const found: OverdueStall[] = [];
+  for (const execution of db.all<{ execution_id: string; run_id: string; started_at: string; last_activity_at: string | null }>(
+    `SELECT execution_id, run_id, started_at, last_activity_at FROM task_executions WHERE status = 'RUNNING'`)) {
+    const since = execution.last_activity_at ?? execution.started_at;
+    const ageMs = now - new Date(since).getTime();
+    if (ageMs > deadlines.taskActivityMs) found.push({ key: `run:${execution.run_id}`, scope: "run", target: execution.run_id,
+      kind: "task_execution", id: execution.execution_id, ageMs, deadlineMs: deadlines.taskActivityMs,
+      stall: { runId: execution.run_id, since } });
+  }
+  for (const run of db.all<{ run_id: string; dispatched_at: string | null }>(
+    `SELECT run_id, dispatched_at FROM runs WHERE state = 'ACTIVE'`)) {
+    if (!run.dispatched_at) continue;
+    const since = runProgressAt(db, run.run_id) ?? run.dispatched_at;
+    const ageMs = now - new Date(since).getTime();
+    if (ageMs > deadlines.runProgressMs) found.push({ key: `run:${run.run_id}`, scope: "run", target: run.run_id,
+      kind: "run", id: run.run_id, ageMs, deadlineMs: deadlines.runProgressMs, stall: { runId: run.run_id, since } });
+  }
+  for (const session of db.all<{ session_id: string; created_at: string }>(
+    `SELECT session_id, created_at FROM sessions WHERE lifecycle = 'STARTING'`)) {
+    const ageMs = now - new Date(session.created_at).getTime();
+    if (ageMs > deadlines.sessionStartMs) found.push({ key: `session:${session.session_id}`, scope: "session",
+      target: session.session_id, kind: "session", id: session.session_id, ageMs, deadlineMs: deadlines.sessionStartMs,
+      stall: { runId: null, since: session.created_at } });
+  }
+  // `ClaimRegistry.overdue`'s query.
+  for (const claim of db.all<{ claim_id: string; run_id: string; expires_at: string }>(
+    `SELECT claim_id, run_id, expires_at FROM resource_claims WHERE status = 'HELD' AND expires_at <= ? ORDER BY expires_at`,
+    [nowIso])) {
+    found.push({ key: `run:${claim.run_id}`, scope: "run", target: claim.run_id, kind: "claim", id: claim.claim_id,
+      ageMs: now - new Date(claim.expires_at).getTime(), deadlineMs: 0, stall: { runId: claim.run_id, since: claim.expires_at } });
+  }
+  for (const message of db.all<{ message_id: string; created_at: string; run_id: string | null; kind: string; role_key: string }>(
+    `SELECT message_id, created_at, run_id, kind, role_key FROM outbox WHERE status = 'PENDING'`)) {
+    const ageMs = now - new Date(message.created_at).getTime();
+    if (ageMs > deadlines.outboxPendingMs) found.push({ key: "outbox", scope: "system", target: null, kind: "outbox",
+      id: message.message_id, ageMs, deadlineMs: deadlines.outboxPendingMs,
+      stall: { runId: message.run_id, since: message.created_at, messageKind: message.kind, roleKey: message.role_key } });
+  }
+  return found;
+};
+
+const stallFinding = (found: OverdueStall): Finding => ({
+  code: "WATCHDOG_STALL",
+  severity: "ERROR",
+  scope: `${found.kind}:${found.id}`,
+  blocking: true,
+  confidence: "HIGH",
+  observedEvidence: { kind: found.kind, id: found.id, ageMs: found.ageMs, deadlineMs: found.deadlineMs },
+  recommendedAction: "inspect the stalled resource and repair or cancel it before resuming work",
+});
+
+/**
+ * The `WATCHDOG_STALL` findings the watchdog would pass to its doctor for this scope and target now, for an on-demand
+ * doctor (the MCP `doctor_run` tools and `agentctl doctor`). Read-only: it releases, reclaims and notifies nothing.
+ * Never for the daemon's start gate, park or `runSystemDoctorCheck`: a stall must not change whether the daemon runs.
+ */
+export const watchdogStallFindings = (
+  db: Pick<Db, "all" | "get">,
+  nowIso: string,
+  scope: DoctorScope,
+  target: string | null | undefined,
+  deadlines: WatchdogDeadlines = DEFAULT_DEADLINES,
+): Finding[] =>
+  overdueStalls(db, nowIso, deadlines)
+    .filter((found) => found.scope === scope && found.target === (target ?? null))
+    .map(stallFinding);
+
 export interface WatchdogTick {
   overdue: Array<{ kind: string; id: string; ageMs: number }>;
   stalls: WatchdogStall[];
@@ -145,7 +229,6 @@ export class Watchdog {
     private readonly clock: Clock,
     private readonly audit: AuditLog,
     private readonly doctor: Doctor,
-    private readonly claims: ClaimRegistry,
     private readonly outbox: Outbox,
     private readonly ports: WatchdogPorts,
     private readonly deadlines: WatchdogDeadlines = DEFAULT_DEADLINES,
@@ -258,59 +341,8 @@ export class Watchdog {
     const scopes = new Map<string, { scope: DoctorScope; target: string | null }>();
     const stallFindings = new Map<string, Finding[]>();
     this.deliverOwedReleaseNotices();
-    const addOverdue = (
-      key: string,
-      scope: DoctorScope,
-      target: string | null,
-      kind: string,
-      id: string,
-      ageMs: number,
-      deadlineMs: number,
-      stall: Omit<WatchdogStall, "kind" | "id">,
-    ): void => {
-      overdue.push({ kind, id, ageMs });
-      stalls.push({ kind, id, ...stall });
-      scopes.set(key, { scope, target });
-      const findings = stallFindings.get(key) ?? [];
-      findings.push({
-        code: "WATCHDOG_STALL",
-        severity: "ERROR",
-        scope: `${kind}:${id}`,
-        blocking: true,
-        confidence: "HIGH",
-        observedEvidence: { kind, id, ageMs, deadlineMs },
-        recommendedAction: "inspect the stalled resource and repair or cancel it before resuming work",
-      });
-      stallFindings.set(key, findings);
-    };
-
-    for (const execution of this.db.all<{
-      execution_id: string;
-      run_id: string;
-      started_at: string;
-      last_activity_at: string | null;
-    }>(`SELECT execution_id, run_id, started_at, last_activity_at
-          FROM task_executions WHERE status = 'RUNNING'`)) {
-      const since = new Date(execution.last_activity_at ?? execution.started_at).getTime();
-      const ageMs = now - since;
-      if (ageMs > this.deadlines.taskActivityMs) {
-        addOverdue(
-          `run:${execution.run_id}`,
-          "run",
-          execution.run_id,
-          "task_execution",
-          execution.execution_id,
-          ageMs,
-          this.deadlines.taskActivityMs,
-          { runId: execution.run_id, since: execution.last_activity_at ?? execution.started_at },
-        );
-      }
-    }
-
-    // `candidate_pipeline_attempts` survives process death. Its persisted deadline is the
-    // authoritative recovery fact: reconstructing it from started_at can silently change an
-    // existing lease when policy changes. Keep the exact tuple conditional so a concurrent
-    // fresh submit cannot be released accidentally (#335).
+    // #1344 — the release writes, so it runs here and not in the shared read below.
+    const attemptFindings = new Map<string, Finding[]>();
     for (const attempt of this.db.all<AttemptRow>(`SELECT run_id, attempt_id, started_at, deadline_at
           FROM candidate_pipeline_attempts
          WHERE state = 'RUNNING' AND deadline_at <= ?`, [nowIso])) {
@@ -321,7 +353,7 @@ export class Watchdog {
       overdue.push({ kind: "candidate_pipeline_attempt", id: attempt.attempt_id, ageMs });
       stalls.push({ kind: "candidate_pipeline_attempt", id: attempt.attempt_id, runId: attempt.run_id, since: attempt.deadline_at });
       scopes.set(key, { scope: "run", target: attempt.run_id });
-      const findings = stallFindings.get(key) ?? [];
+      const findings = attemptFindings.get(key) ?? [];
       findings.push({
         code: ReasonCode.CANDIDATE_PIPELINE_ATTEMPT_STALE,
         severity: "ERROR",
@@ -337,82 +369,19 @@ export class Watchdog {
         },
         recommendedAction: "inspect the interrupted candidate pipeline and submit a fresh result",
       });
-      stallFindings.set(key, findings);
-    }
-
-    for (const run of this.db.all<{ run_id: string; dispatched_at: string | null }>(
-      `SELECT run_id, dispatched_at FROM runs WHERE state = 'ACTIVE'`,
-    )) {
-      if (!run.dispatched_at) continue;
-      const lastEvent = { at: runProgressAt(this.db, run.run_id) };
-      const since = new Date(lastEvent.at ?? run.dispatched_at).getTime();
-      const ageMs = now - since;
-      if (ageMs > this.deadlines.runProgressMs) {
-        addOverdue(
-          `run:${run.run_id}`,
-          "run",
-          run.run_id,
-          "run",
-          run.run_id,
-          ageMs,
-          this.deadlines.runProgressMs,
-          { runId: run.run_id, since: lastEvent.at ?? run.dispatched_at },
-        );
-      }
-    }
-
-    for (const session of this.db.all<{ session_id: string; created_at: string }>(
-      `SELECT session_id, created_at FROM sessions WHERE lifecycle = 'STARTING'`,
-    )) {
-      const ageMs = now - new Date(session.created_at).getTime();
-      if (ageMs > this.deadlines.sessionStartMs) {
-        addOverdue(
-          `session:${session.session_id}`,
-          "session",
-          session.session_id,
-          "session",
-          session.session_id,
-          ageMs,
-          this.deadlines.sessionStartMs,
-          { runId: null, since: session.created_at },
-        );
-      }
-    }
-
-    const expiredClaims = this.claims.overdue();
-    for (const claim of expiredClaims) {
-      addOverdue(
-        `run:${claim.runId}`,
-        "run",
-        claim.runId,
-        "claim",
-        claim.claimId,
-        now - new Date(claim.expiresAt).getTime(),
-        0,
-        { runId: claim.runId, since: claim.expiresAt },
-      );
+      attemptFindings.set(key, findings);
     }
 
     // A CEO notice never expires on its TTL (r-6b2239c63486); one whose exact request an official record concluded is
     // settled COVERED first, so it is neither counted overdue here nor delivered again.
     this.outbox.settleConcludedCeoNotices();
-    for (const message of this.db.all<{ message_id: string; created_at: string; run_id: string | null; kind: string; role_key: string }>(
-      `SELECT message_id, created_at, run_id, kind, role_key FROM outbox WHERE status = 'PENDING'`,
-    )) {
-      const ageMs = now - new Date(message.created_at).getTime();
-      if (ageMs > this.deadlines.outboxPendingMs) {
-        addOverdue(
-          "outbox",
-          "system",
-          null,
-          "outbox",
-          message.message_id,
-          ageMs,
-          this.deadlines.outboxPendingMs,
-          { runId: message.run_id, since: message.created_at, messageKind: message.kind, roleKey: message.role_key },
-        );
-      }
+    for (const found of overdueStalls(this.db, nowIso, this.deadlines)) {
+      overdue.push({ kind: found.kind, id: found.id, ageMs: found.ageMs });
+      stalls.push({ kind: found.kind, id: found.id, ...found.stall });
+      scopes.set(found.key, { scope: found.scope, target: found.target });
+      stallFindings.set(found.key, [...(stallFindings.get(found.key) ?? []), stallFinding(found)]);
     }
+    for (const [key, findings] of attemptFindings) stallFindings.set(key, [...(stallFindings.get(key) ?? []), ...findings]);
 
     this.outbox.expireOverdue();
 
