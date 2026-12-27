@@ -4,7 +4,7 @@ import { ReasonCode } from "../core/reason-codes.ts";
 import type { AuditLog } from "../db/audit.ts";
 import type { Db } from "../db/database.ts";
 import { EVERY_REPOSITORY_REACHED, FAILURE_CLEARED_REPORT, PROBING_DOCTOR_REPORT } from "../doctor/probing-reports.ts";
-import { OWNERLESS_STALL_ROUTED, runProgressAt } from "../doctor/watchdog.ts";
+import { OWNERLESS_STALL_ROUTED, runProgressAt, statedWaitUntil } from "../doctor/watchdog.ts";
 import { OUTBOX_LIFECYCLE, type OutboxStatus, transition } from "../domain/lifecycles.ts";
 import { isTerminal } from "../domain/run-state.ts";
 import { Role, type RoleBinding, RunState, roleKeyFor } from "../domain/types.ts";
@@ -68,7 +68,9 @@ export const enqueueCeoNotice = (
  *   activation path cannot finish, a watchdog stall of the run or of its task execution, claim or
  *   candidate pipeline attempt, a READY task its CTO left after its one continuation wake, and an
  *   agent-owned wait's CEO_ESCALATION step. Its episode is the run's latest progress (`runProgressAt`): two
- *   detectors that see the same unchanged run send one notice, and real progress starts the next episode.
+ *   detectors that see the same unchanged run send one notice, and real progress starts the next episode. A
+ *   watchdog run stall counted from the end of a wait the CEO stated (`statedWaitUntil`) is that end's episode, so
+ *   the CEO decision that stated the wait does not resolve it.
  *   Whether that progress also closes the episode already open is the detector's, stated per incident
  *   (`Incident.settlesOnProgress`): a watchdog stall, which the watchdog states in its run's current episode
  *   only, or, for a reclaimed attempt it sees once, in the one it was first routed in until its run moves on,
@@ -269,11 +271,12 @@ const servingResolution = (db: Pick<Db, "get">, incident: Incident): Resolution 
 };
 
 /**
- * Whether the run progressed past `episode` (F3-1: its latest progress is no longer the one the episode names).
+ * Whether the run progressed past `episode` (F3-1: its latest progress is no longer the one the episode names; for a
+ * run stall counted from the end of a stated wait, whose episode is that end, the wait is no longer its stated one).
  * The one test of it, asked by `resolutionOf` and by the detector that settles a stall on it.
  */
 export const runProgressedPast = (db: Pick<Db, "get">, runId: string, episode: string): boolean =>
-  runEpisode(db, runId) !== episode;
+  runEpisode(db, runId) !== episode && statedWaitUntil(db, runId) !== episode;
 
 /**
  * What is owed for something is accounted for by another record. Two statements carry it:

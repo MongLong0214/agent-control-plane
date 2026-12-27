@@ -36,6 +36,11 @@ export interface WatchdogStall {
   since: string;
   messageKind?: string;
   roleKey?: string;
+  /**
+   * A run stall counted from the end of its stated wait (`statedWaitUntil`) is its own incident episode, that instant,
+   * so the notice sent before the wait does not stand for it. Absent, its run's latest progress (`runEpisode`).
+   */
+  incidentEpisode?: string;
 }
 
 /** #1189 C2 — the CEO routing's record of a stall it routed. It is not progress of the run it names. */
@@ -123,6 +128,21 @@ const RUN_PROGRESS_SQL = `SELECT MAX(at) AS at FROM (
 export const runProgressAt = (db: Pick<Db, "get">, runId: string): string | null =>
   db.get<{ at: string | null }>(RUN_PROGRESS_SQL, [runId, runId, runId, runId, runId])?.at ?? null;
 
+/**
+ * The end of the run's stated wait: the `waitUntil` of its latest CEO_DECISION that carries one (`escalation_resolve`),
+ * while that decision is no older than the run's latest progress. Progress after it ends the wait: null.
+ */
+export const statedWaitUntil = (db: Pick<Db, "get">, runId: string, progressAt: string | null = runProgressAt(db, runId)): string | null => {
+  const stated = db.get<{ at: string; wait_until: unknown }>(
+    `SELECT at, json_extract(evidence_json, '$.waitUntil') AS wait_until FROM audit_events
+      WHERE run_id = ? AND kind = 'CEO_DECISION' AND json_extract(evidence_json, '$.waitUntil') IS NOT NULL
+      ORDER BY event_id DESC LIMIT 1`,
+    [runId],
+  );
+  if (!stated || typeof stated.wait_until !== "string") return null;
+  return progressAt === null || Date.parse(stated.at) >= Date.parse(progressAt) ? stated.wait_until : null;
+};
+
 /** One resource past its deadline, as both the watchdog and an on-demand doctor see it. */
 interface OverdueStall {
   key: string;
@@ -153,10 +173,15 @@ const overdueStalls = (db: Pick<Db, "all" | "get">, nowIso: string, deadlines: W
   for (const run of db.all<{ run_id: string; dispatched_at: string | null }>(
     `SELECT run_id, dispatched_at FROM runs WHERE state = 'ACTIVE'`)) {
     if (!run.dispatched_at) continue;
-    const since = runProgressAt(db, run.run_id) ?? run.dispatched_at;
+    // Counted from the later of its latest progress and the end of the wait the CEO stated for it.
+    const progress = runProgressAt(db, run.run_id) ?? run.dispatched_at;
+    const waitUntil = statedWaitUntil(db, run.run_id, progress);
+    const waited = waitUntil !== null && Date.parse(waitUntil) > Date.parse(progress);
+    const since = waited ? waitUntil : progress;
     const ageMs = now - new Date(since).getTime();
     if (ageMs > deadlines.runProgressMs) found.push({ key: `run:${run.run_id}`, scope: "run", target: run.run_id,
-      kind: "run", id: run.run_id, ageMs, deadlineMs: deadlines.runProgressMs, stall: { runId: run.run_id, since } });
+      kind: "run", id: run.run_id, ageMs, deadlineMs: deadlines.runProgressMs,
+      stall: { runId: run.run_id, since, ...(waited ? { incidentEpisode: since } : {}) } });
   }
   for (const session of db.all<{ session_id: string; created_at: string }>(
     `SELECT session_id, created_at FROM sessions WHERE lifecycle = 'STARTING'`)) {

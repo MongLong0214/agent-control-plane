@@ -132,9 +132,29 @@ export interface EscalationResolution {
   messageId: string | null;
 }
 
-/** The identity of one `escalation_resolve` request: the run, the escalation it names, the resolution. */
-export const escalationRequestDigestOf = (runId: string, escalationId: number, resolution: string): string =>
-  sha256(JSON.stringify(["acp.escalation-resolve.request.v1", runId, escalationId, resolution]));
+/**
+ * The identity of one `escalation_resolve` request: the run, the escalation it names, the resolution and the wait it
+ * states (`waitUntil`, as sent). A request that states no wait keeps the digest it always had, so recorded keys replay.
+ */
+export const escalationRequestDigestOf = (runId: string, escalationId: number, resolution: string, waitUntil?: string): string =>
+  sha256(JSON.stringify(["acp.escalation-resolve.request.v1", runId, escalationId, resolution,
+    ...(waitUntil === undefined ? [] : [waitUntil])]));
+
+const WAIT_UNTIL_SHAPE = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2})(?::\d{2}(?:\.\d{1,9})?)?(?:Z|([+-])(\d{2}):(\d{2}))$/;
+
+/**
+ * A stated wait's end in UTC: an ISO-8601 instant with a zone offset, later than `nowIso`; null for anything else.
+ * Date.parse rolls an impossible date or time over (02-30, 24:00), so the instant read back at its own offset must
+ * show the date and time written.
+ */
+const waitUntilOf = (value: string, nowIso: string): string | null => {
+  const shape = WAIT_UNTIL_SHAPE.exec(value);
+  const at = Date.parse(value);
+  if (!shape || !Number.isFinite(at) || at <= Date.parse(nowIso)) return null;
+  const offsetMinutes = shape[2] === undefined ? 0 : (shape[2] === "-" ? -1 : 1) * (Number(shape[3]) * 60 + Number(shape[4]));
+  if (new Date(at + offsetMinutes * 60_000).toISOString().slice(0, 16) !== shape[1]) return null;
+  return new Date(at).toISOString();
+};
 
 /** The digest an `escalation_resolve` idempotency key is recorded under; the key itself is never stored. */
 const escalationKeyDigestOf = (idempotencyKey: string): string =>
@@ -1903,14 +1923,14 @@ export class ProductionGate {
    */
   escalationResolutionReplay(
     idempotencyKey: string,
-    request: { runId: string; escalationId: number; resolution: string },
+    request: { runId: string; escalationId: number; resolution: string; waitUntil?: string },
     byCeoSession: string,
     mcpFingerprint?: string,
   ): Decision<EscalationResolution> | null {
     if (!this.assertCurrentCeo(byCeoSession).allowed) return null;
     return this.#replayEscalationResolution(
       idempotencyKey,
-      escalationRequestDigestOf(request.runId, request.escalationId, request.resolution),
+      escalationRequestDigestOf(request.runId, request.escalationId, request.resolution, request.waitUntil),
       mcpFingerprint,
     );
   }
@@ -2006,12 +2026,16 @@ export class ProductionGate {
    * digest, and is looked up first, before any state is read: the same request answers with the
    * recorded result, with no transition and no enqueue, and the same key naming anything else is
    * refused. So a replay never depends on the MCP layer having stored its response.
+   *
+   * The door's `waitUntil` states that the run is deliberately waiting until then: the watchdog counts its run stall
+   * from that instant (`statedWaitUntil`). It is part of the request's identity as sent, and is recorded in UTC on the
+   * decision and the reply.
    */
   resolveEscalation(
     runId: string,
     resolution: string,
     byCeoSession: string,
-    target?: { escalationId: number; idempotencyKey?: string; hermesTurn?: HermesAdmittedTurn; mcpFingerprint?: string },
+    target?: { escalationId: number; idempotencyKey?: string; hermesTurn?: HermesAdmittedTurn; mcpFingerprint?: string; waitUntil?: string },
   ): Decision<EscalationResolution> {
     return this.db.txDecision(() => {
       const run = this.runs.get(runId);
@@ -2031,11 +2055,16 @@ export class ProductionGate {
             ...(target.mcpFingerprint === undefined ? {} : { mcpFingerprint: target.mcpFingerprint }),
             replayIdentityVersion: 1,
             idempotencyKeyDigest: escalationKeyDigestOf(target.idempotencyKey),
-            requestDigest: escalationRequestDigestOf(runId, target.escalationId, resolution),
+            requestDigest: escalationRequestDigestOf(runId, target.escalationId, resolution, target.waitUntil),
           };
       if (request) {
         const replayed = this.#replayEscalationResolution(target!.idempotencyKey!, request.requestDigest, target?.mcpFingerprint);
         if (replayed) return replayed;
+      }
+      // After the replay: a recorded request is answered as it was, though its wait has ended since.
+      const waitUntil = target?.waitUntil === undefined ? undefined : waitUntilOf(target.waitUntil, this.clock.nowIso());
+      if (waitUntil === null) {
+        return deny(ReasonCode.INVALID_ARGUMENT, "waitUntil is an ISO-8601 instant with a zone offset, later than now", { runId });
       }
       const nonBlocking = target !== undefined && this.#isNonBlockingEscalation(runId, target.escalationId);
       if (target) {
@@ -2063,7 +2092,9 @@ export class ProductionGate {
             targetSessionId: binding.sessionId,
             runId,
             kind: MessageKind.ESCALATION_REPLY,
-            payload: target ? { runId, escalationId: target.escalationId, resolution } : { runId, resolution },
+            payload: target
+              ? { runId, escalationId: target.escalationId, resolution, ...(waitUntil === undefined ? {} : { waitUntil }) }
+              : { runId, resolution },
           })
         : null;
       if (target && enqueued && !enqueued.allowed) return enqueued as Decision<EscalationResolution>;
@@ -2080,6 +2111,7 @@ export class ProductionGate {
           resolutionDigest: digestOf(resolution),
           resolutionLength: resolution.length,
           messageId,
+          ...(waitUntil === undefined ? {} : { waitUntil }),
           ...(request ?? {}),
           ...hermesTurnEvidence(target?.hermesTurn),
         },
