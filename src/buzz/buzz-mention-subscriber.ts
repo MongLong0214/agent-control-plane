@@ -41,12 +41,12 @@ export const BUZZ_SUBSCRIBER_CONFIG_FILENAME = "buzz-nostr-subscriber.json";
 /** Buzz carries a chat message as a NIP-C7 `kind 9`. Nothing else is subscribed to. */
 export const BUZZ_MENTION_KIND = 9;
 /**
- * A room's metadata kind, asked as the last filter of every request (`limit: 1`). The relay runs a
- * request's filters one after another and, when one fails, sends `EOSE` at once and skips the rest:
- * only this event arriving before `EOSE` shows every filter was answered. It must also have been signed
- * `LIVENESS_PROBE_GRACE_SECONDS` before the request was: the relay signs a new one whenever the room
- * changes and pushes it live on the same request, whose queries may then fail. A room changed just
- * before a request therefore reads as a failed query, and the next tick asks again.
+ * A room's metadata kind, asked as the last filter of every history request (`limit: 1`). The relay runs
+ * a request's filters one after another and, when one fails, sends `EOSE` at once and skips the rest:
+ * only this event arriving before `EOSE` shows every filter was answered. It is asked by `#d`, with no
+ * `#h`, and that is what makes it proof: a request with a filter naming no channel is one the relay never
+ * pushes a channel's event on, so whatever arrives on it is a stored result. Asked with `#h`, metadata
+ * signed as the room changed could be pushed on a request whose queries then failed, and pass for it.
  */
 export const BUZZ_ANSWER_MARKER_KIND = 39000;
 
@@ -888,7 +888,7 @@ export type BuzzMentionStallReporter = (report: BuzzMentionStallReport) => void;
 /** A probe the relay ended with `CLOSED`, and the reason it gave, bounded and with control characters replaced. */
 export interface BuzzMentionProbeRefusal {
   readonly identity: string;
-  readonly kind: "HEAD" | "SWEEP" | "SUBSCRIPTION" | "RECOVERY";
+  readonly kind: "HEAD" | "SWEEP" | "RECOVERY";
   readonly ageSeconds: number;
   readonly reason: string;
 }
@@ -1688,23 +1688,27 @@ class BuzzMentionSubscription {
     /** The oldest stored event a probe of its current page found undelivered (`#onProbeEvent`). */
     missedFrom: number | null;
   } | null = null;
-  /** Whether the current connection's subscription has reached `EOSE` with nothing left to recover; a probe waits for it. */
+  /** Whether the current connection has nothing left to recover; a probe waits for it. */
   #caughtUp = false;
   /*
-   * Backlog recovery. The subscription asks one page (`LIVENESS_PROBE_PAGE_LIMIT` per filter), because
-   * a relay that answers more than its send buffer holds stops without `EOSE`. What a full page left
-   * below it is asked a page at a time on its own requests. Per identity, not per connection: a
-   * replacement resumes at the page it was on, and live admissions never move it.
+   * Backlog recovery. The live subscription asks for no stored event, and its `EOSE` says only that it is
+   * open: what was stored before then is asked on requests of their own, which the relay pushes nothing
+   * live on (`#historyFilters`), so their answer is never mistaken for a push. A page at a time
+   * (`LIVENESS_PROBE_PAGE_LIMIT` per filter), because a relay that answers more than its send buffer
+   * holds stops without `EOSE`. Per identity, not per connection: a replacement resumes at the page it
+   * was on, and live admissions never move it.
    */
-  /** The unfinished recovery: what every page asks from, the next page's `until`, a full second asked alone, and when its first request was sent. */
-  #recovery: { since: number | null; until: number | null; second: number | null; readonly startedAt: number } | null = null;
+  /** Whether the relay ended the current connection's live subscription with `EOSE`: it is registered, so history asked from now on leaves no gap before it. */
+  #liveOpen = false;
+  /** The unfinished recovery: what every page asks from, the next page's `until`, a full second asked alone, and when its first page was due. */
+  #recovery: { since: number | null; until: number; second: number | null; readonly startedAt: number } | null = null;
   /**
-   * The subscription's request until its `EOSE`: what it asked from, when, and what it returned. Kept
-   * when the connection drops: a request the relay never finished is asked again from where it asked,
-   * because a page comes newest first, and what it did deliver has moved `#since` past what it did not.
+   * What the current connection's first page asks from, and when the live subscription was requested;
+   * `null` once that page is answered. Kept when the page fails or the connection drops: a page comes
+   * newest first, and what it did deliver has moved `#since` past what it did not.
    */
-  #asked: { readonly since: number | null; readonly sentAt: number; readonly returned: Map<string, number>; marked: boolean } | null = null;
-  /** The recovery page the current connection is asking, if any; none while a failed one waits for the next tick. */
+  #asked: { readonly since: number | null; readonly sentAt: number } | null = null;
+  /** The history page the current connection is asking, if any; none while a failed one waits for the next tick. */
   #page: {
     readonly id: string; readonly until: number | null; readonly second: boolean; readonly sentAt: number;
     readonly returned: Map<string, number>; marked: boolean;
@@ -2194,8 +2198,8 @@ class BuzzMentionSubscription {
         return;
       }
     }
-    // A recovery page the relay failed or refused is asked again here, once a tick.
-    if (this.#subscribed && this.#recovery !== null && this.#page === null && this.#asked === null) {
+    // A history page the relay failed or refused is asked again here, once a tick.
+    if (this.#subscribed && this.#liveOpen && this.#page === null && (this.#asked !== null || this.#recovery !== null)) {
       this.#askPage(generation);
       return;
     }
@@ -2248,7 +2252,7 @@ class BuzzMentionSubscription {
     const id = `${this.#probePrefix}${kind === "HEAD" ? "h" : "s"}${this.#probes}`;
     this.#probe = { id, kind, cycle, until, sentAt: now, framesAtSend: this.#frames, returned: new Map() };
     try {
-      this.#send(generation, JSON.stringify(["REQ", id, ...this.#filters(since, { limit: LIVENESS_PROBE_PAGE_LIMIT, until })]));
+      this.#send(generation, JSON.stringify(["REQ", id, ...this.#historyFilters(since, { limit: LIVENESS_PROBE_PAGE_LIMIT, until })]));
     } catch {
       // A socket that refuses the write is not a connection anything arrives on.
       this.#reconnect(generation);
@@ -2517,11 +2521,8 @@ class BuzzMentionSubscription {
   }
 
   /**
-   * The subscription's filters from `since`: the mention filter and, with declared owners, theirs.
-   * The subscription asks its first page from `#since`, a recovery page from the recovery's `since`
-   * below its `until`; a probe asks the same question one page at a time, a head check from where the
-   * last one left off, a sweep page from the sweep's floor (and `until` past its first page). A full
-   * second is asked alone, with no `limit`.
+   * The filters from `since`: the mention filter and, with declared owners, theirs. The live
+   * subscription asks them with `limit: 0`, for pushes only.
    */
   #filters(
     since: number | null,
@@ -2560,9 +2561,21 @@ class BuzzMentionSubscription {
       ...bounds,
       since: Math.max(since ?? 0, this.#deps.scheduler.nowSeconds() - OWN_POST_WINDOW_SECONDS),
     });
-    // Last, so it is answered only once every filter before it was (`BUZZ_ANSWER_MARKER_KIND`).
-    filters.push({ kinds: [BUZZ_ANSWER_MARKER_KIND], "#h": this.#rooms, limit: 1 });
     return filters;
+  }
+
+  /**
+   * The same question asked of the relay's stored events only, a page at a time: a first page from
+   * `#since`, a recovery page from the recovery's `since` below its `until`, a head check from where the
+   * last one left off, a sweep page from the sweep's floor (and `until` past its first page). A full
+   * second is asked alone, with no `limit`. The last filter is answered only once every one before it
+   * was, and names no `#h`, so nothing arrives on the request but stored results (`BUZZ_ANSWER_MARKER_KIND`).
+   */
+  #historyFilters(
+    since: number | null,
+    page: { readonly limit: number | null; readonly until: number | null },
+  ): Record<string, unknown>[] {
+    return [...this.#filters(since, page), { kinds: [BUZZ_ANSWER_MARKER_KIND], "#d": this.#rooms, limit: 1 }];
   }
 
   async #handleFrame(
@@ -2650,11 +2663,11 @@ class BuzzMentionSubscription {
     // subscriber subscribed would let the *next* stale event past `#onEvent`'s own guard.
     if (!this.#isCurrent(generation)) return rejected("unknown-subscription");
     this.#subscribed = true;
+    this.#liveOpen = false;
     const from = this.#since ?? this.#recordedStart();
     const since = this.#asked === null ? from : this.#asked.since === null || from === null ? null : Math.min(this.#asked.since, from);
-    this.#asked = { since, sentAt: this.#deps.scheduler.nowSeconds(), returned: new Map(), marked: false };
-    this.#send(generation, JSON.stringify(["REQ", this.#subscriptionId,
-      ...this.#filters(since, { limit: LIVENESS_PROBE_PAGE_LIMIT, until: null })]));
+    this.#asked = { since, sentAt: this.#deps.scheduler.nowSeconds() };
+    this.#send(generation, JSON.stringify(["REQ", this.#subscriptionId, ...this.#filters(since, { limit: 0, until: null })]));
     return ACCEPTED;
   }
 
@@ -2678,17 +2691,18 @@ class BuzzMentionSubscription {
     return this.#startFrom;
   }
 
-  /** Asks the recovery's next page: below its `until`, or one full second alone. */
+  /** Asks the next history page: this connection's first, from the newest, or the recovery's, below its `until` or one full second alone. */
   #askPage(generation: number): void {
-    const recovery = this.#recovery;
-    if (recovery === null) return;
+    const recovery = this.#asked === null ? this.#recovery : null;
+    const from = this.#asked ?? recovery;
+    if (from === null) return;
     this.#pages += 1;
-    const second = recovery.second !== null;
-    const until = recovery.second ?? recovery.until;
-    this.#page = { id: `${this.#pagePrefix}${this.#pages}`, until, second, sentAt: this.#deps.scheduler.nowSeconds(), returned: new Map(), marked: false };
-    const filters = second && until !== null
-      ? this.#filters(until, { limit: null, until })
-      : this.#filters(recovery.since, { limit: LIVENESS_PROBE_PAGE_LIMIT, until });
+    const second = recovery?.second ?? null;
+    const until = second ?? recovery?.until ?? null;
+    this.#page = { id: `${this.#pagePrefix}${this.#pages}`, until, second: second !== null, sentAt: this.#deps.scheduler.nowSeconds(), returned: new Map(), marked: false };
+    const filters = second !== null
+      ? this.#historyFilters(second, { limit: null, until: second })
+      : this.#historyFilters(from.since, { limit: LIVENESS_PROBE_PAGE_LIMIT, until });
     try {
       this.#send(generation, JSON.stringify(["REQ", this.#page.id, ...filters]));
     } catch {
@@ -2699,7 +2713,7 @@ class BuzzMentionSubscription {
   /**
    * Nothing is left to recover. Only now is the subscription caught up and the probe's floor set, so
    * the head check and the sweep never judge what recovery has not reached. The first recovery in this
-   * process records its history recovered through when its first request was sent; a failed write
+   * process records its history recovered through when its live subscription was requested; a failed write
    * leaves the old record, and the next start asks from it again.
    */
   #recoveryDone(startedAt: number): void {
@@ -2720,10 +2734,9 @@ class BuzzMentionSubscription {
   /**
    * End of stored events.
    *
-   * The backoff resets, because a connection that reached EOSE is a connection that worked. Then the
-   * page the subscription returned decides whether anything is left below it: a full one starts a
-   * recovery, or widens the unfinished one to cover it (asking again is fine, the seam refuses what it
-   * holds), and an unfinished recovery resumes at the page it was on.
+   * The backoff resets, because a connection that reached EOSE is a connection that worked. The live
+   * subscription's says it is open and nothing about history, so history is asked from here, on its own
+   * requests.
    */
   #onEose(frame: readonly unknown[], generation: number): BuzzMentionFrameOutcome {
     if (frame.length !== 2 || typeof frame[1] !== "string") {
@@ -2737,36 +2750,21 @@ class BuzzMentionSubscription {
     // worked". A stale EOSE says that about a connection that is gone, and would hand the live
     // one a backoff schedule earned by a dead peer.
     if (!this.#isCurrent(generation)) return rejected("unknown-subscription");
-    const asked = this.#asked;
-    if (asked !== null && !asked.marked) {
-      // A failed query, not an empty page. The live push is open, so the connection stays; what it
-      // asked becomes recovery from the newest page, asked on the next tick. Not an answer: the stall
-      // bound still replaces a connection whose queries keep failing.
-      this.#asked = null;
-      this.#keepRecovery(asked, null);
-      this.#reportFailure("SUBSCRIPTION", asked.sentAt, QUERY_FAILED);
-      return ACCEPTED;
-    }
     this.#attempt = 0;
     this.#answered();
-    if (asked === null) return ACCEPTED;
-    this.#historyAnswered();
-    this.#asked = null;
-    const next = nextProbePage([...asked.returned.values()], null);
-    if (next !== "DONE" && next !== "SATURATED") this.#keepRecovery(asked, next.until);
-    if (this.#recovery === null) this.#recoveryDone(asked.sentAt);
-    else this.#askPage(generation);
+    this.#liveOpen = true;
+    if (this.#page === null) this.#askPage(generation);
     return ACCEPTED;
   }
 
-  /** Widens the recovery (or starts it) to what `asked` asked, down from `until` (`null`: the newest). */
-  #keepRecovery(asked: { readonly since: number | null; readonly sentAt: number }, until: number | null): void {
+  /** Widens the recovery (or starts it) to what `asked` asked, down from `until`. */
+  #keepRecovery(asked: { readonly since: number | null; readonly sentAt: number }, until: number): void {
     const old = this.#recovery;
     this.#recovery = old === null
       ? { since: asked.since, until, second: null, startedAt: asked.sentAt }
       : {
           since: old.since === null || asked.since === null ? null : Math.min(old.since, asked.since),
-          until: old.until === null || until === null ? null : Math.max(old.until, until),
+          until: Math.max(old.until, until),
           second: null,
           startedAt: old.startedAt,
         };
@@ -2783,7 +2781,7 @@ class BuzzMentionSubscription {
   }
 
   /**
-   * A recovery page the relay failed (an `EOSE` without the marker) or refused (`CLOSED`): dropped, the
+   * A history page the relay failed (an `EOSE` without the marker) or refused (`CLOSED`): dropped, the
    * recovery stays where it was and the next tick asks the same page again. The live subscription
    * stays; this is not an answer, so the stall bound still covers a relay that keeps failing.
    */
@@ -2796,14 +2794,15 @@ class BuzzMentionSubscription {
   }
 
   /**
-   * The relay ended a recovery page. Its events were admitted before this (one queue). A short page
-   * finishes the recovery; a full one asks the next below the limit-th newest second, or that second
-   * alone when it holds the whole page, and then goes on below it.
+   * The relay ended a history page. Its events were admitted before this (one queue). A connection's
+   * first page, if full, starts a recovery below it, or widens the unfinished one to cover it (asking
+   * again is fine, the seam refuses what it holds); an unfinished recovery then resumes at the page it
+   * was on. A short recovery page finishes the recovery; a full one asks the next below the limit-th
+   * newest second, or that second alone when it holds the whole page, and then goes on below it.
    */
   #onPageEnd(id: string, generation: number): BuzzMentionFrameOutcome {
     const page = this.#page;
-    const recovery = this.#recovery;
-    if (page === null || page.id !== id || recovery === null || !this.#isCurrent(generation)) return ACCEPTED;
+    if (page === null || page.id !== id || !this.#isCurrent(generation)) return ACCEPTED;
     if (!page.marked) {
       this.#pageFailed(generation, QUERY_FAILED, true);
       return ACCEPTED;
@@ -2812,6 +2811,17 @@ class BuzzMentionSubscription {
     this.#answered();
     this.#historyAnswered();
     this.#send(generation, JSON.stringify(["CLOSE", id]));
+    const asked = this.#asked;
+    if (asked !== null) {
+      this.#asked = null;
+      const next = nextProbePage([...page.returned.values()], null);
+      if (next !== "DONE" && next !== "SATURATED") this.#keepRecovery(asked, next.until);
+      if (this.#recovery === null) this.#recoveryDone(asked.sentAt);
+      else this.#askPage(generation);
+      return ACCEPTED;
+    }
+    const recovery = this.#recovery;
+    if (recovery === null) return ACCEPTED;
     if (page.second && page.until !== null) {
       recovery.second = null;
       recovery.until = page.until - 1;
@@ -2824,7 +2834,7 @@ class BuzzMentionSubscription {
       if (next === "SATURATED") recovery.second = page.until;
       else recovery.until = next.until;
     }
-    if (recovery.second === null && recovery.until !== null && recovery.until < (recovery.since ?? 0)) {
+    if (recovery.second === null && recovery.until < (recovery.since ?? 0)) {
       this.#recoveryDone(recovery.startedAt);
       return ACCEPTED;
     }
@@ -2858,7 +2868,7 @@ class BuzzMentionSubscription {
       this.#reportFailure(probe.kind, probe.sentAt, frame[2]);
       return ACCEPTED;
     }
-    // A refused recovery page is a failed query (a newer relay's answer to one): the live subscription
+    // A refused history page is a failed query (a newer relay's answer to one): the live subscription
     // stays and the next tick asks the page again.
     if (frame[1] === this.#page?.id) {
       if (this.#isCurrent(generation)) this.#pageFailed(generation, frame[2], false);
@@ -2869,13 +2879,13 @@ class BuzzMentionSubscription {
     return rejected("unknown-subscription");
   }
 
-  /** When the relay signed `raw`, if it is the metadata of one of this identity's rooms (`BUZZ_ANSWER_MARKER_KIND`); else `null`. */
-  #markerSignedAt(raw: unknown): number | null {
-    if (typeof raw !== "object" || raw === null || (raw as { kind?: unknown }).kind !== BUZZ_ANSWER_MARKER_KIND) return null;
+  /** A signed metadata event of one of this identity's rooms: the answer marker. */
+  #isMarker(raw: unknown): boolean {
+    if (typeof raw !== "object" || raw === null || (raw as { kind?: unknown }).kind !== BUZZ_ANSWER_MARKER_KIND) return false;
     const event = plainEventOf(raw);
-    if (event === null || !validateEvent(event)) return null;
+    if (event === null || !validateEvent(event)) return false;
     const rooms = tagValues(event, "d");
-    return rooms.length === 1 && this.#rooms.includes(rooms[0]!) && verifyEvent(event) ? event.created_at : null;
+    return rooms.length === 1 && this.#rooms.includes(rooms[0]!) && verifyEvent(event);
   }
 
   async #onEvent(
@@ -2890,18 +2900,17 @@ class BuzzMentionSubscription {
       this.#reconnect(generation);
       return rejected("frame-not-a-message");
     }
-    // The answer marker only says its request was answered whole; pushed live, it says nothing.
-    const signedAt = this.#markerSignedAt(frame[2]);
-    if (signedAt !== null) {
-      const request = this.#page?.id === frame[1] ? this.#page : frame[1] === this.#subscriptionId ? this.#asked : this.#outstanding(frame[1]);
-      if (this.#subscribed && request !== null && signedAt <= request.sentAt - LIVENESS_PROBE_GRACE_SECONDS) request.marked = true;
+    // The answer marker says its history request was answered whole. Anywhere else it says nothing.
+    if (this.#isMarker(frame[2])) {
+      const request = this.#page?.id === frame[1] ? this.#page : this.#outstanding(frame[1]);
+      if (this.#subscribed && request !== null) request.marked = true;
       return ACCEPTED;
     }
     // A probe's events are evidence about the subscription, never deliveries (#1283).
     if (this.#subscribed && this.#isProbe(frame[1])) return this.#onProbeEvent(frame[1], frame[2]);
     // The subscription id next, before a byte of the event is looked at. A relay that answers a
     // subscription this connection never opened is answering someone else's question.
-    // A recovery page's events are deliveries like the subscription's own.
+    // A history page's events are deliveries like the subscription's own.
     const page = this.#page?.id === frame[1] ? this.#page : null;
     if (!this.#subscribed || (frame[1] !== this.#subscriptionId && page === null)) return rejected("unknown-subscription");
     // The relay is delivering on this subscription, which is the liveness it can prove best.
@@ -2914,7 +2923,7 @@ class BuzzMentionSubscription {
     // copy this module built, and before anything reads a field for meaning.
     if (!validateEvent(event)) return rejected("event-malformed");
     // Every well-formed event counts toward the relay's page limit, whatever is then made of it.
-    (page ?? this.#asked)?.returned.set(event.id, event.created_at);
+    page?.returned.set(event.id, event.created_at);
     if (!verifyEvent(event)) return rejected("event-signature-invalid");
     this.#hear(event);
     const refuseEvent = (reasonCode: BuzzMentionRejection): BuzzMentionFrameOutcome => {

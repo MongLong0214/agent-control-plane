@@ -7,7 +7,7 @@ import { afterAll, describe, expect, it, vi } from "vitest";
 import { REPLY_KIND_TAG } from "../../src/buzz/buzz-channel.ts";
 import { appendChannelReceipt } from "../../src/buzz/buzz-channel-files.ts";
 import { startDaemonBuzzMentionSubscriber } from "../../src/buzz/buzz-daemon.ts";
-import { BUZZ_SUBSCRIBER_CONFIG_FILENAME, LIVENESS_PROBE_PAGE_LIMIT, OWN_POST_WINDOW_SECONDS, type BuzzRelaySocketHandlers, type BuzzSubscriberScheduler } from "../../src/buzz/buzz-mention-subscriber.ts";
+import { BUZZ_SUBSCRIBER_CONFIG_FILENAME, OWN_POST_WINDOW_SECONDS, type BuzzRelaySocketHandlers, type BuzzSubscriberScheduler } from "../../src/buzz/buzz-mention-subscriber.ts";
 import { startBuzzMessageIngressListener } from "../../src/daemon/agentcpd.ts";
 import { Role, SessionLifecycle, roleKeyFor } from "../../src/domain/types.ts";
 import { buzzMessageNonce } from "../../src/ingress/buzz-message.ts";
@@ -140,7 +140,7 @@ describe("a CTO's direct reply closes the one turn it names", () => {
   it("asks the relay for this identity's own posts on the connection it already holds", async () => {
     const s = await start();
     try {
-      expect(s.filters).toContainEqual({ kinds: [9], authors: [s.ctoPub], "#h": [ROOM], limit: LIVENESS_PROBE_PAGE_LIMIT, since: s.now() - OWN_POST_WINDOW_SECONDS });
+      expect(s.filters).toContainEqual({ kinds: [9], authors: [s.ctoPub], "#h": [ROOM], limit: 0, since: s.now() - OWN_POST_WINDOW_SECONDS });
     } finally {
       await s.close();
     }

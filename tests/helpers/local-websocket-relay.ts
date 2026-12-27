@@ -4,7 +4,7 @@ import { createServer as createTlsServer } from "node:https";
 import type { AddressInfo, Socket } from "node:net";
 
 import type { BuzzMentionEvent } from "../../src/buzz/buzz-mention-subscriber.ts";
-import { answeredEose, markerRoom } from "./buzz-mention-relay.ts";
+import { answeredEose, markerRoom, pushedLive } from "./buzz-mention-relay.ts";
 
 /**
  * A relay on a real loopback TCP socket (#1283), speaking just enough RFC 6455, NIP-01 and NIP-42
@@ -54,12 +54,13 @@ export interface LocalWebSocketRelay {
    */
   maxSubscriptionsPerConnection: number | null;
   /**
-   * How many of the next `REQ`s fail as the live relay fails a query: `EOSE` at once, no answer marker.
+   * How many of the next history `REQ`s (those that ask the answer marker) fail as the live relay fails a query:
+   * `EOSE` at once, no answer marker.
    * With `failAfterFirstFilter`, the first filter's events are sent before that `EOSE`.
    */
   failQueries: number;
   failAfterFirstFilter: boolean;
-  /** Pushed live on a failing `REQ`'s own subscription before that `EOSE`: it is open while its queries run. */
+  /** A room event pushed live while a failing `REQ`'s queries run: on that request too, before its `EOSE`, if it is one the relay pushes on. */
   liveWhileFailing: BuzzMentionEvent | null;
   /** Frames one `REQ`'s stored events may fill before it stops with no `EOSE`, newest first; `null` (the default) for no bound. */
   sendBuffer: number | null;
@@ -191,10 +192,10 @@ export const startLocalWebSocketRelay = async (
       }
       connection.requests.push({ id, filters });
       connection.subscriptions.set(id, filters);
-      if (relay.failQueries > 0) {
+      if (relay.failQueries > 0 && markerRoom(filters) !== null) {
         relay.failQueries -= 1;
         if (relay.failAfterFirstFilter) for (const event of answer(filters.slice(0, 1))) say(connection, ["EVENT", id, event]);
-        if (relay.liveWhileFailing !== null) say(connection, ["EVENT", id, relay.liveWhileFailing]);
+        if (relay.liveWhileFailing !== null && pushedLive(filters)) say(connection, ["EVENT", id, relay.liveWhileFailing]);
         say(connection, ["EOSE", id]);
         return;
       }
@@ -297,7 +298,7 @@ export const startLocalWebSocketRelay = async (
       for (const connection of connections) {
         if (connection.noLivePush) continue;
         for (const [id, filters] of connection.subscriptions) {
-          if (filters.some((filter) => matches(filter, event))) say(connection, ["EVENT", id, event]);
+          if (pushedLive(filters) && filters.some((filter) => matches(filter, event))) say(connection, ["EVENT", id, event]);
         }
       }
     },

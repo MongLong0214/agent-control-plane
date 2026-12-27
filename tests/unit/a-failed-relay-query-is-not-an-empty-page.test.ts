@@ -221,7 +221,7 @@ describe("a relay query that failed is not an empty page", () => {
       expect(pointsWhileFailing).toBe(1);
       expect(f.points()).toHaveLength(2);
       expect(f.relay.connections.at(-1)).toBe(connection);
-      expect(f.refusals).toEqual([expect.objectContaining({ kind: "SUBSCRIPTION" })]);
+      expect(f.refusals).toEqual([expect.objectContaining({ kind: "RECOVERY" })]);
     } finally {
       await f.close();
     }
@@ -298,7 +298,7 @@ describe("a relay query that failed is not an empty page", () => {
       const connection = await f.begin();
       await f.waitFor("the point recorded", () => f.points().length === 1);
       await f.tick();
-      expect(connection.requests.filter((one) => recoveryPage(one.id))).toEqual([]);
+      expect(connection.requests.filter((one) => recoveryPage(one.id))).toHaveLength(1);
       expect(f.refusals).toEqual([]);
       expect(f.stalls).toEqual([]);
     } finally {
@@ -379,18 +379,19 @@ describe("a relay query that failed is not an empty page", () => {
     }
   });
 
-  it("(i) room metadata pushed live while the query fails is not its answer: nothing recorded, all recovered on the next tick", { timeout: 120_000 }, async () => {
+  it.each([["as it is signed", 0], ["long after it was signed", 60]])(
+    "(i) room metadata pushed live %s, while the query fails, is not its answer: nothing recorded, all recovered on the next tick", { timeout: 120_000 }, async (_when, late) => {
     const f = await start();
     try {
       const point = await recordPoint(f);
       const events = backlog(f, point + 10, 50);
       f.h.clock.advance(3 * DAY * 1_000);
       f.relay.failQueries = 1;
-      f.relay.liveWhileFailing = roomMetadata(ROOM, f.nowSeconds());
+      f.relay.liveWhileFailing = roomMetadata(ROOM, f.nowSeconds() - late);
       await f.begin();
       await f.quiet();
       expect(f.points()).toHaveLength(1);
-      expect(f.refusals).toEqual([expect.objectContaining({ kind: "SUBSCRIPTION" })]);
+      expect(f.refusals).toEqual([expect.objectContaining({ kind: "RECOVERY" })]);
       await f.tick();
       await f.quiet();
       expectEachOnce(f, events);
