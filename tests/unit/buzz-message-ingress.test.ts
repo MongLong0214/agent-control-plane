@@ -48,7 +48,7 @@ import {
   RoleConversationPort,
 } from "../../src/mcp/role-conversation.ts";
 import type { McpPeerAuthenticator } from "../../src/mcp/shared.ts";
-import { answeredEose } from "../helpers/buzz-mention-relay.ts";
+import { answersHistory } from "../helpers/buzz-mention-relay.ts";
 import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
 import { bindCeo, makeHarness, registerFixtureProject } from "../helpers/harness.ts";
 
@@ -1393,7 +1393,7 @@ describe("the daemon's Buzz message ingress", () => {
       // The reconnect, and the redelivery it necessarily causes. `since` is inclusive, so the
       // relay sends this event again — and the admission seam refuses it. Nothing in the
       // subscriber refuses it, because nothing in the subscriber remembers it.
-      for (const end of answeredEose(subId, "buzz-cto-room")) relay.live().handlers.onFrame(JSON.stringify(end));
+      await answersHistory(relay.live(), subId, "buzz-cto-room", subscriber);
       await subscriber.settled();
       relay.live().handlers.onClose();
       clock.fireAll();

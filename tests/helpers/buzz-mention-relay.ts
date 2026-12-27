@@ -38,12 +38,37 @@ export const answerMarker = (room: string): BuzzMentionEvent => {
 /** The room a request's marker filter asks for, or `null` when it has none. */
 export const markerRoom = (filters: readonly Record<string, unknown>[]): string | null => {
   const filter = filters.find((one) => (one["kinds"] as readonly number[] | undefined)?.includes(BUZZ_ANSWER_MARKER_KIND) === true);
-  return (filter?.["#h"] as readonly string[] | undefined)?.[0] ?? null;
+  return (filter?.["#d"] as readonly string[] | undefined)?.[0] ?? null;
 };
+
+/**
+ * Whether the relay pushes a room's events live on a request: only when every filter names a room (`#h`).
+ * One that names none makes the whole request community-wide, and the relay never pushes a room's event on
+ * such a request; its stored results are the same.
+ */
+export const pushedLive = (filters: readonly Record<string, unknown>[]): boolean =>
+  filters.every((one) => ((one["#h"] as readonly string[] | undefined)?.length ?? 0) > 0);
 
 /** The frames that end a request answered whole: the marker for `room` (none for `null`), then `EOSE`. */
 export const answeredEose = (id: string, room: string | null): unknown[][] =>
   room === null ? [["EOSE", id]] : [["EVENT", id, answerMarker(room)], ["EOSE", id]];
+
+/**
+ * A relay with nothing older to say on a hand-driven socket: it ends the live subscription, and answers the
+ * history page the subscriber then asks on its own request.
+ */
+export const answersHistory = async (
+  socket: { readonly sent: readonly string[]; readonly handlers: Pick<BuzzRelaySocketHandlers, "onFrame"> },
+  liveId: string,
+  room: string,
+  handle: { settled(): Promise<void> },
+): Promise<void> => {
+  socket.handlers.onFrame(JSON.stringify(["EOSE", liveId]));
+  await handle.settled();
+  const [, page] = JSON.parse(socket.sent.at(-1)!) as [string, string];
+  for (const end of answeredEose(page, room)) socket.handlers.onFrame(JSON.stringify(end));
+  await handle.settled();
+};
 
 /**
  * A relay that keeps what it is sent and answers a `REQ` the way the live one does: stored events
@@ -147,7 +172,7 @@ export const storingRelay = (options: StoringRelayOptions = {}): StoringRelay =>
           for (const filter of filters) requested.push({ pubkey: ((filter["#p"] as string[]) ?? [])[0] ?? "", filter });
           connection.subscriptions.set(id, filters[0] ?? {});
           connection.filterSets.set(id, filters);
-          const backlog = stored.filter((event) => filters.some((filter) => matches(filter, event)));
+          const backlog = stored.filter((event) => filters.some((filter) => filter["limit"] !== 0 && matches(filter, event)));
           queueMicrotask(() => {
             for (const event of backlog) say(connection, ["EVENT", id, event]);
             for (const end of answeredEose(id, markerRoom(filters))) say(connection, end);
@@ -166,7 +191,7 @@ export const storingRelay = (options: StoringRelayOptions = {}): StoringRelay =>
     stored.push(event);
     for (const connection of connections) {
       for (const [id, filters] of connection.filterSets) {
-        if (filters.some((filter) => matches(filter, event))) say(connection, ["EVENT", id, event]);
+        if (pushedLive(filters) && filters.some((filter) => matches(filter, event))) say(connection, ["EVENT", id, event]);
       }
     }
   }

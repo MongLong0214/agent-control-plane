@@ -61,6 +61,10 @@ const PEER: AuthenticatedOperatorPeer = {
 
 const pause = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
+/** A connection opens with two requests: the live subscription, then the first history page, closed once answered. */
+const OPENING_REQUESTS = 2;
+const OPENING_CLOSES = 1;
+
 /** One configured CTO identity: its project and room, and whether a live session holds its role. */
 interface CtoSpec {
   readonly project: string;
@@ -157,7 +161,7 @@ const start = async (ctos: readonly CtoSpec[] = ONE_CTO, options: { readonly ceo
     await settle();
   };
   const liveCtos = ctos.filter((spec) => spec.live).length;
-  await waitFor("the first subscriptions", () => relay.connections.filter((one) => one.requests.length === 1).length === liveCtos);
+  await waitFor("the first subscriptions", () => relay.connections.filter((one) => one.closes.length === OPENING_CLOSES).length === liveCtos);
 
   const inboundFor = (eventId: string, roleKey = ROLE_KEY) =>
     h.cp.db.all<{ nonce: string }>(
@@ -182,7 +186,7 @@ const start = async (ctos: readonly CtoSpec[] = ONE_CTO, options: { readonly ceo
       h.clock.advance(downForMs);
       const before = relay.connections.length;
       subscriber = startSubscriber();
-      await waitFor("the restarted subscription", () => relay.connections.slice(before).filter((one) => one.requests.length >= 1).length === liveCtos);
+      await waitFor("the restarted subscription", () => relay.connections.slice(before).filter((one) => one.closes.length >= OPENING_CLOSES).length === liveCtos);
     },
     get wakes() { return delivered(); },
     stalls,
@@ -334,7 +338,7 @@ describe("a Buzz subscription that stops being answered on an open connection (#
       expect(f.liveness()?.identities[0]).toMatchObject({ state: "STALE", outageSinceSeconds: f.stalls[0]!.outageSinceSeconds });
       await f.tick();
       // Its head check, then its sweep's page, both answered and clean.
-      await f.waitFor("a clean probe on the replacement", () => f.relay.connections[1]!.closes.length === 2);
+      await f.waitFor("a clean probe on the replacement", () => f.relay.connections[1]!.closes.length === OPENING_CLOSES + 2);
       expect(f.liveness()?.identities[0]).toMatchObject({ state: "LIVE", stalls: 1, lastStall: { cause: "UNANSWERED" }, outageSinceSeconds: null });
       // And the role message is the one the holder's channel shows.
       expect(f.completeNextOwnerMessage()).toBe("두 번째 답장");
@@ -377,11 +381,11 @@ describe("a Buzz subscription that stops being answered on an open connection (#
       for (let tick = 0; tick < 6; tick += 1) {
         await f.tick();
         // Each tick's head check, and the sweep's page that follows it.
-        await f.waitFor(`probe ${tick + 1} answered and closed`, () => connection.closes.length === 2 * (tick + 1));
+        await f.waitFor(`probe ${tick + 1} answered and closed`, () => connection.closes.length === OPENING_CLOSES + 2 * (tick + 1));
       }
 
       expect(f.relay.connections).toHaveLength(1);
-      const probes = connection.requests.slice(1);
+      const probes = connection.requests.slice(OPENING_REQUESTS);
       expect(probes).toHaveLength(12);
       // The subscription's own three filters (mentions, the owner's, its own posts), from the probe's
       // floor: the window its first backlog's durable answers left, here nothing at all; its own posts
@@ -390,10 +394,10 @@ describe("a Buzz subscription that stops being answered on an open connection (#
         { kinds: [9], "#p": [f.cto.pubkey], "#h": [ROOM], since: 0, limit: LIVENESS_PROBE_PAGE_LIMIT },
         { kinds: [9], authors: [f.owner.pubkey], "#h": [ROOM], since: 0, limit: LIVENESS_PROBE_PAGE_LIMIT },
         { kinds: [9], authors: [f.cto.pubkey], "#h": [ROOM], since: expect.any(Number), limit: LIVENESS_PROBE_PAGE_LIMIT },
-        { kinds: [BUZZ_ANSWER_MARKER_KIND], "#h": [ROOM], limit: 1 },
+        { kinds: [BUZZ_ANSWER_MARKER_KIND], "#d": [ROOM], limit: 1 },
       ]);
       // Each probe is closed once the relay ends it; the subscription itself stays open.
-      expect(connection.closes).toEqual(probes.map((probe) => probe.id));
+      expect(connection.closes.slice(OPENING_CLOSES)).toEqual(probes.map((probe) => probe.id));
       expect([...connection.subscriptions.keys()]).toEqual([connection.requests[0]!.id]);
       expect(f.stalls).toEqual([]);
       expect(f.subscriber.counters().rejections).toEqual({});
@@ -436,11 +440,11 @@ describe("a Buzz subscription that stops being answered on an open connection (#
       f.relay.silentForNewConnections = false;
       await f.tick();
       f.fireTimers();
-      await f.waitFor("an answered third connection", () => f.relay.connections[2]?.requests.length === 1);
+      await f.waitFor("an answered third connection", () => f.relay.connections[2]?.requests.length === OPENING_REQUESTS);
       // Answered is not yet delivering: the outage ends when a probe on it comes back clean.
       expect(d.healthLiveness()).toMatchObject({ staleIdentities: 1, identities: [{ state: "STALE", stalls: 2 }] });
       await f.tick();
-      await f.waitFor("a clean probe on the third connection", () => f.relay.connections[2]!.closes.length === 2);
+      await f.waitFor("a clean probe on the third connection", () => f.relay.connections[2]!.closes.length === OPENING_CLOSES + 2);
       expect(await d.staleFindings()).toEqual([]);
       expect(d.healthLiveness()).toMatchObject({ staleIdentities: 0, identities: [{ state: "LIVE", stalls: 2 }] });
       // One outage, one report, however many connections it took.
@@ -548,7 +552,7 @@ describe("a stalled Buzz subscription's recovery, under the probe's review (#128
       expect(f.subscriber.counters().rejections["admission-already-durable"]).toBe(1);
 
       await f.tick();
-      await f.waitFor("a clean probe on the replacement", () => f.relay.connections[1]!.closes.length === 2);
+      await f.waitFor("a clean probe on the replacement", () => f.relay.connections[1]!.closes.length === OPENING_CLOSES + 2);
       expect(f.liveness()?.identities[0]).toMatchObject({ state: "LIVE", stalls: 1, outageSinceSeconds: null });
     } finally {
       await f.close();
@@ -558,7 +562,7 @@ describe("a stalled Buzz subscription's recovery, under the probe's review (#128
   it("does not count a probe the relay refuses as an answer", async () => {
     const f = await start();
     try {
-      // One subscription per connection, on this one and every replacement: each probe is refused.
+      // One subscription per connection once it has opened, on this one and its replacement: each probe is refused.
       f.relay.maxSubscriptionsPerConnection = 1;
       f.relay.connections[0]!.noLivePush = true;
       f.h.clock.advance(2_000);
@@ -577,18 +581,21 @@ describe("a stalled Buzz subscription's recovery, under the probe's review (#128
 
       // The replacement asks from the preserved window, so the mention is delivered; but no probe
       // has been answered, so the identity is still not LIVE.
+      f.relay.maxSubscriptionsPerConnection = null;
       f.fireTimers();
       await f.waitFor("the missed mention admitted", () => f.inboundFor(missed.id).length === 1);
       expect(f.liveness()?.identities[0]).toMatchObject({ state: "STALE", stalls: 1 });
 
       // Still refused on the replacement: replaced again within the bound, still one report.
+      f.relay.maxSubscriptionsPerConnection = 1;
       for (let tick = 0; tick < 3; tick += 1) await f.tick();
       expect(f.relay.connections[1]!.refused).toHaveLength(2);
       expect(f.liveness()?.identities[0]).toMatchObject({ state: "STALE", stalls: 2 });
       expect(f.stalls).toHaveLength(1);
       expect(f.relay.connections).toHaveLength(2);
+      f.relay.maxSubscriptionsPerConnection = null;
       f.fireTimers();
-      await f.waitFor("a third connection", () => f.relay.connections[2]?.requests.length === 1);
+      await f.waitFor("a third connection", () => f.relay.connections[2]?.requests.length === OPENING_REQUESTS);
       expect(f.inboundFor(missed.id)).toHaveLength(1);
       expect(f.wakes).toEqual([missed.id]);
     } finally {
@@ -605,7 +612,7 @@ describe("a stalled Buzz subscription's recovery, under the probe's review (#128
       for (let tick = 0; tick < 3; tick += 1) {
         await f.tick();
         // Its head check and its sweep's page.
-        await f.waitFor(`probe ${tick + 1} answered and closed`, () => connection.closes.length === 2 * (tick + 1));
+        await f.waitFor(`probe ${tick + 1} answered and closed`, () => connection.closes.length === OPENING_CLOSES + 2 * (tick + 1));
       }
       expect(f.stalls).toEqual([]);
 
@@ -673,9 +680,9 @@ describe("a stalled Buzz subscription's recovery, under the probe's review (#128
       f.relay.silentForNewConnections = false;
       for (let tick = 0; tick < 3; tick += 1) await f.tick();
       f.fireTimers();
-      await f.waitFor("an answered fourth connection", () => f.relay.connections[3]?.requests.length === 1);
+      await f.waitFor("an answered fourth connection", () => f.relay.connections[3]?.requests.length === OPENING_REQUESTS);
       await f.tick();
-      await f.waitFor("a clean probe on it", () => f.relay.connections[3]!.closes.length === 2);
+      await f.waitFor("a clean probe on it", () => f.relay.connections[3]!.closes.length === OPENING_CLOSES + 2);
       expect(f.liveness()?.identities[0]).toMatchObject({ state: "LIVE", stalls: 3, outageSinceSeconds: null });
       expect(f.ceoNotices()).toEqual([first]);
 
@@ -707,7 +714,7 @@ describe("one probe the relay refuses or leaves unanswered is asked again, withi
       f.relay.maxSubscriptionsPerConnection = null;
 
       await f.tick();
-      await f.waitFor("the next tick's head check and sweep page answered", () => connection.closes.length === 2);
+      await f.waitFor("the next tick's head check and sweep page answered", () => connection.closes.length === OPENING_CLOSES + 2);
       for (let tick = 0; tick < 3; tick += 1) await f.tick();
       expect(f.stalls).toEqual([]);
       expect(f.relay.connections).toHaveLength(1);
@@ -725,7 +732,7 @@ describe("one probe the relay refuses or leaves unanswered is asked again, withi
       await f.tick();
       expect(connection.withheld).toHaveLength(1);
       await f.tick();
-      await f.waitFor("the probe asked in its place answered", () => connection.closes.length === 3);
+      await f.waitFor("the probe asked in its place answered", () => connection.closes.length === OPENING_CLOSES + 3);
       // The unanswered probe is closed once its page is answered.
       expect(connection.closes).toContain(connection.withheld[0]);
       for (let tick = 0; tick < 3; tick += 1) await f.tick();
@@ -750,11 +757,11 @@ describe("one probe the relay refuses or leaves unanswered is asked again, withi
         // The one frame is the probe's answer marker, sent before the withheld EOSE.
         cause: "UNANSWERED", quietSeconds: 90, probe: { kind: "HEAD", ageSeconds: 30, framesSince: 1 },
       })]);
-      // The subscription, then one probe a tick until the bound.
-      expect(connection.requests).toHaveLength(3);
+      // The opening requests, then one probe a tick until the bound.
+      expect(connection.requests).toHaveLength(OPENING_REQUESTS + 2);
       expect(f.relay.connections).toHaveLength(1);
       f.fireTimers();
-      await f.waitFor("a replacement connection", () => f.relay.connections[1]?.requests.length === 1);
+      await f.waitFor("a replacement connection", () => f.relay.connections[1]?.requests.length === OPENING_REQUESTS);
     } finally {
       await f.close();
     }
@@ -773,7 +780,7 @@ describe("one probe the relay refuses or leaves unanswered is asked again, withi
       await f.waitFor("the probe asked in its place closed", () => connection.closes.includes(second!));
       expect(connection.closes).toEqual(expect.arrayContaining([first, second]));
       // Its head check came back clean, so the sweep's page was sent.
-      expect(connection.requests).toHaveLength(4);
+      expect(connection.requests).toHaveLength(OPENING_REQUESTS + 3);
       // The bound now counts from that answer: two more ticks without one are not a stall.
       await f.tick();
       await f.tick();
@@ -804,9 +811,9 @@ describe("one probe the relay refuses or leaves unanswered is asked again, withi
       // Never stalled, and told once that no stored query is being answered.
       expect(f.liveness()?.identities[0]).toMatchObject({ state: "LIVE", stalls: 0 });
       expect(f.stalls).toEqual([expect.objectContaining({ cause: "HISTORY_FAILING" })]);
-      expect(connection.requests).toHaveLength(9);
+      expect(connection.requests).toHaveLength(OPENING_REQUESTS + 8);
       // Each retired probe is closed once it is older than the bound: the subscription and at most three probes stay open.
-      expect(connection.closes).toEqual(connection.requests.slice(1, 6).map((request) => request.id));
+      expect(connection.closes.slice(OPENING_CLOSES)).toEqual(connection.requests.slice(OPENING_REQUESTS, OPENING_REQUESTS + 5).map((request) => request.id));
       expect(connection.subscriptions.size).toBe(4);
     } finally {
       await f.close();
@@ -832,7 +839,7 @@ describe("one probe the relay refuses or leaves unanswered is asked again, withi
       await f.waitFor("the probe asked again finding the missed mention", () => f.stalls.length === 1);
       expect(f.stalls).toEqual([expect.objectContaining({ cause: "MISSED_EVENTS" })]);
       // Found when the head check asked again ended, before any sweep page was sent to find it.
-      expect(connection.requests).toHaveLength(3);
+      expect(connection.requests).toHaveLength(OPENING_REQUESTS + 2);
       f.fireTimers();
       await f.waitFor("the missed mention admitted", () => f.inboundFor(missed.id).length === 1);
       expect(f.wakes).toEqual([missed.id]);

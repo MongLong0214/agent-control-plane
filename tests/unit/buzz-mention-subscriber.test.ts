@@ -5,7 +5,9 @@ import { finalizeEvent, generateSecretKey, getPublicKey } from "nostr-tools/pure
 import { afterAll, describe, expect, it } from "vitest";
 
 import {
+  BUZZ_ANSWER_MARKER_KIND,
   BUZZ_MENTION_KIND,
+  LIVENESS_PROBE_PAGE_LIMIT,
   BUZZ_SUBSCRIBER_CONFIG_FILENAME,
   RELAY_RECONNECT_BACKOFF_MS,
   ROLE_NOT_HELD_REPORT_AFTER,
@@ -26,7 +28,7 @@ import {
   subscribedBuzzRoomsFrom,
 } from "../../src/buzz/buzz-daemon.ts";
 import { Role, SessionLifecycle, roleKeyFor } from "../../src/domain/types.ts";
-import { answeredEose } from "../helpers/buzz-mention-relay.ts";
+import { answersHistory } from "../helpers/buzz-mention-relay.ts";
 import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
 import { makeHarness } from "../helpers/harness.ts";
 
@@ -780,9 +782,18 @@ describe("the buzz mention subscriber's relay protocol", () => {
       expect(req[2]["kinds"]).toEqual([BUZZ_MENTION_KIND]);
       expect(req[2]["#p"]).toEqual([identity.pubkey]);
       expect(req[2]["#h"]).toEqual([ROOM]);
-      // No `since` on a first connection with no recorded recovery point; one page, so a relay's
-      // bounded send buffer cannot cut the answer off before its EOSE.
+      // No `since` on a first connection with no recorded recovery point, and no stored event asked for:
+      // those are asked on a request of their own once this one is open, never on this one.
       expect(Object.keys(req[2])).toEqual(["kinds", "#p", "#h", "limit"]);
+      expect(req[2]["limit"]).toBe(0);
+      expect(sentFrames(socket)).toHaveLength(2);
+      socket.handlers.onFrame(frame(["EOSE", req[1]]));
+      await handle.settled();
+      const history = sentFrames(socket)[2] as [string, string, ...Record<string, unknown>[]];
+      expect(history[1]).not.toBe(req[1]);
+      expect(history[2]).toEqual({ ...req[2], limit: LIVENESS_PROBE_PAGE_LIMIT });
+      // Its last filter names no `#h`, so the relay pushes nothing live on it: what it brings is stored.
+      expect(history.at(-1)).toEqual({ kinds: [BUZZ_ANSWER_MARKER_KIND], "#d": [ROOM], limit: 1 });
     } finally {
       handle.close();
     }
@@ -964,7 +975,7 @@ describe("the buzz mention subscriber's relay protocol", () => {
         createdAt: 1_800_000_500,
       });
       first.handlers.onFrame(frame(["EVENT", subId, event]));
-      for (const end of answeredEose(subId, ROOM)) first.handlers.onFrame(frame(end));
+      await answersHistory(first, subId, ROOM, handle);
       await handle.settled();
       expect(sink.admitted).toHaveLength(1);
 
@@ -1038,7 +1049,7 @@ describe("the buzz mention subscriber's relay protocol", () => {
         createdAt: 1_800_000_700,
       });
       first.handlers.onFrame(frame(["EVENT", subId, event]));
-      for (const end of answeredEose(subId, ROOM)) first.handlers.onFrame(frame(end));
+      await answersHistory(first, subId, ROOM, handle);
       await handle.settled();
 
       // The mark still moves: `since` is inclusive, so a replay whose mark never advanced would
@@ -1150,7 +1161,7 @@ describe("the buzz mention subscriber's relay protocol", () => {
           }),
         ]),
       );
-      for (const end of answeredEose(subId, ROOM)) first.handlers.onFrame(frame(end));
+      await answersHistory(first, subId, ROOM, handle);
       await handle.settled();
 
       first.handlers.onClose();
