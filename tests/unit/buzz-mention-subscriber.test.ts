@@ -26,6 +26,7 @@ import {
   subscribedBuzzRoomsFrom,
 } from "../../src/buzz/buzz-daemon.ts";
 import { Role, SessionLifecycle, roleKeyFor } from "../../src/domain/types.ts";
+import { answeredEose } from "../helpers/buzz-mention-relay.ts";
 import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
 import { makeHarness } from "../helpers/harness.ts";
 
@@ -963,7 +964,7 @@ describe("the buzz mention subscriber's relay protocol", () => {
         createdAt: 1_800_000_500,
       });
       first.handlers.onFrame(frame(["EVENT", subId, event]));
-      first.handlers.onFrame(frame(["EOSE", subId]));
+      for (const end of answeredEose(subId, ROOM)) first.handlers.onFrame(frame(end));
       await handle.settled();
       expect(sink.admitted).toHaveLength(1);
 
@@ -1037,7 +1038,7 @@ describe("the buzz mention subscriber's relay protocol", () => {
         createdAt: 1_800_000_700,
       });
       first.handlers.onFrame(frame(["EVENT", subId, event]));
-      first.handlers.onFrame(frame(["EOSE", subId]));
+      for (const end of answeredEose(subId, ROOM)) first.handlers.onFrame(frame(end));
       await handle.settled();
 
       // The mark still moves: `since` is inclusive, so a replay whose mark never advanced would
@@ -1149,7 +1150,7 @@ describe("the buzz mention subscriber's relay protocol", () => {
           }),
         ]),
       );
-      first.handlers.onFrame(frame(["EOSE", subId]));
+      for (const end of answeredEose(subId, ROOM)) first.handlers.onFrame(frame(end));
       await handle.settled();
 
       first.handlers.onClose();

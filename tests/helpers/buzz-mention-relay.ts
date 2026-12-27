@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { finalizeEvent, generateSecretKey, getPublicKey } from "nostr-tools/pure";
 
 import {
+  BUZZ_ANSWER_MARKER_KIND,
   BUZZ_MENTION_KIND,
   BUZZ_SUBSCRIBER_CONFIG_FILENAME,
   type BuzzMentionAdmission,
@@ -17,6 +18,29 @@ import {
   type BuzzRelaySocketHandlers,
   type BuzzSubscriberScheduler,
 } from "../../src/buzz/buzz-mention-subscriber.ts";
+
+const MARKER_KEY = generateSecretKey();
+const markers = new Map<string, BuzzMentionEvent>();
+
+/** The relay's signed metadata event for `room`: what a subscriber's last filter asks, to know the answer is whole. */
+export const answerMarker = (room: string): BuzzMentionEvent => {
+  let marker = markers.get(room);
+  if (marker === undefined) {
+    marker = finalizeEvent({ kind: BUZZ_ANSWER_MARKER_KIND, created_at: 1_700_000_000, tags: [["d", room]], content: "" }, MARKER_KEY);
+    markers.set(room, marker);
+  }
+  return marker;
+};
+
+/** The room a request's marker filter asks for, or `null` when it has none. */
+export const markerRoom = (filters: readonly Record<string, unknown>[]): string | null => {
+  const filter = filters.find((one) => (one["kinds"] as readonly number[] | undefined)?.includes(BUZZ_ANSWER_MARKER_KIND) === true);
+  return (filter?.["#h"] as readonly string[] | undefined)?.[0] ?? null;
+};
+
+/** The frames that end a request answered whole: the marker for `room` (none for `null`), then `EOSE`. */
+export const answeredEose = (id: string, room: string | null): unknown[][] =>
+  room === null ? [["EOSE", id]] : [["EVENT", id, answerMarker(room)], ["EOSE", id]];
 
 /**
  * A relay that keeps what it is sent and answers a `REQ` the way the live one does: stored events
@@ -123,7 +147,7 @@ export const storingRelay = (options: StoringRelayOptions = {}): StoringRelay =>
           const backlog = stored.filter((event) => filters.some((filter) => matches(filter, event)));
           queueMicrotask(() => {
             for (const event of backlog) say(connection, ["EVENT", id, event]);
-            say(connection, ["EOSE", id]);
+            for (const end of answeredEose(id, markerRoom(filters))) say(connection, end);
           });
         }
       },

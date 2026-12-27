@@ -40,6 +40,12 @@ export const BUZZ_SUBSCRIBER_CONFIG_FILENAME = "buzz-nostr-subscriber.json";
 
 /** Buzz carries a chat message as a NIP-C7 `kind 9`. Nothing else is subscribed to. */
 export const BUZZ_MENTION_KIND = 9;
+/**
+ * A room's metadata kind, asked as the last filter of every request (`limit: 1`). The relay runs a
+ * request's filters one after another and, when one fails, sends `EOSE` at once and skips the rest:
+ * only this event arriving before `EOSE` shows every filter was answered.
+ */
+export const BUZZ_ANSWER_MARKER_KIND = 39000;
 
 /** How far back an identity's own posts are asked for (#1608): a direct reply older than this closes nothing on a start. */
 export const OWN_POST_WINDOW_SECONDS = 30 * 24 * 60 * 60;
@@ -868,7 +874,7 @@ export type BuzzMentionStallReporter = (report: BuzzMentionStallReport) => void;
 /** A probe the relay ended with `CLOSED`, and the reason it gave, bounded and with control characters replaced. */
 export interface BuzzMentionProbeRefusal {
   readonly identity: string;
-  readonly kind: "HEAD" | "SWEEP";
+  readonly kind: "HEAD" | "SWEEP" | "SUBSCRIPTION" | "RECOVERY";
   readonly ageSeconds: number;
   readonly reason: string;
 }
@@ -1150,8 +1156,8 @@ export const nativeStallReporter: BuzzMentionStallReporter = (report) => {
 /** `process.stderr`: why the relay refused a probe, which nothing else records. */
 export const nativeProbeRefusalReporter: BuzzMentionProbeRefusalReporter = (refusal) => {
   process.stderr.write(
-    `${new Date().toISOString()} Buzz mention subscriber: ${refusal.identity}'s ${refusal.kind} liveness probe was ` +
-      `refused by the relay after ${refusal.ageSeconds}s with CLOSED: ${JSON.stringify(refusal.reason)}; ` +
+    `${new Date().toISOString()} Buzz mention subscriber: ${refusal.identity}'s ${refusal.kind} request was ` +
+      `refused by the relay after ${refusal.ageSeconds}s: ${JSON.stringify(refusal.reason)}; ` +
       "the next tick asks again.\n",
   );
 };
@@ -1476,7 +1482,12 @@ interface LivenessProbe {
   readonly sentAt: number;
   readonly framesAtSend: number;
   readonly returned: Map<string, number>;
+  /** Whether the answer marker arrived on it: an `EOSE` without it is a failed query, not an answer. */
+  marked?: boolean;
 }
+
+/** What a request's `EOSE` without the answer marker is reported as. */
+const QUERY_FAILED = "EOSE without the answer marker: a filter's query failed";
 
 interface SubscriptionDeps {
   readonly reportEventRefusal?: BuzzEventRefusalReporter;
@@ -1662,15 +1673,18 @@ class BuzzMentionSubscription {
    * replacement resumes at the page it was on, and live admissions never move it.
    */
   /** The unfinished recovery: what every page asks from, the next page's `until`, a full second asked alone, and when its first request was sent. */
-  #recovery: { since: number | null; until: number; second: number | null; readonly startedAt: number } | null = null;
+  #recovery: { since: number | null; until: number | null; second: number | null; readonly startedAt: number } | null = null;
   /**
    * The subscription's request until its `EOSE`: what it asked from, when, and what it returned. Kept
    * when the connection drops: a request the relay never finished is asked again from where it asked,
    * because a page comes newest first, and what it did deliver has moved `#since` past what it did not.
    */
-  #asked: { readonly since: number | null; readonly sentAt: number; readonly returned: Map<string, number> } | null = null;
-  /** The recovery page the current connection is asking, if any. */
-  #page: { readonly id: string; readonly until: number; readonly second: boolean; readonly returned: Map<string, number> } | null = null;
+  #asked: { readonly since: number | null; readonly sentAt: number; readonly returned: Map<string, number>; marked: boolean } | null = null;
+  /** The recovery page the current connection is asking, if any; none while a failed one waits for the next tick. */
+  #page: {
+    readonly id: string; readonly until: number | null; readonly second: boolean; readonly sentAt: number;
+    readonly returned: Map<string, number>; marked: boolean;
+  } | null = null;
   #pages = 0;
   readonly #pagePrefix = `back-${this.#subscriptionId}-`;
   /** Whether a recovery has completed in this process: only the first one is recorded. */
@@ -2145,6 +2159,11 @@ class BuzzMentionSubscription {
         return;
       }
     }
+    // A recovery page the relay failed or refused is asked again here, once a tick.
+    if (this.#subscribed && this.#recovery !== null && this.#page === null && this.#asked === null) {
+      this.#askPage(generation);
+      return;
+    }
     // Before the backlog is recovered there is nothing to compare a probe with; the bound above still
     // covers a handshake or a recovery the relay never finishes.
     if (!this.#caughtUp || this.#probe !== null || this.#probeFloor === null) return;
@@ -2360,6 +2379,14 @@ class BuzzMentionSubscription {
   #onProbeEnd(id: string, generation: number): BuzzMentionFrameOutcome {
     const probe = this.#outstanding(id);
     if (probe === null || !this.#isCurrent(generation)) return ACCEPTED;
+    // A failed query says nothing about delivery: dropped as a refused probe is, and asked next tick.
+    if (probe.marked !== true) {
+      if (probe === this.#probe) this.#probe = null;
+      else this.#retired.delete(probe.id);
+      this.#send(generation, JSON.stringify(["CLOSE", probe.id]));
+      this.#reportFailure(probe.kind, probe.sentAt, QUERY_FAILED);
+      return ACCEPTED;
+    }
     // Every probe asking this page, the one that ended included, is done with. What any of them found
     // missed is the page's (`cycle.missedFrom`), because the events they share are judged by whichever
     // saw them first.
@@ -2485,6 +2512,8 @@ class BuzzMentionSubscription {
       ...bounds,
       since: Math.max(since ?? 0, this.#deps.scheduler.nowSeconds() - OWN_POST_WINDOW_SECONDS),
     });
+    // Last, so it is answered only once every filter before it was (`BUZZ_ANSWER_MARKER_KIND`).
+    filters.push({ kinds: [BUZZ_ANSWER_MARKER_KIND], "#h": this.#rooms, limit: 1 });
     return filters;
   }
 
@@ -2575,7 +2604,7 @@ class BuzzMentionSubscription {
     this.#subscribed = true;
     const from = this.#since ?? this.#recordedStart();
     const since = this.#asked === null ? from : this.#asked.since === null || from === null ? null : Math.min(this.#asked.since, from);
-    this.#asked = { since, sentAt: this.#deps.scheduler.nowSeconds(), returned: new Map() };
+    this.#asked = { since, sentAt: this.#deps.scheduler.nowSeconds(), returned: new Map(), marked: false };
     this.#send(generation, JSON.stringify(["REQ", this.#subscriptionId,
       ...this.#filters(since, { limit: LIVENESS_PROBE_PAGE_LIMIT, until: null })]));
     return ACCEPTED;
@@ -2608,8 +2637,8 @@ class BuzzMentionSubscription {
     this.#pages += 1;
     const second = recovery.second !== null;
     const until = recovery.second ?? recovery.until;
-    this.#page = { id: `${this.#pagePrefix}${this.#pages}`, until, second, returned: new Map() };
-    const filters = second
+    this.#page = { id: `${this.#pagePrefix}${this.#pages}`, until, second, sentAt: this.#deps.scheduler.nowSeconds(), returned: new Map(), marked: false };
+    const filters = second && until !== null
       ? this.#filters(until, { limit: null, until })
       : this.#filters(recovery.since, { limit: LIVENESS_PROBE_PAGE_LIMIT, until });
     try {
@@ -2660,26 +2689,61 @@ class BuzzMentionSubscription {
     // worked". A stale EOSE says that about a connection that is gone, and would hand the live
     // one a backoff schedule earned by a dead peer.
     if (!this.#isCurrent(generation)) return rejected("unknown-subscription");
+    const asked = this.#asked;
+    if (asked !== null && !asked.marked) {
+      // A failed query, not an empty page. The live push is open, so the connection stays; what it
+      // asked becomes recovery from the newest page, asked on the next tick. Not an answer: the stall
+      // bound still replaces a connection whose queries keep failing.
+      this.#asked = null;
+      this.#keepRecovery(asked, null);
+      this.#reportFailure("SUBSCRIPTION", asked.sentAt, QUERY_FAILED);
+      return ACCEPTED;
+    }
     this.#attempt = 0;
     this.#answered();
-    const asked = this.#asked;
     if (asked === null) return ACCEPTED;
     this.#asked = null;
     const next = nextProbePage([...asked.returned.values()], null);
-    if (next !== "DONE" && next !== "SATURATED") {
-      const old = this.#recovery;
-      this.#recovery = old === null
-        ? { since: asked.since, until: next.until, second: null, startedAt: asked.sentAt }
-        : {
-            since: old.since === null || asked.since === null ? null : Math.min(old.since, asked.since),
-            until: Math.max(old.until, next.until),
-            second: null,
-            startedAt: old.startedAt,
-          };
-    }
+    if (next !== "DONE" && next !== "SATURATED") this.#keepRecovery(asked, next.until);
     if (this.#recovery === null) this.#recoveryDone(asked.sentAt);
     else this.#askPage(generation);
     return ACCEPTED;
+  }
+
+  /** Widens the recovery (or starts it) to what `asked` asked, down from `until` (`null`: the newest). */
+  #keepRecovery(asked: { readonly since: number | null; readonly sentAt: number }, until: number | null): void {
+    const old = this.#recovery;
+    this.#recovery = old === null
+      ? { since: asked.since, until, second: null, startedAt: asked.sentAt }
+      : {
+          since: old.since === null || asked.since === null ? null : Math.min(old.since, asked.since),
+          until: old.until === null || until === null ? null : Math.max(old.until, until),
+          second: null,
+          startedAt: old.startedAt,
+        };
+  }
+
+  /** Reports a request the relay failed or refused, once; nothing else records it. */
+  #reportFailure(kind: BuzzMentionProbeRefusal["kind"], sentAt: number, reason: string): void {
+    this.#deps.reportProbeRefusal({
+      identity: this.#ordinal,
+      kind,
+      ageSeconds: this.#deps.scheduler.nowSeconds() - sentAt,
+      reason: reason.replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, PROBE_REFUSAL_REASON_MAX),
+    });
+  }
+
+  /**
+   * A recovery page the relay failed (an `EOSE` without the marker) or refused (`CLOSED`): dropped, the
+   * recovery stays where it was and the next tick asks the same page again. The live subscription
+   * stays; this is not an answer, so the stall bound still covers a relay that keeps failing.
+   */
+  #pageFailed(generation: number, reason: string, close: boolean): void {
+    const page = this.#page;
+    if (page === null) return;
+    this.#page = null;
+    if (close) this.#send(generation, JSON.stringify(["CLOSE", page.id]));
+    this.#reportFailure("RECOVERY", page.sentAt, reason);
   }
 
   /**
@@ -2691,10 +2755,14 @@ class BuzzMentionSubscription {
     const page = this.#page;
     const recovery = this.#recovery;
     if (page === null || page.id !== id || recovery === null || !this.#isCurrent(generation)) return ACCEPTED;
+    if (!page.marked) {
+      this.#pageFailed(generation, QUERY_FAILED, true);
+      return ACCEPTED;
+    }
     this.#page = null;
     this.#answered();
     this.#send(generation, JSON.stringify(["CLOSE", id]));
-    if (page.second) {
+    if (page.second && page.until !== null) {
       recovery.second = null;
       recovery.until = page.until - 1;
     } else {
@@ -2706,7 +2774,7 @@ class BuzzMentionSubscription {
       if (next === "SATURATED") recovery.second = page.until;
       else recovery.until = next.until;
     }
-    if (recovery.second === null && recovery.until < (recovery.since ?? 0)) {
+    if (recovery.second === null && recovery.until !== null && recovery.until < (recovery.since ?? 0)) {
       this.#recoveryDone(recovery.startedAt);
       return ACCEPTED;
     }
@@ -2737,19 +2805,27 @@ class BuzzMentionSubscription {
       if (probe === null || !this.#isCurrent(generation)) return ACCEPTED;
       if (probe === this.#probe) this.#probe = null;
       else this.#retired.delete(probe.id);
-      this.#deps.reportProbeRefusal({
-        identity: this.#ordinal,
-        kind: probe.kind,
-        ageSeconds: this.#deps.scheduler.nowSeconds() - probe.sentAt,
-        reason: frame[2].replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, PROBE_REFUSAL_REASON_MAX),
-      });
+      this.#reportFailure(probe.kind, probe.sentAt, frame[2]);
       return ACCEPTED;
     }
-    // A refused recovery page ends what it was asking like a refused subscription: the replacement
-    // resumes the recovery at that page.
-    if (frame[1] !== this.#subscriptionId && frame[1] !== this.#page?.id) return rejected("unknown-subscription");
+    // A refused recovery page is a failed query (a newer relay's answer to one): the live subscription
+    // stays and the next tick asks the page again.
+    if (frame[1] === this.#page?.id) {
+      if (this.#isCurrent(generation)) this.#pageFailed(generation, frame[2], false);
+      return ACCEPTED;
+    }
+    if (frame[1] !== this.#subscriptionId) return rejected("unknown-subscription");
     this.#reconnect(generation);
     return rejected("unknown-subscription");
+  }
+
+  /** A signed metadata event of one of this identity's rooms: the answer marker. */
+  #isMarker(raw: unknown): boolean {
+    if (typeof raw !== "object" || raw === null || (raw as { kind?: unknown }).kind !== BUZZ_ANSWER_MARKER_KIND) return false;
+    const event = plainEventOf(raw);
+    if (event === null || !validateEvent(event)) return false;
+    const rooms = tagValues(event, "d");
+    return rooms.length === 1 && this.#rooms.includes(rooms[0]!) && verifyEvent(event);
   }
 
   async #onEvent(
@@ -2763,6 +2839,12 @@ class BuzzMentionSubscription {
     if (frame.length !== 3 || typeof frame[1] !== "string") {
       this.#reconnect(generation);
       return rejected("frame-not-a-message");
+    }
+    // The answer marker only says its request was answered whole; pushed live, it says nothing.
+    if (this.#isMarker(frame[2])) {
+      const marked = this.#page?.id === frame[1] ? this.#page : frame[1] === this.#subscriptionId ? this.#asked : this.#outstanding(frame[1]);
+      if (this.#subscribed && marked !== null) marked.marked = true;
+      return ACCEPTED;
     }
     // A probe's events are evidence about the subscription, never deliveries (#1283).
     if (this.#subscribed && this.#isProbe(frame[1])) return this.#onProbeEvent(frame[1], frame[2]);
