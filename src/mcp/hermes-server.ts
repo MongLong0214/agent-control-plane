@@ -427,14 +427,16 @@ export const createHermesMcpPort = (
       runId: string, escalationId: number, resolution: string, ceoSessionId: string, idempotencyKey: string,
       hermesTurn?: HermesAdmittedTurn,
       mcpFingerprint?: string,
+      waitUntil?: string,
     ) =>
       source.ceo.resolveEscalation(runId, resolution, ceoSessionId, {
         escalationId, idempotencyKey, ...(hermesTurn === undefined ? {} : { hermesTurn }),
         ...(mcpFingerprint === undefined ? {} : { mcpFingerprint }),
+        ...(waitUntil === undefined ? {} : { waitUntil }),
       }),
     replayEscalationResolution: (
       idempotencyKey: string,
-      request: { runId: string; escalationId: number; resolution: string },
+      request: { runId: string; escalationId: number; resolution: string; waitUntil?: string },
       ceoSessionId: string,
       mcpFingerprint: string,
     ) => source.ceo.escalationResolutionReplay(idempotencyKey, request, ceoSessionId, mcpFingerprint),
@@ -925,20 +927,24 @@ const createHermesServerFromPort = (
     "escalation_resolve",
     {
       description:
-        "Resolve a run's current open CTO escalation, named by its escalationId (run_get openEscalation, or the escalation notification). " +
-        `The run must be BLOCKED for a CEO decision. The resolution, non-blank and at most ${ESCALATION_RESOLUTION_MAX_LENGTH} characters, is delivered to the run's owner, and the run becomes ACTIVE.`,
-      inputSchema: { ...mutation, runId: z.string(), escalationId: z.number().int().positive(), resolution: z.string() },
+        "Resolve an open CTO escalation of a run, named by its escalationId (run_get openEscalation, or the escalation notification). " +
+        `The resolution, non-blank and at most ${ESCALATION_RESOLUTION_MAX_LENGTH} characters, is delivered to the run's owner. ` +
+        "A blocking escalation is answered while the run is BLOCKED for a CEO decision, and the run becomes ACTIVE; a non-blocking one is answered while the run is live, and leaves its state as it is. " +
+        "Optional waitUntil, an ISO-8601 instant with a zone offset later than now, states that the run is deliberately waiting until then: " +
+        "its no-progress stall deadline counts from that instant instead of its last progress, until the run progresses again.",
+      inputSchema: { ...mutation, runId: z.string(), escalationId: z.number().int().positive(), resolution: z.string(), waitUntil: z.string().optional() },
       annotations: KEYED,
     },
     async (args, extra) => guarded(async () => {
-      const requestDigest = escalationRequestDigestOf(args.runId, args.escalationId, args.resolution);
+      const requestDigest = escalationRequestDigestOf(args.runId, args.escalationId, args.resolution, args.waitUntil);
       const answer = <T>(decision: Decision<T>) =>
         respond({ ...decision, evidence: { ...decision.evidence, requestDigest } } as Decision<T>);
       const committed = (fingerprint: string): ToolResult | null => {
         const peer = authenticateMcpPeer(authenticate);
         if (!peer.allowed || !peer.value.sessionId) return null;
         const recorded = port.replayEscalationResolution(args.idempotencyKey,
-          { runId: args.runId, escalationId: args.escalationId, resolution: args.resolution }, peer.value.sessionId, fingerprint);
+          { runId: args.runId, escalationId: args.escalationId, resolution: args.resolution,
+            ...(args.waitUntil === undefined ? {} : { waitUntil: args.waitUntil }) }, peer.value.sessionId, fingerprint);
         return recorded ? answer(recorded) : null;
       };
       return write("escalation_resolve", args, extra, fingerprint => {
@@ -946,7 +952,7 @@ const createHermesServerFromPort = (
         if (!peer.allowed) return respond(peer);
         if (!peer.value.sessionId) return respond(deny(ReasonCode.MCP_PEER_UNAUTHENTICATED, "Hermes MCP peer has no session"));
         return answer(port.resolveEscalation(args.runId, args.escalationId, args.resolution,
-          peer.value.sessionId, args.idempotencyKey, admittedTurnOf(extra), fingerprint));
+          peer.value.sessionId, args.idempotencyKey, admittedTurnOf(extra), fingerprint, args.waitUntil));
       }, committed);
     }),
   );

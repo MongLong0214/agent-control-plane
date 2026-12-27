@@ -439,7 +439,8 @@ export class AgentOwnedWaits {
         blocker,
         effects: route.effects,
         deliveryTimeout: stall.kind === "outbox",
-        ...(owed?.episode != null ? { incidentEpisode: owed.episode } : {}),
+        ...(owed?.episode != null ? { incidentEpisode: owed.episode }
+          : stall.incidentEpisode !== undefined ? { incidentEpisode: stall.incidentEpisode } : {}),
         settlesOnProgress: true,
       });
       if (owed && decision.allowed) {
