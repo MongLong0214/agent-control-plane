@@ -223,8 +223,10 @@ const start = async (options: { ceoBoundBeforeCtoMs?: number } = {}) => {
       live().handlers.onFrame(JSON.stringify(["EVENT", subscription.subId, event]));
       await subscriber.settled();
     },
-    /** The relay drops the connection; the subscriber is down until `reconnect`. */
-    relayDrops: (): void => {
+    /** The relay ends its stored events, then drops the connection; the subscriber is down until `reconnect`. */
+    relayDrops: async (): Promise<void> => {
+      live().handlers.onFrame(JSON.stringify(["EOSE", subscription.subId]));
+      await subscriber.settled();
       live().handlers.onClose();
     },
     /** The subscriber's one reconnect timer fires and the new connection subscribes. */
@@ -378,7 +380,7 @@ describe("a Buzz mention signed before its role's binding generation", () => {
     const f = await start();
     try {
       // The subscriber's connection drops, and no CTO peer is attached either.
-      f.relayDrops();
+      await f.relayDrops();
       f.h.clock.advance(2 * 60_000);
       const whileAway = f.mention(f.owner, f.nowSeconds(), "자리 비운 동안 보낸 지시");
       // An hour passes before anything comes back. The floor is the binding, not the moment the
@@ -425,7 +427,7 @@ describe("a Buzz mention signed before its role's binding generation", () => {
       expect(f.socketsOpened()).toBe(1);
 
       // Cursor-trusted: the next connection asks from that event on, not for the whole history.
-      f.relayDrops();
+      await f.relayDrops();
       const filter = await f.reconnect();
       expect(filter["since"]).toBe(HISTORY_SECONDS);
     } finally {
@@ -502,7 +504,7 @@ describe("a mention admitted under an earlier binding generation, redelivered af
 
         // The relay drops; the reconnect asks from the admitted event on, inclusive, so the relay
         // hands that event back.
-        f.relayDrops();
+        await f.relayDrops();
         const filter = await f.reconnect();
         expect(filter["since"]).toBe(event.created_at);
 
@@ -519,7 +521,7 @@ describe("a mention admitted under an earlier binding generation, redelivered af
         expect(f.live().closed).toBe(false);
         expect(f.timersPending()).toBe(0);
         expect(f.socketsOpened()).toBe(2);
-        f.relayDrops();
+        await f.relayDrops();
         expect((await f.reconnect())["since"]).toBe(event.created_at);
       } finally {
         await f.close();
