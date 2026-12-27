@@ -59,6 +59,8 @@ export interface LocalWebSocketRelay {
    */
   failQueries: number;
   failAfterFirstFilter: boolean;
+  /** Pushed live on a failing `REQ`'s own subscription before that `EOSE`: it is open while its queries run. */
+  liveWhileFailing: BuzzMentionEvent | null;
   /** Frames one `REQ`'s stored events may fill before it stops with no `EOSE`, newest first; `null` (the default) for no bound. */
   sendBuffer: number | null;
   /** How the relay answers an `EVENT` a client publishes, with its `OK`, now or once a promise settles; `null` (the default) answers nothing. */
@@ -192,6 +194,7 @@ export const startLocalWebSocketRelay = async (
       if (relay.failQueries > 0) {
         relay.failQueries -= 1;
         if (relay.failAfterFirstFilter) for (const event of answer(filters.slice(0, 1))) say(connection, ["EVENT", id, event]);
+        if (relay.liveWhileFailing !== null) say(connection, ["EVENT", id, relay.liveWhileFailing]);
         say(connection, ["EOSE", id]);
         return;
       }
@@ -286,6 +289,7 @@ export const startLocalWebSocketRelay = async (
     sendBuffer: null,
     failQueries: 0,
     failAfterFirstFilter: false,
+    liveWhileFailing: null,
     onEvent: null,
     publish: (event, options) => {
       stored.push(event);

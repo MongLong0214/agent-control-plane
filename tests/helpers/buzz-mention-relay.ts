@@ -20,13 +20,16 @@ import {
 } from "../../src/buzz/buzz-mention-subscriber.ts";
 
 const MARKER_KEY = generateSecretKey();
+/** The relay's signed metadata for `room` as of `createdAt`: it signs a new one, and pushes it live, whenever the room changes. */
+export const roomMetadata = (room: string, createdAt: number): BuzzMentionEvent =>
+  finalizeEvent({ kind: BUZZ_ANSWER_MARKER_KIND, created_at: createdAt, tags: [["d", room]], content: "" }, MARKER_KEY);
 const markers = new Map<string, BuzzMentionEvent>();
 
 /** The relay's signed metadata event for `room`: what a subscriber's last filter asks, to know the answer is whole. */
 export const answerMarker = (room: string): BuzzMentionEvent => {
   let marker = markers.get(room);
   if (marker === undefined) {
-    marker = finalizeEvent({ kind: BUZZ_ANSWER_MARKER_KIND, created_at: 1_700_000_000, tags: [["d", room]], content: "" }, MARKER_KEY);
+    marker = roomMetadata(room, 1_700_000_000);
     markers.set(room, marker);
   }
   return marker;

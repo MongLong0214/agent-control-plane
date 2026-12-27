@@ -43,7 +43,10 @@ export const BUZZ_MENTION_KIND = 9;
 /**
  * A room's metadata kind, asked as the last filter of every request (`limit: 1`). The relay runs a
  * request's filters one after another and, when one fails, sends `EOSE` at once and skips the rest:
- * only this event arriving before `EOSE` shows every filter was answered.
+ * only this event arriving before `EOSE` shows every filter was answered. It must also have been signed
+ * `LIVENESS_PROBE_GRACE_SECONDS` before the request was: the relay signs a new one whenever the room
+ * changes and pushes it live on the same request, whose queries may then fail. A room changed just
+ * before a request therefore reads as a failed query, and the next tick asks again.
  */
 export const BUZZ_ANSWER_MARKER_KIND = 39000;
 
@@ -163,6 +166,13 @@ export const PRECEDES_BINDING_RECORD_LIMIT = 64;
  * past it is `STALE` in health and doctor.
  */
 export const SUBSCRIPTION_LIVENESS_BOUND_SECONDS = 90;
+
+/**
+ * How long a connection that still delivers live mentions may go with no stored query answered before
+ * that is reported (`HISTORY_FAILING`): five ticks' queries in a row. Longer than the stall bound,
+ * because nothing is lost meanwhile, and a relay that is only briefly failing answers one of them.
+ */
+export const HISTORY_FAILING_BOUND_SECONDS = 180;
 
 /**
  * How long a probe may go unanswered before the next tick retires it and asks again: less than the
@@ -842,18 +852,22 @@ export type BuzzMentionAdmissionReporter = (change: BuzzMentionAdmissionChange) 
  */
 export type BuzzMentionStallCause = "UNANSWERED" | "MISSED_EVENTS" | "UNCERTIFIED";
 
-/** One identity's subscription found stalled and replaced (#1283). The first of an outage only. */
+/**
+ * One identity's subscription found stalled and replaced (#1283), the first of an outage only; or, as
+ * `HISTORY_FAILING`, one that still delivers live while no query for stored mentions has been answered
+ * for `HISTORY_FAILING_BOUND_SECONDS`: not replaced, and reported once until one is answered.
+ */
 export interface BuzzMentionStallReport {
   /** The identity's ordinal in the config, `identities[<n>]`. Never its key path. */
   readonly identity: string;
   /** The channel identity. Public material: it is the `p` tag on the wire. */
   readonly identityPubkey: string;
   readonly roleKey: string | null;
-  readonly cause: BuzzMentionStallCause;
-  /** Seconds the connection had gone without an answer when the stall was found. */
+  readonly cause: BuzzMentionStallCause | "HISTORY_FAILING";
+  /** Seconds the connection (for `HISTORY_FAILING`, its stored queries) had gone without an answer when this was found. */
   readonly quietSeconds: number;
   readonly boundSeconds: number;
-  /** Local seconds the outage was found: the episode's identity, until a clean probe sweep ends it. */
+  /** Local seconds this was found: the episode's identity, until a clean probe sweep (or an answered query) ends it. */
   readonly outageSinceSeconds: number;
   /**
    * For `UNANSWERED`: the newest probe still waiting for its answer on the connection, its age and how
@@ -919,6 +933,8 @@ export interface BuzzMentionIdentityLiveness {
   readonly lastStall: { readonly atSeconds: number; readonly cause: BuzzMentionStallCause } | null;
   /** Local seconds the current outage was found; `null` once a probe sweep came back clean. */
   readonly outageSinceSeconds: number | null;
+  /** Local seconds its stored queries were found failing while live mentions still arrive; `null` once one is answered. */
+  readonly historyFailingSinceSeconds: number | null;
 }
 
 export interface BuzzMentionLivenessSnapshot {
@@ -1139,6 +1155,14 @@ const nativeAdmissionReporter: BuzzMentionAdmissionReporter = (change) => {
  * silence this report exists to end, spelled differently. Health and doctor carry the rest.
  */
 export const nativeStallReporter: BuzzMentionStallReporter = (report) => {
+  if (report.cause === "HISTORY_FAILING") {
+    process.stderr.write(
+      `${new Date().toISOString()} Buzz mention subscriber: ${report.identity} (${report.identityPubkey}) ` +
+        `still delivers live mentions, but no query for stored ones was answered for ${report.quietSeconds}s ` +
+        `(bound ${report.boundSeconds}s); each tick asks again.\n`,
+    );
+    return;
+  }
   const probe = report.probe === null
     ? "no probe was waiting for an answer"
     : `its ${report.probe.kind} probe had waited ${report.probe.ageSeconds}s, ` +
@@ -1707,6 +1731,10 @@ class BuzzMentionSubscription {
    * notice is the incident route's to keep owing (`BuzzMentionStallRouter`), not this field's.
    */
   #outageSince: number | null = null;
+  /** Local seconds the current connection opened or a stored query was last answered whole. Live mentions never move it. */
+  #historyAt = 0;
+  /** Since when stored queries are reported failing while live mentions arrive; ended by the next answered one, on any connection. */
+  #historyFailingSince: number | null = null;
 
   constructor(
     deps: SubscriptionDeps,
@@ -1894,6 +1922,7 @@ class BuzzMentionSubscription {
     // A new connection gets the whole bound to authenticate and reach EOSE, counted from now; a
     // handshake the relay never answers is a stall like any other.
     this.#heardAt = this.#deps.scheduler.nowSeconds();
+    this.#historyAt = this.#heardAt;
     // The first connection's own request reaches everything published before it: the first sweep
     // looks back from here.
     this.#lookbackFrom ??= this.#heardAt;
@@ -2138,6 +2167,12 @@ class BuzzMentionSubscription {
         waiting === undefined ? null : { kind: waiting.kind, ageSeconds: now - waiting.sentAt, framesSince: this.#frames - waiting.framesAtSend });
       return;
     }
+    // Live mentions answer the bound above, so stored queries that all fail under them are found here.
+    // The connection stays, since it delivers. An open outage already says more than this would.
+    if (this.#outageSince === null && this.#historyFailingSince === null && now - this.#historyAt >= HISTORY_FAILING_BOUND_SECONDS) {
+      this.#historyFailingSince = now;
+      this.#reportIncident("HISTORY_FAILING", now - this.#historyAt, now, null);
+    }
     // One probe asked at a time. One unanswered since before this tick is retired, and this tick asks
     // again: the head check's page it was on, or, after a sweep page, a new head check, which sends
     // that sweep page again once it comes back clean. One the relay refused was dropped when it was.
@@ -2238,6 +2273,7 @@ class BuzzMentionSubscription {
       stalls: this.#stalls,
       lastStall: this.#lastStall,
       outageSinceSeconds: this.#outageSince,
+      historyFailingSinceSeconds: admitted ? this.#historyFailingSince : null,
     };
   }
 
@@ -2246,6 +2282,12 @@ class BuzzMentionSubscription {
     const now = this.#deps.scheduler.nowSeconds();
     this.#heardAt = now;
     this.#answeredAt = now;
+  }
+
+  /** A stored query was answered whole: whatever was reported about them failing is over. */
+  #historyAnswered(): void {
+    this.#historyAt = this.#deps.scheduler.nowSeconds();
+    this.#historyFailingSince = null;
   }
 
   /** Records an event the subscription delivered, for the probe; dropped only below every later sweep. */
@@ -2296,24 +2338,29 @@ class BuzzMentionSubscription {
     if (missedFrom !== null && this.#since !== null) this.#since = Math.min(this.#since, missedFrom);
     if (this.#outageSince === null) {
       this.#outageSince = now;
-      const report: BuzzMentionStallReport = {
-        identity: this.#ordinal,
-        identityPubkey: this.#pubkey,
-        roleKey: this.#binding?.roleKey ?? null,
-        cause,
-        quietSeconds,
-        boundSeconds: SUBSCRIPTION_LIVENESS_BOUND_SECONDS,
-        outageSinceSeconds: now,
-        probe,
-      };
-      this.#deps.reportStall(report);
-      // Offered once: the route records it as owed and keeps offering it, from its own durable
-      // record, until it is taken. Its failure is its own, and never stops this subscription.
-      try {
-        this.#deps.routeStall?.offer(report);
-      } catch {
-        /* the route reports its own refusals */
-      }
+      this.#reportIncident(cause, quietSeconds, now, probe);
+    }
+  }
+
+  /** Reports an outage or a failing history, found `since`, and offers it to the incident route. */
+  #reportIncident(cause: BuzzMentionStallReport["cause"], quietSeconds: number, since: number, probe: BuzzMentionProbeState | null): void {
+    const report: BuzzMentionStallReport = {
+      identity: this.#ordinal,
+      identityPubkey: this.#pubkey,
+      roleKey: this.#binding?.roleKey ?? null,
+      cause,
+      quietSeconds,
+      boundSeconds: cause === "HISTORY_FAILING" ? HISTORY_FAILING_BOUND_SECONDS : SUBSCRIPTION_LIVENESS_BOUND_SECONDS,
+      outageSinceSeconds: since,
+      probe,
+    };
+    this.#deps.reportStall(report);
+    // Offered once: the route records it as owed and keeps offering it, from its own durable
+    // record, until it is taken. Its failure is its own, and never stops this subscription.
+    try {
+      this.#deps.routeStall?.offer(report);
+    } catch {
+      /* the route reports its own refusals */
     }
   }
 
@@ -2387,6 +2434,7 @@ class BuzzMentionSubscription {
       this.#reportFailure(probe.kind, probe.sentAt, QUERY_FAILED);
       return ACCEPTED;
     }
+    this.#historyAnswered();
     // Every probe asking this page, the one that ended included, is done with. What any of them found
     // missed is the page's (`cycle.missedFrom`), because the events they share are judged by whichever
     // saw them first.
@@ -2702,6 +2750,7 @@ class BuzzMentionSubscription {
     this.#attempt = 0;
     this.#answered();
     if (asked === null) return ACCEPTED;
+    this.#historyAnswered();
     this.#asked = null;
     const next = nextProbePage([...asked.returned.values()], null);
     if (next !== "DONE" && next !== "SATURATED") this.#keepRecovery(asked, next.until);
@@ -2761,6 +2810,7 @@ class BuzzMentionSubscription {
     }
     this.#page = null;
     this.#answered();
+    this.#historyAnswered();
     this.#send(generation, JSON.stringify(["CLOSE", id]));
     if (page.second && page.until !== null) {
       recovery.second = null;
@@ -2819,13 +2869,13 @@ class BuzzMentionSubscription {
     return rejected("unknown-subscription");
   }
 
-  /** A signed metadata event of one of this identity's rooms: the answer marker. */
-  #isMarker(raw: unknown): boolean {
-    if (typeof raw !== "object" || raw === null || (raw as { kind?: unknown }).kind !== BUZZ_ANSWER_MARKER_KIND) return false;
+  /** When the relay signed `raw`, if it is the metadata of one of this identity's rooms (`BUZZ_ANSWER_MARKER_KIND`); else `null`. */
+  #markerSignedAt(raw: unknown): number | null {
+    if (typeof raw !== "object" || raw === null || (raw as { kind?: unknown }).kind !== BUZZ_ANSWER_MARKER_KIND) return null;
     const event = plainEventOf(raw);
-    if (event === null || !validateEvent(event)) return false;
+    if (event === null || !validateEvent(event)) return null;
     const rooms = tagValues(event, "d");
-    return rooms.length === 1 && this.#rooms.includes(rooms[0]!) && verifyEvent(event);
+    return rooms.length === 1 && this.#rooms.includes(rooms[0]!) && verifyEvent(event) ? event.created_at : null;
   }
 
   async #onEvent(
@@ -2841,9 +2891,10 @@ class BuzzMentionSubscription {
       return rejected("frame-not-a-message");
     }
     // The answer marker only says its request was answered whole; pushed live, it says nothing.
-    if (this.#isMarker(frame[2])) {
-      const marked = this.#page?.id === frame[1] ? this.#page : frame[1] === this.#subscriptionId ? this.#asked : this.#outstanding(frame[1]);
-      if (this.#subscribed && marked !== null) marked.marked = true;
+    const signedAt = this.#markerSignedAt(frame[2]);
+    if (signedAt !== null) {
+      const request = this.#page?.id === frame[1] ? this.#page : frame[1] === this.#subscriptionId ? this.#asked : this.#outstanding(frame[1]);
+      if (this.#subscribed && request !== null && signedAt <= request.sentAt - LIVENESS_PROBE_GRACE_SECONDS) request.marked = true;
       return ACCEPTED;
     }
     // A probe's events are evidence about the subscription, never deliveries (#1283).
