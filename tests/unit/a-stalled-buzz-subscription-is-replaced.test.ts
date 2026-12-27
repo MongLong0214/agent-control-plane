@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 
 import {
+  BUZZ_ANSWER_MARKER_KIND,
   LIVENESS_PROBE_PAGE_LIMIT,
   nativeRelaySocketFactory,
   type BuzzMentionEvent,
@@ -388,6 +389,7 @@ describe("a Buzz subscription that stops being answered on an open connection (#
         { kinds: [9], "#p": [f.cto.pubkey], "#h": [ROOM], since: 0, limit: LIVENESS_PROBE_PAGE_LIMIT },
         { kinds: [9], authors: [f.owner.pubkey], "#h": [ROOM], since: 0, limit: LIVENESS_PROBE_PAGE_LIMIT },
         { kinds: [9], authors: [f.cto.pubkey], "#h": [ROOM], since: expect.any(Number), limit: LIVENESS_PROBE_PAGE_LIMIT },
+        { kinds: [BUZZ_ANSWER_MARKER_KIND], "#h": [ROOM], limit: 1 },
       ]);
       // Each probe is closed once the relay ends it; the subscription itself stays open.
       expect(connection.closes).toEqual(probes.map((probe) => probe.id));
@@ -744,7 +746,8 @@ describe("one probe the relay refuses or leaves unanswered is asked again, withi
       expect(f.stalls).toEqual([]);
       await f.tick();
       expect(f.stalls).toEqual([expect.objectContaining({
-        cause: "UNANSWERED", quietSeconds: 90, probe: { kind: "HEAD", ageSeconds: 30, framesSince: 0 },
+        // The one frame is the probe's answer marker, sent before the withheld EOSE.
+        cause: "UNANSWERED", quietSeconds: 90, probe: { kind: "HEAD", ageSeconds: 30, framesSince: 1 },
       })]);
       // The subscription, then one probe a tick until the bound.
       expect(connection.requests).toHaveLength(3);

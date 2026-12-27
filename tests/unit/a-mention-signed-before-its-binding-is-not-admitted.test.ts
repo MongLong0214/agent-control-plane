@@ -30,6 +30,7 @@ import {
 } from "../../src/ingress/buzz-message.ts";
 import { ingressSignature } from "../../src/ingress/ingress-guard.ts";
 import { MessageKind } from "../../src/outbox/envelope.ts";
+import { answeredEose } from "../helpers/buzz-mention-relay.ts";
 import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
 import { makeHarness, registerFixtureProject } from "../helpers/harness.ts";
 
@@ -225,7 +226,7 @@ const start = async (options: { ceoBoundBeforeCtoMs?: number } = {}) => {
     },
     /** The relay ends its stored events, then drops the connection; the subscriber is down until `reconnect`. */
     relayDrops: async (): Promise<void> => {
-      live().handlers.onFrame(JSON.stringify(["EOSE", subscription.subId]));
+      for (const end of answeredEose(subscription.subId, PROJECT_ROOM)) live().handlers.onFrame(JSON.stringify(end));
       await subscriber.settled();
       live().handlers.onClose();
     },

@@ -4,6 +4,7 @@ import { createServer as createTlsServer } from "node:https";
 import type { AddressInfo, Socket } from "node:net";
 
 import type { BuzzMentionEvent } from "../../src/buzz/buzz-mention-subscriber.ts";
+import { answeredEose, markerRoom } from "./buzz-mention-relay.ts";
 
 /**
  * A relay on a real loopback TCP socket (#1283), speaking just enough RFC 6455, NIP-01 and NIP-42
@@ -52,6 +53,12 @@ export interface LocalWebSocketRelay {
    * A `REQ` past it is ended with `CLOSED` and `restricted: too many subscriptions`, as a relay does.
    */
   maxSubscriptionsPerConnection: number | null;
+  /**
+   * How many of the next `REQ`s fail as the live relay fails a query: `EOSE` at once, no answer marker.
+   * With `failAfterFirstFilter`, the first filter's events are sent before that `EOSE`.
+   */
+  failQueries: number;
+  failAfterFirstFilter: boolean;
   /** Frames one `REQ`'s stored events may fill before it stops with no `EOSE`, newest first; `null` (the default) for no bound. */
   sendBuffer: number | null;
   /** How the relay answers an `EVENT` a client publishes, with its `OK`, now or once a promise settles; `null` (the default) answers nothing. */
@@ -182,16 +189,25 @@ export const startLocalWebSocketRelay = async (
       }
       connection.requests.push({ id, filters });
       connection.subscriptions.set(id, filters);
+      if (relay.failQueries > 0) {
+        relay.failQueries -= 1;
+        if (relay.failAfterFirstFilter) for (const event of answer(filters.slice(0, 1))) say(connection, ["EVENT", id, event]);
+        say(connection, ["EOSE", id]);
+        return;
+      }
+      // The answer marker comes last, after every filter's results, as on the live relay.
+      const ends = answeredEose(id, markerRoom(filters));
       const bound = relay.sendBuffer;
       if (bound !== null) {
         // As the live relay: stored events newest first into a bounded send buffer, and at the bound
         // the request stops there, with no `EOSE`.
         const newest = answer(filters).sort((a, b) => b.created_at - a.created_at);
         for (const event of newest.slice(0, bound)) say(connection, ["EVENT", id, event]);
-        if (newest.length >= bound) return;
+        if (newest.length + ends.length - 1 >= bound) return;
       } else {
         for (const event of answer(filters)) say(connection, ["EVENT", id, event]);
       }
+      for (const end of ends.slice(0, -1)) say(connection, end);
       if (connection.withholdEose > 0) {
         connection.withholdEose -= 1;
         connection.withheld.push(id);
@@ -268,6 +284,8 @@ export const startLocalWebSocketRelay = async (
     silentForNewConnections: false,
     maxSubscriptionsPerConnection: null,
     sendBuffer: null,
+    failQueries: 0,
+    failAfterFirstFilter: false,
     onEvent: null,
     publish: (event, options) => {
       stored.push(event);
