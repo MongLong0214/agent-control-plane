@@ -15,7 +15,7 @@ import { channelQueueDepsFor } from "../../src/ingress/owner-message-ledger.ts";
 import { createBuzzMessageIngress, startDaemonBuzzMentionSubscriber } from "../../src/buzz/buzz-daemon.ts";
 import { Role, SessionLifecycle } from "../../src/domain/types.ts";
 import { buzzMessageEventId } from "../../src/ingress/buzz-message.ts";
-import { channelKey, signedMention, writeSubscriberConfig } from "../helpers/buzz-mention-relay.ts";
+import { channelKey, roomMetadata, signedMention, writeSubscriberConfig } from "../helpers/buzz-mention-relay.ts";
 import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
 import { makeHarness } from "../helpers/harness.ts";
 import { startLocalWebSocketRelay, type LocalRelayConnection } from "../helpers/local-websocket-relay.ts";
@@ -374,6 +374,27 @@ describe("a relay query that failed is not an empty page", () => {
       f.fireTimers();
       await f.waitFor("every mention admitted", () => f.delivered().length >= events.length);
       expectEachOnce(f, events);
+    } finally {
+      await f.close();
+    }
+  });
+
+  it("(i) room metadata pushed live while the query fails is not its answer: nothing recorded, all recovered on the next tick", { timeout: 120_000 }, async () => {
+    const f = await start();
+    try {
+      const point = await recordPoint(f);
+      const events = backlog(f, point + 10, 50);
+      f.h.clock.advance(3 * DAY * 1_000);
+      f.relay.failQueries = 1;
+      f.relay.liveWhileFailing = roomMetadata(ROOM, f.nowSeconds());
+      await f.begin();
+      await f.quiet();
+      expect(f.points()).toHaveLength(1);
+      expect(f.refusals).toEqual([expect.objectContaining({ kind: "SUBSCRIPTION" })]);
+      await f.tick();
+      await f.quiet();
+      expectEachOnce(f, events);
+      expect(f.points()).toHaveLength(2);
     } finally {
       await f.close();
     }

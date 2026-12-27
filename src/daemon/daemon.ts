@@ -2189,9 +2189,34 @@ export class Daemon {
    */
   private buzzMentionLivenessFindings(): Finding[] {
     const liveness = this.#buzzMentionReceipt?.counters().liveness;
-    const stale = liveness?.identities.filter((one) => one.state === "STALE") ?? [];
-    if (liveness === undefined || stale.length === 0) return [];
-    return [{
+    if (liveness === undefined) return [];
+    const findings: Finding[] = [];
+    const failing = liveness.identities.filter((one) => one.historyFailingSinceSeconds !== null);
+    if (failing.length > 0) {
+      findings.push({
+        code: "BUZZ_MENTION_HISTORY_FAILING",
+        severity: "WARN",
+        scope: "buzz",
+        blocking: false,
+        confidence: "HIGH",
+        observedEvidence: {
+          failingIdentities: failing.map((one) => ({
+            identity: one.identity,
+            identityPubkey: one.identityPubkey,
+            roleKey: one.roleKey,
+            historyFailingSinceSeconds: one.historyFailingSinceSeconds,
+          })),
+        },
+        recommendedAction:
+          "the relay delivers new mentions to these identities but has answered none of their queries for stored " +
+          "ones for minutes, so a mention missed while they were not connected waits. Check the relay's " +
+          "database and its log for failed historical queries. The subscriber asks again on every health tick, " +
+          "and this clears with the first query answered; a daemon restart is not needed for that",
+      });
+    }
+    const stale = liveness.identities.filter((one) => one.state === "STALE");
+    if (stale.length === 0) return findings;
+    return [...findings, {
       code: "BUZZ_MENTION_SUBSCRIBER_STALE",
       severity: "ERROR",
       scope: "buzz",

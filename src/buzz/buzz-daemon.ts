@@ -973,20 +973,28 @@ type BuzzMentionStallNotice = Pick<
   "identity" | "roleKey" | "cause" | "quietSeconds" | "boundSeconds" | "outageSinceSeconds"
 >;
 
+/** The code a notice and its owed record carry: doctor's finding of the same name says whether it is still open. */
+const buzzMentionStallCode = (cause: BuzzMentionStallNotice["cause"]): string =>
+  cause === "HISTORY_FAILING" ? "BUZZ_MENTION_HISTORY_FAILING" : "BUZZ_MENTION_SUBSCRIBER_STALE";
+
 /**
  * The notice's payload. One function for the first offer and every retry, so a notice delivered after
  * a restart says what it would have said at once, under the same outbox idempotency key.
  */
 const buzzMentionStallNoticePayload = (notice: BuzzMentionStallNotice): Record<string, unknown> => ({
-  code: "BUZZ_MENTION_SUBSCRIBER_STALE",
+  code: buzzMentionStallCode(notice.cause),
   identity: notice.identity,
   roleKey: notice.roleKey,
   cause: notice.cause,
   quietSeconds: notice.quietSeconds,
   boundSeconds: notice.boundSeconds,
   outageSinceSeconds: notice.outageSinceSeconds,
-  whyItMatters:
-    `Buzz mentions for ${notice.roleKey ?? notice.identity} are not being delivered: ` +
+  whyItMatters: notice.cause === "HISTORY_FAILING"
+    ? `New Buzz mentions for ${notice.roleKey ?? notice.identity} still arrive, but no query for stored ones was answered ` +
+      `for ${notice.quietSeconds}s: one missed while the daemon was not connected waits until a query succeeds. The daemon ` +
+      "asks again on every health tick and has not moved its recovery point; doctor's BUZZ_MENTION_HISTORY_FAILING " +
+      "finding says whether it is still open."
+    : `Buzz mentions for ${notice.roleKey ?? notice.identity} are not being delivered: ` +
     (notice.cause === "UNANSWERED"
       ? `the relay had not answered its subscription for ${notice.quietSeconds}s on an open connection.`
       : notice.cause === "MISSED_EVENTS"
@@ -1089,7 +1097,7 @@ const buzzMentionStallRoute = (cp: ControlPlane): BuzzMentionStallRouter => {
           runId: null,
           roleKey: notice.roleKey,
           evidence: {
-            code: "BUZZ_MENTION_SUBSCRIBER_STALE",
+            code: buzzMentionStallCode(notice.cause),
             identity: notice.identity,
             cause: notice.cause,
             quietSeconds: notice.quietSeconds,

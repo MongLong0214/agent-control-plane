@@ -51,6 +51,7 @@ const PROJECT = "stall-project";
 const ROOM = "room-stall";
 const ROLE_KEY = roleKeyFor(Role.PRIMARY_CTO, { projectId: PROJECT });
 const STALE = "BUZZ_MENTION_SUBSCRIBER_STALE";
+const HISTORY_FAILING = "BUZZ_MENTION_HISTORY_FAILING";
 const PEER: AuthenticatedOperatorPeer = {
   channel: "cli",
   peerId: "cli:fixture-operator",
@@ -265,7 +266,7 @@ const startDoctor = async (f: Awaited<ReturnType<typeof start>>) => {
   daemon.setBuzzMentionReceipt({ configuredIdentities: f.subscriber.socketCount, counters: () => f.subscriber.counters() });
   let doctorRuns = 0;
   return {
-    staleFindings: async () => {
+    staleFindings: async (code = STALE) => {
       doctorRuns += 1;
       const response = await daemon.handleOperatorRequest(
         { requestId: `doctor-${doctorRuns}`, method: OPERATOR_METHOD.DOCTOR_RUN, params: { scope: "system" } },
@@ -273,7 +274,7 @@ const startDoctor = async (f: Awaited<ReturnType<typeof start>>) => {
       );
       expect(response.allowed).toBe(true);
       return (response as { value: { findings: Array<{ code: string; severity: string; observedEvidence: Record<string, unknown> }> } })
-        .value.findings.filter((finding) => finding.code === STALE);
+        .value.findings.filter((finding) => finding.code === code);
     },
     healthLiveness: () => {
       daemon.writeHealth(null);
@@ -800,7 +801,9 @@ describe("one probe the relay refuses or leaves unanswered is asked again, withi
         f.relay.publish(pushed);
         await f.waitFor(`mention ${tick} admitted`, () => f.inboundFor(pushed.id).length === 1);
       }
-      expect(f.stalls).toEqual([]);
+      // Never stalled, and told once that no stored query is being answered.
+      expect(f.liveness()?.identities[0]).toMatchObject({ state: "LIVE", stalls: 0 });
+      expect(f.stalls).toEqual([expect.objectContaining({ cause: "HISTORY_FAILING" })]);
       expect(connection.requests).toHaveLength(9);
       // Each retired probe is closed once it is older than the bound: the subscription and at most three probes stay open.
       expect(connection.closes).toEqual(connection.requests.slice(1, 6).map((request) => request.id));
@@ -834,6 +837,60 @@ describe("one probe the relay refuses or leaves unanswered is asked again, withi
       await f.waitFor("the missed mention admitted", () => f.inboundFor(missed.id).length === 1);
       expect(f.wakes).toEqual([missed.id]);
     } finally {
+      await f.close();
+    }
+  });
+});
+
+describe("stored queries that keep failing while live mentions still arrive", () => {
+  it("are one warning of their own per episode, never a stall, and it clears once a query is answered", async () => {
+    const f = await start(ONE_CTO, { ceo: true });
+    const doctor = await startDoctor(f);
+    try {
+      /** One health tick, then a live mention that arrives. */
+      const tickWithMention = async (text: string): Promise<void> => {
+        await f.tick();
+        const pushed = f.mention(text);
+        f.relay.publish(pushed);
+        await f.waitFor(`${text} admitted`, () => f.inboundFor(pushed.id).length === 1);
+      };
+      // Failures shorter than the bound are logged and nothing more.
+      f.relay.failQueries = 4;
+      for (let tick = 0; tick < 6; tick += 1) await tickWithMention(`transient ${tick}`);
+      expect(f.refusals).toHaveLength(4);
+      expect(f.stalls).toEqual([]);
+
+      f.relay.failQueries = 1_000;
+      for (let tick = 0; tick < 8; tick += 1) await tickWithMention(`failing ${tick}`);
+      expect(f.stalls).toEqual([
+        expect.objectContaining({ identity: "identities[0]", roleKey: ROLE_KEY, cause: "HISTORY_FAILING", quietSeconds: 180, boundSeconds: 180 }),
+      ]);
+      const since = f.stalls[0]!.outageSinceSeconds;
+      expect(f.liveness()).toMatchObject({ staleIdentities: 0, identities: [{ state: "LIVE", stalls: 0, historyFailingSinceSeconds: since }] });
+      expect(f.relay.connections).toHaveLength(1);
+      const notice = (at: number) => ({
+        runId: null,
+        payload: expect.objectContaining({ code: HISTORY_FAILING, identity: "identities[0]", roleKey: ROLE_KEY, outageSinceSeconds: at }),
+      });
+      const notices = () => f.ceoNotices().filter((one) => one.payload["code"] === HISTORY_FAILING || one.payload["code"] === STALE);
+      expect(notices()).toEqual([notice(since)]);
+      expect(await doctor.staleFindings(HISTORY_FAILING)).toEqual([expect.objectContaining({
+        severity: "WARN",
+        observedEvidence: expect.objectContaining({ failingIdentities: [expect.objectContaining({ roleKey: ROLE_KEY, historyFailingSinceSeconds: since })] }),
+      })]);
+      expect(await doctor.staleFindings()).toEqual([]);
+
+      f.relay.failQueries = 0;
+      await f.tick();
+      expect(f.liveness()?.identities[0]).toMatchObject({ state: "LIVE", historyFailingSinceSeconds: null });
+      expect(await doctor.staleFindings(HISTORY_FAILING)).toEqual([]);
+
+      f.relay.failQueries = 1_000;
+      for (let tick = 0; tick < 6; tick += 1) await tickWithMention(`failing again ${tick}`);
+      expect(f.stalls).toHaveLength(2);
+      expect(notices()).toEqual([notice(since), notice(f.stalls[1]!.outageSinceSeconds)]);
+    } finally {
+      await doctor.stop();
       await f.close();
     }
   });
