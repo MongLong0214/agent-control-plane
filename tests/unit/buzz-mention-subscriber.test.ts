@@ -779,8 +779,9 @@ describe("the buzz mention subscriber's relay protocol", () => {
       expect(req[2]["kinds"]).toEqual([BUZZ_MENTION_KIND]);
       expect(req[2]["#p"]).toEqual([identity.pubkey]);
       expect(req[2]["#h"]).toEqual([ROOM]);
-      // No `since` on a first connection: there is no durable cursor to read one from.
-      expect(Object.keys(req[2])).toEqual(["kinds", "#p", "#h"]);
+      // No `since` on a first connection with no recorded recovery point; one page, so a relay's
+      // bounded send buffer cannot cut the answer off before its EOSE.
+      expect(Object.keys(req[2])).toEqual(["kinds", "#p", "#h", "limit"]);
     } finally {
       handle.close();
     }
@@ -1036,6 +1037,7 @@ describe("the buzz mention subscriber's relay protocol", () => {
         createdAt: 1_800_000_700,
       });
       first.handlers.onFrame(frame(["EVENT", subId, event]));
+      first.handlers.onFrame(frame(["EOSE", subId]));
       await handle.settled();
 
       // The mark still moves: `since` is inclusive, so a replay whose mark never advanced would
@@ -1147,6 +1149,7 @@ describe("the buzz mention subscriber's relay protocol", () => {
           }),
         ]),
       );
+      first.handlers.onFrame(frame(["EOSE", subId]));
       await handle.settled();
 
       first.handlers.onClose();

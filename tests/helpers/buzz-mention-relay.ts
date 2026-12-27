@@ -75,7 +75,8 @@ const matches = (filter: Record<string, unknown>, event: BuzzMentionEvent): bool
     if (wanted && !tagValues(event, name).some((value) => wanted.includes(value))) return false;
   }
   const since = filter["since"];
-  return typeof since !== "number" || event.created_at >= since;
+  const until = filter["until"];
+  return (typeof since !== "number" || event.created_at >= since) && (typeof until !== "number" || event.created_at <= until);
 };
 
 export const storingRelay = (options: StoringRelayOptions = {}): StoringRelay => {

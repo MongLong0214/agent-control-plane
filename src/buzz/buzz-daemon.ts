@@ -10,7 +10,7 @@ import { BuzzBindChallenges, buzzBindContentOf } from "./buzz-bind-challenge.ts"
 import { watchChannelReceipts, type ChannelQueueDeps } from "./buzz-channel-queue.ts";
 import { REPLY_KIND_TAG, replyParentOf } from "./buzz-channel.ts";
 import { appendChannelInbox } from "./buzz-channel-files.ts";
-import { BUZZ_MENTION_ADDRESSED_TO, nativeStallReporter, startBuzzMentionSubscriberFromStateDir, type BuzzMentionAdmission, type BuzzMentionAdmissionReporter, type BuzzMentionAdmissionRequest, type BuzzMentionDeliveryBinding, type BuzzMentionEvent, type BuzzMentionIdentityJudgement, type BuzzMentionRegistry, type BuzzMentionSink, type BuzzMentionProbeRefusalReporter, type BuzzMentionStallReport, type BuzzMentionStallReporter, type BuzzMentionStallRouter, type BuzzMentionSubscriberHandle, type BuzzMentionVerdict, type BuzzRelaySocketFactory, type BuzzSubscriberIdentityRooms, type BuzzSubscriberScheduler } from "./buzz-mention-subscriber.ts";
+import { BUZZ_MENTION_ADDRESSED_TO, nativeStallReporter, startBuzzMentionSubscriberFromStateDir, type BuzzMentionAdmission, type BuzzMentionAdmissionReporter, type BuzzMentionAdmissionRequest, type BuzzMentionDeliveryBinding, type BuzzMentionEvent, type BuzzMentionIdentityJudgement, type BuzzMentionRegistry, type BuzzMentionSink, type BuzzMentionProbeRefusalReporter, type BuzzMentionRecoveryScope, type BuzzMentionStallReport, type BuzzMentionStallReporter, type BuzzMentionStallRouter, type BuzzMentionSubscriberHandle, type BuzzMentionVerdict, type BuzzRelaySocketFactory, type BuzzSubscriberIdentityRooms, type BuzzSubscriberScheduler } from "./buzz-mention-subscriber.ts";
 import { NotificationKind } from "../ceo/production-gate.ts";
 import { type Decision, allow, deny } from "../core/errors.ts";
 import { readCeoRecord } from "../session/ceo-buzz-identity.ts";
@@ -912,6 +912,20 @@ export const createDaemonBuzzMentionSink = (
           AND (CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.sourceNonce') END) IN (?, ?)`,
         [roleKey, ...nonces]) !== undefined;
     },
+    // Where a start asks from: one audit row per completed first recovery, the newest for this
+    // identity, role and room set. No schema change, and `audit_events` is never pruned.
+    recoveredThrough: (scope) => {
+      const row = cp.db.get<{ through: unknown }>(
+        `SELECT json_extract(evidence_json, '$.through') AS through FROM audit_events
+          WHERE kind = ? AND json_extract(evidence_json, '$.scope') = ? ORDER BY event_id DESC LIMIT 1`,
+        [BUZZ_MENTION_HISTORY_RECOVERED, buzzMentionRecoveryScope(scope)],
+      );
+      return typeof row?.through === "number" ? row.through : null;
+    },
+    recordRecoveredThrough: ({ through, ...scope }) => {
+      cp.audit.record({ kind: BUZZ_MENTION_HISTORY_RECOVERED, runId: null, roleKey: scope.roleKey,
+        evidence: { scope: buzzMentionRecoveryScope(scope), through } });
+    },
     admit: async (request) => {
       const verdict = await messageSink.admit(request);
       if (typeof verdict === "object" && (verdict.admission === "REFUSED" || verdict.admission === "PRECEDES_BINDING")) {
@@ -943,6 +957,13 @@ export const createDaemonBuzzMentionSink = (
  * configured-off state, and it is a value rather than a `null` so a caller cannot read "absent"
  * as "running".
  */
+/** The audit kind recording that an identity's mention history was recovered through a local time. */
+const BUZZ_MENTION_HISTORY_RECOVERED = "BUZZ_MENTION_HISTORY_RECOVERED";
+
+/** One digest for identity, role and room set, so audit redaction of key-named fields cannot touch it. */
+const buzzMentionRecoveryScope = (scope: BuzzMentionRecoveryScope): string =>
+  digestOf({ identityPubkey: scope.identityPubkey, roleKey: scope.roleKey, rooms: [...scope.rooms].sort() });
+
 /** The audit kind that records an outage's CEO notice as owed (#1283); the notice itself is `CEO_NOTIFICATION`. */
 const BUZZ_MENTION_STALL_NOTICE_OWED = "BUZZ_MENTION_STALL_NOTICE_OWED";
 

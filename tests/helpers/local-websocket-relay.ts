@@ -52,6 +52,8 @@ export interface LocalWebSocketRelay {
    * A `REQ` past it is ended with `CLOSED` and `restricted: too many subscriptions`, as a relay does.
    */
   maxSubscriptionsPerConnection: number | null;
+  /** Frames one `REQ`'s stored events may fill before it stops with no `EOSE`, newest first; `null` (the default) for no bound. */
+  sendBuffer: number | null;
   /** How the relay answers an `EVENT` a client publishes, with its `OK`, now or once a promise settles; `null` (the default) answers nothing. */
   onEvent:
     | ((
@@ -180,7 +182,16 @@ export const startLocalWebSocketRelay = async (
       }
       connection.requests.push({ id, filters });
       connection.subscriptions.set(id, filters);
-      for (const event of answer(filters)) say(connection, ["EVENT", id, event]);
+      const bound = relay.sendBuffer;
+      if (bound !== null) {
+        // As the live relay: stored events newest first into a bounded send buffer, and at the bound
+        // the request stops there, with no `EOSE`.
+        const newest = answer(filters).sort((a, b) => b.created_at - a.created_at);
+        for (const event of newest.slice(0, bound)) say(connection, ["EVENT", id, event]);
+        if (newest.length >= bound) return;
+      } else {
+        for (const event of answer(filters)) say(connection, ["EVENT", id, event]);
+      }
       if (connection.withholdEose > 0) {
         connection.withholdEose -= 1;
         connection.withheld.push(id);
@@ -256,6 +267,7 @@ export const startLocalWebSocketRelay = async (
     connections,
     silentForNewConnections: false,
     maxSubscriptionsPerConnection: null,
+    sendBuffer: null,
     onEvent: null,
     publish: (event, options) => {
       stored.push(event);

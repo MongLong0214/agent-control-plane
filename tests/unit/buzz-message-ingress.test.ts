@@ -1392,6 +1392,8 @@ describe("the daemon's Buzz message ingress", () => {
       // The reconnect, and the redelivery it necessarily causes. `since` is inclusive, so the
       // relay sends this event again — and the admission seam refuses it. Nothing in the
       // subscriber refuses it, because nothing in the subscriber remembers it.
+      relay.live().handlers.onFrame(JSON.stringify(["EOSE", subId]));
+      await subscriber.settled();
       relay.live().handlers.onClose();
       clock.fireAll();
       const resumed = await relay.authenticateAndSubscribe(subscriber);

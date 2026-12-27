@@ -132,7 +132,8 @@ it("admits a door connection within a second of start, and another while a backl
     expect(second.atMs - connectedAt, midReplay).toBeLessThan(500);
 
     await relay.drain(handle);
-    expect(seam.calls).toHaveLength(BACKLOG);
+    // Each admitted once; the recovery page below the first asks that page's oldest second again.
+    expect(seam.executions()).toHaveLength(BACKLOG);
   } finally {
     handle.close();
     await door.close();
