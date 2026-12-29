@@ -1,4 +1,4 @@
-import { closeSync, constants as fsConstants, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, watch, writeFileSync, writeSync } from "node:fs";
+import { closeSync, constants as fsConstants, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 
 import { verifyEvent } from "nostr-tools/pure";
@@ -197,20 +197,89 @@ export const appendChannelInbox = (stateDir: string, projectId: string, messageI
   }
 };
 
-/** Calls `ring` whenever the daemon rings this project's inbox; a watch that cannot start is reported and rings nothing. */
+/** How often `watchFileChanges` looks at its files. */
+const FILE_CHECK_MS = 1_000;
+
+const isMissing = (error: unknown): boolean => {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  return code === "ENOENT" || code === "ENOTDIR";
+};
+
+/**
+ * Calls `changed` from a check about once a second that finds any file `paths` lists appeared, gone, or different from
+ * the check before by identity (device and inode, so a rename over it counts), size or mtime. In between only `stat`
+ * (and whatever `paths` reads) runs, and nothing is called. Not `fs.watch`: on macOS that goes through fseventsd, which
+ * has dropped an event outright and held others for most of a minute (#1632).
+ *
+ * The first look is taken before this returns, so a change made right after the call is seen. A missing file or
+ * directory is a file that is not there; any other failure goes to `onError` once for as long as it lasts, the file
+ * keeps its last look, and checking goes on. The timer never keeps the process alive, and nothing is called after `close`.
+ */
+export const watchFileChanges = (paths: () => readonly string[], changed: () => void, onError: (error: unknown) => void): { close(): void } => {
+  let closed = false;
+  let failing = new Set<string>();
+  const look = (previous: ReadonlyMap<string, string>): Map<string, string> => {
+    const failed = new Set<string>();
+    const fail = (where: string, error: unknown): void => {
+      const key = `${where}\u0000${(error as NodeJS.ErrnoException | null)?.code ?? String(error)}`;
+      failed.add(key);
+      if (!failing.has(key)) onError(error);
+    };
+    let listed: readonly string[] = [];
+    try {
+      listed = paths();
+    } catch (error) {
+      if (!isMissing(error)) {
+        fail("", error);
+        failing = failed;
+        return new Map(previous);
+      }
+    }
+    const now = new Map<string, string>();
+    for (const path of listed) {
+      try {
+        const stat = statSync(path);
+        now.set(path, `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}`);
+      } catch (error) {
+        if (isMissing(error)) continue;
+        fail(path, error);
+        const kept = previous.get(path);
+        if (kept !== undefined) now.set(path, kept);
+      }
+    }
+    failing = failed;
+    return now;
+  };
+  let last = look(new Map());
+  const timer = setInterval(() => {
+    if (closed) return;
+    const now = look(last);
+    const moved = now.size !== last.size || [...now].some(([path, stamp]) => last.get(path) !== stamp);
+    last = now;
+    if (moved && !closed) changed();
+  }, FILE_CHECK_MS);
+  timer.unref();
+  return {
+    close: () => {
+      closed = true;
+      clearInterval(timer);
+    },
+  };
+};
+
+/**
+ * Calls `ring` within about a second of the daemon ringing this project's inbox (`watchFileChanges`), including when the
+ * inbox first appears, is replaced by a trim, or is only touched. A project id that is not a file name is reported and rings nothing.
+ */
 export const watchChannelInbox = (stateDir: string, projectId: string, ring: () => void, onError: (error: unknown) => void = () => undefined): { close(): void } => {
-  const inbox = `${projectId}${BUZZ_CHANNEL_INBOX_SUFFIX}`;
+  let inbox: string;
   try {
-    ensureDir(stateDir);
-    const watcher = watch(channelDir(stateDir), { persistent: false }, (_event, name) => {
-      if (name === null || name === inbox) ring();
-    });
-    watcher.on("error", onError);
-    return { close: () => watcher.close() };
+    inbox = channelInboxPath(stateDir, projectId);
   } catch (error) {
     onError(error);
     return { close: () => undefined };
   }
+  return watchFileChanges(() => [inbox], ring, onError);
 };
 
 /**

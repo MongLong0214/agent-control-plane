@@ -204,7 +204,7 @@ export const runBuzzChannel = async (argv: readonly string[]): Promise<number> =
     relay.start();
     inbox = watchChannelInbox(args.stateDir, args.projectId, () => {
       if (initialized) void relay?.drain();
-    }, () => log("the inbox watch failed; rows wait for the next start or ring"));
+    }, () => log("the inbox could not be checked; it is checked again every second, and rows wait until it can be read"));
     registering = carry === null;
     begin();
   };

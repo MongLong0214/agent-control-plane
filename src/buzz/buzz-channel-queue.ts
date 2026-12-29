@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readdirSync, watch, type FSWatcher } from "node:fs";
+import { existsSync, mkdirSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 
 import type { Decision } from "../core/errors.ts";
@@ -7,7 +7,7 @@ import type { TurnSettlement } from "../ingress/ingress-guard.ts";
 import { outboxDeliveryReadback, type HolderIdentity, type OutboxMessage } from "../outbox/outbox.ts";
 import type { ChannelReceipt } from "./buzz-channel.ts";
 import { alsoAnsweredOf, answeredEventOf, isChannelReceipt } from "./buzz-channel.ts";
-import { BUZZ_CHANNEL_RECEIPT_SUFFIX, channelDir, readChannelReceipts, receiptVerifies } from "./buzz-channel-files.ts";
+import { BUZZ_CHANNEL_RECEIPT_SUFFIX, channelDir, readChannelReceipts, receiptVerifies, watchFileChanges } from "./buzz-channel-files.ts";
 
 /**
  * The daemon's half of a CTO's Buzz channel: what the durable queue does with a channel's receipts.
@@ -336,7 +336,8 @@ export const CHANNEL_RECEIPT_PASS_GAP_MS = 100;
 /**
  * Applies receipts when a receipt file changes, once at start, and whenever the caller says a new
  * message was admitted (a receipt can arrive before the daemon has admitted the event it names).
- * Event-driven: a directory watch, not a poll.
+ * A change is found by `watchFileChanges`, a `stat` of every receipt file about once a second, not by `fs.watch`;
+ * nothing is read or applied while no receipt file changed.
  *
  * A receipt a pass carried out is remembered for the life of the watcher and not applied again; the
  * receipts still waiting for their message are looked at again each pass, against one read of the queue.
@@ -396,16 +397,13 @@ export const watchChannelReceipts = (
     }, wait);
     timer.unref();
   };
-  let watcher: FSWatcher | null = null;
-  try {
-    // The inbox the daemon rings and the channel's own state are not receipts.
-    watcher = watch(dir, { persistent: false }, (_event, name) => {
-      if (name === null || name.endsWith(BUZZ_CHANNEL_RECEIPT_SUFFIX)) request();
-    });
-    watcher.on("error", onError);
-  } catch (error) {
-    onError(error);
-  }
+  // The inbox the daemon rings and the channel's own state are not receipts. The first look is taken before the start pass,
+  // so a receipt appended after that pass read its file is a change the next check sees.
+  const files = watchFileChanges(
+    () => readdirSync(dir).filter((name) => name.endsWith(BUZZ_CHANNEL_RECEIPT_SUFFIX)).map((name) => join(dir, name)),
+    request,
+    onError,
+  );
   apply();
   return {
     apply,
@@ -414,7 +412,7 @@ export const watchChannelReceipts = (
       closed = true;
       if (timer !== null) clearTimeout(timer);
       timer = null;
-      watcher?.close();
+      files.close();
     },
   };
 };
