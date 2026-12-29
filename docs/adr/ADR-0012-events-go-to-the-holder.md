@@ -36,7 +36,7 @@ outbox와 채널은 이 시스템에서 가장 많이 쓰이고 가장 잘 버�
 - **메시지를 완료할 때까지 열어 두기.** 전달의 재시도와 일의 진행이 한 상태에 섞인다. 지금 outbox가 복잡해진 까닭이다.
 - **CTO에게 MCP 도구로 장부 제공.** 역할별 서버, 인증, 재연결이 따라오고 ACP 밖의 세션은 쓸 수 없다. 모든 참여자는 셸을 쓸 수 있다.
 - **쓰기마다 역할 권한 검사.** 막을 상대가 없다. 정상 작업만 막는다.
-- **GitHub webhook.** 공개 주소가 필요하다.
+- **webhook만 믿고 상태를 읽지 않기.** GitHub은 전달에 실패한 webhook을 [스스로 다시 보내지 않는다](https://docs.github.com/en/webhooks/using-webhooks/handling-failed-webhook-deliveries). Mac이 자거나 daemon이 재시작하는 동안의 소식은 사라진다. 그래서 webhook은 깨우는 데 쓰고, 판단은 상태로 한다.
 
 ## Consequences
 
