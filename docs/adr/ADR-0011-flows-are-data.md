@@ -3,7 +3,7 @@
 - **Status:** Proposed
 - **Date:** 2026-12-29
 - **Drivers:** [Flow Engine PRD](../prd/FLOW_ENGINE_PRD.md) §4, §6, §11
-- **Supersedes:** PRD v1.3의 run·contract·candidate 상태 기계
+- **Supersedes:** PRD v1.3의 run·contract·candidate 상태 기계, ADR-0008
 
 ## Context
 
@@ -43,5 +43,6 @@ run은 13개 상태를 가진 상태 기계이고, 그 규칙은 TypeScript와 S
 - webhook을 놓치면 다음 점검까지 최대 5분 늦다.
 - 흐름을 고치면 열린 item에도 바로 적용된다. 고치는 도중의 실수도 그렇다. 틀린 파일은 읽지 않지만, 맞는 파일의 나쁜 흐름은 막지 못한다.
 - CTO가 단계를 건너뛸 수 있다. 의도한 것이다.
+- 프로젝트 생성도 흐름 하나가 된다. 새 CTO를 만드는 코드를 bootstrap run에서 먼저 떼어 내야 옛 코드를 지울 수 있다.
 
 **다시 볼 때:** `work move`가 정상 전이만큼 자주 쓰이면 흐름이 일과 맞지 않는 것이다. 규칙을 늘리지 말고 node를 줄인다.

@@ -1,9 +1,9 @@
 # Flow Engine — 제품 요구사항
 
-- **상태:** 제안 (5판)
-- **날짜:** 2026-12-29
+- **상태:** 제안 (6판)
+- **날짜:** 2026-12-30
 - **전제:** 소유자 한 명이 자기 Mac에서만 쓴다. 보안 위협은 다루지 않는다. 남기는 장치는 일이 멈추거나, 사라지거나, 엉뚱하게 끝나는 것을 막는 것뿐이다.
-- **대체 범위:** `AGENT_CONTROL_PLANE_PRD_v1.3_FINAL.md` 가운데 run·contract·candidate·blind review·merge gate, `REPO_FACTORY_CONTROL_PLANE_INTEGRATION_PRD_v1.1_FINAL.md`의 bootstrap run. 세션·역할 바인딩, outbox, Buzz 채널, CTO 교대는 유효하다.
+- **대체 범위:** `AGENT_CONTROL_PLANE_PRD_v1.3_FINAL.md` 가운데 run·contract·candidate·blind review·merge gate, `REPO_FACTORY_CONTROL_PLANE_INTEGRATION_PRD_v1.1_FINAL.md`의 bootstrap run과 ADR-0008. 세션·역할 바인딩, outbox, Buzz 채널, CTO 교대는 유효하다.
 - **결정 기록:** [ADR-0011](../adr/ADR-0011-flows-are-data.md) 흐름 · [ADR-0012](../adr/ADR-0012-events-go-to-the-holder.md) 전달과 완료 · [ADR-0013](../adr/ADR-0013-review-converges-and-green-means-merge.md) 리뷰와 병합 · [ADR-0014](../adr/ADR-0014-harness-changes-must-pass-an-exam.md) 자기개선
 
 ## 1. 한 문장
@@ -69,11 +69,11 @@
 | kind | 하는 일 | 끝나는 때 |
 |---|---|---|
 | `task` | 역할(`cto`, `ceo`)에게 brief를 전달 | holder가 결과를 적거나, 엔진이 PR을 보고 알 때 |
-| `split` | 하위 item을 만들고 모두 닫히길 기다림 | 하위 item이 모두 닫힐 때 |
+| `split` | 하위 item을 만들고 끝나길 기다림 | 모두 끝나거나 하나라도 버려질 때 |
 | `wait` | GitHub의 상태가 조건에 맞길 기다림 | 조건이 맞을 때 |
 | `switch` | item의 값으로 갈림길을 고름 | 즉시 |
 | `review` | 일회성 리뷰어를 실행(§8) | 판정이 나올 때 |
-| `run` | 명령을 실행 | 종료 코드로 `ok`나 `fail` |
+| `run` | `with`에 적은 명령을 실행 | 종료 코드로 `ok`나 `fail` |
 | `merge` | PR을 병합 | 병합 결과가 나올 때 |
 | `ask` | 소유자에게 결과물을 보내고 물음 | 소유자가 답할 때 |
 | `end` | item을 닫음 | 즉시 |
@@ -178,17 +178,43 @@ nodes:
 
 `approved_file`은 소유자가 좋다고 한 바로 그 시안의 사본이다. 이것 없이는 `final`이 열리지 않으므로 확인 전에 고화질을 만들지 않는다. 렌더가 명령 하나로 끝나는 작품이면 `final`을 `run`으로 바꿔 모델 없이 돌린다. 몇 번 고칠지는 소유자가 정하므로 `look`에는 `max`가 없다.
 
-### 6.4 문법 규칙
+### 6.4 프로젝트 흐름
+
+```yaml
+flow: project
+start: brief
+nodes:
+  brief: { kind: task, to: ceo, brief: briefs/project.md, in: [request], maybe: [run_log], sets: [project_file], next: { ok: repo }, max: 3, over: ceo }
+  repo:  { kind: run, with: agentctl project create, in: [project_file], next: { ok: cto, fail: brief } }
+  cto:   { kind: run, with: agentctl cto create, in: [project_file], next: { ok: base, fail: ceo } }
+  base:  { kind: task, to: cto, brief: briefs/base.md, in: [request, project_file], maybe: [ci_log], sets: [pr], next: { ok: ci }, max: 3, over: ceo }
+  ci:    { kind: wait, for: github.checks, in: [pr], next: { pass: merge, fail: base, conflict: base, closed: base } }
+  merge: { kind: merge, in: [pr], next: { merged: rest, moved: ci, conflict: base }, max: 3, over: ceo }
+  rest:  { kind: task, to: cto, brief: briefs/backlog.md, in: [project_file], next: { ok: end } }
+  end:   { kind: end, evidence: merged_pr, tell: owner }
+```
+
+지금 `repo-factory`가 하던 일이다. 소유자는 이름과 만들 것만 말한다.
+
+- **`brief`:** CEO가 이름, 공개 여부, 설명, 요구사항, 첫 이슈 목록을 파일 하나로 쓴다. 공개할 글과 새 CTO에게만 줄 글을 나눠 적는다.
+- **`repo`:** 저장소를 만들고 `dev`를 기본 브랜치로 두며, README, `docs/PRD.md`, 이슈, 마일스톤, 브랜치 보호, webhook을 갖춘다. 브랜치 보호는 강제 push와 삭제만 막는다. 첫 PR 전에는 CI가 없어 필수 검사를 걸면 그 PR이 병합되지 못하고, CI는 어차피 엔진이 본다. CTO에게만 줄 글이 공개할 글에 섞여 있으면 멈춘다. 파일을 만드는 코드는 지금의 `bootstrap-brief.ts`에서 가져온다.
+- **`cto`:** 새 CTO의 대화, Buzz 신원과 방, checkout을 만들고, 그 checkout을 프로젝트의 저장소로 등록한 뒤 세션을 띄운다.
+- **`base`:** 새 CTO가 기술을 고르고 첫 코드, 테스트, CI를 PR로 올린다. 지금은 무엇을 만들든 Node 골격으로 시작하는데, 이 단계가 그 제약을 없앤다.
+- **`rest`:** 첫 PR이 병합되면 CTO가 남은 일을 `work add`로 등록한다. 다 했다고 적어야 끝나므로 도중에 세션이 죽어도 후임이 이어받는다.
+
+`repo`와 `cto`는 이미 있는 것을 건너뛰므로 다시 돌려도 둘이 생기지 않는다. `work add --flow project`는 프로젝트를 저장소 없이 먼저 등록한다.
+
+### 6.5 문법 규칙
 
 파일을 읽을 때 검사하고, 틀리면 직전에 읽은 정상 파일을 계속 쓴다.
 
 - 모든 `next`는 존재하는 node를 가리키고, 모든 node에서 `end`에 닿을 수 있다.
 - `max`는 그 node에 들어갈 수 있는 횟수다. 다 쓰면 들어가는 대신 `over`로 가고 0부터 다시 센다. 판정하는 node가 아니라 **일하는 node에 건다.** 그래야 마지막으로 고친 것도 CI를 받는다.
 - 모든 순환에는 멈출 곳이 있다. `ask`나 `ceo`를 지나거나, `max`가 있는 node를 그 node의 `over`가 아닌 길로 지나야 한다. 코드 흐름에서 세 번 만들어도 통과하지 못하면 `plan`에서 방법을 바꾼다. 방법을 두 번 바꿔도 안 되면 `ceo`로 간다.
-- `in`은 꼭 있어야 하는 입력이고 `maybe`는 있으면 주는 입력이다. `in`이 비면 그 node는 열리지 않고 무엇이 없는지 알려 준다. 시작하는 node는 `request`를 `in`으로 받는다.
-- 값이 나오는 곳은 셋이다. node가 `sets`로 만든 값, `split`이 part에서 물려준 값, 엔진이 주는 값(`request`, `diff`, `ci_log`, `findings`, `tried`, `answer`)이다.
+- `in`은 꼭 있어야 하는 입력이고 `maybe`는 있으면 주는 입력이다. `in`이 비면 그 node는 열리지 않고 무엇이 없는지 알려 준다. `start`는 `request`를 `in`으로 받는다.
+- 값이 나오는 곳은 셋이다. node가 `sets`로 만든 값, `split`이 part에서 물려준 값, 엔진이 주는 값(`request`, `diff`, `ci_log`, `run_log`, `findings`, `tried`, `answer`)이다.
 
-### 6.5 실행 의미
+### 6.6 실행 의미
 
 ```ts
 advance(flow: Flow, item: Item, input: Result | Observation): { item: Item; effects: Effect[] }
@@ -198,19 +224,19 @@ advance(flow: Flow, item: Item, input: Result | Observation): { item: Item; effe
 - **한 트랜잭션.** 지금 step 닫기, item 이동, 다음 step 열기, 할 효과 기록이 SQLite 트랜잭션 하나다. 어디서 죽어도 옮겨졌거나 안 옮겨졌거나 둘 중 하나다.
 - **답은 step 번호로 받는다.** step은 한 번만 닫힌다. 옛 시안에 대한 답이 늦게 와도 새 시안이 확정되지 않는다.
 - **`wait`은 소식이 아니라 상태를 본다.** node에 들어올 때, 재시작할 때, 점검할 때마다 GitHub의 현재 상태를 읽는다. CI가 먼저 끝났어도 놓치지 않는다.
-- **엔진이 볼 수 있는 것은 적지 않아도 된다.** `build`와 `sync`는 item의 PR에 초안이 아닌 새 커밋이 보이면 `ok`로 닫힌다. 아직 만드는 중이면 PR을 초안으로 둔다.
+- **엔진이 볼 수 있는 것은 적지 않아도 된다.** `build`, `sync`, `base`처럼 다음이 `ci`인 `task`는 item의 PR에 초안이 아닌 새 커밋이 보이면 `ok`로 닫힌다. 아직 만드는 중이면 PR을 초안으로 둔다.
 - **효과는 먼저 적고 나중에 실행한다.** item이 이미 닫혔어도 보내지 못한 알림은 재시작 뒤에 나간다. 병합 도중에 죽었으면 PR을 읽어 결과를 안다. `run`은 다시 실행될 수 있으므로 두 번 돌아도 괜찮은 명령만 적는다.
 - **흐름 파일이 바뀌면** 열린 item도 다음 전이부터 새 파일을 따른다. 지금 node가 없어졌으면 CTO에게 묻는다.
-- **일 그래프.** `after`가 있는 item은 앞선 item이 끝나야 열리고, 앞선 것이 버려지면 함께 버려진다. 같은 `split`의 두 part가 `paths`에서 겹치면 엔진이 뒤의 것에 `after`를 붙인다. 부모가 `split`을 떠나거나 버려지면 남은 하위 item도 버려진다. 그사이 병합된 것은 소유자에게 알린다.
+- **일 그래프.** `after`가 있는 item은 앞선 item이 끝나야 열리고, 앞선 것이 버려지면 함께 버려진다. 같은 `split`의 두 part가 `paths`에서 겹치고 둘 사이에 이미 선후가 없으면, 엔진이 뒤의 것에 `after`를 붙인다. 부모가 `split`을 떠나거나 버려지면 남은 하위 item도 버려진다. 그사이 병합된 것은 소유자에게 알린다.
 
-### 6.6 엔진은 막지 않는다
+### 6.7 엔진은 막지 않는다
 
 이전 설계는 절차가 일을 거부했고, 실제로 그렇게 멈췄다. holder와 CEO는 이유 한 줄을 적고 item을 아무 node에나 옮긴다. 리뷰도 건너뛸 수 있다. 엔진이 고집하는 것은 둘뿐이다.
 
-1. **끝났다는 말에는 결과물이 있어야 한다.** 병합된 PR이나 실제로 있는 파일이다.
+1. **끝났다는 말에는 결과물이 있어야 한다.** 흐름의 `end`가 정한 것으로, 병합된 PR, 실제로 있는 파일, 질문에 대한 답, 모두 끝난 하위 item 가운데 하나다.
 2. **CI가 깨진 PR은 병합하지 않는다.**
 
-요청은 언제든 고칠 수 있다. 고치면 그 item이 시작한 node로 돌아가 CTO가 새 요청을 읽는다. 번호와 PR은 그대로다. 이미 한 일이 맞으면 CTO가 앞으로 옮긴다.
+요청은 언제든 고칠 수 있다. 고치면 그 item이 시작한 node로 돌아가 CTO가 새 요청을 읽는다. 시작한 node가 `request`를 읽지 않으면 흐름의 `start`로 간다. 번호와 PR은 그대로다. 병합이 이미 시작됐으면 그 결과를 먼저 기다리고, 병합됐으면 바뀐 요청은 새 item이 된다. 이미 한 일이 맞으면 CTO가 앞으로 옮긴다.
 
 ## 7. 하네스
 
@@ -236,25 +262,28 @@ advance(flow: Flow, item: Item, input: Result | Observation): { item: Item; effe
 
 | 관찰 | 판정 |
 |---|---|
-| 하나라도 실패 | `fail` |
-| 진행 중, 취소됨, 아직 없음, 읽지 못함 | 계속 기다린다 |
-| 나머지가 모두 끝남 | `pass` |
-| 기준 브랜치와 충돌 | `conflict` |
+| 이미 병합됨 | 어느 node에 있든 병합 다음 단계로 간다 |
 | 병합되지 않고 닫혔거나 사라짐 | `closed` |
+| 기준 브랜치와 충돌 | `conflict` |
+| 실제로 돌고 실패한 작업이 있음 | `fail` |
+| 실행기를 받지 못해 시작하지 못한 작업이 있음 | 그 실행을 다시 돌리고 기다린다 |
+| 진행 중, 취소됨, 아직 없음, 읽지 못함 | 계속 기다린다 |
+| 모두 끝남 | `pass` |
 
-취소는 실패가 아니다. 새 커밋이 올라오면 이전 실행은 늘 취소된다. CI가 없는 프로젝트는 설정에 `ci: none`으로 적고 기다리지 않는다.
+위에서부터 먼저 맞는 줄을 따른다. 취소는 실패가 아니다. 새 커밋이 올라오면 이전 실행은 늘 취소된다. 실행기를 받지 못한 작업은 단계가 하나도 없이 취소된다. 같은 실행에서 그 뒤에 시작해 실패한 작업은 결과를 모으는 검사이므로 실패로 세지 않는다. 이런 실행은 CTO에게 돌려보내지 않고 두 번까지 다시 돌린다. 이 저장소의 `nightly-retry`가 같은 이유로 쓰는 횟수다. CI가 없는 프로젝트는 설정에 `ci: none`으로 적고 기다리지 않는다.
 
 **리뷰.** `high`일 때만, 작성에 쓴 모델과 다른 회사의 모델이 새 세션에서 한다. 지적마다 실패하는 테스트나 명령을 붙이고, 엔진이 임시 worktree에서 실행한다.
 
-- **실제로 실패하면** `build`로 돌아간다. 그 테스트는 PR에 남는다.
+- **실제로 실패하면** `build`로 돌아간다. CTO가 고치면서 그 테스트를 PR에 넣는다. 엔진은 PR에 커밋하지 않는다.
 - **그 밖의 의견은** CTO에게 전달만 하고 병합을 막지 않는다.
-- **두 번째부터는** 이전 지적을 받아 고쳐졌는지 보고, 새로 바뀐 부분만 본다. 원래 있던 문제와 사소한 의견은 적지 않고, 같은 종류의 결함은 한꺼번에 적는다.
+- **두 번째부터는** 엔진이 이전 재현을 먼저 다시 실행하고, 아직 실패하면 그대로 `build`로 돌려보낸다. 리뷰어는 이전 지적을 받고 새로 바뀐 부분만 본다. 원래 있던 문제와 사소한 의견은 적지 않고, 같은 종류의 결함은 한꺼번에 적는다.
+- **판정 없이 끝난 리뷰는** 통과도 실패도 아니다. 다시 실행한다.
 
-**병합.** CI가 통과하면 바로 병합한다. CI가 본 커밋을 지정하므로(`--match-head-commit`) 그 뒤에 올라온 커밋은 섞이지 않고 `moved`로 CI에 돌아간다. 자체 병합 명령이 있는 프로젝트는 `merge`에 그 명령을 `with`로 적는다. 엔진이 부르므로 어느 세션이 올린 PR이든 병합된다. 결과는 명령의 말이 아니라 PR을 읽어 정하고, 병합되지 않았으면 `moved`로 본다. 스스로 병합하는 봇이 있는 프로젝트만 `merge` 자리에 `wait: github.merged`를 둔다.
+**병합.** CI가 통과하면 바로 병합한다. CI가 본 커밋을 지정하므로(`--match-head-commit`) 그 뒤에 올라온 커밋은 섞이지 않고 `moved`로 CI에 돌아간다. 자체 병합 명령이 있는 프로젝트는 `merge`에 그 명령을 `with`로 적는다. 엔진이 부르므로 어느 세션이 올린 PR이든 병합된다. 엔진은 CI가 본 커밋과 제목, 본문을 넘기고, 결과는 명령의 말이 아니라 PR을 읽어 정한다. 충돌이면 `conflict`, 그 밖에 병합되지 않았으면 `moved`다. 이 저장소의 `merge-pr.mjs`는 지금 실행하는 순간의 커밋을 스스로 고르므로, 넘겨받은 커밋만 병합하게 고친다. 스스로 병합하는 봇이 있는 프로젝트만 `merge` 자리에 `wait: github.merged`를 둔다.
 
 **병합한 뒤.** 기준 브랜치의 CI가 깨지면 로그와 최근 병합 목록을 담아 그 프로젝트의 CTO에게 item을 하나 만든다. 같은 실패로 두 번 만들지 않는다. 병합 전에 기준 브랜치를 다시 합쳐 검사하지 않는 대신 두는 장치다.
 
-**PR 연결.** 브랜치 이름이나 본문의 `w12`로 item에 연결한다. 번호 없이 소유자 계정이 연 PR은 `ci`에서 시작하는 item으로 만든다. PR 하나는 item 하나에만 연결된다.
+**PR 연결.** 브랜치 이름이나 본문의 `w12`로 item에 연결한다. 번호 없이 소유자 계정이 연 PR은 `ci`에서 시작하는 item으로 만들고, PR의 제목과 본문을 `request`로 쓴다. 초안은 아직 item이 아니다. 소유자가 먼저 보겠다고 한 PR은 초안으로 둔다. PR 하나는 item 하나에만 연결된다.
 
 ## 9. 전달과 보고
 
@@ -263,13 +292,13 @@ advance(flow: Flow, item: Item, input: Result | Observation): { item: Item; effe
 | 새 step, CI 실패, 충돌, 긴 명령의 종료 | 그 item의 holder |
 | 멈춤 | holder에게 한 번, 같은 간격이 더 지나면 CEO |
 | 방향·우선순위 결정 | CEO |
-| 확인 요청, 완료, 약속한 시각을 넘김 | 소유자 |
+| 확인 요청, 완료, 버려짐과 그 이유, 약속한 시각을 넘김 | 소유자 |
 
 - **전달은 열린 step에서 만들어 낸다.** 엔진은 열린 step마다 "지금 holder의 세션이 이걸 봤나"를 견주고, 아니면 보낸다. 세션이 죽고 새로 떠도 열린 step은 새 세션에 한 번 보인다.
 - **전달과 완료는 다른 사실이다.** 메시지는 세션에 보이면 끝나고, step은 결과가 적혀야 끝난다.
-- **멈춤은 기본으로 감지한다.** `task`가 열린 지 한 시간 동안 결과도, 새 커밋도, 돌고 있는 `work run`도 없으면 묻는다. CTO가 `work wait`로 다시 볼 시각을 적으면 그때까지 묻지 않는다. CI를 한 시간 넘게 기다릴 때도 같다.
+- **멈춤은 기본으로 감지한다.** `task`가 열린 지 한 시간 동안 결과도, 새 커밋도, 돌고 있는 `work run`도 없으면 묻는다. CTO가 `work wait`로 다시 볼 시각을 적으면 그때까지 묻지 않는다. `wait`, `review`, `run`, `merge`가 한 시간 넘게 끝나지 않을 때도 그 프로젝트의 CTO에게 묻고, 아직 CTO가 없으면 CEO에게 묻는다.
 - **소유자 알림은 모델을 깨우지 않는다.** daemon이 `hermes send`로 보낸다. 글에는 늘 step 번호와 한 줄 설명이 있고, 파일은 첨부한다. Telegram 봇이 보낼 수 있는 크기를 넘는 파일은 작은 판을 보낸다.
-- **소유자의 답은 Hermes로 들어온다.** Hermes가 답한 메시지의 번호로 `work done`을 적는다. 번호가 없고 기다리는 확인이 하나면 그것으로 적고, 둘 이상이면 어느 것인지 묻는다.
+- **소유자의 답은 Hermes로 들어온다.** Hermes가 답한 메시지의 번호로 `work done`을 적는다. 번호가 없으면, 기다리는 확인이 하나뿐이고 그것을 보낸 뒤에 쓴 답일 때만 그것으로 적는다. 아니면 어느 것인지 묻는다.
 - **소유자에게 묻는 것은** 흐름에 `ask`로 적은 확인, 결제, 외부 게시, 복구할 수 없는 삭제뿐이다.
 - **GitHub webhook이 오면 그 저장소를 바로 읽는다.** webhook은 깨우는 신호일 뿐이고 판단은 읽은 상태로 한다. 놓친 것이 있을 수 있으므로 지금 `logic-pro-mcp`의 점검처럼 5분마다도 읽는다. webhook을 받을 공개 주소는 Tailscale Funnel 같은 터널로 만든다. 주소가 없는 동안에는 5분 점검만으로 돈다.
 
@@ -338,7 +367,7 @@ CREATE UNIQUE INDEX work_steps_one_open ON work_steps(item_id) WHERE ended_at IS
 CREATE TABLE work_effects (
   id         INTEGER PRIMARY KEY,
   step_id    TEXT NOT NULL REFERENCES work_steps(id),
-  kind       TEXT NOT NULL,                  -- ask_owner, tell_done, tell_late, merge, review, run
+  kind       TEXT NOT NULL,                  -- ask_owner, tell_done, tell_dropped, tell_late, merge, review, run
   input_json TEXT NOT NULL,
   state      TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending','started','done','cancelled')),
   at         TEXT NOT NULL,
@@ -377,6 +406,9 @@ agentctl work move w12.3 <node> --why "<한 줄>"
 agentctl work run w12.3 -- <명령>
 agentctl work problem w12.3 "<무엇이 안 되나>"
 
+agentctl project create <파일>
+agentctl cto create <파일>
+
 agentctl flow check <파일>
 agentctl exam run [--candidate <diff>]
 ```
@@ -389,18 +421,19 @@ agentctl exam run [--candidate <diff>]
 
 1. 전이 도중 어느 지점에서 daemon을 죽여도, 재시작 뒤 열린 step은 정확히 하나다.
 2. CI가 `build` 중에 이미 끝났어도 item은 `ci`에서 멈추지 않는다.
-3. 시안 A에 대한 늦은 "좋다"로 시안 B가 확정되지 않는다. 소유자가 답하기 전에는 `final`이 열리지 않는다.
+3. 시안 A의 번호가 붙은 답이나, 시안 B를 보내기 전에 쓴 답으로 시안 B가 확정되지 않는다. 소유자가 답하기 전에는 `final`이 열리지 않는다.
 4. CI가 계속 실패하는 item은 `build` 세 번마다 `plan`을 거치고, `plan` 두 번을 다 쓴 뒤 `ceo`에 있다.
-5. `paths`가 겹치는 part는 동시에 열리지 않는다. 부모가 버려지면 남은 하위 item도 버려진다.
-6. 어느 단계에서 요청을 고쳐도 번호와 PR은 그대로이고, 병합 전에 CTO가 새 요청을 받는다.
-7. CI 실패는 그 프로젝트의 CTO 세션에 로그와 함께 보이고, CEO에게는 아무 메시지도 만들지 않는다. 취소된 CI는 실패로 치지 않는다.
+5. `paths`가 겹치는 part는 동시에 열리지 않고, 적어 둔 `after`와 맞물려 서로 기다리지도 않는다. 하위 item 하나가 버려지면 부모는 바로 `plan`으로 간다. 부모가 버려지면 남은 하위 item도 버려진다.
+6. 어느 단계에서 요청을 고쳐도 번호와 PR은 그대로이고, 병합 전에 CTO가 새 요청을 받는다. `ci`에서 시작한 item도 같다.
+7. CI 실패는 그 프로젝트의 CTO 세션에 로그와 함께 보이고, CEO에게는 아무 메시지도 만들지 않는다. 취소된 CI와 실행기를 받지 못해 시작하지 못한 CI는 실패로 치지 않는다.
 8. step을 본 CTO 세션이 결과를 적기 전에 죽으면, 새 세션에 그 step이 한 번 보인다.
 9. 아무 말 없이 멈춘 step은 CTO에게, 이어서 CEO에게 간다.
-10. item이 닫힌 직후 daemon이 죽어도 완료 알림은 재시작 뒤 소유자에게 간다. 모델 호출은 없다.
-11. 재현이 실패하지 않는 리뷰 지적은 병합을 막지 않는다. 두 번째 리뷰는 첫 번째 지적을 받는다.
+10. item이 끝나거나 버려진 직후 daemon이 죽어도 알림은 재시작 뒤 소유자에게 간다. 모델 호출은 없다.
+11. 재현이 실패하지 않는 리뷰 지적은 병합을 막지 않는다. 두 번째 리뷰는 첫 번째 지적을 받고, 이전 재현이 아직 실패하면 통과하지 못한다.
 12. CI가 본 뒤에 올라온 커밋은 병합되지 않고 `ci`로 돌아간다.
 13. 기준 브랜치의 CI가 깨지면 CTO에게 item이 하나 생기고, 같은 실패를 여러 번 읽어도 하나다.
-14. 점수가 나아지지 않은 하네스 변경은 적용되지 않고 기록에는 남는다.
+14. 점수가 오르지도, 같은 점수로 짧아지지도 않은 하네스 변경은 적용되지 않고 기록에는 남는다.
+15. 프로젝트를 만드는 도중 어느 지점에서 daemon을 죽여도, 끝나면 저장소, CTO, 방이 하나씩만 있다.
 
 ## 14. 만드는 순서
 
@@ -408,9 +441,9 @@ agentctl exam run [--candidate <diff>]
 
 1. **장부, 엔진, 전달, 멈춤 감지, 소유자 알림.** `ci` 다음에 `wait: github.merged`를 둔 짧은 `code` 흐름으로 시작한다. 리뷰와 병합은 각 프로젝트가 지금 하는 대로 둔다.
 2. **`video` 흐름과 `ask`.**
-3. **리뷰와 병합.** 이때부터 새 일은 run으로 만들지 않는다.
-4. **프로젝트 생성을 `project` 흐름으로.** 저장소 없이 프로젝트를 먼저 등록하는 기존 `project register --no-repository`로 시작한다.
-5. **옛 코드 삭제.** 약 7만 줄로 추정한다. 표부터 지우면 daemon이 시작하지 못하므로, 먼저 run을 읽는 남은 코드를 끊는다(시작할 때의 reconcile, 바인딩과 지시의 인계, 프로젝트 은퇴, resident project 등록과 그 외래 키, manifest 활성화 trigger, migration의 불변조건). `src/bootstrap`에 있지만 계속 쓰는 Hermes 입양 코드는 옮긴다. 남은 보안용 장치도 이때 함께 지운다.
+3. **리뷰와 병합.** 이때부터 새 일은 run으로 만들지 않는다. 프로젝트 생성만 4단계까지 지금 방식을 쓴다.
+4. **프로젝트 생성을 `project` 흐름으로.** 새 CTO의 대화, Buzz 신원, 방을 만드는 코드는 지금 bootstrap run 안에만 있고 `agentctl cto add`는 이것을 만들지 못한다. 그래서 이것을 run 없이 부르는 `cto create`로 떼어 내는 일이 먼저다. 옮길 것은 `resident-project-provisioning.ts`, `activation.ts`가 하는 저장소 등록, 새 CTO의 첫 실행 문구다. 지금 문구는 bootstrap 인계를 기다리게 하므로 열린 step을 읽게 바꾼다. 끝나면 CEO의 프로젝트 생성 지침을 이 흐름으로 바꾸고, 더 쓰지 않는 `repo-factory` 저장소는 새 위치를 적고 보관 처리한다.
+5. **옛 코드 삭제.** 4단계가 끝난 뒤에 한다. 먼저 지우면 새 프로젝트에 CTO를 붙일 길이 없어진다. 약 7만 줄로 추정한다. 표부터 지우면 daemon이 시작하지 못하므로, 먼저 run을 읽는 남은 코드를 끊는다(시작할 때의 reconcile, 바인딩과 지시의 인계, 프로젝트 은퇴, resident project 등록과 그 외래 키, manifest 활성화 trigger, migration의 불변조건). `src/bootstrap`에 있지만 계속 쓰는 Hermes 입양 코드는 옮긴다. 남은 보안용 장치도 이때 함께 지운다.
 6. **시험, 그다음 자기개선.** 지금 하네스를 한 번 재고 나서 켠다.
 
 ## 15. 정해야 할 것
