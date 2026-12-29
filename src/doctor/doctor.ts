@@ -1135,6 +1135,11 @@ export class Doctor {
     return findings;
   }
 
+  /** Whether this session's SESSION_PROCESS_MISSING blocks the system scope now (`checkSessions`). Records nothing. */
+  sessionProcessMissingBlocks(sessionId: string): boolean {
+    return this.checkSessions(sessionId, "system").some((finding) => finding.code === "SESSION_PROCESS_MISSING" && finding.blocking);
+  }
+
   private checkSessions(sessionId: string | null, scope: DoctorScope): Finding[] {
     const findings: Finding[] = [];
     // Settlement changes lifecycle, not the authority or unfinished work referencing a session.
