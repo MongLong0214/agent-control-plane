@@ -1436,8 +1436,12 @@ export class Daemon {
     this.#heldWork = this.#heldWork.then(() => runAsBackgroundWork(serving.background, async () => {
       // A pass for a start this daemon has since stopped (or restarted) does nothing.
       if (this.#serving !== serving) return;
+      // The report is older than this pass: a dead session whose binding and work were released since it read sessions
+      // no longer blocks, and is not told.
+      const current = blocking.filter((finding) => finding.code !== "SESSION_PROCESS_MISSING" ||
+        !finding.scope.startsWith("session:") || this.cp.doctor.sessionProcessMissingBlocks(finding.scope.slice("session:".length)));
       // A failed full integrity check stays part of the stall until a check of the database passes.
-      const stalled = this.#integrityFailed && !this.cp.db.integrityVerified ? [...blocking, DATABASE_INTEGRITY_FINDING] : blocking;
+      const stalled = this.#integrityFailed && !this.cp.db.integrityVerified ? [...current, DATABASE_INTEGRITY_FINDING] : current;
       if (stalled.length > 0) {
         this.recordServingStall({ ...serving.report, doctorStatus: report.status, blockingFindings: stalled }, crashLoopEpisode);
       } else {
