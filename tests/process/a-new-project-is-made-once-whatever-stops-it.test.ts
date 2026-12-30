@@ -8,6 +8,7 @@ import { afterAll, afterEach, describe, expect, it } from "vitest";
 
 import { Db } from "../../src/db/database.ts";
 import { isWithin, LIVE_STATE_ROOT } from "../helpers/live-state-root.ts";
+import { seedCeo } from "../helpers/ceo-in-ledger.ts";
 import { writeFakeTools } from "./fake-project-tools.ts";
 
 /**
@@ -77,7 +78,9 @@ const world = (project = PROJECT): World => {
   expect(isWithin(root, LIVE_STATE_ROOT)).toBe(false);
   const state = join(root, ".agent-control-plane");
   mkdirSync(state, { recursive: true });
-  new Db(join(state, "state.sqlite")).close();
+  const seeded = new Db(join(state, "state.sqlite"));
+  seedCeo(seeded, "c".repeat(64));
+  seeded.close();
   const bin = join(root, "bin");
   writeFakeTools(bin);
   writeFileSync(join(bin, "package.json"), '{ "type": "module" }\n');
@@ -283,6 +286,30 @@ describe("agentctl project create", () => {
     expect(visibility.code).toBe(1);
     expect(visibility.stderr).toContain("never changes the visibility");
     expect(gh(other)).toEqual(made);
+  }, 120_000);
+
+  it("takes no repository for its own after a create GitHub refused, even one made right after", async () => {
+    const w = world();
+    const refused = await agentctl(w, ["project", "create", w.file], { FAKE_GH_REFUSE_CREATE: "1" });
+    expect(refused.code).toBe(1);
+    const theirs = { owner: "acme", name: "widget", private: true, description: "Another team", default_branch: "main", node_id: "R_other", created_at: new Date().toISOString(), objects: { abc: { type: "commit", message: "Team release", tree: { "README.md": "Their docs" }, parents: [] } }, refs: { main: "abc" }, labels: [], milestones: [], issues: [], protection: {}, rulesets: [] };
+    writeFileSync(join(w.root, "gh.json"), JSON.stringify({ viewer: "acme", repos: { "acme/widget": theirs } }));
+    const run = await agentctl(w, ["project", "create", w.file]);
+    expect(run.code).toBe(1);
+    expect(run.stderr).toContain("does not carry that create's token");
+    expect(gh(w).repos["acme/widget"]).toEqual(theirs);
+  }, 120_000);
+
+  it("fails, and changes nothing, when its ruleset was disabled", async () => {
+    const w = world();
+    expect((await agentctl(w, ["project", "create", w.file])).code).toBe(0);
+    const state = gh(w);
+    (state.repos["acme/widget"]!.rulesets[0] as unknown as { enforcement: string }).enforcement = "disabled";
+    writeFileSync(join(w.root, "gh.json"), JSON.stringify(state));
+    const again = await agentctl(w, ["project", "create", w.file]);
+    expect(again.code).toBe(1);
+    expect(again.stderr).toContain("it is disabled");
+    expect(gh(w)).toEqual(state);
   }, 120_000);
 
   it("leaves a long main as it is and only moves branches forward", async () => {
