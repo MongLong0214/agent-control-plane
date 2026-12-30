@@ -5,6 +5,8 @@ import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 
+import { projectPath } from "../project-path.ts";
+
 /**
  * Git for a review: the commits it needs in the repository's checkout, the pull request's diff and patch id, and the
  * temporary worktrees it works in. A worktree's path is derived from the directory of the work it serves, so a review that
@@ -26,7 +28,7 @@ export const cleanEnv = (extra: Record<string, string> = {}): Record<string, str
     if (value === undefined || name.startsWith("GIT_") || name.startsWith("ACP_")) continue;
     env[name] = value;
   }
-  return { ...env, ...extra };
+  return { ...env, PATH: projectPath(), ...extra };
 };
 
 /** A git that talks to a remote may hang on the network; a local one on a huge repository. Neither holds a review forever. */

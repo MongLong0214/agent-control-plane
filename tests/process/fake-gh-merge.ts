@@ -13,6 +13,8 @@ import { answer, type FakeGitHub, type FakePull } from "./fake-gh.ts";
 
 export type MergePull = FakePull & {
   files?: string[];
+  /** GitHub's `mergeable_state`; `clean` when absent. `behind` refuses a merge until the branch is brought up to date. */
+  mergeState?: string;
   /** How it was merged: the method, subject and body `gh pr merge` was given. */
   mergedWith?: { method: string; subject: string | null; body: string | null };
 };
@@ -41,6 +43,11 @@ export const mergeAnswer = (gh: MergeGitHub, args: readonly string[]): GhResult 
       const pull = gh.repositories[files[1]!]?.find((one) => one.number === Number(files[2]));
       return pull ? ok((pull.files ?? []).map((path) => `${path}\n`).join("")) : fail("gh: Not Found (HTTP 404)");
     }
+    const one = /^repos\/([^/]+\/[^/]+)\/pulls\/(\d+)$/u.exec(rest[1] ?? "");
+    if (one && rest.includes("--jq")) {
+      const pull = gh.repositories[one[1]!]?.find((candidate) => candidate.number === Number(one[2]));
+      return pull ? ok(`${pull.mergeState ?? "clean"}\n`) : fail("gh: Not Found (HTTP 404)");
+    }
     const repo = /^repos\/([^/]+\/[^/]+)$/u.exec(rest[1] ?? "");
     if (repo && rest.includes("--jq")) {
       if (gh.repositories[repo[1]!] === undefined) return fail("gh: Not Found (HTTP 404)");
@@ -57,6 +64,7 @@ export const mergeAnswer = (gh: MergeGitHub, args: readonly string[]): GhResult 
     if (pull.state !== "OPEN") return fail(`GraphQL: Pull request is ${pull.state.toLowerCase()} (mergePullRequest)`);
     if (after(rest, "--match-head-commit") !== pull.headRefOid) return fail("GraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)");
     if (pull.mergeable === "CONFLICTING") return fail("GraphQL: Pull Request is not mergeable (mergePullRequest)");
+    if (pull.mergeState === "behind") return fail("GraphQL: Head branch is out of date. Review and try the merge again. (mergePullRequest)");
     pull.state = "MERGED";
     pull.mergedWith = { method, subject: after(rest, "--subject"), body: after(rest, "--body") };
     return ok("");
