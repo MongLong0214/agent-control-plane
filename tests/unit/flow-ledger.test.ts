@@ -630,6 +630,15 @@ describe("schema v63", () => {
     const db = new Db(path);
     seed(db, tempDir("acp-ledger-v63-checkout-"));
     db.run("INSERT INTO audit_events (at, kind, evidence_json) VALUES (?, 'FIXTURE', '{}')", [NOW]);
+    // A resident project registered at its worker clone, and one whose worker clone has no provisioning to go back by.
+    db.run("INSERT INTO runs (run_id, kind, execution_mode, priority, state, goal, contract_digest, created_at) VALUES ('run_resident', 'PROJECT_BOOTSTRAP', 'STANDARD', 'NORMAL', 'COMPLETED', 'g', 'sha256:x', ?)", [NOW]);
+    for (const project of ["resident", "unprovisioned"]) {
+      db.run("INSERT INTO projects (project_id, name, created_at) VALUES (?, ?, ?)", [project, project, NOW]);
+      db.run("INSERT INTO repositories (repository_id, identity, checkout_path, project_id, repository_role, created_at) VALUES (?, ?, ?, ?, 'primary', ?)",
+        [`repo_${project}`, `github:acme/${project}`, `/home/projects/.acp-worker-checkouts/repo_${project}`, project, NOW]);
+    }
+    db.run(`INSERT INTO resident_project_provisioning (run_id, project_id, binding_json, allocation_json, confirmation_json, status, updated_at)
+      VALUES ('run_resident', 'resident', '{}', '{"clonePath":"/home/projects/resident"}', '{}', 'COMPLETE', ?)`, [NOW]);
     db.close();
     // Take the file back to v62: without the tables v63 adds, with a v62 receipt in place of the v63 one.
     const raw = new Database(path);
@@ -662,6 +671,9 @@ describe("schema v63", () => {
 
     expect(shape(path)).toEqual(shape(freshPath));
     const after = rows(path, ["schema_migrations"]);
+    // The one row that changes: the resident project's repository is at the CTO's own clone again.
+    const repositories = v62["repositories"] as { repository_id: string; checkout_path: string }[];
+    v62["repositories"] = repositories.map((row) => (row.repository_id === "repo_resident" ? { ...row, checkout_path: "/home/projects/resident" } : row));
     expect(Object.fromEntries(Object.entries(after).filter(([name]) => !workTables.includes(name)))).toEqual(v62);
     expect(workTables.map((name) => after[name])).toEqual(workTables.map(() => []));
   });
