@@ -10,6 +10,7 @@ import { AUTO_GENERATION, runAdoptedCeoAttachRelay, runAttachRelayCommand, type 
 import { createCtoPorts, runCtoCommand } from "./cto-command.ts";
 import { readOperatorToken } from "./operator-token.ts";
 import { readAllStdin, runWorkCommand } from "./work-command.ts";
+import { runLoadCommand } from "./load-command.ts";
 import { runCtoCreate, runProjectCreate } from "./project-command.ts";
 import { runDiskCommand } from "./disk-command.ts";
 import { runBoardCommand } from "./board-command.ts";
@@ -95,6 +96,9 @@ const USAGE = `agentctl — Agent Control Plane operator CLI
   agentctl work add|list|show|edit|drop|done|wait|move|problem ...
                                            the flow engine's items and steps, through agentcpd.work.sock;
                                            no token; agentctl work help for the arguments
+  agentctl load [set|project|move|hold|release|stop] ...
+                                           heavy jobs: what runs and waits and why, and the CEO's
+                                           settings, through agentcpd.work.sock; agentctl load help
   agentctl project create <file>          a project file's repository on GitHub, made once; no token
   agentctl cto create <file>              that repository's CTO: checkout, Buzz identity and room,
                                            conversation with its channel, made once; no token
@@ -191,6 +195,7 @@ export const main = async (argv: string[]): Promise<number> => {
   if (command === "cto") return runCtoCommand(rest, await createCtoPorts({ databasePath: config.databasePath, env: process.env }));
   // The flow engine's commands are every participant's, so they read no token either (PRD §12).
   if (command === "work") return runWorkCommand(rest, { socketPath: join(config.databasePath, "..", "agentcpd.work.sock"), stdout: process.stdout, stderr: process.stderr, readStdin: readAllStdin });
+  if (command === "load") return runLoadCommand(rest, { socketPath: join(config.databasePath, "..", "agentcpd.work.sock"), stdout: process.stdout, stderr: process.stderr });
   if (command === "project" && rest[0] === "create") return runProjectCreate(rest.slice(1), { databasePath: config.databasePath, stdout: process.stdout, stderr: process.stderr });
   if (command === "disk") return runDiskCommand(rest, { socketPath: join(config.databasePath, "..", "agentcpd.work.sock"), stdout: process.stdout, stderr: process.stderr });
   if (command === "board") return runBoardCommand(rest, { socketPath: join(config.databasePath, "..", "agentcpd.work.sock"), stdout: process.stdout, stderr: process.stderr });

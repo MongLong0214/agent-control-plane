@@ -1275,6 +1275,7 @@ export class Daemon {
       this.startTimers();
       // The flow engine reads every repository once at start, off the start's path: a wait sees what GitHub shows now.
       void this.cp.prReader.start();
+      this.cp.loadService.start();
       // And its tick, off the start's path too: runs that ended while no daemon ran are told, notices left started go out.
       void this.runPeriodic("work_tick", () => this.cp.workTick());
       // The engine's own steps (ask, merge, review, run): one found started is settled by what really happened.
@@ -2554,6 +2555,7 @@ export class Daemon {
     this.#timers = [];
     // A read of GitHub in flight is stopped, its `gh` killed, and writes nothing after this.
     await this.cp.prReader.stop();
+    this.cp.loadService.stop();
     await this.cp.webhook.stop();
     await this.cp.ownerNotices.stop();
     await Promise.all([this.cp.boardRunner.stop(), this.cp.issueCloser.stop(), this.cp.workEffects.stop()]);

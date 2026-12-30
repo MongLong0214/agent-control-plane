@@ -218,7 +218,8 @@ const tick = setInterval(() => {
   const receipts = join(option(server, "--state-dir"), "buzz-channel", option(server, "--project-id") + ".receipts.jsonl");
   mkdirSync(dirname(receipts), { recursive: true });
   appendFileSync(receipts, JSON.stringify({ type: "registered", registeredAt: Math.floor(Date.now() / 1000), launchId }) + "\\n");
-  const transcript = join(home, ".claude", "projects", realpathSync(process.cwd()).replaceAll("/", "-"), uuid + ".jsonl");
+  // As Claude Code names the folder: every character that is not a letter or digit becomes "-".
+  const transcript = join(process.env.CLAUDE_CONFIG_DIR || join(home, ".claude"), "projects", realpathSync(process.cwd()).replace(/[^A-Za-z0-9]/g, "-"), uuid + ".jsonl");
   mkdirSync(dirname(transcript), { recursive: true });
   writeFileSync(transcript, "{}\\n");
   // As the acp-cto entry would, a CTO that is told to claims its role from inside this process.
@@ -267,7 +268,7 @@ if (verb === "display-message") {
 }
 if (verb === "capture-pane") { try { process.stdout.write(readFileSync(join(dir, "panes", pane.pane) + ".screen", "utf8")); } catch {} process.exit(0); }
 if (verb === "send-keys") { appendFileSync(join(dir, "panes", pane.pane) + ".keys", args.at(-1) + "\\n"); wrote(); process.exit(0); }
-if (verb === "kill-session") { process.kill(pane.pid, "SIGTERM"); process.exit(0); }
+if (verb === "kill-session") { process.kill(-pane.pid, "SIGTERM"); process.exit(0); }
 process.stderr.write("fake tmux: unknown " + args.join(" ") + "\\n");
 process.exit(2);
 `;

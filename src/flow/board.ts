@@ -24,6 +24,9 @@ export const TEXT_BUDGET = 6_000;
 /** Free text on one line: a line break in a title must not draw a heading of its own. */
 export const fold = (text: string): string => text.replace(/\s+/gu, " ").trim();
 
+/** One shell word in single quotes, so a line pasted into a shell runs no backtick, `$( )` or `$NAME` that a title holds. */
+export const shellWord = (text: string): string => `'${text.replaceAll("'", "'\\''")}'`;
+
 /** Why the stall rule finds a step stuck (`StallWatch.stuck`). */
 export type StuckWhy = "quiet" | "unseen" | "gone";
 const STUCK_TEXT: Record<StuckWhy, string> = { quiet: "물어본 뒤에도 답 없음", unseen: "질문이 보이지 않음", gone: "맡은 세션 없음" };
@@ -301,8 +304,9 @@ export const briefOf = (boards: Board[]): BriefProject[] =>
       name: board.project.name,
       // A question to the owner first.
       deciding: [...column("deciding")].sort((a, b) => Number(b.holder === "소유자") - Number(a.holder === "소유자")),
-      stuck: open.filter((item) => item.stuck !== null),
-      running: open.filter((item) => item.stuck === null),
+      // A problem its holder wrote down stops an item as much as silence does; its line says which.
+      stuck: open.filter((item) => item.stuck !== null || item.problems.length > 0),
+      running: open.filter((item) => item.stuck === null && item.problems.length === 0),
       roadmap: column("planned").slice(0, 2),
       offBook: { pulls: board.offBook.pulls.length, session: board.offBook.session?.since ?? null },
     };
@@ -325,7 +329,7 @@ const briefLines = (project: BriefProject): { urgency: number; heading: string |
     headings.flatMap(({ key, name, urgency }) => project[key].map((item) => ({ urgency, heading: name as string, text: `- ${itemLine(item, false)}` })));
   return [
     ...under(HEADINGS.slice(0, 2)),
-    ...(off.length > 0 ? [{ urgency: 2, heading: null, text: `${OFF_BOOK}: ${off.join(" · ")} (agentctl board ${fold(project.name)})` }] : []),
+    ...(off.length > 0 ? [{ urgency: 2, heading: null, text: `${OFF_BOOK}: ${off.join(" · ")} (agentctl board ${shellWord(fold(project.name))})` }] : []),
     ...under(HEADINGS.slice(2)),
   ];
 };

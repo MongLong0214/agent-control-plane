@@ -26,7 +26,8 @@ const stopFakes = (root: string): void => {
   if (!existsSync(panes)) return;
   for (const pane of JSON.parse(readFileSync(panes, "utf8")) as Array<{ pid: number }>) {
     try {
-      process.kill(pane.pid, "SIGKILL");
+      // A pane is the launcher's shell and claude under it, in a group of their own.
+      process.kill(-pane.pid, "SIGKILL");
     } catch {
       // already gone
     }
@@ -304,6 +305,20 @@ describe("agentctl cto create", () => {
     expect(up.code, up.stderr).toBe(0);
     expectOneCto(w, "widget", join(w.root, "projects", "widget"));
   }, 180_000);
+
+  it("resumes the conversation it started, not a new one, when the folder's name has a dot or an underscore", async () => {
+    const w = world(PROJECT.replace("name: widget", "name: wid_get.app"));
+    expect((await agentctl(w, ["project", "create", w.file])).code).toBe(0);
+    expect((await agentctl(w, ["cto", "create", w.file])).code).toBe(0);
+    // The conversation stops, as after a crash; its transcript stays where Claude Code keeps it.
+    stopFakes(w.root);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const again = await agentctl(w, ["cto", "create", w.file]);
+    expect(again.code, again.stderr).toBe(0);
+    const started = launches(w);
+    expect(started.map((one) => one.mode)).toEqual(["new", "resume"]);
+    expect(new Set(started.map((one) => one.uuid)).size).toBe(1);
+  }, 120_000);
 
   it("gives a CTO to a project whose repository is there and that has none, in the checkout it already has", async () => {
     const w = world();

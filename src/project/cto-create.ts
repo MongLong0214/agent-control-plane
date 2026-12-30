@@ -5,6 +5,7 @@ import { delimiter, join } from "node:path";
 import Database from "better-sqlite3";
 import { generateSecretKey, getPublicKey } from "nostr-tools/pure";
 
+import { transcriptFolderOf } from "../buzz/session-transcript.ts";
 import { newRepositoryId } from "../core/ids.ts";
 import {
   channelEmittedBy, confirmChannelStartup, ctoCommandLine, ctoLauncherScript, ctoModelArgs, launchFolderTrust, tmuxChannelDriver,
@@ -306,7 +307,8 @@ export const createCto = async (file: ProjectFile, notes: string, io: CtoCreateI
     } else if (running) {
       throw new StepFailed(`conversation ${uuid} runs, started by something else than ${launcherFile}; stop it and run this again`);
     } else {
-      const transcript = join(home, ".claude", "projects", folder.replaceAll("/", "-"), `${uuid}.jsonl`);
+      // Where Claude Code keeps it: every character of the folder that is not a letter or digit becomes "-".
+      const transcript = join(transcriptFolderOf(env["CLAUDE_CONFIG_DIR"] || join(home, ".claude"), folder), `${uuid}.jsonl`);
       const first = !existsSync(transcript);
       const notesLine = notes === "" ? "There are no private notes." : `Read ${notesFile} first: the CEO's notes for you alone; never put their text in the repository, a pull request or an issue.`;
       const prompt = `You are the CTO of ${projectId}: repository ${repository}, checkout ${checkout}. ${notesLine} `
