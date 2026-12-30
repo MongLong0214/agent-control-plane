@@ -159,7 +159,7 @@ describe("the default branch turns red", () => {
     const reds = () => w.ledger.list({ projectId: "p1" }).filter((one) => one.origin?.startsWith("red:"));
     expect(reds()).toHaveLength(1);
     const first = reds()[0]!;
-    expect(first).toMatchObject({ origin: "red:acme/widget:m1", flow: "code", node: "triage", repositoryId: "r1", state: "open" });
+    expect(first).toMatchObject({ origin: "red:acme/widget:m1", flow: "chore", node: "task", repositoryId: "r1", state: "open" });
     expect(first.request).toContain("expected 1, got 2");
     expect(first.request).toContain("- test: https://github.com/acme/widget/actions/runs/5/job/1");
     const rows = w.db.all<{ kind: string; role_key: string }>("SELECT kind, role_key FROM outbox ORDER BY rowid");

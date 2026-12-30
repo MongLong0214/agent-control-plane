@@ -1,7 +1,7 @@
 import type { ControlPlane } from "../app/control-plane.ts";
 import { enqueueCeoNotice, NotificationKind } from "../ceo/ceo-incident-notices.ts";
 import { Role, roleKeyFor } from "../domain/types.ts";
-import { REPLY_KIND_TAG } from "./buzz-channel.ts";
+import { CLOSES_TAG, REPLY_KIND_TAG } from "./buzz-channel.ts";
 
 /**
  * A CTO's question or ruling request to the CEO that stays unanswered comes back to the CEO by itself: an hour after it was
@@ -10,7 +10,8 @@ import { REPLY_KIND_TAG } from "./buzz-channel.ts";
  * Each question is a `cto_questions` row, written when the daemon sees the CTO's own post and closed for good when a later
  * post in its room answers it: a question asked with the reply tool's kind closes on a post that names it in an `e` tag (an
  * answer in its thread, or an acknowledgement there); one only guessed from its text closes on any later post of the CEO in
- * that room, since the CEO often answers in a new message. A pass reads only the open rows, through their partial index, and
+ * that room, since the CEO often answers in a new message. The CTO closes its own question with a report whose `acp-closes`
+ * tag names it (the channel tool's `closes`). A pass reads only the open rows, through their partial index, and
  * a reminder's row update commits with its notice, so a restart neither forgets a question nor repeats a reminder.
  */
 export const FIRST_REMINDER_MS = 60 * 60 * 1000;
@@ -57,11 +58,16 @@ interface QuestionRow {
   reminders: number;
 }
 
-/** Whether `post`, by someone else in the question's room, closes it. */
+/** Whether `post` is the asker's own report that closes the question by name. */
+const closesOwn = (question: Pick<QuestionRow, "event_id" | "asker">, post: SignedPost): boolean =>
+  post.pubkey === question.asker && tagValue(post, REPLY_KIND_TAG) === "report" &&
+  post.tags.some((tag) => tag[0] === CLOSES_TAG && tag[1] === question.event_id);
+
+/** Whether `post`, in the question's room, closes it: someone else's answer, or the asker's own report that names it. */
 const closes = (question: Pick<QuestionRow, "event_id" | "guessed" | "asked_at" | "asker">, post: SignedPost, ceoIdentity: string | null): boolean =>
-  post.pubkey !== question.asker && post.id !== question.event_id &&
+  closesOwn(question, post) || (post.pubkey !== question.asker && post.id !== question.event_id &&
   (post.tags.some((tag) => tag[0] === "e" && tag[1] === question.event_id) ||
-    (question.guessed === 1 && ceoIdentity !== null && post.pubkey === ceoIdentity && post.created_at >= question.asked_at));
+    (question.guessed === 1 && ceoIdentity !== null && post.pubkey === ceoIdentity && post.created_at >= question.asked_at)));
 
 const close = (cp: ControlPlane, eventId: string, by: string): void => {
   cp.db.run(`UPDATE cto_questions SET closed_at = ?, closed_by = ? WHERE event_id = ? AND closed_at IS NULL`, [cp.clock.nowIso(), by, eventId]);
@@ -72,6 +78,8 @@ const close = (cp: ControlPlane, eventId: string, by: string): void => {
  * restart the relay may replay the answer before the question.
  */
 export const recordCtoQuestion = (cp: ControlPlane, roleKey: string, post: SignedPost, ceoIdentity: string | null): void => {
+  // The CTO's own posts reach the daemon here only: a report that closes questions closes them here too.
+  if (post.tags.some((tag) => tag[0] === CLOSES_TAG)) closeAnsweredCtoQuestions(cp, post, ceoIdentity);
   const asked = asksTheCeo(post, ceoIdentity);
   const room = roomOf(post);
   if (asked === null || room === null || !roleKey.startsWith("PRIMARY_CTO:")) return;
