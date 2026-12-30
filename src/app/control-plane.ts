@@ -93,7 +93,7 @@ import { ctoActivity, roleActivity, roleProcessGone } from "../flow/session-acti
 import { StallWatch } from "../flow/stall.ts";
 import { WebhookServer } from "../flow/webhook.ts";
 import { WorkRuns } from "../flow/work-runs.ts";
-import { BoardRunner, BoardSource, execBuzz } from "../flow/board-canvas.ts";
+import { BoardRunner, BoardSource, execBuzz, tellCtoByOutbox } from "../flow/board-canvas.ts";
 import { IssueCloser } from "../flow/roadmap.ts";
 import type { DaemonFinalizationAuthorities } from "../daemon/finalizer.ts";
 
@@ -1003,13 +1003,16 @@ export class ControlPlane {
       });
       this.ownerNotices = new OwnerNotices({ db: this.db, clock: this.clock, ledger: this.work, program: () => this.engineSettings.current().hermes });
       this.webhook = new WebhookServer({ stateDir, readNow: (repository) => this.prReader.readNow(repository) });
-      this.board = new BoardSource({ db: this.db, clock: this.clock, flows: this.flows, activity: (projectId) => ctoActivity(this.db, projectId) });
+      this.board = new BoardSource({
+        db: this.db, clock: this.clock, flows: this.flows, activity: (projectId) => ctoActivity(this.db, projectId), stuck: () => this.stall.stuck(),
+      });
       this.workService = new WorkService({
         db: this.db, audit: this.audit, ledger: this.work, delivery: afterWrite, reader: this.prReader, runs: this.workRuns, board: this.board,
       });
       this.boardRunner = new BoardRunner({
         db: this.db, clock: this.clock, source: this.board, takeNext: () => this.work.takeNext(), deliver: () => this.stepDelivery.deliverOpenSteps(),
         buzz: config.boardBuzz === undefined ? null : { exec: execBuzz(config.boardBuzz.program), home: config.boardBuzz.home },
+        tell: tellCtoByOutbox(this.db, this.outbox, this.clock),
       });
       this.issueCloser = new IssueCloser({ ledger: this.work, gh: config.ghProgram === undefined ? null : execGh(config.ghProgram) });
     } catch (error) {

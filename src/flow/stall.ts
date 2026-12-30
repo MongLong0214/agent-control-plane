@@ -243,6 +243,34 @@ export class StallWatch {
   }
 
   /**
+   * The open steps the stall rule finds stuck now, with the news they have been quiet since: the holder was asked and there
+   * has been no news a quiet interval after the question was shown (`quiet`), the question was not shown `capMinutes` after it
+   * was queued (`unseen`), or nobody's live session holds the step's role (`gone`). Only reads.
+   */
+  stuck(): { step: string; item: number; projectId: string; why: "quiet" | "unseen" | "gone"; since: string }[] {
+    const settings = this.#settings();
+    const now = this.#clock.now().getTime();
+    const quietMs = settings.quietMinutes * MINUTE;
+    const stuck: ReturnType<StallWatch["stuck"]> = [];
+    for (const step of this.#ledger.openSteps()) {
+      try {
+        const quiet = this.#quiet(step, now, quietMs);
+        if (quiet === null) continue;
+        const asked = this.#asked(ASK, step.id, quiet.news);
+        const why = currentHolder(this.#db, quiet.roleKey) === null ? (this.#changingHands(quiet.roleKey, now) ? null : "gone")
+          : asked?.shown_at && now - Date.parse(asked.shown_at) >= quietMs ? "quiet"
+            : asked && asked.shown_at === null && this.#gone(quiet.roleKey) ? "gone"
+              : asked && asked.shown_at === null && now - Date.parse(asked.created_at) >= settings.capMinutes * MINUTE ? "unseen"
+                : null;
+        if (why !== null) stuck.push({ step: step.id, item: step.itemId, projectId: step.projectId, why, since: new Date(quiet.news).toISOString() });
+      } catch {
+        // What cannot be read is the pass's to report; the board shows it as not stuck.
+      }
+    }
+    return stuck;
+  }
+
+  /**
    * Every problem written on an open step and not told yet goes out now, one message each: to the CEO, or to the owner
    * (`tell_problem`) for a step the CEO holds, an item at `ceo`, or with no CEO bound. Run on every pass and after every
    * write. Answers the CEO's message ids and the owner's steps.
