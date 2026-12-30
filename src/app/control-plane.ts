@@ -89,10 +89,12 @@ import { WorkService } from "../flow/work-service.ts";
 import { EngineSettings } from "../flow/engine-settings.ts";
 import { OwnerNotices } from "../flow/owner-notices.ts";
 import { ghTipReader } from "../flow/pr-reader.ts";
-import { roleActivity } from "../flow/session-activity.ts";
+import { ctoActivity, roleActivity } from "../flow/session-activity.ts";
 import { StallWatch } from "../flow/stall.ts";
 import { WebhookServer } from "../flow/webhook.ts";
 import { WorkRuns } from "../flow/work-runs.ts";
+import { BoardRunner, BoardSource, execBuzz } from "../flow/board-canvas.ts";
+import { IssueCloser } from "../flow/roadmap.ts";
 import type { DaemonFinalizationAuthorities } from "../daemon/finalizer.ts";
 
 export interface ControlPlaneConfig {
@@ -202,6 +204,8 @@ export interface ControlPlaneConfig {
    * directly constructed control plane, a test fixture's included, reads nothing.
    */
   ghProgram?: string;
+  /** The `buzz` CLI and home the board writes canvases and statuses with (`board-canvas.ts`); set by `defaultConfig()` alone. */
+  boardBuzz?: { program: string; home: string };
   /**
    * #1268 — replaces, in tests, the pinned `commitlore` CLI port a worker turn commits through. Every run that pins a
    * manifest is governed whatever the manifest says (`commitloreRunMode`), so this chooses which CommitLore, never
@@ -245,6 +249,7 @@ export const defaultConfig = (root = join(homedir(), ".agent-control-plane")): C
   repoFactory: { workRoot: join(root, "repo-factory") },
   // The flow engine reads GitHub through the owner's `gh` on the daemon's PATH.
   ghProgram: "gh",
+  boardBuzz: { program: process.env["ACP_BUZZ_BINARY"] ?? "buzz", home: homedir() },
   // §21 — owner identities are declared out of band, one per line as `channel:actor` in
   // `<root>/owner-identities`. An absent or empty file means this deployment has no owner,
   // so no human gate can be satisfied; that is the safe reading, not a permissive one.
@@ -376,6 +381,10 @@ export class ControlPlane {
   readonly stall: StallWatch;
   readonly ownerNotices: OwnerNotices;
   readonly webhook: WebhookServer;
+  /** The board (§9.1): drawn from the ledger, shown on Buzz, and the issues of finished items closed. */
+  readonly board: BoardSource;
+  readonly boardRunner: BoardRunner;
+  readonly issueCloser: IssueCloser;
 
   /**
    * The evidence writer capabilities, minted here and nowhere else. Kept in a `#private`
@@ -988,7 +997,15 @@ export class ControlPlane {
       });
       this.ownerNotices = new OwnerNotices({ db: this.db, clock: this.clock, ledger: this.work, program: () => this.engineSettings.current().hermes });
       this.webhook = new WebhookServer({ stateDir, readNow: (repository) => this.prReader.readNow(repository) });
-      this.workService = new WorkService({ db: this.db, audit: this.audit, ledger: this.work, delivery: afterWrite, reader: this.prReader, runs: this.workRuns });
+      this.board = new BoardSource({ db: this.db, clock: this.clock, flows: this.flows, activity: (projectId) => ctoActivity(this.db, projectId) });
+      this.workService = new WorkService({
+        db: this.db, audit: this.audit, ledger: this.work, delivery: afterWrite, reader: this.prReader, runs: this.workRuns, board: this.board,
+      });
+      this.boardRunner = new BoardRunner({
+        db: this.db, clock: this.clock, source: this.board, takeNext: () => this.work.takeNext(), deliver: () => this.stepDelivery.deliverOpenSteps(),
+        buzz: config.boardBuzz === undefined ? null : { exec: execBuzz(config.boardBuzz.program), home: config.boardBuzz.home },
+      });
+      this.issueCloser = new IssueCloser({ ledger: this.work, gh: config.ghProgram === undefined ? null : execGh(config.ghProgram) });
     } catch (error) {
       this.db.close();
       throw error;

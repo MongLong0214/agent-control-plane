@@ -79,6 +79,7 @@ import {
 } from "../session/session-liveness.ts";
 import { SingleInstanceLock } from "../db/single-instance.ts";
 import { readProcessGroup } from "../bootstrap/attempt-writer-group.ts";
+import { remindUnansweredCtoQuestions } from "../buzz/cto-question-reminders.ts";
 
 /**
  * How often the sensor tick refreshes capacity and re-evaluates continuity.
@@ -2049,6 +2050,8 @@ export class Daemon {
       // Open flow steps against their holders: whatever no trigger caught is queued here.
       void this.runPeriodic("work_step_delivery", async () => { this.cp.stepDelivery.deliverOpenSteps(); });
       void this.runPeriodic("work_tick", () => this.cp.workTick());
+      // A CTO's question to the CEO that stays unanswered comes back to the CEO by itself.
+      void this.runPeriodic("cto_question_reminders", async () => { remindUnansweredCtoQuestions(this.cp); });
     }, watchdogMs);
     watchdog.unref();
     this.#timers.push(watchdog);
@@ -2071,14 +2074,18 @@ export class Daemon {
     prRead.unref();
     this.#timers.push(prRead);
 
+    // The roadmap's next items, the issues of finished ones, and the board on Buzz (§9.1); Buzz is written at most once a minute.
+    const board = setInterval(() => void this.runPeriodic("work_board", async () => {
+      await this.cp.issueCloser.run();
+      await this.cp.boardRunner.pass();
+    }), 20_000);
+    board.unref();
+    this.#timers.push(board);
+
     if (this.options.buzz) {
       const delivery = setInterval(() => {
-        void this.runPeriodic("buzz_delivery", async () => {
-          const result = await this.options.buzz!.deliverPending();
-          if (result.failed.length > 0) {
-            throw new Error(`delivery failed for ${result.failed.length} outbox message(s)`);
-          }
-        });
+        // A failed message pauses on its own retry time; only a pass that cannot run backs the timer off.
+        void this.runPeriodic("buzz_delivery", async () => { await this.options.buzz!.deliverPending(); });
       }, deliveryMs);
       delivery.unref();
       this.#timers.push(delivery);
@@ -2547,6 +2554,7 @@ export class Daemon {
     await this.cp.prReader.stop();
     await this.cp.webhook.stop();
     await this.cp.ownerNotices.stop();
+    await Promise.all([this.cp.boardRunner.stop(), this.cp.issueCloser.stop()]);
     // No daemon serves this control plane once it stops, and what its start set off in the background ends: its full
     // integrity check's worker is terminated at once, which ends that thread's connection; the deferred checks and the
     // held-work passes see `#serving` gone and end at their next step; and this stop waits for all of it, at most

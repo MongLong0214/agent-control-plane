@@ -1,4 +1,4 @@
-import { closeSync, fstatSync, openSync, readSync } from "node:fs";
+import { closeSync, fstatSync, openSync, readdirSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -98,6 +98,19 @@ export const transcriptActivity = (path: string): SessionActivity => {
   return tail === null ? "unknown" : turnStateOf(tail);
 };
 
+/** A subagent that wrote within this time is at work: a long command of its own writes nothing meanwhile. */
+const SUBAGENT_FRESH_MS = 10 * 60_000;
+
+/** Whether a subagent of the conversation is at work: its turn is over then, and it is woken when the subagent ends. */
+export const subagentsAtWork = (conversationFolder: string, nowMs = Date.now()): boolean => {
+  const folder = join(conversationFolder, "subagents");
+  try {
+    return readdirSync(folder).some((name) => name.endsWith(".jsonl") && nowMs - statSync(join(folder, name)).mtimeMs < SUBAGENT_FRESH_MS);
+  } catch {
+    return false;
+  }
+};
+
 interface HolderRow {
   locator: string | null;
   executor: string | null;
@@ -123,7 +136,9 @@ export const roleActivity = (db: Pick<Db, "get">, roleKey: string, options: Acti
   if (!row || row.executor !== "claude-cli" || row.locator === null || row.workdir === null || row.startedAt === null) return "unknown";
   const alive = (options.liveness ?? ((pid, startedAt) => probeSessionLiveness(pid, startedAt)))(row.pid, row.startedAt);
   if (alive !== "ALIVE") return "unknown";
-  return transcriptActivity(join(transcriptFolderOf(options.claudeDir ?? defaultClaudeDir(), row.workdir), `${row.locator}.jsonl`));
+  const conversation = join(transcriptFolderOf(options.claudeDir ?? defaultClaudeDir(), row.workdir), row.locator);
+  const turn = transcriptActivity(`${conversation}.jsonl`);
+  return turn === "idle" && subagentsAtWork(conversation) ? "running" : turn;
 };
 
 /** The activity of a project's CTO. */

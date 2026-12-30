@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync, utimesSync } from "node:fs";
 import { join } from "node:path";
 
 import { afterAll, afterEach, describe, expect, it } from "vitest";
@@ -91,7 +91,7 @@ describe("a project's CTO", () => {
        VALUES ('tb1', ?, 'claude-cli', ?, 'sha256:test', ?)`,
       [actor.actor_id, conversation, core.clock.nowIso()],
     );
-    return { core, claudeDir, sleeper, sessionId: session.sessionId };
+    return { core, claudeDir, sleeper, sessionId: session.sessionId, conversationFolder: join(folder, conversation) };
   };
 
   it("is running mid-turn and idle after it while its process lives, and unknown once the process is gone", async () => {
@@ -103,6 +103,18 @@ describe("a project's CTO", () => {
     running.sleeper.kill("SIGKILL");
     await new Promise((resolve) => running.sleeper.once("exit", resolve));
     expect(ctoActivity(running.core.db, "p1", { claudeDir: running.claudeDir })).toBe("unknown");
+  });
+
+  it("is running after its turn while a subagent of it writes, and idle once the subagent has been silent for a while", async () => {
+    const w = await world(user("fix it") + assistant("end_turn"));
+    const subagents = join(w.conversationFolder, "subagents");
+    mkdirSync(subagents, { recursive: true });
+    const transcript = join(subagents, "agent-a1.jsonl");
+    writeFileSync(transcript, assistant("tool_use"));
+    expect(ctoActivity(w.core.db, "p1", { claudeDir: w.claudeDir })).toBe("running");
+    const longAgo = new Date(Date.now() - 20 * 60_000);
+    utimesSync(transcript, longAgo, longAgo);
+    expect(ctoActivity(w.core.db, "p1", { claudeDir: w.claudeDir })).toBe("idle");
   });
 
   it("is unknown for a pid whose start time is not the recorded one, for the CEO, and for a project with no Claude holder", async () => {
