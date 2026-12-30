@@ -105,6 +105,12 @@ describe("the project file", () => {
     expect(!all.ok && all.problems.some((problem) => problem.includes("Keep the merger confidential."))).toBe(true);
   });
 
+  it("names the mistakes of a file whose YAML alias names its own list, and does not loop", () => {
+    const read = readProjectFile("name: widget\nvisibility: public\nissues: &tasks [*tasks]\n");
+    expect(read.ok).toBe(false);
+    expect(!read.ok && read.problems.join("\n")).toMatch(/description[\s\S]*issues|issues[\s\S]*description/u);
+  });
+
   it("says when the file cannot be read or is not YAML", () => {
     const missing = readProjectFile(join(tempDir("acp-project-file-"), "none.yaml"));
     expect(!missing.ok && missing.problems[0]).toMatch(/cannot be read/u);

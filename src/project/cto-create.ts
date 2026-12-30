@@ -5,6 +5,7 @@ import { delimiter, join } from "node:path";
 import Database from "better-sqlite3";
 import { generateSecretKey, getPublicKey } from "nostr-tools/pure";
 
+import { parseBuzzSubscriberConfig } from "../buzz/buzz-mention-subscriber.ts";
 import { transcriptFolderOf } from "../buzz/session-transcript.ts";
 import { newRepositoryId } from "../core/ids.ts";
 import type { Db } from "../db/database.ts";
@@ -123,6 +124,15 @@ export const createCto = async (file: ProjectFile, notes: string, io: CtoCreateI
         throw new StepFailed(`${checkout} is there and is not a checkout of ${repository} (${origin.status === 0 ? origin.stdout.trim() : why("git", origin)}); nothing was changed`);
       }
     }
+    // A CTO identity the ledger already holds: its key must be at its path and be that identity, before anything is written.
+    const keyFileOf = (projectId: string): string => join(home, ".hermes", "bridge", "keys", `cto-${projectId}.priv`);
+    if (entitlement && known !== null) {
+      if (!existsSync(keyFileOf(known))) throw new StepFailed(`${known}'s CTO identity ${entitlement.buzz_actor_id} has no key at ${keyFileOf(known)}; nothing was changed`);
+      const held = getPublicKey(Buffer.from(readFileSync(keyFileOf(known), "utf8").trim(), "hex"));
+      if (held !== entitlement.buzz_actor_id) {
+        throw new StepFailed(`the key at ${keyFileOf(known)} is ${held}, but ${known}'s CTO identity is ${entitlement.buzz_actor_id}; nothing was changed`);
+      }
+    }
     // The CEO the ledger has standing now, as the daemon reads it: one the operator dismissed is no CEO, and with none no
     // room is made, since nobody could administer it.
     const record = readCeoRecord(db);
@@ -157,18 +167,12 @@ export const createCto = async (file: ProjectFile, notes: string, io: CtoCreateI
 
     // The Buzz identity: its key at its path, its public half derived from it, admitted at the relay.
     const identityName = `cto-${projectId}`;
-    const keyFile = join(home, ".hermes", "bridge", "keys", `${identityName}.priv`);
-    if (!existsSync(keyFile)) {
-      if (entitlement) throw new StepFailed(`${projectId}'s CTO identity ${entitlement.buzz_actor_id} has no key at ${keyFile}`);
-      writeWhole(keyFile, `${Buffer.from(generateSecretKey()).toString("hex")}\n`);
-    }
+    const keyFile = keyFileOf(projectId);
+    if (!existsSync(keyFile)) writeWhole(keyFile, `${Buffer.from(generateSecretKey()).toString("hex")}\n`);
     const secret = readFileSync(keyFile, "utf8").trim();
     const pubkey = getPublicKey(Buffer.from(secret, "hex"));
     const pubFile = keyFile.replace(/\.priv$/u, ".pub");
     if (!existsSync(pubFile) || readFileSync(pubFile, "utf8").trim() !== pubkey) writeWhole(pubFile, `${pubkey}\n`);
-    if (entitlement && entitlement.buzz_actor_id !== pubkey) {
-      throw new StepFailed(`the key at ${keyFile} is ${pubkey}, but ${projectId}'s CTO identity is ${entitlement.buzz_actor_id}`);
-    }
     const buzzBin = binaryOf(env, "buzz") ?? "buzz";
     const buzzEnv = { ...env, BUZZ_IDENTITY: identityName, BUZZ_PRIVATE_KEY: secret };
     const buzz = (args: string[]): unknown => JSON.parse(must(run, buzzBin, args, { env: buzzEnv }) || "null") as unknown;
@@ -241,15 +245,32 @@ export const createCto = async (file: ProjectFile, notes: string, io: CtoCreateI
     const subscriberFile = join(stateDir, "buzz-nostr-subscriber.json");
     const relayHost = join(home, ".hermes", "bridge", "relay-host.txt");
     const relayUrl = env["ACP_BUZZ_RELAY_URL"] || env["BUZZ_RELAY_URL"] || (existsSync(relayHost) ? `wss://${readFileSync(relayHost, "utf8").trim()}` : "");
-    const config = objectOr(existsSync(subscriberFile) ? readJson(subscriberFile) : relayUrl === "" ? null : { relayUrl, identities: [] });
-    if (Object.keys(config).length === 0) {
-      missing.push(`the daemon's subscriber for room ${roomId}: there is no ${subscriberFile} and no relay address to make one with (ACP_BUZZ_RELAY_URL or ${relayHost})`);
-    } else {
-      const identities = Array.isArray(config["identities"]) ? config["identities"] as Array<Record<string, unknown>> : [];
-      if (!identities.some((one) => one["privateKeyFile"] === keyFile && Array.isArray(one["rooms"]) && (one["rooms"] as unknown[]).includes(roomId))) {
-        const kept = identities.filter((one) => one["privateKeyFile"] !== keyFile);
-        writeWhole(subscriberFile, `${JSON.stringify({ ...config, identities: [...kept, { privateKeyFile: keyFile, encoding: "hex", rooms: [roomId] }] }, null, 2)}\n`);
+    let present: Record<string, unknown> = {};
+    try {
+      present = objectOr(existsSync(subscriberFile) ? readJson(subscriberFile) : null);
+    } catch {
+      present = {};
+    }
+    const identities = (Array.isArray(present["identities"]) ? present["identities"] as unknown[] : []).map(objectOr);
+    const own = { privateKeyFile: keyFile, encoding: "hex", rooms: [roomId] };
+    // Only what the daemon itself accepts is written; a file it would refuse is repaired with a relay address it accepts.
+    const refusedBy = (config: Record<string, unknown>): string | null => {
+      try {
+        parseBuzzSubscriberConfig(JSON.stringify(config));
+        return null;
+      } catch (error) {
+        return error instanceof Error ? error.message : String(error);
       }
+    };
+    const candidates = [present["relayUrl"], relayUrl].filter((url): url is string => typeof url === "string" && url !== "")
+      .map((url) => ({ ...present, relayUrl: url, identities: [...identities.filter((one) => one["privateKeyFile"] !== keyFile), own] }));
+    const next = candidates.find((one) => refusedBy(one) === null);
+    if (next === undefined) {
+      missing.push(candidates.length === 0
+        ? `the daemon's subscriber for room ${roomId}: there is no ${subscriberFile} and no relay address to make one with (ACP_BUZZ_RELAY_URL or ${relayHost})`
+        : `the daemon's subscriber for room ${roomId}: it would refuse ${subscriberFile} (${refusedBy(candidates.at(-1)!)}); give a relay address it takes in ACP_BUZZ_RELAY_URL`);
+    } else if (JSON.stringify(present) !== JSON.stringify(next)) {
+      writeWhole(subscriberFile, `${JSON.stringify(next, null, 2)}\n`);
     }
     say(`routing: room ${roomId} goes to ${projectId}`);
     // The last line: done, or what is not, and the command fails so that a later run makes it.
