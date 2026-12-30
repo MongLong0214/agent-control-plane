@@ -7,8 +7,23 @@
 
 export const MAX_BRIEF_CHARACTERS = 6_000;
 
-/** A declared value longer than this is cut, and the command that shows the rest is named. Lowered until the brief fits. */
-const VALUE_CUTS = [1_200, 600, 300, 120] as const;
+/**
+ * How the brief is made to fit, tried in this order: what was tried and the other values give way first and the request
+ * last, since a holder who reads half a request builds half of it. What is cut names the command that shows the rest.
+ */
+const CUTS = [
+  { value: 2_400, tried: 40, request: Infinity, section: Infinity },
+  { value: 1_200, tried: 20, request: Infinity, section: Infinity },
+  { value: 600, tried: 10, request: Infinity, section: Infinity },
+  { value: 300, tried: 5, request: Infinity, section: Infinity },
+  { value: 120, tried: 3, request: Infinity, section: 1_200 },
+  { value: 120, tried: 3, request: 3_000, section: 480 },
+  { value: 120, tried: 3, request: 1_500, section: 480 },
+  { value: 120, tried: 3, request: 500, section: 300 },
+] as const;
+
+/** Values whose end says what matters: a log names its failure last. */
+const KEEP_THE_END: ReadonlySet<string> = new Set(["ci_log", "run_log"]);
 
 export interface StepBriefInput {
   step: { id: string; node: string };
@@ -73,6 +88,9 @@ const showValue = (value: unknown): string => (typeof value === "string" ? value
 const cut = (text: string, limit: number, item: number): string =>
   text.length <= limit ? text : `${text.slice(0, limit)}… (${limit} of ${text.length} characters; the rest: agentctl work show w${item} --full)`;
 
+const cutFront = (text: string, limit: number, item: number): string =>
+  text.length <= limit ? text : `(the last ${limit} of ${text.length} characters; the rest: agentctl work show w${item} --full) …${text.slice(-limit)}`;
+
 const spent = (from: string, now: string): string => {
   const minutes = Math.max(0, Math.floor((Date.parse(now) - Date.parse(from)) / 60_000));
   const days = Math.floor(minutes / 1_440);
@@ -113,12 +131,17 @@ export const renderStepBrief = (input: StepBriefInput): string => {
       `- agentctl work wait ${step.id} --until <time> --note "<what it waits for>"`,
       `- agentctl work problem ${step.id} "<what does not work>"`].join("\n");
 
-  const render = (limit: number, sectionLimit: number): string => {
+  const render = ({ value: limit, tried: triedLines, request: requestLimit, section: sectionLimit }: (typeof CUTS)[number]): string => {
     const values = declared.filter((name) => name !== "request" && name !== "tried" && present(name))
-      .map((name) => `- ${name}: ${cut(showValue(valueOf(name)), limit, item.id)}`);
-    const tried = declared.includes("tried") && input.tried.length > 0 ? ["tried", ...input.tried.map((line) => `- ${cut(line, limit, item.id)}`)].join("\n") : null;
+      .map((name) => `- ${name}: ${(KEEP_THE_END.has(name) ? cutFront : cut)(showValue(valueOf(name)), limit, item.id)}`);
+    const earlier = input.tried.length - triedLines;
+    const tried = declared.includes("tried") && input.tried.length > 0 ? [
+      "tried",
+      ...(earlier > 0 ? [`- ${earlier} earlier: agentctl work show w${item.id}`] : []),
+      ...input.tried.slice(-triedLines).map((line) => `- ${cut(line, limit, item.id)}`),
+    ].join("\n") : null;
     const goal = sections !== null && sections.goal !== "" ? `${sections.headings.goal}\n${cut(sections.goal, sectionLimit, item.id)}` : null;
-    const request = declared.includes("request") && present("request") ? `request: ${cut(showValue(valueOf("request")), limit, item.id)}` : null;
+    const request = declared.includes("request") && present("request") ? `request: ${cut(showValue(valueOf("request")), requestLimit, item.id)}` : null;
     const done = sections !== null && sections.done !== "" ? `${sections.headings.done}\n${cut(sections.done, sectionLimit, item.id)}` : null;
     return [
       head,
@@ -134,13 +157,12 @@ export const renderStepBrief = (input: StepBriefInput): string => {
     ].filter((block): block is string => block !== null && block !== "").join("\n\n");
   };
 
-  for (const limit of VALUE_CUTS) {
-    const text = render(limit, 4 * limit);
+  let text = "";
+  for (const cuts of CUTS) {
+    text = render(cuts);
     if (text.length <= MAX_BRIEF_CHARACTERS) return text;
   }
   // Still too long: the middle gives way, the step's name and its commands stay.
-  const text = render(VALUE_CUTS.at(-1)!, VALUE_CUTS.at(-1)!);
-  if (text.length <= MAX_BRIEF_CHARACTERS) return text;
   const tail = `\n\n…\n\n${finish}`.slice(-Math.floor(MAX_BRIEF_CHARACTERS / 2));
   return `${text.slice(0, MAX_BRIEF_CHARACTERS - tail.length)}${tail}`;
 };

@@ -80,7 +80,10 @@ import { RepositoryRenames } from "../registry/repository-rename.ts";
 import { BootstrapApplications } from "../bootstrap/bootstrap-applications.ts";
 import { Daemon, type DaemonOptions } from "../daemon/daemon.ts";
 import { FlowSource } from "../flow/flow-source.ts";
+import { GhGitHub, execGh } from "../flow/github-state.ts";
 import { WorkLedger } from "../flow/ledger.ts";
+import { PrReader } from "../flow/pr-reader.ts";
+import { ProjectSettings } from "../flow/project-settings.ts";
 import { StepDelivery, currentHolder } from "../flow/step-delivery.ts";
 import { WorkService } from "../flow/work-service.ts";
 import type { DaemonFinalizationAuthorities } from "../daemon/finalizer.ts";
@@ -188,6 +191,11 @@ export interface ControlPlaneConfig {
   residentProvisioner?: {port?: HostProjectProvisioner; script?: string; home?: string};
   repoFactory?: { workRoot: string; githubPort?: GitHubWritePort; commitlore?: CommitLorePort };
   /**
+   * The owner's `gh`, through which the flow engine reads pull requests (`pr-reader.ts`). Set by `defaultConfig()`, so a
+   * directly constructed control plane, a test fixture's included, reads nothing.
+   */
+  ghProgram?: string;
+  /**
    * #1268 — replaces, in tests, the pinned `commitlore` CLI port a worker turn commits through. Every run that pins a
    * manifest is governed whatever the manifest says (`commitloreRunMode`), so this chooses which CommitLore, never
    * whether there is one.
@@ -228,6 +236,8 @@ export const defaultConfig = (root = join(homedir(), ".agent-control-plane")): C
   // control plane, test fixtures included, a work root beside the production `gh` port. The
   // runner applies the state-path rule to it before each run (`ensurePrivateDirectory`).
   repoFactory: { workRoot: join(root, "repo-factory") },
+  // The flow engine reads GitHub through the owner's `gh` on the daemon's PATH.
+  ghProgram: "gh",
   // §21 — owner identities are declared out of band, one per line as `channel:actor` in
   // `<root>/owner-identities`. An absent or empty file means this deployment has no owner,
   // so no human gate can be satisfied; that is the safe reading, not a permissive one.
@@ -347,8 +357,11 @@ export class ControlPlane {
   readonly bootstrapApplications: BootstrapApplications;
   /** The flow engine (docs/prd/FLOW_ENGINE_PRD.md): flow files, the ledger, delivery of open steps, `agentctl work`. */
   readonly flows: FlowSource;
+  readonly workSettings: ProjectSettings;
   readonly work: WorkLedger;
   readonly stepDelivery: StepDelivery;
+  /** Moves items on what GitHub shows; reads only once the daemon starts it. */
+  readonly prReader: PrReader;
   readonly workService: WorkService;
 
   /**
@@ -921,6 +934,7 @@ export class ControlPlane {
         readiness: { checkSession: (id) => this.doctor.sessionReadiness(id) },
       }, runtimeRoot);
       this.flows = new FlowSource({ db: this.db });
+      this.workSettings = new ProjectSettings({ db: this.db });
       this.work = new WorkLedger({
         db: this.db,
         clock: this.clock,
@@ -930,9 +944,20 @@ export class ControlPlane {
           const holder = currentHolder(this.db, roleKey);
           return holder === null ? null : { model: holder.model, effort: holder.effort };
         },
+        settings: (projectId) => this.workSettings.forProject(projectId),
       });
       this.stepDelivery = new StepDelivery({ db: this.db, clock: this.clock, outbox: this.outbox, ledger: this.work, flows: this.flows });
-      this.workService = new WorkService({ db: this.db, audit: this.audit, ledger: this.work, delivery: this.stepDelivery });
+      this.prReader = new PrReader({
+        db: this.db,
+        clock: this.clock,
+        audit: this.audit,
+        ledger: this.work,
+        flows: this.flows,
+        settings: (projectId) => this.workSettings.forProject(projectId),
+        delivery: this.stepDelivery,
+        github: config.ghProgram === undefined ? null : new GhGitHub(execGh(config.ghProgram)),
+      });
+      this.workService = new WorkService({ db: this.db, audit: this.audit, ledger: this.work, delivery: this.stepDelivery, reader: this.prReader });
     } catch (error) {
       this.db.close();
       throw error;

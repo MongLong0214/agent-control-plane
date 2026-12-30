@@ -9,10 +9,12 @@ import { Role, roleKeyFor } from "../domain/types.ts";
 import { advance, type Advance, type Input, type ItemState, type Verdict } from "./advance.ts";
 import { nodeOf } from "./flow-file.ts";
 import { ENGINE_VARS_KEY, type FlowLookup } from "./flow-source.ts";
+import type { WorkSettings } from "./project-settings.ts";
 
 /** What the ledger needs of `FlowSource`. */
 export interface Flows {
-  flowFor(projectId: string, name: string): FlowLookup;
+  /** The flow for an item of `projectId`; `repositoryId` is the item's, whose own flow files come first. */
+  flowFor(projectId: string, name: string, repositoryId?: string | null): FlowLookup;
 }
 
 /** The model and effort of the session that holds a role now; null when nobody holds it. */
@@ -209,13 +211,23 @@ export class WorkLedger {
   readonly #audit: AuditLog;
   readonly #flows: Flows;
   readonly #holder: Holder;
+  readonly #settings: (projectId: string) => Pick<WorkSettings, "cto">;
 
-  constructor({ db, clock, audit, flows, holder = () => null }: { db: Db; clock: Clock; audit: AuditLog; flows: Flows; holder?: Holder }) {
+  constructor({ db, clock, audit, flows, holder = () => null, settings = () => ({ cto: null }) }: {
+    db: Db;
+    clock: Clock;
+    audit: AuditLog;
+    flows: Flows;
+    holder?: Holder;
+    /** A project's work settings (`project-settings.ts`): whose CTO does its repository's work. */
+    settings?: (projectId: string) => Pick<WorkSettings, "cto">;
+  }) {
     this.#db = db;
     this.#clock = clock;
     this.#audit = audit;
     this.#flows = flows;
     this.#holder = holder;
+    this.#settings = settings;
   }
 
   // ---- writing ----------------------------------------------------------------------------------------------------
@@ -237,15 +249,18 @@ export class WorkLedger {
       if (input.pr !== undefined && !(Number.isSafeInteger(input.pr) && input.pr > 0)) {
         refuse(ReasonCode.INVALID_ARGUMENT, "pr must be a positive integer");
       }
+      const repositoryId = input.repositoryId ?? this.primaryRepository(input.projectId);
+      if (input.repositoryId !== undefined) {
+        // Another project's repository takes work of this one only when that project's settings name this one as its CTO's.
+        const owner = this.#db.get<{ project_id: string | null }>("SELECT project_id FROM repositories WHERE repository_id = ?", [input.repositoryId]);
+        if (!owner || (owner.project_id !== input.projectId && (owner.project_id === null || this.#settings(owner.project_id).cto !== input.projectId))) {
+          refuse(ReasonCode.NOT_FOUND, `project ${input.projectId} has no repository ${input.repositoryId}, and no project whose work it does has it`);
+        }
+      }
       const flowName = input.flow ?? "code";
-      const lookup = this.flowFor(input.projectId, flowName);
+      const lookup = this.flowFor(input.projectId, flowName, repositoryId);
       const at = input.at ?? lookup.flow.start;
       if (!nodeOf(lookup.flow, at)) refuse(ReasonCode.INVALID_ARGUMENT, `${at} is not a node of flow ${flowName}`);
-      const repositoryId = input.repositoryId ?? this.primaryRepository(input.projectId);
-      if (input.repositoryId !== undefined &&
-        !this.#db.get("SELECT 1 FROM repositories WHERE repository_id = ? AND project_id = ?", [input.repositoryId, input.projectId])) {
-        refuse(ReasonCode.NOT_FOUND, `project ${input.projectId} has no repository ${input.repositoryId}`);
-      }
       const id = this.insertItem({
         projectId: input.projectId,
         splitStep: null,
@@ -354,6 +369,39 @@ export class WorkLedger {
     });
   }
 
+  /** Whether `observePr` with this observation would close the item's open step. Writes nothing. */
+  wouldMove(item: ItemRef, observation: PrObservation): boolean {
+    const id = itemIdOf(item);
+    const row = id === null ? undefined : this.row(id);
+    if (!row || row.state !== "open") return false;
+    const lookup = this.#flows.flowFor(row.project_id, row.flow, row.repository_id);
+    if (!lookup.ok) return false;
+    const result = advance(lookup.flow, this.state(row), { type: "pr", ...observation });
+    return result.ok && result.advance !== null && result.advance.closed !== null;
+  }
+
+  /**
+   * A dropped item's pull request merged after the drop: one notice to the owner, a `tell_merged` effect on the item's last
+   * step. Answers whether this call recorded it; a second call records nothing.
+   */
+  tellMerged(item: ItemRef, pr: number): Decision<boolean> {
+    return this.write(() => {
+      const id = this.itemOf(item);
+      const row = this.row(id)!;
+      if (row.state !== "dropped" || row.pr_number !== pr) {
+        return deny(ReasonCode.CONFLICT, `PR ${pr} is not the PR of a dropped item w${id}`, { item: `w${id}` });
+      }
+      const last = this.#db.get<{ id: string }>("SELECT id FROM work_steps WHERE item_id = ? ORDER BY rowid DESC LIMIT 1", [id]);
+      if (!last) return deny(ReasonCode.CONFLICT, `w${id} has no step to tell from`, { item: `w${id}` });
+      const written = this.#db.run("INSERT OR IGNORE INTO work_effects (step_id, kind, input_json, at) VALUES (?, 'tell_merged', ?, ?)", [
+        last.id,
+        JSON.stringify({ item: `w${id}`, pr }),
+        this.#clock.nowIso(),
+      ]);
+      return allow(ReasonCode.OK, written.changes === 1);
+    });
+  }
+
   // ---- effects ----------------------------------------------------------------------------------------------------
 
   /** Effects not finished yet, oldest first: `pending` ones, and `started` ones a stop interrupted. */
@@ -426,7 +474,7 @@ export class WorkLedger {
   /** Runs one input through `advance` for one item and writes what it returns, with what that sets off. */
   private apply(id: number, input: Input): void {
     const row = this.row(id)!;
-    const lookup = this.flowFor(row.project_id, row.flow);
+    const lookup = this.flowFor(row.project_id, row.flow, row.repository_id);
     const before = this.state(row);
     const result = advance(lookup.flow, before, input);
     if (!result.ok) refuse(ReasonCode.CONFLICT, result.reason, { item: `w${id}` });
@@ -537,7 +585,7 @@ export class WorkLedger {
   private spawn(row: ItemRow, parent: ItemState, lookup: Extract<FlowLookup, { ok: true }>, moved: Advance): void {
     const split = moved.opened ? nodeOf(lookup.flow, moved.opened.node) : undefined;
     if (split?.kind !== "split" || !moved.opened) throw new Error(`w${parent.id} made children without opening a split`);
-    const childLookup = this.flowFor(row.project_id, split.child.flow);
+    const childLookup = this.flowFor(row.project_id, split.child.flow, row.repository_id);
     if (!nodeOf(childLookup.flow, split.child.at)) {
       refuse(ReasonCode.CONFLICT, `${split.child.at} is not a node of flow ${split.child.flow}, where ${moved.opened.node} starts its children`);
     }
@@ -652,8 +700,8 @@ export class WorkLedger {
 
   // ---- loading ----------------------------------------------------------------------------------------------------
 
-  private flowFor(projectId: string, name: string): Extract<FlowLookup, { ok: true }> {
-    const lookup = this.#flows.flowFor(projectId, name);
+  private flowFor(projectId: string, name: string, repositoryId: string | null): Extract<FlowLookup, { ok: true }> {
+    const lookup = this.#flows.flowFor(projectId, name, repositoryId);
     if (!lookup.ok) return refuse(ReasonCode.NOT_FOUND, lookup.problem, { flow: name });
     return lookup;
   }

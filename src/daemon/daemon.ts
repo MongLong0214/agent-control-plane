@@ -202,6 +202,8 @@ export interface DaemonOptions {
   lock?: SingleInstanceLock;
   watchdogIntervalMs?: number;
   deliveryIntervalMs?: number;
+  /** How often the flow engine reads GitHub for every repository it reads (PRD §9): five minutes when absent. */
+  prReadIntervalMs?: number;
   /** Keeps the daemon-owned structured capacity sensors inside their freshness window. */
   capacityRefreshIntervalMs?: number;
   buzz?: BuzzAdapter;
@@ -1270,6 +1272,8 @@ export class Daemon {
       this.#startStall = null;
       this.writeHealth(report);
       this.startTimers();
+      // The flow engine reads every repository once at start, off the start's path: a wait sees what GitHub shows now.
+      void this.cp.prReader.start();
       this.clearCrashLoop();
 
       this.cp.audit.record({
@@ -2059,6 +2063,11 @@ export class Daemon {
     capacitySensor.unref();
     this.#timers.push(capacitySensor);
 
+    // The flow engine's read of GitHub; a webhook or a write reads a repository at once between these.
+    const prRead = setInterval(() => void this.runPeriodic("work_pr_read", () => this.cp.prReader.readAll()), this.options.prReadIntervalMs ?? 5 * 60_000);
+    prRead.unref();
+    this.#timers.push(prRead);
+
     if (this.options.buzz) {
       const delivery = setInterval(() => {
         void this.runPeriodic("buzz_delivery", async () => {
@@ -2531,6 +2540,8 @@ export class Daemon {
     const verdictKnown = workers !== null && typeof workers?.gitStopped === "boolean";
     for (const timer of this.#timers) clearInterval(timer);
     this.#timers = [];
+    // A read of GitHub in flight is stopped, its `gh` killed, and writes nothing after this.
+    await this.cp.prReader.stop();
     // No daemon serves this control plane once it stops, and what its start set off in the background ends: its full
     // integrity check's worker is terminated at once, which ends that thread's connection; the deferred checks and the
     // held-work passes see `#serving` gone and end at their next step; and this stop waits for all of it, at most
