@@ -1,4 +1,3 @@
-import { execFileSync } from "node:child_process";
 
 import type { Clock } from "../core/clock.ts";
 import { digestOf } from "../core/digest.ts";
@@ -13,7 +12,6 @@ import { HOLDER_CLAIMED_KINDS } from "../outbox/envelope.ts";
 import { IngressGuard } from "../ingress/ingress-guard.ts";
 import { isClean, tryRevParse } from "../git/git.ts";
 import type { RepositoryRegistry } from "../registry/repository-registry.ts";
-import type { RepoFactoryBootstrapRunner } from "../bootstrap/repo-factory-bootstrap-run.ts";
 
 export type RepairAuthorization = "HERMES" | "OWNER";
 
@@ -140,14 +138,8 @@ export class RepairService {
     private readonly db: Db,
     private readonly clock: Clock,
     private readonly audit: AuditLog,
-    // Step 4 stubs: the control plane still passes artifacts, claims, worktrees, the write guard and its repair authority.
-    _artifacts: unknown,
-    _claims: unknown,
-    _worktrees: unknown,
     private readonly repositories: RepositoryRegistry,
-    _guard: unknown,
-    _repairAuthority: unknown,
-    private readonly ports: { ownerAuthority: OwnerAuthorityPort; bootstrapRecovery?: unknown },
+    private readonly ports: { ownerAuthority: OwnerAuthorityPort },
   ) {}
 
   catalog(): RepairOperation[] {
@@ -493,12 +485,6 @@ interface RepairPlan {
   perform(dryRun: boolean): Promise<{ changes: number; evidence: unknown; refusal?: Decision<never> }>;
 }
 
-/** Step 4 leftover: only `bootstrap/cancelled-reservation-release.ts` still names this; it goes with `bootstrap/`. */
-export type BootstrapCheckoutRecoveryPort = Pick<
-  RepoFactoryBootstrapRunner,
-  "inspectReservationRelease" | "releaseReservation" | "recordReleaseInDoubt"
->;
-
 const checked = (precondition: string, satisfied: boolean, evidence: unknown): RepairReceipt["preconditionsChecked"][number] => ({
   precondition,
   satisfied,
@@ -526,46 +512,6 @@ export const retryOutboxRefusal = (
   if (row.status !== "PENDING") return { refusal: "NOT_PENDING", reason: `it is ${row.status}, not PENDING` };
   if (row.attempts === 0) return { refusal: "NO_FAILED_ATTEMPT", reason: "no delivery attempt has failed; the delivery pass sends it" };
   return null;
-};
-
-/**
- * #1096 — the live processes whose command line carries the worker session's id. It observes and signals nothing.
- * Step 4 leftover: only `run/worker-orphan-routing.ts` still calls it; it goes with `run/`.
- */
-export const liveWorkerSessionCarriers = (
-  db: Db,
-  workerSessionId: string | null,
-): { carriers: number[]; error: string | null } => {
-  const incarnation = workerSessionId
-    ? db.get<{ incarnation: string }>(`SELECT incarnation FROM sessions WHERE session_id = ?`, [workerSessionId])?.incarnation
-    : undefined;
-  // Claude carries the session as `--session-id <id>`. A Codex worker carries the same id as
-  // the argv element after `--thread-source`. Either way it is one whole argument.
-  const token = incarnation?.split("#", 1)[0] ?? "";
-  return token === "" ? { carriers: [], error: "the worker session's id is unknown" } : processesCarrying(token);
-};
-
-/**
- * #1096 — live processes whose command line carries `token` as one whole argument, read from `ps`. It
- * observes and signals nothing; any failure to read the table is an error, never an empty answer.
- */
-const processesCarrying = (token: string): { carriers: number[]; error: string | null } => {
-  let listing: string;
-  try {
-    listing = execFileSync("/bin/ps", ["-axww", "-o", "pid=,command="], {
-      encoding: "utf8",
-      timeout: 5_000,
-      maxBuffer: 64 * 1024 * 1024,
-    });
-  } catch (err) {
-    return { carriers: [], error: safeErrorMessage(err) };
-  }
-  const carriers: number[] = [];
-  for (const line of listing.split("\n")) {
-    const [pid, ...command] = line.trim().split(/\s+/);
-    if (command.includes(token) && Number(pid) !== process.pid) carriers.push(Number(pid));
-  }
-  return { carriers, error: null };
 };
 
 const safeErrorMessage = (err: unknown): string => {

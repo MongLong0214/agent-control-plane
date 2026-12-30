@@ -1,4 +1,4 @@
-import { settleConcludedNotices, withdrawResolvedNotices } from "../ceo/ceo-incident-notices.ts";
+import { withdrawResolvedNotices } from "../ceo/ceo-incident-notices.ts";
 import type { Clock } from "../core/clock.ts";
 import { isoPlus } from "../core/clock.ts";
 import { type Decision, allow, deny, fail, isAcpError } from "../core/errors.ts";
@@ -140,9 +140,12 @@ const recordSentDestination = (
 
 const DEFAULT_TTL_MS = 30 * 60 * 1000;
 
+/** What a withdrawn row of the removed run system carries as its reason (`Outbox.withdrawRunRows`). */
+export const OLD_RUN_ROW_WITHDRAWN = "OLD_RUN_ROW_WITHDRAWN";
+
 /**
  * The instruction kinds of the removed run system. Nothing writes them any more; a row still live is withdrawn
- * (`Outbox.expireOverdue`), never shown to a CTO and never sent.
+ * (`Outbox.withdrawRunRows`), never shown to a CTO and never sent.
  */
 const RUN_INSTRUCTION_KIND_SQL = [
   MessageKind.RUN_DISPATCH, MessageKind.REVISION_REQUEST, MessageKind.ESCALATION_REPLY, MessageKind.RESUME_REVIEW,
@@ -392,18 +395,6 @@ export const inBandRow = (outboxAlias: "o" | "outbox"): string =>
  */
 const windowRow = (outboxAlias: "o" | "outbox"): string =>
   `(${outboxAlias}.kind IN (${HOLDER_CLAIMED_KIND_SQL}) OR ${inBandRow(outboxAlias)})`;
-
-/**
- * The session is the current runtime of an actor whose conversation target is a Hermes one (an adopted
- * Hermes CEO). The executor kind is a module constant, inlined for the reason `HOLDER_CLAIMED_KIND_SQL` gives.
- */
-const HERMES_EXECUTOR_KIND = "hermes";
-export const hermesCanonicalRuntimeSql = (sessionExpr: string): string => `EXISTS (
-  SELECT 1 FROM conversational_actors hermes_c
-    JOIN actor_target_bindings hermes_tb ON hermes_tb.target_actor_id = hermes_c.actor_id
-   WHERE hermes_tb.executor_kind = '${HERMES_EXECUTOR_KIND}'
-     AND hermes_c.current_session_id = ${sessionExpr}
-)`;
 
 /**
  * The CEO's Buzz route: its session's own room and key, or the session that holds an inherited key of the same CEO
@@ -877,15 +868,6 @@ export class Outbox {
   }
 
   /**
-   * The CEO notices whose exact request an official record concluded, settled COVERED by the incident module's own
-   * rule (`settleConcludedNotices`): out of the redelivery and watchdog-overdue sets, history and body kept. The
-   * watchdog runs it on every tick; it is idempotent.
-   */
-  settleConcludedCeoNotices(): string[] {
-    return settleConcludedNotices(this.db, this.audit);
-  }
-
-  /**
    * ACP-R1-03 — a notification withheld because its live CEO has no Buzz route is never withheld
    * silently: one `CEO_NOTIFICATION_ROUTE_UNAVAILABLE` record per message and target says so
    * (`NO_BUZZ_ROUTE`). The row stays PENDING; the Buzz route delivers it once the CEO has one.
@@ -1025,7 +1007,7 @@ export class Outbox {
   claimDeliverable(limit = 50): Array<OutboxMessage & { claimToken: string }> {
     return this.db.tx(() => {
       const now = this.clock.nowIso();
-      this.expireOverdue();
+      this.withdrawRunRows();
       this.reclaimStaleLeases();
       this.#readdressCeoNotifications();
       this.#recordUnroutableCeoNotifications();
@@ -1722,11 +1704,6 @@ export class Outbox {
     return allow(ReasonCode.OK, undefined);
   }
 
-  /** Step 4 deletes the bootstrap activation, its only caller; a handoff package is no longer in band or settled. */
-  acknowledgeHandoffInBand(messageId: string, _sessionId: string, _sessionIncarnation: string): Decision<void> {
-    return deny(ReasonCode.INVALID_ARGUMENT, "message is not a handoff package", { messageId });
-  }
-
   /** In-band, in `claimDeliverable`'s terms: an in-band kind addressed to an adopted canonical runtime. */
   #isInBand(row: RawOutbox): boolean {
     return deliveredInBand(this.db, row.kind, row.target_session_id, row.role_key, row.binding_generation);
@@ -2291,26 +2268,6 @@ export class Outbox {
     });
   }
 
-  /** Step 4 deletes the run engine, its only caller; no reply is held for a renewal any more. */
-  carryHeldEscalationReplies(
-    _runId: string,
-    _roleKey: string,
-    _fromGeneration: number,
-    _to: { generation: number; sessionId: string },
-  ): { carried: string[]; rejected: string[] } {
-    return { carried: [], rejected: [] };
-  }
-
-  /** Step 4 deletes the run engine, its only caller; no reply is held for a renewal any more. */
-  rejectHeldEscalationReplies(_runId: string, _reason: string): string[] {
-    return [];
-  }
-
-  /** Step 4 deletes the run engine, its only caller; a run's rows are withdrawn by `expireOverdue`. */
-  withdrawUnsentRevisionRequests(_runId: string, _runState: RunState): string[] {
-    return [];
-  }
-
   /**
    * A step that closed before its row was shown is not shown: every work-step row still queued for a step that has closed
    * is superseded (WORK_STEP_CLOSED), a `WORK_STEP` queued or claimed for a send, and a CEO notification of one that is
@@ -2695,51 +2652,33 @@ export class Outbox {
   }
 
   /**
-   * A queued message whose delivery window has passed. Holder-claimed kinds have no such window.
-   *
-   * `enqueue` stamps every row with `DEFAULT_TTL_MS` unless the caller names one, so an
-   * `OWNER_MESSAGE` used to become `EXPIRED` thirty minutes after it was written — silently, on the
-   * next `claimDeliverable` or `Daemon.reconcile`, and terminally: `deliverForHolder` requires
-   * `PENDING`, `fenceUndeliverable` skips a row that is neither `PENDING`/`IN_FLIGHT` nor `SENT`,
-   * and the holder never learned the message existed.
-   *
-   * A TTL is a statement about a *delivery attempt* — after this instant, stop trying to send. An
-   * owner-message is not sent; it is queued for a holder that comes and takes it, and there is no
-   * instant after which an owner's words stop being addressed to the role. So the kinds are
-   * excluded here.
-   *
-   * First, every instruction of the removed run system still live is withdrawn (`RUN_INSTRUCTION_KIND_SQL`): the daemon's
-   * start runs this before anything is delivered, and `claimDeliverable` runs it before it selects, so no such row is
-   * ever shown to a CTO or sent. Each is REJECTED with an `OUTBOX_INSTRUCTION_SUPERSEDED` record, once.
+   * The removed run system's rows still live (PENDING, IN_FLIGHT, or SENT and never answered) are withdrawn: every row
+   * that names a run, CEO notices included, and every row of a run instruction kind. Each becomes REJECTED with
+   * `OLD_RUN_ROW_WITHDRAWN`, with one audit record for the pass. The daemon's start runs it (`Daemon.reconcile`) and
+   * `claimDeliverable` runs it before it selects, so no such row is ever shown to a CTO or sent; a pass that finds none
+   * writes nothing. Nothing else here ends a row by its window any more: every kind the flow engine writes is a CEO
+   * notice, a holder's message or an in-band row, and none of those expires.
    */
-  expireOverdue(): number {
-    this.#withdrawRunInstructions();
-    return transition(this.db, OUTBOX_LIFECYCLE, {
-      from: ["PENDING", "IN_FLIGHT"], to: "EXPIRED",
-      set: "reason_code = ?, retry_eligible = 0, next_attempt_at = NULL", setParams: [ReasonCode.OUTBOX_EXPIRED],
-      // An actionable instruction and a CEO notification end only by ACK or a recorded
-      // supersession, never by a delivery window (ACP-R1-01, ACP-R2-01).
-      where: `kind NOT IN (${HOLDER_CLAIMED_KIND_SQL}, ${RETAINED_KIND_SQL})
-          AND NOT ${inBandRow("outbox")}
-          AND expires_at <= ?`,
-      params: [this.clock.nowIso()],
+  withdrawRunRows(): string[] {
+    const where = `(run_id IS NOT NULL OR kind IN (${RUN_INSTRUCTION_KIND_SQL}))`;
+    return this.db.tx(() => {
+      const withdrawn = this.db.all<{ message_id: string }>(
+        `SELECT message_id FROM outbox WHERE ${where} AND status IN ('PENDING','IN_FLIGHT','SENT') ORDER BY created_at, rowid`,
+      ).map((row) => row.message_id);
+      if (withdrawn.length === 0) return withdrawn;
+      transition(this.db, OUTBOX_LIFECYCLE, {
+        from: ["PENDING", "IN_FLIGHT", "SENT"], to: "REJECTED",
+        set: "reason_code = ?, retry_eligible = 0, next_attempt_at = NULL", setParams: [OLD_RUN_ROW_WITHDRAWN],
+        where, params: [],
+      });
+      this.audit.record({ kind: OLD_RUN_ROW_WITHDRAWN, evidence: { count: withdrawn.length, messageIds: withdrawn.slice(0, 200) } });
+      this.db.afterCommit(() => {
+        for (const messageId of withdrawn) for (const listener of this.#withdrawalListeners) listener(messageId);
+      });
+      return withdrawn;
     });
   }
 
-  #withdrawRunInstructions(): void {
-    this.db.tx(() => {
-      const withdrawn = this.db.all<RawOutbox>(
-        `SELECT o.* FROM outbox o WHERE o.kind IN (${RUN_INSTRUCTION_KIND_SQL}) AND o.status IN ('PENDING','IN_FLIGHT','SENT')
-          ORDER BY o.created_at, o.rowid`,
-      ).filter((row) => supersedeInstruction(this.db, this.audit, row, { reason: "RUNS_REMOVED", runState: null }, null, "RUNS_REMOVED"))
-        .map((row) => row.message_id);
-      if (withdrawn.length > 0) {
-        this.db.afterCommit(() => {
-          for (const messageId of withdrawn) for (const listener of this.#withdrawalListeners) listener(messageId);
-        });
-      }
-    });
-  }
 
   byIdempotencyKey(key: string): OutboxMessage | null {
     // Until the database's full integrity_check has passed (`Db.integrityVerified`), the replay lookup reads the

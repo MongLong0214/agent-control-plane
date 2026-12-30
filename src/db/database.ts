@@ -1011,16 +1011,6 @@ export class Db {
     try { return write(); } finally { this.#peerMessageNoticeMarkers.pop(); }
   }
 
-  /** Step 4 deletes the worker runner, its only caller; until then no worker process is released. */
-  withWorkerProcessRelease<T>(_authority: object, _write: () => T): T {
-    return fail(ReasonCode.COMPLETION_AUTHORITY_DENIED, "TASK_EXECUTION_WORKER_PROCESS_RELEASE_AUTHORITY_DENIED", {});
-  }
-
-  /** Step 4 deletes the worker runner, its only caller; until then no worker process is recorded. */
-  withWorkerProcessRecord<T>(_authority: object, _write: () => T): T {
-    return fail(ReasonCode.COMPLETION_AUTHORITY_DENIED, "TASK_EXECUTION_WORKER_PROCESS_RECORD_AUTHORITY_DENIED", {});
-  }
-
   /** The ingress guard alone may remove expired or superseded replay evidence. */
   withIngressDelete<T>(authority: IngressDeleteAuthority, channel: string, write: () => T): T {
     if (!isIngressDeleteAuthority(authority, this, channel)) {
@@ -1053,93 +1043,6 @@ export class Db {
         this.#runStateTransitionMarkers.pop();
       }
     });
-  }
-
-  /**
-   * Evidence rows may be inserted only while the opaque producer port holds the marker.
-   * `produced_by` remains an auditable label; it is not the thing that authorizes the write.
-   */
-  insertEvidenceArtifact(
-    authority: EvidenceWritePort,
-    artifact: EvidenceArtifactInsert,
-  ): Database.RunResult {
-    if (!EvidenceWritePortToken.belongsTo(authority, this)) {
-      fail(
-        ReasonCode.COMPLETION_AUTHORITY_DENIED,
-        "evidence rows require the writer capability issued to their producer",
-        { runId: artifact.runId, kind: artifact.kind },
-      );
-    }
-    this.#evidenceWriteMarkerDepth += 1;
-    try {
-      return this.run(
-        `INSERT INTO run_artifacts (artifact_id, run_id, kind, digest, candidate_snapshot_digest,
-                                    content_json, produced_by, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          artifact.artifactId,
-          artifact.runId,
-          artifact.kind,
-          artifact.digest,
-          artifact.candidateSnapshotDigest,
-          artifact.contentJson,
-          artifact.producedBy,
-          artifact.createdAt,
-        ],
-      );
-    } finally {
-      this.#evidenceWriteMarkerDepth -= 1;
-    }
-  }
-
-  /**
-   * SEC-OD1 (v48) — the run engine's one-way staleness mark over a run's artifacts.
-   *
-   * `run_artifacts_owner_decision_supersede_guard` refuses that mark on an owner decision unless the
-   * connection-local evidence marker returns exactly 1. The run engine's capability enters the marker for
-   * this one statement and leaves it in `finally`, as `insertEvidenceArtifact` does for one insert, so a
-   * statement or transaction that fails leaves no marker behind and an ordinary `Db.run` never runs under
-   * it. The statement is fixed here rather than supplied: the capability sets the superseded flag and
-   * nothing else, and `run_artifacts_content_immutable` still holds every other column.
-   *
-   * With a `currentCandidate`, what promoting it supersedes: every artifact bound to another candidate,
-   * and every APPROVAL bound to none. With `null`, what invalidating the candidate supersedes: every
-   * candidate-bound artifact.
-   */
-  supersedeRunArtifacts(
-    authority: RunStateTransitionAuthority,
-    runId: string,
-    currentCandidate: string | null,
-  ): Database.RunResult {
-    if (!RunStateTransitionAuthorityToken.belongsTo(authority, this)) {
-      fail(
-        ReasonCode.RUN_STATE_TRANSITION_AUTHORITY_DENIED,
-        "a run's artifacts are marked superseded only with the authority held by the run engine",
-        { runId },
-      );
-    }
-    const [sql, params]: [string, unknown[]] = currentCandidate === null
-      ? [
-        `UPDATE run_artifacts SET superseded = 1
-          WHERE run_id = ? AND candidate_snapshot_digest IS NOT NULL AND superseded = 0`,
-        [runId],
-      ]
-      : [
-        `UPDATE run_artifacts SET superseded = 1
-          WHERE run_id = ?
-            AND (
-              (candidate_snapshot_digest IS NOT NULL AND candidate_snapshot_digest <> ?)
-              OR (kind = 'APPROVAL' AND candidate_snapshot_digest IS NULL)
-            )
-            AND superseded = 0`,
-        [runId, currentCandidate],
-      ];
-    this.#evidenceWriteMarkerDepth += 1;
-    try {
-      return this.run(sql, params);
-    } finally {
-      this.#evidenceWriteMarkerDepth -= 1;
-    }
   }
 
   /**

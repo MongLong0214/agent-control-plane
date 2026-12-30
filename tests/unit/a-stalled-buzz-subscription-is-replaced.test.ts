@@ -264,7 +264,6 @@ const start = async (ctos: readonly CtoSpec[] = ONE_CTO, options: { readonly ceo
  */
 const startDoctor = async (f: Awaited<ReturnType<typeof start>>) => {
   const stateDir = tempDir("acp-stall-daemon-");
-  f.h.cp.credentials.install({ token: "test-token", creatorIdentity: "acme-bot" });
   const daemon = new Daemon(f.h.cp, { stateDir });
   expect((await daemon.start()).allowed).toBe(true);
   daemon.setBuzzMentionReceipt({ configuredIdentities: f.subscriber.socketCount, counters: () => f.subscriber.counters() });

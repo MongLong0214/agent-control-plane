@@ -64,11 +64,6 @@ export const ROLE_CLASS: Readonly<Record<Role, "PRODUCER" | "QUALITY" | "AUTHORI
   [Role.CEO]: "AUTHORITY",
 };
 
-/** PRD §4 CP-HI-04 — the producer set a blind reviewer must not belong to. */
-export const PRODUCER_ROLES: readonly Role[] = (Object.keys(ROLE_CLASS) as Role[]).filter(
-  (role) => ROLE_CLASS[role] === "PRODUCER",
-);
-
 /** Scope each role requires. A role bound without its scope is not addressable. */
 export const ROLE_SCOPE: Readonly<Record<Role, "none" | "project" | "run" | "task">> = {
   [Role.CEO]: "none",
@@ -224,33 +219,6 @@ export interface RoleBinding {
   mode: "PREFERRED" | "FALLBACK";
   status: "ACTIVE" | "REVOKED";
   createdAt: string;
-}
-
-export interface RunRow {
-  runId: string;
-  projectId: string | null;
-  kind: RunKind;
-  executionMode: ExecutionMode;
-  priority: RunPriority;
-  state: RunState;
-  goal: string;
-  contractDigest: string;
-  pinnedManifestDigest: string | null;
-  ownerSessionId: string | null;
-  ownerBindingGeneration: number | null;
-  ownerSessionIncarnation: string | null;
-  ownerRoleKey: string | null;
-  humanGateRequired: boolean;
-  revisionCount: number;
-  createdAt: string;
-  dispatchedAt: string | null;
-  endedAt: string | null;
-  stateReason: string | null;
-  /**
-   * #246 C1b — the role whose loss continuity paused this run for, while that pause holds it
-   * BLOCKED; null otherwise, including a run BLOCKED for a CEO decision (schema v42).
-   */
-  continuityHoldRoleKey?: string | null;
 }
 
 export interface RoleScope {

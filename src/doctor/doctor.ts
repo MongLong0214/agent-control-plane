@@ -1,5 +1,4 @@
 import { execFile } from "node:child_process";
-import { accessSync, constants, statSync } from "node:fs";
 import { promisify } from "node:util";
 import { homedir, totalmem } from "node:os";
 
@@ -93,74 +92,6 @@ export type Severity = "INFO" | "WARN" | "ERROR" | "CRITICAL";
  * time the sweep is expected to use. The repositories the deadline does not reach are reported.
  */
 export const REPOSITORY_SWEEP_BUDGET_MS = 20_000;
-
-/**
- * How a pin is unusable. Each one is a different repair, which is why they are not one "broken".
- *
- * `NOT_ON_PATH` is the pin that is a bare name, and it is not a stat result at all: it is
- * `resolveExecutable`'s documented last return, meaning nothing of that name was on the daemon's
- * PATH when the adapter was built. `UNREADABLE` covers EACCES on a parent, ELOOP and anything else
- * that is not "not there" — folding those into `ABSENT` would send an operator to reinstall a
- * binary sitting exactly where they put it.
- */
-export type PinCondition =
-  | "ABSENT"
-  | "NOT_A_FILE"
-  | "NOT_EXECUTABLE"
-  | "UNREADABLE"
-  | "NOT_ON_PATH"
-  | "NOT_CONFIGURED";
-
-export const PIN_CONDITION_PHRASE: Readonly<
-  Record<Exclude<PinCondition, "NOT_ON_PATH" | "NOT_CONFIGURED">, string>
-> = {
-  ABSENT: "not there",
-  NOT_A_FILE: "not a regular file",
-  NOT_EXECUTABLE: "not executable",
-  UNREADABLE: "unreadable by this daemon",
-};
-
-/**
- * Whether this pin can be spawned, as far as reading it can tell, and how it cannot when it cannot.
- *
- * A pin with no separator is `resolveExecutable`'s last return, and its contract is that nothing of
- * that name was on the daemon's PATH when the adapter was built (`cli-adapters.ts`). Statting it
- * would ask the wrong question twice over: the name is relative, so the stat resolves against the
- * daemon's working directory rather than anything the spawn will search, and a directory named like
- * the provider sitting there would answer it. `usage-collectors.ts:1184` already names this state —
- * "a CLI outside the daemon's PATH resolves to a bare name and never starts".
- *
- * `statSync`, and deliberately neither `lstatSync` nor `realpathSync`: see
- * `checkProviderExecutables`, which is where that choice is argued.
- *
- * The CommitLore pin (`bootstrap/commitlore-pin.ts`) is read by this same rule, after its own
- * absolute-path rule has refused every pin this function would read relative to the working directory.
- */
-export const inspectPin = (path: string): { condition: PinCondition; error?: string } | null => {
-  if (path === "") return { condition: "NOT_CONFIGURED" };
-  if (!path.includes("/")) return { condition: "NOT_ON_PATH" };
-  try {
-    // Follows the link, the way the kernel will. Not canonicalised.
-    const stats = statSync(path);
-    if (!stats.isFile()) return { condition: "NOT_A_FILE" };
-    try {
-      accessSync(path, constants.X_OK);
-    } catch {
-      return { condition: "NOT_EXECUTABLE" };
-    }
-    return null;
-  } catch (err) {
-    // ENOENT and ENOTDIR are the only two that mean *not there*. EACCES on a parent directory,
-    // ELOOP, and anything else are a pin this daemon cannot read, which is a different sentence
-    // and a different repair — folding them into "absent" would send an operator to reinstall a
-    // binary that is sitting right where they put it.
-    const code = (err as NodeJS.ErrnoException).code;
-    return {
-      condition: code === "ENOENT" || code === "ENOTDIR" ? "ABSENT" : "UNREADABLE",
-      error: safeErrorMessage(err),
-    };
-  }
-};
 
 /**
  * The official recovery for CEO_BUZZ_IDENTITY_UNBOUND (the `buzz_actor_bind` possession handshake).
@@ -405,26 +336,7 @@ export class Doctor {
     private readonly repositories: RepositoryRegistry,
     private readonly sessions: SessionRegistry,
     private readonly bindings: BindingRegistry,
-    // Step 4 stubs: the control plane still passes the run engine, tasks, claims, capacity, providers, continuity,
-    // GitHub and worktrees here; the doctor reads none of them.
-    _runs: unknown,
-    _tasks: unknown,
-    _claims: unknown,
-    _capacity: unknown,
-    _providers: unknown,
-    _continuity: unknown,
     private readonly outbox: Outbox,
-    _github: unknown,
-    _worktrees: unknown,
-    private readonly statePaths: {
-      databasePath: string;
-      worktreeRoot: string;
-      secretsDir: string;
-      capacityDir: string;
-    },
-    // Step 4 stubs: the old reviewer-preference refusals, no longer reported.
-    _reviewerPreferencesRefused: unknown = null,
-    _reviewerProjectsRefused: unknown = [],
   ) {
     this.#openedAfterEventId = db.get<{ id: number }>(`SELECT COALESCE(MAX(event_id), 0) AS id FROM audit_events`)?.id ?? 0;
   }

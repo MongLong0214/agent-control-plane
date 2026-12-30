@@ -63,5 +63,3 @@ export const currentBindingOf = (
   return binding === null ? null : { binding, retired: retiredSessionOf(binding, sessions) };
 };
 
-/** The fixed provider/model pairs for a role. Empty when the role is not fixed. */
-export const fixedRuntimes = (role: Role): readonly FixedRoleRuntime[] => FIXED_ROLE_RUNTIME[role] ?? [];

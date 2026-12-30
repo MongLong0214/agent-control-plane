@@ -16,7 +16,7 @@ import {
 } from "../../src/registry/canonical-self-claim.ts";
 import { BUZZ_CHANNEL_SERVER, CHANNEL_DEV_FLAG } from "../../src/runtime/cto-channel-launch.ts";
 import { cleanupTempDirs } from "../helpers/fixtures.ts";
-import { bindCeo, bootstrapCtoProvider, makeHarness, registerFixtureProject } from "../helpers/harness.ts";
+import { bindCeo, makeHarness, registerFixtureProject } from "../helpers/harness.ts";
 
 afterAll(cleanupTempDirs);
 
@@ -65,7 +65,6 @@ it("a relaunched resident CTO reclaims its conversation, and what was queued for
   const roleKey = roleKeyFor(Role.PRIMARY_CTO, { projectId });
   const { cp } = harness;
   bindCeo(harness);
-  bootstrapCtoProvider(cp, harness.clock);
 
   const claimAs = (chain: ProcessSnapshot[], expectedBindingGeneration: number): Promise<Decision<CanonicalSelfClaimReceipt>> =>
     new CanonicalSelfClaim(

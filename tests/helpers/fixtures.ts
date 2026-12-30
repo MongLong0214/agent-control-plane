@@ -7,13 +7,11 @@ import { ManualClock, isoPlus, type Clock } from "../../src/core/clock.ts";
 import { allow } from "../../src/core/errors.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
 import { newAssignmentId, newRepositoryId, newRunId, newSessionId } from "../../src/core/ids.ts";
-import { ArtifactStore } from "../../src/db/artifacts.ts";
 import { AuditLog } from "../../src/db/audit.ts";
 import { Db } from "../../src/db/database.ts";
 import { Outbox } from "../../src/outbox/outbox.ts";
 import { BindingRegistry } from "../../src/session/binding-registry.ts";
 import { SessionRegistry } from "../../src/session/session-registry.ts";
-import { Telemetry } from "../../src/telemetry/telemetry.ts";
 import type { Role } from "../../src/domain/types.ts";
 
 export const makeDb = (): Db => new Db(":memory:");
@@ -22,11 +20,9 @@ export interface CoreHarness {
   db: Db;
   clock: ManualClock;
   audit: AuditLog;
-  artifacts: ArtifactStore;
   outbox: Outbox;
   sessions: SessionRegistry;
   bindings: BindingRegistry;
-  telemetry: Telemetry;
 }
 
 /**
@@ -39,17 +35,15 @@ export const makeCore = (options: { clock?: ManualClock | Clock } = {}): CoreHar
   const db = makeDb();
   const clock = (options.clock ?? new ManualClock()) as ManualClock;
   const audit = new AuditLog(db, clock);
-  const outbox = new Outbox(db, clock, audit, () => false);
+  const outbox = new Outbox(db, clock, audit);
   const sessions = new SessionRegistry(db, clock, audit);
   return {
     db,
     clock,
     audit,
-    artifacts: new ArtifactStore(db, clock),
     outbox,
     sessions,
     bindings: new BindingRegistry(db, clock, audit, sessions, outbox),
-    telemetry: new Telemetry(db, clock),
   };
 };
 

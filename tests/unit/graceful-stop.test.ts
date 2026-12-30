@@ -4,13 +4,11 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import Database from "better-sqlite3";
-import { afterAll, describe, expect, it, vi } from "vitest";
+import { afterAll, describe, expect, it } from "vitest";
 
-import { Daemon } from "../../src/daemon/daemon.ts";
 import { StartTracker, StopFailure, gracefulStop, type GracefulStopSteps } from "../../src/daemon/graceful-stop.ts";
 import { SingleInstanceLock } from "../../src/db/single-instance.ts";
 import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
-import { makeHarness } from "../helpers/harness.ts";
 
 afterAll(cleanupTempDirs);
 
@@ -251,47 +249,4 @@ describe("the lock is let go only when it is safe to", () => {
     60_000,
   );
 
-  it("an incomplete worker drain followed by a failing DAEMON_STOPPED insert keeps the lock, and the fence says why", async () => {
-    const harness = makeHarness();
-    harness.cp.credentials.install({ token: "test-token", creatorIdentity: "acme-bot" });
-    const daemon = new Daemon(harness.cp, { stateDir: tempDir("acp-graceful-stop-fence-") });
-    expect((await daemon.start()).allowed).toBe(true);
-    // The drain could not confirm a worker's process group gone, so the stop fences it and keeps the lock...
-    vi.spyOn(harness.cp.workerTurns, "shutdown").mockResolvedValue({
-      drained: false,
-      outstanding: [],
-      gitStopped: false,
-      unconfirmedGroups: [{ pgid: 2_147_483_000, leaderStartedAt: null }],
-    });
-    // ...and then the row that would record it cannot be written.
-    const raw = new Database(join(harness.root, "state.sqlite"));
-    raw.exec(
-      `CREATE TRIGGER zz_refuse_stop BEFORE INSERT ON audit_events WHEN NEW.kind = 'DAEMON_STOPPED'
-       BEGIN SELECT RAISE(ABORT, 'the stop row is refused'); END`,
-    );
-    raw.close();
-    const events: string[] = [];
-    const tracker = new StartTracker();
-    tracker.track(Promise.resolve());
-
-    await expect(
-      gracefulStop(tracker, {
-        closeListeners: async () => undefined,
-        stopDaemon: () => daemon.stop({ leaveLockHeld: true }),
-        closeDatabase: () => {
-          events.push("closeDatabase");
-        },
-        fenceUnconfirmed: () => undefined,
-        releaseLock: () => {
-          events.push("releaseLock");
-          daemon.lock.release();
-        },
-      }),
-    ).rejects.toMatchObject({ name: "StopFailure", complete: false });
-
-    expect(events).toEqual(["closeDatabase"]);
-    expect(daemon.lock.held()).toBe(true);
-    expect(existsSync(daemon.lock.fencePath)).toBe(true);
-    expect(new SingleInstanceLock(daemon.lock.lockDatabasePath.replace(/\.db$/, "")).acquire(new Date().toISOString()).allowed).toBe(false);
-  });
 });

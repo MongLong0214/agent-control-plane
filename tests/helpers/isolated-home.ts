@@ -85,11 +85,6 @@ beforeAll(() => {
   if (resolvesToLiveState(join(homedir(), ".agent-control-plane", "scratch"))) throw liveRootError(`HOME (${homedir()})`);
 });
 
-afterAll(async () => {
-  const { ACP_SCRATCH_ROOT } = await import("../../src/core/scratch-root.ts");
-  if (resolvesToLiveState(ACP_SCRATCH_ROOT)) throw liveRootError(`ACP_SCRATCH_ROOT (${ACP_SCRATCH_ROOT})`);
-});
-
 /**
  * Removal is best-effort: a test may leave a read-only tree or a detached child behind, and a
  * leftover under the system temporary root must not turn a passing file red.

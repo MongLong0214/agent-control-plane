@@ -357,10 +357,6 @@ describe("a start the doctor will refuse leaves the database as it found it (mig
 describe("the gate before the database is opened (judgeStartBeforeOpening)", () => {
   const gateConfig = (root: string, database: string): StartGateConfig => ({
     databasePath: database,
-    worktreeRoot: join(root, "worktrees"),
-    secretsDir: join(root, "secrets"),
-    capacityDir: join(root, "capacity"),
-    githubAppEnvFile: join(root, "credentials", "github-app.env"),
   });
 
   it("refuses nothing without the GitHub App credential, and leaves a registered checkout that is gone to the serving daemon", async () => {
@@ -421,7 +417,6 @@ describe("the gate before the database is opened (judgeStartBeforeOpening)", () 
 describe("a start the daemon itself starts still writes as it did", () => {
   it("(c) a normal in-process start records its report and start", async () => {
     const harness = makeHarness();
-    harness.cp.credentials.install({ token: "test-token", creatorIdentity: "acme-bot" });
     const database = join(harness.root, "state.sqlite");
     const daemon = new Daemon(harness.cp, { stateDir: tempDir("acp-gate-before-open-state-") });
 

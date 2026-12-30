@@ -123,15 +123,6 @@ export interface BindInput {
   restoreCeo?: { actorId: string; generation: number; sessionId: string; incarnation: string };
 }
 
-/** Imported by the run engine only; step 4 deletes both. */
-export const LIVE_RUN_STATES = [
-  "QUEUED", "ACTIVE", "BLOCKED", "READY_FOR_CEO_REVIEW", "CEO_APPROVED", "MERGING", "POST_MERGE_VERIFYING",
-  "REVISION_REQUIRED", "AWAITING_HUMAN",
-] as const;
-
-/** Runs are no longer read: a session owns none. Kept until agentcpd's binding listing stops naming them. */
-export const liveRunIdsOwnedBySession = (_db: Pick<Db, "all">, _sessionId: string): string[] => [];
-
 /**
  * Role bindings and their generations (PRD §9.4, §15.7).
  *
@@ -937,21 +928,6 @@ export class BindingRegistry {
         sessionId,
       ])
       .map(hydrate);
-  }
-
-  /** Step 4 deletes the run review that asks this; runs are no longer read, so no producer set is known. */
-  producerSessions(runId: string): Set<string> {
-    return fail(ReasonCode.PRODUCER_HISTORY_UNAVAILABLE, "runs are no longer read", { runId });
-  }
-
-  /** Step 4 deletes the run review that asks this; runs are no longer read, so no reviewer is admitted. */
-  assertReviewerIndependence(runId: string, sessionId: string): Decision<void> {
-    return deny(ReasonCode.PRODUCER_HISTORY_UNAVAILABLE, "runs are no longer read", { runId, sessionId });
-  }
-
-  /** Step 4 deletes the bootstrap staffing that asks this; with no run roles there is nothing to keep apart. */
-  assertHeldAlone(_binding: RoleBinding): Decision<void> {
-    return allow(ReasonCode.OK, undefined);
   }
 
   assertFinalCeoIndependence(_runId: string, _ceoSessionId: string): Decision<void> {

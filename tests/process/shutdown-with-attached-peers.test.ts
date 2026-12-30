@@ -9,7 +9,6 @@ import { Daemon } from "../../src/daemon/daemon.ts";
 import { Role, SessionLifecycle } from "../../src/domain/types.ts";
 import { adoptedFixture, GATEWAY, type AdoptedCeoFixture } from "../helpers/adopted-ceo.ts";
 import { cleanupTempDirs } from "../helpers/fixtures.ts";
-import { fixtureManifest } from "../helpers/harness.ts";
 
 /**
  * Review PR1046-R3: the daemon's shutdown closes its listeners before it stops and releases the
@@ -66,16 +65,13 @@ describe("shutdown with peers still attached", () => {
     fixtures.push(fixture);
     const { h } = fixture;
     fixture.parents.set(process.pid, GATEWAY);
-    const manifest = fixtureManifest("shutdown-project");
     valueOf(h.cp.projects.register({
-      projectId: manifest.projectId,
+      projectId: "shutdown-project",
       name: "fixture",
-      manifest,
-      authorization: h.cp.manifestAuthorizationForTests(manifest),
     }));
     const cto = h.cp.sessions.create({ provider: "scripted", model: "fixture" });
     valueOf(h.cp.sessions.transition(cto.sessionId, SessionLifecycle.READY));
-    valueOf(h.cp.bindings.bind({ role: Role.PRIMARY_CTO, projectId: manifest.projectId, sessionId: cto.sessionId }));
+    valueOf(h.cp.bindings.bind({ role: Role.PRIMARY_CTO, projectId: "shutdown-project", sessionId: cto.sessionId }));
 
     const stateDir = mkdtempSync("/tmp/acp37s-");
     roots.push(stateDir);

@@ -139,26 +139,6 @@ export interface ProgressCarrier {
 }
 
 /**
- * A `notifications/progress` sender for a long mutation's real steps, when its caller sent a progressToken;
- * undefined otherwise, so a caller that asked for none is sent none. A notice that cannot be sent (the
- * connection is gone) is dropped: the work and its stored result never depend on it.
- */
-export const progressNotifier = (carrier: ProgressCarrier): ((message: string) => void) | undefined => {
-  const progressToken = carrier._meta?.progressToken;
-  if (progressToken === undefined) return undefined;
-  let progress = 0;
-  return (message) => {
-    progress += 1;
-    try {
-      void carrier.sendNotification({ method: "notifications/progress", params: { progressToken, progress, message } })
-        .catch(() => undefined);
-    } catch {
-      // A closed transport can refuse synchronously as well.
-    }
-  };
-};
-
-/**
  * MCP request identity preserves string bytes, including CR/LF. Artifact canonicalJson
  * intentionally normalizes newlines and must not be used for mutation request identity.
  */

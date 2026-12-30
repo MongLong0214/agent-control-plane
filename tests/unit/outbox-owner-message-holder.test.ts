@@ -309,7 +309,7 @@ describe("an owner-message is taken by its exact holder, and by nothing else", (
    * A queued owner-message has no expiry, and "no expiry" has to hold at every query that reads
    * `expires_at` — not only at the sweep.
    *
-   * Excluding the kind from `expireOverdue` alone produces a *subtler* strand than the one it
+   * Excluding the kind from the expiry sweep alone produces a *subtler* strand than the one it
    * removes: the row keeps `status = 'PENDING'`, so nothing sweeps it and nothing reports it, while
    * a delivery that read `expires_at` would never hand it over. A state that looks healthy and
    * delivers nothing is worse than one that is visibly expired, so the delivery is exercised here
@@ -331,7 +331,7 @@ describe("an owner-message is taken by its exact holder, and by nothing else", (
 
     // Well past the 30-minute default TTL both rows were stamped with at enqueue.
     core.clock.advance(31 * 60 * 1000);
-    expect(core.outbox.expireOverdue()).toBe(0);
+    expect(core.outbox.withdrawRunRows()).toEqual([dispatch.value.messageId]);
     expect(core.outbox.get(dispatch.value.messageId)?.status).toBe("REJECTED");
     expect(core.outbox.get(owner.value.messageId)?.status).toBe("PENDING");
 

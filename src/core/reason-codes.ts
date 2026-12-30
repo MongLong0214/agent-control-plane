@@ -920,7 +920,7 @@ export const isReasonCode = (value: string): value is ReasonCode => ALL.has(valu
  * Folding the two costs real time in both directions, and both happened here. A stale trust
  * receipt reported as INVALID sent someone auditing a receipt that was fine. Stale evidence
  * reported as nothing at all let a wrong number read as current. See #448 for the eleven
- * observed cases and `docs/TERMINOLOGY.md` §6 for the rename that blinded a monitor.
+ * observed cases.
  *
  * This is a classification over existing codes, not a new set. Widening `Decision<T>` to carry
  * a third state was measured and rejected: `.allowed` is read 1557 times, 356 of those as

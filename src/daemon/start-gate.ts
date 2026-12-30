@@ -28,11 +28,6 @@ import { SingleInstanceLock } from "../db/single-instance.ts";
  */
 export interface StartGateConfig {
   databasePath: string;
-  worktreeRoot: string;
-  secretsDir: string;
-  capacityDir: string;
-  githubAppEnvFile?: string;
-  githubAppPrivateKeyPath?: string;
 }
 
 export interface StartGateJudgement {

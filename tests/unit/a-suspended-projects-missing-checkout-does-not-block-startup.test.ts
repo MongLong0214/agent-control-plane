@@ -23,7 +23,6 @@ const missingCheckout = async (suspended: boolean) => {
   const harness = makeHarness();
   const { projectId, identity } = await registerFixtureProject(harness);
   const checkoutPath = harness.cp.repositories.list().find((repository) => repository.identity === identity)!.checkoutPath;
-  harness.cp.credentials.install({ token: "test-token", creatorIdentity: "acme-bot" });
   if (suspended) {
     expect(harness.cp.projects.setSuspended(projectId, true, true).allowed).toBe(true);
   }

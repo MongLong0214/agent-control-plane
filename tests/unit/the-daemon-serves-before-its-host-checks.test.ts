@@ -35,15 +35,12 @@ const slowProbes = (h: Harness, repositories: () => Finding[] = () => []): strin
   const probes = h.cp.doctor as unknown as HostProbes;
   vi.spyOn(probes, "checkHostResources").mockImplementation(async () => { ran.push("host"); await sleep(PROBE_MS); return []; });
   vi.spyOn(probes, "checkRepositories").mockImplementation(async () => { ran.push("repositories"); await sleep(PROBE_MS); return repositories(); });
-  vi.spyOn(h.cp.capacity, "refresh").mockResolvedValue([]);
-  vi.spyOn(h.cp.continuity, "refreshRoleScopedCapacity").mockResolvedValue([]);
   return ran;
 };
 
 describe("a daemon start opens its doors before its host and git probes", () => {
   it("returns without waiting for them, and runs them right after", async () => {
     const h = makeHarness();
-    h.cp.credentials.install({ token: "test-token", creatorIdentity: "acme-bot" });
     const ran = slowProbes(h);
     const daemon = new Daemon(h.cp, { stateDir: join(tempDir("acp-serve-first-"), "daemon") });
     try {
@@ -63,7 +60,6 @@ describe("a daemon start opens its doors before its host and git probes", () => 
 
   it("records, writes to health and tells the CEO a finding that would have refused the start, and keeps serving", async () => {
     const h = makeHarness();
-    h.cp.credentials.install({ token: "test-token", creatorIdentity: "acme-bot" });
     bindCeo(h);
     const unreadable: Finding = {
       code: "REPOSITORY_UNREADABLE",

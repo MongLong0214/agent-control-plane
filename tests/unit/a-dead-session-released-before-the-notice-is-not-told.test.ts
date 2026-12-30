@@ -51,14 +51,11 @@ interface Fixture {
 /** A serving daemon, then a project CTO session whose process has exited while it still holds its binding. */
 const serving = async (): Promise<Fixture> => {
   const h = makeHarness();
-  h.cp.credentials.install({ token: "test-token", creatorIdentity: "acme-bot" });
   bindCeo(h);
   const duringRepositories = { run: (): Finding[] => [] };
   const probes = h.cp.doctor as unknown as HostProbes;
   vi.spyOn(probes, "checkHostResources").mockResolvedValue([]);
   vi.spyOn(probes, "checkRepositories").mockImplementation(async () => duringRepositories.run());
-  vi.spyOn(h.cp.capacity, "refresh").mockResolvedValue([]);
-  vi.spyOn(h.cp.continuity, "refreshRoleScopedCapacity").mockResolvedValue([]);
   const stateDir = join(tempDir("acp-stall-recheck-"), "daemon");
   const daemon = new Daemon(h.cp, { stateDir });
   const started = await daemon.start();

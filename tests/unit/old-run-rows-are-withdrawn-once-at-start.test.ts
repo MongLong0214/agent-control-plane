@@ -1,8 +1,8 @@
 import { afterAll, expect, it } from "vitest";
 import { enqueueAdHocNotice, NotificationKind } from "../../src/ceo/ceo-incident-notices.ts";
 import { Daemon } from "../../src/daemon/daemon.ts";
-import { OLD_RUN_ROW_WITHDRAWN } from "../../src/daemon/old-run-rows.ts";
 import { MessageKind } from "../../src/outbox/envelope.ts";
+import { OLD_RUN_ROW_WITHDRAWN } from "../../src/outbox/outbox.ts";
 import { cleanupTempDirs, seedRun, tempDir } from "../helpers/fixtures.ts";
 import { bindCeo, makeHarness } from "../helpers/harness.ts";
 

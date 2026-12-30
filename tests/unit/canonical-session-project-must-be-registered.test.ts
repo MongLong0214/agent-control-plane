@@ -1,21 +1,14 @@
-import { generateKeyPairSync } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import { Server } from "node:net";
 import { join } from "node:path";
 
 import { afterAll, describe, expect, it, vi } from "vitest";
 
 import { ControlPlane, defaultConfig } from "../../src/app/control-plane.ts";
-import { systemClock } from "../../src/core/clock.ts";
 import { main } from "../../src/daemon/agentcpd.ts";
-import { ScriptedAdapter } from "../helpers/scripted-adapter.ts";
 import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
 
 afterAll(cleanupTempDirs);
-
-class StartupAdapter extends ScriptedAdapter {
-  override readonly isProduction = true;
-}
 
 /**
  * One configured entry. Synthetic throughout — no value here names a real deployment's session,
@@ -68,31 +61,8 @@ const startDaemon = async (input: {
   // refusals unfalsifiable, since a startup that cannot come up at all also never opens the door.
   const root = tempDir("acp-canon-");
 
-  // The startup doctor reads these local files and makes no GitHub request. Without them
-  // TRUSTED_GATE_CREDENTIAL_MISSING is blocking and startup never reaches the activation block,
-  // which would make every case here green for the wrong reason.
-  const credentials = join(root, "credentials");
-  mkdirSync(credentials, { mode: 0o700 });
-  const privateKeyPath = join(credentials, "github-app.private-key.pem");
-  writeFileSync(
-    privateKeyPath,
-    generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs1", format: "pem" }),
-    { mode: 0o600 },
-  );
-  writeFileSync(
-    join(credentials, "github-app.env"),
-    [
-      "GITHUB_APP_ID=4586878",
-      "GITHUB_APP_INSTALLATION_ID=153553922",
-      `GITHUB_APP_PRIVATE_KEY_PATH=${privateKeyPath}`,
-    ].join("\n"),
-    { mode: 0o600 },
-  );
-
   const config = {
     ...defaultConfig(root),
-    adapters: [new StartupAdapter(systemClock, "claude"), new StartupAdapter(systemClock, "gpt")],
-    ctoPreference: { provider: "claude", model: "scripted-cto", effort: null },
   };
 
   // The deployment's registry state, established through `projects.register` — the call an

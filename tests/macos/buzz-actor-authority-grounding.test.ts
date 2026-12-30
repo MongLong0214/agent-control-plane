@@ -10,7 +10,8 @@ import {
   ingressSignature,
 } from "../../src/ingress/ingress-guard.ts";
 import { cleanupTempDirs } from "../helpers/fixtures.ts";
-import { driveToReviewedCandidate, makeHarness } from "../helpers/harness.ts";
+import { bindCeo, makeHarness } from "../helpers/harness.ts";
+import { createHermesMcpPort } from "../../src/mcp/hermes-server.ts";
 
 afterAll(cleanupTempDirs);
 
@@ -99,17 +100,17 @@ describe("role authority is grounded in an allowlisted actor, never floating", (
   it("gives a bound, allowlisted actor no CEO authority without the assignment", async () => {
     // The half that matters. Being on the allowlist and holding a bound Buzz identity is exactly
     // what a role-keyed reading of the config would treat as "the CEO entry is present and valid".
-    // It is not authority: authority comes from the assignment, and `assertCurrentCeo` reads that.
+    // It is not authority: authority comes from the assignment, and the CEO's MCP door reads that (`peerAuthority`).
     const harness = makeHarness();
-    const driven = await driveToReviewedCandidate(harness, { workBranch: "feature/F1-grounding" });
+    bindCeo(harness);
 
-    // A real CEO already exists (the fixture binds one) and is a different session, so the refusal
-    // below is "you are not the bound CEO" rather than "nobody is" — the weaker of the two would
-    // also pass with the role left unbound entirely.
+    // A real CEO exists and is a different session, so the refusal below is "you are not the bound CEO" rather than
+    // "nobody is"; the weaker of the two would also pass with the role left unbound entirely.
     const boundCeo = harness.cp.bindings.active(roleKeyFor(Role.CEO));
     if (!boundCeo) throw new Error("fixture CEO binding missing");
 
-    const impostor = secretOf(harness.cp.sessions.create({ provider: "claude", model: "sonnet" }));
+    const created = harness.cp.sessions.create({ provider: "claude", model: "sonnet" });
+    const impostor = secretOf(created);
     const bound = bindThrough(
       harness,
       ALLOWED,
@@ -119,37 +120,12 @@ describe("role authority is grounded in an allowlisted actor, never floating", (
     expect(bound.allowed, bound.allowed ? "" : `${bound.reasonCode}: ${bound.message}`).toBe(true);
     expect(impostor.sessionId).not.toBe(boundCeo.sessionId);
 
-    await harness.cp.continuity.evaluate("buzz actor authority grounding");
-    const packet = harness.cp.ceo.buildPacket({
-      runId: driven.runId,
-      candidateSnapshotDigest: driven.candidateSnapshotDigest,
-      approval: {
-        runId: driven.runId,
-        candidateSnapshotDigest: driven.candidateSnapshotDigest,
-        resultSummary: "candidate verified",
-        recommendation: "merge",
-        residualRisk: [],
-        approvedBySessionId: driven.ownerSessionId,
-        approvedByGeneration: driven.ownerBindingGeneration,
-        approvedAt: harness.clock.nowIso(),
-      },
+    const decided = createHermesMcpPort(harness.cp).peerAuthority({
+      actor: ALLOWED, sessionId: impostor.sessionId, sessionIncarnation: created.incarnation,
     });
-    if (!packet.allowed) throw new Error(`${packet.reasonCode}: ${packet.message}`);
-
-    const decided = harness.cp.ceo.submitCeoDecision({
-      runId: driven.runId,
-      decision: "CONFIRM",
-      candidateSnapshotDigest: driven.candidateSnapshotDigest,
-      ceoSessionId: impostor.sessionId,
-      rationale: "an allowlisted actor should not be able to decide",
-    });
-
-    expect(
-      decided.allowed,
-      "an allowlisted, bound Buzz actor confirmed a run without holding the CEO assignment",
-    ).toBe(false);
+    expect(decided.allowed, "an allowlisted, bound Buzz actor acted as the CEO without holding the CEO assignment").toBe(false);
     if (decided.allowed) return;
-    expect(decided.reasonCode).toBe(ReasonCode.GATE_AUTHORITY_DENIED);
+    expect(decided.reasonCode).toBe(ReasonCode.BINDING_GENERATION_STALE);
   });
 
 

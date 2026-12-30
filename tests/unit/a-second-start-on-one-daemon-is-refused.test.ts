@@ -27,7 +27,6 @@ const startedRows = (database: string): number => {
 
 const harnessed = () => {
   const harness = makeHarness();
-  harness.cp.credentials.install({ token: "test-token", creatorIdentity: "acme-bot" });
   return { harness, database: join(harness.root, "state.sqlite"), stateDir: tempDir("acp-second-start-") };
 };
 

@@ -33,7 +33,6 @@ import {
 } from "../session/session-liveness.ts";
 import { SingleInstanceLock } from "../db/single-instance.ts";
 import { remindUnansweredCtoQuestions } from "../buzz/cto-question-reminders.ts";
-import { withdrawOldRunRows } from "./old-run-rows.ts";
 
 /**
  * How long a mention subscriber may report zero frames before that is worth saying.
@@ -108,7 +107,8 @@ export interface BlockingFinding {
 
 export interface ReconcileReport {
   activeBindings: number;
-  expiredMessages: number;
+  /** The removed run system's rows this reconcile withdrew (`Outbox.withdrawRunRows`). */
+  withdrawnRunRows: number;
   sessionsMarkedError: string[];
   doctorStatus: string;
   blockingFindings: BlockingFinding[];
@@ -327,8 +327,6 @@ export class Daemon {
    * a live one (#841).
    */
   #buzzMentionReceipt: { startedAtMs: number; configuredIdentities: number; counters(): BuzzMentionCounters } | null = null;
-  /** One canonical switchover settlement pass at a time: `runPeriodic` has no overlap guard of its own. */
-  #settlingCanonicalSwitchovers = false;
   // #734 — the last system evaluation that actually finished, and the outcome of the most
   // recent *attempt*, kept apart on purpose: a failed attempt must be visible even while the
   // last success is still inside its freshness window (criterion 3). `resolveDoctorHealth`
@@ -717,8 +715,6 @@ export class Daemon {
     // live daemon's supplier.
     this.cp.doctor.setSupplementalFindings(this.#doctorSupplier);
     try {
-      // What the old run system left queued is withdrawn before anything can show it (`withdrawOldRunRows`).
-      await this.runPeriodic("old_run_rows", async () => { withdrawOldRunRows(this.cp.db, this.cp.audit); });
       // No capacity measurement and no host or git probe here: they run once this start has returned (below), so
       // a provider CLI that hangs or a slow checkout delays no door. The startup doctor reports them as deferred.
       const report = await this.reconcile({ measureCapacity: false, probeHost: false });
@@ -744,8 +740,6 @@ export class Daemon {
       const serving: ServingStart = { report, background: { cancelled: false }, integrity: new AbortController() };
       this.#serving = serving;
       this.#workReadyAt = null;
-      // Issue #246 C1-R1 — a canonical CTO a pre-fix handoff or replacement left DRAINING is made READY again.
-      await this.runPeriodic("cto_canonical_switchover_settle", () => this.settleCanonicalSwitchovers());
       // A retirement a stop interrupted is finished now, and again on its timer.
       await this.runPeriodic("project_retirements", () => resumeRetirements(this.cp));
       // The flow engine's open steps, derived again: a step a stop left unqueued (committed, then killed) is queued now.
@@ -1153,7 +1147,7 @@ export class Daemon {
   }
 
   async reconcile(options: { measureCapacity?: boolean; probeHost?: boolean } = {}): Promise<ReconcileReport> {
-    const expiredMessages = this.cp.outbox.expireOverdue();
+    const withdrawnRunRows = this.cp.outbox.withdrawRunRows().length;
     const sessionsMarkedError = this.settleDeadSessions();
     if (options.probeHost !== false) await this.observeRepositories();
 
@@ -1165,30 +1159,11 @@ export class Daemon {
 
     return {
       activeBindings: activeBindings?.n ?? 0,
-      expiredMessages,
+      withdrawnRunRows,
       sessionsMarkedError,
       doctorStatus: report.status,
       blockingFindings: blockingFindingsOf(report),
     };
-  }
-
-  /**
-   * Issue #246 C1-R1 — withdraws the switchover a canonical CTO was left in (a PENDING handoff, a
-   * replacement drain), so it is READY again and its replacement stopped; see
-   * `CtoLifecycle.settleCanonicalSwitchovers`. A provider that would not stop a replacement fails the
-   * pass, so the timer's backoff and DAEMON_TIMER_FAILED record it.
-   */
-  private async settleCanonicalSwitchovers(): Promise<void> {
-    if (this.#settlingCanonicalSwitchovers) return;
-    this.#settlingCanonicalSwitchovers = true;
-    try {
-      const settled = await this.cp.cto.settleCanonicalSwitchovers();
-      if (settled.stopFailed.length > 0) {
-        throw new Error(`the provider did not stop ${settled.stopFailed.length} withdrawn CTO replacement(s)`);
-      }
-    } finally {
-      this.#settlingCanonicalSwitchovers = false;
-    }
   }
 
   private startTimers(): void {
@@ -1205,7 +1180,6 @@ export class Daemon {
           await this.observeRepositories();
         }).finally(() => { watchdogRunning = false; });
       }
-      void this.runPeriodic("cto_canonical_switchover_settle", () => this.settleCanonicalSwitchovers());
       // Open flow steps against their holders: whatever no trigger caught is queued here.
       void this.runPeriodic("work_step_delivery", async () => { this.cp.stepDelivery.deliverOpenSteps(); });
       void this.runPeriodic("work_tick", () => this.cp.workTick());
@@ -1227,17 +1201,6 @@ export class Daemon {
     }, DOCTOR_REFRESH_MS);
     doctorRefresh.unref();
     this.#timers.push(doctorRefresh);
-
-    // Outbox upkeep on a timer of its own: a CEO notice whose exact request an official record concluded is settled
-    // COVERED, then what is overdue expires. Neither waits on any other tick.
-    const outboxUpkeep = setInterval(() => {
-      void this.runPeriodic("outbox_upkeep", async () => {
-        this.cp.outbox.settleConcludedCeoNotices();
-        this.cp.outbox.expireOverdue();
-      });
-    }, watchdogMs);
-    outboxUpkeep.unref();
-    this.#timers.push(outboxUpkeep);
 
     // The flow engine's read of GitHub; a webhook or a write reads a repository at once between these.
     const prRead = setInterval(() => void this.runPeriodic("work_pr_read", () => this.cp.prReader.readAll()), this.options.prReadIntervalMs ?? 5 * 60_000);
@@ -1611,30 +1574,10 @@ export class Daemon {
   }
 
   /**
-   * Stops the daemon. `complete: false` means a worker git process group could not be confirmed
-   * finished: the lock is kept and a durable fence names the groups, so neither this process exiting
-   * nor anyone reclaiming the lock lets a successor take authority while one of them may still run.
-   * A caller that exits must report that, not exit as if the stop were clean.
-   */
-  /**
-   * `leaveLockHeld`: the caller gives the lock back itself, after it has closed the database, so the lock is
-   * never released ahead of the close. A stop that could not confirm its workers gone keeps the lock either way.
+   * Stops the daemon. `leaveLockHeld`: the caller gives the lock back itself, after it has closed the database, so the
+   * lock is never released ahead of the close. A stop whose own record cannot be written throws (`StopFailure`).
    */
   async stop(options: { leaveLockHeld?: boolean } = {}): Promise<{ complete: boolean }> {
-    // #512 (ACP-WORKER-03) — before this daemon gives up its authority, every worker turn it owns is
-    // aborted and drained. A process that would not be confirmed gone stays recorded as outstanding,
-    // durably, so the next start reconciles it and no retry of its task runs first.
-    //
-    // A drain that threw, or returned no usable verdict, is a drain that did not confirm its workers gone:
-    // it is treated as exactly that (fenced, lock kept), never as permission to release the lock.
-    let drainFailure: unknown = null;
-    let workers: Awaited<ReturnType<ControlPlane["workerTurns"]["shutdown"]>> | null = null;
-    try {
-      workers = await this.cp.workerTurns.shutdown();
-    } catch (error) {
-      drainFailure = error;
-    }
-    const verdictKnown = workers !== null && typeof workers?.gitStopped === "boolean";
     for (const timer of this.#timers) clearInterval(timer);
     this.#timers = [];
     // A read of GitHub in flight is stopped, its `gh` killed, and writes nothing after this.
@@ -1673,45 +1616,18 @@ export class Daemon {
     this.#heldWork = Promise.resolve();
     // Only its own: a successor that registered after this daemon keeps its supplier.
     this.cp.doctor.clearSupplementalFindings(this.#doctorSupplier);
-    // ACP-WORKER-03 — a worker git process group it could not confirm empty (SIGKILL sent, members
-    // still found after the bounded retries) keeps the lock, and (ACP-WORKER-03-FC) is written to a
-    // durable fence beside it first. The fence does not depend on this process: when the process exits
-    // and the lock goes stale, acquisition still refuses while any named group may still run, and
-    // reclaims once each is gone — matched by group id and its leader's start time, so a reused id
-    // never fences forever. A stop that names no group fences until an operator removes the fence.
-    const lockRetained = !verdictKnown || !workers!.gitStopped;
-    // ACP-WORKER-03-FC-EMPTY: an incomplete stop that names no group (or has no verdict to name any) is
-    // fenced as an unknown one.
-    const fencedGroups = lockRetained
-      ? (verdictKnown && workers!.unconfirmedGroups && workers!.unconfirmedGroups.length > 0 ? workers!.unconfirmedGroups : null)
-      : [];
-    if (lockRetained) this.lock.fence(fencedGroups, this.cp.clock.nowIso());
-    // The fence is down, and what it says is decided: from here a failure to write the audit row must not
-    // hide it. It is reported with the answer, so the caller keeps the lock for a stop that was incomplete.
+    // The stop's own record; a failure to write it is a failure of the stop, reported with the answer.
     let auditFailure: unknown = null;
     try {
-      this.cp.audit.record({
-        kind: "DAEMON_STOPPED",
-        evidence: {
-          pid: process.pid,
-          drained: verdictKnown ? workers!.drained : false,
-          executions: verdictKnown ? workers!.outstanding : [],
-          gitStopped: verdictKnown ? workers!.gitStopped : false,
-          lockRetained,
-          fencedGroups: fencedGroups === null ? null : fencedGroups.map((group) => group.pgid),
-        },
-      });
+      this.cp.audit.record({ kind: "DAEMON_STOPPED", evidence: { pid: process.pid, lockRetained: false } });
     } catch (error) {
       auditFailure = error;
     }
-    // Whatever failed, the answer about the workers is settled and reported with it: a drain that threw or
-    // lost an audit row, and the stop's own row, are failures of the stop, and none of them can make an
-    // unconfirmed stop read as complete.
-    const failure = drainFailure ?? (verdictKnown ? workers!.auditError : null) ?? auditFailure;
-    if (failure !== null && failure !== undefined) throw new StopFailure(failure, !lockRetained);
-    if (!lockRetained && options.leaveLockHeld !== true) this.lock.release();
-    return { complete: !lockRetained };
+    if (auditFailure !== null && auditFailure !== undefined) throw new StopFailure(auditFailure, true);
+    if (options.leaveLockHeld !== true) this.lock.release();
+    return { complete: true };
   }
+
 }
 
 const parseAuthenticatedOperatorPeer = (

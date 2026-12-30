@@ -19,7 +19,7 @@ import { Outbox } from "../../src/outbox/outbox.ts";
 import { SELF_CLAIM_EXECUTOR_KIND, SELF_CLAIM_PROTOCOL } from "../../src/registry/canonical-self-claim.ts";
 import { CTO, OTHER_CONVERSATION, PROJECT, canonicalCtoFixture, type CanonicalCtoFixture } from "../helpers/canonical-cto-reattach.ts";
 import { cleanupTempDirs } from "../helpers/fixtures.ts";
-import { bindCeo, fixtureManifest } from "../helpers/harness.ts";
+import { bindCeo } from "../helpers/harness.ts";
 
 afterAll(cleanupTempDirs);
 
@@ -281,8 +281,7 @@ describe("what a step the item cannot go on from shows", () => {
 
   it("shows the CEO such a step of a project that never had a CTO", () => {
     const { f } = start();
-    const manifest = fixtureManifest("no-cto-project");
-    value(f.h.cp.projects.register({ projectId: "no-cto-project", name: "lonely", manifest, authorization: f.h.cp.manifestAuthorizationForTests(manifest) }));
+    value(f.h.cp.projects.register({ projectId: "no-cto-project", name: "lonely" }));
     const ceo = bindCeo(f.h);
     const item = value(f.h.cp.work.add({ projectId: "no-cto-project", title: "x", request: "y" }));
     f.h.cp.db.run("UPDATE work_steps SET node = 'gone' WHERE id = ?", [item.open!.id]);

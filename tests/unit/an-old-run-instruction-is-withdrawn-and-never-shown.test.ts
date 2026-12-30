@@ -2,6 +2,7 @@ import { afterAll, describe, expect, it } from "vitest";
 
 import { windowBacklog } from "../../src/buzz/buzz-channel-daemon-reads.ts";
 import { MessageKind } from "../../src/outbox/envelope.ts";
+import { OLD_RUN_ROW_WITHDRAWN } from "../../src/outbox/outbox.ts";
 import { SELF_CLAIM_EXECUTOR_KIND } from "../../src/registry/canonical-self-claim.ts";
 import { cleanupTempDirs, makeCore, makeRepo, seedRun } from "../helpers/fixtures.ts";
 
@@ -33,7 +34,9 @@ const world = (canonical: boolean) => {
     return queued.value.messageId;
   };
   const old = RUN_KINDS.map((kind) => enqueue(kind, `old-${kind}`, { kind }));
-  const notice = enqueue(MessageKind.CTO_NOTICE, "notice", { notice: "n1", text: "still shown" });
+  const queued = core.outbox.enqueue({ ...to, runId: null, idempotencyKey: "notice", kind: MessageKind.CTO_NOTICE, payload: { notice: "n1", text: "still shown" } });
+  if (!queued.allowed) throw new Error(queued.message);
+  const notice = queued.value.messageId;
   return { core, seeded, old, notice };
 };
 
@@ -42,15 +45,18 @@ describe("an instruction of the removed run system", () => {
     const { core, seeded, old, notice } = world(true);
     expect(windowBacklog(core.db, seeded.projectId).map((row) => row.messageId)).toEqual([notice]);
 
-    expect(core.outbox.expireOverdue()).toBe(0);
+    expect(core.outbox.withdrawRunRows()).toEqual(old);
     expect(old.map((id) => core.outbox.get(id)?.status)).toEqual(RUN_KINDS.map(() => "REJECTED"));
+    expect(old.map((id) => core.db.get<{ reason_code: string }>(`SELECT reason_code FROM outbox WHERE message_id = ?`, [id])?.reason_code))
+      .toEqual(RUN_KINDS.map(() => OLD_RUN_ROW_WITHDRAWN));
     expect(core.outbox.get(notice)?.status).toBe("PENDING");
-    const withdrawn = core.audit.byKind("OUTBOX_INSTRUCTION_SUPERSEDED").map((event) => event.evidence);
-    expect(withdrawn).toEqual(old.map((messageId) => expect.objectContaining({ messageId, reason: "RUNS_REMOVED", path: "RUNS_REMOVED" })));
+    expect(core.audit.byKind(OLD_RUN_ROW_WITHDRAWN).map((event) => event.evidence)).toEqual([
+      expect.objectContaining({ count: RUN_KINDS.length, messageIds: old }),
+    ]);
 
     // Once: the upkeep timer's next sweep finds nothing more to withdraw.
-    core.outbox.expireOverdue();
-    expect(core.audit.byKind("OUTBOX_INSTRUCTION_SUPERSEDED")).toHaveLength(RUN_KINDS.length);
+    expect(core.outbox.withdrawRunRows()).toEqual([]);
+    expect(core.audit.byKind(OLD_RUN_ROW_WITHDRAWN)).toHaveLength(1);
     expect(windowBacklog(core.db, seeded.projectId).map((row) => row.messageId)).toEqual([notice]);
   });
 

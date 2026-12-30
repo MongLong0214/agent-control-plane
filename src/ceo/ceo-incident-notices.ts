@@ -4,10 +4,10 @@ import { ReasonCode } from "../core/reason-codes.ts";
 import type { AuditLog } from "../db/audit.ts";
 import type { Db } from "../db/database.ts";
 import { EVERY_REPOSITORY_REACHED, FAILURE_CLEARED_REPORT, PROBING_DOCTOR_REPORT } from "../doctor/probing-reports.ts";
-import { OUTBOX_LIFECYCLE, type OutboxStatus, transition } from "../domain/lifecycles.ts";
+import { OUTBOX_LIFECYCLE, transition } from "../domain/lifecycles.ts";
 import { Role, type RoleBinding, roleKeyFor } from "../domain/types.ts";
 import { ceoNoticeBacklogSql } from "../outbox/ceo-notification-route.ts";
-import { MessageKind, outboxDeliveryReadback } from "../outbox/envelope.ts";
+import { MessageKind } from "../outbox/envelope.ts";
 import type { Outbox, OutboxMessage } from "../outbox/outbox.ts";
 import type { BindingRegistry } from "../session/binding-registry.ts";
 
@@ -453,28 +453,6 @@ export const withdrawResolvedNotices = (
   return withdrawn;
 };
 
-/** A CEO notice's exact request, read back from what its writer put on it. */
-interface NoticeRequest {
-  notification: string | null;
-  runId: string | null;
-  /**
-   * The CTO escalation it asks about: its `escalationId`, a CTO_ESCALATION incident's episode, or for a notice that
-   * names neither, the escalation it was written for (`escalationWrittenWith`).
-   */
-  escalationId?: number;
-  /** For that last: the CEO_NOTIFICATION record written with the notice, which links it to its escalation. */
-  writtenWith?: number;
-  /** The candidate a review notice asks the CEO to decide. */
-  candidateSnapshotDigest?: string;
-  /** A stall notice's stalled resource: its kind, its id and since when. */
-  stall?: string;
-  resource?: string;
-  since?: string;
-  incidentClass?: string;
-  correlation?: string;
-  episode?: string;
-}
-
 /**
  * The official record that concluded a notice's exact request (`conclusionOf`), and the row it is when it is not
  * an audit event (a claim's, a message's).
@@ -485,133 +463,6 @@ export interface NoticeConclusion {
   ackedMessageId?: string;
   ackedAt?: string;
 }
-
-interface NoticeRow {
-  message_id: string; idempotency_key: string; run_id: string | null; role_key: string; target_session_id: string;
-  binding_generation: number;
-  status: OutboxMessage["status"]; reason_code: string | null; attempts: number; failure_class: OutboxMessage["failureClass"];
-  payload_json: string;
-}
-
-const requestOf = (db: Pick<Db, "get" | "all">, row: NoticeRow): { request: NoticeRequest; incident: Incident | null } | null => {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(row.payload_json);
-  } catch {
-    return null;
-  }
-  if (!isRecord(parsed)) return null;
-  const payload = parsed;
-  const text = (key: string): string | undefined => {
-    const value = payload[key];
-    return typeof value === "string" ? value : undefined;
-  };
-  const incident = incidentOfNotice(row.run_id, row.payload_json);
-  const escalationId = typeof payload["escalationId"] === "number" ? payload["escalationId"]
-    : incident?.cls === IncidentClass.CTO_ESCALATION && /^\d+$/.test(incident.episode) ? Number(incident.episode) : undefined;
-  const [candidateSnapshotDigest, stall, resource, since] = [text("candidateSnapshotDigest"), text("stall"), text("resource"), text("since")];
-  const request: NoticeRequest = {
-    notification: text("notification") ?? null,
-    runId: row.run_id,
-    ...(escalationId !== undefined ? { escalationId } : {}),
-    ...(candidateSnapshotDigest !== undefined ? { candidateSnapshotDigest } : {}),
-    ...(stall !== undefined ? { stall } : {}),
-    ...(resource !== undefined ? { resource } : {}),
-    ...(since !== undefined ? { since } : {}),
-    ...(incident !== null
-      ? { incidentClass: incident.cls, correlation: correlationOf(incident.cls, incident.subject), episode: incident.episode }
-      : {}),
-  };
-  return { request, incident };
-};
-
-/**
- * The official record that concluded the notice's exact request, or null while there is none and the notice stays
- * owed. Each is bound to that request, never to its run alone: a decision on another escalation or candidate of the
- * same run concludes nothing here, and a notice whose request has no opening event (`requestOpenedEventId`) is never
- * settled by its run's end.
- * - CEO_DECISION: the CEO decision on that escalation (its `escalationId`), or on the candidate a review notice names,
- *   recorded after that review opened;
- * - CLAIM_EXPIRED: the claim a stall notice reports, its lease since expired (its row EXPIRED);
- * - MESSAGE_ACKED: the oldest stalled message a delivery stall notice names, since ACKed, with none of that role's
- *   messages queued no later still PENDING (they would be stated in the same episode);
- * - RUN_ENDED: the RUN_TRANSITION that ended the notice's run after its request opened (`runEndedSince`, the ended rule
- *   `resolutionOf` and `ProductionGate.openEscalationOf` ask), in the same instant as it included.
- * An incident notice stands for every incident stated in its episode, so it is settled only once that episode is
- * closed under `resolutionOf` too: no later statement can be folded into a notice nobody is told.
- */
-const conclusionOf = (db: Pick<Db, "get" | "all">, row: NoticeRow, request: NoticeRequest, incident: Incident | null): NoticeConclusion | null => {
-  const concluded = ((): NoticeConclusion | null => {
-    if (incident?.cls === IncidentClass.DELIVERY_STALLED && request.stall === "outbox" && request.resource !== undefined && request.since !== undefined) {
-      const acked = db.get<{ role_key: string; acked_at: string }>(
-        `SELECT role_key, acked_at FROM outbox WHERE message_id = ? AND status = 'ACKED' AND acked_at IS NOT NULL`,
-        [request.resource],
-      );
-      const waiting = acked && db.get(
-        `SELECT 1 FROM outbox WHERE role_key = ? AND status = 'PENDING' AND kind <> 'CEO_NOTIFICATION' AND created_at <= ? LIMIT 1`,
-        [acked.role_key, request.since],
-      );
-      if (acked && !waiting) return { kind: "MESSAGE_ACKED", eventId: null, ackedMessageId: request.resource, ackedAt: acked.acked_at };
-    }
-    return null;
-  })();
-  return concluded;
-};
-
-/**
- * Every CEO notice still owed (PENDING or SENT) whose exact request an official record concluded (`conclusionOf`) is
- * settled COVERED: REJECTED with CEO_NOTIFICATION_COVERED, and a CEO_NOTIFICATION_COVERED record that binds the
- * notice, its request, what it was (status, attempts, failure class, reason) and the concluding record. COVERED is
- * not receipt, ACK or delivery success: its attempts, its outcome-unknown history (failure class, error, sent
- * destinations, the canonical attempt journal) and its body stay as they were; it only leaves the redelivery and
- * watchdog-overdue sets. A notice being sent (IN_FLIGHT) is that send's, and is settled on a later pass. Run by the
- * watchdog on every tick (`Outbox.settleConcludedCeoNotices`); idempotent, since a settled notice is no longer owed.
- */
-export const settleConcludedNotices = (db: Db, audit: AuditLog): string[] => {
-  const settled: string[] = [];
-  const rows = db.all<NoticeRow>(
-    `SELECT message_id, idempotency_key, run_id, role_key, target_session_id, binding_generation, status, reason_code,
-            attempts, failure_class, payload_json FROM outbox
-      WHERE kind = 'CEO_NOTIFICATION' AND status IN ('PENDING', 'SENT') AND NOT ${ceoNoticeBacklogSql("outbox")}
-      ORDER BY created_at, rowid`,
-  );
-  for (const row of rows) {
-    const asked = requestOf(db, row);
-    const concluded = asked === null ? null : conclusionOf(db, row, asked.request, asked.incident);
-    if (asked === null || concluded === null) continue;
-    const written = db.txDecision((): Decision<boolean> => {
-      const changed = transition(db, OUTBOX_LIFECYCLE, {
-        from: [row.status as OutboxStatus], to: "REJECTED",
-        set: "reason_code = ?, claim_token = NULL, claimed_at = NULL, retry_eligible = 0, next_attempt_at = NULL",
-        setParams: [ReasonCode.CEO_NOTIFICATION_COVERED],
-        where: "message_id = ? AND kind = 'CEO_NOTIFICATION'", params: [row.message_id],
-      });
-      if (changed !== 1) return allow(ReasonCode.OK, false);
-      const recorded = audit.record({
-        kind: CEO_NOTIFICATION_COVERED,
-        reasonCode: ReasonCode.CEO_NOTIFICATION_COVERED,
-        runId: row.run_id,
-        roleKey: row.role_key,
-        sessionId: row.target_session_id,
-        evidence: {
-          messageId: row.message_id,
-          // What it was, an outcome-unknown send disclosed as one (FCR-17).
-          ...outboxDeliveryReadback({ status: row.status, failureClass: row.failure_class }),
-          attempts: row.attempts,
-          failureClass: row.failure_class,
-          priorReasonCode: row.reason_code,
-          generation: row.binding_generation,
-          targetSessionId: row.target_session_id,
-          request: { ...asked.request },
-          concludedBy: { ...concluded },
-        },
-      });
-      return recorded.allowed ? allow(ReasonCode.CEO_NOTIFICATION_COVERED, true) : recorded as unknown as Decision<boolean>;
-    });
-    if (written.allowed && written.value) settled.push(row.message_id);
-  }
-  return settled;
-};
 
 const withoutWhy = (payload: Record<string, unknown>): Record<string, unknown> => {
   const { whyItMatters: _whyItMatters, ...rest } = payload;
@@ -734,30 +585,6 @@ export const deliverIncident = (ports: NoticePorts, incident: Incident): Decisio
     }
     return allow(ReasonCode.OK, { state: "ENQUEUED", messageId: row.messageId, created: true, redelivery });
   });
-
-/**
- * A notice refused while the fact it reports was kept (a CTO escalation opened while no ready CEO session
- * took it): recorded with what the delivery needs, inside the caller's transaction, for
- * `retryDeferredNotices`.
- */
-export const deferIncidentNotice = (ports: Pick<NoticePorts, "audit">, incident: Incident, refusal: Decision<unknown>): void => {
-  const { whyItMatters, ...evidence } = incident.payload;
-  ports.audit.record({
-    kind: CEO_NOTIFICATION_DEFERRED,
-    runId: incident.runId,
-    reasonCode: refusal.reasonCode,
-    evidence: {
-      notification: CLASS_RULES[incident.cls].notification,
-      incidentClass: incident.cls,
-      subject: incident.subject,
-      correlation: correlationOf(incident.cls, incident.subject),
-      episode: incident.episode,
-      openedEventId: incident.openedEventId ?? null,
-      evidence,
-      ...(typeof whyItMatters === "string" ? { detail: whyItMatters } : {}),
-    },
-  });
-};
 
 /** Every deferred notice whose incident is still open (`resolutionOf`), delivered once. */
 export const retryDeferredNotices = (ports: NoticePorts): Array<{ correlation: string; episode: string; delivery: Decision<NoticeDelivery> }> => {
