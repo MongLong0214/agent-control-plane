@@ -7,10 +7,13 @@ import { generateSecretKey, getPublicKey } from "nostr-tools/pure";
 
 import { transcriptFolderOf } from "../buzz/session-transcript.ts";
 import { newRepositoryId } from "../core/ids.ts";
+import type { Db } from "../db/database.ts";
+import { CanonicalSessionRegistry } from "../registry/canonical-session-registry.ts";
 import {
   channelEmittedBy, channelLaunchArgs, confirmChannelStartup, ctoModelArgs, launchFolderTrust, tmuxChannelDriver,
 } from "../runtime/cto-channel-launch.ts";
 import type { ProjectFile } from "./project-file.ts";
+import { readCeoRecord } from "../session/ceo-buzz-identity.ts";
 import { registerProjectWithoutRepository, type Rows } from "./project-id.ts";
 import { type Exec, ghApi, ghOk, must, StepFailed, why, writeWhole } from "./tools.ts";
 
@@ -91,30 +94,43 @@ export const createCto = async (file: ProjectFile, notes: string, io: CtoCreateI
     const repository = (found.body as { full_name: string }).full_name;
     const identity = `github:${repository}`;
 
-    // The project, by id or name; registered when it is not there.
+    // The project, by id or name, and everything that refuses: all of it before anything is registered or made.
     const ref = file.project ?? file.name;
     const projects = db.all<{ project_id: string }>("SELECT project_id FROM projects WHERE (project_id = ? OR name = ?) AND retired_at IS NULL", [ref, ref]);
     if (projects.length > 1) throw new StepFailed(`${projects.length} projects answer to ${ref}: ${projects.map((one) => one.project_id).join(", ")}; name one by its id in project:`);
-    const projectId = projects[0]?.project_id ?? raw.transaction(() => registerProjectWithoutRepository(db, ref, now()))();
-    say(`project: ${projectId}${projects.length === 0 ? " registered" : ""}`);
-
-    const bound = db.get<{ session_id: string }>("SELECT session_id FROM assignments WHERE role_key = ? AND status = 'ACTIVE'", [`PRIMARY_CTO:${projectId}`]);
-    let entitlement = db.get<Entitlement>("SELECT session_uuid, buzz_actor_id, buzz_address FROM canonical_session_entitlements WHERE project_id = ? AND revoked_at IS NULL", [projectId]);
+    const known = projects[0]?.project_id ?? null;
+    const row = db.get<RepositoryRow>("SELECT repository_id, checkout_path, project_id FROM repositories WHERE lower(identity) = lower(?) AND retired_at IS NULL", [identity]);
+    if (row?.project_id && row.project_id !== known) throw new StepFailed(`${repository} is registered with project ${row.project_id}, not ${ref}; nothing was changed`);
+    // The project's CTO now, as the rest of ACP finds it: its entitlement, or the conversation a handover moved it to.
+    const holderOf = (projectId: string): Entitlement | undefined => {
+      let entries;
+      try {
+        entries = new CanonicalSessionRegistry(db as unknown as Db).effective();
+      } catch (error) {
+        throw new StepFailed(`the CTO entitlements do not agree: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      const entry = entries.find((one) => one.projectId === projectId && one.buzzAddress !== undefined);
+      return entry ? { session_uuid: entry.sessionUuid, buzz_actor_id: entry.buzzActorId, buzz_address: entry.buzzAddress! } : undefined;
+    };
+    let entitlement = known === null ? undefined : holderOf(known);
+    const bound = known === null ? undefined : db.get<{ session_id: string }>("SELECT session_id FROM assignments WHERE role_key = ? AND status = 'ACTIVE'", [`PRIMARY_CTO:${known}`]);
     // A binding with no entitlement here is a CTO made some other way (a resident, or one this daemon's environment names).
-    if (bound && !entitlement) throw new StepFailed(`${projectId} already has a CTO (session ${bound.session_id}); cto create makes one only for a project without`);
+    if (bound && !entitlement) throw new StepFailed(`${known} already has a CTO (session ${bound.session_id}); cto create makes one only for a project without`);
+    const checkout = row?.checkout_path ?? join(home, "projects", file.name);
+    if (existsSync(checkout)) {
+      const origin = run("git", ["-C", checkout, "remote", "get-url", "origin"]);
+      if (origin.status !== 0 || !sameRepository(origin.stdout, repository)) {
+        throw new StepFailed(`${checkout} is there and is not a checkout of ${repository} (${origin.status === 0 ? origin.stdout.trim() : why("git", origin)}); nothing was changed`);
+      }
+    }
+    const projectId = known ?? raw.transaction(() => registerProjectWithoutRepository(db, ref, now()))();
+    say(`project: ${projectId}${known === null ? " registered" : ""}`);
 
     // The checkout and the repository registered with the project.
-    const row = db.get<RepositoryRow>("SELECT repository_id, checkout_path, project_id FROM repositories WHERE lower(identity) = lower(?) AND retired_at IS NULL", [identity]);
-    if (row?.project_id && row.project_id !== projectId) throw new StepFailed(`${repository} is registered with project ${row.project_id}, not ${projectId}`);
-    const checkout = row?.checkout_path ?? join(home, "projects", file.name);
     if (!existsSync(checkout)) {
       must(run, "gh", ["repo", "clone", repository, checkout]);
       say(`checkout: cloned ${repository} into ${checkout}`);
     } else {
-      const origin = run("git", ["-C", checkout, "remote", "get-url", "origin"]);
-      if (origin.status !== 0 || !sameRepository(origin.stdout, repository)) {
-        throw new StepFailed(`${checkout} is there and is not a checkout of ${repository} (${origin.status === 0 ? origin.stdout.trim() : why("git", origin)})`);
-      }
       say(`checkout: ${checkout} is there`);
     }
     const repositoryId = raw.transaction(() => {
@@ -132,17 +148,17 @@ export const createCto = async (file: ProjectFile, notes: string, io: CtoCreateI
     })();
     say(`repository: ${repository} registered as ${repositoryId}`);
 
-    // The Buzz identity: its key at its path, admitted at the relay.
+    // The Buzz identity: its key at its path, its public half derived from it, admitted at the relay.
     const identityName = `cto-${projectId}`;
     const keyFile = join(home, ".hermes", "bridge", "keys", `${identityName}.priv`);
     if (!existsSync(keyFile)) {
       if (entitlement) throw new StepFailed(`${projectId}'s CTO identity ${entitlement.buzz_actor_id} has no key at ${keyFile}`);
-      const secret = generateSecretKey();
-      writeWhole(keyFile, `${Buffer.from(secret).toString("hex")}\n`);
-      writeWhole(keyFile.replace(/\.priv$/u, ".pub"), `${getPublicKey(secret)}\n`);
+      writeWhole(keyFile, `${Buffer.from(generateSecretKey()).toString("hex")}\n`);
     }
     const secret = readFileSync(keyFile, "utf8").trim();
     const pubkey = getPublicKey(Buffer.from(secret, "hex"));
+    const pubFile = keyFile.replace(/\.priv$/u, ".pub");
+    if (!existsSync(pubFile) || readFileSync(pubFile, "utf8").trim() !== pubkey) writeWhole(pubFile, `${pubkey}\n`);
     if (entitlement && entitlement.buzz_actor_id !== pubkey) {
       throw new StepFailed(`the key at ${keyFile} is ${pubkey}, but ${projectId}'s CTO identity is ${entitlement.buzz_actor_id}`);
     }
@@ -179,18 +195,20 @@ export const createCto = async (file: ProjectFile, notes: string, io: CtoCreateI
       }
       if (rooms.length !== 1) throw new StepFailed(`${identityName} is in ${rooms.length} rooms named ${projectId}: ${rooms.map(roomIdOf).join(", ")}; archive all but one`);
       roomId = roomIdOf(rooms[0]!);
-      const keyOf = (name: string): string => {
-        const path = join(home, ".hermes", "bridge", "keys", `${name}.pub`);
-        if (!existsSync(path)) throw new StepFailed(`the ${name}'s Buzz key is not at ${path}`);
-        return readFileSync(path, "utf8").trim();
-      };
-      const members = buzz(["channels", "members", "--channel", roomId]) as Member[];
-      for (const [key, role] of [[keyOf("owner"), "owner"], [keyOf("ceo"), "admin"]] as const) {
-        if (members.some((member) => member.pubkey === key && member.role === role)) continue;
-        buzz(["channels", "add-member", "--channel", roomId, "--pubkey", key, "--role", role]);
-      }
-      say(`room: ${roomId} has the owner, the CEO and ${identityName}`);
     }
+    // The owner and the CEO in the room, on every run: the CEO the ledger names now, so a change of CEO is repaired too.
+    const keyOf = (name: string): string => {
+      const path = join(home, ".hermes", "bridge", "keys", `${name}.pub`);
+      if (!existsSync(path)) throw new StepFailed(`the ${name}'s Buzz key is not at ${path}`);
+      return readFileSync(path, "utf8").trim();
+    };
+    const ceo = readCeoRecord(db)?.identity ?? keyOf("ceo");
+    const members = buzz(["channels", "members", "--channel", roomId]) as Member[];
+    for (const [key, role] of [[keyOf("owner"), "owner"], [ceo, "admin"]] as const) {
+      if (members.some((member) => member.pubkey === key && member.role === role)) continue;
+      buzz(["channels", "add-member", "--channel", roomId, "--pubkey", key, "--role", role]);
+    }
+    say(`room: ${roomId} has the owner, the CEO and ${identityName}`);
 
     // Hermes's roster routes the room to this project and its CTO, and the daemon's subscriber listens with its key.
     const rosterFile = join(home, ".hermes", "bridge", "required-mentions.json");
@@ -199,7 +217,7 @@ export const createCto = async (file: ProjectFile, notes: string, io: CtoCreateI
     const v1 = roster["version"] === undefined || roster["version"] === 1;
     const route = {
       relay_name: env["ACP_BUZZ_RELAY_NAME"] ?? "production",
-      ceo: { pubkey: readFileSync(join(home, ".hermes", "bridge", "keys", "ceo.pub"), "utf8").trim(), handle: "ceo" },
+      ceo: { pubkey: ceo, handle: "ceo" },
       peer: { pubkey, handle: identityName },
       acp_project_id: projectId,
       status: "active",
@@ -212,9 +230,15 @@ export const createCto = async (file: ProjectFile, notes: string, io: CtoCreateI
     }
     const map = join(home, ".hermes", "bridge", "buzz-identity-map.sh");
     if (existsSync(map)) must(run, map, [], { env: { ...env, HOME: home } });
+    // The subscriber's file, made for the first CTO when there is none yet, with the relay the daemon and the CLI use.
+    const missing: string[] = [];
     const subscriberFile = join(stateDir, "buzz-nostr-subscriber.json");
-    if (existsSync(subscriberFile)) {
-      const config = objectOr(readJson(subscriberFile));
+    const relayHost = join(home, ".hermes", "bridge", "relay-host.txt");
+    const relayUrl = env["ACP_BUZZ_RELAY_URL"] || env["BUZZ_RELAY_URL"] || (existsSync(relayHost) ? `wss://${readFileSync(relayHost, "utf8").trim()}` : "");
+    const config = objectOr(existsSync(subscriberFile) ? readJson(subscriberFile) : relayUrl === "" ? null : { relayUrl, identities: [] });
+    if (Object.keys(config).length === 0) {
+      missing.push(`the daemon's subscriber for room ${roomId}: there is no ${subscriberFile} and no relay address to make one with (ACP_BUZZ_RELAY_URL or ${relayHost})`);
+    } else {
       const identities = Array.isArray(config["identities"]) ? config["identities"] as Array<Record<string, unknown>> : [];
       if (!identities.some((one) => one["privateKeyFile"] === keyFile && Array.isArray(one["rooms"]) && (one["rooms"] as unknown[]).includes(roomId))) {
         const kept = identities.filter((one) => one["privateKeyFile"] !== keyFile);
@@ -222,6 +246,11 @@ export const createCto = async (file: ProjectFile, notes: string, io: CtoCreateI
       }
     }
     say(`routing: room ${roomId} goes to ${projectId}`);
+    // The last line: done, or what is not, and the command fails so that a later run makes it.
+    const finish = (): void => {
+      if (missing.length > 0) throw new StepFailed(`${projectId}'s CTO runs, but not yet: ${missing.join("; ")}`);
+      say(`done: ${projectId}'s CTO`);
+    };
 
     // The notes for the new CTO alone.
     const notesFile = join(stateDir, "projects", projectId, "private-notes.md");
@@ -292,14 +321,14 @@ export const createCto = async (file: ProjectFile, notes: string, io: CtoCreateI
     let launchId: string;
     if (running && bound) {
       say(`conversation: ${uuid} runs and holds the role`);
-      say(`done: ${projectId}'s CTO`);
+      finish();
       return;
     }
     if ((running || (starting !== null && !starting.dead && starting.start === launcherFile)) && recorded !== null) {
       launchId = recorded.launchId;
       if (channelEmittedBy(stateDir, projectId, launchId)()) {
         say(`conversation: ${uuid} runs with its channel`);
-        say(`done: ${projectId}'s CTO`);
+        finish();
         return;
       }
       if (!hasSession) throw new StepFailed(`conversation ${uuid} runs outside tmux session ${session} and its channel has not come up; stop it and run this again`);
@@ -344,7 +373,7 @@ export const createCto = async (file: ProjectFile, notes: string, io: CtoCreateI
     }));
     if (!startup.ok) throw new StepFailed(`the CTO started, but its channel did not come up (${startup.failure}, screen ${startup.screen}); look at tmux session ${session}, then run this again`);
     say(`conversation: ${uuid} runs with its channel`);
-    say(`done: ${projectId}'s CTO`);
+    finish();
   } finally {
     raw.close();
   }

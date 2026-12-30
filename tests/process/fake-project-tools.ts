@@ -61,13 +61,17 @@ const [path, query = ""] = args[3].split("?");
 const params = new URLSearchParams(query);
 const text = args.includes("--input") ? readFileSync(0, "utf8") : "";
 const body = text === "" ? null : JSON.parse(text);
-const commit = (repo, message, tree, parents) => { const id = sha([message, tree, parents]); repo.objects[id] = { type: "commit", message, tree, parents }; return id; };
-const view = (repo) => ({ full_name: repo.owner + "/" + repo.name, name: repo.name, owner: { login: repo.owner }, private: repo.private, description: repo.description, default_branch: repo.default_branch, node_id: repo.node_id });
+const commit = (repo, message, tree, parents) => { const id = sha([message, tree, parents]); repo.objects[id] = { type: "commit", message, tree, parents }; repo.objects[sha(tree)] = { type: "tree", tree }; return id; };
+const view = (repo) => ({ full_name: repo.owner + "/" + repo.name, name: repo.name, owner: { login: repo.owner }, private: repo.private, description: repo.description, default_branch: repo.default_branch, node_id: repo.node_id, created_at: repo.created_at });
+/** Whether commit \`older\` is \`newer\` or one of its ancestors. */
+const ancestor = (repo, older, newer) => { const seen = new Set(); const queue = [newer]; while (queue.length) { const at = queue.pop(); if (at === older) return true; if (seen.has(at) || !repo.objects[at]) continue; seen.add(at); queue.push(...repo.objects[at].parents); } return false; };
+/** What GitHub must never be sent: refused loudly, so a change that sends it fails its tests. */
+const never = (what) => refuse(400, "fake gh: must never be sent: " + what);
 const page = (rows) => { const size = Number(params.get("per_page") ?? 30); const at = Number(params.get("page") ?? 1); return rows.slice((at - 1) * size, at * size); };
 const done = (value) => { save(file, gh); wrote(KEY + " " + text); answer(value); };
 const make = (owner) => {
   if (gh.repos[key(owner, body.name)]) refuse(422, "name already exists on this account");
-  const repo = { owner, name: body.name, private: body.private === true, description: body.description ?? null, default_branch: "main", node_id: "R_" + sha(body.name).slice(0, 10), objects: {}, refs: {}, labels: [], milestones: [], issues: [], protection: {} };
+  const repo = { owner, name: body.name, private: body.private === true, description: body.description ?? null, default_branch: "main", node_id: "R_" + sha([owner, body.name, Date.now()]).slice(0, 10), created_at: new Date().toISOString(), objects: {}, refs: {}, labels: [], milestones: [], issues: [], protection: {}, rulesets: [] };
   gh.repos[key(owner, body.name)] = repo;
   done(view(repo));
 };
@@ -82,8 +86,9 @@ const rest = m[3] ?? "";
 const empty = Object.keys(repo.refs).length === 0;
 if (rest === "" && method === "GET") answer(view(repo));
 if (rest === "" && method === "PATCH") {
+  if (body.private !== undefined || body.visibility !== undefined) never("a change of an existing repository's visibility");
   if (body.default_branch !== undefined && !repo.refs[body.default_branch]) refuse(422, "Validation Failed");
-  for (const name of ["default_branch", "description", "private"]) if (body[name] !== undefined) repo[name] = body[name];
+  for (const name of ["default_branch", "description"]) if (body[name] !== undefined) repo[name] = body[name];
   done(view(repo));
 }
 if (rest === "commits" && method === "GET") {
@@ -104,18 +109,33 @@ if ((m = /^contents\\/(.+)$/.exec(rest)) && method === "PUT") {
 }
 if (rest === "git/trees" && method === "POST") {
   if (empty) refuse(409, "Git Repository is empty.");
-  const tree = Object.fromEntries(body.tree.map((entry) => [entry.path, entry.content]));
+  const tree = { ...(body.base_tree ? repo.objects[body.base_tree]?.tree ?? {} : {}), ...Object.fromEntries(body.tree.map((entry) => [entry.path, entry.content])) };
   const id = sha(tree);
   repo.objects[id] = { type: "tree", tree };
   done({ sha: id });
 }
 if (rest === "git/commits" && method === "POST") done({ sha: commit(repo, body.message, repo.objects[body.tree].tree, body.parents) });
+if ((m = /^git\\/commits\\/([0-9a-f]+)$/.exec(rest)) && method === "GET") {
+  const found = repo.objects[m[1]];
+  if (!found || found.type !== "commit") refuse(404, "Not Found");
+  answer({ sha: m[1], tree: { sha: sha(found.tree) }, parents: found.parents.map((p) => ({ sha: p })) });
+}
+if ((m = /^compare\\/([^.]+)\\.\\.\\.(.+)$/.exec(rest)) && method === "GET") {
+  const base = m[1];
+  const head = repo.refs[m[2]] ?? m[2];
+  if (!repo.objects[base] || !repo.objects[head]) refuse(404, "Not Found");
+  answer({ status: base === head ? "identical" : ancestor(repo, base, head) ? "ahead" : ancestor(repo, head, base) ? "behind" : "diverged" });
+}
+if (rest === "rulesets" && method === "GET") answer(page(repo.rulesets ?? []));
+if (rest === "rulesets" && method === "POST") { repo.rulesets = [...(repo.rulesets ?? []), { id: (repo.rulesets ?? []).length + 1, ...body }]; done({ id: repo.rulesets.length, ...body }); }
 if ((m = /^git\\/ref\\/heads\\/(.+)$/.exec(rest)) && method === "GET") {
   if (!repo.refs[m[1]]) refuse(404, "Not Found");
   answer({ ref: "refs/heads/" + m[1], object: { sha: repo.refs[m[1]] } });
 }
 if ((m = /^git\\/refs\\/heads\\/(.+)$/.exec(rest)) && method === "PATCH") {
+  if (body.force !== undefined && body.force !== false) never("a forced update of a branch");
   if (!repo.refs[m[1]]) refuse(422, "Reference does not exist");
+  if (!ancestor(repo, repo.refs[m[1]], body.sha)) refuse(422, "Update is not a fast forward");
   repo.refs[m[1]] = body.sha;
   done({ ref: "refs/heads/" + m[1], object: { sha: body.sha } });
 }
@@ -141,7 +161,7 @@ if ((m = /^branches\\/([^/]+)\\/protection$/.exec(rest))) {
     if (!held) refuse(404, "Branch not protected");
     answer({ allow_force_pushes: { enabled: held.allow_force_pushes }, allow_deletions: { enabled: held.allow_deletions } });
   }
-  if (method === "PUT") { repo.protection[m[1]] = { allow_force_pushes: body.allow_force_pushes, allow_deletions: body.allow_deletions, required_status_checks: body.required_status_checks }; done({}); }
+  if (method === "PUT") never("a branch's whole protection, which replaces what others set");
 }
 refuse(404, "fake gh: no route for " + method + " " + args[3]);
 `;

@@ -7,6 +7,7 @@ import type { AuditLog } from "../db/audit.ts";
 import type { Db } from "../db/database.ts";
 import { Role, roleKeyFor } from "../domain/types.ts";
 import { registerProjectWithoutRepository } from "../project/project-id.ts";
+import { CanonicalSessionRegistry } from "../registry/canonical-session-registry.ts";
 import { advance, type Advance, type Input, type ItemState, type Verdict } from "./advance.ts";
 import { nodeOf } from "./flow-file.ts";
 import { ENGINE_VARS_KEY, type FlowLookup } from "./flow-source.ts";
@@ -1176,8 +1177,14 @@ export class WorkLedger {
   private projectLeft(projectId: string, vars: Record<string, unknown>, input: Record<string, unknown>): Record<string, unknown> {
     const repositories = this.#db.all<{ identity: string; checkout_path: string }>(
       "SELECT identity, checkout_path FROM repositories WHERE project_id = ? AND retired_at IS NULL ORDER BY created_at", [projectId]);
-    const cto = this.#db.get<{ session_uuid: string; buzz_address: string }>(
-      "SELECT session_uuid, buzz_address FROM canonical_session_entitlements WHERE project_id = ? AND revoked_at IS NULL", [projectId]);
+    // The CTO as the rest of ACP finds it: its entitlement, or the conversation a handover moved it to.
+    let cto: { session_uuid: string; buzz_address: string } | undefined;
+    try {
+      const entry = new CanonicalSessionRegistry(this.#db).effective().find((one) => one.projectId === projectId);
+      cto = entry ? { session_uuid: entry.sessionUuid, buzz_address: entry.buzzAddress ?? "?" } : undefined;
+    } catch {
+      cto = undefined;
+    }
     const left = [
       ...repositories.map((one) => `저장소 ${one.identity.replace(/^github:/u, "")} (${one.checkout_path})`),
       ...(cto ? [`CTO 대화 ${cto.session_uuid}, Buzz 방 ${cto.buzz_address}`] : []),
@@ -1194,7 +1201,8 @@ export class WorkLedger {
    * by `ref` that is not there is registered here without a repository, and `cto create` registers the repository later.
    */
   private projectOf(ref: string, flow: string): string {
-    if (this.#db.get("SELECT 1 FROM projects WHERE project_id = ?", [ref])) return ref;
+    // A retired project is not the one a new project item is for, even when its id is the name.
+    if (this.#db.get(`SELECT 1 FROM projects WHERE project_id = ? AND (? <> 'project' OR retired_at IS NULL)`, [ref, flow])) return ref;
     if (flow !== "project") return refuse(ReasonCode.NOT_FOUND, `there is no project ${ref}`);
     const named = this.#db.all<{ project_id: string }>("SELECT project_id FROM projects WHERE name = ? AND retired_at IS NULL", [ref]);
     if (named.length > 1) refuse(ReasonCode.INVALID_ARGUMENT, `${named.length} projects are named ${ref}; give its id`);

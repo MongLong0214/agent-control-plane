@@ -1,20 +1,28 @@
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+
 import { issueMarker, prdOf, readmeOf, type ProjectFile } from "./project-file.ts";
-import { type Exec, ghApi, ghOk, StepFailed } from "./tools.ts";
+import { type Exec, ghApi, ghOk, StepFailed, writeWhole } from "./tools.ts";
 
 /**
  * `agentctl project create <file>` (docs/prd/FLOW_ENGINE_PRD.md §6.4): the project's GitHub side through the owner's `gh`.
  * Each part is looked for before it is made, by name or by a marker, so any number of runs, stopped anywhere, leave one of
  * each: the repository, its first commit with README.md and docs/PRD.md, `dev` as the default branch beside `main`, the
- * labels, milestones and issues, protection of both branches against force pushes and deletion only, and the webhook
+ * labels, milestones and issues, a ruleset forbidding force pushes and deletion of both branches, and the webhook
  * (`agentctl work webhook`) when this Mac's settings name an address for one.
  *
- * Whose repository it is: an empty one at the name is taken over, since nothing in it can be lost; one with commits is
- * this file's only when a commit on its default branch carries the trailer of the first commit. Any other is refused.
+ * Whose repository it is: the one this Mac made for this project. Before the create, a mark is written in the state folder
+ * (`repositories/<owner>/<name>.json`: the project, when, and then GitHub's id for what was made); a repository at the name
+ * is changed only when that mark names this project and this repository. An empty one somebody reserved, or one another
+ * project made, is refused untouched. Nothing is ever forced: a branch that has commits moves only forward, and the
+ * visibility of a repository that exists is never changed.
  */
 
 export interface ProjectCreateIo {
   run: Exec;
   say(line: string): void;
+  /** The daemon's state folder, where the marks of what was made are kept. */
+  stateDir: string;
   /** `agentctl work webhook <owner/name>`. */
   webhook(repository: string): Promise<{ ok: boolean; detail: string }>;
   /** Whether this Mac's settings name an address for a webhook. */
@@ -23,31 +31,31 @@ export interface ProjectCreateIo {
 
 interface Repo {
   full_name: string;
+  node_id: string;
+  created_at?: string;
   default_branch: string | null;
   private: boolean;
   description: string | null;
 }
 
-interface Commit {
-  sha: string;
-  commit: { message: string };
+/** What this Mac made at a repository's name, and for which project. */
+interface Mark {
+  project: string;
+  /** When the create was about to be sent: a repository at the name made after it is the one it made. */
+  intentAt: string;
+  nodeId: string | null;
+  /** The first commit, README.md and docs/PRD.md together. */
+  first: string | null;
 }
 
-const trailer = (repository: string): string => `ACP-Project: ${repository}`;
-/** The trailer of the README-only commit an empty repository needs before the first commit can be made. */
-const startTrailer = (repository: string): string => `${trailer(repository)} (start)`;
-const lines = (message: string): string[] => message.split("\n").map((line) => line.trim().toLowerCase());
-const isFirst = (commit: Commit, repository: string): boolean => lines(commit.commit.message).includes(trailer(repository).toLowerCase());
-const isOurs = (commit: Commit, repository: string): boolean =>
-  isFirst(commit, repository) || lines(commit.commit.message).includes(startTrailer(repository).toLowerCase());
+/** The ruleset this command makes, found again by its name. */
+export const RULESET_NAME = "No force push or deletion of main and dev";
+/** How much earlier than the mark GitHub's clock may date the repository the create made. */
+const CLOCK_SKEW_MS = 120_000;
+/** GitHub's own words when a plan has no rulesets or protection for a private repository. */
+const NOT_ON_THIS_PLAN = /upgrade to github (pro|team)|make this repository public/iu;
 
-/** The newest hundred commits of a branch; [] for an empty repository or a branch that is not there. */
-const commitsOf = (run: Exec, repository: string, branch: string): Commit[] => {
-  const answer = ghApi(run, "GET", `repos/${repository}/commits?sha=${encodeURIComponent(branch)}&per_page=100`);
-  if (answer.status === 409 || answer.status === 404) return [];
-  if (answer.status >= 300) throw new StepFailed(`the commits of ${repository} could not be read: GitHub answered ${answer.status}`);
-  return answer.body as Commit[];
-};
+const trailer = (repository: string): string => `ACP-Project: ${repository}`;
 
 /** Every page of a list, a hundred at a time. */
 const all = <T>(run: Exec, path: string): T[] => {
@@ -59,64 +67,114 @@ const all = <T>(run: Exec, path: string): T[] => {
   }
 };
 
+const messageOf = (body: unknown): string => {
+  const message = (body as { message?: unknown } | null)?.message;
+  return typeof message === "string" ? message : "";
+};
+
 export const createProject = async (file: ProjectFile, io: ProjectCreateIo): Promise<void> => {
   const { run, say } = io;
   const owner = file.owner ?? String((ghOk(run, "GET", "user") as { login: string }).login);
   const repository = `${owner}/${file.name}`;
+  const project = file.project ?? file.name;
+  const markFile = join(io.stateDir, "repositories", owner.toLowerCase(), `${file.name.toLowerCase()}.json`);
+  let mark: Mark | null = null;
+  try {
+    mark = existsSync(markFile) ? JSON.parse(readFileSync(markFile, "utf8")) as Mark : null;
+  } catch {
+    mark = null;
+  }
+  const save = (next: Mark): Mark => {
+    writeWhole(markFile, `${JSON.stringify(next, null, 2)}\n`);
+    mark = next;
+    return next;
+  };
+  const wantPrivate = file.visibility === "private";
 
-  // The repository.
-  let repo: Repo;
+  // The repository: made, or found with this project's mark.
   const found = ghApi(run, "GET", `repos/${repository}`);
+  let repo: Repo;
+  let own: Mark;
   if (found.status === 404) {
+    const intent = save({ project, intentAt: new Date().toISOString(), nodeId: null, first: null });
     const viewer = file.owner === undefined ? owner : String((ghOk(run, "GET", "user") as { login: string }).login);
     const where = viewer.toLowerCase() === owner.toLowerCase() ? "user/repos" : `orgs/${owner}/repos`;
-    repo = ghOk(run, "POST", where, { name: file.name, description: file.description, private: file.visibility === "private" }) as Repo;
+    repo = ghOk(run, "POST", where, { name: file.name, description: file.description, private: wantPrivate }) as Repo;
+    own = save({ ...intent, nodeId: repo.node_id });
     say(`repository: made ${repo.full_name}`);
   } else if (found.status >= 300) {
     throw new StepFailed(`${repository} could not be read: GitHub answered ${found.status}`);
   } else {
     repo = found.body as Repo;
-    const commits = repo.default_branch === null ? [] : commitsOf(run, repository, repo.default_branch);
-    if (commits.length > 0 && !commits.some((commit) => isOurs(commit, repository))) {
-      throw new StepFailed(`${repository} is already there and this file did not make it: its ${repo.default_branch} has commits and none of them is this project's first; choose another name`);
+    const current = mark as Mark | null;
+    const made = current !== null && current.project === project && (current.nodeId === repo.node_id
+      || (current.nodeId === null && Date.parse(repo.created_at ?? "") >= Date.parse(current.intentAt) - CLOCK_SKEW_MS));
+    if (current === null || !made) {
+      throw new StepFailed(`${repository} is already there, and this Mac did not make it for project ${project}${current !== null && current.project !== project ? ` (it made it for project ${current.project})` : ""}; choose another name, nothing was changed`);
     }
+    own = current.nodeId === null ? save({ ...current, nodeId: repo.node_id }) : current;
     say(`repository: ${repo.full_name} is there`);
   }
+  if (repo.private !== wantPrivate) {
+    throw new StepFailed(`${repository} is ${repo.private ? "private" : "public"} and the file says ${file.visibility}; ACP never changes the visibility of a repository that exists, so change one of them`);
+  }
 
-  // The first commit, README.md and docs/PRD.md together, as the only commit of main. GitHub makes no tree in an empty
-  // repository, so an empty one first gets README.md alone, and the first commit then replaces it as main's root.
-  const main = commitsOf(run, repository, "main");
-  if (main.some((commit) => isFirst(commit, repository))) {
+  // The first commit, README.md and docs/PRD.md together, on main. GitHub makes no tree in an empty repository, so an empty
+  // one first gets README.md alone. Whether it is there is asked of GitHub (is it an ancestor of main?), and main only ever
+  // moves forward.
+  const mainSha = (): string | null => {
+    const ref = ghApi(run, "GET", `repos/${repository}/git/ref/heads/main`);
+    if (ref.status === 404 || ref.status === 409) return null;
+    if (ref.status >= 300) throw new StepFailed(`main of ${repository} could not be read: GitHub answered ${ref.status}`);
+    return (ref.body as { object: { sha: string } }).object.sha;
+  };
+  let main = mainSha();
+  let there = false;
+  if (own.first !== null && main !== null) {
+    const compared = ghApi(run, "GET", `repos/${repository}/compare/${own.first}...${main}`);
+    if (compared.status !== 200 && compared.status !== 404) throw new StepFailed(`whether the first commit is on main could not be read: GitHub answered ${compared.status}`);
+    const status = compared.status === 200 ? String((compared.body as { status?: unknown }).status) : null;
+    if (status === "ahead" || status === "identical") there = true;
+    else if (status === "behind") {
+      // Made and not yet on main: main moves forward to it.
+      ghOk(run, "PATCH", `repos/${repository}/git/refs/heads/main`, { sha: own.first });
+      there = true;
+    }
+  }
+  if (there) {
     say("first commit: there");
   } else {
-    if (main.length === 0) {
-      ghOk(run, "PUT", `repos/${repository}/contents/README.md`, {
-        message: `Start ${file.name}\n\n${startTrailer(repository)}`,
+    if (main === null) {
+      main = (ghOk(run, "PUT", `repos/${repository}/contents/README.md`, {
+        message: `Start ${file.name}`,
         content: Buffer.from(readmeOf(file)).toString("base64"),
         branch: "main",
-      });
+      }) as { commit: { sha: string } }).commit.sha;
     }
+    const base = (ghOk(run, "GET", `repos/${repository}/git/commits/${main}`) as { tree: { sha: string } }).tree.sha;
     const tree = ghOk(run, "POST", `repos/${repository}/git/trees`, {
+      base_tree: base,
       tree: [
         { path: "README.md", mode: "100644", type: "blob", content: readmeOf(file) },
         { path: "docs/PRD.md", mode: "100644", type: "blob", content: prdOf(file) },
       ],
     }) as { sha: string };
     const commit = ghOk(run, "POST", `repos/${repository}/git/commits`, {
-      message: `Start ${file.name}\n\n${trailer(repository)}`,
+      message: `Start ${file.name}: README.md and docs/PRD.md\n\n${trailer(repository)}`,
       tree: tree.sha,
-      parents: [],
+      parents: [main],
     }) as { sha: string };
-    const ref = ghApi(run, "GET", `repos/${repository}/git/ref/heads/main`);
-    if (ref.status === 200) ghOk(run, "PATCH", `repos/${repository}/git/refs/heads/main`, { sha: commit.sha, force: true });
-    else ghOk(run, "POST", `repos/${repository}/git/refs`, { ref: "refs/heads/main", sha: commit.sha });
+    own = save({ ...own, first: commit.sha });
+    // A fast-forward: GitHub refuses it when main moved meanwhile, and the next run builds on what main is then.
+    ghOk(run, "PATCH", `repos/${repository}/git/refs/heads/main`, { sha: commit.sha });
     say("first commit: made README.md and docs/PRD.md on main");
   }
 
-  // dev beside main, and the default; the description and visibility the file names.
+  // dev beside main, and the default; the description the file names.
   const dev = ghApi(run, "GET", `repos/${repository}/git/ref/heads/dev`);
   if (dev.status === 404) {
-    const head = (ghOk(run, "GET", `repos/${repository}/git/ref/heads/main`) as { object: { sha: string } }).object.sha;
+    const head = mainSha();
+    if (head === null) throw new StepFailed(`main of ${repository} is gone; dev cannot be made from it`);
     ghOk(run, "POST", `repos/${repository}/git/refs`, { ref: "refs/heads/dev", sha: head });
     say("dev: made from main");
   } else if (dev.status >= 300) {
@@ -126,7 +184,6 @@ export const createProject = async (file: ProjectFile, io: ProjectCreateIo): Pro
   const change = {
     ...(now.default_branch === "dev" ? {} : { default_branch: "dev" }),
     ...(now.description === file.description ? {} : { description: file.description }),
-    ...(now.private === (file.visibility === "private") ? {} : { private: file.visibility === "private" }),
   };
   if (Object.keys(change).length > 0) {
     ghOk(run, "PATCH", `repos/${repository}`, change);
@@ -185,27 +242,29 @@ export const createProject = async (file: ProjectFile, io: ProjectCreateIo): Pro
   }
   say(`issues: made ${madeIssues} of ${file.issues.length}`);
 
-  // Protection that forbids force pushes and deletion and nothing else: no required check can hold up the first pull request.
-  for (const branch of ["main", "dev"]) {
-    const now = ghApi(run, "GET", `repos/${repository}/branches/${branch}/protection`);
-    const held = now.status === 200 && (now.body as { allow_force_pushes?: { enabled?: boolean }; allow_deletions?: { enabled?: boolean } })
-      .allow_force_pushes?.enabled === false && (now.body as { allow_deletions?: { enabled?: boolean } }).allow_deletions?.enabled === false;
-    if (held) {
-      say(`protection of ${branch}: there`);
-      continue;
-    }
-    const put = ghApi(run, "PUT", `repos/${repository}/branches/${branch}/protection`, {
-      required_status_checks: null,
-      enforce_admins: null,
-      required_pull_request_reviews: null,
-      restrictions: null,
-      allow_force_pushes: false,
-      allow_deletions: false,
+  // What could not be done is said at the end, and the command fails: a later run tries it again.
+  const missing: string[] = [];
+
+  // Force pushes and deletion of main and dev forbidden by a ruleset of its own, beside whatever protection others set,
+  // which stays as it is. No required check: none could hold up the first pull request.
+  const rulesets = ghApi(run, "GET", `repos/${repository}/rulesets?per_page=100`);
+  const said = (answer: { status: number; body: unknown }): string => `GitHub answered ${answer.status}${messageOf(answer.body) ? `, ${messageOf(answer.body)}` : ""}`;
+  if (rulesets.status === 200 && (rulesets.body as Array<{ name?: unknown }>).some((one) => one.name === RULESET_NAME)) {
+    say("ruleset: there");
+  } else if (rulesets.status !== 200) {
+    if (NOT_ON_THIS_PLAN.test(messageOf(rulesets.body))) say(`ruleset: not on this plan, GitHub says: ${messageOf(rulesets.body)}`);
+    else missing.push(`the ruleset against force pushes and deletion (its list could not be read: ${said(rulesets)})`);
+  } else {
+    const made = ghApi(run, "POST", `repos/${repository}/rulesets`, {
+      name: RULESET_NAME,
+      target: "branch",
+      enforcement: "active",
+      conditions: { ref_name: { include: ["refs/heads/main", "refs/heads/dev"], exclude: [] } },
+      rules: [{ type: "deletion" }, { type: "non_fast_forward" }],
     });
-    // A plan that has no protection for this repository refuses it: nothing is lost without it, so the rest goes on.
-    if (put.status === 403) say(`protection of ${branch}: skipped, GitHub refuses it here (${String((put.body as { message?: unknown } | null)?.message ?? "403")})`);
-    else if (put.status >= 300) throw new StepFailed(`protection of ${branch} in ${repository}: GitHub answered ${put.status}`);
-    else say(`protection of ${branch}: set`);
+    if (made.status < 300) say("ruleset: made, force pushes and deletion of main and dev are refused");
+    else if (NOT_ON_THIS_PLAN.test(messageOf(made.body))) say(`ruleset: not on this plan, GitHub says: ${messageOf(made.body)}`);
+    else missing.push(`the ruleset against force pushes and deletion (${said(made)})`);
   }
 
   // The webhook, only when this Mac has an address for it; without one the engine reads GitHub every five minutes.
@@ -213,7 +272,9 @@ export const createProject = async (file: ProjectFile, io: ProjectCreateIo): Pro
     say("webhook: skipped, this Mac's settings name no address");
   } else {
     const hook = await io.webhook(repository);
-    say(hook.ok ? `webhook: ${hook.detail || "set"}` : `webhook: not set, the engine reads GitHub every five minutes meanwhile (${hook.detail})`);
+    if (hook.ok) say(`webhook: ${hook.detail || "set"}`);
+    else missing.push(`the webhook (${hook.detail})`);
   }
+  if (missing.length > 0) throw new StepFailed(`${repository} is made, but these are not: ${missing.join("; ")}`);
   say(`done: ${repository}`);
 };
