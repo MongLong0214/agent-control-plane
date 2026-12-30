@@ -9,7 +9,7 @@
 - 테스트가 그 동작을 확인하고, CI가 PR과 기준 브랜치에서 그 테스트를 돌린다.
 - 새로 받은 폴더에서 README에 적힌 명령만으로 설치하고 돌릴 수 있다.
 - AGENTS.md에는 코드를 읽어서 알 수 없는 것만 있다: 테스트를 돌리는 명령, 바꾸면 안 되는 것과 그 까닭.
-- 설치 명령이나 다시 만들 수 있는 큰 폴더가 있으면 .agent-control-plane/work.yaml의 setup, clean에 적었다.
+- 설치 명령이 있으면 .agent-control-plane/work.yaml의 setup에 적었다.
 - PR의 브랜치 이름에 이 item의 번호(w<id>)가 있거나, 본문의 한 줄에 w<id>만 있다.
 - 공개 저장소면 비밀값, 이 Mac의 경로, 받은 메모(private.notes)의 글이 커밋과 PR에 없다.
 
