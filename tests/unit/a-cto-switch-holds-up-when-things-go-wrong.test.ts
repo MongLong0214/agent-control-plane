@@ -134,6 +134,32 @@ describe("4. a switch that fails", () => {
     expect(db.get("SELECT 1 AS one FROM canonical_entitlement_transfers WHERE project_id = ? AND claimed_at IS NULL AND revoked_at IS NULL", [PROJECT])).toBeUndefined();
     expect(readFileSync(handoff, "utf8")).toBe("Preserve blue widgets");
   });
+
+  it("undoes the same when a step's check of what is done throws", async () => {
+    const { h } = canonicalCtoFixture();
+    const { db } = h.cp;
+    db.run("INSERT INTO canonical_session_entitlements (session_uuid, project_id, buzz_actor_id, buzz_address) VALUES (?, ?, ?, ?)", [CONVERSATION, PROJECT, "a".repeat(64), "room"]);
+    const ports = await createCtoPorts({ databasePath: h.cp.config.databasePath, env: { HOME: h.root, ACP_CTO_FRESH_DETACHED: "1", ACP_CLAUDE_TMP_ROOT: h.root } });
+    const handle = ctoWorkMethods(h.cp, { async handleOperatorRequest() { throw new Error("unexpected"); } }, "owner");
+    ports.operator.request = async (method, params) =>
+      handle(method === "canonicalCto.transfer" ? "cto.transfer" : method === "canonicalCto.cancelTransfer" ? "cto.cancelTransfer" : method, params)!;
+    const record = ports.state.project(PROJECT)!;
+    ports.state.project = () => ({ ...record, session: { ...record.session!, workdir: h.repoPath } });
+    ports.ctoProcesses.table = async () => [{ pid: process.pid, ppid: 1, uid: 0, startedAt: "now", command: "node" }];
+    ports.ctoProcesses.tmuxPanes = async () => new Map();
+    ports.startToken = () => CLAUDE_TOKEN;
+    ports.signal = () => { throw new Error("unexpected"); };
+    ports.run = () => ({ status: 1, stdout: "", stderr: "" });
+    ports.write = () => undefined;
+    // Once the transfer stands, reading the handover record throws (a locked database): the record step's check goes out by it.
+    const get = ports.handovers!.get;
+    ports.handovers!.get = (conversation) => {
+      if (ports.state.pendingTransfer(PROJECT) !== null) throw new Error("database is locked");
+      return get(conversation);
+    };
+    expect(await runCtoCommand(["relaunch", PROJECT, "--fresh", "--apply"], ports)).toBe(1);
+    expect(db.get("SELECT 1 AS one FROM canonical_entitlement_transfers WHERE project_id = ? AND claimed_at IS NULL AND revoked_at IS NULL", [PROJECT])).toBeUndefined();
+  });
 });
 
 describe("9. a reply that failed", () => {

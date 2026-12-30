@@ -1,6 +1,6 @@
 import { execFile, spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -111,6 +111,8 @@ export interface CtoFiles {
   tail?(path: string, maxBytes: number): string;
   /** The path with every symlink resolved, and whether it is a directory; null when it does not exist. Without it a path is taken as given. */
   real?(path: string): { path: string; directory: boolean } | null;
+  /** The names in a directory; none when it does not exist. Without it nothing is listed. */
+  list?(dir: string): string[];
 }
 
 /** The operator socket, as `agentctl`'s own client speaks it. */
@@ -159,6 +161,8 @@ export interface HandoverRecord {
   createdAt: string;
   movedAt?: string | null;
   finishedAt?: string | null;
+  /** Set by `cto finish` once it ended the process, before the daemon's follower tells what is left and finishes the record. */
+  finishReason?: string | null;
 }
 /** The handover records, written by this command and read and finished by the daemon's follower. */
 export interface HandoverStore {
@@ -168,7 +172,14 @@ export interface HandoverStore {
   moved(conversation: string, at: string): void;
   /** A switch under way that failed: nothing changed for the old conversation. */
   remove(conversation: string): void;
-  finish(conversation: string, at: string, reason: string): void;
+  /**
+   * Its process was ended here: the daemon's follower tells the new CTO what was written to it and what it never read, as
+   * after its own stop (the next daemon, when none runs now), and then finishes the record with `reason`. Null takes it back:
+   * the process was not ended after all.
+   */
+  ended(conversation: string, reason: string | null): void;
+  /** The record's tmux target was closed here: nobody closes it again (a new tmux server can give its name to another). */
+  tmuxClosed(conversation: string): void;
   unfinished(projectId: string): HandoverRecord[];
   /** Every conversation the role moved away from, oldest first, with when it took the role and when it gave it up. */
   earlier?(projectId: string): Array<{ conversation: string; from: string | null; to: string | null }>;
@@ -226,6 +237,8 @@ export interface CtoStep {
   /** Already in the state this step brings about: skipped. Reads only; never changes anything. */
   done?: () => boolean | Promise<boolean>;
   run: () => Outcome | Promise<Outcome>;
+  /** What an applied run puts back when `done` throws, as after a `run` that failed (a start's undo). */
+  undo?: () => Promise<void>;
 }
 
 const ok = (detail?: Record<string, unknown>): Outcome => ({ ok: true, ...(detail ? { detail } : {}) });
@@ -750,7 +763,11 @@ const canonicalResumeSteps = (ports: CtoPorts, projectId: string, restart: boole
       if (freshTarget) kept = [...withoutOption(kept, "--messaging-socket-path"), "--messaging-socket-path", freshSocketOf(ports.stateDir, projectId, at.uuid)];
       const perm = kept.includes("--permission-mode") ? [] : ["--permission-mode", "bypassPermissions"];
       const mode = modeOf(at);
-      const prompt = mode === "--session-id" ? freshTarget?.prompt() ?? null : resumePrompt(ports, projectId, at);
+      // A resume's notice is put in place by the launch, never here: a run that stops nothing must not replace the running one's.
+      // Written now under its own name, a notice that cannot be written stops this run before anything is stopped.
+      const unwritable = mode === "--resume" ? stageResumeNotice(ports, projectId, at) : null;
+      if (unwritable !== null) return refused(unwritable);
+      const prompt = mode === "--session-id" ? freshTarget?.prompt() ?? null : null;
       if (mode === "--session-id" && prompt === null) return refused("the new conversation's first prompt cannot be read; nothing was written");
       const resume = [mode, at.uuid, ...kept, ...perm, ...(prompt === null ? [] : [prompt])];
       const tmux = freshTarget ? freshTmuxOf(projectId, at.uuid) : target?.tmux ?? earlier?.tmux ?? legacy?.tmux ?? `cto-${projectId}`;
@@ -798,10 +815,10 @@ const canonicalResumeSteps = (ports: CtoPorts, projectId: string, restart: boole
       // This launch's own id, in the script tmux is about to start and so in its channel server's every receipt.
       const launchId = ports.newUuid();
       const historyBefore = planned.resume[0] === "--session-id" ? Math.floor(ports.now() / 1000) : undefined;
-      // A plain resume's first message is read again after the stop: what its process left unfinished is known only now.
+      // A resume's first message is written only now, with no process left on the conversation and this one about to start.
       const kept = planned.resume.filter((arg, at) => at < 2 || !isResumeNotice(arg));
-      const notice = !freshTarget && planned.resume[0] === "--resume" ? resumePrompt(ports, projectId, { cwd: planned.cwd, uuid: planned.resume[1] ?? "" }) : null;
-      const argv = writeCanonicalLauncher(ports, projectId, { ...planned, resume: freshTarget ? planned.resume : notice === null ? kept : [...kept, notice] }, launchId, historyBefore);
+      const notice = planned.resume[0] === "--resume" ? resumePrompt(ports, projectId, { cwd: planned.cwd, uuid: planned.resume[1] ?? "" }) : null;
+      const argv = writeCanonicalLauncher(ports, projectId, { ...planned, resume: notice === null ? kept : [...kept, notice] }, launchId, historyBefore);
       const tmuxRun = (args: string[]): CtoExecResult => ports.run("tmux", args, { timeoutMs: 10_000 });
       const inSession = !freshTarget && tmuxExists(ports, planned.tmux);
       const started = inSession
@@ -831,7 +848,7 @@ const canonicalResumeSteps = (ports: CtoPorts, projectId: string, restart: boole
     freshTarget?.next, Boolean(freshTarget))];
   if (!freshTarget) return [idleStep(ports, projectId, IDLE_WAIT_MS), ...steps];
   // A replacement whose start fails at any step is undone: the old conversation keeps the role, nothing changed for it.
-  const undone = steps.map((one): CtoStep => ({ ...one, run: async () => {
+  const undone = steps.map((one): CtoStep => ({ ...one, undo: freshTarget.undo, run: async () => {
     let outcome: Outcome;
     try { outcome = await one.run(); } catch (error) { await freshTarget.undo().catch(() => undefined); throw error; }
     if (!outcome.ok) await freshTarget.undo();
@@ -1028,16 +1045,31 @@ const optionOf = (argv: readonly string[] | null | undefined, name: string): str
 };
 const RESUME_NOTICE = "ACP handover: this conversation was resumed";
 const isResumeNotice = (arg: string): boolean => arg.startsWith(RESUME_NOTICE);
+/** Where a start's notice is written before it is put in place, so the running process's own stays as it is until then. */
+const stagedNoticeOf = (stateDir: string, uuid: string): string => `${resumeNoticeFileOf(stateDir, uuid)}.next`;
+/** Before the stop: the notice written under its own name; why it cannot be, or null. */
+const stageResumeNotice = (ports: CtoPorts, projectId: string, at: { cwd: string; uuid: string }): string | null => {
+  if (!UUID.test(at.uuid)) return null;
+  const staged = stagedNoticeOf(ports.stateDir, at.uuid);
+  try {
+    ports.files.replace(staged, resumeNotice(transcriptOf(ports, at.cwd, at.uuid), projectId) ?? "", 0o600);
+    return null;
+  } catch (error) {
+    return `the resume notice cannot be written at ${staged} (${error instanceof Error ? error.message : String(error)}); nothing was stopped`;
+  }
+};
 /**
  * A resume's first message: what the previous process of the conversation left unfinished, written to a 0600 file the
- * message names (the command line never carries it); null when nothing.
+ * message names (the command line never carries it), under its own name first and then moved into place; null when nothing.
  */
 const resumePrompt = (ports: CtoPorts, projectId: string, at: { cwd: string; uuid: string }): string | null => {
   if (!UUID.test(at.uuid)) return null;
   const notice = resumeNotice(transcriptOf(ports, at.cwd, at.uuid), projectId);
   if (notice === null) return null;
   const file = resumeNoticeFileOf(ports.stateDir, at.uuid);
-  ports.files.replace(file, notice, 0o600);
+  const staged = stagedNoticeOf(ports.stateDir, at.uuid);
+  ports.files.replace(staged, notice, 0o600);
+  ports.files.move(staged, file);
   return resumeNoticePrompt(file);
 };
 /** Claude Code's tmp folder for a conversation: `<tmp>/claude-<uid>/<folder with dashes>/<conversation>`. */
@@ -1083,11 +1115,13 @@ const freshPlan = (ports: CtoPorts, record: CtoRecord): CtoStep[] => {
   const handovers = ports.handovers;
   const handoffFile = ctoHandoffFile(ports.home, projectId);
   const folder = handoverFolderOf(ports.stateDir, old);
-  // The new conversation is the pending transfer's from `old`; once its claim consumes the transfer, the one last read.
-  let next: string | null = handovers?.get(old)?.next ?? null;
+  // This start's request: the pending transfer from `old` it found (else the one an earlier run recorded) or the one it made.
+  // Read once and kept, so a transfer the operator asks for meanwhile is never taken for it, nor undone with it.
+  let next: string | null = null;
   const nextOf = (): string | null => {
+    if (next !== null) return next;
     const pending = ports.state.pendingTransfer(projectId);
-    if (pending?.from === old) next = pending.to;
+    next = pending?.from === old ? pending.to : handovers?.get(old)?.next ?? null;
     return next;
   };
   const cwd = cwdOf(record);
@@ -1109,13 +1143,21 @@ const freshPlan = (ports: CtoPorts, record: CtoRecord): CtoStep[] => {
   };
   /** Where this start moved the handoff to, once it did. */
   let handoffAside: string | null = null;
+  /**
+   * The handoffs a start of this switch moved aside, oldest first: this run's, and one an earlier run left there when it was
+   * cut off before it could put it back. None was used by a finished switch: that one took the role from `old`.
+   */
+  const asideCopies = (): string[] => [...new Set([...(ports.files.list?.(folder) ?? []).filter((name) => /^handoff-\d+\.md$/.test(name)).map((name) => join(folder, name)),
+    ...(handoffAside === null ? [] : [handoffAside])])].filter((path) => ports.files.exists(path))
+    .sort((a, b) => Number(/(\d+)\.md$/.exec(a)?.[1]) - Number(/(\d+)\.md$/.exec(b)?.[1]));
   // The launcher the old conversation was started from, as it is before this start writes the new one's: put back by the
   // undo, so the old CTO's own end is read against its own launch and not taken for a crash of the one that failed.
   const launcherPath = canonicalLauncherOf(ports, projectId);
   const launcherBefore = !resident && ports.files.exists(launcherPath) ? ports.files.read(launcherPath) : null;
   /** A start that failed, undone: nothing has changed for the old conversation, unless the role reached the new one after all. */
   const undo = async (): Promise<void> => {
-    const to = nextOf();
+    // Only this start's own request, never one read again now.
+    const to = next;
     if (to !== null && fresh(ports, projectId)?.conversation === to) return;
     // Each part on its own: one that throws (tmux gone, say) does not keep the others from being undone.
     const part = async (what: () => unknown): Promise<void> => { try { await what(); } catch { /* the next part still runs */ } };
@@ -1150,19 +1192,19 @@ const freshPlan = (ports: CtoPorts, record: CtoRecord): CtoStep[] => {
     await part(() => {
       if (launcherBefore !== null && ports.files.read(launcherPath) !== launcherBefore) ports.files.replace(launcherPath, launcherBefore, 0o700);
     });
-    // The handoff moved aside for this start goes back, so the next try reads it again.
+    // The handoff moved aside goes back, this start's or one an earlier start cut off left there, so the next try reads it
+    // again. With a newer handoff in its place it stays aside, and the next try reads both.
     await part(() => {
-      if (handoffAside !== null && !ports.files.exists(handoffFile) && ports.files.exists(handoffAside)) {
-        ports.files.move(handoffAside, handoffFile);
-        handoffAside = null;
-      }
+      const newest = asideCopies().at(-1);
+      if (newest !== undefined && !ports.files.exists(handoffFile)) ports.files.move(newest, handoffFile);
     });
     await part(() => handovers?.remove(old));
   };
 
-  /** Every step of the start: one that fails or throws undoes it first, whatever way it goes out. */
+  /** Every step of the start: one that fails or throws, in its run or its check of what is done, undoes it first, whatever way it goes out. */
   const undoing = (step: CtoStep): CtoStep => ({
     ...step,
+    undo,
     run: async () => {
       let outcome: Outcome;
       try { outcome = await step.run(); } catch (error) { await undo().catch(() => undefined); throw error; }
@@ -1175,16 +1217,24 @@ const freshPlan = (ports: CtoPorts, record: CtoRecord): CtoStep[] => {
     plan: `have the daemon record a pending transfer of the CTO role from conversation ${old} to a new one: the new conversation's own claim takes the role and its live runs, and until then ${old} keeps both`,
     done: () => nextOf() !== null,
     run: async () => {
-      const answer = await ports.operator.request("canonicalCto.transfer", { projectId, fromSessionUuid: old, toSessionUuid: ports.newUuid() }, `cto:${ports.newUuid()}`);
+      const to = ports.newUuid();
+      const answer = await ports.operator.request("canonicalCto.transfer", { projectId, fromSessionUuid: old, toSessionUuid: to }, `cto:${ports.newUuid()}`);
       if (!answer.allowed) return refused(`the daemon refused the transfer (${answer.reasonCode}): ${answer.message}; nothing was changed`);
-      return nextOf() === null ? refused("the daemon accepted the transfer and no pending transfer from this conversation can be read back") : ok({ from: old, to: next });
+      next = to;
+      // Read back: one taken back between the daemon's yes and here is not started; another request is never taken for it.
+      const pending = ports.state.pendingTransfer(projectId);
+      if (!(pending?.from === old && pending.to === to) && fresh(ports, projectId)?.conversation?.toLowerCase() !== to.toLowerCase()) {
+        return refused(`the transfer to ${to} was withdrawn before this start could use it; nothing was started`);
+      }
+      return ok({ from: old, to });
     },
   }, {
     id: "record",
     plan: `record conversation ${old} as finishing (its process, tmux, messaging socket, transcript and the jobs open now) and put together the new conversation's first prompt in ${folder}: the handoff ${handoffFile} whole when there is one, with what ACP reads by machine`,
     done: () => {
       const row = handovers?.get(old) ?? null;
-      return row !== null && row.next === nextOf() && ports.files.exists(firstPromptOf(ports.stateDir, old));
+      // A handoff there now was written after the record's file was put together: it is put together again with it.
+      return row !== null && row.next === nextOf() && ports.files.exists(firstPromptOf(ports.stateDir, old)) && !ports.files.exists(handoffFile);
     },
     run: async () => {
       const to = nextOf();
@@ -1198,14 +1248,18 @@ const freshPlan = (ports: CtoPorts, record: CtoRecord): CtoStep[] => {
       const live = target;
       const argv = live ? role.snapshot.claude.get(live.pid)?.argv ?? null : null;
       const socket = optionOf(argv, "--messaging-socket-path");
-      const text = ports.files.exists(handoffFile) ? ports.files.read(handoffFile).trim() : "";
+      // The handoff there now, with any an earlier start moved aside and did not put back: each text once.
+      const handoffs = [...asideCopies(), ...(ports.files.exists(handoffFile) ? [handoffFile] : [])]
+        .map((file) => ({ file, text: ports.files.read(file).trim() })).filter((one) => one.text.length > 0);
+      const kept = handoffs.filter((one, at) => !handoffs.slice(at + 1).some((later) => later.text === one.text));
+      const text = kept.map((one) => one.text).join("\n\n");
       const since = live ? startedMsOf(role.snapshot, live.pid) : null;
       // One moment, taken before the transcript is read, for the file and the record: what is written to the old
       // conversation after it is forwarded by the daemon, so nothing written while the file is put together is lost.
       const recordedAt = new Date(ports.now()).toISOString();
       const built = await buildHandover({
         projectId, oldConversation: old, newConversation: to, transcript,
-        handoff: text.length > 0 ? { text, file: handoffFile } : { missing: ports.files.exists(handoffFile) ? `${handoffFile} is empty` : `the old CTO wrote no ${handoffFile}` },
+        handoff: text.length > 0 ? { text, file: kept.map((one) => one.file).join(" and ") } : { missing: ports.files.exists(handoffFile) ? `${handoffFile} is empty` : `the old CTO wrote no ${handoffFile}` },
         oldSocket: socket, oldPid: live?.pid ?? null, oldTmux: live?.tmux ?? null, folder,
         scratchpad: join(sessionTmpOf(ports, cwd, old), "scratchpad"),
         ledger: () => ports.state.ledger?.(projectId) ?? "the ledger reader is not available here",
@@ -1215,10 +1269,13 @@ const freshPlan = (ports: CtoPorts, record: CtoRecord): CtoStep[] => {
       const file = join(folder, "handover.md");
       ports.files.replace(file, built.document, 0o600);
       ports.files.replace(firstPromptOf(ports.stateDir, old), handoverPrompt({ projectId, file, oldAddress: socket }), 0o600);
+      // The same switch recorded again keeps the jobs open at its first writing: one that ended in between is still told.
+      const before = handovers.get(old);
+      const earlierOpen = before !== null && before.next === to && before.movedAt == null ? before.open : [];
       handovers.record({
         conversation: old, projectId, next: to, pid: live?.pid ?? null, startToken: live?.startToken ?? null,
         tmux: resident ? finishingTmuxOf(old) : live ? paneOf(ports, live.pid, role.snapshot) : null,
-        transcript, socket, open: built.open.map((job) => job.id), createdAt: recordedAt,
+        transcript, socket, open: [...new Set([...earlierOpen, ...built.open.map((job) => job.id)])], createdAt: recordedAt,
       });
       return ok({ handover: file, chars: built.document.length, beside: built.files.map((one) => one.name), open: built.open.length, unread: built.unread });
     },
@@ -1227,7 +1284,10 @@ const freshPlan = (ports: CtoPorts, record: CtoRecord): CtoStep[] => {
     plan: `move ${handoffFile}, once read, into ${folder}, so the next switch does not read it again`,
     done: () => !ports.files.exists(handoffFile),
     run: () => {
-      handoffAside = join(folder, `handoff-${ports.now()}.md`);
+      // Never onto a copy an earlier start left there.
+      let at = ports.now();
+      while (ports.files.exists(join(folder, `handoff-${at}.md`))) at += 1;
+      handoffAside = join(folder, `handoff-${at}.md`);
       ports.files.move(handoffFile, handoffAside);
       return ok();
     },
@@ -1280,54 +1340,60 @@ const freshPlan = (ports: CtoPorts, record: CtoRecord): CtoStep[] => {
   claimedStep(ports, projectId, "wait for the new conversation to claim the PRIMARY_CTO role through the pending transfer", nextOf, true)].map(undoing), moved];
 };
 
-/** Seconds in a `ps` etime: `[[dd-]hh:]mm:ss`. */
-const etimeSeconds = (etime: string): number | null => {
-  const m = /^(?:(?:(\d+)-)?(\d+):)?(\d+):(\d+)$/.exec(etime.trim());
-  return m ? Number(m[1] ?? 0) * 86_400 + Number(m[2] ?? 0) * 3_600 + Number(m[3]) * 60 + Number(m[4]) : null;
-};
-/** A shell starts within this of the tool call that asked for it. */
-const JOB_START_SLACK_MS = 30_000;
+/**
+ * What tmux says when the session or pane it is asked to close is not there: no such target, no server at all, or one that ended
+ * just then (a server started after it gives the same pane number to somebody else's pane).
+ */
+const TMUX_GONE = /^(?:can't find (?:session|pane|window)|no server running|server exited|lost server|error connecting to .*\((?:No such file or directory|Connection refused)\)$)/m;
 
 /**
- * The one shell of the old process that is certainly `job`: the one holding the job's output file open (the Bash tool
- * points the shell's output there and nothing else writes it); else the one shell with exactly its command that started
- * when the job did. Two or more alike, or none found though the job never ended: nothing, with the ones there are said.
- * Never a shell whose command merely begins alike.
+ * The processes holding any of `files` open for writing (only such a one is a job: another may be reading its log, a tail -f),
+ * and whether lsof could tell: it answers 1 with nothing on stderr when no process holds them.
+ */
+const writersOf = (ports: CtoPorts, files: readonly string[]): { pids: Set<number>; read: boolean } => {
+  const held = ports.run("lsof", ["-Fpa", "--", ...files], { timeoutMs: 15_000 });
+  const pids = new Set<number>();
+  let pid: number | null = null;
+  for (const line of held.stdout.split("\n")) {
+    if (/^p\d+$/.test(line)) pid = Number(line.slice(1));
+    else if (pid !== null && /^a[wu]$/.test(line)) pids.add(pid);
+  }
+  return { pids, read: held.status === 0 || (held.status === 1 && held.stderr.trim() === "") };
+};
+
+/**
+ * The one shell of the old process that is certainly `job`: the one holding the job's output file open for writing (the Bash
+ * tool points the shell's output there and nothing else writes it). When lsof reads that file and no shell writes it, the job
+ * has ended. Nothing else tells a job's shell for certain (a command and a start time can be another's): without an output
+ * file, or when lsof cannot read it, nothing is picked and the shells there are are listed, for a person to decide.
  */
 const jobShellOf = (ports: CtoPorts, job: Job, shells: readonly BashJob[]): { shell: BashJob | null } | { refused: string } => {
   const listed = (some: readonly BashJob[]): string => some.map((one) => `pid ${one.pid} (running ${one.etime}): ${one.command.slice(0, 160)}`).join("; ");
+  let why = `${job.id} has no output file`;
   if (job.outputFile !== null) {
-    const held = ports.run("lsof", ["-t", "--", job.outputFile], { timeoutMs: 15_000 });
-    const holders = new Set(held.stdout.split("\n").filter((line) => /^\d+$/.test(line.trim())).map(Number));
-    const holding = shells.filter((one) => one.pids.some((process) => holders.has(process.pid)));
+    const own = writersOf(ports, [job.outputFile]);
+    const holding = shells.filter((one) => one.pids.some((process) => own.pids.has(process.pid)));
     if (holding.length === 1) return { shell: holding[0]! };
     if (holding.length > 1) return { refused: `more than one shell holds the output of ${job.id} (${listed(holding)}); nothing was signalled` };
+    if (own.read) return { shell: null };
+    why = `lsof could not read ${job.outputFile}`;
   }
-  const wanted = job.purpose.replace(/\s+/g, " ").trim();
-  const started = Date.parse(job.startedAt);
-  const same = shells.filter((one) => {
-    const command = one.command.replace(/\s+/g, " ").trim();
-    return command === wanted || (command.endsWith("…") && command.length > 200 && wanted.startsWith(command.slice(0, -1)));
-  });
-  const when = same.filter((one) => {
-    const seconds = etimeSeconds(one.etime);
-    // ps counts from the kernel's clock, not the plan's.
-    return seconds !== null && Math.abs(Date.now() - seconds * 1000 - started) <= JOB_START_SLACK_MS;
-  });
-  if (when.length === 1) return { shell: when[0]! };
-  if (when.length > 1) return { refused: `${job.id} cannot be told apart from other shells with its command started at the same time (${listed(when)}); nothing was signalled` };
+  // No shell at all under the old process: nothing of it runs.
   if (shells.length === 0) return { shell: null };
-  return { refused: `no shell of the old process is certainly ${job.id}, which has not ended; its shells are: ${listed(shells)}. Nothing was signalled` };
+  return { refused: `no shell of the old process is certainly ${job.id} (${why}); its shells are: ${listed(shells)}. Nothing was signalled` };
 };
 
 /**
  * `cto finish`: what the new CTO no longer needs of a conversation the role moved away from. `--job` ends one background
- * command of it (its shell and everything under it, found in the process tree under the old process by its command);
+ * command of it (its shell and everything under it: the shell under the old process that writes the job's output file);
  * a subagent runs inside the old process and cannot be ended alone. Without `--job`, each finishing conversation of the
- * project is ended whole: SIGTERM to exactly its recorded process, its tmux session closed, its record finished.
+ * project is ended whole: SIGTERM to exactly its recorded process, its tmux session closed. Its record is finished by the
+ * daemon's follower, after it told the new CTO what was written to it last and what it never read, as after its own stop.
  */
 const finishPlan = (ports: CtoPorts, projectId: string, job: string | null): CtoStep[] => {
-  const rows = (): HandoverRecord[] => (ports.handovers?.unfinished(projectId) ?? []).filter((row) => row.movedAt !== null);
+  // One `cto finish` ended already waits only for the daemon to tell what is left; one whose process still runs is ended again.
+  const rows = (): HandoverRecord[] => (ports.handovers?.unfinished(projectId) ?? []).filter((row) => row.movedAt !== null
+    && !(row.finishReason != null && (row.pid === null || ports.startToken(row.pid) !== row.startToken)));
   if (job !== null) {
     return [{
       id: "finish-job",
@@ -1368,15 +1434,28 @@ const finishPlan = (ports: CtoPorts, projectId: string, job: string | null): Cto
     run: async () => {
       const ended: string[] = [];
       for (const row of rows()) {
+        // Recorded before the signal, so that a daemon that sees the process gone first finishes it with this reason too; taken
+        // back when the process was not ended, so that what it still runs is told when it ends some other way.
+        ports.handovers!.ended(row.conversation, "agentctl cto finish");
         if (row.pid !== null && ports.startToken(row.pid) === row.startToken) {
-          try { ports.signal(row.pid, "SIGTERM"); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
+          try { ports.signal(row.pid, "SIGTERM"); } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ESRCH") { ports.handovers!.ended(row.conversation, null); throw error; }
+          }
           for (const deadline = ports.now() + STOP_TIMEOUT_MS; ports.startToken(row.pid) === row.startToken;) {
-            if (ports.now() >= deadline) return refused(`pid ${row.pid} did not exit within ${STOP_TIMEOUT_MS / 1000}s of SIGTERM`, { ended });
+            if (ports.now() >= deadline) {
+              ports.handovers!.ended(row.conversation, null);
+              return refused(`pid ${row.pid} did not exit within ${STOP_TIMEOUT_MS / 1000}s of SIGTERM`, { ended });
+            }
             await ports.sleep(POLL_MS);
           }
         }
-        if (row.tmux !== null) ports.run("tmux", /^%\d+$/.test(row.tmux) ? ["kill-pane", "-t", row.tmux] : ["kill-session", "-t", `=${row.tmux}`], { timeoutMs: 5_000 });
-        ports.handovers!.finish(row.conversation, new Date(ports.now()).toISOString(), "agentctl cto finish");
+        // Closed once: once it is gone (closed now, or tmux has no such session or pane, or no server at all) the record says so,
+        // and the daemon does not close it again. After any other failure it stays, for the daemon to try. One the daemon
+        // closed and finished first is left.
+        if (row.tmux !== null && ports.handovers!.get(row.conversation)?.finishedAt == null) {
+          const closed = ports.run("tmux", /^%\d+$/.test(row.tmux) ? ["kill-pane", "-t", row.tmux] : ["kill-session", "-t", `=${row.tmux}`], { timeoutMs: 5_000 });
+          if (closed.status === 0 || TMUX_GONE.test(closed.stderr)) ports.handovers!.tmuxClosed(row.conversation);
+        }
         ended.push(row.conversation);
       }
       return ok({ ended });
@@ -1625,7 +1704,9 @@ export const executeCtoPlan = async (ports: CtoPorts, header: Record<string, unk
   for (const step of steps) {
     let outcome: Outcome;
     try {
-      if (step.done && (await step.done())) { ports.write({ step: step.id, result: "skipped" }); continue; }
+      let already = false;
+      try { already = step.done ? await step.done() : false; } catch (error) { await step.undo?.().catch(() => undefined); throw error; }
+      if (already) { ports.write({ step: step.id, result: "skipped" }); continue; }
       outcome = await step.run();
     } catch (error) {
       outcome = refused(error instanceof Error ? error.message : String(error));
@@ -1863,11 +1944,12 @@ export const openCtoState = async (databasePath: string): Promise<CtoStateReader
 
 interface HandoverRow {
   conversation: string; project_id: string; next_conversation: string; pid: number | null; start_token: string | null; tmux: string | null;
-  transcript: string; socket: string | null; open_json: string; created_at: string; moved_at: string | null; finished_at: string | null;
+  transcript: string; socket: string | null; open_json: string; created_at: string; moved_at: string | null; finished_at: string | null; finish_reason: string | null;
 }
 const handoverOf = (row: HandoverRow): HandoverRecord => ({
   conversation: row.conversation, projectId: row.project_id, next: row.next_conversation, pid: row.pid, startToken: row.start_token, tmux: row.tmux,
   transcript: row.transcript, socket: row.socket, open: (JSON.parse(row.open_json) as string[]), createdAt: row.created_at, movedAt: row.moved_at, finishedAt: row.finished_at,
+  finishReason: row.finish_reason,
 });
 
 /** `cto_handovers`, written straight to ACP's database (the table has no trigger): one short connection per call. */
@@ -1895,9 +1977,10 @@ export const openHandoverStore = async (databasePath: string): Promise<HandoverS
     }),
     moved: (conversation, at) => withDb((db) => { db.prepare("UPDATE cto_handovers SET moved_at = ? WHERE conversation = ? AND moved_at IS NULL").run(at, conversation); }),
     remove: (conversation) => withDb((db) => { db.prepare("DELETE FROM cto_handovers WHERE conversation = ? AND moved_at IS NULL").run(conversation); }),
-    finish: (conversation, at, reason) => withDb((db) => {
-      db.prepare("UPDATE cto_handovers SET finished_at = ?, finish_reason = ? WHERE conversation = ? AND finished_at IS NULL").run(at, reason, conversation);
+    ended: (conversation, reason) => withDb((db) => {
+      db.prepare("UPDATE cto_handovers SET finish_reason = ? WHERE conversation = ? AND finished_at IS NULL").run(reason, conversation);
     }),
+    tmuxClosed: (conversation) => withDb((db) => { db.prepare("UPDATE cto_handovers SET tmux = NULL WHERE conversation = ?").run(conversation); }),
     unfinished: (projectId) => withDb((db) => (db.prepare("SELECT * FROM cto_handovers WHERE project_id = ? AND finished_at IS NULL ORDER BY created_at")
       .all(projectId) as HandoverRow[]).map(handoverOf)),
     earlier: (projectId) => withDb((db) => {
@@ -1971,6 +2054,7 @@ export const createCtoPorts = async (input: {
       move: (from, to) => { mkdirSync(dirname(to), { recursive: true, mode: 0o700 }); renameSync(from, to); },
       remove: (path) => rmSync(path, { recursive: true, force: true }),
       mtimeMs: (path) => { try { return statSync(path).mtimeMs; } catch { return null; } },
+      list: (dir) => { try { return readdirSync(dir); } catch { return []; } },
       tail: (path, maxBytes) => {
         const fd = openSync(path, "r");
         try {

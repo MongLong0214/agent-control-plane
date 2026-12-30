@@ -88,6 +88,9 @@ describe("the project file", () => {
     // A Korean word takes its particle without a space, and a long sentence counts wherever it stands.
     const particle = read('private: {notes: "삼성"}\nreadme: "삼성과 함께 만든다."');
     expect(!particle.ok && particle.problems.join("\n")).toContain("readme");
+    // Latin letters or digits right after a short one that ends in Hangul do not hide it either.
+    const joined = read('private: {notes: 오로라}\nreadme: 오로라API를 연동한다.\nissues: [{title: 오로라2차 배포}]');
+    expect(!joined.ok && joined.problems.join("\n")).toMatch(/readme.*issues\[0\]\.title/u);
     const inside = read('private: {notes: "매각 상대는 아직 정하지 않았다"}\nreadme: "그래서 매각 상대는 아직 정하지 않았다고 한다."');
     expect(!inside.ok && inside.problems.join("\n")).toContain("readme");
     expect(read('private: {notes: "cat"}\nreadme: "It concatenates words."').ok).toBe(true);

@@ -796,6 +796,7 @@ export class WorkLedger {
       );
       if (!effect) return deny(ReasonCode.NOT_FOUND, `there is no effect ${id}`, { effect: id });
       if (effect.state !== "started") return allow(ReasonCode.OK, { settled: false, item: this.view(effect.item_id) }, { idempotent: true });
+      const back = "back" in settlement ? this.backToCi(effect.item_id, effect.step_id, settlement.back) : null;
       const input: Input | null = "result" in settlement
         ? {
           type: "result",
@@ -807,10 +808,10 @@ export class WorkLedger {
           ...(settlement.result.head === undefined ? {} : { head: settlement.result.head }),
         }
         : "observation" in settlement ? { type: "pr", ...settlement.observation }
-          : "back" in settlement ? this.backToCi(effect.item_id, effect.step_id, settlement.back) : null;
+          : typeof back === "string" ? null : back;
       // A step that cannot go back to ci stays where it is with its effect going, tried again, and the quiet rule says why.
       if ("back" in settlement && effect.ended_at === null) {
-        const refused = input === null ? "the flow has no ci wait to go back to" : this.refusalOf(effect.item_id, input);
+        const refused = typeof back === "string" ? back : input === null ? "the flow has no ci wait to go back to" : this.refusalOf(effect.item_id, input);
         if (refused !== null) return deny(ReasonCode.CONFLICT, `${effect.step_id} cannot go back to ci: ${refused}`, { effect: id });
       }
       if (input !== null && this.wouldTake(effect.item_id, input)) {
@@ -920,13 +921,13 @@ export class WorkLedger {
 
   /**
    * The step back to the ci wait the item last passed, for a step that found a head ci never saw; the flow's ci when it passed
-   * none. Null for a flow without one.
+   * none. Null for a flow without one; why, when the item or its flow cannot be read.
    */
-  private backToCi(itemId: number, step: string, why: string): Input | null {
+  private backToCi(itemId: number, step: string, why: string): Input | string | null {
     const row = this.row(itemId);
-    if (!row) return null;
+    if (!row) return `there is no item w${itemId}`;
     const lookup = this.#flows.flowFor(row.project_id, row.flow, row.repository_id);
-    if (!lookup.ok) return null;
+    if (!lookup.ok) return lookup.problem;
     const checks = (node: string): boolean => {
       const def = nodeOf(lookup.flow, node);
       return def?.kind === "wait" && def.for === "github.checks";

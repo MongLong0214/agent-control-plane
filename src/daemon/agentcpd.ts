@@ -94,7 +94,7 @@ import {
 } from "../buzz/buzz-daemon.ts";
 import { channelQueueDepsFor } from "../ingress/owner-message-ledger.ts";
 import { isLoadMethod } from "../load/load-service.ts";
-import { DiskClean, diskPorts, startDiskClean } from "../disk/disk-clean.ts";
+import { DiskClean, diskPorts } from "../disk/disk-clean.ts";
 
 /** The exit status of a stop that could not confirm every worker git process group finished. */
 const STOP_INCOMPLETE_EXIT_CODE = 75;
@@ -2679,7 +2679,6 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
   let operator: LocalOperatorListener | null = null;
   let work: LocalWorkListener | null = null;
   let handovers: { stop(): void } | null = null;
-  let diskClean: { stop(): void } | null = null;
   let canonicalSelfClaim: CanonicalSelfClaimListener | null = null;
   let adoptedCeoTools: CanonicalSelfClaimListener | null = null;
   let hermesAutoAdoptionTimer: NodeJS.Timeout | null = null;
@@ -2702,7 +2701,6 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
       const stopped = await gracefulStop(startTracker, {
         closeListeners: async () => {
           if (hermesAutoAdoptionTimer) clearInterval(hermesAutoAdoptionTimer);
-          diskClean?.stop();
           buzzMentionSubscriber?.close();
           await buzzMessageIngress?.close();
           await buzzActorIngress?.close();
@@ -2907,13 +2905,13 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
     }
     listeners = await startDaemonMcpListeners(cp, stateDir, mcpToken);
     // After the wake port exists, so a step a request queues rings its holder's window at once.
+    // `agentctl disk` shows what a clean-up would remove; nothing starts one (`CLEAN_IS_OFF`).
     const disk = new DiskClean({
       db: cp.db, ports: diskPorts(stateDir), clean: (repositoryId) => cp.workSettings.cleanPaths(repositoryId),
       gh: cp.config.ghProgram ?? null, ledger: cp.work,
     });
     work = await startWorkSocket(cp, stateDir, daemon, { disk, cto: ctoWorkMethods(cp, daemon, operatorActor) });
     process.stdout.write("work socket started\n");
-    diskClean = startDiskClean(disk);
     handovers = startHandoverFollower(cp, stateDir);
     // #1037 — only where the canonical claim is configured: reattaching is that claim's sequel.
     if (canonicalSessions !== null) {

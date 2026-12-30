@@ -134,12 +134,15 @@ export const createCto = async (file: ProjectFile, notes: string, io: CtoCreateI
       }
     }
     // The CEO the ledger has standing now, as the daemon reads it: one the operator dismissed is no CEO, and with none no
-    // room is made, since nobody could administer it.
-    const record = readCeoRecord(db);
-    if (record === null || record.standing === "decision" || record.identity === null) {
-      throw new StepFailed(`no CEO stands in the ledger now${record?.standing === "decision" ? " (the last one was dismissed)" : ""}, so the room would have no admin; bind the CEO, then run this again; nothing was changed`);
-    }
-    const ceo = record.identity;
+    // room is made, since nobody could administer it. Read here to change nothing without one, and again right before the invite.
+    const ceoNow = (changed: string): string => {
+      const record = readCeoRecord(db);
+      if (record === null || record.standing === "decision" || record.identity === null) {
+        throw new StepFailed(`no CEO stands in the ledger now${record?.standing === "decision" ? " (the last one was dismissed)" : ""}, so the room would have no admin; bind the CEO, then run this again; ${changed}`);
+      }
+      return record.identity;
+    };
+    ceoNow("nothing was changed");
     const projectId = known ?? raw.transaction(() => registerProjectWithoutRepository(db, ref, now()))();
     say(`project: ${projectId}${known === null ? " registered" : ""}`);
 
@@ -213,6 +216,8 @@ export const createCto = async (file: ProjectFile, notes: string, io: CtoCreateI
       if (!existsSync(path)) throw new StepFailed(`the ${name}'s Buzz key is not at ${path}`);
       return readFileSync(path, "utf8").trim();
     };
+    // A CEO replaced while the repository was cloned or the room made is not the one invited or written in the roster.
+    const ceo = ceoNow("the room was not given its admin yet");
     const members = buzz(["channels", "members", "--channel", roomId]) as Member[];
     for (const [key, role] of [[keyOf("owner"), "owner"], [ceo, "admin"]] as const) {
       if (members.some((member) => member.pubkey === key && member.role === role)) continue;

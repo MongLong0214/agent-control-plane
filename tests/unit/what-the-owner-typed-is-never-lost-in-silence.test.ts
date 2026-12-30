@@ -1,12 +1,13 @@
-import { readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { afterAll, describe, expect, it } from "vitest";
 
 import { buildHandover } from "../../src/cto/handover-facts.ts";
 import { resumeNotice } from "../../src/cto/handover-resume.ts";
+import { betweenTurns, parseTranscript, parseTranscriptLines } from "../../src/cto/handover-transcript.ts";
 import { unreadOwnerMessages } from "../../src/cto/handover-unread.ts";
-import { at, channel, notification, owner, said, transcriptLines, type Entry } from "../helpers/claude-transcript.ts";
+import { at, channel, notification, owner, said, tool, transcriptLines, type Entry } from "../helpers/claude-transcript.ts";
 import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
 
 afterAll(cleanupTempDirs);
@@ -29,6 +30,8 @@ const queued = (when: string, text: string): Entry => ({
   type: "attachment", timestamp: new Date(Date.parse(when) - 1).toISOString(), attachment: { type: "queued_command", origin: { kind: "human" }, prompt: [{ type: "text", text }] },
 });
 const typed = (when: string, text: string): Entry => ({ type: "user", timestamp: when, origin: { kind: "human" }, message: { role: "user", content: [{ type: "text", text }] } });
+/** What Claude Code writes when the owner stops a turn: no origin. */
+const interrupted = (when: string, text: string): Entry => ({ type: "user", timestamp: when, message: { role: "user", content: [{ type: "text", text }] } });
 const lines = (entries: Entry[]): string[] => transcriptLines(entries).split("\n");
 
 describe("D6 what the owner typed and the process never took in", () => {
@@ -55,6 +58,20 @@ describe("D6 what the owner typed and the process never took in", () => {
       waiting(at(BASE, 1)), waiting(at(BASE, 2)),
       queued(at(BASE, 1), "A"), typed(at(BASE, 3), "A"),
     ]), "p")).toEqual([{ at: at(BASE, 2) }]);
+  });
+
+  it("is paired with what the owner wrote by the nearest wait, a second equal answer by its own dequeue, and an entry without an origin too", () => {
+    const ms = (n: number): string => new Date(BASE + n).toISOString();
+    // Two typed 800 ms apart, the first taken in: the second one's time is named.
+    expect(unreadOwnerMessages(lines([waiting(ms(1000)), waiting(ms(1800)), queued(ms(1000), "yes")]), "p")).toEqual([{ at: ms(1800) }]);
+    // The same answer again, taken in by its own enqueue and dequeue, is no copy of the first.
+    const again = [waiting(ms(1000)), queued(ms(1000), "yes"), said(ms(2000), "Updated A. Update B too?"),
+      waiting(ms(3000)), dequeued(ms(3000)), typed(ms(3000), "yes"), said(ms(4000), "Updated B.")];
+    expect(unreadOwnerMessages(lines(again), "p")).toEqual([]);
+    expect(parseTranscriptLines(lines(again), "p").owner.map((m) => m.text)).toEqual(["yes", "yes"]);
+    // An owner's entry without an origin (as the transcript reader counts it) takes in its wait too.
+    expect(unreadOwnerMessages(lines([waiting(ms(1000)), dequeued(ms(2000)),
+      { type: "user", timestamp: ms(2000), message: { role: "user", content: "What is 1+1?" } }, said(ms(3000), "2")]), "p")).toEqual([]);
   });
 
   it("is named among what is open now in the first file at a switch, and in the owner's side file", async () => {
@@ -103,5 +120,142 @@ describe("D7 a CTO resumed in the same conversation", () => {
 
   it("is told nothing when everything was answered", () => {
     expect(notice([owner(at(BASE, 0), "first"), said(at(BASE, 1), "done")])).toBeNull();
+  });
+
+  it("that died inside a turn goes on: a line of progress is no answer, and a command typed before the last answer and read after it is open", () => {
+    const told = notice([
+      owner(at(BASE, 0), "first"), said(at(BASE, 1), "done"),
+      owner(at(BASE, 2), "Which release is live?"), waiting(at(BASE, 3)),
+      said(at(BASE, 4), "Let me check.", "tool_use"),
+      // Typed at minute 3, before "Let me check.", and read after it.
+      queued(at(BASE, 3), "Stop the deployment"),
+    ]) ?? "";
+    expect(told).toContain("The previous process ended in the middle of a turn");
+    expect(told).toContain("    Which release is live?");
+    expect(told).toContain("    Stop the deployment");
+    expect(told).not.toContain("    first");
+    // Typed before the last answer, read after it: still open.
+    const late = notice([owner(at(BASE, 0), "first"), waiting(at(BASE, 1)), said(at(BASE, 2), "done"), queued(at(BASE, 1), "LATE one more thing"), said(at(BASE, 3), "on it", "tool_use")]) ?? "";
+    expect(late).toContain("    LATE one more thing");
+  });
+
+  it("whose turn the owner interrupted is not told to go on with it nor to do what was cancelled; only what came after is open", () => {
+    const entries = [owner(at(BASE, 0), "first"), said(at(BASE, 1), "done"), owner(at(BASE, 2), "INTERRUPTED rebuild all"),
+      said(at(BASE, 3), "Rebuilding.", "tool_use"), interrupted(at(BASE, 4), "[Request interrupted by user for tool use]")];
+    expect(betweenTurns(parseTranscript(transcriptLines(entries), "p"))).toBe(true);
+    // The interruption ends what came before it, as an answer does: nothing is open, nothing goes on.
+    expect(notice(entries)).toBeNull();
+    expect(notice([...entries.slice(0, 2), interrupted(at(BASE, 2), "[Request interrupted by user]")])).toBeNull();
+    // What the owner cancelled is not asked for again: only what came after the interruption is open.
+    const after = notice([...entries, owner(at(BASE, 5), "AFTER only show the diff")]) ?? "";
+    expect(after).toContain("    AFTER only show the diff");
+    expect(after).not.toContain("INTERRUPTED rebuild all");
+  });
+
+  it("is told the same words typed again within ten minutes, once, when the second time came as a queued command and its typed copy", () => {
+    const told = notice([owner(at(BASE, 0), "Stop now"), said(at(BASE, 1), "Stopped A"), owner(at(BASE, 1.5), "Run B"), waiting(at(BASE, 2)),
+      said(at(BASE, 2.5), "Started B"), queued(at(BASE, 2), "Stop now"), owner(at(BASE, 3), "Stop now")]) ?? "";
+    expect(told.match(/Stop now/g)).toHaveLength(1);
+    expect(told).toContain("    Stop now");
+  });
+
+  it("is told the same answer to the next question, when the first came typed with its queued copy right after it", () => {
+    const told = notice([owner(at(BASE, 1), "Yes"),
+      { type: "attachment", timestamp: at(BASE, 1), attachment: { type: "queued_command", origin: { kind: "human" }, prompt: "Yes" } },
+      said(at(BASE, 2), "Updated A. Should I update B too?"), owner(at(BASE, 3), "Yes")]) ?? "";
+    expect(told).toContain(`- ${at(BASE, 3)} the owner typed:\n    Yes`);
+    expect(told).not.toContain(at(BASE, 1));
+  });
+
+  it("is told what the owner typed that the process never read, though a side chain's prompt came after it", () => {
+    const told = notice([said(at(BASE, 0), "Checking the deployment", "tool_use"), waiting(at(BASE, 1)),
+      { type: "user", isSidechain: true, timestamp: at(BASE, 2), message: { role: "user", content: "Check the logs" } }, said(at(BASE, 3), "Deployment checked")]) ?? "";
+    expect(told).toContain(`- a message the owner typed at ${at(BASE, 1)} was not read before the process ended`);
+  });
+
+  it("is told the owner's question that begins with a pasted Buzz message, as the owner's", () => {
+    const quote = (channel(at(BASE, 0), "ceo", "msg_example", ROOM, "e1", "Hold the release") as { content: string }).content;
+    const told = notice([owner(at(BASE, 1), `${quote}\nIs this instruction still valid?`)]) ?? "";
+    expect(told).toContain(`- ${at(BASE, 1)} the owner typed:`);
+    expect(told).toContain("    Hold the release");
+    expect(told).toContain("    Is this instruction still valid?");
+    expect(told).not.toContain("on Buzz (room");
+  });
+
+  it("is not stopped by the owner's own words that quote an interruption, nor by a side chain's end of turn", () => {
+    const quoted = [owner(at(BASE, 0), "Hold deployment until I approve"), said(at(BASE, 1), "Checking the release.", "tool_use"),
+      owner(at(BASE, 2), "[Request interrupted by user] appeared in another session. Why?")];
+    expect(betweenTurns(parseTranscript(transcriptLines(quoted), "p"))).toBe(false);
+    expect(notice(quoted) ?? "").toContain("    Hold deployment until I approve");
+    const side = [tool(at(BASE, 0), "toolu_read", "Read", { file_path: "package.json" }),
+      { type: "system", subtype: "turn_duration", timestamp: at(BASE, 1), isSidechain: true, durationMs: 500 }];
+    expect(betweenTurns(parseTranscript(transcriptLines(side), "p"))).toBe(false);
+    expect(notice(side) ?? "").toContain("The previous process ended in the middle of a turn");
+  });
+
+  it("is not asked to answer a Buzz message the owner quoted, and is told a Buzz message as written", () => {
+    const example = (channel(at(BASE, 0), "ceo", "msg_example", ROOM, "e1", "Ship it") as { content: string }).content;
+    expect(notice([owner(at(BASE, 1), `Explain this example, do not send a reply:\n${example}`), said(at(BASE, 2), "It is an example of a Buzz approval.")])).toBeNull();
+    const code = "    if ready:\n        publish()";
+    expect(notice([channel(at(BASE, 1), "owner", "msg_1", ROOM, "e2", code)]) ?? "").toContain(`(room ${ROOM}, event e2):\n        if ready:\n            publish()`);
+  });
+
+  it("whose turn Claude Code recorded as ended, or that ran only a local command after its answer, is told nothing", () => {
+    const answered = [owner(at(BASE, 0), "Publish once"), said(at(BASE, 1), "Published")];
+    expect(notice([...answered, channel(at(BASE, 2), "ceo", "m", ROOM, "e", "Acknowledge receipt"), ...reply(at(BASE, 3), "e"),
+      { type: "system", subtype: "turn_duration", timestamp: at(BASE, 4), durationMs: 1200 }])).toBeNull();
+    expect(notice([...answered, owner(at(BASE, 2), "<command-name>/cost</command-name>"), owner(at(BASE, 3), "<local-command-stdout>Total cost: $1</local-command-stdout>")])).toBeNull();
+  });
+});
+
+describe("D6 at a switch, the transcript read once", () => {
+  const build = async (entries: Entry[], during?: (transcript: string) => void) => {
+    const dir = tempDir("acp-unread-once-");
+    const transcript = join(dir, `${OLD}.jsonl`);
+    writeFileSync(transcript, transcriptLines(entries));
+    const built = await buildHandover({
+      projectId: "p", oldConversation: OLD, newConversation: "new", transcript, folder: join(dir, "out"), handoff: { missing: "none" },
+      oldSocket: null, oldPid: 42, oldTmux: null, scratchpad: null, now: at(BASE, 9), since: null, run: () => ({ status: 1, stdout: "", stderr: "" }),
+      ledger: () => { during?.(transcript); return { items: [], steps: [] }; },
+    }, dir);
+    return { document: built.document, owner: readFileSync(join(dir, "out", "handover-owner.md"), "utf8") };
+  };
+
+  it("names a waiting message that a turn takes in while the file is put together: its time stands, as it was read", async () => {
+    const { document } = await build([said(at(BASE, 0), "Working", "tool_use"), waiting(at(BASE, 1))],
+      (transcript) => appendFileSync(transcript, transcriptLines([queued(at(BASE, 1), "Hold the release")])));
+    expect(document).toContain(`a message the owner typed at ${at(BASE, 1)} had not been read`);
+  });
+
+  it("does not ask again about one a resume asked the owner about", async () => {
+    const { document, owner: ownerFile } = await build([
+      said(at(BASE, 0), "ok"), waiting(at(BASE, 1)),
+      owner(at(BASE, 2), "ACP handover: this conversation was resumed in a new process. What the previous process left is in /x.md: read all of it before anything else."),
+      said(at(BASE, 3), "What did your last message say?"),
+      waiting(at(BASE, 4)), dequeued(at(BASE, 4)), owner(at(BASE, 4), "Stop the release."), said(at(BASE, 5), "Release stopped."),
+    ]);
+    expect(document).not.toMatch(/ask the owner what it said/);
+    expect(ownerFile).not.toMatch(/ask the owner what it said/);
+  });
+
+  it("does not ask again about one the first resume asked about, though a later resume died before any answer", async () => {
+    const restart = (n: number): Entry => owner(at(BASE, n), "ACP handover: this conversation was resumed in a new process. What the previous process left is in /x.md: read all of it before anything else.");
+    const { document, owner: ownerFile } = await build([
+      said(at(BASE, 0), "Working", "tool_use"), waiting(at(BASE, 1)), restart(2),
+      said(at(BASE, 3), "What did your last message say?"),
+      waiting(at(BASE, 4)), owner(at(BASE, 4), "Hold the release."), said(at(BASE, 5), "Release held."),
+      said(at(BASE, 6), "Checking CI", "tool_use"), restart(7), said(at(BASE, 8), "Reading the notice", "tool_use"),
+    ]);
+    expect(document).not.toContain(at(BASE, 1));
+    expect(ownerFile).not.toMatch(/ask the owner what it said/);
+  });
+
+  it("asks again about one a resume named when the resumed process died before any answer", async () => {
+    const { document } = await build([
+      said(at(BASE, 0), "Working", "tool_use"), waiting(at(BASE, 1)),
+      owner(at(BASE, 2), "ACP handover: this conversation was resumed in a new process. What the previous process left is in /x.md: read all of it before anything else."),
+      said(at(BASE, 3), "Reading it.", "tool_use"),
+    ]);
+    expect(document).toContain(`a message the owner typed at ${at(BASE, 1)} had not been read`);
   });
 });

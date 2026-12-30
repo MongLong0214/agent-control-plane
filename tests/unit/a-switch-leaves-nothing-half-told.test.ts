@@ -15,6 +15,7 @@ import { HandoverFollower } from "../../src/cto/handover-follow.ts";
 import { resumeNotice } from "../../src/cto/handover-resume.ts";
 import { CtoReviver } from "../../src/cto/handover-revive.ts";
 import { Role, SessionLifecycle } from "../../src/domain/types.ts";
+import { CanonicalSessionRegistry } from "../../src/registry/canonical-session-registry.ts";
 import { CHANNEL_DEV_FLAG, ctoLauncherScript } from "../../src/runtime/cto-channel-launch.ts";
 import { CLAUDE_TOKEN, CONVERSATION, OTHER_CONVERSATION, PROJECT, canonicalCtoFixture } from "../helpers/canonical-cto-reattach.ts";
 import { at, backgroundAgent, notification, notified, owner, said, tool, transcriptLines } from "../helpers/claude-transcript.ts";
@@ -225,6 +226,23 @@ describe("V4-2. the old process ends before the new CTO claims the role", () => 
     expect(w.texts().filter((text) => text.includes("do not deploy"))).toEqual([]);
     expect(w.texts().filter((text) => text.includes("and wait for the CEO"))).toHaveLength(1);
   });
+
+  it("when the transfer was claimed and the new CTO's binding is away past the half hour: the record waits, and its last words reach it once back", async () => {
+    const w = followed(null);
+    writeFileSync(w.transcript, transcriptLines([owner(w.minute(2), "hold deploy")]));
+    w.cp.db.run("INSERT INTO canonical_session_entitlements (session_uuid, project_id, buzz_actor_id, buzz_address) VALUES (?, ?, 'actor', 'room')", [OTHER_CONVERSATION, PROJECT]);
+    w.cp.db.run(`INSERT INTO canonical_entitlement_transfers (transfer_id, project_id, from_session_uuid, to_session_uuid, buzz_actor_id, buzz_address,
+      expected_binding_generation, requested_by, created_at) VALUES ('t', ?, ?, ?, 'actor', 'room', 0, 'owner', ?)`, [PROJECT, OTHER_CONVERSATION, CONVERSATION, w.minute(0)]);
+    expect(w.cp.db.tx(() => new CanonicalSessionRegistry(w.cp.db).claim("t", 1, w.minute(3))).allowed).toBe(true);
+    // The daemon was down at the claim (no moved_at) and the new CTO's binding is released when it comes back.
+    w.cp.db.run("UPDATE assignments SET status = 'REVOKED' WHERE project_id = ?", [PROJECT]);
+    w.setClock(w.minute(31));
+    await w.pass();
+    expect(w.cp.db.get<{ finished_at: string | null }>("SELECT finished_at FROM cto_handovers WHERE conversation = ?", [OTHER_CONVERSATION])!.finished_at).toBeNull();
+    w.fixture.bindTo(404, "darwin-tv:1790000900.000009");
+    await w.pass();
+    expect(w.texts().filter((text) => text.includes("hold deploy"))).toHaveLength(1);
+  });
 });
 
 describe("V4-4. what is forwarded", () => {
@@ -238,6 +256,19 @@ describe("V4-4. what is forwarded", () => {
     expect(w.texts().join("\n")).toContain(paste);
     expect(w.texts().join("\n")).not.toContain("another session (uds:/ops.sock)");
     expect(w.texts().join("\n")).toContain(snippet);
+  });
+
+  it("is the owner's whatever it begins with when its origin says human, typed or queued", async () => {
+    const w = followed(new Date(Date.UTC(2026, 11, 30, 0, 1)).toISOString());
+    const typedPaste = '<cross-session-message from="uds:/other.sock">example 475</cross-session-message>\nCheck this format.';
+    const queuedPaste = "Another Claude session sent a message:\nexample 476\nIs this from you?";
+    writeFileSync(w.transcript, transcriptLines([
+      owner(w.minute(2), typedPaste),
+      { type: "attachment", timestamp: w.minute(3), attachment: { type: "queued_command", origin: { kind: "human" }, prompt: queuedPaste } },
+    ]));
+    await w.pass();
+    expect(w.texts().filter((text) => text.includes(typedPaste) && text.includes("the owner wrote"))).toHaveLength(1);
+    expect(w.texts().filter((text) => text.includes(queuedPaste) && text.includes("the owner wrote"))).toHaveLength(1);
   });
 });
 
@@ -265,6 +296,26 @@ describe("V4-5. the same words twice", () => {
     await w.pass();
     expect(w.texts().filter((text) => text.includes("hold release"))).toHaveLength(1);
     expect(w.texts().filter((text) => text.includes("ready to deploy"))).toHaveLength(1);
+  });
+});
+
+describe("V4-6. two of one millisecond", () => {
+  it("identical lines without a uuid are two answers, told once each", async () => {
+    const w = followed(new Date(Date.UTC(2026, 11, 30, 0, 1)).toISOString());
+    writeFileSync(w.transcript, transcriptLines([owner(w.minute(2), "yes"), owner(w.minute(2), "yes")]));
+    await w.pass();
+    await w.pass();
+    expect(w.texts().filter((text) => text.endsWith("Word for word:\nyes"))).toHaveLength(2);
+  });
+
+  it("unread inputs are two notices, told once each", async () => {
+    const w = followed(new Date(Date.UTC(2026, 11, 30, 0, 1)).toISOString());
+    const input = { type: "queue-operation", operation: "enqueue", timestamp: w.minute(3) };
+    writeFileSync(w.transcript, transcriptLines([input, input]));
+    w.setAlive(false);
+    await w.pass();
+    await w.pass();
+    expect(w.texts().filter((text) => text.includes(`a message the owner typed at ${w.minute(3)} was not read`))).toHaveLength(2);
   });
 });
 

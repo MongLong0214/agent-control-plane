@@ -9,7 +9,7 @@ import type { ReviewRequest } from "../../src/flow/effects/review-step.ts";
 import { NO_SETTINGS } from "../../src/flow/project-settings.ts";
 import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
 import { engineWorld, value } from "../helpers/flow-engine-world.ts";
-import { GREEN, flowWorld } from "../helpers/flow-world.ts";
+import { GREEN, HOUR, flowWorld } from "../helpers/flow-world.ts";
 
 /**
  * Packet W2: the second round of the reviewer of the engine's own steps. A pull request closed at a review goes where the ci it
@@ -121,4 +121,56 @@ nodes:
     expect(log).toMatch(/Summary/u);
     expect(log).not.toMatch(/^null$/mu);
   }, 30_000);
+
+  it("5: names the writer the session that held the role when the build ended, not one moved in within the same millisecond", async () => {
+    const w = await flowWorld();
+    const { sessionId } = w.core.sessions.create({ provider: "gpt", model: "gpt-test", effort: "high" });
+    value(w.core.sessions.transition(sessionId, SessionLifecycle.READY, "ready"));
+    const build = value(w.ledger.done(w.add().open!.id, "one", { set: { risk: "high" } }));
+    w.clock.advance(1_000);
+    value(w.ledger.done(build.open!.id, "ok", { set: { pr: 7 } }));
+    value(w.core.bindings.switchTo({ role: Role.PRIMARY_CTO, projectId: "p1", sessionId, conversation: "SURVIVED", reason: "failover" }));
+    w.clock.advance(1_000);
+    w.pull(7, { checks: GREEN });
+    await w.pass();
+    const writers: string[] = [];
+    await createEngineEffects({ ...w, settings: () => NO_SETTINGS, stateDir: tempDir(), github: new GhEngineGitHub(w.ghExec),
+      reviewer: async (r) => { writers.push(r.writer); return passing(r); } }).pass();
+    expect(writers).toEqual(["claude"]);
+  });
+
+  it("6: tells the CTO the flow file's own error when a review cannot go back to ci because the flow cannot be read", async () => {
+    const w = await flowWorld();
+    const item = value(w.ledger.add({ projectId: "p1", title: "Fix", request: "fix", set: { pr: 7, risk: "high" } }));
+    expect(value(w.ledger.observePr(item.id, { pr: 7, head: "old", draft: false, verdict: "pass" })).node).toBe("review");
+    const dir = join(w.checkouts["r1"]!, ".agent-control-plane", "flows");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "code.yaml"), "flow: code\nnodes: [\n");
+    // After a restart no good copy of the flow is left to fall back on.
+    const restarted = w.make();
+    w.pull(7, { checks: GREEN, headRefOid: "new" });
+    await createEngineEffects({ db: w.db, ledger: restarted.ledger, stateDir: tempDir(), settings: () => NO_SETTINGS,
+      github: new GhEngineGitHub(w.ghExec), reviewer: passing }).pass();
+    w.clock.advance(HOUR);
+    restarted.stall.pass();
+    const text = String(JSON.parse(w.rows("work-ask:")[0]!.payload_json).text);
+    expect(text).toContain("code.yaml");
+    expect(text).not.toContain("no ci wait");
+  });
+
+  it("7: opens a run whose optional input is named like an object member and has no value", () => {
+    const w = engineWorld();
+    const dir = join(w.checkout, ".agent-control-plane", "flows");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "report.yaml"), `flow: report
+start: report
+nodes:
+  report: { kind: run, with: echo, in: [request], maybe: [constructor, toString, __proto__], next: { ok: done, fail: ceo } }
+  done: { kind: end, evidence: answer }
+`);
+    const item = value(w.ledger.add({ projectId: "p1", flow: "report", title: "Report", request: "summary" }));
+    expect(item.open?.node).toBe("report");
+    const input = JSON.parse(w.db.get<{ input_json: string }>("SELECT input_json FROM work_effects WHERE kind = 'run'")!.input_json) as { names: string[] };
+    expect(input.names).toEqual(["request"]);
+  });
 });

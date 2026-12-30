@@ -110,13 +110,15 @@ const HANGUL = /[\u1100-\u11ff\u3130-\u318f\uac00-\ud7af]/u;
 
 /**
  * Whether `wanted` stands in `text`: one of ten characters or more anywhere, a shorter one as words of its own. Korean puts
- * a particle right after any word without a space (삼성과, ACME-12를), so Hangul after it does not matter, whatever it ends in.
+ * a particle right after any word without a space (삼성과, ACME-12를), so Hangul after it does not matter, whatever it ends in;
+ * and one that ends in Hangul is a word of its own whatever follows (오로라API, 오로라2차).
  */
 const standsIn = (text: string, wanted: string): boolean => {
   if (lengthOf(wanted) >= 10) return text.includes(wanted);
+  const endsInHangul = HANGUL.test(wanted.at(-1) ?? "");
   for (let at = text.indexOf(wanted); at !== -1; at = text.indexOf(wanted, at + 1)) {
     const after = text[at + wanted.length] ?? " ";
-    if (!LETTER.test(text[at - 1] ?? " ") && (!LETTER.test(after) || HANGUL.test(after))) return true;
+    if (!LETTER.test(text[at - 1] ?? " ") && (endsInHangul || !LETTER.test(after) || HANGUL.test(after))) return true;
   }
   return false;
 };

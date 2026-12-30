@@ -92,14 +92,12 @@ const expectFailed = (outcome: ReviewOutcome): void => {
 };
 
 /**
- * No worktree stays: the review removes its own, and what a `git worktree add` of the killed daemon still wrote after that
- * goes with the sweep every start makes. That git may still be writing, so the sweep is made until nothing is left.
+ * No worktree stays: the review removes its own. Looked at before anything sweeps, so a worktree the review left is seen and
+ * not swept away by the test; a removal still under way is waited for, untouched. That the next start removes what a gone
+ * review left is its own case below.
  */
 const expectNoWorktreeLeft = async (): Promise<void> => {
-  for (let i = 0; i < 100 && f.reviewWorktrees().length > 0; i++) {
-    await sweepReviewWorktrees(f.checkout);
-    await new Promise((resolve) => setTimeout(resolve, 50));
-  }
+  for (let i = 0; i < 100 && f.reviewWorktrees().length > 0; i++) await new Promise((resolve) => setTimeout(resolve, 50));
   expect(f.reviewWorktrees()).toEqual([]);
 };
 

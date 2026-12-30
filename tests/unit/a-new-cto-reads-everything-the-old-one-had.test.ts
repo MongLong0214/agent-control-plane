@@ -266,8 +266,12 @@ describe("what the new CTO reads at a switch", () => {
     expect(notice).toContain("checked scenes 1 and 2");
     expect(notice).toContain(`transcript: ${subagent}`);
     expect(notice).not.toContain("toolu_b");
-    // Once told (the notice is the conversation's next message), a later resume does not list it again.
-    writeFileSync(path, transcriptLines([...entries, { type: "user", timestamp: at(base, 3), message: { role: "user", content: notice } }]));
+    // Once told (the notice is the conversation's next message), a later resume does not list it again: one that died
+    // inside the turn on the notice is told only that, and one that answered it is told nothing.
+    const told = [...entries, { type: "user", timestamp: at(base, 3), message: { role: "user", content: notice } }];
+    writeFileSync(path, transcriptLines(told));
+    expect(resumeNotice(path, PROJECT)).not.toContain("toolu_a");
+    writeFileSync(path, transcriptLines([...told, said(at(base, 4), "on it")]));
     expect(resumeNotice(path, PROJECT)).toBeNull();
   });
 });
