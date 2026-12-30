@@ -564,6 +564,37 @@ export class WorkLedger {
     ).changes === 1;
   }
 
+  /**
+   * A problem written on an open step that nobody but the owner can be told of: a `tell_problem` effect on the step, its
+   * `problems` the ones not sent yet. A step has one such effect; a later problem goes into it again, or opens it again
+   * once it was sent. Answers whether this problem was recorded now; a problem already in it is not recorded twice.
+   */
+  tellProblem(step: string, problem: { event: number; text: string }, input: Record<string, unknown>): boolean {
+    return this.#db.tx(() => {
+      const now = this.#clock.nowIso();
+      if (!this.#db.get("SELECT 1 FROM work_steps WHERE id = ? AND ended_at IS NULL", [step])) return false;
+      const row = this.#db.get<{ id: number; state: string; input_json: string }>(
+        "SELECT id, state, input_json FROM work_effects WHERE step_id = ? AND kind = 'tell_problem'",
+        [step],
+      );
+      if (!row) {
+        this.#db.run("INSERT INTO work_effects (step_id, kind, input_json, at) VALUES (?, 'tell_problem', ?, ?)", [
+          step, JSON.stringify({ ...input, problems: [problem], events: [problem.event] }), now,
+        ]);
+        return true;
+      }
+      // `events` is every problem this effect ever carried, so one sent long ago is not told again.
+      const before = JSON.parse(row.input_json) as { problems?: { event: number }[]; events?: number[] };
+      if (before.events?.includes(problem.event)) return false;
+      // Sent already, it is opened again for this problem alone; not sent yet, this one goes with the others.
+      const unsent = row.state === "pending" || row.state === "started" ? before.problems ?? [] : [];
+      this.#db.run("UPDATE work_effects SET state = 'pending', input_json = ?, at = ? WHERE id = ?", [
+        JSON.stringify({ ...input, problems: [...unsent, problem], events: [...(before.events ?? []), problem.event] }), now, row.id,
+      ]);
+      return true;
+    });
+  }
+
   /** One `tell_late` for each open item whose due time has passed and that has none, on its latest step. The ids told. */
   recordLate(): number[] {
     return this.#db.tx(() => {
