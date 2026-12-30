@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { z } from "zod";
@@ -7,18 +7,17 @@ import { defaultFlowsDir } from "../flow-file.ts";
 
 /**
  * What the reviewer is given, and how its answer is read. The rules are the brief `briefs/review.md` (the repository's
- * own `.agent-control-plane/flows/briefs/review.md` replaces the shipped one); the request, the change and the earlier
- * findings follow it.
+ * own `.agent-control-plane/flows/briefs/review.md` at the head of the change replaces the shipped one); the request, the
+ * change and the earlier findings follow it.
  */
 
 /** A diff longer than this is named by its stat and the command that shows it. */
 const DIFF_CHARACTERS = 400_000;
 const FILE_CHARACTERS = 4_000;
 
-export const reviewBrief = (checkout: string): string => {
-  const own = join(checkout, ".agent-control-plane", "flows", "briefs", "review.md");
-  return readFileSync(existsSync(own) ? own : join(defaultFlowsDir(), "briefs", "review.md"), "utf8").trim();
-};
+/** The repository's own brief as the change has it, else the one ACP ships. */
+export const reviewBrief = (own: string | null): string =>
+  own?.trim() || readFileSync(join(defaultFlowsDir(), "briefs", "review.md"), "utf8").trim();
 
 export interface EarlierFinding {
   title: string;

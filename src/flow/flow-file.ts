@@ -37,6 +37,35 @@ const waitNode = z.object({
 
 const switchNode = z.object({ kind: z.literal("switch"), by: name, next: outcomes }).strict();
 
+const reviewNode = z.object({ kind: z.literal("review"), in: names, maybe: names.optional(), next: outcomes }).strict();
+
+/** `with` is the command and its arguments, run without a shell; a text is split on white space. */
+const runNode = z.object({
+  kind: z.literal("run"),
+  with: z.union([z.string().trim().min(1).transform((text) => text.split(/\s+/u)), z.array(name).min(1)]),
+  in: names,
+  maybe: names.optional(),
+  next: outcomes,
+  max: z.number().int().min(1).optional(),
+  over: name.optional(),
+}).strict();
+
+const mergeNode = z.object({
+  kind: z.literal("merge"),
+  in: names,
+  next: outcomes,
+  max: z.number().int().min(1).optional(),
+  over: name.optional(),
+}).strict();
+
+/** `send` names the file or text shown to the owner; the one name in `sets` becomes what the owner said good to. */
+const askNode = z.object({
+  kind: z.literal("ask"),
+  send: name,
+  sets: z.array(name).length(1),
+  next: outcomes,
+}).strict();
+
 const endNode = z.object({
   kind: z.literal("end"),
   evidence: z.enum(["merged_pr", "children", "answer"]),
@@ -48,7 +77,13 @@ export type SplitNode = z.infer<typeof splitNode>;
 export type WaitNode = z.infer<typeof waitNode>;
 export type SwitchNode = z.infer<typeof switchNode>;
 export type EndNode = z.infer<typeof endNode>;
-export type FlowNode = TaskNode | SplitNode | WaitNode | SwitchNode | EndNode;
+export type ReviewNode = z.infer<typeof reviewNode>;
+export type RunNode = z.infer<typeof runNode>;
+export type MergeNode = z.infer<typeof mergeNode>;
+export type AskNode = z.infer<typeof askNode>;
+export type FlowNode = TaskNode | SplitNode | WaitNode | SwitchNode | EndNode | ReviewNode | RunNode | MergeNode | AskNode;
+/** The nodes whose step the engine itself carries out, through one effect. */
+export type EffectNode = ReviewNode | RunNode | MergeNode | AskNode;
 
 /** `nodes` holds what the file defines; the built-in `ceo` node is reached through `nodeOf`. */
 export interface Flow {
@@ -57,19 +92,42 @@ export interface Flow {
   nodes: Record<string, FlowNode>;
 }
 
-const KINDS: Record<string, z.ZodType<FlowNode>> = {
+const KINDS: Record<string, z.ZodType<FlowNode, z.ZodTypeDef, unknown>> = {
   task: taskNode,
   split: splitNode,
   wait: waitNode,
   switch: switchNode,
   end: endNode,
+  review: reviewNode,
+  run: runNode,
+  merge: mergeNode,
+  ask: askNode,
 };
-const LATER_KINDS = new Set(["review", "run", "merge", "ask"]);
 
 export const WAIT_OUTCOMES = {
   "github.checks": ["pass", "fail", "conflict", "closed"],
   "github.merged": ["merged", "closed", "conflict", "fail"],
 } as const;
+
+/** The outcomes the engine gives each node it carries out itself. */
+export const EFFECT_OUTCOMES = {
+  review: ["pass", "fail"],
+  run: ["ok", "fail"],
+  merge: ["merged", "moved", "conflict"],
+  ask: ["good", "change"],
+} as const;
+
+export const isEffectNode = (node: FlowNode): node is EffectNode =>
+  node.kind === "review" || node.kind === "run" || node.kind === "merge" || node.kind === "ask";
+
+/** A node's `max` and `over`, for the kinds that count visits. */
+export const maxOf = (node: FlowNode): { max: number; over: string } | null =>
+  (node.kind === "task" || node.kind === "run" || node.kind === "merge") && node.max !== undefined && node.over !== undefined
+    ? { max: node.max, over: node.over } : null;
+
+/** The values a node must have before it opens. */
+export const requiredOf = (node: FlowNode): readonly string[] =>
+  node.kind === "ask" ? [node.send] : "in" in node ? node.in : [];
 
 /** Every flow has this node. Nothing leaves it by outcome: the CEO moves the item. */
 export const CEO: TaskNode = Object.freeze({
@@ -89,12 +147,17 @@ export const nextOf = (node: FlowNode): Record<string, string> => ("next" in nod
 export const mergedTarget = (flow: Flow): string | undefined =>
   Object.values(flow.nodes).map((node) => nextOf(node)).find((next) => Object.hasOwn(next, "merged"))?.["merged"];
 
-/** Values the engine itself supplies to an `in`. `answer` is not one: some node has to set it. */
-const ENGINE_VALUES = ["request", "ci_log", "tried", "pr"];
+/**
+ * Values the engine itself supplies to an `in`. `answer` is not one: some node has to set it, or an `ask` does. `risk` is `low`
+ * until something sets it, and the engine raises it for a pull request that changes a high-risk path.
+ */
+const ENGINE_VALUES = ["request", "ci_log", "tried", "pr", "diff", "run_log", "findings", "risk"];
+
+const overOf = (node: FlowNode): string | undefined => ("over" in node ? node.over : undefined);
 
 const edgesOf = (node: FlowNode): string[] => [
   ...Object.values(nextOf(node)),
-  ...(node.kind === "task" && node.over !== undefined ? [node.over] : []),
+  ...(overOf(node) !== undefined ? [overOf(node)!] : []),
 ];
 
 export type ParsedFlow = { ok: true; flow: Flow } | { ok: false; problems: string[] };
@@ -118,10 +181,6 @@ export const parseFlow = (text: string): ParsedFlow => {
       continue;
     }
     const kind = (value as { kind?: unknown } | null)?.kind;
-    if (typeof kind === "string" && LATER_KINDS.has(kind)) {
-      problems.push(`${node}: kind ${kind} is not built yet`);
-      continue;
-    }
     const schema = typeof kind === "string" && Object.hasOwn(KINDS, kind) ? KINDS[kind]! : undefined;
     if (!schema) {
       problems.push(`${node}: unknown kind ${String(kind)}`);
@@ -180,7 +239,14 @@ const graphProblems = (flow: Flow): string[] => {
         problems.push(`${node}: a ${def.for} wait has exactly the outcomes ${expected.join(", ")}`);
       }
     }
-    if (def.kind === "task") {
+    if (isEffectNode(def)) {
+      const expected: readonly string[] = EFFECT_OUTCOMES[def.kind];
+      const actual = Object.keys(def.next);
+      if (actual.length !== expected.length || !expected.every((outcome) => actual.includes(outcome))) {
+        problems.push(`${node}: ${def.kind === "ask" ? "an" : "a"} ${def.kind} node has exactly the outcomes ${expected.join(", ")}`);
+      }
+    }
+    if (def.kind === "task" || def.kind === "run" || def.kind === "merge") {
       if ((def.max === undefined) !== (def.over === undefined)) problems.push(`${node}: max and over come together`);
       if (def.over !== undefined && !exists(def.over)) problems.push(`${node}: over names ${def.over}, which does not exist`);
     }
@@ -219,24 +285,27 @@ const graphProblems = (flow: Flow): string[] => {
     if (!finishes.has(node)) problems.push(`${node}: cannot reach an end or ceo`);
   }
 
+  const set = new Set(entries.flatMap(([, def]) => (def.kind === "task" || def.kind === "ask" ? def.sets ?? [] : [])));
   const provided = new Set([
     ...ENGINE_VALUES,
-    ...entries.flatMap(([, def]) => (def.kind === "task" ? def.sets ?? [] : [])),
+    ...set,
     ...(splitsHere.length > 0 ? ["paths"] : []),
+    // What the owner says to change reaches the next node as `answer`.
+    ...(entries.some(([, def]) => def.kind === "ask") ? ["answer"] : []),
   ]);
   for (const [node, def] of entries) {
-    if (def.kind !== "task" && def.kind !== "wait") continue;
-    for (const value of def.in) {
-      if (!provided.has(value)) problems.push(`${node}: in names ${value}, which no node sets, no split passes and the engine does not provide`);
+    for (const value of requiredOf(def)) {
+      if (!provided.has(value)) {
+        problems.push(`${node}: ${def.kind === "ask" ? "send" : "in"} names ${value}, which no node sets, no split passes and the engine does not provide`);
+      }
     }
   }
-  const set = new Set(entries.flatMap(([, def]) => (def.kind === "task" ? def.sets ?? [] : [])));
   for (const [node, def] of entries) {
     if (def.kind === "split" && !set.has(def.each)) problems.push(`${node}: each names ${def.each}, which no node sets`);
-    if (def.kind === "switch" && !set.has(def.by)) problems.push(`${node}: by names ${def.by}, which no node sets`);
+    if (def.kind === "switch" && !set.has(def.by) && def.by !== "risk") problems.push(`${node}: by names ${def.by}, which no node sets`);
   }
   const start = nodeOf(flow, flow.start)!;
-  if (!((start.kind === "task" || start.kind === "wait") && start.in.includes("request"))) {
+  if (!("in" in start && start.in.includes("request"))) {
     problems.push(`${flow.start}: the start node must read request`);
   }
 
@@ -247,20 +316,22 @@ const graphProblems = (flow: Flow): string[] => {
   }
 
   const loop = loopWithoutStop(flow);
-  if (loop) problems.push(`${loop.join(" -> ")}: this loop passes neither the body of a node with max nor ceo`);
+  if (loop) problems.push(`${loop.join(" -> ")}: this loop passes neither the body of a node with max, nor an ask, nor ceo`);
 
   for (const [node, def] of entries) {
-    if (def.kind !== "task" || def.over === undefined) continue;
+    const first = maxOf(def);
+    if (first === null) continue;
     const seen = new Set([node]);
-    let at = def.over;
-    while (at !== "ceo") {
+    let at = first.over;
+    // ceo and ask stop it: someone decides there.
+    while (at !== "ceo" && nodeOf(flow, at)!.kind !== "ask") {
       if (seen.has(at)) {
         problems.push(`${node}: following over comes back to ${at} before it reaches ceo`);
         break;
       }
-      const next = nodeOf(flow, at)!;
-      if (next.kind !== "task" || next.over === undefined) {
-        problems.push(`${node}: following over stops at ${at}, which has no max and is not ceo`);
+      const next = maxOf(nodeOf(flow, at)!);
+      if (next === null) {
+        problems.push(`${node}: following over stops at ${at}, which has no max and is neither ceo nor an ask`);
         break;
       }
       seen.add(at);
@@ -273,8 +344,8 @@ const graphProblems = (flow: Flow): string[] => {
 /**
  * A node is split into a gate, where the `max` diversion happens, and a body, where its step runs. Leaving a
  * body by outcome enters the next node's gate; a gate with `max` may divert to its `over`'s gate. A loop is
- * stopped only by a body that counts visits (one with `max`) or by `ceo`, so those edges are removed and the
- * rest must be acyclic. Returns the names of the nodes on one remaining cycle.
+ * stopped only by a body that counts visits (one with `max`), by an `ask` or by `ceo`, so those edges are removed
+ * and the rest must be acyclic. Returns the names of the nodes on one remaining cycle.
  */
 const loopWithoutStop = (flow: Flow): string[] | null => {
   const edges = new Map<string, string[]>();
@@ -283,8 +354,9 @@ const loopWithoutStop = (flow: Flow): string[] | null => {
   };
   for (const [node, def] of Object.entries(flow.nodes)) {
     for (const target of Object.values(nextOf(def))) add(`body:${node}`, `gate:${target}`);
-    if (def.kind === "task" && def.max !== undefined) add(`gate:${node}`, `gate:${def.over!}`);
-    else add(`gate:${node}`, `body:${node}`);
+    const counted = maxOf(def);
+    if (counted !== null) add(`gate:${node}`, `gate:${counted.over}`);
+    else if (def.kind !== "ask") add(`gate:${node}`, `body:${node}`);
   }
   const state = new Map<string, "open" | "done">();
   const path: string[] = [];

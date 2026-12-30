@@ -294,10 +294,10 @@ describe("a code item through the ledger", () => {
     const item = atBuild(h);
     const before = snapshot(h.db, WORK_TABLES);
     const late = h.ledger.done(`w${item.id}.1`, "many");
-    expect(late).toMatchObject({ allowed: false, reasonCode: "CONFLICT", message: "w1.1 is not open; the open step is w1.2" });
+    expect(late).toMatchObject({ allowed: false, reasonCode: "CONFLICT", message: "w1.1 is not open; it ended with one at 2026-12-30T00:00:00.000Z; the open step is w1.2" });
     expect(snapshot(h.db, WORK_TABLES)).toBe(before);
     expect(h.db.all<{ evidence_json: string }>("SELECT evidence_json FROM audit_events WHERE kind = 'WORK_LATE_RESULT'").map((row) => JSON.parse(row.evidence_json))).toEqual([
-      { item: "w1", step: "w1.1", outcome: "many", reason: "w1.1 is not open; the open step is w1.2" },
+      { item: "w1", step: "w1.1", outcome: "many", reason: "w1.1 is not open; it ended with one at 2026-12-30T00:00:00.000Z; the open step is w1.2" },
     ]);
   });
 
@@ -587,7 +587,7 @@ describe("flow files", () => {
     expect(!refused.allowed && refused.message).toContain("flow code is unavailable");
     expect(snapshot(h.db)).toBe(before);
     writeFileSync(join(override(h), "code.yaml"), `${CODE_FLOW}\n`);
-    expect(value(restarted.observePr(item.id, { pr: 7, head: "h1", draft: false, verdict: "pass" })).node).toBe("landing");
+    expect(value(restarted.observePr(item.id, { pr: 7, head: "h1", draft: false, verdict: "pass" })).node).toBe("merge");
   });
 });
 
@@ -631,10 +631,10 @@ describe("schema v63", () => {
     seed(db, tempDir("acp-ledger-v63-checkout-"));
     db.run("INSERT INTO audit_events (at, kind, evidence_json) VALUES (?, 'FIXTURE', '{}')", [NOW]);
     db.close();
-    // Take the file back to v62: without the work tables, with a v62 receipt in place of the v63 one.
+    // Take the file back to v62: without the tables v63 adds, with a v62 receipt in place of the v63 one.
     const raw = new Database(path);
     const guards = raw.prepare("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'schema_migrations'").all() as { sql: string }[];
-    const workTables = (raw.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'work\\_%' ESCAPE '\\'").all() as { name: string }[])
+    const workTables = (raw.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND (name LIKE 'work\\_%' ESCAPE '\\' OR name IN ('cto_handovers', 'cto_questions'))").all() as { name: string }[])
       .map((table) => table.name);
     raw.pragma("foreign_keys = OFF");
     raw.exec(`
@@ -649,7 +649,7 @@ describe("schema v63", () => {
     raw.pragma("user_version = 62");
     raw.close();
     const v62 = rows(path, ["schema_migrations"]);
-    expect(Object.keys(v62).filter((name) => name.startsWith("work_"))).toEqual([]);
+    expect(Object.keys(v62).filter((name) => name.startsWith("work_") || name === "cto_handovers")).toEqual([]);
 
     approveMigration(path, "flow-ledger test");
     const migrated = new Db(path);
@@ -662,7 +662,7 @@ describe("schema v63", () => {
 
     expect(shape(path)).toEqual(shape(freshPath));
     const after = rows(path, ["schema_migrations"]);
-    expect(Object.fromEntries(Object.entries(after).filter(([name]) => !name.startsWith("work_")))).toEqual(v62);
+    expect(Object.fromEntries(Object.entries(after).filter(([name]) => !workTables.includes(name)))).toEqual(v62);
     expect(workTables.map((name) => after[name])).toEqual(workTables.map(() => []));
   });
 });

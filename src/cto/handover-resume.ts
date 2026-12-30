@@ -1,0 +1,92 @@
+import { closeSync, fstatSync, openSync, readSync } from "node:fs";
+
+import { type Job, type Transcript, openJobs, readTranscriptFile } from "./handover-transcript.ts";
+
+/**
+ * What a conversation resumed in a new process is told first: the subagents and background jobs its previous process
+ * had not finished. They ended with that process (a crash, a reboot, a plain relaunch), and the conversation would
+ * otherwise wait for notifications that never come. Each names what it was for, its last words and its transcript or log.
+ *
+ * Runs from source under Node's type stripping (the host provisioner imports it): erasable syntax and builtins only.
+ */
+
+/** At most the last `bytes` of a file, or null when it cannot be read. */
+export const tailOf = (path: string, bytes: number): string | null => {
+  let fd: number;
+  try { fd = openSync(path, "r"); } catch { return null; }
+  try {
+    const size = fstatSync(fd).size;
+    const buffer = Buffer.alloc(Math.min(size, bytes));
+    readSync(fd, buffer, 0, buffer.length, size - buffer.length);
+    return buffer.toString("utf8");
+  } catch { return null; } finally { closeSync(fd); }
+};
+
+/** A subagent transcript's last assistant text, read from its end; null when there is none or it cannot be read. */
+export const lastWordsOf = (path: string, chars = 2_000): string | null => {
+  const text = tailOf(path, 4 * 1024 * 1024);
+  if (text === null) return null;
+  for (const line of text.split("\n").reverse()) {
+    if (!line.includes('"type":"assistant"') || !line.includes('"text"')) continue;
+    try {
+      const content = (JSON.parse(line) as { message?: { content?: unknown } }).message?.content;
+      const said = Array.isArray(content)
+        ? content.map((block: { type?: unknown; text?: unknown }) => (block?.type === "text" && typeof block.text === "string" ? block.text : "")).join("\n").trim()
+        : typeof content === "string" ? content.trim() : "";
+      if (said) return said.length > chars ? said.slice(-chars) : said;
+    } catch { /* a cut first line */ }
+  }
+  return null;
+};
+
+/**
+ * Whether a subagent's own transcript stands inside a turn: its last entry is not an answer that ended the turn. Such a
+ * subagent runs, whatever its parent was notified. A transcript that cannot be read says nothing.
+ */
+export const subagentInTurn = (job: Job): boolean => {
+  if (job.kind !== "subagent" || job.transcript === null) return false;
+  const text = tailOf(job.transcript, 1024 * 1024);
+  if (text === null) return false;
+  for (const line of text.split("\n").reverse()) {
+    if (!line.includes('"type":"assistant"') && !line.includes('"type":"user"')) continue;
+    try {
+      const entry = JSON.parse(line) as { type?: unknown; message?: { stop_reason?: unknown } };
+      if (entry.type !== "assistant" && entry.type !== "user") continue;
+      return !(entry.type === "assistant" && (entry.message?.stop_reason === "end_turn" || entry.message?.stop_reason === "stop_sequence"));
+    } catch { /* a cut first line */ }
+  }
+  return false;
+};
+
+/** One job as a block of lines: what, what for, started, where its record is, and what it said or printed last. */
+export const describeJob = (job: Job, last: string | null): string => [
+  `- ${job.kind} ${job.id}${job.taskId ? ` (task ${job.taskId})` : ""}: ${job.label}`,
+  `  started ${job.startedAt}${job.cwd ? ` in ${job.cwd}` : ""}`,
+  `  for: ${job.purpose.replace(/\s+/g, " ").trim()}`,
+  ...(job.transcript ? [`  transcript: ${job.transcript}`] : []),
+  ...(job.outputFile ? [`  output: ${job.outputFile}`] : []),
+  ...(last ? [`  last words (up to 2,000 characters):\n${last.split("\n").map((line) => `    ${line}`).join("\n")}`] : []),
+].join("\n");
+
+export const lastOf = (job: Job): string | null =>
+  job.transcript ? lastWordsOf(job.transcript) : job.outputFile ? tailOf(job.outputFile, 2_000) : null;
+
+/**
+ * The first message for a conversation resumed in a new process, or null when its previous process left nothing
+ * unfinished. `since` is the previous process's start (ms), when known: jobs of processes before it are not listed.
+ */
+export const resumeNotice = (transcriptPath: string, projectId: string, since: number | null = null): string | null => {
+  let read: Transcript;
+  try { read = readTranscriptFile(transcriptPath, projectId); } catch { return null; }
+  // A job an earlier resume already listed is not listed again.
+  const told = read.resumedAt === null ? null : Date.parse(read.resumedAt);
+  const open = openJobs(read, transcriptPath, told === null ? since : Math.max(told, since ?? 0));
+  if (open.length === 0) return null;
+  return [
+    "ACP handover: this conversation was resumed in a new process. The subagents and background jobs below had not finished " +
+      "in the previous process and ended with it; no notification will come for them. ACP did not verify what each finished: " +
+      "check its real result (files, branches, the remote state it changes) before redoing anything, and redo only what is missing.",
+    ...open.map((job) => describeJob(job, lastOf(job))),
+    `Transcript of this conversation: ${transcriptPath}`,
+  ].join("\n");
+};

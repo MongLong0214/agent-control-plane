@@ -26,7 +26,8 @@ const stopFakes = (root: string): void => {
   if (!existsSync(panes)) return;
   for (const pane of JSON.parse(readFileSync(panes, "utf8")) as Array<{ pid: number }>) {
     try {
-      process.kill(pane.pid, "SIGKILL");
+      // A pane is the launcher's shell and claude under it, in a group of their own.
+      process.kill(-pane.pid, "SIGKILL");
     } catch {
       // already gone
     }
@@ -98,6 +99,7 @@ const world = (project = PROJECT): World => {
     FAKE_TMUX_DIR: join(root, "tmux"),
     FAKE_CLAUDE_LOG: join(root, "claude.jsonl"),
     FAKE_WRITES: join(root, "writes"),
+    ACP_BUZZ_RELAY_URL: "wss://relay.example.invalid/",
     ACP_BUZZ_ADMISSION_COMMAND: JSON.stringify([join(bin, "admit")]),
   };
   for (const name of [
@@ -149,7 +151,7 @@ interface GhRepo {
   labels: Array<{ name: string }>;
   milestones: Array<{ title: string }>;
   issues: Array<{ title: string; body: string; milestone?: number }>;
-  protection: Record<string, { allow_force_pushes: boolean; allow_deletions: boolean; required_status_checks: unknown }>;
+  rulesets: Array<{ name: string; rules: Array<{ type: string }>; conditions: { ref_name: { include: string[] } } }>;
 }
 const gh = (w: World): { repos: Record<string, GhRepo> } => JSON.parse(readFileSync(join(w.root, "gh.json"), "utf8")) as { repos: Record<string, GhRepo> };
 
@@ -157,12 +159,14 @@ const expectOneProject = (w: World): void => {
   const repos = gh(w).repos;
   expect(Object.keys(repos)).toEqual(["acme/widget"]);
   const repo = repos["acme/widget"]!;
-  // One commit on main, the first, with both files; dev beside it and the default.
+  // On main the README-only start an empty repository needs, then the first commit with both files; dev beside it and the default.
   const head = repo.objects[repo.refs["main"]!]!;
-  expect(head.parents).toEqual([]);
   expect(head.message).toContain("ACP-Project: acme/widget");
   expect(Object.keys(head.tree).sort()).toEqual(["README.md", "docs/PRD.md"]);
   expect(head.tree["README.md"]).toContain("A widget that counts words");
+  expect(head.parents).toHaveLength(1);
+  const start = repo.objects[head.parents[0]!]!;
+  expect([start.parents, Object.keys(start.tree)]).toEqual([[], ["README.md"]]);
   expect(repo.refs["dev"]).toBe(repo.refs["main"]);
   expect(repo.default_branch).toBe("dev");
   expect(repo.private).toBe(true);
@@ -170,9 +174,9 @@ const expectOneProject = (w: World): void => {
   expect(repo.milestones.map((one) => one.title)).toEqual(["First"]);
   expect(repo.issues.map((one) => one.title)).toEqual(["Count the words of one file", "Say what is wrong with a missing file"]);
   expect(repo.issues.every((one) => one.milestone === 1)).toBe(true);
-  for (const branch of ["main", "dev"]) {
-    expect(repo.protection[branch]).toEqual({ allow_force_pushes: false, allow_deletions: false, required_status_checks: null });
-  }
+  // One ruleset of its own against force pushes and deletion of both branches; no protection replaced.
+  expect(repo.rulesets.map((one) => [one.name, one.rules.map((rule) => rule.type), one.conditions.ref_name.include]))
+    .toEqual([["No force push or deletion of main and dev", ["deletion", "non_fast_forward"], ["refs/heads/main", "refs/heads/dev"]]]);
   // Nothing private reached GitHub.
   expect(JSON.stringify(repo)).not.toContain("holidays");
 };
@@ -252,9 +256,56 @@ describe("agentctl project create", () => {
     writeFileSync(join(w.root, "gh.json"), JSON.stringify({ viewer: "acme", repos: { "acme/widget": theirs } }));
     const run = await agentctl(w, ["project", "create", w.file]);
     expect(run.code).toBe(1);
-    expect(run.stderr).toContain("this file did not make it");
+    expect(run.stderr).toContain("did not make it");
     expect(gh(w).repos["acme/widget"]).toEqual(theirs);
   }, 60_000);
+
+  it("leaves untouched an empty repository somebody reserved, one another project made, and one whose visibility differs", async () => {
+    const reserved = world();
+    const empty = { owner: "acme", name: "widget", private: true, description: "Reserved", default_branch: "main", node_id: "R_reserved", created_at: new Date().toISOString(), objects: {}, refs: {}, labels: [], milestones: [], issues: [], protection: {}, rulesets: [] };
+    writeFileSync(join(reserved.root, "gh.json"), JSON.stringify({ viewer: "acme", repos: { "acme/widget": empty } }));
+    const refused = await agentctl(reserved, ["project", "create", reserved.file]);
+    expect(refused.code).toBe(1);
+    expect(refused.stderr).toContain("did not make it");
+    expect(gh(reserved).repos["acme/widget"]).toEqual(empty);
+
+    const other = world(PROJECT.replace("name: widget", "name: widget\nproject: first"));
+    expect((await agentctl(other, ["project", "create", other.file])).code).toBe(0);
+    const made = gh(other);
+    writeFileSync(other.file, PROJECT.replace("name: widget", "name: widget\nproject: second").replace("visibility: private", "visibility: public"));
+    const second = await agentctl(other, ["project", "create", other.file]);
+    expect(second.code).toBe(1);
+    expect(second.stderr).toContain("it made it for project first");
+    expect(gh(other)).toEqual(made);
+
+    writeFileSync(other.file, PROJECT.replace("name: widget", "name: widget\nproject: first").replace("visibility: private", "visibility: public"));
+    const visibility = await agentctl(other, ["project", "create", other.file]);
+    expect(visibility.code).toBe(1);
+    expect(visibility.stderr).toContain("never changes the visibility");
+    expect(gh(other)).toEqual(made);
+  }, 120_000);
+
+  it("leaves a long main as it is and only moves branches forward", async () => {
+    const w = world();
+    expect((await agentctl(w, ["project", "create", w.file])).code).toBe(0);
+    // A hundred and one commits on main since: the first commit is far down, and still an ancestor.
+    const state = gh(w);
+    const repo = state.repos["acme/widget"]!;
+    let head = repo.refs["main"]!;
+    for (let n = 1; n <= 101; n += 1) {
+      const id = `c${String(n).padStart(39, "0")}`;
+      repo.objects[id] = { type: "commit", message: `Release ${n}`, tree: repo.objects[head]!.tree, parents: [head] };
+      head = id;
+    }
+    repo.refs["main"] = head;
+    writeFileSync(join(w.root, "gh.json"), JSON.stringify(state));
+    const before = writes(w);
+    const again = await agentctl(w, ["project", "create", w.file]);
+    expect(again.code, again.stderr).toBe(0);
+    expect(again.stdout).toContain("first commit: there");
+    expect(writes(w)).toBe(before);
+    expect(gh(w).repos["acme/widget"]!.refs["main"]).toBe(head);
+  }, 120_000);
 
   it("refuses private text in the public part, and says each mistake of a broken file at once", async () => {
     const leaked = world(PROJECT.replace("Print the count for a path given on the command line.", "The owner wants this finished before the holidays."));
@@ -304,6 +355,20 @@ describe("agentctl cto create", () => {
     expect(up.code, up.stderr).toBe(0);
     expectOneCto(w, "widget", join(w.root, "projects", "widget"));
   }, 180_000);
+
+  it("resumes the conversation it started, not a new one, when the folder's name has a dot or an underscore", async () => {
+    const w = world(PROJECT.replace("name: widget", "name: wid_get.app"));
+    expect((await agentctl(w, ["project", "create", w.file])).code).toBe(0);
+    expect((await agentctl(w, ["cto", "create", w.file])).code).toBe(0);
+    // The conversation stops, as after a crash; its transcript stays where Claude Code keeps it.
+    stopFakes(w.root);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const again = await agentctl(w, ["cto", "create", w.file]);
+    expect(again.code, again.stderr).toBe(0);
+    const started = launches(w);
+    expect(started.map((one) => one.mode)).toEqual(["new", "resume"]);
+    expect(new Set(started.map((one) => one.uuid)).size).toBe(1);
+  }, 120_000);
 
   it("gives a CTO to a project whose repository is there and that has none, in the checkout it already has", async () => {
     const w = world();

@@ -86,6 +86,7 @@ import { PrReader } from "../flow/pr-reader.ts";
 import { ProjectSettings } from "../flow/project-settings.ts";
 import { StepDelivery, currentHolder } from "../flow/step-delivery.ts";
 import { WorkService } from "../flow/work-service.ts";
+import { LoadService } from "../load/load-service.ts";
 import { EngineSettings } from "../flow/engine-settings.ts";
 import { OwnerNotices } from "../flow/owner-notices.ts";
 import { ghTipReader } from "../flow/pr-reader.ts";
@@ -95,6 +96,8 @@ import { WebhookServer } from "../flow/webhook.ts";
 import { WorkRuns } from "../flow/work-runs.ts";
 import { BoardRunner, BoardSource, execBuzz, tellCtoByOutbox } from "../flow/board-canvas.ts";
 import { IssueCloser } from "../flow/roadmap.ts";
+import { createEngineEffects } from "../flow/effects/engine-effects.ts";
+import type { EffectRunner } from "../flow/effects/runner.ts";
 import type { DaemonFinalizationAuthorities } from "../daemon/finalizer.ts";
 
 export interface ControlPlaneConfig {
@@ -206,6 +209,8 @@ export interface ControlPlaneConfig {
   ghProgram?: string;
   /** The `buzz` CLI and home the board writes canvases and statuses with (`board-canvas.ts`); set by `defaultConfig()` alone. */
   boardBuzz?: { program: string; home: string };
+  /** The module whose `review` the flow engine's review step calls; `src/flow/review/index` when absent. */
+  reviewModule?: string;
   /**
    * #1268 — replaces, in tests, the pinned `commitlore` CLI port a worker turn commits through. Every run that pins a
    * manifest is governed whatever the manifest says (`commitloreRunMode`), so this chooses which CommitLore, never
@@ -375,6 +380,8 @@ export class ControlPlane {
   /** Moves items on what GitHub shows; reads only once the daemon starts it. */
   readonly prReader: PrReader;
   readonly workService: WorkService;
+  /** `heavy` jobs: which start now (PRD §9.3); samples the machine only once the daemon starts it. */
+  readonly loadService: LoadService;
   /** This machine's settings (`settings.json`), the `work run`s, quiet steps, owner notices and the webhook (FLOW_ENGINE_PRD §9). */
   readonly engineSettings: EngineSettings;
   readonly workRuns: WorkRuns;
@@ -385,6 +392,8 @@ export class ControlPlane {
   readonly board: BoardSource;
   readonly boardRunner: BoardRunner;
   readonly issueCloser: IssueCloser;
+  /** The flow engine's own steps: ask, merge, review, run. */
+  readonly workEffects: EffectRunner;
 
   /**
    * The evidence writer capabilities, minted here and nowhere else. Kept in a `#private`
@@ -1015,6 +1024,15 @@ export class ControlPlane {
         tell: tellCtoByOutbox(this.db, this.outbox, this.clock),
       });
       this.issueCloser = new IssueCloser({ ledger: this.work, gh: config.ghProgram === undefined ? null : execGh(config.ghProgram) });
+      this.loadService = new LoadService({ db: this.db, clock: this.clock, ledger: this.work, delivery: this.stepDelivery });
+      this.workEffects = createEngineEffects({
+        db: this.db, ledger: this.work, settings: (repositoryId) => this.workSettings.forRepository(repositoryId), stateDir,
+        ghProgram: config.ghProgram, hermesProgram: () => this.engineSettings.current().hermes, reviewer: config.reviewModule, outbox: this.outbox,
+        afterSettle: (steps) => {
+          afterWrite.deliverOpenSteps();
+          this.prReader.stepsOpened(steps);
+        },
+      });
     } catch (error) {
       this.db.close();
       throw error;
