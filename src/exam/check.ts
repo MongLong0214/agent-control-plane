@@ -2,6 +2,8 @@ import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { basename, join, posix } from "node:path";
 
+import ts from "typescript";
+
 import { graderFiles, loadCases, type ExamCase } from "./case.ts";
 import { applyPatch, closedCopy, isTestPath, missingObjects, placeFiles, removeCopy, runGrader, type Copy } from "./copy.ts";
 import { ExamError, git, readJson, tryGit, writeAtomically } from "./proc.ts";
@@ -44,37 +46,88 @@ const answerPatch = (checkout: string, from: string, to: string, graderPaths: re
   return paths.length === 0 ? "" : git(checkout, ["diff", "--binary", "--no-renames", from, to, "--", ...paths]);
 };
 
-const exported = (source: string, name: string): boolean =>
-  /^export \* from/m.test(source) ||
-  new RegExp(`export\\s+(?:declare\\s+)?(?:default\\s+)?(?:abstract\\s+)?(?:async\\s+)?(?:const|let|var|function\\*?|class|interface|type|enum)\\s+${name}\\b`).test(source) ||
-  new RegExp(`export\\s*(?:type\\s*)?\\{[^}]*\\b${name}\\b[^}]*\\}`).test(source);
+const parse = (path: string, text: string): ts.SourceFile => ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true);
+
+const hasModifier = (node: ts.Node, kind: ts.SyntaxKind): boolean => ts.canHaveModifiers(node) && (ts.getModifiers(node)?.some((one) => one.kind === kind) ?? false);
+
+const bindingNames = (name: ts.BindingName, into: Set<string>): void => {
+  if (ts.isIdentifier(name)) into.add(name.text);
+  else for (const element of name.elements) if (!ts.isOmittedExpression(element)) bindingNames(element.name, into);
+};
+
+/** The names a module exports, read by the compiler's parser; null when it cannot say: a whole module re-exported, or no ES exports. */
+const exportedNames = (path: string, text: string): Set<string> | null => {
+  const names = new Set<string>();
+  for (const statement of parse(path, text).statements) {
+    if (ts.isExportDeclaration(statement)) {
+      if (statement.exportClause === undefined) return null;
+      if (ts.isNamespaceExport(statement.exportClause)) names.add(statement.exportClause.name.text);
+      else for (const element of statement.exportClause.elements) names.add(element.name.text);
+    } else if (ts.isExportAssignment(statement)) {
+      if (statement.isExportEquals) return null;
+      names.add("default");
+    } else if (hasModifier(statement, ts.SyntaxKind.ExportKeyword)) {
+      if (hasModifier(statement, ts.SyntaxKind.DefaultKeyword)) names.add("default");
+      else if (ts.isVariableStatement(statement)) for (const declaration of statement.declarationList.declarations) bindingNames(declaration.name, names);
+      else if ((ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement) || ts.isInterfaceDeclaration(statement) ||
+        ts.isTypeAliasDeclaration(statement) || ts.isEnumDeclaration(statement)) && statement.name !== undefined) names.add(statement.name.text);
+      else if (ts.isModuleDeclaration(statement) && ts.isIdentifier(statement.name)) names.add(statement.name.text);
+    }
+  }
+  return names.size === 0 ? null : names;
+};
+
+/** The names a grader takes from each relative module: named imports, and the properties it reads of a namespace import. */
+const importedNames = (path: string, text: string): { specifier: string; names: string[] }[] => {
+  const file = parse(path, text);
+  const out: { specifier: string; names: string[] }[] = [];
+  for (const statement of file.statements) {
+    if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier) || !/^\.{1,2}\//.test(statement.moduleSpecifier.text)) continue;
+    const bindings = statement.importClause?.namedBindings;
+    if (bindings === undefined) continue;
+    const names: string[] = [];
+    if (ts.isNamedImports(bindings)) {
+      for (const element of bindings.elements) names.push((element.propertyName ?? element.name).text);
+    } else {
+      const namespace = bindings.name.text;
+      const visit = (node: ts.Node): void => {
+        if (ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === namespace) names.push(node.name.text);
+        ts.forEachChild(node, visit);
+      };
+      visit(file);
+    }
+    out.push({ specifier: statement.moduleSpecifier.text, names });
+  }
+  return out;
+};
 
 /**
  * What a build case's grader imports from the project by name that the start state does not have and the request does
  * not name: a model cannot guess a name, so such a case would grade the guess. A module the start lacks counts by its path.
+ * Both files are read by the compiler's parser, so a comment or a string never counts; a module whose exports it cannot
+ * tell excludes nothing.
  */
 export const unnamedImports = (examCase: ExamCase, checkout: string): string[] => {
   const provided = new Set(examCase.grader.files);
   const missing = new Set<string>();
-  const named = (text: string): boolean => examCase.request.includes(text);
+  // A whole word of the request, so that `val` is not named by "value".
+  const named = (text: string): boolean => new RegExp(`(?<![\\w$])${text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w$])`).test(examCase.request);
   for (const file of graderFiles(examCase)) {
     if (!/\.[cm]?[jt]sx?$/.test(file.path)) continue;
-    const text = readFileSync(file.source, "utf8");
-    for (const match of text.matchAll(/import\s+(?:type\s+)?\{([^}]*)\}\s*from\s*["'](\.{1,2}\/[^"']+)["']/g)) {
-      const path = posix.normalize(posix.join(posix.dirname(file.path), match[2]!));
+    for (const { specifier, names } of importedNames(file.path, readFileSync(file.source, "utf8"))) {
+      const path = posix.normalize(posix.join(posix.dirname(file.path), specifier));
       if (provided.has(path)) continue;
       // `./x.js` names `x.ts` in a TypeScript project, as the compiler resolves it.
       const candidates = [path, path.replace(/\.js$/, ".ts"), path.replace(/\.mjs$/, ".mts"), `${path}.ts`, `${path}/index.ts`];
-      const source = candidates.map((one) => tryGit(checkout, ["show", `${examCase.start}:${one}`])).find((one) => one !== null) ?? null;
-      if (source === null) {
+      const found = candidates.map((one) => ({ one, text: tryGit(checkout, ["show", `${examCase.start}:${one}`]) })).find((one) => one.text !== null);
+      if (found === undefined) {
         const bare = path.replace(/\.[cm]?[jt]sx?$/, "");
         if (!named(path) && !named(bare)) missing.add(path);
         continue;
       }
-      for (const raw of match[1]!.split(",")) {
-        const name = raw.replace(/^\s*type\s+/, "").split(/\s+as\s+/)[0]!.trim();
-        if (name !== "" && !exported(source, name) && !named(name)) missing.add(name);
-      }
+      const exported = exportedNames(found.one, found.text!);
+      if (exported === null) continue;
+      for (const name of names) if (!exported.has(name) && !named(name)) missing.add(name);
     }
   }
   return [...missing].sort();

@@ -70,7 +70,7 @@ const world = () => {
 };
 
 afterEach(() => {
-  for (const key of ["FAKE_REVIEWER_PLAN", "ACP_EXAM_CODEX_COMMAND", "ACP_EXAM_CLAUDE_COMMAND", "ACP_REVIEW_CODEX_COMMAND", "ACP_REVIEW_CLAUDE_COMMAND"]) delete process.env[key];
+  for (const key of ["FAKE_REVIEWER_PLAN", "ACP_EXAM_CODEX_COMMAND", "ACP_EXAM_CLAUDE_COMMAND", "ACP_REVIEW_CODEX_COMMAND", "ACP_REVIEW_CLAUDE_COMMAND", "ACP_REVIEW_CLI_MINUTES"]) delete process.env[key];
 });
 
 /** What a review left behind, for a failure message: its records and the ends of what its CLIs printed. */
@@ -112,8 +112,13 @@ describe("a review case", () => {
     // The same answer however often the engine asks: a reviewer it starts again answers alike.
     const found = { reply: { findings: [finding("sh checks/value.sh", { "checks/value.sh": CHECK })] } };
     const plan = w.setPlan("found", { codex: [found, found, found], claude: [found, found, found] });
+    // The engine's own limit for a reviewer run is longer than the exam's.
+    process.env["ACP_REVIEW_CLI_MINUTES"] = "60";
     const right = await new ExamRun(options).run();
     expect(right.results[0]?.why, evidence(right.dir)).toBe('"value.txt holds 2" fails at the change and passes at the fix');
+    const reviewerJobs = (readdirSync(right.dir, { recursive: true }) as string[]).filter((path) => /\/codex\/run-\d+\/pid\.json$/.test(path));
+    expect(reviewerJobs.length).toBeGreaterThan(0);
+    for (const path of reviewerJobs) expect((JSON.parse(readFileSync(join(right.dir, path), "utf8")) as { limitMs: number }).limitMs).toBe(2 * 60_000);
     expect(right.verdict).toMatchObject({ present: { held_out: 1 } });
     // The reviewer saw the change, through the exam's stand-in, in a worktree of the closed copy.
     const [call] = readCalls(plan);

@@ -1,3 +1,5 @@
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 
 import { EXAM_USAGE } from "../../src/cli/exam-command.ts";
@@ -61,5 +63,39 @@ describe("the exam's rules", () => {
 
     const named = await new ExamRun(world.options({ caseIds: ["a"] })).run();
     expect(named.results.map((one) => one.case)).toEqual(["a"]);
+  });
+
+  it("rests a case only on runs of the same case with the same model and effort", async () => {
+    const world = examWorld([{ id: "a", file: "a.mjs", split: "practice" }]);
+    await world.check();
+    expect((await new ExamRun(world.options({ times: 3, parallel: 1 })).run()).results).toHaveLength(3);
+    await expect(new ExamRun(world.options()).run()).rejects.toThrow("no case to run");
+
+    const lowEffort = await new ExamRun(world.options({ choice: { ...world.choice, effort: "low" } })).run();
+    expect(lowEffort.results).toHaveLength(1);
+    const file = join(world.casesDir, "a", "case.yaml");
+    writeFileSync(file, readFileSync(file, "utf8").replace("instead of 0.", "instead of 0. Do not change any other file."));
+    await world.check();
+    expect((await new ExamRun(world.options()).run()).results).toHaveLength(1);
+  });
+
+  it("expects the cost of only the runs still to go when it goes on after a stop", async () => {
+    const world = examWorld([{ id: "a", file: "a.mjs", split: "practice" }]);
+    await world.check();
+    // A model whose first call dies and whose others use a million tokens each.
+    const command = join(world.root, "model");
+    writeFileSync(command, [
+      "#!/bin/sh", "cat >/dev/null", `if mkdir ${JSON.stringify(join(world.root, "first"))} 2>/dev/null; then exit 1; fi`,
+      `echo '{"type":"result","subtype":"success","result":"done","usage":{"input_tokens":1000000}}'`, "",
+    ].join("\n"), { mode: 0o755 });
+    const options = world.options({ choice: { ...world.choice, command }, times: 2, parallel: 1, attempts: 1 });
+    const first = await new ExamRun(options).run();
+    expect(first.results).toHaveLength(1);
+
+    const lines: string[] = [];
+    const resumed = await new ExamRun({ ...options, attempts: 2, out: (line) => lines.push(line) }).run();
+    expect(resumed.run).toBe(first.run);
+    expect(resumed.results).toHaveLength(2);
+    expect(lines.find((line) => line.startsWith("expected cost:"))).toMatch(/^expected cost: about 1\.0M tokens /);
   });
 });

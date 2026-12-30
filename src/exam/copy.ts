@@ -48,8 +48,9 @@ export const missingObjects = (checkout: string, commits: readonly string[]): st
 const commitAll = (dir: string, message: string, date: string): string => {
   // An index from the tree before would trust its sizes and times: a file `git archive` wrote with the same size and the
   // same commit second looks unchanged, and the second commit would repeat the first. Built afresh, every file is read.
+  // Every file here came from the commit's tree, so one its .gitignore matches is added too.
   rmSync(join(dir, ".git", "index"), { force: true });
-  git(dir, ["add", "-A"]);
+  git(dir, ["add", "-A", "--force"]);
   git(dir, ["commit", "-q", "--allow-empty", "--no-verify", "-m", message], { env: { ...AUTHOR, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date } });
   return git(dir, ["rev-parse", "HEAD"]).trim();
 };
@@ -120,8 +121,10 @@ export const isTestPath = (path: string, graderPaths: readonly string[]): boolea
 
 /** The model's changes in the work copy since its start, without tests, as a binary patch. Nothing changes in `work`'s files. */
 export const changesWithoutTests = (work: Copy, graderPaths: readonly string[]): { patch: string; paths: string[]; dropped: string[] } => {
-  // Read every file again: an edit of the same size in the second the copy was made would pass for unchanged.
+  // Read every file again: an edit of the same size in the second the copy was made would pass for unchanged. The index is
+  // the start's tree without its file times, so a tracked file the model's .gitignore now matches stays tracked.
   rmSync(join(work.dir, ".git", "index"), { force: true });
+  git(work.dir, ["read-tree", work.head]);
   git(work.dir, ["add", "-A"]);
   const all = git(work.dir, ["diff", "--cached", "--name-only", "--no-renames", work.head]).split("\n").filter((path) => path.length > 0);
   const paths = all.filter((path) => !isTestPath(path, graderPaths));

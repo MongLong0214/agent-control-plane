@@ -30,11 +30,11 @@ describe("the exam's verdict on a harness candidate", () => {
     await world.check();
   });
 
-  const measure = async (rules: { file: string; when: string[] }[], edit: (brief: string) => string) => {
+  const measure = async (rules: { file: string; when: string[] }[], edit: (brief: string) => string, lines: string[] = []) => {
     world.setScript({ rules: rules.map((rule) => ({ ...rule, request: requestOf(rule.file) })) });
     const log = new HarnessLog(join(world.stateDir, "state.sqlite"));
     try {
-      return await new ExamRun(world.options({ candidate: world.candidate(edit), log })).run();
+      return await new ExamRun(world.options({ candidate: world.candidate(edit), log, out: (line) => lines.push(line) })).run();
     } finally {
       log.close();
     }
@@ -52,10 +52,13 @@ describe("the exam's verdict on a harness candidate", () => {
   const ranHeldOut = (dir: string): boolean => ["a", "b"].some((id) => existsSync(join(dir, "units", id)));
 
   it("does not keep a candidate with the same practice score and the same length, runs no held_out case for it, and logs it", async () => {
-    const report = await measure([{ file: "a.mjs", when: [] }, { file: "c.mjs", when: [] }], (brief) => brief.replace("요청", "부탁"));
+    const lines: string[] = [];
+    const report = await measure([{ file: "a.mjs", when: [] }, { file: "c.mjs", when: [] }], (brief) => brief.replace("요청", "부탁"), lines);
     expect(report.verdict).toMatchObject({ present: { practice: 1 }, candidate: { practice: 1 }, kept: false, stage: "practice" });
     expect(report.verdict!.length.candidate).toBe(report.verdict!.length.present);
     expect(ranHeldOut(report.dir)).toBe(false);
+    // The held_out cases it did not reach were not run, which is not a fail.
+    expect(lines.filter((line) => line.includes("(held_out)"))).toEqual(["a (held_out): present not run, candidate not run", "b (held_out): present not run, candidate not run"]);
     expect(logged().at(-1)).toMatchObject({ kept: false, problem: "a problem", predicted: "a prediction", run: report.run });
   });
 
@@ -103,5 +106,21 @@ describe("the exam's verdict on a harness candidate", () => {
     expect(await runExamCommand(["log"], { stateDir: world.stateDir, stdout, stderr: new PassThrough() })).toBe(0);
     expect(text).toContain("not kept: a problem");
     expect(text).toContain("kept: a problem");
+  });
+});
+
+describe("a harness candidate with no practice case to run", () => {
+  it("does not meet the held_out cases, and says why", async () => {
+    const world = examWorld([{ id: "a", file: "a.mjs", split: "practice" }, { id: "b", file: "b.mjs", split: "held_out" }]);
+    await world.check();
+    // `a` fails three times and rests.
+    expect((await new ExamRun(world.options({ caseIds: ["a"], times: 3, parallel: 1 })).run()).results).toHaveLength(3);
+    const before = world.callsMade().length;
+
+    await expect(new ExamRun(world.options({ candidate: world.candidate((brief) => `${brief}\nOne more line.\n`) })).run())
+      .rejects.toThrow("a candidate meets the held_out cases only after it did better on practice ones, and no practice case runs: a rests");
+    await expect(new ExamRun(world.options({ caseIds: ["b"], candidate: world.candidate((brief) => `${brief}\nOne more line.\n`) })).run())
+      .rejects.toThrow(/no practice case runs$/);
+    expect(world.callsMade()).toHaveLength(before);
   });
 });

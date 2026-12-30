@@ -44,6 +44,20 @@ describe("exam check", () => {
     expect(world.callsMade()).toHaveLength(1);
   });
 
+  it("reads a grader's imports as the language does: a comment excludes nothing, a part of a word names nothing, a namespace's names count", async () => {
+    const world = examWorld([
+      { id: "commented", file: "a.mjs", split: "practice", grader: '// import { oldName } from "../src/a.mjs";\nimport { value } from "../src/a.mjs";\nif (value !== 1) process.exit(1);\n' },
+      { id: "part-of-a-word", file: "b.mjs", split: "practice", grader: 'import { val } from "../src/b.mjs";\nif (val !== 1) process.exit(1);\n', answerText: "export const value = 1;\nexport const val = 1;\n" },
+      { id: "namespace", file: "c.mjs", split: "practice", grader: 'import * as widget from "../src/c.mjs";\nif (widget.guessed !== 1) process.exit(1);\n', answerText: "export const value = 1;\nexport const guessed = 1;\n" },
+    ]);
+    const results = await runCheck({ stateDir: world.stateDir, casesDir: world.casesDir, caseId: null, checkout: () => world.repo, out: () => undefined });
+    expect(Object.fromEntries(results.map((one) => [one.id, one.ok ? "counts" : one.why]))).toEqual({
+      commented: "counts",
+      "part-of-a-word": "the request does not name what its grader imports: val",
+      namespace: "the request does not name what its grader imports: guessed",
+    });
+  });
+
   it("says a case is ungradeable when a partial clone lacks its objects, and fetches nothing into that checkout", async () => {
     const world = examWorld([{ id: "good", file: "a.mjs", split: "held_out" }]);
     execFileSync("git", ["-C", world.repo, "config", "uploadpack.allowFilter", "true"]);

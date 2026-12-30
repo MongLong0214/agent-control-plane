@@ -3,7 +3,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, expect, it } from "vitest";
 
-import { closedCopy, removeCopy } from "../../src/exam/copy.ts";
+import { changesWithoutTests, closedCopy, removeCopy } from "../../src/exam/copy.ts";
 import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
 
 afterAll(cleanupTempDirs);
@@ -40,5 +40,35 @@ it("keeps the change between its two commits when a file keeps its size within o
     expect(git(copy.dir, "log", "--format=%s")).toBe("update\ninitial\n");
   } finally {
     removeCopy(copy);
+  }
+});
+
+/** A change that adds a .gitignore matching a file it also edits: the file stays in the review's change and the model's patch. */
+it("keeps a tracked file that a new .gitignore matches, in the second commit and in the model's changes", () => {
+  const repo = join(tempDir("acp-exam-copy-"), "widget");
+  mkdirSync(repo);
+  git(repo, "init", "-q", "-b", "main");
+  writeFileSync(join(repo, "value.txt"), "one");
+  git(repo, "add", "-A");
+  git(repo, "commit", "-q", "-m", "base");
+  const base = git(repo, "rev-parse", "HEAD").trim();
+  writeFileSync(join(repo, ".gitignore"), "*.txt\n");
+  writeFileSync(join(repo, "value.txt"), "second");
+  git(repo, "add", "-A");
+  git(repo, "commit", "-q", "-m", "change");
+  const start = git(repo, "rev-parse", "HEAD").trim();
+
+  const review = closedCopy({ checkout: repo, name: "widget", commit: start, base });
+  const build = closedCopy({ checkout: repo, name: "widget", commit: base });
+  try {
+    expect(git(review.dir, "show", "HEAD:value.txt")).toBe("second");
+    writeFileSync(join(build.dir, ".gitignore"), "*.txt\n");
+    writeFileSync(join(build.dir, "value.txt"), "second");
+    const changes = changesWithoutTests(build, []);
+    expect(changes.paths.sort()).toEqual([".gitignore", "value.txt"]);
+    expect(changes.patch).toContain("+second");
+  } finally {
+    removeCopy(review);
+    removeCopy(build);
   }
 });

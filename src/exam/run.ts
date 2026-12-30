@@ -3,7 +3,7 @@ import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statS
 import { basename, join } from "node:path";
 
 import { buildPrompt } from "./brief.ts";
-import { checkedOk } from "./check.ts";
+import { caseDigest, checkedOk } from "./check.ts";
 import { graderFiles, harnessFiles, harnessLength, loadCases, type BuildCase, type ExamCase, type ReviewCase } from "./case.ts";
 import { applyPatch, changesWithoutTests, closedCopy, newRoot, placeFiles, removeCopy, runGrader, runSetup, type Copy } from "./copy.ts";
 import {
@@ -97,6 +97,8 @@ interface Plan {
   again: string[] | null;
   /** The digest of the present harness, by which later runs know which results were its baseline. */
   harness: string;
+  /** Each case's digest as it was run, so that an edited case does not rest on results of its earlier form. */
+  digests: Record<string, string>;
 }
 
 const sha256 = (text: string): string => createHash("sha256").update(text).digest("hex");
@@ -169,7 +171,10 @@ export class ExamRun {
     for (const line of skipped) options.out(`left out: ${line}`);
     // A case named on the command line runs whatever its history; the others rest once they are settled.
     const past = pastResults(options.stateDir);
-    const resting = restingCases(past, harnessDigest(options.flowsDir));
+    const resting = restingCases(past, {
+      harness: harnessDigest(options.flowsDir), model: options.choice.model, effort: options.choice.effort,
+      digests: Object.fromEntries(usable.map((one) => [one.id, caseDigest(one)])),
+    });
     const cases = usable.filter((one) => {
       const rest = resting.get(one.id);
       if (rest === undefined || options.caseIds?.includes(one.id)) return true;
@@ -179,6 +184,10 @@ export class ExamRun {
     if (cases.length === 0) throw new ExamError("no case to run");
     if (options.candidate !== null && !cases.some((one) => one.split === "held_out")) {
       throw new ExamError("a candidate is judged on held_out cases, and none is selected");
+    }
+    if (options.candidate !== null && !cases.some((one) => one.split === "practice")) {
+      const resting = usable.filter((one) => one.split === "practice" && !cases.includes(one)).map((one) => one.id);
+      throw new ExamError(`a candidate meets the held_out cases only after it did better on practice ones, and no practice case runs${resting.length > 0 ? `: ${resting.join(", ")} rest${resting.length === 1 ? "s" : ""}` : ""}`);
     }
 
     this.open(cases, options);
@@ -197,7 +206,9 @@ export class ExamRun {
     options.out(`${units.length} model runs: ${cases.length} cases × ${plan.times} times × ${conditions.length} harness${conditions.length === 1 ? "" : "es"}` +
       `${first.length > 0 ? ` (${first.length} on the practice cases first, the held_out ones only if the candidate does better there)` : ""}, ` +
       `${options.choice.model} (${options.choice.effort}), ${options.parallel} at once${options.checkSandbox ? ", after one short check of the sandbox" : ""}; files in ${this.#dir}`);
-    const expected = expectation(past, units.map((unit) => unit.examCase.id));
+    // Only what is still to run: a run that goes on has results already, and the cases measured again add theirs.
+    const again = plan.again === null ? [] : unitsOf(cases.filter((one) => plan.again!.includes(one.id)), plan.times + 1, plan.times * 2);
+    const expected = expectation(past, [...units, ...again].filter((unit) => !existsSync(this.resultPath(unit))).map((unit) => unit.examCase.id));
     options.out(expected === null
       ? "expected cost: unknown, no earlier run to go by"
       : `expected cost: about ${(expected.tokens / 1e6).toFixed(1)}M tokens and ${(expected.minutes / 60).toFixed(1)} hours of model time ` +
@@ -205,7 +216,11 @@ export class ExamRun {
     if (options.candidate !== null) {
       options.log?.begin(plan.id, { problem: options.candidate.problem, change: options.candidate.text, predicted: options.candidate.prediction }, plan.at);
     }
-    if (cases.some((one) => one.grade === "review")) sandboxReviewers(join(this.#dir, "bin"));
+    if (cases.some((one) => one.grade === "review")) {
+      sandboxReviewers(join(this.#dir, "bin"));
+      // The engine's reviewer reads its time limit here: a review case has the exam's minutes, as a build case does.
+      process.env["ACP_REVIEW_CLI_MINUTES"] = String(options.minutes);
+    }
     if (options.checkSandbox && units.some((unit) => !existsSync(this.resultPath(unit)))) this.checkSandbox();
 
     let verdict: Verdict | null = null;
@@ -285,6 +300,7 @@ export class ExamRun {
       this.#plan = {
         id, digest, at: at.toISOString(), cases: ids, times: options.times, model: options.choice.model, effort: options.choice.effort,
         candidate: options.candidate, again: null, harness: harnessDigest(options.flowsDir),
+        digests: Object.fromEntries(cases.map((one) => [one.id, caseDigest(one)])),
       };
       writeAtomically(join(this.#dir, "plan.json"), JSON.stringify(this.#plan, null, 2));
     }
@@ -474,7 +490,8 @@ export class ExamRun {
   private summary(cases: ExamCase[], conditions: Condition[], verdict: Verdict, results: UnitResult[]): void {
     const out = this.#options.out;
     for (const one of this.perCase(cases, conditions)) {
-      const mark = (runs: readonly boolean[]): string => `${runs.map((run) => (run ? "+" : "-")).join("")} ${passes(runs) ? "pass" : "fail"}`;
+      // A held_out case a candidate did not reach was not run, which is not a fail.
+      const mark = (runs: readonly boolean[]): string => runs.length === 0 ? "not run" : `${runs.map((run) => (run ? "+" : "-")).join("")} ${passes(runs) ? "pass" : "fail"}`;
       out(`${one.id} (${one.split}): present ${mark(one.present)}${one.candidate === null ? "" : `, candidate ${mark(one.candidate)}`}`);
     }
     const minutes = results.reduce((sum, one) => sum + one.minutes, 0);

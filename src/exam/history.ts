@@ -13,6 +13,10 @@ export interface PastResult {
   run: string;
   /** The digest of the present harness the run measured; null for a run from before it was recorded. */
   harness: string | null;
+  model: string | null;
+  effort: string | null;
+  /** The digest of the case as it was run (`caseDigest`); null for a run from before it was recorded. */
+  digest: string | null;
   /** The run reached its verdict. */
   finished: boolean;
   case: string;
@@ -27,7 +31,7 @@ export const pastResults = (stateDir: string): PastResult[] => {
   if (!existsSync(root)) return [];
   const out: PastResult[] = [];
   for (const run of readdirSync(root).sort()) {
-    const plan = readJson<{ harness?: string }>(join(root, run, "plan.json"));
+    const plan = readJson<{ harness?: string; model?: string; effort?: string; digests?: Record<string, string> }>(join(root, run, "plan.json"));
     const units = join(root, run, "units");
     if (plan === null || !existsSync(units)) continue;
     const finished = existsSync(join(root, run, "verdict.json"));
@@ -37,7 +41,8 @@ export const pastResults = (stateDir: string): PastResult[] => {
         const result = readJson<{ case: string; condition: "present" | "candidate"; passed: boolean; minutes: number; usage: Usage }>(join(units, id, file));
         if (result === null) continue;
         out.push({
-          run, harness: plan.harness ?? null, finished, case: result.case, condition: result.condition, passed: result.passed,
+          run, harness: plan.harness ?? null, model: plan.model ?? null, effort: plan.effort ?? null, digest: plan.digests?.[result.case] ?? null,
+          finished, case: result.case, condition: result.condition, passed: result.passed,
           minutes: result.minutes, tokens: totalTokens(result.usage),
         });
       }
@@ -50,14 +55,17 @@ export const pastResults = (stateDir: string): PastResult[] => {
 export const BASELINE_RUNS = 3;
 
 /**
- * Cases that always passed or never passed in at least three runs of this present harness, in runs that reached their
- * verdict: they say nothing about a candidate, so they rest. Unfinished runs do not count, so that a run started again
- * keeps the cases it began with.
+ * Cases that always passed or never passed in at least three runs of this present harness, with the same model and effort
+ * and the case as it is now, in runs that reached their verdict: they say nothing about a candidate, so they rest.
+ * Unfinished runs do not count, so that a run started again keeps the cases it began with.
  */
-export const restingCases = (past: readonly PastResult[], harness: string): Map<string, { passed: boolean; runs: number }> => {
+export const restingCases = (
+  past: readonly PastResult[], now: { harness: string; model: string; effort: string; digests: Readonly<Record<string, string>> },
+): Map<string, { passed: boolean; runs: number }> => {
   const byCase = new Map<string, boolean[]>();
   for (const one of past) {
-    if (!one.finished || one.harness !== harness || one.condition !== "present") continue;
+    if (!one.finished || one.condition !== "present" || one.harness !== now.harness || one.model !== now.model || one.effort !== now.effort) continue;
+    if (one.digest === null || one.digest !== now.digests[one.case]) continue;
     byCase.set(one.case, [...(byCase.get(one.case) ?? []), one.passed]);
   }
   const resting = new Map<string, { passed: boolean; runs: number }>();
