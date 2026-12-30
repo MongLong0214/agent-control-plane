@@ -52,6 +52,11 @@ export const MessageKind = {
    * is never carried from one to the next; a CTO's channel shows it and the daemon settles it like every other in-band row.
    */
   WORK_STEP: "WORK_STEP",
+  /**
+   * Something a CTO is told and has only to read (docs/prd/FLOW_ENGINE_PRD.md §9.2): a job of the conversation it took
+   * over from has ended. It names no run; its payload is `{ notice, text }`. Its channel shows it once.
+   */
+  CTO_NOTICE: "CTO_NOTICE",
 } as const;
 export type MessageKind = (typeof MessageKind)[keyof typeof MessageKind];
 

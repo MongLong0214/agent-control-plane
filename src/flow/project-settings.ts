@@ -15,6 +15,9 @@ import { copyPath, defaultConfigDir } from "./repo-config.ts";
  *
  *   ci: none          the repository has no CI; a pull request with no checks passes
  *   cto: <project id> another project's CTO does this repository's work
+ *   setup: <command>  a shell line a review runs first in each fresh worktree, for example an install
+ *   review_minutes: N how long one review reproduction may run; 10 when absent
+ *   clean: [<path>]   ignored paths, relative to the repository, the disk clean-up removes whatever their age
  *
  * Read like a flow file: again when its mtime, size or inode changes; one that does not read or parse keeps the last good
  * one in use and is reported once per change. No file is no setting.
@@ -23,15 +26,25 @@ import { copyPath, defaultConfigDir } from "./repo-config.ts";
 export interface WorkSettings {
   ci: "none" | null;
   cto: string | null;
+  setup?: string | null;
+  reviewMinutes?: number | null;
+  clean: readonly string[];
 }
 
-export const NO_SETTINGS: WorkSettings = Object.freeze({ ci: null, cto: null });
+export const NO_SETTINGS: WorkSettings = Object.freeze({ ci: null, cto: null, clean: Object.freeze([]) });
 
-const schema = z.object({ ci: z.literal("none").optional(), cto: z.string().trim().min(1).optional() }).strict();
+const schema = z.object({
+  ci: z.literal("none").optional(),
+  cto: z.string().trim().min(1).optional(),
+  setup: z.string().trim().min(1).optional(),
+  review_minutes: z.number().positive().optional(),
+  clean: z.array(z.string().trim().min(1)).optional(),
+}).strict();
 
 type Parsed = { ok: true; settings: WorkSettings } | { ok: false; problem: string };
 
-const parseSettings = (text: string): Parsed => {
+/** The settings a `work.yaml` text holds, or why it does not read. */
+export const parseSettings = (text: string): Parsed => {
   let raw: unknown;
   try {
     raw = parse(text);
@@ -43,7 +56,16 @@ const parseSettings = (text: string): Parsed => {
     const issue = parsed.error.issues[0]!;
     return { ok: false, problem: `${issue.path.join(".") || "settings"}: ${issue.message}` };
   }
-  return { ok: true, settings: Object.freeze({ ci: parsed.data.ci ?? null, cto: parsed.data.cto ?? null }) };
+  return {
+    ok: true,
+    settings: Object.freeze({
+      ci: parsed.data.ci ?? null,
+      cto: parsed.data.cto ?? null,
+      setup: parsed.data.setup ?? null,
+      reviewMinutes: parsed.data.review_minutes ?? null,
+      clean: Object.freeze(parsed.data.clean ?? []),
+    }),
+  };
 };
 
 /** Why a `work.yaml` text does not read, or null: also checked before a copy from GitHub keeps it. */

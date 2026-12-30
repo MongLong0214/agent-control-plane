@@ -106,7 +106,7 @@ export class StepDelivery {
    * go on as it is (`problem`), the project's CTO or the CEO. Null for a step whose item is gone.
    */
   briefOf(step: WorkStep & { projectId: string }): {
-    roleKey: string | null; problem: boolean; kind: string | null; input: StepBriefInput;
+    roleKey: string | null; problem: boolean; kind: string | null; nodes: string[]; input: StepBriefInput;
     /** The line a step says when it is the first shown while its repository's own flows are unread (`FlowLookup.unread`). */
     unread(): string | null;
   } | null {
@@ -129,6 +129,7 @@ export class StepDelivery {
       roleKey,
       problem: problem !== null,
       kind: node?.kind ?? null,
+      nodes: flow === null ? [] : [...Object.keys(flow.nodes), "ceo"],
       input: {
         step: { id: step.id, node: step.node },
         item: { id: item.id, title: item.title, projectId: item.projectId, flow: item.flow, vars: item.vars, pr: item.pr, createdAt: item.createdAt },

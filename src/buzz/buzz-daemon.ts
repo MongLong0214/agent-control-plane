@@ -1,4 +1,5 @@
 import { readBuzzSubscriberConfig } from "./buzz-mention-subscriber.ts";
+import { watchSubscriberConfig } from "./subscriber-config-watch.ts";
 import { CanonicalSessionRegistry } from "../registry/canonical-session-registry.ts";
 import { ProvisionedSessionRuntime } from "../runtime/provisioned-session-runtime.ts";
 import { randomUUID } from "node:crypto";
@@ -1320,6 +1321,8 @@ export const startDaemonBuzzMentionSubscriber = (
     return true;
   };
   reconcileManaged();
+  // A CTO made while the daemon runs (`agentctl cto create`) adds its identity to the file: heard without a restart.
+  const unwatch = watchSubscriberConfig(stateDir, () => void reconcileManaged());
   const residentSubscriberReady = (allocation: {projectId:string},pubkey:string): boolean => Boolean(pubkey && handle.deliveryEligibility({actorId:pubkey,roleKey:roleKeyFor(Role.PRIMARY_CTO,{projectId:allocation.projectId})})?.eligible && handle.replies.ready(pubkey));
   cp.residentProjects.attachSubscriber(async (allocation,pubkey) => {
     if (!reconcileManaged()) return false;
@@ -1330,6 +1333,7 @@ export const startDaemonBuzzMentionSubscriber = (
   const closing: BuzzMentionSubscriberHandle = {
     ...handle,
     close: () => {
+      unwatch();
       channelQueue.close();
       closeSubscriber();
     },

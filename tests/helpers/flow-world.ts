@@ -88,6 +88,8 @@ export const flowWorld = async (options: { configDir?: boolean } = {}) => {
   };
   const settings: StallSettings = { quietMinutes: 60, capMinutes: 180 };
   const activity = new Map<string, SessionActivity>();
+  /** Roles whose session's process is proven gone. */
+  const gone = new Set<string>();
   const runs = { runningSteps: new Set<string>(), ends: new Map<string, string>() };
   const make = () => {
     const flows = new FlowSource({ db, configDir, onProblem: () => undefined });
@@ -103,6 +105,7 @@ export const flowWorld = async (options: { configDir?: boolean } = {}) => {
       db, clock, outbox: core.outbox, ledger, delivery, settings: () => settings,
       activity: (roleKey) => activity.get(roleKey) ?? "unknown",
       runs: { running: (step) => runs.runningSteps.has(step), lastEnd: (step) => runs.ends.get(step) ?? null },
+      gone: (roleKey) => gone.has(roleKey),
       onProblem: (problem) => problems.push(problem),
     });
     return { flows, ledger, delivery, reader, service, stall };
@@ -110,7 +113,7 @@ export const flowWorld = async (options: { configDir?: boolean } = {}) => {
   const engine = make();
   await engine.reader.start();
   return {
-    core, db, clock, gh, tips, calls, problems, settings, activity, runs, make, configDir, checkouts, ...engine,
+    core, db, clock, gh, tips, calls, problems, settings, activity, gone, runs, make, configDir, checkouts, ...engine,
     setOverride: (next: Override | null) => { override = next; },
     /** Adds or changes a pull request: by the owner, ready, opened now, unless said otherwise. */
     pull: (number: number, more: Partial<FakePull> = {}, repo = "acme/widget"): FakePull => {
