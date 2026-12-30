@@ -474,7 +474,7 @@ export class DiskClean {
 
   /**
    * Null when the table below rebuilds the folder and nothing in it is more than that: no git repository of its own, and in
-   * a `dist` no installer, archive or media, which are a product. Otherwise why it stays.
+   * a `dist` or a Rust bundle no installer, archive or media, which are a product. Otherwise why it stays.
    */
   async #kept(folder: string, ignoredFiles: Set<string> | null): Promise<string | null> {
     if (!(await this.#rebuilt(folder, ignoredFiles))) return UNKNOWN;
@@ -483,10 +483,17 @@ export class DiskClean {
     const git = await this.#ports.run("find", [folder, ...cloned, "-name", ".git", "-print", "-quit"]);
     if (git.code !== 0) return `what is in it cannot be read: ${firstLine(git)}`;
     if (git.stdout.trim() !== "") return `it holds a git repository, ${relative(folder, dirname(git.stdout.trim())) || "."}`;
-    if (basename(folder) !== "dist") return null;
+    // Xcode keeps a test run only as an `.xcresult` in DerivedData; Tauri puts its installers into `target/**/bundle`.
+    if (basename(folder) === "DerivedData") {
+      const kept = await this.#ports.run("find", [folder, "-type", "d", "(", "-name", "*.xcresult", "-o", "-name", "*.xcarchive", ")", "-print", "-quit"]);
+      if (kept.code !== 0) return `what is in it cannot be read: ${firstLine(kept)}`;
+      return kept.stdout.trim() === "" ? null : `it holds ${basename(kept.stdout.trim())}, a test result or an archive`;
+    }
+    const where = basename(folder) === "dist" ? [] : basename(folder) === "target" ? ["-path", "*/bundle/*"] : null;
+    if (where === null) return null;
     const products = PRODUCTS.flatMap((extension, at) => [...(at === 0 ? [] : ["-o"]), "-iname", `*.${extension}`]);
     const product = await this.#ports.run("find", [
-      folder, "(", "(", "-type", "f", "(", ...products, ")", ")", "-o", "(", "-type", "d", "(", "-iname", "*.app", "-o", "-iname", "*.xcarchive", ")", ")", ")", "-print", "-quit",
+      folder, ...where, "(", "(", "-type", "f", "(", ...products, ")", ")", "-o", "(", "-type", "d", "(", "-iname", "*.app", "-o", "-iname", "*.xcarchive", ")", ")", ")", "-print", "-quit",
     ]);
     if (product.code !== 0) return `what is in it cannot be read: ${firstLine(product)}`;
     return product.stdout.trim() === "" ? null : `it holds ${basename(product.stdout.trim())}, an installer, archive or media, which may be a product`;
