@@ -236,7 +236,7 @@ describe("the old conversation's channel after the role moved", () => {
       await old.relay.drain();
       await old.relay.drain();
       expect(old.shown).toHaveLength(2);
-      expect(old.shown[1]!.meta).toMatchObject({ principal: "acp", kind: "CTO_NOTICE", message_id: `handover-moved:${OLD}:${NEW}` });
+      expect(old.shown[1]!.meta).toMatchObject({ principal: "acp", kind: "CTO_NOTICE", message_id: `handover-moved:${OLD}` });
       expect(old.shown[1]!.content).toContain("has moved to a new conversation (" + NEW + ")");
       expect(old.shown[1]!.content).toContain("when something of yours ends, end the turn without doing anything about it");
       expect(old.shown.some((one) => one.meta["event_id"] === b.event.id)).toBe(false);

@@ -1111,6 +1111,10 @@ const freshPlan = (ports: CtoPorts, record: CtoRecord): CtoStep[] => {
   };
   /** Where this start moved the handoff to, once it did. */
   let handoffAside: string | null = null;
+  // The launcher the old conversation was started from, as it is before this start writes the new one's: put back by the
+  // undo, so the old CTO's own end is read against its own launch and not taken for a crash of the one that failed.
+  const launcherPath = canonicalLauncherOf(ports, projectId);
+  const launcherBefore = !resident && ports.files.exists(launcherPath) ? ports.files.read(launcherPath) : null;
   /** A start that failed, undone: nothing has changed for the old conversation, unless the role reached the new one after all. */
   const undo = async (): Promise<void> => {
     const to = nextOf();
@@ -1144,6 +1148,9 @@ const freshPlan = (ports: CtoPorts, record: CtoRecord): CtoStep[] => {
       if (to === null || ports.state.pendingTransfer(projectId)?.to !== to) return;
       const cancelled = await ports.operator.request("canonicalCto.cancelTransfer", { projectId, fromSessionUuid: old, toSessionUuid: to }, `cto:${ports.newUuid()}`).catch(() => null);
       if (!cancelled?.allowed) ports.write({ warning: `the pending transfer to ${to} could not be withdrawn (${cancelled?.message ?? "no answer"}); after 30 minutes it explains nothing any more` });
+    });
+    await part(() => {
+      if (launcherBefore !== null && ports.files.read(launcherPath) !== launcherBefore) ports.files.replace(launcherPath, launcherBefore, 0o700);
     });
     // The handoff moved aside for this start goes back, so the next try reads it again.
     await part(() => {
@@ -1881,10 +1888,13 @@ export const openHandoverStore = async (databasePath: string): Promise<HandoverS
       return row ? handoverOf(row) : null;
     }),
     record: (row) => withDb((db) => {
+      // A new start of the same old conversation whose role never moved opens its record again: a first switch that never
+      // finished (closed after the half hour) must not keep the follower from the second.
       db.prepare(`INSERT INTO cto_handovers (conversation, project_id, next_conversation, pid, start_token, tmux, transcript, socket, open_json, created_at)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(conversation) DO UPDATE SET next_conversation = excluded.next_conversation, pid = excluded.pid, start_token = excluded.start_token,
-            tmux = excluded.tmux, transcript = excluded.transcript, socket = excluded.socket, open_json = excluded.open_json, created_at = excluded.created_at
+            tmux = excluded.tmux, transcript = excluded.transcript, socket = excluded.socket, open_json = excluded.open_json, created_at = excluded.created_at,
+            finished_at = NULL, finish_reason = NULL, told_json = '[]'
           WHERE cto_handovers.moved_at IS NULL`)
         .run(row.conversation, row.projectId, row.next, row.pid, row.startToken, row.tmux, row.transcript, row.socket, JSON.stringify(row.open), row.createdAt);
     }),
