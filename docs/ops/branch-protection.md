@@ -10,11 +10,10 @@ that the repository protect itself before any later wave's "green" means anythin
 
 The CI workflow is `project-ci` (`.github/workflows/ci.yml`), and **the bare `verify` check is the
 required status check context** — that is a job check name GitHub reports, not the workflow name.
-`checks` runs typecheck, lint and build; `tests` runs the whole suite in one macOS job on Node
-22.23.2, the runtime the daemon is deployed on; `verify` needs both, runs under `if: always()`, and
-passes only when both succeeded. On a push to main `tests` is skipped: `pnpm merge` lands only a head
-that contains main and passed, so the tree was tested already. The component checks are not
-branch-protection contexts; the required context remains `verify` with GitHub Actions App id
+`checks` runs typecheck, lint and build; `tests` runs the suite in two Linux shards on Node 22.23.2,
+the runtime the daemon is deployed on, for pull requests and for main after each merge; `verify` needs
+both, runs under `if: always()`, and passes only when both succeeded. `tests/macos` runs by hand with
+`pnpm test:macos`. The component checks are not branch-protection contexts; the required context remains `verify` with GitHub Actions App id
 `15368`.
 
 Applying this is an owner action: it changes repository settings.
@@ -139,7 +138,7 @@ gh api -X PUT repos/MongLong0214/agent-control-plane/branches/main/protection --
 
 Integration currently lands verified work by merging locally and pushing to `main`. Once this is
 active that stops working by design, and every subsequent merge goes through a pull request whose
-`verify` check must pass — roughly one CI run per merge on a `macos-15` runner.
+`verify` check must pass — roughly one CI run per merge.
 
 That is the contract the closeout asks for, and it is also the exit evidence Wave 0 wants ("fresh PR
 에서 모든 required CI green").
