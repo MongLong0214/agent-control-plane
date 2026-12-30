@@ -117,7 +117,7 @@ describe("the channel server meets Claude Code's channel contract", () => {
     expect(CHANNEL_INSTRUCTIONS).not.toMatch(/untrusted|sender_role|trust=/u);
     expect(CHANNEL_INSTRUCTIONS).toMatch(/The owner outranks the CEO\./u);
     expect(CHANNEL_INSTRUCTIONS).toMatch(/follow the owner.s without asking anyone, and post a report threaded under the CEO.s message/u);
-    expect(CHANNEL_INSTRUCTIONS).toMatch(/Under an owner message, reply only with report; never wait for an answer\./u);
+    expect(CHANNEL_INSTRUCTIONS).toMatch(/Under an owner message every reply is sent as a report, whatever kind you give; never wait for an answer\./u);
     expect(CHANNEL_INSTRUCTIONS).not.toMatch(/conflict/u);
     // #1441: the channel is the only way these messages arrive; there is no pull tool to point at.
     expect(CHANNEL_INSTRUCTIONS).not.toMatch(/role_owner_message/u);

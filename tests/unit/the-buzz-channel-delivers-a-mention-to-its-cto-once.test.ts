@@ -223,18 +223,49 @@ describe("a reply is the CTO's own, to a message it was shown, in that message's
     expect(h.receipts.some((r) => r.type === "replied")).toBe(false);
   });
 
-  it("answers an owner message only with report, by the principal the message was shown as, across a restart", async () => {
+  it("sends whatever kind it is given under an owner message as a report, by the principal the message was shown as, across a restart", async () => {
     const h = harness();
     const connection = await h.connect();
     const ordered = mention(owner, "ship it");
     await h.ring(rowOf(ordered, "owner"));
-    await expect(h.relay.reply({ room: ROOM, eventId: ordered.id, kind: "question", text: "sure?" }))
-      .resolves.toMatchObject({ ok: false, reason: expect.stringMatching(/only kind is report/u) });
+    const first = h.relay.reply({ room: ROOM, eventId: ordered.id, kind: "question", text: "sure?" });
+    const [, sent] = await h.published(connection);
+    expect(sent.tags).toContainEqual(["acp-kind", "report"]);
+    connection.push(["OK", sent.id, true, ""]);
+    await expect(first).resolves.toMatchObject({ ok: true, eventId: sent.id });
     const restarted = harness({ state: h.saved.at(-1)! });
-    await restarted.connect();
-    await expect(restarted.relay.reply({ room: ROOM, eventId: ordered.id, kind: "ruling_request", text: "sure?" }))
-      .resolves.toMatchObject({ ok: false, reason: expect.stringMatching(/only kind is report/u) });
-    expect(connection.sent.filter((f) => f[0] === "EVENT")).toEqual([]);
+    const again = await restarted.connect();
+    const second = restarted.relay.reply({ room: ROOM, eventId: ordered.id, kind: "ruling_request", text: "and this one?" });
+    const [, resent] = await restarted.published(again);
+    expect(resent.tags).toContainEqual(["acp-kind", "report"]);
+    again.push(["OK", resent.id, true, ""]);
+    await expect(second).resolves.toMatchObject({ ok: true });
+  });
+
+  it("answers a message three days old while the daemon still holds it open, and not once it is closed", async () => {
+    const h = harness();
+    const connection = await h.connect();
+    const old = mention(ceo, "three days ago: which region?", 1_001);
+    await h.ring(rowOf(old));
+    h.scheduler.advance(3 * 24 * 60 * 60 * 1000);
+    // A later message is shown and saved; the channel forgets what went quiet for longer than its retention.
+    await h.ring(rowOf(mention(ceo, "today", 1_002)));
+    expect(h.saved.at(-1)!.events.some(([id]) => id === old.id)).toBe(false);
+
+    const pending = h.relay.reply({ room: ROOM, eventId: old.id, kind: "report", text: "eu-west" });
+    const [, event] = await h.published(connection);
+    expect(event.tags).toContainEqual(["e", old.id, "", "reply"]);
+    connection.push(["OK", event.id, true, ""]);
+    await expect(pending).resolves.toMatchObject({ ok: true });
+
+    // Closed (no longer in the daemon's queue) and forgotten: there is nothing left to answer.
+    const closed = mention(ceo, "closed long ago", 1_003);
+    await h.ring(rowOf(closed));
+    h.rows.splice(h.rows.findIndex((row) => row.event?.id === closed.id), 1);
+    h.scheduler.advance(3 * 24 * 60 * 60 * 1000);
+    await h.ring(rowOf(mention(ceo, "later", 1_004)));
+    await expect(h.relay.reply({ room: ROOM, eventId: closed.id, kind: "report", text: "x" }))
+      .resolves.toMatchObject({ ok: false, reason: "that event was not received on this channel" });
   });
 
   it("has no reply argument that picks a key: the only signer is the one it was built with", () => {

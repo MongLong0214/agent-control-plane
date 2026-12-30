@@ -4636,6 +4636,22 @@ CREATE TABLE IF NOT EXISTS work_effects (
   UNIQUE (step_id, kind)
 );
 
+-- A CTO's question to the CEO, open until a later post in its room answers it (src/buzz/cto-question-reminders.ts).
+CREATE TABLE IF NOT EXISTS cto_questions (
+  event_id    TEXT PRIMARY KEY,
+  role_key    TEXT NOT NULL,
+  room        TEXT NOT NULL,
+  kind        TEXT NOT NULL,
+  guessed     INTEGER NOT NULL CHECK (guessed IN (0,1)),
+  asked_at    INTEGER NOT NULL,
+  text        TEXT NOT NULL,
+  asker       TEXT NOT NULL,
+  reminded_at TEXT,
+  reminders   INTEGER NOT NULL DEFAULT 0,
+  closed_at   TEXT,
+  closed_by   TEXT
+);
+CREATE INDEX IF NOT EXISTS cto_questions_open ON cto_questions(room) WHERE closed_at IS NULL;
 -- ---------------------------------------------------------------------------
 -- work_goals, work_unlinked_prs, work_board_sent, work_changes  (FLOW_ENGINE_PRD §9.1, v63)
 --   The roadmap's goals; the owner's open pull requests no item is linked to, as

@@ -2,7 +2,7 @@ import { chmodSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { finalizeEvent, generateSecretKey, getPublicKey } from "nostr-tools/pure";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 
 import {
   BUZZ_ANSWER_MARKER_KIND,
@@ -711,15 +711,16 @@ describe("the buzz mention subscriber's config authority", () => {
    * key path is where a key is, and this file is the only thing that knows both the path and the
    * bytes; naming either is how a secret leaves a 0600 file.
    */
-  it("names no key path and no key material in anything it refuses", () => {
+  it("names no key path and no key material when it skips an identity whose key cannot be opened", () => {
     const keys = tempDir("acp-buzz-keys-quiet-");
     const identity = hexIdentity(keys, "secret-place.key");
     chmodSync(identity.keyFile, 0o000);
     const stateDir = tempDir("acp-buzz-sub-quiet-");
     writeConfig(stateDir, configFor([{ keyFile: identity.keyFile, encoding: "hex" }]));
-    let message = "";
+    const written: string[] = [];
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation((text) => { written.push(String(text)); return true; });
     try {
-      startBuzzMentionSubscriberFromStateDir(stateDir, {
+      const handle = startBuzzMentionSubscriberFromStateDir(stateDir, {
         registry: registryHolding({
           [identity.pubkey]: { roleKey: ROLE_KEY, buzzActorId: identity.pubkey },
         }),
@@ -727,9 +728,12 @@ describe("the buzz mention subscriber's config authority", () => {
         openSocket: manualTransport().factory,
         scheduler: virtualClock().scheduler,
       });
-    } catch (err) {
-      message = err instanceof Error ? err.message : String(err);
+      expect(handle.socketCount).toBe(0);
+      handle.close();
+    } finally {
+      stderr.mockRestore();
     }
+    const message = written.join("");
     expect(message).not.toBe("");
     expect(message).not.toContain(identity.keyFile);
     expect(message).not.toContain("secret-place");
@@ -1585,4 +1589,106 @@ it('hot-adds and retires a resident identity without replacing the unchanged sub
   handle.reconcile!([firstConfig,secondConfig]);expect(transport.sockets).toHaveLength(2);expect(original.closed).toBe(false);expect(handle.socketCount).toBe(2);
   handle.reconcile!([firstConfig,secondConfig]);expect(transport.sockets).toHaveLength(2);
   handle.reconcile!([firstConfig]);expect(transport.sockets[1]!.closed).toBe(true);expect(original.closed).toBe(false);expect(handle.identityRooms).toEqual([{actorId:first.pubkey,rooms:[ROOM]}]);handle.close();
+});
+
+/* ===================================================== one bad entry, several recipients, the CEO */
+
+describe("one identity that cannot be used is skipped, and the others subscribe", () => {
+  it("opens the good identity's socket when the other's key file is missing, and reports the missing one once", () => {
+    const keys = tempDir("acp-buzz-keys-skip-");
+    const good = hexIdentity(keys, "good.key");
+    const stateDir = tempDir("acp-buzz-sub-skip-");
+    writeConfig(stateDir, configFor([
+      { keyFile: join(keys, "missing.key"), encoding: "hex" },
+      { keyFile: good.keyFile, encoding: "hex" },
+      { keyFile: good.keyFile, encoding: "hex" },
+    ]));
+    const transport = manualTransport();
+    const written: string[] = [];
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation((text) => { written.push(String(text)); return true; });
+    try {
+      const handle = startBuzzMentionSubscriberFromStateDir(stateDir, {
+        registry: registryHolding({ [good.pubkey]: { roleKey: ROLE_KEY, buzzActorId: good.pubkey } }),
+        sink: recordingSink(),
+        openSocket: transport.factory,
+        scheduler: virtualClock().scheduler,
+      });
+      expect(handle.socketCount).toBe(1);
+      expect(transport.sockets).toHaveLength(1);
+      expect(handle.roleKeys).toEqual([ROLE_KEY]);
+      handle.close();
+    } finally {
+      stderr.mockRestore();
+    }
+    const said = written.join("");
+    expect(said).toContain("entry 0 of 3 skipped: identities[0] key file could not be opened");
+    expect(said).toContain("entry 2 of 3 skipped: identities[2] names a key file another identity already names");
+    expect(said).not.toContain(keys);
+  });
+});
+
+describe("who a room message reaches", () => {
+  const ROLE_B = "PRIMARY_CTO:proj-2";
+
+  const startTwo = (ceoAuthors: readonly string[] = []) => {
+    const keys = tempDir("acp-buzz-keys-two-");
+    const a = hexIdentity(keys, "a.key");
+    const b = hexIdentity(keys, "b.key");
+    const stateDir = tempDir("acp-buzz-sub-two-");
+    writeConfig(stateDir, configFor([{ keyFile: a.keyFile, encoding: "hex" }, { keyFile: b.keyFile, encoding: "hex" }]));
+    const sink = recordingSink();
+    const transport = manualTransport();
+    const handle = startBuzzMentionSubscriberFromStateDir(stateDir, {
+      registry: registryHolding({
+        [a.pubkey]: { roleKey: ROLE_KEY, buzzActorId: a.pubkey },
+        [b.pubkey]: { roleKey: ROLE_B, buzzActorId: b.pubkey },
+      }),
+      ceoAuthors: () => ceoAuthors,
+      sink,
+      openSocket: transport.factory,
+      scheduler: virtualClock().scheduler,
+    });
+    return { a, b, sink, sockets: transport.sockets, handle };
+  };
+
+  const deliverOn = async (socket: ManualSocket, handle: BuzzMentionSubscriberHandle, event: unknown): Promise<void> => {
+    socket.handlers.onFrame(frame(["EVENT", (sentFrames(socket)[1] as string[])[1], event]));
+    await handle.settled();
+  };
+
+  it("a message naming two CTOs reaches each of them", async () => {
+    const { a, b, sink, sockets, handle } = startTwo();
+    try {
+      for (const socket of sockets) await authenticate(socket, handle);
+      const owner = generateSecretKey();
+      const event = mentionEvent({ author: owner, addressedTo: a.pubkey, alsoAddressedTo: [b.pubkey], text: "both of you: status" });
+      // The relay pushes it on each identity's subscription, since each is named.
+      for (const socket of sockets) await deliverOn(socket, handle, event);
+      expect(sink.admitted.map((one) => one.roleKey).sort()).toEqual([ROLE_KEY, ROLE_B].sort());
+      expect(new Set(sink.admitted.map((one) => one.eventId))).toEqual(new Set([event.id]));
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("an untagged message of the CEO in a CTO's room reaches that CTO, and asks the relay for the CEO's posts there", async () => {
+    const ceo = generateSecretKey();
+    const ceoPub = getPublicKey(ceo);
+    const { sink, sockets, handle } = startTwo([ceoPub]);
+    try {
+      const socket = sockets[0]!;
+      await authenticate(socket, handle);
+      const req = sentFrames(socket)[1] as [string, string, ...Record<string, unknown>[]];
+      expect(req.slice(2)).toContainEqual(expect.objectContaining({ authors: [ceoPub], "#h": [ROOM] }));
+      const untagged = finalizeEvent({ kind: BUZZ_MENTION_KIND, created_at: 1_800_000_000, tags: [["h", ROOM]], content: "status?" }, ceo);
+      await deliverOn(socket, handle, untagged);
+      expect(sink.admitted).toEqual([expect.objectContaining({ eventId: untagged.id, roleKey: ROLE_KEY })]);
+      // Someone who is neither the owner nor the CEO is not let in by leaving the tag off.
+      const stranger = finalizeEvent({ kind: BUZZ_MENTION_KIND, created_at: 1_800_000_001, tags: [["h", ROOM]], content: "hi" }, generateSecretKey());
+      await deliverOn(socket, handle, stranger);
+      expect(sink.admitted).toHaveLength(1);
+    } finally {
+      handle.close();
+    }
+  });
 });

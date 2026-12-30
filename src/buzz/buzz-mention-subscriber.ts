@@ -7,6 +7,7 @@ import { makeAuthEvent } from "nostr-tools/nip42";
 import { finalizeEvent, getPublicKey, validateEvent, verifyEvent } from "nostr-tools/pure";
 
 import type { BuzzPeerBinding } from "../ingress/buzz-message.ts";
+import { reportSkippedConfigEntries } from "./config-entries.ts";
 
 /**
  * The daemon's own front door on the relay (#760, Part C).
@@ -377,7 +378,10 @@ const requireRooms = (value: unknown, what: string): readonly string[] => {
   return rooms;
 };
 
-/** Parses the config text, or throws. There is no partial acceptance and no repair. */
+/**
+ * Parses the config text. A file that is not this object throws; one identity entry that is wrong is skipped and reported
+ * once, and the rest are used (a bad entry never stops the daemon).
+ */
 export const parseBuzzSubscriberConfig = (text: string): BuzzSubscriberConfig => {
   let value: unknown;
   try {
@@ -393,22 +397,32 @@ export const parseBuzzSubscriberConfig = (text: string): BuzzSubscriberConfig =>
   if (!Array.isArray(declared) || declared.length === 0) {
     throw new Error("identities must be a non-empty array");
   }
-  const identities = declared.map((entry, index): BuzzSubscriberIdentityConfig => {
+  const identities = declared.flatMap((entry, index): BuzzSubscriberIdentityConfig[] => {
     const what = `identities[${index}]`;
-    if (!isPlainObject(entry)) throw new Error(`${what} must be a JSON object`);
-    requireExactFields(entry, IDENTITY_FIELDS, what);
-    const encoding = entry["encoding"];
-    if (typeof encoding !== "string" || !KEY_ENCODINGS.includes(encoding)) {
-      throw new Error(`${what}.encoding must be one of: ${KEY_ENCODINGS.join(", ")}`);
+    try {
+      if (!isPlainObject(entry)) throw new Error(`${what} must be a JSON object`);
+      requireExactFields(entry, IDENTITY_FIELDS, what);
+      const encoding = entry["encoding"];
+      if (typeof encoding !== "string" || !KEY_ENCODINGS.includes(encoding)) {
+        throw new Error(`${what}.encoding must be one of: ${KEY_ENCODINGS.join(", ")}`);
+      }
+      return [{
+        privateKeyFile: requirePrivateKeyFile(entry["privateKeyFile"], what),
+        encoding: encoding as BuzzSubscriberKeyEncoding,
+        rooms: requireRooms(entry["rooms"], what),
+      }];
+    } catch (err) {
+      skipIdentity(index, declared.length, err);
+      return [];
     }
-    return {
-      privateKeyFile: requirePrivateKeyFile(entry["privateKeyFile"], what),
-      encoding: encoding as BuzzSubscriberKeyEncoding,
-      rooms: requireRooms(entry["rooms"], what),
-    };
   });
   return { relayUrl, identities };
 };
+
+/** One identity entry left out, reported once per process; never its key path or bytes. */
+const skipIdentity = (index: number, count: number, err: unknown): void =>
+  reportSkippedConfigEntries([{ variable: BUZZ_SUBSCRIBER_CONFIG_FILENAME, index, count,
+    reason: err instanceof Error ? err.message : String(err) }]);
 
 /**
  * The config as it sits beside the daemon's other state, or `null` for "this daemon does not
@@ -681,6 +695,8 @@ export interface BuzzMentionSink {
    * close the one turn its `reply` marker names. Its failure is its own and never stops the subscription.
    */
   ownPost?(request: { readonly roleKey: string; readonly event: BuzzMentionEvent }): void;
+  /** Every verified post of someone else in this identity's rooms, addressed to it or not: it may answer a question asked there. */
+  roomPost?(event: BuzzMentionEvent): void;
   /**
    * The local time through which this identity's history, for this role and these rooms, was last
    * recovered in full, or `null` for none. A start asks from a lookback before it instead of from the
@@ -1516,6 +1532,8 @@ const QUERY_FAILED = "EOSE without the answer marker: a filter's query failed";
 interface SubscriptionDeps {
   readonly reportEventRefusal?: BuzzEventRefusalReporter;
   readonly ownerAuthors: ReadonlySet<string>;
+  /** The current CEO's channel identity, read when asked: its untagged message in a CTO's room reaches that CTO. */
+  readonly ceoAuthors: () => readonly string[];
   readonly relayUrl: string;
   readonly sink: BuzzMentionSink;
   readonly registry: BuzzMentionRegistry;
@@ -2544,10 +2562,12 @@ class BuzzMentionSubscription {
       "#h": this.#rooms,
       ...bounds,
     }];
-    if (this.#deps.ownerAuthors.size > 0) {
+    // The owners' and the CEO's posts in these rooms: an untagged one addresses the room's CTO.
+    const authors = [...new Set([...this.#deps.ownerAuthors, ...this.#deps.ceoAuthors()])];
+    if (authors.length > 0) {
       filters.push({
         kinds: [BUZZ_MENTION_KIND],
-        authors: [...this.#deps.ownerAuthors],
+        authors,
         "#h": this.#rooms,
         ...bounds,
       });
@@ -2933,22 +2953,19 @@ class BuzzMentionSubscription {
     if (event.kind !== BUZZ_MENTION_KIND) return refuseEvent("event-wrong-kind");
     // This identity's own post, whatever it p-tags: never admitted as a mention to itself (#1608).
     if (event.pubkey === this.#pubkey) return this.#ownPost(event);
-    // With no `p` tag at all, only a declared owner's message may address this room's CTO.
-    // An `e` reply tag does not change that. Any `p` tag keeps the existing mention rule.
-    // Exactly one `p`, and it is this identity. The `p` filter is the relay's promise; this is the
-    // daemon checking it, and a relay that widened the filter would otherwise hand this subscriber
-    // someone else's mail to speak for.
-    //
-    // The cardinality is the half that matters most, for the same reason the `h` check below
-    // enforces one room and harder. Two recipients means the daemon picks which of several
-    // addressees it is and then speaks as that one — and everything downstream is built on the
-    // answer: `mention` becomes the address the seam resolves to a role, so a multi-recipient
-    // envelope admitted here is an owner's message delivered to a role it was not solely sent to.
-    // A membership test would accept exactly that, including the degenerate case where the extra
-    // tag is a duplicate of this identity.
+    try {
+      this.#deps.sink.roomPost?.(deepFreeze(event));
+    } catch {
+      /* the sink reports its own failures; admission goes on */
+    }
+    // With no `p` tag at all, a declared owner's or the current CEO's message addresses this room's CTO. With `p` tags, this
+    // identity must be among them: the `p` filter is the relay's promise, and this is the daemon checking it.
+    // A message naming several people reaches each of them: this identity is admitted when it is among the `p` tags, under a
+    // replay key of its own role (`buzzMessageNonce`), so the others are not refused as its replay.
     const recipients = tagValues(event, "p");
-    const unmentionedOwner = recipients.length === 0 && this.#deps.ownerAuthors.has(event.pubkey);
-    if (!unmentionedOwner && (recipients.length !== 1 || recipients[0] !== this.#pubkey)) {
+    const unmentioned = recipients.length === 0 &&
+      (this.#deps.ownerAuthors.has(event.pubkey) || this.#deps.ceoAuthors().includes(event.pubkey));
+    if (!unmentioned && !recipients.includes(this.#pubkey)) {
       return refuseEvent("event-not-addressed");
     }
     // Exactly one `h`, non-empty. The `h` tag is the Buzz room, and the room is what the answer
@@ -3229,6 +3246,8 @@ export interface BuzzMentionSubscriberOptions {
   readonly reportEventRefusal?: BuzzEventRefusalReporter;
   /** The ingress's declared owners; only their messages with no `p` tag may address the room's CTO. */
   readonly ownerAuthors?: readonly string[];
+  /** The current CEO's channel identity; its untagged message in a CTO's room reaches that CTO. */
+  readonly ceoAuthors?: () => readonly string[];
   readonly config: BuzzSubscriberConfig;
   readonly registry: BuzzMentionRegistry;
   readonly sink: BuzzMentionSink;
@@ -3308,6 +3327,13 @@ export const startBuzzMentionSubscriber = (
   const deps: SubscriptionDeps = {
     ...(options.reportEventRefusal ? { reportEventRefusal: options.reportEventRefusal } : {}),
     ownerAuthors: new Set(options.ownerAuthors ?? []),
+    ceoAuthors: () => {
+      try {
+        return options.ceoAuthors?.() ?? [];
+      } catch {
+        return [];
+      }
+    },
     relayUrl: options.config.relayUrl,
     sink: options.sink,
     registry: options.registry,
@@ -3328,27 +3354,29 @@ export const startBuzzMentionSubscriber = (
   const rooms = new Set<string>();
   const identityRooms: BuzzSubscriberIdentityRooms[] = [];
 
-  // The configuration pass. Every failure here refuses the whole start, before any judgement.
-  let configured = [...options.config.identities];
+  // The configuration pass. An identity that cannot be used (its key unreadable, or the same key as an earlier one's) is
+  // skipped and reported once; the others subscribe.
+  const kept: BuzzSubscriberIdentityConfig[] = [];
   options.config.identities.forEach((identity, index) => {
     const what = `identities[${index}]`;
+    const skip = (reason: string): void => skipIdentity(index, options.config.identities.length, new Error(reason));
     // The path is compared as configured. Two entries naming one path are one identity written
     // twice, and the duplicate would open a second socket asserting the same role — two claimants
     // for one binding, and a race between them for every message.
-    if (seenPaths.has(identity.privateKeyFile)) {
-      throw new Error(`${what} names a key file another identity already names`);
-    }
+    if (seenPaths.has(identity.privateKeyFile)) return skip(`${what} names a key file another identity already names`);
     seenPaths.add(identity.privateKeyFile);
 
-    const material = loadBuzzSubscriberKey(identity, what);
-    if (seenFiles.has(material.fileIdentity)) {
-      throw new Error(`${what} key file is the same file as another identity's`);
+    let material: BuzzSubscriberKeyMaterial;
+    try {
+      material = loadBuzzSubscriberKey(identity, what);
+    } catch (err) {
+      return skip(err instanceof Error ? err.message : String(err));
     }
+    if (seenFiles.has(material.fileIdentity)) return skip(`${what} key file is the same file as another identity's`);
     seenFiles.add(material.fileIdentity);
-    if (seenPubkeys.has(material.pubkey)) {
-      throw new Error(`${what} derives a channel identity another identity already derives`);
-    }
+    if (seenPubkeys.has(material.pubkey)) return skip(`${what} derives a channel identity another identity already derives`);
     seenPubkeys.add(material.pubkey);
+    kept.push(identity);
 
     // Every configured identity, admitted or not: its rooms restrict the paths that write a room.
     for (const room of identity.rooms) rooms.add(room);
@@ -3362,6 +3390,7 @@ export const startBuzzMentionSubscriber = (
       }),
     );
   });
+  let configured = kept;
 
   // The admission pass: every judgement read before anything is applied, so the role-uniqueness
   // rule sees one consistent answer per identity rather than one the previous identity moved.
@@ -3482,9 +3511,20 @@ export const startBuzzMentionSubscriber = (
     reconcile: (identities) => {
       if (closed) throw new Error("subscriber closed");
       if (identities.length) parseBuzzSubscriberConfig(JSON.stringify({relayUrl:options.config.relayUrl,identities}));
-      // Validate every key/room before touching a live connection. Unchanged subscriptions retain cursors.
-      const loaded = identities.map((identity,index) => ({identity,material:loadBuzzSubscriberKey(identity,`identities[${index}]`)}));
-      if (new Set(loaded.map(x => x.material.pubkey)).size !== loaded.length) throw new Error("duplicate subscriber identity");
+      // Load every key before touching a live connection; one that cannot be loaded, or repeats another's key, is skipped
+      // and reported once. Unchanged subscriptions retain cursors.
+      const pubkeys = new Set<string>();
+      const loaded = identities.flatMap((identity, index) => {
+        try {
+          const material = loadBuzzSubscriberKey(identity, `identities[${index}]`);
+          if (pubkeys.has(material.pubkey)) throw new Error(`identities[${index}] derives a channel identity another identity already derives`);
+          pubkeys.add(material.pubkey);
+          return [{ identity, material }];
+        } catch (err) {
+          skipIdentity(index, identities.length, err);
+          return [];
+        }
+      });
       const next: BuzzMentionSubscription[] = [];
       for (const {identity,material} of loaded) {
         const oldIndex = configured.findIndex(c => c.privateKeyFile === identity.privateKeyFile && c.encoding === identity.encoding && JSON.stringify(c.rooms) === JSON.stringify(identity.rooms));
@@ -3495,7 +3535,7 @@ export const startBuzzMentionSubscriber = (
       }
       for (const subscription of prepared) if (!next.includes(subscription)) subscription.close();
       const added = next.filter(s => !prepared.includes(s));
-      prepared.splice(0,prepared.length,...next); configured = [...identities];
+      prepared.splice(0,prepared.length,...next); configured = loaded.map(({ identity }) => identity);
       rooms.clear(); identityRooms.splice(0);
       loaded.forEach(({identity,material}) => {identity.rooms.forEach(room => rooms.add(room));identityRooms.push({actorId:material.pubkey,rooms:[...identity.rooms]});});
       for (const subscription of added) {apply(subscription,subscription.judge());subscription.open();}
