@@ -1,0 +1,4 @@
+# How ACP works on its own repository (docs/prd/FLOW_ENGINE_PRD.md §8).
+cto: prj_ce75bb8671a64a348507d85a # the repo-factory CTO does this repository's work
+setup: pnpm install --frozen-lockfile
+review_minutes: 15
