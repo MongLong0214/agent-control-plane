@@ -15,6 +15,9 @@ export interface Flows {
   flowFor(projectId: string, name: string): FlowLookup;
 }
 
+/** The model and effort of the session that holds a role now; null when nobody holds it. */
+export type Holder = (roleKey: string) => { model: string; effort: string | null } | null;
+
 export type ItemRef = number | string;
 
 export interface WorkStep {
@@ -205,12 +208,14 @@ export class WorkLedger {
   readonly #clock: Clock;
   readonly #audit: AuditLog;
   readonly #flows: Flows;
+  readonly #holder: Holder;
 
-  constructor({ db, clock, audit, flows }: { db: Db; clock: Clock; audit: AuditLog; flows: Flows }) {
+  constructor({ db, clock, audit, flows, holder = () => null }: { db: Db; clock: Clock; audit: AuditLog; flows: Flows; holder?: Holder }) {
     this.#db = db;
     this.#clock = clock;
     this.#audit = audit;
     this.#flows = flows;
+    this.#holder = holder;
   }
 
   // ---- writing ----------------------------------------------------------------------------------------------------
@@ -435,6 +440,15 @@ export class WorkLedger {
 
     if (item.pr !== null && item.pr !== before.pr) this.claimPr(item.pr, row.repository_id, row.project_id, id);
 
+    if (input.type === "drop") {
+      // Every drop, a cascaded one and one of an item with no open step included, says why where it can be read again.
+      this.#audit.record({
+        kind: "WORK_DROPPED",
+        projectId: row.project_id,
+        evidence: { item: `w${id}`, step: moved.closed?.id ?? null, reason: input.why },
+      });
+    }
+
     if (input.type === "move" || input.type === "edit" || input.type === "drop") {
       this.#db.run(
         `UPDATE work_effects SET state = 'cancelled'
@@ -463,19 +477,22 @@ export class WorkLedger {
       const roleKey = moved.opened.to === "cto" ? roleKeyFor(Role.PRIMARY_CTO, { projectId: row.project_id })
         : moved.opened.to === "ceo" ? roleKeyFor(Role.CEO) : null;
       const brief = lookup.brief(moved.opened.node);
+      // The session that will do the step is part of its harness (PRD §11): its model and effort, null with no holder.
+      const holder = roleKey === null ? null : this.#holder(roleKey);
       this.#db.run("INSERT INTO work_steps (id, item_id, node, role_key, harness, started_at) VALUES (?, ?, ?, ?, ?, ?)", [
         moved.opened.id,
         id,
         moved.opened.node,
         roleKey,
-        sha256(JSON.stringify({ flow: lookup.digest, brief: brief?.digest ?? null })),
+        sha256(JSON.stringify({ flow: lookup.digest, brief: brief?.digest ?? null, model: holder?.model ?? null, effort: holder?.effort ?? null })),
         now,
       ]);
     }
 
     for (const effect of moved.effects) {
       if (!moved.closed) throw new Error(`w${id} has an effect ${effect.kind} and no step it came from`);
-      const merged = effect.kind === "tell_dropped" ? this.childrenMerged(id) : [];
+      // What the item's children merged goes with the news of its end, done or dropped.
+      const merged = this.childrenMerged(id);
       const effectInput = merged.length > 0 ? { ...effect.input, merged } : effect.input;
       this.#db.run("INSERT INTO work_effects (step_id, kind, input_json, at) VALUES (?, ?, ?, ?)", [
         moved.closed.id,
@@ -501,7 +518,7 @@ export class WorkLedger {
           pr: null,
           declared: {},
           origin,
-          dueAt: null,
+          dueAt: row.due_at,
         });
         this.apply(newId, { type: "open" });
       }

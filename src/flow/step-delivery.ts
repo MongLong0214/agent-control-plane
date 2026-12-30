@@ -1,0 +1,192 @@
+import { enqueueCeoNotice } from "../ceo/ceo-incident-notices.ts";
+import type { Clock } from "../core/clock.ts";
+import type { Db } from "../db/database.ts";
+import { Role, roleKeyFor } from "../domain/types.ts";
+import { MessageKind } from "../outbox/envelope.ts";
+import type { Outbox } from "../outbox/outbox.ts";
+import { renderStepBrief } from "./brief.ts";
+import { nodeOf, type Flow } from "./flow-file.ts";
+import { ENGINE_VARS_KEY } from "./flow-source.ts";
+import type { Flows, WorkLedger, WorkStep } from "./ledger.ts";
+
+/** Who holds a role now: its ACTIVE generation and that generation's current, live session. */
+export interface RoleHolder {
+  generation: number;
+  sessionId: string;
+  model: string;
+  effort: string | null;
+}
+
+/**
+ * The current holder of `roleKey`, as the outbox admits a target: the ACTIVE assignment, its actor's current runtime (or the
+ * assignment's own session for an actor never moved), READY or DRAINING. Null when nobody holds it.
+ */
+export const currentHolder = (db: Pick<Db, "get">, roleKey: string): RoleHolder | null => {
+  const row = db.get<{ generation: number; session_id: string; model: string; effort: string | null }>(
+    `SELECT a.binding_generation AS generation, s.session_id, s.model, s.effort
+       FROM assignments a
+       LEFT JOIN conversational_actors actor ON actor.actor_id = a.actor_id
+       JOIN sessions s ON s.session_id = COALESCE(actor.current_session_id, a.session_id)
+      WHERE a.role_key = ? AND a.status = 'ACTIVE' AND s.lifecycle IN ('READY','DRAINING')
+      ORDER BY a.binding_generation DESC LIMIT 1`,
+    [roleKey],
+  );
+  return row ? { generation: row.generation, sessionId: row.session_id, model: row.model, effort: row.effort } : null;
+};
+
+/** Every row of one step's delivery carries this key prefix: `work-step:<step>:<generation>:<session>`. */
+export const workStepKey = (step: string, generation: number, sessionId: string): string =>
+  `work-step:${step}:${generation}:${sessionId}`;
+
+export interface DeliveryPass {
+  /** Message ids queued by this pass. */
+  enqueued: string[];
+  /** Message ids of steps that closed before they were shown, withdrawn by this pass. */
+  withdrawn: string[];
+}
+
+/**
+ * Delivery derived from open steps, not from events (docs/prd/FLOW_ENGINE_PRD.md §9). Each pass compares every open step
+ * with its role's current holder and queues one row for a holder it was never addressed to; a pass interrupted anywhere and
+ * run again gives the same rows. Run after every committed transition, at daemon start, when a role's holder changes and on
+ * the periodic tick.
+ *
+ * Who owns a holder change: for a CTO, this pass. A `WORK_STEP` row still unsettled when the role moves is superseded, and the
+ * new holder gets a row with an id of its own: a channel passes by an id any earlier session was shown or receipted, so the
+ * same id could be settled for a holder that never saw it. For the CEO, the outbox: an unsettled CEO notification is
+ * re-addressed with its id and posted again, and counts as addressed to the holder it now names.
+ */
+export class StepDelivery {
+  readonly #db: Db;
+  readonly #clock: Clock;
+  readonly #outbox: Outbox;
+  readonly #ledger: WorkLedger;
+  readonly #flows: Flows;
+
+  constructor({ db, clock, outbox, ledger, flows }: { db: Db; clock: Clock; outbox: Outbox; ledger: WorkLedger; flows: Flows }) {
+    this.#db = db;
+    this.#clock = clock;
+    this.#outbox = outbox;
+    this.#ledger = ledger;
+    this.#flows = flows;
+  }
+
+  deliverOpenSteps(): DeliveryPass {
+    const withdrawn = this.#outbox.withdrawClosedWorkSteps();
+    const enqueued: string[] = [];
+    for (const step of this.#ledger.openSteps()) {
+      const queued = this.#deliver(step);
+      if (queued !== null) enqueued.push(queued);
+    }
+    return { enqueued, withdrawn };
+  }
+
+  /** Queues `step` for its role's holder if no row of it names that holder; the message id, or null when nothing was queued. */
+  #deliver(step: WorkStep & { projectId: string }): string | null {
+    const item = this.#ledger.get(step.itemId);
+    if (!item) return null;
+    const lookup = this.#flows.flowFor(step.projectId, item.flow);
+    const flow = lookup.ok ? lookup.flow : null;
+    const node = flow === null ? undefined : nodeOf(flow, step.node);
+    // An item whose node is gone, or whose flow does not read, would wait in silence: whoever can move it is shown it.
+    const problem = !lookup.ok ? lookup.problem
+      : node === undefined ? `node ${step.node} is no longer in flow ${item.flow}` : null;
+    const ctoKey = roleKeyFor(Role.PRIMARY_CTO, { projectId: step.projectId });
+    const roleKey = problem === null ? step.roleKey
+      : this.#db.get("SELECT 1 FROM assignments WHERE role_key = ? LIMIT 1", [ctoKey]) ? ctoKey : roleKeyFor(Role.CEO);
+    if (roleKey === null) return null;
+    const holder = currentHolder(this.#db, roleKey);
+    // No holder: the next one gets it.
+    if (holder === null || this.#addressed(step.id, holder)) return null;
+
+    const task = node?.kind === "task" ? node : null;
+    const engine = this.#engineVars(item.id);
+    const text = renderStepBrief({
+      step: { id: step.id, node: step.node },
+      item: { id: item.id, title: item.title, projectId: item.projectId, flow: item.flow, vars: item.vars, pr: item.pr, createdAt: item.createdAt },
+      projectName: this.#db.get<{ name: string }>("SELECT name FROM projects WHERE project_id = ?", [item.projectId])?.name ?? item.projectId,
+      declared: { in: task?.in ?? [], maybe: task?.maybe ?? [] },
+      outcomes: task === null ? [] : Object.keys(task.next),
+      brief: lookup.ok && problem === null ? lookup.brief(step.node)?.text ?? null : null,
+      tried: this.#tried(item.id),
+      leadsToCi: task === null || flow === null ? null : leadsToCi(flow, task.next),
+      edited: engine.edited === true,
+      unseen: engine.unseen === true,
+      problem: problem === null ? null : { text: problem, nodes: flow === null ? [] : [...Object.keys(flow.nodes), "ceo"] },
+      now: this.#clock.nowIso(),
+    });
+    const payload = { workStep: step.id, item: `w${item.id}`, project: item.projectId, node: step.node, text };
+    const key = workStepKey(step.id, holder.generation, holder.sessionId);
+    return this.#db.tx(() => {
+      // Read again in the queueing transaction: another pass may have addressed it since.
+      if (this.#addressed(step.id, holder)) return null;
+      const queued = roleKey === roleKeyFor(Role.CEO)
+        ? enqueueCeoNotice(this.#outbox, { roleKey, bindingGeneration: holder.generation, sessionId: holder.sessionId }, { idempotencyKey: key, runId: null, payload })
+        : this.#outbox.enqueue({
+          idempotencyKey: key,
+          roleKey,
+          bindingGeneration: holder.generation,
+          targetSessionId: holder.sessionId,
+          runId: null,
+          kind: MessageKind.WORK_STEP,
+          payload,
+        });
+      return queued.allowed ? queued.value.messageId : null;
+    });
+  }
+
+  /** Whether a row of `step` was queued for this holder, or is a CEO notification re-addressed to it. */
+  #addressed(step: string, holder: RoleHolder): boolean {
+    return this.#db.get(
+      `SELECT 1 FROM outbox WHERE idempotency_key >= ? AND idempotency_key < ?
+          AND (idempotency_key = ? OR (binding_generation = ? AND target_session_id = ?)) LIMIT 1`,
+      [`work-step:${step}:`, `work-step:${step};`, workStepKey(step, holder.generation, holder.sessionId), holder.generation, holder.sessionId],
+    ) !== undefined;
+  }
+
+  #engineVars(itemId: number): { edited?: unknown; unseen?: unknown } {
+    const row = this.#db.get<{ vars_json: string }>("SELECT vars_json FROM work_items WHERE id = ?", [itemId]);
+    try {
+      const engine = row ? (JSON.parse(row.vars_json) as Record<string, unknown>)[ENGINE_VARS_KEY] : undefined;
+      return typeof engine === "object" && engine !== null ? engine : {};
+    } catch {
+      return {};
+    }
+  }
+
+  /** `tried`: the outcome and note of the item's earlier builds, and what became of the parts of its earlier splits. */
+  #tried(itemId: number): string[] {
+    const builds = this.#db.all<{ id: string; outcome: string | null; note: string | null }>(
+      "SELECT id, outcome, note FROM work_steps WHERE item_id = ? AND node = 'build' AND ended_at IS NOT NULL ORDER BY rowid",
+      [itemId],
+    ).map((build) => `${build.id} build: ${build.outcome ?? "closed"}${build.note ? ` (${build.note})` : ""}`);
+    const parts = this.#db.all<{ id: number; title: string; state: string; node: string; evidence: string | null }>(
+      `SELECT id, title, state, node, evidence FROM work_items
+        WHERE split_step IN (SELECT id FROM work_steps WHERE item_id = ?) ORDER BY id`,
+      [itemId],
+    ).map((part) => {
+      const name = `part "${part.title}" (w${part.id})`;
+      if (part.state === "done") {
+        const pr = /^pr:(\d+)$/.exec(part.evidence ?? "")?.[1];
+        return `${name}: ${pr === undefined ? `done (${part.evidence ?? ""})` : `merged PR ${pr}`}`;
+      }
+      if (part.state === "dropped") {
+        const why = this.#db.get<{ reason: string | null }>(
+          `SELECT json_extract(evidence_json, '$.reason') AS reason FROM audit_events
+            WHERE kind = 'WORK_DROPPED' AND json_extract(evidence_json, '$.item') = ? ORDER BY event_id DESC LIMIT 1`,
+          [`w${part.id}`],
+        )?.reason;
+        return `${name}: dropped${why ? ` (${why})` : ""}`;
+      }
+      return `${name}: open at ${part.node}`;
+    });
+    return [...builds, ...parts];
+  }
+}
+
+/** The outcome by which a task hands its PR to ci, or null. */
+const leadsToCi = (flow: Flow, next: Record<string, string>): string | null =>
+  Object.keys(next).find((outcome) => {
+    const to = nodeOf(flow, next[outcome]!);
+    return to?.kind === "wait" && to.for === "github.checks";
+  }) ?? null;

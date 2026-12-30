@@ -229,7 +229,7 @@ describe("a transition is one transaction (PRD §13.1)", () => {
     survivesEveryFault(h, () => merge(h, children[1]!, 12));
     expect(h.ledger.get(parent)).toMatchObject({ state: "done", node: "joined", evidence: `children:w${children[0]},w${children[1]}`, open: null });
     expect(effects(h)).toEqual([
-      { step_id: `w${parent}.3`, kind: "tell_done", input_json: JSON.stringify({ item: `w${parent}`, evidence: `children:w${children[0]},w${children[1]}` }), state: "pending" },
+      { step_id: `w${parent}.3`, kind: "tell_done", input_json: JSON.stringify({ item: `w${parent}`, evidence: `children:w${children[0]},w${children[1]}`, merged: [11, 12] }), state: "pending" },
     ]);
   });
 
@@ -438,6 +438,61 @@ describe("effects", () => {
       expect(rows.find((row) => row.kind === "run")?.state).toBe("cancelled");
       expect(rows.filter((row) => row.kind === "tell_dropped").map((row) => row.state)).toEqual(h.ledger.get(item.id)!.state === "dropped" ? ["pending"] : []);
     }
+  });
+});
+
+describe("what the review of #1637 asked for", () => {
+  const projectFlows = (h: Harness) => join(h.checkout, ".agent-control-plane", "flows");
+  const audits = (h: Harness, kind: string) =>
+    h.db.all<{ evidence_json: string }>("SELECT evidence_json FROM audit_events WHERE kind = ? ORDER BY event_id", [kind]).map((row) => JSON.parse(row.evidence_json) as unknown);
+
+  it("records every drop with its reason, a waiting child's and a cascaded one's included (L2)", () => {
+    const h = harness();
+    const { parent, children: [a, b] } = split(h, [part("A", ["x"]), part("B", ["x"])]);
+    expect(h.ledger.get(b!)).toMatchObject({ open: null, waitsFor: [a] });
+    value(h.ledger.drop(b!, "B is not needed"));
+    expect(audits(h, "WORK_DROPPED")).toEqual([
+      { item: `w${b}`, step: null, reason: "B is not needed" },
+      { item: `w${a}`, step: `w${a}.1`, reason: `its parent w${parent} no longer waits for it` },
+    ]);
+  });
+
+  it("tells the merged PRs of every split with the item's end, as a drop does (L1, L6)", () => {
+    const h = harness();
+    const { parent, children: [a, b] } = split(h, [part("A", ["a"]), part("B", ["b"])]);
+    value(merge(h, a!, 21));
+    value(h.ledger.drop(b!, "too big, split it"));
+    value(h.ledger.done(openStep(h, parent), "many", { set: { parts: [part("B1", ["b1"]), part("B2", ["b2"])] } }));
+    const again = h.ledger.list().filter((item) => item.splitStep === `w${parent}.5`).map((item) => item.id);
+    value(merge(h, again[0]!, 24));
+    value(merge(h, again[1]!, 25));
+    expect(h.ledger.get(parent)!.state).toBe("done");
+    expect(effects(h).filter((row) => row.kind === "tell_done").map((row) => JSON.parse(row.input_json) as unknown)).toEqual([
+      { item: `w${parent}`, evidence: `children:w${again[0]},w${again[1]}`, merged: [21, 24, 25] },
+    ]);
+  });
+
+  it("gives the item an edited request becomes the original's due time (L3)", () => {
+    const h = harness();
+    const item = atCi(h);
+    h.db.run("UPDATE work_items SET due_at = ? WHERE id = ?", ["2027-01-05T00:00:00.000Z", item.id]);
+    value(h.ledger.edit(item.id, "fix the logout bug too"));
+    value(merge(h, item.id, 7));
+    const made = h.ledger.list().find((one) => one.origin?.startsWith("edited:"));
+    expect(made).toMatchObject({ request: "fix the logout bug too", dueAt: "2027-01-05T00:00:00.000Z" });
+  });
+
+  it("says once that a project's flow does not parse also when no good one was ever read, as after a restart (L5)", () => {
+    const h = harness();
+    const item = add(h);
+    mkdirSync(projectFlows(h), { recursive: true });
+    writeFileSync(join(projectFlows(h), "code.yaml"), "flow: code\nstart: [");
+    const restarted = h.restarted();
+    expect(restarted.done(openStep(h, item.id), "one")).toMatchObject({ allowed: false, reasonCode: "NOT_FOUND" });
+    expect(restarted.done(openStep(h, item.id), "one")).toMatchObject({ allowed: false, reasonCode: "NOT_FOUND" });
+    expect(h.problems).toHaveLength(1);
+    expect(h.problems[0]).toContain(join(projectFlows(h), "code.yaml"));
+    expect(h.problems[0]).toContain("unavailable");
   });
 });
 

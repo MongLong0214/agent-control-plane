@@ -1265,6 +1265,8 @@ export class Daemon {
       // #1189 — a CEO recovered while no daemon ran is given the reviews still pending, and a wait whose
       // deadline passed meanwhile takes its next step.
       await this.runPeriodic("agent_owned_waits", async () => { await this.sweepAgentOwnedWaits(); });
+      // The flow engine's open steps, derived again: a step a stop left unqueued (committed, then killed) is queued now.
+      await this.runPeriodic("work_step_delivery", async () => { this.cp.stepDelivery.deliverOpenSteps(); });
       this.#startStall = null;
       this.writeHealth(report);
       this.startTimers();
@@ -2038,6 +2040,8 @@ export class Daemon {
         routeUnreleasedWorkerOrphans(this.cp);
       });
       void this.runPeriodic("ownerless_stall_routing", async () => { routeCeoIncidents(this.cp); });
+      // Open flow steps against their holders: whatever no trigger caught is queued here.
+      void this.runPeriodic("work_step_delivery", async () => { this.cp.stepDelivery.deliverOpenSteps(); });
     }, watchdogMs);
     watchdog.unref();
     this.#timers.push(watchdog);

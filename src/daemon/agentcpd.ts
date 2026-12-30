@@ -1785,6 +1785,96 @@ export const startHermesAutoAdoption = (
   return timer;
 };
 
+export interface LocalWorkListener {
+  socketPath: string;
+  close(): Promise<void>;
+}
+
+/**
+ * `agentctl work` (docs/prd/FLOW_ENGINE_PRD.md §12): `agentcpd.work.sock`, 0600, one JSON line `{method, params}` in and one
+ * `Decision` line out, framed and bounded as the other local sockets are. No token and no role check: every participant uses
+ * the same commands. It also delivers the open steps again after every committed switch of a role's holder.
+ */
+export const startWorkSocket = async (
+  cp: Pick<ControlPlane, "workService" | "stepDelivery" | "bindings">,
+  stateDir: string,
+  daemon: { lock: { held(): boolean } },
+  options: { requestTimeoutMs?: number } = {},
+): Promise<LocalWorkListener> => {
+  const socketPath = join(stateDir, "agentcpd.work.sock");
+  const timeoutMs = options.requestTimeoutMs ?? DEFAULT_MCP_HANDSHAKE_TIMEOUT_MS;
+  let open = true;
+  removeStaleSocket(socketPath);
+  const server = createServer((socket) => {
+    ignorePeerSocketErrors(socket);
+    trackConnection(server, socket);
+    let settled = false;
+    const finish = (decision: Decision<unknown>): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      frame.dispose();
+      if (!socket.destroyed) socket.end(`${JSON.stringify(decision)}\n`);
+    };
+    const timer = setTimeout(() => finish(deny(ReasonCode.INVALID_ARGUMENT, "no complete work request arrived in time")), timeoutMs);
+    timer.unref();
+    const frame = readOneJsonLineRequest(
+      socket,
+      {
+        tooLarge: "work request exceeds local transport limit",
+        multipleRequests: "the work socket accepts one request per connection",
+        notJson: "work request is not JSON",
+      },
+      (value) => {
+        if (!daemon.lock.held()) return finish(deny(ReasonCode.DAEMON_LOCK_LOST, "daemon lock is not held for work requests", {}));
+        const request = typeof value === "object" && value !== null ? (value as { method?: unknown; params?: unknown }) : {};
+        try {
+          finish(cp.workService.handle(request.method, request.params));
+        } catch (error) {
+          finish(deny(ReasonCode.INTERNAL_ERROR, "work request failed", { error: error instanceof Error ? error.message : String(error) }));
+        }
+      },
+      (decision) => finish(decision),
+      MAX_MCP_FRAMED_REQUEST_BYTES,
+    );
+    socket.once("close", () => {
+      settled = true;
+      clearTimeout(timer);
+      frame.dispose();
+    });
+  });
+  // A new holder is shown the open steps no row names it for; off the committing call stack.
+  cp.bindings.onSwitch(() => {
+    setImmediate(() => {
+      if (!open) return;
+      try {
+        cp.stepDelivery.deliverOpenSteps();
+      } catch (error) {
+        process.stderr.write(`work: the delivery pass after a holder change failed; the periodic pass retries it: ${error instanceof Error ? error.message : String(error)}\n`);
+      }
+    });
+  });
+  try {
+    await listenSocket(server, socketPath);
+  } catch (err) {
+    open = false;
+    if (existsSync(socketPath)) unlinkSync(socketPath);
+    throw err;
+  }
+  return {
+    socketPath,
+    close: async () => {
+      open = false;
+      await closeSocketServer(server);
+      try {
+        if (existsSync(socketPath)) unlinkSync(socketPath);
+      } catch {
+        /* closing the server already releases its socket; this is only cleanup */
+      }
+    },
+  };
+};
+
 export const startOperatorSocket = async (
   daemon: Pick<Daemon, "handleOperatorRequest" | "lock">,
   stateDir: string,
@@ -3602,6 +3692,7 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
   });
 
   let operator: LocalOperatorListener | null = null;
+  let work: LocalWorkListener | null = null;
   let canonicalSelfClaim: CanonicalSelfClaimListener | null = null;
   let adoptedCeoTools: CanonicalSelfClaimListener | null = null;
   let hermesAutoAdoptionTimer: NodeJS.Timeout | null = null;
@@ -3628,6 +3719,7 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
           await buzzMessageIngress?.close();
           await buzzActorIngress?.close();
           await operator?.close();
+          await work?.close();
           await canonicalSelfClaim?.close();
           await adoptedCeoTools?.close();
           await listeners?.close();
@@ -3826,6 +3918,9 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
       process.stdout.write("canonical self-claim listener started\n");
     }
     listeners = await startDaemonMcpListeners(cp, stateDir, mcpToken, daemon);
+    // After the wake port exists, so a step a request queues rings its holder's window at once.
+    work = await startWorkSocket(cp, stateDir, daemon);
+    process.stdout.write("work socket started\n");
     // O4b B' — only now, after `daemon.start()` has passed the database admission, does the daemon check
     // in the raw-Mach launch service that hands driven turns their credential. A #738 database refusal
     // exits the process above, before this line, so a daemon that deliberately stopped is never checked
