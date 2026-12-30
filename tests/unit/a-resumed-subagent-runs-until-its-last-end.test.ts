@@ -120,6 +120,20 @@ describe("a subagent sent on again", () => {
     expect(resumeNotice(path, "p") ?? "").not.toContain(AGENT);
   });
 
+  it("sent on with no result, is seen going on though its last entry is longer than any tail read", () => {
+    const start = [...backgroundAgent(at(BASE, 0), "toolu_agent", AGENT, "Review", "review it"), ended(2), tool(at(BASE, 4), "toolu_sm", "SendMessage", { to: AGENT, message: "Check the new diff" })];
+    // Its own time stands at the end of a 300,000-character line.
+    const { timestamp, ...big } = result(at(BASE, 5), "toolu_read", "x".repeat(300_000));
+    const dir = tempDir("acp-resumed-big-");
+    const path = join(dir, "c.jsonl");
+    writeFileSync(path, transcriptLines(start));
+    mkdirSync(join(dir, "c", "subagents"), { recursive: true });
+    writeFileSync(join(dir, "c", "subagents", `agent-${AGENT}.jsonl`), transcriptLines([said(at(BASE, 2), "Done"), tool(at(BASE, 3), "toolu_old", "Read", { file_path: "a" }), { ...big, timestamp }]));
+    const read = parseTranscript(transcriptLines(start), "p");
+    expect(endOf(read, jobsOf(read, path).find((job) => job.taskId === AGENT)!)).toBeUndefined();
+    expect(resumeNotice(path, "p", Date.parse(at(BASE, 3)))).toContain(`subagent toolu_agent (task ${AGENT}): Review`);
+  });
+
   it("a resumed subagent the previous process left running is in the resume notice", () => {
     const w = world([...backgroundAgent(at(BASE, 0), "toolu_agent", AGENT, "Review", "review it"), ended(5), ...resume(10, "toolu_sm1", AGENT)]);
     expect(resumeNotice(w.path, "p")).toContain(`subagent toolu_agent (task ${AGENT}): Review`);

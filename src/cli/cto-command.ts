@@ -1342,13 +1342,8 @@ const freshPlan = (ports: CtoPorts, record: CtoRecord): CtoStep[] => {
   claimedStep(ports, projectId, "wait for the new conversation to claim the PRIMARY_CTO role through the pending transfer", nextOf, true)].map(undoing), moved];
 };
 
-/** Seconds in a `ps` etime: `[[dd-]hh:]mm:ss`. */
-const etimeSeconds = (etime: string): number | null => {
-  const m = /^(?:(?:(\d+)-)?(\d+):)?(\d+):(\d+)$/.exec(etime.trim());
-  return m ? Number(m[1] ?? 0) * 86_400 + Number(m[2] ?? 0) * 3_600 + Number(m[3]) * 60 + Number(m[4]) : null;
-};
-/** A shell starts within this of the tool call that asked for it. */
-const JOB_START_SLACK_MS = 30_000;
+/** What tmux says when the session or pane it is asked to close is not there: no such target, or no server at all. */
+const TMUX_GONE = /can't find (?:session|pane|window)|no server running|error connecting to .*\(No such file or directory\)/;
 
 /**
  * The processes holding any of `files` open for writing (only such a one is a job: another may be reading its log, a tail -f),
@@ -1365,54 +1360,31 @@ const writersOf = (ports: CtoPorts, files: readonly string[]): { pids: Set<numbe
   return { pids, read: held.status === 0 || (held.status === 1 && held.stderr.trim() === "") };
 };
 
-/** Whether a shell's command, as bashJobsUnder gives it (whitespace joined, past 2,000 characters cut with "…"), can be `command`. */
-const couldRun = (shown: string, command: string): boolean => {
-  const one = shown.replace(/\s+/g, " ").trim();
-  const wanted = command.replace(/\s+/g, " ").trim();
-  return one === wanted || (one.endsWith("…") && one.length > 200 && wanted.startsWith(one.slice(0, -1)));
-};
-/** A command as a shell running it is shown by bashJobsUnder. */
-const shownAs = (command: string): string => {
-  const one = command.replace(/\s+/g, " ").trim();
-  return one.length > 2_000 ? `${one.slice(0, 1_999)}…` : one;
-};
-
 /**
- * The one shell of the old process that is certainly `job`: the one holding the job's output file open for writing (the Bash tool
- * points the shell's output there and nothing else writes it). When lsof reads that file and no shell writes it, the job has
- * ended. Only for a job without an output file, or when that file cannot be read: the one shell with its command that started
- * when the job did, never one writing another job's output (`others`), and only when no other shell that would look the same
- * was ever there (`twins`: the conversation's other Bash calls at that time whose command its shell would show alike,
- * foreground ones too): not writing another job's log proves nothing by itself. Two or more alike, or none found though the
- * job never ended: nothing, with the ones there are said. Never a shell whose command merely begins alike.
+ * The one shell of the old process that is certainly `job`: the one holding the job's output file open for writing (the Bash
+ * tool points the shell's output there and nothing else writes it). When lsof reads that file and no shell writes it, the job
+ * has ended. Nothing else tells a job's shell for certain (a command and a start time can be another's): without an output
+ * file, or when lsof cannot read it, nothing is picked and the shells there are are listed, for a person to decide.
  */
-const jobShellOf = (ports: CtoPorts, job: Job, shells: readonly BashJob[], twins: readonly string[] = [], others: readonly string[] = []): { shell: BashJob | null } | { refused: string } => {
+const jobShellOf = (ports: CtoPorts, job: Job, shells: readonly BashJob[]): { shell: BashJob | null } | { refused: string } => {
   const listed = (some: readonly BashJob[]): string => some.map((one) => `pid ${one.pid} (running ${one.etime}): ${one.command.slice(0, 160)}`).join("; ");
+  let why = `${job.id} has no output file`;
   if (job.outputFile !== null) {
     const own = writersOf(ports, [job.outputFile]);
     const holding = shells.filter((one) => one.pids.some((process) => own.pids.has(process.pid)));
     if (holding.length === 1) return { shell: holding[0]! };
     if (holding.length > 1) return { refused: `more than one shell holds the output of ${job.id} (${listed(holding)}); nothing was signalled` };
     if (own.read) return { shell: null };
+    why = `lsof could not read ${job.outputFile}`;
   }
-  const elsewhere = others.length === 0 ? new Set<number>() : writersOf(ports, others).pids;
-  const started = Date.parse(job.startedAt);
-  const same = shells.filter((one) => !one.pids.some((process) => elsewhere.has(process.pid)) && couldRun(one.command, job.purpose));
-  const when = same.filter((one) => {
-    const seconds = etimeSeconds(one.etime);
-    // ps counts from the kernel's clock, not the plan's.
-    return seconds !== null && Math.abs(Date.now() - seconds * 1000 - started) <= JOB_START_SLACK_MS;
-  });
-  const alsoRan = twins.length === 0 ? "" : `; the conversation also ran its command at that time as ${twins.join(", ")}`;
-  if (when.length === 1 && twins.length === 0) return { shell: when[0]! };
-  if (when.length > 0) return { refused: `${job.id} cannot be told apart from other shells with its command started at the same time (${listed(when)})${alsoRan}; nothing was signalled` };
+  // No shell at all under the old process: nothing of it runs.
   if (shells.length === 0) return { shell: null };
-  return { refused: `no shell of the old process is certainly ${job.id}, which has not ended; its shells are: ${listed(shells)}. Nothing was signalled` };
+  return { refused: `no shell of the old process is certainly ${job.id} (${why}); its shells are: ${listed(shells)}. Nothing was signalled` };
 };
 
 /**
  * `cto finish`: what the new CTO no longer needs of a conversation the role moved away from. `--job` ends one background
- * command of it (its shell and everything under it, found in the process tree under the old process by its command);
+ * command of it (its shell and everything under it: the shell under the old process that writes the job's output file);
  * a subagent runs inside the old process and cannot be ended alone. Without `--job`, each finishing conversation of the
  * project is ended whole: SIGTERM to exactly its recorded process, its tmux session closed. Its record is finished by the
  * daemon's follower, after it told the new CTO what was written to it last and what it never read, as after its own stop.
@@ -1437,11 +1409,7 @@ const finishPlan = (ports: CtoPorts, projectId: string, job: string | null): Cto
           const ps = ports.run("/bin/ps", ["-A", "-o", "pid=,ppid=,etime=,command="], { timeoutMs: 15_000 });
           const shells = ps.status === 0 ? bashJobsUnder(ps.stdout, row.pid) : null;
           if (shells === null) return refused(`the process table could not be read: ${firstLine(ps.stderr)}; nothing was signalled`);
-          // Compared as far as a shell shows its command: two that differ only past its cut look the same in the process table.
-          const twins = read.uses.filter((use) => use.name === "Bash" && use.id !== found.id && couldRun(shownAs(String(use.input["command"] ?? "")), found.purpose)
-            && Math.abs(Date.parse(use.at) - Date.parse(found.startedAt)) <= JOB_START_SLACK_MS).map((use) => use.id);
-          const others = jobsOf(read, row.transcript).flatMap((one) => (one.id !== found.id && one.outputFile !== null ? [one.outputFile] : []));
-          const picked = jobShellOf(ports, found, shells, twins, others);
+          const picked = jobShellOf(ports, found, shells);
           if ("refused" in picked) return refused(picked.refused);
           if (picked.shell === null) return ok({ running: false });
           // Each process by its exact pid and the start time read when it was picked, never by name: one that has been
@@ -1480,10 +1448,12 @@ const finishPlan = (ports: CtoPorts, projectId: string, job: string | null): Cto
             await ports.sleep(POLL_MS);
           }
         }
-        // Closed once: the record says so, and the daemon does not close it again. One the daemon closed and finished first is left.
+        // Closed once: once it is gone (closed now, or tmux has no such session or pane, or no server at all) the record says so,
+        // and the daemon does not close it again. After any other failure it stays, for the daemon to try. One the daemon
+        // closed and finished first is left.
         if (row.tmux !== null && ports.handovers!.get(row.conversation)?.finishedAt == null) {
-          ports.run("tmux", /^%\d+$/.test(row.tmux) ? ["kill-pane", "-t", row.tmux] : ["kill-session", "-t", `=${row.tmux}`], { timeoutMs: 5_000 });
-          ports.handovers!.tmuxClosed(row.conversation);
+          const closed = ports.run("tmux", /^%\d+$/.test(row.tmux) ? ["kill-pane", "-t", row.tmux] : ["kill-session", "-t", `=${row.tmux}`], { timeoutMs: 5_000 });
+          if (closed.status === 0 || TMUX_GONE.test(closed.stderr)) ports.handovers!.tmuxClosed(row.conversation);
         }
         ended.push(row.conversation);
       }

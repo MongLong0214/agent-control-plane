@@ -21,7 +21,8 @@ afterEach(() => {
 /**
  * `agentctl cto finish <p> --job <id>` ends one background command of the old conversation, and nothing else: the owner
  * has lost CTOs three times to processes picked by a name or a pattern. The job's own shell is the one holding its output
- * file, or the one with exactly its command started when it was; anything less certain ends nothing and says what runs.
+ * file open for writing, and only that: anything less certain ends nothing and lists the shells there are, with pid, running
+ * time and command, for a person to decide.
  */
 
 const fakePorts = (input: { transcript: string; ps: string; signals: number[]; out: unknown[] }): CtoPorts => ({
@@ -35,13 +36,16 @@ const fakePorts = (input: { transcript: string; ps: string; signals: number[]; o
 const shellLine = (pid: number, etime: string, command: string): string => `${pid} 100 ${etime} /bin/zsh -c source /h/.claude/shell-snapshots/snapshot-zsh-1.sh && eval '${command}' < /dev/null && pwd -P >| /tmp/cwd`;
 
 describe("finish --job, from the process table alone", () => {
-  it("leaves a different job whose command begins alike", async () => {
+  it("picks no shell by its command, even the one alone with exactly the job's, and lists them all with pid, running time and command", async () => {
     const minuteAgo = new Date(Date.now() - 60_000).toISOString();
     const signals: number[] = [];
+    const out: unknown[] = [];
     const transcript = transcriptLines([...backgroundBash(minuteAgo, "use0", "job0", "watch build", "/t"), ...backgroundBash(minuteAgo, "use1", "job1", "watch build-preview", "/t")]);
     const ps = [shellLine(101, "01:00", "watch build"), shellLine(102, "01:00", "watch build-preview")].join("\n");
-    expect(await runCtoCommand(["finish", "p", "--job", "use0", "--apply"], fakePorts({ transcript, ps, signals, out: [] }))).toBe(0);
-    expect(signals).toEqual([101]);
+    expect(await runCtoCommand(["finish", "p", "--job", "use0", "--apply"], fakePorts({ transcript, ps, signals, out }))).not.toBe(0);
+    expect(signals).toEqual([]);
+    expect(JSON.stringify(out)).toContain("pid 101 (running 01:00): watch build;");
+    expect(JSON.stringify(out)).toContain("pid 102 (running 01:00): watch build-preview");
   });
 
   it("ends nothing when two shells run its very command since the same moment, and names them", async () => {
@@ -88,7 +92,27 @@ describe("finish --job for a job whose output file cannot be read", () => {
       : { status: 0, stdout: args.includes("/logs/b2.output") ? "p102\nf1\naw\n" : "", stderr: "" });
     expect(await runCtoCommand(["finish", "p", "--job", "first", "--apply"], ports(transcript, [make(102, "01:00"), make(103, "00:55")], lsof, signals, out))).not.toBe(0);
     expect(signals).toEqual([]);
-    expect(JSON.stringify(out)).toContain("second");
+    expect(JSON.stringify(out)).toContain("lsof could not read /logs/b1.output");
+    expect(JSON.stringify(out)).toContain("pid 102 (running 01:00)");
+    expect(JSON.stringify(out)).toContain("pid 103 (running 00:55)");
+  });
+
+  it("signals no shell when the one left with its command started a little apart from it, and lists every shell, the one writing another job's log too", async () => {
+    // From the review of #1698: two makes asked for 100 s ago started 85 s ago; the job asked 60 s ago already ended unnoticed.
+    const shells = [make(101, "01:25"), make(102, "01:25")];
+    const lsof = (args: readonly string[]) => (args.includes("/logs/b1.output") ? { status: 0, stdout: "p101\nf1\naw\n", stderr: "" }
+      : { status: 1, stdout: "", stderr: "lsof: missing" });
+    for (const transcript of [
+      transcriptLines([...backgroundBash(ago(100), "other", "b1", "make", "/logs"), ...backgroundBash(ago(100), "second", "b3", "make", "/logs"), ...backgroundBash(ago(60), "target", "b2", "make", "/logs")]),
+      transcriptLines([...backgroundBash(ago(85), "other", "b1", "make", "/logs"), ...backgroundBash(ago(85), "target", "b2", "make", "/logs")]),
+    ]) {
+      const signals: number[] = [];
+      const out: unknown[] = [];
+      expect(await runCtoCommand(["finish", "p", "--job", "target", "--apply"], ports(transcript, shells, lsof, signals, out))).not.toBe(0);
+      expect(signals).toEqual([]);
+      expect(JSON.stringify(out)).toContain("pid 101 (running 01:25)");
+      expect(JSON.stringify(out)).toContain("pid 102 (running 01:25)");
+    }
   });
 
   it("signals no shell when two long commands of the same moment differ only past what the process table shows", async () => {

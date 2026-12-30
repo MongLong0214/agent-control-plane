@@ -112,7 +112,8 @@ const world = async () => {
 };
 
 /** The ports `agentctl cto finish` runs with, as the new CTO runs it, over the world's database; tmux is recorded with the follower's. */
-const finishPorts = async (w: Awaited<ReturnType<typeof world>>, signal = (target: number, name: "SIGTERM") => { process.kill(target, name); }) => {
+const finishPorts = async (w: Awaited<ReturnType<typeof world>>, signal = (target: number, name: "SIGTERM") => { process.kill(target, name); },
+  tmuxAnswer = { status: 0, stdout: "", stderr: "" }) => {
   const handovers = await openHandoverStore(w.h.cp.config.databasePath);
   const record: CtoRecord = {
     projectId: w.projectId, name: w.projectId, retiredAt: null, kind: "canonical", repositories: [], conversation: NEW, generation: 2,
@@ -123,7 +124,7 @@ const finishPorts = async (w: Awaited<ReturnType<typeof world>>, signal = (targe
     home: w.dir, stateDir: w.stateDir, databasePath: w.h.cp.config.databasePath, env: {},
     operator: { request: async () => allow(ReasonCode.OK, {}) },
     state: { projects: () => [record], project: () => record, openRuns: () => [], roleScope: () => ({ projectId: w.projectId, conversationIds: [], checkouts: [], bound: [] }), pendingTransfer: () => null },
-    run: (bin: string, args: readonly string[]) => (bin === "tmux" ? (w.tmux.push([...args]), { status: 0, stdout: "", stderr: "" }) : { status: 1, stdout: "", stderr: "" }),
+    run: (bin: string, args: readonly string[]) => (bin === "tmux" ? (w.tmux.push([...args]), tmuxAnswer) : { status: 1, stdout: "", stderr: "" }),
     ctoProcesses: {} as CtoPorts["ctoProcesses"], startToken: processStartToken, kernelGone: () => false, signal,
     files: {} as CtoPorts["files"], publicKeyOf: () => null, now: () => Date.now(), sleep: (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)),
     newUuid: () => "x", write: (line: Record<string, unknown>) => { lines.push(line); }, node: process.execPath, scripts: { provisioner: null }, handovers,
@@ -243,6 +244,23 @@ describe("the old conversation finishes beside the new one", () => {
     expect(w.handover().finished_at).not.toBeNull();
     // Its tmux session was closed once, by cto finish: a new tmux server may have given the name to another since.
     expect(w.tmux).toEqual([["kill-session", "-t", `=finishing-${OLD}`]]);
+  }, 60_000);
+
+  it.each([
+    ["tmux failed to close it: it stays in the record and the daemon closes it", "error connecting to /private/tmp/tmux-501/default (Permission denied)", 2],
+    ["tmux has no such session: it is gone, and nobody closes it again", `can't find session: finishing-${OLD}`, 1],
+  ])("a tmux target cto finish could not close (%s)", async (_name, stderr, closes) => {
+    const w = await world();
+    const { claude, pid } = fakeClaude([]);
+    await waitFor(() => processStartToken(pid) !== null, "the old claude");
+    writeFileSync(w.transcript, transcriptLines([said(at(BASE, 0), "ok")]));
+    w.record(pid, []);
+    const { ports } = await finishPorts(w, undefined, { status: 1, stdout: "", stderr });
+    expect(await runCtoCommand(["finish", w.projectId, "--apply"], ports)).toBe(0);
+    await waitFor(() => claude.exitCode !== null || claude.signalCode !== null, "the old claude to exit");
+    await w.follower().pass();
+    expect(w.tmux).toEqual(Array.from({ length: closes }, () => ["kill-session", "-t", `=finishing-${OLD}`]));
+    expect(w.handover().finished_at).not.toBeNull();
   }, 60_000);
 
   it("a cto finish whose signal is refused takes its reason back: when the old process dies later, what it still ran is told", async () => {
