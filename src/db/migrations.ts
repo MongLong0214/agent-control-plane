@@ -8,7 +8,7 @@ import { acpError } from "../core/errors.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
 
 /** The ordered registry is the only authority for changing a deployed schema. */
-export const SCHEMA_VERSION = 63;
+export const SCHEMA_VERSION = 64;
 
 /**
  * The oldest on-disk version this build opens (#1551). The steps v12..v61 and their frozen schema
@@ -83,42 +83,12 @@ export const installMigrationLedger = (raw: Database.Database): void => {
 
 /** Every ledger trigger, by name; their bodies are compared in full at an open (`assertLoadBearingInvariants`). */
 export const LEDGER_TRIGGER_NAMES: readonly string[] = [
-    "canonical_turns_identity_immutable",
-    "canonical_turns_born_in_doubt",
-    "canonical_turns_settlement_authority",
-    "canonical_turns_settlement_provenance_immutable",
-    "canonical_turns_consistency_monotone",
-    "canonical_turns_lifecycle_monotone",
-    "canonical_turns_outcome_never_weakens",
-    "canonical_turns_no_delete",
-    "canonical_turns_no_replace",
-    "canonical_turn_observations_write_authority",
-    "canonical_turn_observations_append_only",
-    "canonical_turn_observations_no_delete",
-    "canonical_turn_observations_no_replace",
-    "canonical_turn_dispatches_write_authority",
-    "canonical_turn_dispatches_append_only",
-    "canonical_turn_dispatches_no_delete",
-    "canonical_turn_dispatches_no_replace",
-    "canonical_turn_sources_immutable",
-    "canonical_turn_sources_no_delete",
-    "canonical_turn_sources_no_replace",
-    "canonical_turn_sources_admission_matches_claim",
     "actor_target_attestations_append_only",
     "actor_target_attestations_no_delete",
     "actor_target_attestations_no_replace",
     "actor_target_bindings_immutable",
     "actor_target_bindings_no_delete",
     "actor_target_bindings_no_replace",
-    "canonical_turn_adjudications_write_authority",
-    "canonical_turn_adjudications_append_only",
-    "canonical_turn_adjudications_no_delete",
-    "canonical_turn_adjudication_citations_write_authority",
-    "canonical_turn_adjudication_citations_append_only",
-    "canonical_turn_adjudication_citations_no_delete",
-    "canonical_turn_adjudication_citations_same_turn",
-    "canonical_turn_adjudications_no_replace",
-    "canonical_turn_adjudication_citations_no_replace",
 ];
 
 /** A trigger's definition, read out of schema.sql by name so the two cannot drift. */
@@ -246,8 +216,63 @@ const v63: SchemaMigration = {
   checksum: () => sha256(`${V63_ID}\n${v63Sql()}`),
 };
 
+/** The tables of the removed run, bootstrap, capacity and canonical-turn code; their triggers and indexes go with them. */
+export const V64_DROPPED_TABLES: readonly string[] = [
+  "runs", "run_repositories", "tasks", "task_dependencies", "task_executions", "run_artifacts", "candidate_pipeline_attempts",
+  "finalization_attempts", "verification_results", "verification_worktrees", "resource_claims", "baseline_records",
+  "github_receipts", "handoffs",
+  "bootstrap_applications", "manifest_activation_grants", "manifest_first_activation_grants", "repository_identity_renames",
+  "capacity_snapshots", "continuity_state", "telemetry_metrics",
+  "telegram_owner_prompts", "peer_message_notice_deliveries",
+  "canonical_turns", "canonical_turn_sources", "canonical_turn_observations", "canonical_turn_dispatches",
+  "canonical_turn_adjudications", "canonical_turn_adjudication_citations",
+  "turn_outcome_kinds", "turn_resolution_authorities", "turn_observation_consistency",
+];
+
+/**
+ * v64 drops the removed code's tables (V64_DROPPED_TABLES). Every other table keeps its rows and rowids, except:
+ * an ACTIVE assignment of a removed role is revoked; a live outbox row of the run system is withdrawn exactly as
+ * `Outbox.withdrawRunRows` does; a resident repository still at its worker clone goes back to the CTO's clone (v63's
+ * statement); and `resident_project_provisioning` is rebuilt, same name, columns, rows and rowids, without its
+ * foreign key to `runs`. First go the triggers on kept tables that name a dropped table. Foreign keys are off while
+ * it runs, or dropping `runs` would delete through them.
+ */
+const v64Sql = (): string => {
+  const ddl = schemaDdl();
+  const provisioningColumns = "run_id, project_id, binding_json, allocation_json, confirmation_json, steps_json, status, last_error, updated_at";
+  return [
+    ...["assignments_worker_session_independent", "assignments_worker_session_independent_on_activate",
+      "conversational_actors_worker_session_independent", "projects_active_manifest_moves_by_grant",
+      "inbound_messages_referenced_by_turn"].map((trigger) => `DROP TRIGGER IF EXISTS ${trigger};`),
+    `UPDATE assignments SET status = 'REVOKED', revoked_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), revoked_reason = 'the role was removed (v64)'
+ WHERE status = 'ACTIVE' AND role IN ('BOOTSTRAP_CTO', 'WORKER', 'BLIND_REVIEWER', 'OPTIONAL_ADVERSARIAL_REVIEWER');`,
+    `UPDATE outbox SET status = 'REJECTED', reason_code = 'OLD_RUN_ROW_WITHDRAWN', retry_eligible = 0, next_attempt_at = NULL
+ WHERE status IN ('PENDING', 'IN_FLIGHT', 'SENT')
+   AND (kind IN ('RUN_DISPATCH', 'REVISION_REQUEST', 'ESCALATION_REPLY', 'RESUME_REVIEW', 'DRAIN_REQUEST', 'HANDOFF_PACKAGE')
+        OR (kind = 'CEO_NOTIFICATION' AND run_id IS NOT NULL));`,
+    v63ResidentCheckoutSql,
+    `CREATE TEMP TABLE v64_resident_project_provisioning AS SELECT rowid AS row_id, ${provisioningColumns} FROM main.resident_project_provisioning;`,
+    "DROP TABLE main.resident_project_provisioning;",
+    schemaObjectDdl("TABLE", "resident_project_provisioning", ddl),
+    `INSERT INTO main.resident_project_provisioning (rowid, ${provisioningColumns})
+  SELECT row_id, ${provisioningColumns} FROM temp.v64_resident_project_provisioning ORDER BY row_id;`,
+    "DROP TABLE temp.v64_resident_project_provisioning;",
+    ...["identity_immutable", "no_replace", "no_delete"].map((name) => schemaTriggerDdl(`resident_project_provisioning_${name}`, ddl)),
+    ...V64_DROPPED_TABLES.map((table) => `DROP TABLE IF EXISTS ${table};`),
+  ].join("\n\n");
+};
+const V64_ID = "v64-drop-run-tables";
+const v64: SchemaMigration = {
+  id: V64_ID,
+  fromVersion: 63,
+  toVersion: 64,
+  apply: (raw) => raw.exec(v64Sql()),
+  checksum: () => sha256(`${V64_ID}\n${v64Sql()}`),
+  foreignKeysOffDuringApply: true,
+};
+
 /** Steps after v61, in order. */
-export const MIGRATIONS: readonly SchemaMigration[] = Object.freeze([v62, v63]);
+export const MIGRATIONS: readonly SchemaMigration[] = Object.freeze([v62, v63, v64]);
 
 interface RequiredTrigger {
   name: string;
@@ -260,20 +285,12 @@ const REQUIRED_TRIGGERS: ReadonlyArray<RequiredTrigger> = [
   {name:"project_retirements_identity_immutable",sentinel:"BOOTSTRAP_APPLICATION_IMMUTABLE"},
   {name:"project_retirements_no_replace",sentinel:"BOOTSTRAP_APPLICATION_IMMUTABLE"},
   {name:"project_retirements_no_delete",sentinel:"BOOTSTRAP_APPLICATION_IMMUTABLE"},
-
   {name:"resident_project_provisioning_identity_immutable",sentinel:"BOOTSTRAP_APPLICATION_IMMUTABLE"},
   {name:"resident_project_provisioning_no_replace",sentinel:"BOOTSTRAP_APPLICATION_IMMUTABLE"},
   {name:"resident_project_provisioning_no_delete",sentinel:"BOOTSTRAP_APPLICATION_IMMUTABLE"},
   {name:"canonical_session_entitlements_identity_immutable",sentinel:"BOOTSTRAP_APPLICATION_IMMUTABLE"},
   {name:"canonical_session_entitlements_no_replace",sentinel:"BOOTSTRAP_APPLICATION_IMMUTABLE"},
   {name:"canonical_session_entitlements_no_delete",sentinel:"BOOTSTRAP_APPLICATION_IMMUTABLE"},
-  { name: "runs_state_transition_authority_guard", sentinel: "RUN_STATE_TRANSITION_AUTHORITY_DENIED" },
-  { name: "tasks_run_work_sealed", sentinel: "TASK_INSERT_RUN_SEALED" },
-  { name: "run_artifacts_evidence_authority_guard", sentinel: "EVIDENCE_WRITE_AUTHORITY_DENIED" },
-  { name: "run_artifacts_content_immutable", sentinel: "ARTIFACT_IMMUTABLE" },
-  { name: "run_artifacts_no_delete", sentinel: "ARTIFACT_IMMUTABLE" },
-  { name: "github_receipts_immutable", sentinel: "GITHUB_RECEIPT_IMMUTABLE" },
-  { name: "github_receipts_no_delete", sentinel: "GITHUB_RECEIPT_IMMUTABLE" },
   { name: "sessions_workdir_immutable", sentinel: "SESSION_WORKDIR_IMMUTABLE" },
 ];
 
@@ -302,9 +319,6 @@ const REQUIRED_SCHEMA_TRIGGERS: ReadonlyArray<RequiredTrigger> = [
   { name: "sessions_secret_hash_immutable", sentinel: "SESSION_SECRET_HASH_IMMUTABLE" },
   { name: "sessions_credential_epoch_rotation", sentinel: "SESSION_CREDENTIAL_EPOCH_INVALID" },
   { name: "sessions_credential_epoch_starts_at_zero", sentinel: "SESSION_CREDENTIAL_EPOCH_INVALID" },
-  { name: "runs_continuity_hold_authority", sentinel: "RUN_CONTINUITY_HOLD_DENIED" },
-  { name: "runs_continuity_hold_only_while_blocked", sentinel: "RUN_CONTINUITY_HOLD_DENIED" },
-  { name: "runs_continuity_hold_not_inserted", sentinel: "RUN_CONTINUITY_HOLD_DENIED" },
   { name: "sessions_buzz_actor_immutable", sentinel: "SESSION_BUZZ_ACTOR_IMMUTABLE" },
   { name: "conversational_actors_retirement_terminal", sentinel: "ACTOR_RETIREMENT_TERMINAL" },
   { name: "conversational_actors_runtime_ready", sentinel: "ACTOR_RUNTIME_NOT_READY" },
@@ -315,62 +329,18 @@ const REQUIRED_SCHEMA_TRIGGERS: ReadonlyArray<RequiredTrigger> = [
   { name: "assignments_revocation_terminal", sentinel: "BINDING_REVOKED_TERMINAL" },
   { name: "assignments_active_generation_current", sentinel: "BINDING_REVOKED_TERMINAL" },
   { name: "assignments_active_generation_insert_guard", sentinel: "BINDING_REVOKED_TERMINAL" },
-  { name: "runs_state_transition_guard", sentinel: "RUN_STATE_TRANSITION_ILLEGAL" },
-  { name: "runs_pinned_manifest_immutable", sentinel: "PINNED_MANIFEST_IMMUTABLE" },
-  { name: "runs_pinned_run_scoped_commands_immutable", sentinel: "PINNED_RUN_SCOPED_COMMANDS_IMMUTABLE" },
-  { name: "task_executions_worker_binding_required", sentinel: "TASK_EXECUTION_WORKER_BINDING_REQUIRED" },
-  { name: "task_executions_worker_identity_immutable", sentinel: "TASK_EXECUTION_WORKER_IDENTITY_IMMUTABLE" },
-  { name: "run_artifacts_evidence_candidate_guard", sentinel: "EVIDENCE_CANDIDATE_MISMATCH" },
   { name: "outbox_request_fingerprint_immutable", sentinel: "OUTBOX_REQUEST_FINGERPRINT_IMMUTABLE" },
-  { name: "github_receipts_applied_requires_reservation", sentinel: "GITHUB_RECEIPT_PROTOCOL_VIOLATION" },
-  { name: "github_receipts_pending_completion", sentinel: "GITHUB_RECEIPT_PROTOCOL_VIOLATION" },
   { name: "conversational_actors_no_replace", sentinel: "CONVERSATIONAL_ACTOR_NO_REPLACE" },
   { name: "manifests_no_replace", sentinel: "MANIFEST_NO_REPLACE" },
   { name: "sessions_no_replace", sentinel: "SESSION_NO_REPLACE" },
-  { name: "runs_no_replace", sentinel: "RUN_NO_REPLACE" },
   { name: "assignments_no_replace", sentinel: "ASSIGNMENT_NO_REPLACE" },
-  { name: "task_executions_no_replace", sentinel: "TASK_EXECUTION_NO_REPLACE" },
   { name: "conversational_actor_registrations_no_replace", sentinel: "CONVERSATIONAL_ACTOR_REGISTRATION_NO_REPLACE" },
   { name: "outbox_no_replace", sentinel: "OUTBOX_NO_REPLACE" },
-  { name: "run_artifacts_no_replace", sentinel: "RUN_ARTIFACT_NO_REPLACE" },
-  { name: "github_receipts_no_replace", sentinel: "GITHUB_RECEIPT_NO_REPLACE" },
-  { name: "canonical_turn_adjudications_no_replace", sentinel: "CANONICAL_TURN_ADJUDICATION_NO_REPLACE" },
-  { name: "canonical_turn_adjudication_citations_no_replace", sentinel: "CANONICAL_TURN_ADJUDICATION_CITATION_NO_REPLACE" },
   { name: "audit_events_no_replace", sentinel: "AUDIT_NO_REPLACE" },
   { name: "audit_events_append_only", sentinel: "AUDIT_APPEND_ONLY" },
   { name: "audit_events_no_delete", sentinel: "AUDIT_APPEND_ONLY" },
-  { name: "canonical_turns_identity_immutable", sentinel: "CANONICAL_TURN_IDENTITY_IMMUTABLE" },
-  { name: "canonical_turns_override_claim_guard", sentinel: "CANONICAL_TURN_OVERRIDE_INVALID" },
-  { name: "canonical_turns_override_write_authority", sentinel: "CANONICAL_TURN_OVERRIDE_AUTHORITY_DENIED" },
-  { name: "canonical_turns_override_identity_immutable", sentinel: "CANONICAL_TURN_OVERRIDE_IMMUTABLE" },
-  { name: "canonical_turns_lifecycle_monotone", sentinel: "CANONICAL_TURN_LIFECYCLE_NOT_MONOTONE" },
-  { name: "canonical_turns_outcome_never_weakens", sentinel: "CANONICAL_TURN_OUTCOME_WEAKENED" },
-  { name: "canonical_turns_born_in_doubt", sentinel: "CANONICAL_TURN_NOT_BORN_IN_DOUBT" },
-  { name: "canonical_turn_observations_write_authority", sentinel: "CANONICAL_TURN_OBSERVATION_AUTHORITY_DENIED" },
-  { name: "canonical_turn_adjudications_write_authority", sentinel: "CANONICAL_TURN_ADJUDICATION_AUTHORITY_DENIED" },
-  { name: "canonical_turn_adjudications_append_only", sentinel: "CANONICAL_TURN_ADJUDICATION_APPEND_ONLY" },
-  { name: "canonical_turn_adjudications_no_delete", sentinel: "CANONICAL_TURN_ADJUDICATION_APPEND_ONLY" },
-  { name: "canonical_turn_adjudication_citations_write_authority", sentinel: "CANONICAL_TURN_ADJUDICATION_CITATION_AUTHORITY_DENIED" },
-  { name: "canonical_turn_adjudication_citations_append_only", sentinel: "CANONICAL_TURN_ADJUDICATION_CITATION_APPEND_ONLY" },
-  { name: "canonical_turn_adjudication_citations_no_delete", sentinel: "CANONICAL_TURN_ADJUDICATION_CITATION_APPEND_ONLY" },
-  { name: "canonical_turn_adjudication_citations_same_turn", sentinel: "CANONICAL_TURN_ADJUDICATION_CITATION_FOREIGN" },
-  { name: "canonical_turn_dispatches_write_authority", sentinel: "CANONICAL_TURN_DISPATCH_AUTHORITY_DENIED" },
-  { name: "canonical_turn_dispatches_append_only", sentinel: "CANONICAL_TURN_DISPATCH_IMMUTABLE" },
-  { name: "canonical_turn_dispatches_no_delete", sentinel: "CANONICAL_TURN_DISPATCH_IMMUTABLE" },
-  { name: "canonical_turn_dispatches_no_replace", sentinel: "CANONICAL_TURN_DISPATCH_NO_REPLACE" },
-  { name: "canonical_turns_no_replace", sentinel: "CANONICAL_TURN_NO_REPLACE" },
-  { name: "canonical_turn_observations_no_replace", sentinel: "CANONICAL_TURN_OBSERVATION_NO_REPLACE" },
-  { name: "canonical_turn_sources_no_replace", sentinel: "CANONICAL_TURN_SOURCE_NO_REPLACE" },
   { name: "actor_target_bindings_no_replace", sentinel: "ACTOR_TARGET_BINDING_NO_REPLACE" },
   { name: "actor_target_attestations_no_replace", sentinel: "ACTOR_TARGET_ATTESTATION_NO_REPLACE" },
-  { name: "canonical_turns_settlement_authority", sentinel: "CANONICAL_TURN_MATERIALIZATION_AUTHORITY_DENIED" },
-  { name: "canonical_turns_settlement_provenance_immutable", sentinel: "CANONICAL_TURN_SETTLEMENT_PROVENANCE_IMMUTABLE" },
-  { name: "canonical_turns_consistency_monotone", sentinel: "CANONICAL_TURN_CONSISTENCY_NOT_MONOTONE" },
-  { name: "canonical_turns_no_delete", sentinel: "CANONICAL_TURN_NO_DELETE" },
-  { name: "canonical_turn_observations_append_only", sentinel: "CANONICAL_TURN_OBSERVATION_APPEND_ONLY" },
-  { name: "canonical_turn_observations_no_delete", sentinel: "CANONICAL_TURN_OBSERVATION_APPEND_ONLY" },
-  { name: "canonical_turn_sources_immutable", sentinel: "CANONICAL_TURN_SOURCE_IMMUTABLE" },
-  { name: "canonical_turn_sources_no_delete", sentinel: "CANONICAL_TURN_SOURCE_IMMUTABLE" },
   { name: "actor_target_attestations_append_only", sentinel: "ACTOR_TARGET_ATTESTATION_APPEND_ONLY" },
   { name: "actor_target_attestations_no_delete", sentinel: "ACTOR_TARGET_ATTESTATION_APPEND_ONLY" },
   { name: "actor_target_bindings_immutable", sentinel: "ACTOR_TARGET_BINDING_IMMUTABLE" },
@@ -395,10 +365,6 @@ const REQUIRED_SCHEMA_TRIGGERS: ReadonlyArray<RequiredTrigger> = [
   { name: "peer_message_refusal_notices_no_replace", sentinel: "PEER_MESSAGE_NOTICE_NO_REPLACE" },
   { name: "peer_message_refusal_notices_immutable", sentinel: "PEER_MESSAGE_NOTICE_IMMUTABLE" },
   { name: "peer_message_refusal_notices_no_delete", sentinel: "PEER_MESSAGE_NOTICE_IMMUTABLE" },
-  { name: "peer_message_notice_deliveries_insert_authority", sentinel: "PEER_MESSAGE_NOTICE_DELIVERY_AUTHORITY_DENIED" },
-  { name: "peer_message_notice_deliveries_no_replace", sentinel: "PEER_MESSAGE_NOTICE_DELIVERY_NO_REPLACE" },
-  { name: "peer_message_notice_deliveries_immutable", sentinel: "PEER_MESSAGE_NOTICE_DELIVERY_IMMUTABLE" },
-  { name: "peer_message_notice_deliveries_no_delete", sentinel: "PEER_MESSAGE_NOTICE_DELIVERY_IMMUTABLE" },
   { name: "inbound_messages_buzz_source_key_immutable", sentinel: "INBOUND_BUZZ_SOURCE_KEY_IMMUTABLE" },
   // Raises nothing: its load-bearing part is the write, so the write is its sentinel.
   { name: "outbox_holder_message_departs", sentinel: "INSERT INTO holder_message_departures" },
@@ -414,93 +380,27 @@ const REQUIRED_SCHEMA_TRIGGERS: ReadonlyArray<RequiredTrigger> = [
   { name: "holder_message_source_departures_no_replace", sentinel: "HOLDER_MESSAGE_SOURCE_DEPARTURE_NO_REPLACE" },
   { name: "holder_message_source_departures_immutable", sentinel: "HOLDER_MESSAGE_SOURCE_DEPARTURE_IMMUTABLE" },
   { name: "holder_message_source_departures_no_delete", sentinel: "HOLDER_MESSAGE_SOURCE_DEPARTURE_IMMUTABLE" },
-  { name: "assignments_worker_session_independent", sentinel: "WORKER_SESSION_NOT_INDEPENDENT" },
-  { name: "assignments_worker_session_independent_on_activate", sentinel: "WORKER_SESSION_NOT_INDEPENDENT" },
-  { name: "conversational_actors_worker_session_independent", sentinel: "WORKER_SESSION_NOT_INDEPENDENT" },
   { name: "assignments_session_holds_no_worker", sentinel: "WORKER_SESSION_NOT_INDEPENDENT" },
   { name: "assignments_session_holds_no_worker_on_activate", sentinel: "WORKER_SESSION_NOT_INDEPENDENT" },
   { name: "conversational_actors_session_holds_no_worker", sentinel: "WORKER_SESSION_NOT_INDEPENDENT" },
-  { name: "runs_owner_session_not_its_worker", sentinel: "WORKER_SESSION_NOT_INDEPENDENT" },
-  { name: "task_executions_worker_process_record_authority", sentinel: "TASK_EXECUTION_WORKER_PROCESS_RECORD_AUTHORITY_DENIED" },
-  { name: "task_executions_worker_process_record_not_inserted", sentinel: "TASK_EXECUTION_WORKER_PROCESS_RECORD_AUTHORITY_DENIED" },
-  { name: "task_executions_worker_process_release_authority", sentinel: "TASK_EXECUTION_WORKER_PROCESS_RELEASE_AUTHORITY_DENIED" },
-  { name: "task_executions_worker_process_release_not_inserted", sentinel: "TASK_EXECUTION_WORKER_PROCESS_RELEASE_AUTHORITY_DENIED" },
-  { name: "task_executions_worker_process_write_once", sentinel: "TASK_EXECUTION_WORKER_PROCESS_IMMUTABLE" },
-  { name: "task_executions_runtime_managed_immutable", sentinel: "TASK_EXECUTION_RUNTIME_MANAGED_IMMUTABLE" },
-  { name: "task_executions_outstanding_process_no_delete", sentinel: "TASK_EXECUTION_WORKER_PROCESS_IMMUTABLE" },
-  { name: "canonical_turn_sources_admission_matches_claim", sentinel: "CANONICAL_TURN_SOURCE_NOT_CLAIM_TIME" },
-  // #246 C3 — the bootstrap application record: born RESERVED, never replaced, its identity and
-  // digests fixed, its phase only forward, never deleted.
-  { name: "bootstrap_applications_born_reserved", sentinel: "BOOTSTRAP_APPLICATION_PHASE_INVALID" },
-  { name: "bootstrap_applications_no_replace", sentinel: "BOOTSTRAP_APPLICATION_NO_REPLACE" },
-  { name: "bootstrap_applications_identity_immutable", sentinel: "BOOTSTRAP_APPLICATION_IMMUTABLE" },
-  { name: "bootstrap_applications_phase_forward", sentinel: "BOOTSTRAP_APPLICATION_PHASE_INVALID" },
-  { name: "bootstrap_applications_no_delete", sentinel: "BOOTSTRAP_APPLICATION_IMMUTABLE" },
-  // #246 B2-b — the manifest activation grant: born unconsumed, one per run, its identity fixed, consumed
-  // once, never deleted; a project's pointer moves only by a consumed grant, and a CONTRACT_CHANGE run
-  // completes only with its own.
-  { name: "manifest_activation_grants_born_unconsumed", sentinel: "MANIFEST_GRANT_IMMUTABLE" },
-  { name: "manifest_activation_grants_no_replace", sentinel: "MANIFEST_GRANT_NO_REPLACE" },
-  { name: "manifest_activation_grants_immutable", sentinel: "MANIFEST_GRANT_IMMUTABLE" },
-  { name: "manifest_activation_grants_consumed_once", sentinel: "MANIFEST_GRANT_CONSUMED" },
-  { name: "manifest_activation_grants_no_delete", sentinel: "MANIFEST_GRANT_IMMUTABLE" },
   { name: "projects_no_replace", sentinel: "PROJECT_NO_REPLACE" },
-  { name: "projects_active_manifest_moves_by_grant", sentinel: "MANIFEST_ACTIVATION_AUTHORITY_DENIED" },
-  { name: "runs_contract_change_completes_activated", sentinel: "CONTRACT_CHANGE_NOT_ACTIVATED" },
-  // #1189 B15 — v54 alone installs it.
-  { name: "runs_cancel_after_approval_requires_no_grant", sentinel: "RUN_STATE_TRANSITION_ILLEGAL" },
-  // #1452 — v60 alone installs it.
-  { name: "runs_review_completion_bootstrap_only", sentinel: "RUN_STATE_TRANSITION_ILLEGAL" },
-  { name: "runs_kind_immutable", sentinel: "RUN_KIND_IMMUTABLE" },
-  { name: "manifest_first_activation_grants_born_unconsumed", sentinel: "MANIFEST_GRANT_IMMUTABLE" },
-  { name: "manifest_first_activation_grants_born_on_null", sentinel: "MANIFEST_FIRST_ACTIVATION_DENIED" },
-  { name: "manifest_first_activation_grants_no_replace", sentinel: "MANIFEST_GRANT_NO_REPLACE" },
-  { name: "manifest_first_activation_grants_immutable", sentinel: "MANIFEST_GRANT_IMMUTABLE" },
-  { name: "manifest_first_activation_grants_consumed_once", sentinel: "MANIFEST_GRANT_CONSUMED" },
-  { name: "manifest_first_activation_grants_consumed_while_null", sentinel: "MANIFEST_FIRST_ACTIVATION_DENIED" },
-  { name: "manifest_first_activation_grants_no_delete", sentinel: "MANIFEST_GRANT_IMMUTABLE" },
-  { name: "manifest_activation_grants_not_first", sentinel: "MANIFEST_GRANT_NO_REPLACE" },
   { name: "outbox_no_rowid_replace", sentinel: "OUTBOX_NO_REPLACE" },
   { name: "outbox_rowid_immutable", sentinel: "OUTBOX_NO_REPLACE" },
   { name: "outbox_rowid_positive", sentinel: "OUTBOX_NO_REPLACE" },
   { name: "inbound_messages_no_rowid_replace", sentinel: "INBOUND_MESSAGE_NO_REPLACE" },
   { name: "inbound_messages_rowid_immutable", sentinel: "INBOUND_MESSAGE_NO_REPLACE" },
   { name: "inbound_messages_rowid_positive", sentinel: "INBOUND_MESSAGE_NO_REPLACE" },
-  { name: "canonical_turns_no_rowid_replace", sentinel: "CANONICAL_TURN_NO_REPLACE" },
-  { name: "canonical_turns_rowid_immutable", sentinel: "CANONICAL_TURN_NO_REPLACE" },
-  { name: "canonical_turns_rowid_positive", sentinel: "CANONICAL_TURN_NO_REPLACE" },
-  { name: "run_artifacts_owner_decision_authority_guard", sentinel: "OWNER_DECISION_WRITE_AUTHORITY_DENIED" },
-  { name: "run_artifacts_owner_decision_supersede_guard", sentinel: "OWNER_DECISION_SUPERSEDE_AUTHORITY_DENIED" },
-  { name: "run_artifacts_no_rowid_replace", sentinel: "RUN_ARTIFACT_NO_REPLACE" },
-  { name: "run_artifacts_rowid_immutable", sentinel: "RUN_ARTIFACT_NO_REPLACE" },
-  { name: "run_artifacts_rowid_positive", sentinel: "RUN_ARTIFACT_NO_REPLACE" },
   { name: "canonical_entitlement_transfers_no_replace", sentinel: "CANONICAL_ENTITLEMENT_TRANSFER_IMMUTABLE" },
   { name: "canonical_entitlement_transfers_supersede_only", sentinel: "CANONICAL_ENTITLEMENT_TRANSFER_IMMUTABLE" },
   { name: "canonical_entitlement_transfers_identity_immutable", sentinel: "CANONICAL_ENTITLEMENT_TRANSFER_IMMUTABLE" },
   { name: "canonical_entitlement_transfers_no_delete", sentinel: "CANONICAL_ENTITLEMENT_TRANSFER_IMMUTABLE" },
   { name: "canonical_session_entitlements_no_transferred_identity", sentinel: "CANONICAL_ENTITLEMENT_TRANSFER_IMMUTABLE" },
-  { name: "repository_identity_renames_no_replace", sentinel: "REPOSITORY_RENAME_IMMUTABLE" },
-  { name: "repository_identity_renames_names_the_current_repository", sentinel: "REPOSITORY_RENAME_IMMUTABLE" },
-  { name: "repository_identity_renames_immutable", sentinel: "REPOSITORY_RENAME_IMMUTABLE" },
-  { name: "repository_identity_renames_no_delete", sentinel: "REPOSITORY_RENAME_IMMUTABLE" },
 ];
 
 const REQUIRED_LEDGER_TRIGGERS: ReadonlyArray<RequiredTrigger> = [
   { name: "schema_migrations_insert_authority", sentinel: "SCHEMA_MIGRATION_AUTHORITY_DENIED" },
   { name: "schema_migrations_immutable", sentinel: "SCHEMA_MIGRATION_RECEIPT_IMMUTABLE" },
   { name: "schema_migrations_no_delete", sentinel: "SCHEMA_MIGRATION_RECEIPT_IMMUTABLE" },
-];
-
-const REQUIRED_BASELINE_LEDGER_TRIGGERS: ReadonlyArray<RequiredTrigger> = [
-  { name: "baseline_records_no_replace", sentinel: "BASELINE_RECORD_NO_REPLACE" },
-  { name: "baseline_records_immutable", sentinel: "BASELINE_RECORD_IMMUTABLE" },
-  { name: "baseline_records_no_delete", sentinel: "BASELINE_RECORD_IMMUTABLE" },
-];
-
-const REQUIRED_TELEGRAM_OWNER_PROMPT_TRIGGERS: ReadonlyArray<RequiredTrigger> = [
-  { name: "telegram_owner_prompts_no_replace", sentinel: "TELEGRAM_PROMPT_NO_REPLACE" },
-  { name: "telegram_owner_prompts_immutable", sentinel: "TELEGRAM_PROMPT_IMMUTABLE" },
-  { name: "telegram_owner_prompts_no_delete", sentinel: "TELEGRAM_PROMPT_IMMUTABLE" },
 ];
 
 /**
@@ -546,8 +446,6 @@ export const assertLoadBearingInvariants = (
     ...REQUIRED_SCHEMA_TRIGGERS,
     ...REQUIRED_TRIGGERS,
     ...REQUIRED_LEDGER_TRIGGERS,
-    ...REQUIRED_BASELINE_LEDGER_TRIGGERS,
-    ...REQUIRED_TELEGRAM_OWNER_PROMPT_TRIGGERS,
   ];
   for (const trigger of expected) {
     if (trigger.introducedIn !== undefined && trigger.introducedIn > schemaVersion) continue;

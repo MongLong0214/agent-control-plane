@@ -621,8 +621,9 @@ describe("schema v63", () => {
     }
   };
 
-  it("migrates a v62 database to the objects and columns of a fresh v63 one, leaving every row it had", () => {
-    expect(SCHEMA_VERSION).toBe(63);
+  // A v62 database made from today's schema (without v64's tables, which v64 drops anyway): v63 then v64 run on it.
+  it("migrates a v62 database to the objects and columns of a fresh one, leaving every row it had", () => {
+    expect(SCHEMA_VERSION).toBe(64);
     const freshPath = join(stateDir(), "state.sqlite");
     new Db(freshPath).close();
 
@@ -631,7 +632,6 @@ describe("schema v63", () => {
     seed(db, tempDir("acp-ledger-v63-checkout-"));
     db.run("INSERT INTO audit_events (at, kind, evidence_json) VALUES (?, 'FIXTURE', '{}')", [NOW]);
     // A resident project registered at its worker clone, and one whose worker clone has no provisioning to go back by.
-    db.run("INSERT INTO runs (run_id, kind, execution_mode, priority, state, goal, contract_digest, created_at) VALUES ('run_resident', 'PROJECT_BOOTSTRAP', 'STANDARD', 'NORMAL', 'COMPLETED', 'g', 'sha256:x', ?)", [NOW]);
     for (const project of ["resident", "unprovisioned"]) {
       db.run("INSERT INTO projects (project_id, name, created_at) VALUES (?, ?, ?)", [project, project, NOW]);
       db.run("INSERT INTO repositories (repository_id, identity, checkout_path, project_id, repository_role, created_at) VALUES (?, ?, ?, ?, 'primary', ?)",
@@ -650,7 +650,7 @@ describe("schema v63", () => {
       DROP INDEX work_steps_one_open;
       ${workTables.map((name) => `DROP TABLE ${name};`).join(" ")}
       DROP TRIGGER schema_migrations_insert_authority; DROP TRIGGER schema_migrations_no_delete; DROP TRIGGER schema_migrations_immutable;
-      DELETE FROM schema_migrations WHERE version = 63;
+      DELETE FROM schema_migrations WHERE version = 64;
       INSERT INTO schema_migrations (version, migration_id, checksum, applied_at)
         VALUES (62, 'bootstrap-v62', 'sha256:${"0".repeat(64)}', '${NOW}');
     `);
@@ -662,10 +662,11 @@ describe("schema v63", () => {
 
     approveMigration(path, "flow-ledger test");
     const migrated = new Db(path);
-    expect(Number(migrated.raw.pragma("user_version", { simple: true }))).toBe(63);
+    expect(Number(migrated.raw.pragma("user_version", { simple: true }))).toBe(64);
     expect(migrated.all("SELECT version, migration_id FROM schema_migrations ORDER BY version")).toEqual([
       { version: 62, migration_id: "bootstrap-v62" },
       { version: 63, migration_id: "v63-flow-ledger" },
+      { version: 64, migration_id: "v64-drop-run-tables" },
     ]);
     migrated.close();
 

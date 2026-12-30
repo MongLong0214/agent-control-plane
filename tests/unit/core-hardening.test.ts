@@ -1,5 +1,4 @@
 import { afterAll, describe, expect, it } from "vitest";
-import Database from "better-sqlite3";
 import { join } from "node:path";
 
 import { canonicalJson, digestOf } from "../../src/core/digest.ts";
@@ -13,7 +12,6 @@ import {
 } from "../../src/core/errors.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
 import { Db, SCHEMA_VERSION } from "../../src/db/database.ts";
-import { schemaDdl } from "../../src/db/migrations.ts";
 import { redact } from "../../src/db/audit.ts";
 import { cleanupTempDirs, makeCore, tempDir, seedActor } from "../helpers/fixtures.ts";
 
@@ -28,29 +26,6 @@ describe("append-only really means append-only", () => {
     const { db, audit } = makeCore();
     audit.record({ kind: "TEST", evidence: {} });
     expect(() => db.run(`DELETE FROM audit_events`)).toThrowError(/AUDIT_APPEND_ONLY/);
-  });
-});
-
-describe("Telegram owner prompt records are immutable", () => {
-  it("refuses direct UPDATE and DELETE of a persisted prompt", () => {
-    const raw = new Database(":memory:");
-    try {
-      raw.exec(schemaDdl());
-      raw.prepare(
-        `INSERT INTO telegram_owner_prompts
-           (chat_id, message_id, correlation_id, run_id, candidate_snapshot_digest, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-      ).run("owner-chat", 42, "telegram:prompt:42", "run_prompt", "sha256:shown", "2026-08-14T00:00:00.000Z");
-
-      expect(() => raw.prepare(
-        "UPDATE telegram_owner_prompts SET candidate_snapshot_digest = 'sha256:rewritten'",
-      ).run()).toThrowError(/TELEGRAM_PROMPT_IMMUTABLE/);
-      expect(() => raw.prepare("DELETE FROM telegram_owner_prompts").run()).toThrowError(
-        /TELEGRAM_PROMPT_IMMUTABLE/,
-      );
-    } finally {
-      raw.close();
-    }
   });
 });
 
@@ -88,25 +63,21 @@ describe("transactions must be synchronous", () => {
 
   it("a synchronous body still commits and rolls back normally", () => {
     const { db, clock } = makeCore();
-    const runId = "run_transaction";
-    db.run(
-      `INSERT INTO runs (run_id, kind, execution_mode, priority, state, goal, contract_digest, created_at)
-       VALUES (?, 'STANDARD_WORK', 'STANDARD', 'NORMAL', 'ACTIVE', 'initial', 'sha256:contract', ?)`,
-      [runId, clock.nowIso()],
-    );
+    const projectId = "prj_transaction";
+    db.run(`INSERT INTO projects (project_id, name, created_at) VALUES (?, 'initial', ?)`, [projectId, clock.nowIso()]);
 
-    db.tx(() => db.run(`UPDATE runs SET goal = 'committed' WHERE run_id = ?`, [runId]));
-    expect(db.get<{ goal: string }>(`SELECT goal FROM runs WHERE run_id = ?`, [runId])?.goal).toBe(
+    db.tx(() => db.run(`UPDATE projects SET name = 'committed' WHERE project_id = ?`, [projectId]));
+    expect(db.get<{ name: string }>(`SELECT name FROM projects WHERE project_id = ?`, [projectId])?.name).toBe(
       "committed",
     );
 
     expect(() =>
       db.tx(() => {
-        db.run(`UPDATE runs SET goal = 'rolled back' WHERE run_id = ?`, [runId]);
+        db.run(`UPDATE projects SET name = 'rolled back' WHERE project_id = ?`, [projectId]);
         throw new Error("boom");
       }),
     ).toThrowError("boom");
-    expect(db.get<{ goal: string }>(`SELECT goal FROM runs WHERE run_id = ?`, [runId])?.goal).toBe(
+    expect(db.get<{ name: string }>(`SELECT name FROM projects WHERE project_id = ?`, [projectId])?.name).toBe(
       "committed",
     );
   });
