@@ -14,6 +14,7 @@ import { type Decision, deny, isAcpError } from "../core/errors.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
 import type { RunState } from "../domain/types.ts";
 import { SingleInstanceLock } from "../db/single-instance.ts";
+import { loadFlow } from "../flow/flow-file.ts";
 import { prepareReviewEvidenceFile } from "../review/review-evidence-file.ts";
 
 /**
@@ -86,6 +87,7 @@ const USAGE = `agentctl — Agent Control Plane operator CLI
   agentctl canonical-cto status --project <id>
                                            the canonical conversation, binding and Buzz delivery verdict
   agentctl daemon status                  daemon mode and health; falls back to the lock file
+  agentctl flow check <file>              check a flow file; needs no daemon and no token
 `;
 
 export interface OperatorClientOptions {
@@ -160,6 +162,15 @@ export const main = async (argv: string[]): Promise<number> => {
     const prepared = prepareReviewEvidenceFile(join(config.databasePath, ".."), rest[1]!, rest[2]!);
     print(prepared.allowed ? prepared.value : prepared);
     return prepared.allowed ? 0 : 1;
+  }
+
+  if (command === "flow") {
+    if (rest[0] !== "check" || rest.length !== 2) return fail("usage: agentctl flow check <file>");
+    const checked = loadFlow(rest[1]!);
+    process.stdout.write(checked.ok
+      ? `ok ${checked.flow.flow} ${Object.keys(checked.flow.nodes).length} nodes\n`
+      : `${checked.problems.join("\n")}\n`);
+    return checked.ok ? 0 : 1;
   }
 
   const owner = rest.includes("--owner");
