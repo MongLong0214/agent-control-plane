@@ -197,7 +197,7 @@ describe("agentctl cto recall", () => {
         expect(seen.has(row.id)).toBe(false);
         seen.add(row.id);
       }
-      const before = /--before (\S+)$/m.exec(page)?.[1];
+      const before = /--before (\S+)/.exec(page)?.[1];
       if (!before) break;
       page = (await recall(w, ["배포", "--before", before])).out;
       expect(page.length).toBeLessThanOrEqual(ANSWER_MAX);
@@ -213,7 +213,7 @@ describe("agentctl cto recall", () => {
     expect(first.out).toContain(": 4500 hits in 1 of 1 transcripts searched");
     expect(shown[0]!.id).toBe("11111111:4500");
     expect(first.out).toContain(`${4500 - shown.length} more hits not shown`);
-    const before = /--before (\S+)$/m.exec(first.out)![1]!;
+    const before = /--before (\S+)/.exec(first.out)![1]!;
     const next = rows((await recall(w, ["merge", "--before", before])).out);
     expect(next[0]!.id).toBe(`11111111:${4500 - shown.length}`);
   });
@@ -391,5 +391,117 @@ describe("agentctl cto recall when no row has every word", () => {
     const { out } = await recall(w, ["배포", "승인", "모니터"]);
     expect(out.split("\n")[0]).not.toContain("no row has all");
     expect(rows(out).map((row) => [row.id, row.text])).toEqual([["11111111:2", "모니터 배포 승인 끝"]]);
+  });
+});
+
+describe("agentctl cto recall, as a reviewer read it", () => {
+  /** The arguments of the next-page command an answer ends with, or null. */
+  const nextPage = (out: string): string[] | null => /agentctl cto recall (?!--read)(.+)$/m.exec(out)?.[1]!.trim().split(/\s+/) ?? null;
+  const pageThrough = async (w: World, first: string[]): Promise<string[]> => {
+    const ids: string[] = [];
+    let args: string[] | null = first;
+    for (let turn = 0; args && turn < 20; turn += 1) {
+      const out = (await recall(w, args)).out;
+      ids.push(...rows(out).map((row) => row.id));
+      args = nextPage(out);
+    }
+    return ids;
+  };
+
+  it("pages on through rows of the same time, and keeps `--` before a word that looks like an option", async () => {
+    const w = world();
+    const details = "details ".repeat(45);
+    write(join(w.folder, `${PRESENT}.jsonl`), Array.from({ length: 50 }, (_one, i) => said(at(BASE, 0), `decision item ${i} ${details}`)));
+    const same = await pageThrough(w, ["decision"]);
+    expect(same).toHaveLength(50);
+    expect(new Set(same).size).toBe(50);
+    write(join(w.folder, `${PRESENT}.jsonl`), Array.from({ length: 50 }, (_one, i) => said(at(BASE, i), `--apply item ${i} ${details}`)));
+    const option = await pageThrough(w, ["--", "--apply"]);
+    expect(new Set(option).size).toBe(50);
+  });
+
+  it("decides by the rows' own times which files can hold newer rows, not by the file's time", async () => {
+    const w = world();
+    write(join(w.folder, `${PRESENT}.jsonl`), Array.from({ length: 50 }, (_one, i) => said(at(BASE, 0), `decision ${i} ${"details ".repeat(45)}`)), 3 * 24 * 60);
+    // Restored with an old file time, it holds the newest row of all.
+    write(join(w.folder, `${OLDER}.jsonl`), [said(at(BASE, 1), "decision final")], -24 * 60);
+    expect(rows((await recall(w, ["decision"])).out)[0]).toMatchObject({ id: "22222222:1", text: "decision final" });
+  });
+
+  it("finds and reads the subagents of a conversation whose own transcript is gone", async () => {
+    const w = world();
+    write(join(w.folder, `${PRESENT}.jsonl`), [said(at(BASE, 10), "present")]);
+    write(join(w.folder, OLDER, "subagents", `agent-${AGENT}.jsonl`), [{ ...said(at(BASE, 0), "migration finished"), isSidechain: true }]);
+    const found = rows((await recall(w, ["migration", "--who", "subagent"])).out);
+    expect(found.map((row) => row.id)).toEqual(["22222222/a9f3c2b1:1"]);
+    expect((await recall(w, ["--read", "22222222/a9f3c2b1:1"])).out).toContain("migration finished");
+  });
+
+  it("reads a row with the other rows of its own line around it", async () => {
+    const w = world();
+    write(join(w.folder, `${PRESENT}.jsonl`), [{ type: "assistant", timestamp: at(BASE, 0), message: { role: "assistant", content: [
+      { type: "text", text: "alpha" }, { type: "text", text: "middle" }, { type: "text", text: "omega" }] } }]);
+    expect(rows((await recall(w, ["middle"])).out).map((row) => row.id)).toEqual(["11111111:1.1"]);
+    const read = (await recall(w, ["--read", "11111111:1.1"])).out;
+    expect(read).toMatch(/^11111111:1\.0 \S+ \S+ cto: alpha$/m);
+    expect(read).toMatch(/^» 11111111:1\.1 /m);
+    expect(read).toMatch(/^11111111:1\.2 \S+ \S+ cto: omega$/m);
+  });
+
+  it("leaves out recall's own calls only, not a command that names it", async () => {
+    const w = world();
+    write(join(w.folder, `${PRESENT}.jsonl`), [
+      tool(at(BASE, 0), "toolu_1", "Bash", { command: "rg 'cto recall' README.md" }),
+      result(at(BASE, 0), "toolu_1", "Found the handbook example"),
+      tool(at(BASE, 1), "toolu_2", "Bash", { command: "agentctl cto recall handbook" }),
+      result(at(BASE, 1), "toolu_2", "recall handbook: the handbook example quoted back"),
+      tool(at(BASE, 2), "toolu_3", "Bash", { command: "cd /work && node dist/cli/agentctl.js cto recall handbook --who tool" }),
+      result(at(BASE, 2), "toolu_3", "recall handbook: quoted back again"),
+    ]);
+    expect(rows((await recall(w, ["handbook", "--who", "tool"])).out).map((row) => [row.id, row.text])).toEqual([["11111111:2", "Bash result: Found the handbook example"]]);
+  });
+
+  it("finds text a raw line holds escaped, and a tool's name with the words of its result", async () => {
+    const w = world();
+    const lines = transcriptLines([
+      tool(at(BASE, 0), "toolu_1", "Bash", { command: "pwd" }),
+      result(at(BASE, 0), "toolu_1", "/work/orchid"),
+      tool(at(BASE, 1), "toolu_2", "TaskStop", { task_id: "b5bk3eqb7" }),
+      result(at(BASE, 1), "toolu_2", "the task has stopped"),
+      said(at(BASE, 2), "배포 approved"),
+    ]).replace("배포", "\\uBC30\\uD3EC");
+    mkdirSync(w.folder, { recursive: true });
+    writeFileSync(join(w.folder, `${PRESENT}.jsonl`), lines);
+    expect(rows((await recall(w, ["배포"])).out).map((row) => row.text)).toEqual(["배포 approved"]);
+    expect(rows((await recall(w, ["Bash", "orchid", "--who", "tool"])).out).map((row) => row.text)).toEqual(["Bash result: /work/orchid"]);
+    expect(rows((await recall(w, ["TaskStop", "stopped"])).out).map((row) => row.text)).toEqual(["TaskStop result: the task has stopped"]);
+  });
+
+  it("never answers longer than 12,000 characters, however long the search text", async () => {
+    const w = world();
+    write(join(w.folder, `${PRESENT}.jsonl`), [said(at(BASE, 0), "a long phrase ".repeat(3))]);
+    const phrase = "a long phrase ".repeat(470);
+    const missing = await recall(w, [phrase]);
+    expect(missing.out.length).toBeLessThanOrEqual(ANSWER_MAX);
+    expect(missing.out).toContain(`… (${phrase.trim().length + 2} characters)`);
+    const many = await recall(w, Array.from({ length: 900 }, (_one, i) => `word${i}`));
+    expect(many.out.length).toBeLessThanOrEqual(ANSWER_MAX);
+    const refused = await recall(w, ["x", "--before", "y".repeat(20_000)]);
+    expect(refused.out.length).toBeLessThanOrEqual(ANSWER_MAX);
+  });
+
+  it("gives two conversations that share their first eight characters ids of their own, which read back the same", async () => {
+    const w = world();
+    const twin = "11111111-2222-4222-8222-222222222222";
+    write(join(w.folder, `${PRESENT}.jsonl`), [said(at(BASE, 0), "decision amber"), said(at(BASE, 1), "after amber")]);
+    write(join(w.folder, `${twin}.jsonl`), [said(at(BASE, 2), "decision blue"), said(at(BASE, 3), "after blue")]);
+    const found = rows((await recall(w, ["decision"])).out);
+    expect(found.map((row) => [row.id, row.text])).toEqual([[`${twin}:1`, "decision blue"], [`${PRESENT}:1`, "decision amber"]]);
+    for (const [id, colour] of [[`${twin}:1`, "blue"], [`${PRESENT}:1`, "amber"]] as const) {
+      const read = (await recall(w, ["--read", id])).out;
+      expect(read).toContain(`» ${id} `);
+      expect(read).toContain(`decision ${colour}`);
+      expect(read).toContain(`later rows: agentctl cto recall --read ${id.replace(":1", ":2")}`);
+    }
   });
 });

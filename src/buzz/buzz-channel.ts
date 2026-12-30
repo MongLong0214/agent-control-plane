@@ -475,7 +475,7 @@ const threadMarkers = (tags: readonly (readonly string[])[]): { root: string | n
  * anything else, a lone `root` marker included, is top-level, and a top-level event is the root of its own thread. A lone
  * `root` marker never anchors a reply, so it is not read as one.
  */
-const threadRootOf = (event: { readonly id: string; readonly tags: readonly (readonly string[])[] }): string => {
+export const threadRootOf = (event: { readonly id: string; readonly tags: readonly (readonly string[])[] }): string => {
   const { root, reply } = threadMarkers(event.tags);
   return reply === null ? event.id : (root ?? reply);
 };
@@ -1066,7 +1066,7 @@ export class BuzzChannelRelay {
         // or remembered meanwhile.
         template = draft();
         replies = this.#repliesIn(root, input.room);
-        for (const id of shown ?? []) replies.add(id);
+        for (const id of shown) replies.add(id);
         replies.delete(own());
       }
       // Six replies a thread is the owner's rule for reading: a seventh starts a new thread rather than being lost.
@@ -1074,6 +1074,10 @@ export class BuzzChannelRelay {
         newThread = true;
         template = draft();
       }
+    }
+    // Measured as it would be signed, with the line naming a full thread it continues: the relay refuses a longer body.
+    if (template.content.length > MAX_REPLY_CHARACTERS) {
+      return { ok: false, reason: `the reply is too long once it names the thread it continues; shorten it by ${template.content.length - MAX_REPLY_CHARACTERS} characters` };
     }
     // Nothing waits between here and the publish being recorded as pending, so no other reply can be counted in between.
     const socket = this.#socket;
@@ -1107,17 +1111,26 @@ export class BuzzChannelRelay {
 
   /**
    * An open message the daemon still holds for this CTO (its window backlog) that this channel no longer remembers, such as
-   * one older than the retention: remembered again from its signed event, so it can be answered as long as it is open.
+   * one older than the retention: remembered again from its signed event, so it can be answered as long as it is open. Only
+   * one the session was shown: a message still waiting to be shown cannot be answered or acknowledged before it is read.
    */
   #openInBacklog(eventId: string, room: string): KnownEvent | undefined {
     let rows: readonly WindowRow[];
+    let emitted: ReadonlySet<string>;
     try {
       rows = this.#o.backlog?.() ?? [];
+      emitted = this.#o.emitted?.() ?? new Set();
     } catch {
       return undefined;
     }
     const row = rows.find((one) => one.event?.id === eventId && roomOf(one.event) === room);
     if (row?.event === undefined) return undefined;
+    // Shown, by what the drain counts as shown: a receipt, a recorded attempt, or this session's own record of it.
+    const shown = this.#receipted.has(row.messageId) || this.#watched.has(row.messageId) || this.#attempts.has(attemptKeyOf(row)) ||
+      this.#notified.has(row.messageId) || this.#notified.has(eventId) || (row.redelivered === undefined
+      ? emitted.has(row.messageId) || emitted.has(eventId)
+      : row.incarnation === undefined || emitted.has(shownToIncarnation(row.messageId, row.incarnation)));
+    if (!shown) return undefined;
     this.#remember(row.event, row.principal, this.#sched.nowSeconds());
     return this.#events.get(eventId);
   }
@@ -1287,17 +1300,18 @@ export class BuzzChannelRelay {
 
   /**
    * Asks the relay for the replies in the thread `root` in `room`: the events that name the root and that the relay's own marker
-   * rule puts in that thread. The ids of up to `MAX_THREAD_REPLIES` of them, or `null` when the relay did not finish answering
-   * (it closed the question, the wait ran out, or the connection went), since then what it showed may be short.
+   * rule puts in that thread. The ids of up to `MAX_THREAD_REPLIES` of them. What it showed counts even when it did not finish
+   * answering (it closed the question, the wait ran out, or the connection went): each was a signed reply in that thread, so
+   * the thread holds at least those.
    */
-  async #askRelayForThread(root: string, room: string): Promise<Set<string> | null> {
+  async #askRelayForThread(root: string, room: string): Promise<Set<string>> {
     const answer = await this.#ask(
       { kinds: [BUZZ_MENTION_KIND], "#e": [root], "#h": [room] },
       room,
       (event) => event.id !== root && threadRootOf(event) === root,
       MAX_THREAD_REPLIES,
     );
-    return answer.ended ? new Set(answer.heard.map((event) => event.id)) : null;
+    return new Set(answer.heard.map((event) => event.id));
   }
 
   /**

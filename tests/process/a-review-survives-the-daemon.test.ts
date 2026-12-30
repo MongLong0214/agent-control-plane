@@ -91,6 +91,18 @@ const expectFailed = (outcome: ReviewOutcome): void => {
   expect(outcome.record.findings[0]!.detail).toContain("merge base");
 };
 
+/**
+ * No worktree stays: the review removes its own, and what a `git worktree add` of the killed daemon still wrote after that
+ * goes with the sweep every start makes. That git may still be writing, so the sweep is made until nothing is left.
+ */
+const expectNoWorktreeLeft = async (): Promise<void> => {
+  for (let i = 0; i < 100 && f.reviewWorktrees().length > 0; i++) {
+    await sweepReviewWorktrees(f.checkout);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  expect(f.reviewWorktrees()).toEqual([]);
+};
+
 describe("a review whose daemon is killed", () => {
   it.each([
     ["during the reviewer's setup", "reviewer-1/setup/pid.json"],
@@ -107,7 +119,7 @@ describe("a review whose daemon is killed", () => {
     await killWhen(request, join(work, marker));
     expectFailed(await review(request));
     expect(f.calls()).toHaveLength(1);
-    expect(f.reviewWorktrees()).toEqual([]);
+    await expectNoWorktreeLeft();
     // And again: the same record, nothing run.
     expectFailed(await review(request));
     expect(f.calls()).toHaveLength(1);
@@ -126,7 +138,7 @@ describe("a review whose daemon is killed", () => {
     expect(await review(request)).toEqual({ done: false, why: "the codex reviewer stopped without an end" });
     expectFailed(await review(request));
     expect(f.calls()).toHaveLength(2);
-    expect(f.reviewWorktrees()).toEqual([]);
+    await expectNoWorktreeLeft();
   });
 
   it("keeps the daemon's event loop free while a git fetch of the review hangs", async () => {

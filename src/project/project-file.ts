@@ -89,27 +89,34 @@ const crossProblems = (raw: unknown): string[] => {
 
 /** Every string of the file that may reach GitHub, with where it stands: all of it but `private` and `project`. */
 const publicStrings = (raw: unknown): Array<[string, string]> => {
-  const walk = (value: unknown, path: string): Array<[string, string]> =>
-    typeof value === "string" ? [[path, value]]
-      : Array.isArray(value) ? value.flatMap((one, at) => walk(one, `${path}[${at}]`))
-        : value !== null && typeof value === "object" ? Object.entries(value).flatMap(([key, one]) => walk(one, `${path}.${key}`))
-          : [];
+  // A YAML alias can name the list it stands in: each object is walked once.
+  const seen = new Set<object>();
+  const walk = (value: unknown, path: string): Array<[string, string]> => {
+    if (typeof value === "string") return [[path, value]];
+    if (value === null || typeof value !== "object" || seen.has(value)) return [];
+    seen.add(value);
+    return Array.isArray(value) ? value.flatMap((one, at) => walk(one, `${path}[${at}]`))
+      : Object.entries(value).flatMap(([key, one]) => walk(one, `${path}.${key}`));
+  };
   return Object.entries(record(raw)).filter(([key]) => key !== "private" && key !== "project").flatMap(([key, value]) => walk(value, key));
 };
 
 const plain = (value: string): string => value.toLowerCase().replace(/\s+/gu, " ").trim();
 const LETTER = /[\p{L}\p{N}]/u;
 const lettersOf = (text: string): number => (text.match(/[\p{L}\p{N}]/gu) ?? []).length;
+/** Letters, digits and signs: everything but blanks, so ACME-123-45 is eleven long. */
+const lengthOf = (text: string): number => text.replace(/\s+/gu, "").length;
+const HANGUL = /[\u1100-\u11ff\u3130-\u318f\uac00-\ud7af]/u;
 
 /**
- * Whether `wanted` stands in `text`: one of ten letters or more anywhere, a shorter one as words of its own. A Korean word
- * takes its particle without a space (삼성, 삼성과), so what follows one does not matter.
+ * Whether `wanted` stands in `text`: one of ten characters or more anywhere, a shorter one as words of its own. Korean puts
+ * a particle right after any word without a space (삼성과, ACME-12를), so Hangul after it does not matter, whatever it ends in.
  */
 const standsIn = (text: string, wanted: string): boolean => {
-  if (lettersOf(wanted) >= 10) return text.includes(wanted);
-  const particle = /[가-힣]$/u.test(wanted);
+  if (lengthOf(wanted) >= 10) return text.includes(wanted);
   for (let at = text.indexOf(wanted); at !== -1; at = text.indexOf(wanted, at + 1)) {
-    if (!LETTER.test(text[at - 1] ?? " ") && (particle || !LETTER.test(text[at + wanted.length] ?? " "))) return true;
+    const after = text[at + wanted.length] ?? " ";
+    if (!LETTER.test(text[at - 1] ?? " ") && (!LETTER.test(after) || HANGUL.test(after))) return true;
   }
   return false;
 };

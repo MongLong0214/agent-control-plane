@@ -78,6 +78,13 @@ describe("the project file", () => {
     expect(!label.ok && label.problems.join("\n")).toContain("issues[0].labels[0]");
     const korean = read('private: {notes: "매각은 비밀이다."}\nreadme: "매각은 비밀이다."');
     expect(!korean.ok && korean.problems.join("\n")).toContain("readme");
+    // A code that ends in a digit or a Latin letter, with a Korean particle after it: signs count for its length, and
+    // Hangul after a short one does not hide it.
+    const code = read('private: {notes: "ACME-123-45"}\ndescription: ACME-123-45를 인수한다.');
+    expect(!code.ok && code.problems.join("\n")).toContain("description");
+    const short = read('private: {notes: "AB-12"}\nreadme: "AB-12를 쓴다"');
+    expect(!short.ok && short.problems.join("\n")).toContain("readme");
+    expect(read('private: {notes: "AB-12"}\nreadme: "AB-123 쓴다"').ok).toBe(true);
     // A Korean word takes its particle without a space, and a long sentence counts wherever it stands.
     const particle = read('private: {notes: "삼성"}\nreadme: "삼성과 함께 만든다."');
     expect(!particle.ok && particle.problems.join("\n")).toContain("readme");
@@ -96,6 +103,12 @@ describe("the project file", () => {
     const all = read('private: {notes: "Keep the merger confidential."}\nreadme: "Keep the merger confidential."\nissues: [{title: Launch, milestone: Missing}]');
     expect(!all.ok && all.problems.some((problem) => problem.includes("Missing"))).toBe(true);
     expect(!all.ok && all.problems.some((problem) => problem.includes("Keep the merger confidential."))).toBe(true);
+  });
+
+  it("names the mistakes of a file whose YAML alias names its own list, and does not loop", () => {
+    const read = readProjectFile("name: widget\nvisibility: public\nissues: &tasks [*tasks]\n");
+    expect(read.ok).toBe(false);
+    expect(!read.ok && read.problems.join("\n")).toMatch(/description[\s\S]*issues|issues[\s\S]*description/u);
   });
 
   it("says when the file cannot be read or is not YAML", () => {
