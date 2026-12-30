@@ -866,6 +866,26 @@ publish_current_link() {
   fi
 }
 
+# `agentctl` on the owner's PATH, running whatever generation `current` names. A flow step tells its holder to run
+# `agentctl work ...`, and no CTO, CEO or Codex session had the command. Like publish_current_link it runs after a
+# finished deployment and only warns. A file this installer did not write is left alone.
+AGENTCTL_MARK="Installed by agent-control-plane deploy/install-launchd.sh"
+publish_agentctl() {
+  local bin_dir="$home_dir/.local/bin" command_path="$home_dir/.local/bin/agentctl"
+  if [[ -e "$command_path" || -L "$command_path" ]] && ! grep -qF "$AGENTCTL_MARK" "$command_path" 2>/dev/null; then
+    printf 'agentcpd launchd installer: warning: %s was not written by this installer and is left as it is\n' "$command_path" >&2
+    return 0
+  fi
+  local temporary="$bin_dir/.agentctl.$$.tmp"
+  if ! { mkdir -p "$bin_dir" &&
+    printf '#!/bin/bash\n# %s.\nd=%q\nexec "$d/bin/node" "$d/cli/agentctl.js" "$@"\n' "$AGENTCTL_MARK" "$state_dir/current/dist" >"$temporary" &&
+    chmod 755 "$temporary" && mv -f "$temporary" "$command_path"; }; then
+    printf 'agentcpd launchd installer: warning: failed to write %s; the deployment succeeded\n' "$command_path" >&2
+    rm -f -- "$temporary"
+  fi
+  return 0
+}
+
 case "$command_name" in
   install|upgrade)
     require_buzz_send_policy_file
@@ -891,6 +911,7 @@ case "$command_name" in
     # are complete on disk at this point regardless of whether the job was started. This never
     # fails the command — see publish_current_link.
     publish_current_link "$app_root"
+    publish_agentctl
     printf 'installed %s at %s (state: %s)\n' "$LABEL" "$plist_path" "$state_dir"
     ;;
   start)

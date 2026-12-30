@@ -521,6 +521,12 @@ describe("a step's results and observations", () => {
     expect(done.item).toMatchObject({ state: "done", node: "answered", evidence: "answer:It is already fixed in v2." });
   });
 
+  it("takes an answer that is not text as its JSON", () => {
+    const w = walk();
+    w.go({ type: "open" });
+    expect(w.done("answered", { answer: { ports: [4740, 8443] } }).item).toMatchObject({ state: "done", evidence: 'answer:{"ports":[4740,8443]}' });
+  });
+
   it("refuses everything on a finished item except the same PR merging again", () => {
     const w = atCi();
     w.go(w.pr("pass", "h1"));

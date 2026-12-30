@@ -3,6 +3,7 @@ import { makeAuthEvent } from "nostr-tools/nip42";
 import { randomUUID } from "node:crypto";
 
 import { ReasonCode } from "../core/reason-codes.ts";
+import { MessageKind } from "../outbox/envelope.ts";
 import {
   BUZZ_MENTION_KIND,
   MAX_RELAY_FRAME_BYTES,
@@ -394,6 +395,13 @@ interface RelayEvent {
   sig: string;
 }
 
+/** A `WORK_STEP` row's step and the text written for its holder, or null when its payload does not carry them. */
+const workStepOf = (payload: unknown): { id: string; text: string } | null => {
+  if (typeof payload !== "object" || payload === null) return null;
+  const { workStep, text } = payload as { workStep?: unknown; text?: unknown };
+  return typeof workStep === "string" && typeof text === "string" ? { id: workStep, text } : null;
+};
+
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
@@ -672,6 +680,8 @@ export class BuzzChannelRelay {
       if (!shown && again !== undefined && !this.#stillRedeliverable(row.messageId)) continue;
       if (!shown) {
         if (!(await this.#sessionTakesChannel())) break;
+        // A flow step is asked again right before it is shown: one that closed meanwhile is not shown at all.
+        if (row.kind === MessageKind.WORK_STEP && !this.#stillRedeliverable(row.messageId)) continue;
         // Recorded before it is shown, so no process ever shows it a second time, a crash right after included.
         this.#attempts.add(key);
         if (!this.#save()) {
@@ -707,7 +717,7 @@ export class BuzzChannelRelay {
   async #showAsBefore(row: WindowRow): Promise<boolean> {
     const event = row.event;
     const shown = event === undefined ? this.#work.has(row.messageId) : this.#notified.has(row.messageId) || this.#notified.has(event.id);
-    if (!shown && row.redelivered !== undefined && !this.#stillRedeliverable(row.messageId)) return false;
+    if (!shown && (row.redelivered !== undefined || row.kind === MessageKind.WORK_STEP) && !this.#stillRedeliverable(row.messageId)) return false;
     if (!shown) {
       try {
         await this.#o.onNotification(this.#notificationOf(row));
@@ -896,7 +906,9 @@ export class BuzzChannelRelay {
     const event = row.event;
     // At or before: Buzz signs whole seconds and the cutoff is the launch's floored second, so a message signed in that second is history too.
     const history = event !== undefined && this.#o.historyBefore !== undefined && event.created_at <= this.#o.historyBefore;
-    const text = neutralizeChannelText(event === undefined ? JSON.stringify(row.payload ?? null) : event.content);
+    // A flow step carries the text written for its holder (`renderStepBrief`); other control-plane work is shown as its payload.
+    const step = row.kind === MessageKind.WORK_STEP ? workStepOf(row.payload) : null;
+    const text = neutralizeChannelText(event === undefined ? step?.text ?? JSON.stringify(row.payload ?? null) : event.content);
     const again = row.redelivered;
     // With a transcript the conversation may already hold the text and have acted on it: a notice is shown, never the text.
     if (confirmed && again !== undefined && event !== undefined) {
@@ -915,7 +927,7 @@ export class BuzzChannelRelay {
         message_id: row.messageId,
         project: this.#o.projectId,
         ...(event === undefined
-          ? { kind: row.kind, ...(row.runId === null ? {} : { run_id: row.runId }) }
+          ? { kind: row.kind, ...(row.runId === null ? {} : { run_id: row.runId }), ...(step === null ? {} : { step: step.id }) }
           : { room: roomOf(event), event_id: event.id, reply_to_event_id: replyToOf(event) }),
         ...(history ? { history: "pre-switch" } : {}),
         ...(again === undefined ? {} : { redelivered: "true", first_shown_at: again.firstShownAt }),

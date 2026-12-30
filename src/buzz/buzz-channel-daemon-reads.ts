@@ -144,6 +144,8 @@ export const windowBacklog = (db: DaemonReads, projectId: string): WindowRow[] =
       continue;
     }
     if (principal === "acp") {
+      // A flow step that closed before its row was shown is not shown; the daemon withdraws the row.
+      if (row.kind === MessageKind.WORK_STEP && !workStepOpen(db, payload)) continue;
       out.push({ messageId: row.message_id, kind: row.kind, principal, runId: row.run_id, payload });
       continue;
     }
@@ -176,10 +178,33 @@ export const windowBacklog = (db: DaemonReads, projectId: string): WindowRow[] =
 };
 
 /**
+ * Whether the step a `WORK_STEP` row names is still open. Asked only of such a row, so a database from before the flow
+ * engine's tables, which holds none, is never asked about them.
+ */
+const workStepOpen = (db: DaemonReads, payload: unknown): boolean => {
+  const step = typeof payload === "object" && payload !== null ? (payload as { workStep?: unknown }).workStep : undefined;
+  return typeof step === "string" && db.get("SELECT 1 FROM work_steps WHERE id = ? AND ended_at IS NULL", [step]) !== undefined;
+};
+
+/**
  * Whether a row `windowBacklog` listed as `redelivered` still is one: SENT, and its turn still open. Read again right before
- * the channel shows it, since a turn settled while the channel was showing the rows before it is not shown.
+ * the channel shows it, since a turn settled while the channel was showing the rows before it is not shown. A `WORK_STEP`
+ * row is asked the same right before it is shown: whether it is still PENDING and its step still open.
  */
 export const stillRedelivered = (db: DaemonReads, messageId: string): boolean => {
+  const work = db.get<{ status: string; payload_json: string }>(
+    `SELECT status, payload_json FROM outbox WHERE message_id = ? AND kind = '${MessageKind.WORK_STEP}'`,
+    [messageId],
+  );
+  if (work) {
+    let payload: unknown;
+    try {
+      payload = JSON.parse(work.payload_json) as unknown;
+    } catch {
+      return false;
+    }
+    return work.status === "PENDING" && workStepOpen(db, payload);
+  }
   const row = db.get<{ payload_json: string }>("SELECT payload_json FROM outbox WHERE message_id = ? AND status = 'SENT'", [messageId]);
   if (!row) return false;
   let pointer: ReturnType<typeof ownerMessagePointerOf>;

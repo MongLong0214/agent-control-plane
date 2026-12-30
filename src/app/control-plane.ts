@@ -79,6 +79,10 @@ import { RepoFactoryBootstrapRunner } from "../bootstrap/repo-factory-bootstrap-
 import { RepositoryRenames } from "../registry/repository-rename.ts";
 import { BootstrapApplications } from "../bootstrap/bootstrap-applications.ts";
 import { Daemon, type DaemonOptions } from "../daemon/daemon.ts";
+import { FlowSource } from "../flow/flow-source.ts";
+import { WorkLedger } from "../flow/ledger.ts";
+import { StepDelivery, currentHolder } from "../flow/step-delivery.ts";
+import { WorkService } from "../flow/work-service.ts";
 import type { DaemonFinalizationAuthorities } from "../daemon/finalizer.ts";
 
 export interface ControlPlaneConfig {
@@ -341,6 +345,11 @@ export class ControlPlane {
   readonly bootstrapBrief: BootstrapBriefRunner = new BootstrapBriefRunner(this);
   /** Issue #246 PR-C slice C3 — the durable record of each bootstrap run's application. */
   readonly bootstrapApplications: BootstrapApplications;
+  /** The flow engine (docs/prd/FLOW_ENGINE_PRD.md): flow files, the ledger, delivery of open steps, `agentctl work`. */
+  readonly flows: FlowSource;
+  readonly work: WorkLedger;
+  readonly stepDelivery: StepDelivery;
+  readonly workService: WorkService;
 
   /**
    * The evidence writer capabilities, minted here and nowhere else. Kept in a `#private`
@@ -911,6 +920,19 @@ export class ControlPlane {
         providers: this.providers,
         readiness: { checkSession: (id) => this.doctor.sessionReadiness(id) },
       }, runtimeRoot);
+      this.flows = new FlowSource({ db: this.db });
+      this.work = new WorkLedger({
+        db: this.db,
+        clock: this.clock,
+        audit: this.audit,
+        flows: this.flows,
+        holder: (roleKey) => {
+          const holder = currentHolder(this.db, roleKey);
+          return holder === null ? null : { model: holder.model, effort: holder.effort };
+        },
+      });
+      this.stepDelivery = new StepDelivery({ db: this.db, clock: this.clock, outbox: this.outbox, ledger: this.work, flows: this.flows });
+      this.workService = new WorkService({ db: this.db, audit: this.audit, ledger: this.work, delivery: this.stepDelivery });
     } catch (error) {
       this.db.close();
       throw error;

@@ -344,7 +344,8 @@ class Transition {
 
   private finish(name: string, node: EndNode): string | null {
     const item = this.item;
-    const answer = item.vars["answer"];
+    const given = item.vars["answer"];
+    const answer = typeof given === "string" || given === undefined || given === null ? given : JSON.stringify(given);
     const evidence =
       node.evidence === "merged_pr" ? (/^pr:\d+$/.test(item.evidence ?? "") ? item.evidence : null)
         : node.evidence === "children" ? (/^children(:|$)/.test(item.evidence ?? "") ? item.evidence : null)
