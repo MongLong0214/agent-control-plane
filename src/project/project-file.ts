@@ -54,15 +54,21 @@ export type ReadProjectFile =
   | { ok: true; file: ProjectFile; notes: string }
   | { ok: false; problems: string[] };
 
-/** The text of `private.notes`, a list joined by lines. */
-const notesOf = (file: ProjectFile): string => (Array.isArray(file.private.notes) ? file.private.notes.join("\n") : file.private.notes).trim();
+const record = (value: unknown): Record<string, unknown> => (value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {});
+const list = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
+/** A title as the schema keeps it: trimmed. */
+const trimmed = (value: unknown): string | null => (typeof value === "string" ? value.trim() : null);
 
-/** Checks across fields, read from whatever the file holds, so they are named beside the shape's mistakes. */
+/** The text of `private.notes`, a list joined by lines, read from whatever the file holds. */
+const notesOf = (raw: unknown): string => {
+  const notes = record(record(raw)["private"])["notes"];
+  return (Array.isArray(notes) ? notes.filter((one) => typeof one === "string").join("\n") : typeof notes === "string" ? notes : "").trim();
+};
+
+/** Checks across fields, read from whatever the file holds and compared as the schema keeps them, beside the shape's mistakes. */
 const crossProblems = (raw: unknown): string[] => {
-  const record = (value: unknown): Record<string, unknown> => (value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {});
-  const list = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
   const top = record(raw);
-  const titles = list(top["milestones"]).map((one) => record(one)["title"]).filter((title): title is string => typeof title === "string");
+  const titles = list(top["milestones"]).map((one) => trimmed(record(one)["title"])).filter((title): title is string => title !== null);
   const problems: string[] = [];
   titles.forEach((title, at) => {
     if (titles.indexOf(title) !== at) problems.push(`milestones[${at}].title: ${title} is already the title of another milestone`);
@@ -70,43 +76,58 @@ const crossProblems = (raw: unknown): string[] => {
   const issueTitles: string[] = [];
   list(top["issues"]).forEach((one, at) => {
     const issue = record(one);
-    if (typeof issue["milestone"] === "string" && !titles.includes(issue["milestone"])) {
-      problems.push(`issues[${at}].milestone: ${issue["milestone"]} is not the title of a milestone in this file`);
-    }
-    if (typeof issue["title"] === "string") {
-      if (issueTitles.includes(issue["title"])) problems.push(`issues[${at}].title: ${issue["title"]} is already the title of another issue`);
-      issueTitles.push(issue["title"]);
+    const milestone = trimmed(issue["milestone"]);
+    if (milestone !== null && !titles.includes(milestone)) problems.push(`issues[${at}].milestone: ${milestone} is not the title of a milestone in this file`);
+    const title = trimmed(issue["title"]);
+    if (title !== null) {
+      if (issueTitles.includes(title)) problems.push(`issues[${at}].title: ${title} is already the title of another issue`);
+      issueTitles.push(title);
     }
   });
   return problems;
 };
 
-/** Every public field with where it stands, for the private-notes check. */
-const publicFields = (file: ProjectFile): Array<[string, string]> => [
-  ["name", file.name],
-  ["description", file.description],
-  ...file.requirements.map((one, at) => [`requirements[${at}]`, one] as [string, string]),
-  ...file.milestones.flatMap((one, at) => [[`milestones[${at}].title`, one.title], [`milestones[${at}].description`, one.description]] as Array<[string, string]>),
-  ...file.issues.flatMap((one, at) => [[`issues[${at}].title`, one.title], [`issues[${at}].body`, one.body]] as Array<[string, string]>),
-  ...file.labels.flatMap((one, at) => [[`labels[${at}].name`, one.name], [`labels[${at}].description`, one.description]] as Array<[string, string]>),
-  ...(file.readme === undefined ? [] : [["readme", file.readme] as [string, string]]),
-  ...(file.prd === undefined ? [] : [["prd", file.prd] as [string, string]]),
-];
+/** Every string of the file that may reach GitHub, with where it stands: all of it but `private` and `project`. */
+const publicStrings = (raw: unknown): Array<[string, string]> => {
+  const walk = (value: unknown, path: string): Array<[string, string]> =>
+    typeof value === "string" ? [[path, value]]
+      : Array.isArray(value) ? value.flatMap((one, at) => walk(one, `${path}[${at}]`))
+        : value !== null && typeof value === "object" ? Object.entries(value).flatMap(([key, one]) => walk(one, `${path}.${key}`))
+          : [];
+  return Object.entries(record(raw)).filter(([key]) => key !== "private" && key !== "project").flatMap(([key, value]) => walk(value, key));
+};
 
 const plain = (value: string): string => value.toLowerCase().replace(/\s+/gu, " ").trim();
+const LETTER = /[\p{L}\p{N}]/u;
+const lettersOf = (text: string): number => (text.match(/[\p{L}\p{N}]/gu) ?? []).length;
 
 /**
- * The sentences of the notes that stand in the public text. A sentence ends at . ! ? (or their full-width forms) or a line;
- * one shorter than ten letters is too common to mean anything and is not looked for. Case and spacing do not count.
+ * Whether `wanted` stands in `text`: one of ten letters or more anywhere, a shorter one as words of its own. A Korean word
+ * takes its particle without a space (삼성, 삼성과), so what follows one does not matter.
  */
-export const privateInPublic = (file: ProjectFile, notes: string): string[] => {
+const standsIn = (text: string, wanted: string): boolean => {
+  if (lettersOf(wanted) >= 10) return text.includes(wanted);
+  const particle = /[가-힣]$/u.test(wanted);
+  for (let at = text.indexOf(wanted); at !== -1; at = text.indexOf(wanted, at + 1)) {
+    if (!LETTER.test(text[at - 1] ?? " ") && (particle || !LETTER.test(text[at + wanted.length] ?? " "))) return true;
+  }
+  return false;
+};
+
+/**
+ * The sentences of the notes that stand in a string that may reach GitHub, whatever its field. A sentence ends at . ! ?
+ * (or their full-width forms) or a line, and is looked for with case and spacing aside. Every sentence of two
+ * letters or more counts, short ones too: a common word in the notes can then stop a file, and the CEO rewords one of the
+ * two, which costs less than a private sentence made public.
+ */
+export const privateInPublic = (raw: unknown, notes: string): string[] => {
   const sentences = notes.split(/(?<=[.!?。！？])\s+|\n+/u)
     .map((one) => one.replace(/^\s*(?:[-*•]|\d+[.)])\s+/u, "").trim())
-    .filter((one) => one.replace(/[\s.!?。！？]/gu, "").length >= 10);
-  const fields = publicFields(file).map(([field, value]) => [field, plain(value)] as const);
-  return sentences.flatMap((sentence) => {
+    .filter((one) => lettersOf(one) >= 2);
+  const fields = publicStrings(raw).map(([field, value]) => [field, plain(value)] as const);
+  return [...new Set(sentences)].flatMap((sentence) => {
     const wanted = plain(sentence).replace(/[.!?。！？]+$/u, "");
-    const found = fields.filter(([, value]) => value.includes(wanted)).map(([field]) => field);
+    const found = fields.filter(([, value]) => standsIn(value, wanted)).map(([field]) => field);
     return found.length === 0 ? [] : [`private.notes says "${sentence}", and so does the public ${found.join(", ")}; take it out of one of them`];
   });
 };
@@ -130,14 +151,14 @@ export const readProjectFile = (pathOrText: string): ReadProjectFile => {
     return { ok: false, problems: [`the file is not YAML: ${(error as Error).message}`] };
   }
   const parsed = projectFileSchema.safeParse(raw);
+  const notes = notesOf(raw);
+  // Every problem at once: the shape, the fields together and a private sentence made public.
   const problems = [
     ...(parsed.success ? [] : parsed.error.issues.map((issue) => `${issue.path.join(".") || "file"}: ${issue.message}`)),
     ...crossProblems(raw),
+    ...privateInPublic(raw, notes),
   ];
-  if (!parsed.success || problems.length > 0) return { ok: false, problems };
-  const notes = notesOf(parsed.data);
-  const leaked = privateInPublic(parsed.data, notes);
-  return leaked.length > 0 ? { ok: false, problems: leaked } : { ok: true, file: parsed.data, notes };
+  return parsed.success && problems.length === 0 ? { ok: true, file: parsed.data, notes } : { ok: false, problems };
 };
 
 const bullets = (lines: readonly string[]): string[] => lines.map((line) => `- ${line}`);
