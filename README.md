@@ -16,8 +16,8 @@ You start your own agent unless you set up managed sessions. Registering a repos
 
 ## Try it locally
 
-Use Git, Node.js (22.18.0 or later in 22.x, or 24+), pnpm 10+, Python 3 and Xcode Command Line Tools.
-Run from the ACP repository root in a path without spaces for the native build. Tested with pnpm 10.34.5 and 11.24.0.
+Use Git, Node.js (22.18.0 or later in 22.x, or 24+), [pnpm 10.5.0+](https://github.com/pnpm/pnpm/releases/tag/v10.5.0), Python 3 and Xcode Command Line Tools.
+Run from the ACP repository root in a path without spaces for the native build. Tested with pnpm 10.5.0, 10.34.5 and 11.24.0.
 
 ```bash
 pnpm install --frozen-lockfile

@@ -16,8 +16,8 @@ Agent Control Plane(ACP)은 코딩 에이전트가 세션을 닫은 뒤에도 �
 
 ## 내 Mac에서 돌려 보기
 
-Git, Node.js(22.18.0 이상의 22.x 또는 24 이상), pnpm 10 이상, Python 3, Xcode 명령줄 도구가 필요합니다.
-네이티브 모듈을 빌드하므로 경로에 공백이 없는 폴더에 ACP를 받아 루트에서 실행하세요. pnpm 10.34.5와 11.24.0에서 확인했습니다.
+Git, Node.js(22.18.0 이상의 22.x 또는 24 이상), [pnpm 10.5.0 이상](https://github.com/pnpm/pnpm/releases/tag/v10.5.0), Python 3, Xcode 명령줄 도구가 필요합니다.
+네이티브 모듈을 빌드하므로 경로에 공백이 없는 폴더에 ACP를 받아 루트에서 실행하세요. pnpm 10.5.0, 10.34.5, 11.24.0에서 확인했습니다.
 
 ```bash
 pnpm install --frozen-lockfile
