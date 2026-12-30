@@ -6,7 +6,7 @@ import { afterAll, describe, expect, it } from "vitest";
 
 import { type HandoverExec, buildHandover } from "../../src/cto/handover-facts.ts";
 import { resumeNotice } from "../../src/cto/handover-resume.ts";
-import { FIRST_PROMPT_INLINE_BYTES, handoverPrompt } from "../../src/runtime/cto-channel-launch.ts";
+import { handoverPrompt } from "../../src/runtime/cto-channel-launch.ts";
 import {
   at, backgroundAgent, backgroundBash, channel, compaction, notification, notified, owner, result, said, tool, transcriptLines, type Entry,
 } from "../helpers/claude-transcript.ts";
@@ -141,18 +141,14 @@ describe("what the new CTO reads at a switch", () => {
     expect(doc).toContain("Nothing: every source above was read.");
     expect(handover.open.map((job) => job.id)).toEqual(["toolu_watch", "toolu_agent"]);
 
-    // Too long for a command line: the whole goes to a file the prompt names, with the handoff's first lines.
-    expect(Buffer.byteLength(doc)).toBeGreaterThan(FIRST_PROMPT_INLINE_BYTES);
+    // The prompt is a command-line argument any process can read: it names the file and holds nothing of what was said.
     const file = join(folder, "handover.md");
-    const prompt = handoverPrompt({ projectId: PROJECT, document: doc, handoff: "Goal: ship the parser.\nNext: review findings.", file, oldAddress: "/s/old.sock" });
-    expect(prompt.writeFile).toBe(true);
-    expect(prompt.prompt).toContain(`Read all of ${file} before anything else`);
-    expect(prompt.prompt).toContain("Goal: ship the parser.");
-    expect(prompt.prompt).toContain("SendMessage to uds:/s/old.sock");
-    expect(Buffer.byteLength(prompt.prompt)).toBeLessThan(FIRST_PROMPT_INLINE_BYTES);
+    const prompt = handoverPrompt({ projectId: PROJECT, file, oldAddress: "/s/old.sock" });
+    expect(prompt).toContain(`Read all of ${file} before anything else`);
+    expect(prompt).toContain("SendMessage to uds:/s/old.sock");
   }, 120_000);
 
-  it("a short handover goes inline; a missing handoff and a source that cannot be read are said, not dropped", () => {
+  it("a missing handoff and a source that cannot be read are said, not dropped", () => {
     const dir = tempDir("acp-handover-short-");
     const handover = buildHandover({
       projectId: PROJECT, oldConversation: OLD, newConversation: NEW, transcript: join(dir, "absent.jsonl"),
@@ -162,10 +158,7 @@ describe("what the new CTO reads at a switch", () => {
     expect(handover.document).toContain("There is none: the old CTO wrote no handoff.");
     expect(handover.document).toContain("the old transcript");
     expect(handover.document).toContain("the ledger could not be read (no such table: work_items)");
-    const prompt = handoverPrompt({ projectId: PROJECT, document: handover.document, handoff: null, file: join(dir, "h", "handover.md"), oldAddress: null });
-    expect(prompt.writeFile).toBe(false);
-    expect(prompt.prompt).toContain("--- handover ---");
-    expect(prompt.prompt).toContain("There is none");
+    expect(handoverPrompt({ projectId: PROJECT, file: join(dir, "h", "handover.md"), oldAddress: null })).not.toContain("SendMessage");
   });
 
   it("a resumed conversation is told, once, what its previous process left unfinished, with last words and transcripts", () => {

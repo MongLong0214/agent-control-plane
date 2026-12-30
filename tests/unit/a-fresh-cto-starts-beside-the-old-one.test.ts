@@ -179,20 +179,21 @@ describe("relaunch --fresh with the two conversations overlapping", () => {
     expect(resume).not.toContain("/s/old.sock");
     expect(h.seen.runs.find((run) => run[1] === "new-session")).toContain(`cto-${PROJECT}-${next.slice(0, 8)}`);
     expect(h.sessions.has("acp-old")).toBe(true);
-    // The first prompt carries the handoff whole with what ACP read, and the old one's address for the one check.
-    const prompt = resume.at(-1)!;
-    expect(prompt).toContain("Goal: ship the parser.");
-    expect(prompt).toContain("owner: keep the render going");
-    expect(prompt).toContain("subagent toolu_agent (task a1b2c3d4): Review the parser");
-    expect(prompt).toContain("w3 at build (code)");
-    expect(prompt).toContain("SendMessage to uds:/s/old.sock");
+    // The first prompt names the file that holds the handoff with what ACP read, and the old one's address for the one check.
+    const file = join(h.stateDir, "handover", OLD, "handover.md");
+    expect(resume.at(-1)!).toContain(`Read all of ${file} before anything else`);
+    expect(resume.at(-1)!).toContain("SendMessage to uds:/s/old.sock");
+    const handover = readFileSync(file, "utf8");
+    expect(handover).toContain("Goal: ship the parser.");
+    expect(handover).toContain("owner: keep the render going");
+    expect(handover).toContain("subagent toolu_agent (task a1b2c3d4): Review the parser");
+    expect(handover).toContain("w3 at build (code)");
     // The old conversation is recorded as finishing, with the role moved; the handoff went into its folder.
     const row = h.handovers().get(OLD)!;
     expect(row).toMatchObject({ next, pid: OLD_PID, startToken: token(OLD_PID), tmux: "%3", socket: "/s/old.sock", open: ["toolu_agent"] });
     expect(row.movedAt).not.toBeNull();
     expect(existsSync(ctoHandoffFile(h.home, PROJECT))).toBe(false);
     expect(readdirSync(join(h.stateDir, "handover", OLD)).some((name) => name.startsWith("handoff-"))).toBe(true);
-    expect(readFileSync(join(h.stateDir, "handover", OLD, "handover.md"), "utf8")).toContain("Goal: ship the parser.");
     // The untrusted folder was registered as trusted before the launch.
     expect(launchFolderTrust(h.cwd, { home: h.home, env: {} }).trusted).toBe(true);
     // No operator token was read or needed.
@@ -228,12 +229,13 @@ describe("relaunch --fresh with the two conversations overlapping", () => {
   ])("a %s handoff does not stop the switch: what ACP reads is written anyway", async (_name, handoff, says) => {
     const h = host({ handoff });
     expect(await runCtoCommand(FRESH, await h.ready())).toBe(0);
-    const prompt = h.launched().at(-1)!;
-    expect(prompt).toContain(says);
-    expect(prompt).toContain("owner: keep the render going");
+    const handover = readFileSync(join(h.stateDir, "handover", OLD, "handover.md"), "utf8");
+    expect(handover).toContain(says);
+    expect(handover).toContain("owner: keep the render going");
+    expect(h.launched().at(-1)!).not.toContain("keep the render going");
   });
 
-  it("a 300 KB handoff is kept whole in a file the first prompt names, and the prompt quotes its first lines", async () => {
+  it("a 300 KB handoff is kept whole in the file the first prompt names", async () => {
     const big = `Goal line one\n${Array.from({ length: 6_000 }, (_, n) => `line ${n} ${"x".repeat(40)}`).join("\n")}\nTHE LAST LINE`;
     expect(Buffer.byteLength(big)).toBeGreaterThan(290_000);
     const h = host({ handoff: big });
@@ -241,8 +243,7 @@ describe("relaunch --fresh with the two conversations overlapping", () => {
     const prompt = h.launched().at(-1)!;
     const file = join(h.stateDir, "handover", OLD, "handover.md");
     expect(prompt).toContain(`Read all of ${file} before anything else`);
-    expect(prompt).toContain("Goal line one");
-    expect(prompt).not.toContain("THE LAST LINE");
+    expect(prompt).not.toContain("Goal line one");
     expect(readFileSync(file, "utf8")).toContain(big);
     expect(statSync(file).mode & 0o777).toBe(0o600);
   });

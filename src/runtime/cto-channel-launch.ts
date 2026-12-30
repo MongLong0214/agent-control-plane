@@ -89,41 +89,25 @@ export const freshSocketOf = (stateDir: string, projectId: string, conversation:
 export const firstPromptFileOf = (stateDir: string, oldConversation: string): string =>
   join(stateDir, "handover", oldConversation, "first-prompt.txt");
 
-/** Above this the handover goes into a file the first prompt names: about what a command line should carry. */
-export const FIRST_PROMPT_INLINE_BYTES = 16 * 1024;
-/** How much of the handoff the prompt still quotes when the whole goes to a file. */
-const HANDOFF_HEAD_LINES = 40;
-
 /**
- * A replacing conversation's first prompt. The handover (`document`) is inline when it fits, else in `file`, which the
- * prompt names and tells it to read whole before anything else, quoting the handoff's first lines. `oldAddress` is the
- * old session's messaging socket, for the one check: the new CTO sends what it understood once and goes on working.
+ * A replacing conversation's first prompt: it names the handover's file and says to read it whole first. The text itself is
+ * never in the prompt, which is a command-line argument every process on this Mac can read, and the owner's messages may hold
+ * a password. `oldAddress` is the old session's messaging socket, for the one check: the new CTO sends what it understood once
+ * and goes on working.
  */
-export const handoverPrompt = (input: {
-  projectId: string;
-  document: string;
-  handoff: string | null;
-  file: string;
-  oldAddress: string | null;
-}): { prompt: string; writeFile: boolean } => {
-  const inline = Buffer.byteLength(input.document) <= FIRST_PROMPT_INLINE_BYTES;
-  const head = input.handoff === null ? null : input.handoff.split("\n").slice(0, HANDOFF_HEAD_LINES).join("\n");
+export const handoverPrompt = (input: { projectId: string; file: string; oldAddress: string | null }): string => {
   const check = input.oldAddress === null ? "" :
     `\nOne check: once, with SendMessage to uds:${input.oldAddress}, send the old conversation what you understood: the goal, ` +
     "the open work, the jobs still running and what was promised to the owner or the CEO. Do not wait for its answer; go on " +
     "working. It answers only with what is missing or wrong.";
-  const prompt = `You are ${input.projectId}'s CTO, a new conversation taking over from one whose context filled up. The role ` +
+  return `You are ${input.projectId}'s CTO, a new conversation taking over from one whose context filled up. The role ` +
     "is yours now. The old conversation runs on without it only until the subagents and jobs it started have finished; ACP " +
     "tells you each result once, so do not start them again." +
-    (inline
-      ? `\n--- handover ---\n${input.document.trim()}\n--- end handover ---`
-      : `\nRead all of ${input.file} before anything else: it is the whole handover, the old CTO's handoff and what ACP read by ` +
-        `machine (every owner message, open CEO messages, running jobs, open steps, unpushed work).` +
-        (head === null ? " The old CTO wrote no handoff." : ` The handoff begins:\n--- handoff (first lines) ---\n${head}\n--- end ---`)) +
+    `\nRead all of ${input.file} before anything else, in parts when it is long: it is the whole handover, the old CTO's handoff ` +
+    "and what ACP read by machine (every owner message, open CEO messages, running jobs, open steps, unpushed work)." +
     check +
     "\nThen connect to acp-cto and read your open steps (agentctl work list). Buzz messages signed before this switch are " +
     "shown as history: confirm current state with the CEO before acting on any of them.";
-  return { prompt, writeFile: !inline };
 };
 
 /** Whether a claude argv, element by element, loads the acp-buzz-channel development channel. */

@@ -70,7 +70,7 @@ export const CTO_USAGE = `agentctl cto — a project CTO's lifecycle on this hos
       pending transfer of the role, record the old conversation as finishing, put together the new one's
       first prompt (the handoff the CTO may have written to ~/.claude/watchers/fleet/acp-<project>.handoff.md,
       whole, with what ACP reads by machine: every owner message, CEO messages, running jobs, open steps,
-      unpushed work, timers, the scratchpad; in a file under <state>/handover/ when long), start the new
+      unpushed work, timers, the scratchpad) in a file under <state>/handover/ that the prompt names, start the new
       conversation in its own tmux session with its own messaging socket, and wait for its claim to take
       the role. The old process is not stopped: the daemon tells the new CTO each of its jobs as it ends and
       stops it once nothing of it runs. A failed start leaves the old one with the role. --apply runs in
@@ -1164,16 +1164,14 @@ const freshPlan = (ports: CtoPorts, record: CtoRecord): CtoStep[] => {
         run: ports.run as HandoverExec, now: new Date(ports.now()).toISOString(), since,
       }, ports.home);
       const file = join(folder, "handover.md");
-      const { prompt } = handoverPrompt({ projectId, document: built.document, handoff: text.length > 0 ? text : null, file, oldAddress: socket });
-      // The whole handover is always kept in the folder; the prompt carries it inline only when it is short.
       ports.files.replace(file, built.document, 0o600);
-      ports.files.replace(firstPromptOf(ports.stateDir, old), prompt, 0o600);
+      ports.files.replace(firstPromptOf(ports.stateDir, old), handoverPrompt({ projectId, file, oldAddress: socket }), 0o600);
       handovers.record({
         conversation: old, projectId, next: to, pid: live?.pid ?? null, startToken: live?.startToken ?? null,
         tmux: resident ? finishingTmuxOf(old) : live ? paneOf(ports, live.pid, role.snapshot) : null,
         transcript, socket, open: built.open.map((job) => job.id), createdAt: new Date(ports.now()).toISOString(),
       });
-      return ok({ handover: file, bytes: Buffer.byteLength(built.document), inline: !prompt.includes(`Read all of ${file}`), open: built.open.length, unread: built.unread });
+      return ok({ handover: file, bytes: Buffer.byteLength(built.document), open: built.open.length, unread: built.unread });
     },
   }, {
     id: "handoff-aside",
