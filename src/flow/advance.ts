@@ -1,6 +1,9 @@
 import { z } from "zod";
 
-import { CEO, mergedTarget, nodeOf, type EndNode, type Flow, type FlowNode, type SplitNode, type SwitchNode, type TaskNode, type WaitNode } from "./flow-file.ts";
+import {
+  CEO, isEffectNode, maxOf, mergedTarget, nodeOf, requiredOf, type EffectNode, type EndNode, type Flow, type FlowNode, type SplitNode,
+  type SwitchNode, type TaskNode, type WaitNode,
+} from "./flow-file.ts";
 
 export interface ItemState {
   id: number;
@@ -34,18 +37,29 @@ export type Verdict = "merged" | "closed" | "conflict" | "fail" | "unstarted" | 
 
 export type Input =
   | { type: "open" }
-  | { type: "result"; step: string; outcome: string; set?: Record<string, unknown>; note?: string }
+  /**
+   * `engine` marks the result of a step the engine carried out (review, run, merge); `head` is the PR head that result is
+   * about, which the next step starts from.
+   */
+  | { type: "result"; step: string; outcome: string; set?: Record<string, unknown>; note?: string; engine?: boolean; head?: string }
   | { type: "pr"; pr: number; head: string; draft: boolean; verdict: Verdict; log?: string }
   | { type: "children"; outcome: "all_done" | "any_dropped"; evidence?: string }
   | { type: "move"; step: string; node: string; why?: string }
   | { type: "edit"; request: string }
   | { type: "drop"; why?: string };
 
+export type EffectKind = "tell_done" | "tell_dropped" | "ask_owner" | "run" | "merge" | "review";
+
+/** The effect that carries out a step of each kind the engine runs itself. */
+export const EFFECT_OF: Record<EffectNode["kind"], EffectKind> = { ask: "ask_owner", run: "run", merge: "merge", review: "review" };
+
 export interface Advance {
   item: ItemState;
   closed: { id: string; outcome: string; note: string | null } | null;
-  opened: { id: string; node: string; to: "cto" | "ceo" | null } | null;
-  effects: { kind: "tell_done" | "tell_dropped"; input: Record<string, unknown> }[];
+  /** `to` is who finishes the step: a role, the owner for an `ask`, or null for a step the engine carries out. */
+  opened: { id: string; node: string; to: "cto" | "ceo" | "owner" | null } | null;
+  /** An effect with `step` belongs to that step, the one it opened; one without belongs to the step it closed. */
+  effects: { kind: EffectKind; step?: string; input: Record<string, unknown> }[];
   /** `after` holds indexes into `spawn`. */
   spawn: { title: string; request: string; paths: string[]; after: number[] }[];
   dropChildren: boolean;
@@ -135,6 +149,12 @@ class Transition {
     if (typeof open === "string") return refuse(open);
     const node = nodeOf(this.flow, open.node);
     if (!node) return refuse(`${open.node} is not a node of flow ${this.flow.flow}: use move`);
+    if (node.kind === "ask") return this.answer(input, node);
+    if (isEffectNode(node)) {
+      // A result the engine did not read would say a merge, run or review happened when it may not have.
+      if (input.engine !== true) return refuse(`${open.id} is carried out by the engine (${node.kind}); to go on without it: agentctl work move ${open.id} <node>`);
+      return this.engineResult(input, node);
+    }
     if (open.node === "ceo" || node.kind !== "task") return refuse(`${open.node} takes no result: use move`);
     if (!Object.hasOwn(node.next, input.outcome)) {
       return refuse(`${open.node} has no outcome ${input.outcome}; its outcomes are ${Object.keys(node.next).join(", ")}`);
@@ -142,6 +162,8 @@ class Transition {
     const set = input.set ?? {};
     // Changed here, the request would not count as edited, and what it now asks for could be lost.
     if (Object.hasOwn(set, "request")) return refuse("a result does not change the request: use edit");
+    const approval = this.approvalIn(set);
+    if (approval !== null) return refuse(approval);
     if (Object.hasOwn(set, "pr") && !isPrNumber(set["pr"])) return refuse("pr must be a positive integer");
 
     this.close(input.outcome, input.note ?? null);
@@ -155,6 +177,54 @@ class Transition {
     return problem === null ? this.done() : refuse(problem);
   }
 
+  /**
+   * The owner's answer to an `ask`. `good` makes the name in `sets` the very copy that was shown, which the caller passes in
+   * `set`; `change` passes the owner's words, word for word, to the next node as `answer`. An answer is never refused for
+   * where it leads: what cannot be entered goes to ceo.
+   */
+  private answer(input: Extract<Input, { type: "result" }>, node: Extract<FlowNode, { kind: "ask" }>): AdvanceResult {
+    if (!Object.hasOwn(node.next, input.outcome)) return refuse(`${node.kind} has no outcome ${input.outcome}; its outcomes are good, change`);
+    const approved = node.sets[0]!;
+    if (input.outcome === "good" && !has({ ...this.item, vars: input.set ?? {} }, approved)) {
+      return refuse(`${input.step} has no copy of what was shown to approve; it was not sent yet`);
+    }
+    if (input.outcome === "change" && (input.note === undefined || input.note.trim() === "")) {
+      return refuse(`change needs the owner's words: --note "<what to change>"`);
+    }
+    this.close(input.outcome, input.note ?? null);
+    if (input.outcome === "good") this.item.vars[approved] = structuredClone(input.set![approved]);
+    else this.item.vars["answer"] = input.note;
+    this.enterOrCeo(node.next[input.outcome]!);
+    return this.done();
+  }
+
+  /** Why `set` may not be written by this result: it names what only an ask sets, when the owner says good (§6.3). */
+  private approvalIn(set: Record<string, unknown>): string | null {
+    const asks = approvals(this.flow);
+    const name = Object.keys(set).find((key) => asks.has(key));
+    return name === undefined ? null
+      : `${name} is set only by the ask ${asks.get(name)}, to the copy the owner said good to; nothing else may set it`;
+  }
+
+  /** What the engine read of a step it carried out. `merged` is read from the pull request, as an observation. */
+  private engineResult(input: Extract<Input, { type: "result" }>, node: EffectNode): AdvanceResult {
+    if (!Object.hasOwn(node.next, input.outcome) || input.outcome === "merged") {
+      return refuse(`${node.kind} takes no engine result ${input.outcome}`);
+    }
+    const set = input.set ?? {};
+    if (Object.hasOwn(set, "request") || Object.hasOwn(set, "pr")) return refuse("an engine result changes neither the request nor the pr");
+    const approval = this.approvalIn(set);
+    if (approval !== null) return refuse(approval);
+    this.close(input.outcome, input.note ?? null);
+    for (const [key, value] of Object.entries(set)) {
+      // The engine raises risk and never lowers it.
+      if (key === "risk" && this.item.vars["risk"] === "high") continue;
+      this.item.vars[key] = structuredClone(value);
+    }
+    this.enterOrCeo(node.next[input.outcome]!, input.head);
+    return this.done();
+  }
+
   private move(input: Extract<Input, { type: "move" }>): AdvanceResult {
     const open = this.openStep(input.step);
     if (typeof open === "string") return refuse(open);
@@ -165,8 +235,8 @@ class Transition {
       // Whoever moves the item on has read the request. What the CEO read, a CTO still has to: the node it goes to
       // may show it.
       if (open.node !== "ceo" || !(target.kind === "task" && target.in.includes("request"))) this.item.edited = false;
-      // Moved on to a wait or an end, the work is already there.
-      if (target.kind === "wait" || target.kind === "end") this.item.owed = false;
+      // Moved on to a wait, a review, a merge or an end, the work is already there.
+      if (["wait", "end", "switch", "review", "merge"].includes(target.kind)) this.item.owed = false;
     }
     this.close("moved", input.why ?? null);
     const problem = this.enter(input.node, { move: true });
@@ -248,6 +318,8 @@ class Transition {
     const item = this.item;
     if (item.vars["request"] === input.request) return NOTHING;
     item.vars["request"] = input.request;
+    // What the owner approved was for the old request.
+    for (const name of approvals(this.flow).keys()) delete item.vars[name];
     // A blocked item has not been read by anyone yet.
     if (!item.open) return this.done();
     item.edited = true;
@@ -304,9 +376,10 @@ class Transition {
     for (;;) {
       const node = nodeOf(this.flow, name);
       if (!node) return `${name} is not a node of flow ${this.flow.flow}`;
-      if (divert && node.kind === "task" && node.max !== undefined && (item.visits[name] ?? 0) >= node.max) {
+      const counted = maxOf(node);
+      if (divert && counted !== null && (item.visits[name] ?? 0) >= counted.max) {
         item.visits[name] = 0;
-        name = node.over!;
+        name = counted.over;
         continue;
       }
       divert = true;
@@ -322,12 +395,33 @@ class Transition {
         case "split":
           return this.split(name, node, head);
         default: {
-          const missing = node.in.filter((value) => !has(item, value));
+          // A review and a merge are of the item's pull request, declared or not.
+          const needs = node.kind === "review" || node.kind === "merge" ? [...new Set([...requiredOf(node), "pr"])] : requiredOf(node);
+          const missing = needs.filter((value) => !has(item, value));
           if (missing.length > 0) return `${name} is missing ${missing.join(", ")}`;
+          // Asked again, the owner has approved nothing yet.
+          if (node.kind === "ask") delete item.vars[node.sets[0]!];
           this.startStep(name, node, head);
+          if (isEffectNode(node)) this.effects.push({ kind: EFFECT_OF[node.kind], step: item.open!.id, input: this.effectInput(node) });
           return null;
         }
       }
+    }
+  }
+
+  /** What the effect of a step just opened needs, read now: the engine carries it out later. */
+  private effectInput(node: EffectNode): Record<string, unknown> {
+    const item = this.item;
+    const base = { item: `w${item.id}`, step: item.open!.id };
+    switch (node.kind) {
+      case "ask":
+        return { ...base, send: node.send, value: structuredClone(item.vars[node.send]), sets: node.sets[0] };
+      case "run":
+        return { ...base, with: [...node.with], names: [...node.in], args: node.in.map((value) => (value === "pr" ? item.pr : structuredClone(item.vars[value]))) };
+      case "merge":
+        return { ...base, pr: item.pr, head: item.head };
+      case "review":
+        return { ...base, pr: item.pr, head: item.head, request: item.vars["request"] };
     }
   }
 
@@ -339,7 +433,7 @@ class Transition {
     item.steps += 1;
     item.node = name;
     item.open = { id: `w${item.id}.${item.steps}`, node: name };
-    this.opened = { id: item.open.id, node: name, to: node.kind === "task" ? node.to : null };
+    this.opened = { id: item.open.id, node: name, to: node.kind === "task" ? node.to : node.kind === "ask" ? "owner" : null };
   }
 
   private finish(name: string, node: EndNode): string | null {
@@ -370,10 +464,16 @@ class Transition {
   }
 }
 
+/** The names the flow's asks set, each with the ask that sets it. */
+const approvals = (flow: Flow): Map<string, string> =>
+  new Map(Object.entries(flow.nodes).flatMap(([name, node]) => (node.kind === "ask" ? node.sets.map((value) => [value, name] as const) : [])));
+
 const isPrNumber = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 
+/** `diff` is the pull request's own change, there whenever the item has one. */
 const has = (item: ItemState, value: string): boolean =>
-  value === "pr" ? item.pr !== null : Object.hasOwn(item.vars, value) && item.vars[value] !== undefined && item.vars[value] !== null;
+  value === "pr" || value === "diff" ? item.pr !== null
+    : Object.hasOwn(item.vars, value) && item.vars[value] !== undefined && item.vars[value] !== null;
 
 const waitOutcome = (node: WaitNode, input: Extract<Input, { type: "pr" }>): string | null => {
   const verdict = input.verdict;
@@ -383,7 +483,9 @@ const waitOutcome = (node: WaitNode, input: Extract<Input, { type: "pr" }>): str
 };
 
 const switchTarget = (node: SwitchNode, vars: Record<string, unknown>): string | undefined => {
-  const value = Object.hasOwn(vars, node.by) ? vars[node.by] : undefined;
+  const given = Object.hasOwn(vars, node.by) ? vars[node.by] : undefined;
+  // risk is low unless something set it.
+  const value = given ?? (node.by === "risk" ? "low" : undefined);
   const key = typeof value === "string" || typeof value === "number" || typeof value === "boolean" ? String(value) : undefined;
   return key !== undefined && Object.hasOwn(node.next, key) ? node.next[key] : undefined;
 };

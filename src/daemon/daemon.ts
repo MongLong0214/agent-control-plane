@@ -1277,6 +1277,8 @@ export class Daemon {
       void this.cp.prReader.start();
       // And its tick, off the start's path too: runs that ended while no daemon ran are told, notices left started go out.
       void this.runPeriodic("work_tick", () => this.cp.workTick());
+      // The engine's own steps (ask, merge, review, run): one found started is settled by what really happened.
+      this.cp.workEffects.start();
       this.clearCrashLoop();
 
       this.cp.audit.record({
@@ -2554,7 +2556,7 @@ export class Daemon {
     await this.cp.prReader.stop();
     await this.cp.webhook.stop();
     await this.cp.ownerNotices.stop();
-    await Promise.all([this.cp.boardRunner.stop(), this.cp.issueCloser.stop()]);
+    await Promise.all([this.cp.boardRunner.stop(), this.cp.issueCloser.stop(), this.cp.workEffects.stop()]);
     // No daemon serves this control plane once it stops, and what its start set off in the background ends: its full
     // integrity check's worker is terminated at once, which ends that thread's connection; the deferred checks and the
     // held-work passes see `#serving` gone and end at their next step; and this stop waits for all of it, at most

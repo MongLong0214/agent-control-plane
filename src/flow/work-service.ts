@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 import { z } from "zod";
 
 import { allow, deny, type Decision } from "../core/errors.ts";
@@ -5,7 +7,7 @@ import { ReasonCode } from "../core/reason-codes.ts";
 import type { AuditLog } from "../db/audit.ts";
 import type { Db } from "../db/database.ts";
 import type { BoardSource } from "./board-canvas.ts";
-import type { WorkItem, WorkLedger } from "./ledger.ts";
+import { OWNER_ROLE_KEY, type WorkItem, type WorkLedger } from "./ledger.ts";
 import type { PrReader } from "./pr-reader.ts";
 import { otherRepository, type StepDelivery } from "./step-delivery.ts";
 import type { WorkRuns } from "./work-runs.ts";
@@ -41,7 +43,8 @@ const requests = {
   "work.show": z.object({ item: itemRef, full: z.boolean().optional() }).strict(),
   "work.edit": z.object({ item: itemRef, request: text }).strict(),
   "work.drop": z.object({ item: itemRef, why: text.optional() }).strict(),
-  "work.done": z.object({ step: stepId, outcome: text, set: z.record(z.string(), z.unknown()).optional(), note: text.optional() }).strict(),
+  "work.done": z.object({ step: stepId, outcome: text, set: z.record(z.string(), z.unknown()).optional(), note: text.optional(), written: text.optional() }).strict(),
+  "work.answer": z.object({ outcome: z.enum(["good", "change"]), written: text, note: text.optional() }).strict(),
   "work.wait": z.object({ step: stepId, until: text, note: text.optional() }).strict(),
   "work.move": z.object({ step: stepId, node: text, why: text.optional() }).strict(),
   "work.problem": z.object({ step: stepId, text }).strict(),
@@ -60,6 +63,7 @@ const waitingOf = (item: WorkItem): "cto" | "ceo" | "owner" | "engine" | "after"
   if (item.state !== "open") return null;
   if (item.open === null) return "after";
   if (item.open.roleKey === "CEO") return "ceo";
+  if (item.open.roleKey === OWNER_ROLE_KEY) return "owner";
   if (item.open.roleKey?.startsWith("PRIMARY_CTO:")) return "cto";
   return "engine";
 };
@@ -154,7 +158,8 @@ export class WorkService {
       "work.show": () => this.#show(p["item"] as string, p["full"] === true),
       "work.edit": () => this.#ledger.edit(p["item"] as string, p["request"] as string),
       "work.drop": () => this.#ledger.drop(p["item"] as string, p["why"] as string | undefined),
-      "work.done": () => this.#done(p["step"] as string, p["outcome"] as string, p["set"] as Record<string, unknown> | undefined, p["note"] as string | undefined),
+      "work.done": () => this.#done(p["step"] as string, p["outcome"] as string, p["set"] as Record<string, unknown> | undefined, p["note"] as string | undefined, p["written"] as string | undefined),
+      "work.answer": () => this.#answer(p["outcome"] as "good" | "change", p["written"] as string, p["note"] as string | undefined),
       "work.wait": () => this.#ledger.wait(p["step"] as string, p["until"] as string, p["note"] as string | undefined),
       "work.move": () => this.#ledger.move(p["step"] as string, p["node"] as string, p["why"] as string | undefined),
       "work.problem": () => this.#ledger.problem(p["step"] as string, p["text"] as string),
@@ -270,7 +275,7 @@ export class WorkService {
    * A caller that lost the answer asks again: the same outcome for a step already closed with it answers what happened,
    * whoever closed it. Any other result for a closed step is the ledger's late result, refused and recorded.
    */
-  #done(step: string, outcome: string, set: Record<string, unknown> | undefined, note: string | undefined): Decision<unknown> {
+  #done(step: string, outcome: string, set: Record<string, unknown> | undefined, note: string | undefined, written?: string): Decision<unknown> {
     const closed = this.#db.get<{ item_id: number; outcome: string | null; ended_at: string | null }>(
       "SELECT item_id, outcome, ended_at FROM work_steps WHERE id = ?",
       [step],
@@ -278,7 +283,67 @@ export class WorkService {
     if (closed?.ended_at && closed.outcome === outcome) {
       return allow(ReasonCode.OK, { ...this.#ledger.get(closed.item_id)!, already: { step, outcome, endedAt: closed.ended_at } }, { idempotent: true });
     }
+    // An answer written before its question was sent is about something else (§13.3).
+    if (written !== undefined && !closed?.ended_at) {
+      const asked = this.#ledger.askOf(step);
+      if (asked !== null) {
+        const early = this.#writtenBefore(written, asked.sentAt ?? null);
+        if (early !== null) return deny(ReasonCode.CONFLICT, `${step}: ${early}; nothing changed`, { step });
+      }
+    }
     return this.#ledger.done(step, outcome, { ...(set === undefined ? {} : { set }), ...(note === undefined ? {} : { note }) });
+  }
+
+  /**
+   * The owner's answer when Hermes named no question: applied only when exactly one question is open and it was sent before the
+   * answer was written. Otherwise nothing changes and the open questions are listed. The same call again is answered with what
+   * it did the first time.
+   */
+  #answer(outcome: "good" | "change", written: string, note: string | undefined): Decision<unknown> {
+    const at = Date.parse(written);
+    if (Number.isNaN(at)) return deny(ReasonCode.INVALID_ARGUMENT, `written ${written} is not a time; give an ISO 8601 time`);
+    const key = { at: new Date(at).toISOString(), outcome, digest: createHash("sha256").update(note ?? "").digest("hex") };
+    const before = this.#db.get<{ step: string }>(
+      `SELECT json_extract(evidence_json, '$.step') AS step FROM audit_events WHERE kind = 'WORK_ANSWERED'
+          AND json_extract(evidence_json, '$.at') = ? AND json_extract(evidence_json, '$.outcome') = ? AND json_extract(evidence_json, '$.digest') = ?
+        ORDER BY event_id DESC LIMIT 1`,
+      [key.at, key.outcome, key.digest],
+    );
+    if (before) {
+      const item = this.#db.get<{ item_id: number; ended_at: string | null }>("SELECT item_id, ended_at FROM work_steps WHERE id = ?", [before.step])!;
+      return allow(ReasonCode.OK, { ...this.#ledger.get(item.item_id)!, already: { step: before.step, outcome, endedAt: item.ended_at } }, { idempotent: true });
+    }
+    const open = this.#ledger.openQuestions();
+    const list = (why: string): Decision<unknown> => deny(
+      ReasonCode.CONFLICT,
+      `${why}; nothing changed. Open questions: ${open.length === 0 ? "none" : open.map((q) => `${q.step} "${q.title}" ${q.sentAt === null ? "not sent yet" : `sent ${q.sentAt}`}`).join("; ")}. ` +
+        "Answer one by its number: agentctl work done <step> good|change --note \"<words>\"",
+    );
+    if (open.length !== 1) return list(open.length === 0 ? "no question to the owner is open" : `${open.length} questions to the owner are open`);
+    const only = open[0]!;
+    const early = this.#writtenBefore(written, only.sentAt);
+    if (early !== null) return list(`${only.step}: ${early}`);
+    try {
+      return this.#db.tx(() => {
+        const done = this.#ledger.done(only.step, outcome, note === undefined ? {} : { note });
+        if (done.allowed) this.#ledger.answered(only.step, key);
+        return done;
+      });
+    } catch (error) {
+      // The ledger refuses from inside this transaction by throwing its denial.
+      const denial = (error as { denial?: Decision<unknown> }).denial;
+      if (denial !== undefined) return denial;
+      throw error;
+    }
+  }
+
+  /** Why an answer written at `written` is not an answer to a question sent at `sentAt`; null when it is. */
+  #writtenBefore(written: string, sentAt: string | null): string | null {
+    const at = Date.parse(written);
+    if (Number.isNaN(at)) return `written ${written} is not a time`;
+    if (sentAt === null) return "the question was not sent yet";
+    // Messages carry whole seconds.
+    return at < Math.floor(Date.parse(sentAt) / 1000) * 1000 ? `the answer was written at ${new Date(at).toISOString()}, before the question was sent at ${sentAt}` : null;
   }
 
   /** A step that is no longer open is refused at the start of a `work run`; one that closes later does not stop it. */
