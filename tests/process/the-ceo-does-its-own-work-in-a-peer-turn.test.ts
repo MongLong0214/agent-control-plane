@@ -259,31 +259,17 @@ describe("the CEO's work tools in a peer turn", () => {
 
 /** The daemon's composition in a temporary state root, as `tests/process/work-commands-against-a-real-daemon.test.ts` runs it. */
 const RUNNER = `
-import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
-import { generateKeyPairSync } from "node:crypto";
 import { join } from "node:path";
 import { main } from ${JSON.stringify(join(ROOT, "src/daemon/agentcpd.ts"))};
 import { ControlPlane, defaultConfig } from ${JSON.stringify(join(ROOT, "src/app/control-plane.ts"))};
-import { systemClock } from ${JSON.stringify(join(ROOT, "src/core/clock.ts"))};
 import { Role, SessionLifecycle } from ${JSON.stringify(join(ROOT, "src/domain/types.ts"))};
-import { ScriptedAdapter } from ${JSON.stringify(join(ROOT, "tests/helpers/scripted-adapter.ts"))};
-import { HeadlessRuntimeDouble } from ${JSON.stringify(join(ROOT, "tests/helpers/headless-runtime.ts"))};
 
-class StartupAdapter extends ScriptedAdapter { isProduction = true; }
 const [mode, root] = process.argv.slice(2);
 const stateRoot = join(root, ".agent-control-plane");
 const config = {
   ...defaultConfig(stateRoot),
-  adapters: [new HeadlessRuntimeDouble(systemClock, "claude"), new StartupAdapter(systemClock, "gpt")],
-  ctoPreference: { provider: "claude", model: "scripted-cto", effort: null },
 };
 if (mode === "seed") {
-  const credentials = join(stateRoot, "credentials");
-  mkdirSync(credentials, { recursive: true, mode: 0o700 });
-  chmodSync(credentials, 0o700);
-  const key = join(credentials, "github-app.private-key.pem");
-  writeFileSync(key, generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs1", format: "pem" }), { mode: 0o600 });
-  writeFileSync(join(credentials, "github-app.env"), ["GITHUB_APP_ID=4586878", "GITHUB_APP_INSTALLATION_ID=153553922", "GITHUB_APP_PRIVATE_KEY_PATH=" + key].join("\\n"), { mode: 0o600 });
   const cp = new ControlPlane(config);
   const project = cp.projects.register({ name: "work-test", projectId: "p1" });
   if (!project.allowed) throw new Error(project.message);

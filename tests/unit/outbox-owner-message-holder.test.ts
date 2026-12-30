@@ -66,7 +66,7 @@ const enqueueDispatch = (
     bindingGeneration: seeded.generation,
     targetSessionId: seeded.sessionId,
     runId: seeded.runId,
-    kind: MessageKind.RUN_DISPATCH,
+    kind: MessageKind.CTO_NOTICE,
     payload: { runId: seeded.runId },
   });
 
@@ -136,7 +136,7 @@ describe("an owner-message is taken by its exact holder, and by nothing else", (
       bindingGeneration: seeded.generation,
       targetSessionId: seeded.sessionId,
       runId: seeded.runId,
-      kind: MessageKind.RUN_DISPATCH,
+      kind: MessageKind.CTO_NOTICE,
       payload: { runId: seeded.runId },
     });
     expect(dispatch.allowed).toBe(true);
@@ -175,7 +175,7 @@ describe("an owner-message is taken by its exact holder, and by nothing else", (
       bindingGeneration: seeded.generation,
       targetSessionId: seeded.sessionId,
       runId: seeded.runId,
-      kind: MessageKind.RUN_DISPATCH,
+      kind: MessageKind.CTO_NOTICE,
       payload: { runId: seeded.runId },
     });
     expect(overTheWire.allowed).toBe(true);
@@ -309,20 +309,20 @@ describe("an owner-message is taken by its exact holder, and by nothing else", (
    * A queued owner-message has no expiry, and "no expiry" has to hold at every query that reads
    * `expires_at` — not only at the sweep.
    *
-   * Excluding the kind from `expireOverdue` alone produces a *subtler* strand than the one it
+   * Excluding the kind from the expiry sweep alone produces a *subtler* strand than the one it
    * removes: the row keeps `status = 'PENDING'`, so nothing sweeps it and nothing reports it, while
    * a delivery that read `expires_at` would never hand it over. A state that looks healthy and
    * delivers nothing is worse than one that is visibly expired, so the delivery is exercised here
    * rather than only the status.
    *
-   * The `RUN_DISPATCH` is the positive control: the sweep really did run on this call, so the
-   * owner-message surviving it is the exclusion working and not an expiry that never fired.
+   * The withdrawn run instruction is the positive control: the sweep really did run on this call, so the
+   * owner-message surviving it is the exclusion working and not a sweep that never fired.
    */
   it("never expires a queued owner-message, and still hands it over after its nominal TTL", () => {
     const { core, seeded } = seededCore();
     const owner = enqueueOwnerMessage(core, seeded, "still queued an hour later");
-    // The control is an outward kind with a delivery window; an actionable instruction has none
-    // (ACP-R1-01), so it is not the control any more.
+    // No kept outward kind has a delivery window any more (ACP-R1-01); a row of the removed run system is the one
+    // the same sweep still ends, by withdrawing it.
     const dispatch = core.outbox.enqueue({ idempotencyKey: `review:${crypto.randomUUID()}`, roleKey: seeded.roleKey,
       bindingGeneration: seeded.generation, targetSessionId: seeded.sessionId, runId: seeded.runId,
       kind: MessageKind.HANDOFF_PACKAGE, payload: { runId: seeded.runId } });
@@ -331,8 +331,8 @@ describe("an owner-message is taken by its exact holder, and by nothing else", (
 
     // Well past the 30-minute default TTL both rows were stamped with at enqueue.
     core.clock.advance(31 * 60 * 1000);
-    expect(core.outbox.expireOverdue()).toBe(1);
-    expect(core.outbox.get(dispatch.value.messageId)?.status).toBe("EXPIRED");
+    expect(core.outbox.withdrawRunRows()).toEqual([dispatch.value.messageId]);
+    expect(core.outbox.get(dispatch.value.messageId)?.status).toBe("REJECTED");
     expect(core.outbox.get(owner.value.messageId)?.status).toBe("PENDING");
 
     // And the delivery agrees with the sweep.
@@ -425,7 +425,7 @@ describe("an owner-message is taken by its exact holder, and by nothing else", (
    * the role next; rejecting it there is a terminal transition with no settlement, and the ingress
    * claim it was holding open is stranded.
    *
-   * The `RUN_DISPATCH` is the control: the fence still runs and still reaches everything else.
+   * The `CTO_NOTICE` is the control: the fence still runs and still reaches everything else.
    */
   it("leaves a queued owner-message and an actionable dispatch alone when their session stops, and still retargets both", () => {
     const { core, seeded } = seededCore();
@@ -605,7 +605,7 @@ describe("an owner-message is taken by its exact holder, and by nothing else", (
    * happens.
    *
    * Fail closed: holder-claimed kinds are settled for their exact holder or not at all.
-   * The `RUN_DISPATCH` is the control — the route still works for everything it is for.
+   * The `CTO_NOTICE` is the control — the route still works for everything it is for.
    */
   it("refuses to acknowledge a holder-claimed message through the generic ack route", () => {
     const { core, seeded } = seededCore();

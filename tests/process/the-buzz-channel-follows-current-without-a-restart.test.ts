@@ -89,13 +89,13 @@ const daemonState = (state: string) => {
   databases.push(db);
   const clock = new ManualClock();
   const audit = new AuditLog(db, clock);
-  const outbox = new Outbox(db, clock, audit, () => false);
+  const outbox = new Outbox(db, clock, audit);
   const run = seedRun({ db, clock, repoPath: state });
   db.run(`INSERT INTO actor_target_bindings (target_binding_id, target_actor_id, executor_kind, target_locator, target_locator_digest, bound_at)
     SELECT 'target-cto', actor_id, ?, 'conversation', 'sha256:conversation', 't' FROM assignments WHERE role_key = ?`, [SELF_CLAIM_EXECUTOR_KIND, run.roleKey]);
   const to = { roleKey: run.roleKey, bindingGeneration: run.generation, targetSessionId: run.sessionId };
   const enqueue = (key: string): string => {
-    const queued = outbox.enqueue({ ...to, idempotencyKey: key, runId: run.runId, kind: MessageKind.RESUME_REVIEW, payload: { runId: run.runId } });
+    const queued = outbox.enqueue({ ...to, idempotencyKey: key, runId: run.runId, kind: MessageKind.CTO_NOTICE, payload: { runId: run.runId } });
     if (!queued.allowed) throw new Error(queued.message);
     return queued.value.messageId;
   };

@@ -72,8 +72,7 @@ Every entry's `projectId` must already be registered: an entry naming a project 
 holds no record of refuses startup rather than being dropped, so a configured session cannot come
 up entitled to a project that does not exist. Registration is all that is required here — whether
 a registered project is suspended or unhealthy is a runtime condition, decided while the daemon
-runs, and it does not hold startup. The check runs before the daemon starts, so it refuses a
-startup that would otherwise park for missing capacity too.
+runs, and it does not hold startup.
 An invalid or empty array refuses startup, and the refusal names the variable, never its contents.
 The unregistered-project refusal alone also names the zero-based index of the offending entry and
 how many entries there are.
@@ -119,28 +118,20 @@ daemon can start with full canonical activation while the subscriber opens zero 
 The installer resolves the provider CLIs `claude` and `codex` from the installing shell's `PATH`
 and bakes each absolute path into the launcher as `ACP_RESOLVED_CLAUDE_BINARY` and
 `ACP_RESOLVED_CODEX_BINARY`. The launcher promotes each to `ACP_CLAUDE_BINARY` or
-`ACP_CODEX_BINARY` unless that variable is already set, and the daemon passes it to the matching
-adapter. An absolute pin is the only channel by which a CLI outside the launcher's `PATH` is
-reachable; a configured adapter override takes precedence over the environment. The launcher
-clears every inherited `ACP_RESOLVED_*_BINARY` (Buzz and CommitLore included) before its own, so
-each is only what the install resolved, or nothing.
-
-`commitlore` is resolved the same way, into `ACP_RESOLVED_COMMITLORE_BINARY`, but the operator's
-persistent value is the `ACP_COMMITLORE_BINARY` account under the same Keychain service: the launcher
-reads it on every launch and exports it unchanged (a wrong one is refused by the daemon, never
-replaced), and exports the resolved pin as `ACP_COMMITLORE_BINARY` only when there is no such item. A
-lookup that fails for any other reason, or an item that is present but empty, withholds the resolved
-pin too and says so on the launcher's stderr. `ACP_COMMITLORE_BINARY` is the daemon's only input for a
-bootstrap's CommitLore (no `PATH` search), and a delivered pin is still vetted by the daemon's own
-checks, so it does not by itself make a bootstrap succeed.
+`ACP_CODEX_BINARY` unless that variable is already set. The CTO launch starts `claude` from
+`ACP_CLAUDE_BINARY`, and what the engine starts for a project (a review's reviewer CLIs among it) has
+both directories on its `PATH` (`src/flow/project-path.ts`). An absolute pin is the only channel by
+which a CLI outside the launcher's `PATH` is reachable. The launcher clears every inherited
+`ACP_RESOLVED_*_BINARY` (Buzz included) before its own, so each is only what the install resolved,
+or nothing.
 
 The launcher exports `ACP_HOST_PROJECT_PROVISIONER` from the Keychain account of that name when set, otherwise as this generation's own `dist/host/host-project-provisioner.mjs` under its app root, and refuses to start unless that is an absolute regular file (inside the generation, for the default); `ACP_BUZZ_ADMISSION_COMMAND` comes only from its Keychain account, and unset leaves the provisioner's own default.
 
 Only an absolute, executable path is pinned. A CLI the installer cannot resolve is named on
 stderr and left unpinned rather than refused, so a host without an optional CLI can still deploy.
-An unpinned provider is searched for on the launcher's `PATH` as any bare name would be, and if it
-is not there its capacity probe reports no quota rather than an error — which is why the installer
-names it. Installing the CLI and re-running `install` or `upgrade` pins it.
+An unpinned CLI is searched for on the launcher's `PATH` as any bare name would be, and is not
+found when it lives elsewhere — which is why the installer names it. Installing the CLI and
+re-running `install` or `upgrade` pins it.
 
 The launcher's `PATH` is the deployment's own runtime interpreter directory followed by
 `/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin`, `/bin` and `/usr/sbin`. A provider's own
@@ -173,10 +164,8 @@ Each provider CLI is pinned at the name the installing shell answered with — t
 provider's own updater maintains — and is required to be absolute, a regular file and executable,
 but is not canonicalised. The versioned file behind that name belongs to the updater, which writes
 a new version, repoints the name and prunes the version it replaced; a pin recorded at the
-canonical target therefore stops naming anything within days of every install, and a probe that
-spawns a path which is not there reports no quota rather than an error. The daemon follows the name
-rather than freezing it: `resolveExecutable` (`src/runtime/cli-adapters.ts`) hands the pinned name
-itself to each spawn, so the kernel resolves the symlink at every exec and the CLI that runs is
+canonical target therefore stops naming anything within days of every install. The pinned name is
+what each spawn is given, so the kernel resolves the symlink at every exec and the CLI that runs is
 whichever version the name currently points at. Repointing the name after an install does change
 which binary the daemon runs, and that is the accepted outcome; nothing here notices a pinned name
 whose target has gone.

@@ -19,7 +19,7 @@ import { Outbox } from "../../src/outbox/outbox.ts";
 import { SELF_CLAIM_EXECUTOR_KIND, SELF_CLAIM_PROTOCOL } from "../../src/registry/canonical-self-claim.ts";
 import { CTO, OTHER_CONVERSATION, PROJECT, canonicalCtoFixture, type CanonicalCtoFixture } from "../helpers/canonical-cto-reattach.ts";
 import { cleanupTempDirs } from "../helpers/fixtures.ts";
-import { bindCeo, fixtureManifest } from "../helpers/harness.ts";
+import { bindCeo } from "../helpers/harness.ts";
 
 afterAll(cleanupTempDirs);
 
@@ -40,7 +40,7 @@ const restarted = (f: CanonicalCtoFixture): StepDelivery => {
   const { db, clock, audit } = f.h.cp;
   const flows = new FlowSource({ db, onProblem: () => undefined });
   const ledger = new WorkLedger({ db, clock, audit, flows });
-  return new StepDelivery({ db, clock, outbox: new Outbox(db, clock, audit, () => false), ledger, flows });
+  return new StepDelivery({ db, clock, outbox: new Outbox(db, clock, audit), ledger, flows });
 };
 
 const passes = (delivery: StepDelivery, n = 3): void => {
@@ -202,14 +202,9 @@ describe("an open step is shown once to each holder (PRD §13.8)", () => {
     expect(workRows(f).map((row) => (row.payload as { workStep: string }).workStep)).toEqual(["w1.2"]);
   });
 
-  it("keeps a run-less WORK_STEP while nobody holds the role and reissues it to the next holder, and still supersedes every other run-less kind as RUN_MISSING", () => {
+  it("keeps a run-less WORK_STEP while nobody holds the role and reissues it to the next holder", () => {
     const { f, step } = start();
     f.h.cp.stepDelivery.deliverOpenSteps();
-    const binding = f.h.cp.bindings.active(CTO)!;
-    const dispatch = value(f.h.cp.outbox.enqueue({
-      idempotencyKey: "runless-dispatch", roleKey: CTO, bindingGeneration: binding.bindingGeneration, targetSessionId: binding.sessionId,
-      runId: null, kind: MessageKind.RUN_DISPATCH, payload: { instruction: "no run" },
-    }));
     const [mine] = rows(f, step);
     value(f.h.cp.bindings.revoke(CTO, "test: its session is gone"));
     expect(rows(f, step).map((row) => row.status)).toEqual(["PENDING"]);
@@ -217,13 +212,8 @@ describe("an open step is shown once to each holder (PRD §13.8)", () => {
     value(f.h.cp.bindings.bind({ role: Role.PRIMARY_CTO, projectId: PROJECT, sessionId, authenticatedTarget: target(sessionId, OTHER_CONVERSATION) }));
     f.h.cp.stepDelivery.deliverOpenSteps();
     expect(rows(f, step).map((row) => [row.status, row.generation])).toEqual([["REJECTED", 1], ["PENDING", 2]]);
-    expect(f.h.cp.outbox.get(dispatch.messageId)!.status).toBe("REJECTED");
     const why = f.h.cp.audit.byKind("OUTBOX_INSTRUCTION_SUPERSEDED").map((event) => (event.evidence as { messageId: string; reason: string }));
-    expect(why).toHaveLength(2);
-    expect(why).toEqual(expect.arrayContaining([
-      expect.objectContaining({ messageId: dispatch.messageId, reason: "RUN_MISSING" }),
-      expect.objectContaining({ messageId: mine!.message_id, reason: "WORK_STEP_REISSUED" }),
-    ]));
+    expect(why).toEqual([expect.objectContaining({ messageId: mine!.message_id, reason: "WORK_STEP_REISSUED" })]);
   });
 
   it("delivers again on its own when the role's holder changes, once the daemon's work socket is up", async () => {
@@ -291,8 +281,7 @@ describe("what a step the item cannot go on from shows", () => {
 
   it("shows the CEO such a step of a project that never had a CTO", () => {
     const { f } = start();
-    const manifest = fixtureManifest("no-cto-project");
-    value(f.h.cp.projects.register({ projectId: "no-cto-project", name: "lonely", manifest, authorization: f.h.cp.manifestAuthorizationForTests(manifest) }));
+    value(f.h.cp.projects.register({ projectId: "no-cto-project", name: "lonely" }));
     const ceo = bindCeo(f.h);
     const item = value(f.h.cp.work.add({ projectId: "no-cto-project", title: "x", request: "y" }));
     f.h.cp.db.run("UPDATE work_steps SET node = 'gone' WHERE id = ?", [item.open!.id]);

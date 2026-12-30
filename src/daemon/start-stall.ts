@@ -6,7 +6,6 @@ import { digestOf } from "../core/digest.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
 import type { Db } from "../db/database.ts";
 import { OUTBOX_LIFECYCLE, transition } from "../domain/lifecycles.ts";
-import { TERMINAL_RUN_STATES } from "../domain/run-state.ts";
 import { ceoNoticeBacklogSql } from "../outbox/ceo-notification-route.ts";
 import { outboxDeliveryReadback } from "../outbox/outbox.ts";
 import type { BlockingFinding } from "./daemon.ts";
@@ -203,31 +202,6 @@ export const SERVING_STALL_SOURCE = "DAEMON_SERVING_STALL";
 
 const MAX_REPORTED_RUNS = 50;
 
-const blockedRunsOf = (db: Db): StartStallRun[] => {
-  const terminal = TERMINAL_RUN_STATES.map(() => "?").join(", ");
-  const runs = db.all<{ run_id: string; state: string; executions: number; finalization: string | null }>(
-    `SELECT r.run_id, r.state, COUNT(e.execution_id) AS executions, f.state AS finalization
-       FROM runs r
-       LEFT JOIN task_executions e ON e.run_id = r.run_id
-       LEFT JOIN finalization_attempts f ON f.run_id = r.run_id
-      WHERE r.state NOT IN (${terminal})
-      GROUP BY r.run_id
-      ORDER BY r.created_at, r.run_id`,
-    [...TERMINAL_RUN_STATES],
-  );
-  const open = new Map<string, string[]>();
-  for (const row of db.all<{ run_id: string; execution_id: string }>(
-    `SELECT run_id, execution_id FROM task_executions WHERE status = 'RUNNING' ORDER BY execution_id`,
-  )) open.set(row.run_id, [...(open.get(row.run_id) ?? []), row.execution_id]);
-  return runs.map((run) => ({
-    runId: run.run_id,
-    state: run.state,
-    executionRan: run.executions > 0,
-    openExecutions: open.get(run.run_id) ?? [],
-    finalizationAttempt: run.finalization,
-  }));
-};
-
 /**
  * #1189 — routes revised from the owner to an explicit failure told to the CEO: the trusted-gate credential (WIP 2),
  * then the remaining non-security owner routes (CEO msg_390e287c). The earlier routes named the owner as who clears
@@ -361,7 +335,8 @@ export const describeStartStall = (
     .sort((a, b) => (a.code === b.code ? a.scope.localeCompare(b.scope) : a.code.localeCompare(b.code)));
   const cause: StartStallCause = findings.some((finding) => finding.cause === "PERMANENT") ? "PERMANENT" : "TRANSIENT";
   const crashLooping = cause === "TRANSIENT" && crashLoop;
-  const runs = blockedRunsOf(db);
+  // Runs are no longer read: the fields stay, empty, so the stall record keeps its shape for its readers.
+  const runs: StartStallRun[] = [];
   const blockedRuns = runs.slice(0, MAX_REPORTED_RUNS);
   const stallId = stallIdOf(db, findings, cause, crashLooping);
   withdrawObsoleteRouteNotices(ports);
@@ -413,7 +388,7 @@ export const describeServingStall = (
   const told = cause === "PERMANENT"
     ? findings.filter((finding) => finding.cause === "PERMANENT").map((finding) => ({ episode: serving.episodeOf(finding), findings: [finding] }))
     : crashLoop ? [{ episode: serving.crashLoopEpisode!, findings }] : [];
-  const runs = blockedRunsOf(ports.db);
+  const runs: StartStallRun[] = [];
   const blockedRuns = runs.slice(0, MAX_REPORTED_RUNS);
   const routings = told.map((incident) => routingOf(ports, deliverIncident(ports, {
     cls: IncidentClass.RESOURCE_STALLED,

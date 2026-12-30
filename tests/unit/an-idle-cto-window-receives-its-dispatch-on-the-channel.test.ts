@@ -23,7 +23,7 @@ afterAll(cleanupTempDirs);
  * (`principal="acp"`), and its `emitted` receipt settles the row. Nobody types and no tool is called.
  */
 describe("an idle CTO window", () => {
-  it("receives a RUN_DISPATCH on its channel as acp work, and the emission receipt settles it", async () => {
+  it("receives a CTO_NOTICE on its channel as acp work, and the emission receipt settles it", async () => {
     const { h } = canonicalCtoFixture();
     const stateDir = dirname(h.cp.config.databasePath);
     h.cp.outbox.attachInBandWake((roleKey, messageIds) => wakeRoleHolder(h.cp, roleKey, { kind: "in-band dispatch", ids: messageIds ?? [] }));
@@ -31,7 +31,7 @@ describe("an idle CTO window", () => {
     const payload = { instruction: "start the run" };
     const enqueued = h.cp.outbox.enqueue({
       idempotencyKey: "dispatch-1", roleKey: CTO, bindingGeneration: binding.bindingGeneration, targetSessionId: binding.sessionId,
-      runId: null, kind: MessageKind.RUN_DISPATCH, payload,
+      runId: null, kind: MessageKind.CTO_NOTICE, payload,
     });
     if (!enqueued.allowed) throw new Error(enqueued.message);
     const messageId = enqueued.value.messageId;
@@ -53,7 +53,7 @@ describe("an idle CTO window", () => {
       openSocket: () => ({ send: () => undefined, close: () => undefined }),
     });
     await channel.drain();
-    expect(shown.map((n) => n.meta)).toEqual([{ principal: "acp", message_id: messageId, project: PROJECT, kind: MessageKind.RUN_DISPATCH }]);
+    expect(shown.map((n) => n.meta)).toEqual([{ principal: "acp", message_id: messageId, project: PROJECT, kind: MessageKind.CTO_NOTICE }]);
     expect(JSON.parse(shown[0]!.content)).toEqual(payload);
 
     // The daemon applies the channel's receipt: the row is settled as role_dispatch_pending would have settled it.

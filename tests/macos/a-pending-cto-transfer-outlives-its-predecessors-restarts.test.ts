@@ -18,7 +18,7 @@ import {
 import { CanonicalSessionRegistry } from "../../src/registry/canonical-session-registry.ts";
 import { BUZZ_CHANNEL_SERVER, CHANNEL_DEV_FLAG } from "../../src/runtime/cto-channel-launch.ts";
 import { cleanupTempDirs } from "../helpers/fixtures.ts";
-import { bindCeo, bootstrapCtoProvider, makeHarness, registerFixtureProject } from "../helpers/harness.ts";
+import { bindCeo, makeHarness, registerFixtureProject } from "../helpers/harness.ts";
 
 afterAll(cleanupTempDirs);
 
@@ -60,7 +60,6 @@ it("a pending transfer is claimed after its predecessor conversation took and lo
   const roleKey = roleKeyFor(Role.PRIMARY_CTO, { projectId });
   const { cp } = harness;
   bindCeo(harness);
-  bootstrapCtoProvider(cp, harness.clock);
   const registry = new CanonicalSessionRegistry(cp.db);
   registry.grant({ sessionUuid: OLD, projectId, buzzActorId: ACTOR, buzzAddress: ROOM }, null);
 

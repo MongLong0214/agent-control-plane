@@ -1,16 +1,12 @@
 import { main } from "../../src/daemon/agentcpd.ts";
 import { ControlPlane, defaultConfig } from "../../src/app/control-plane.ts";
 import { isAcpError } from "../../src/core/errors.ts";
-import { systemClock } from "../../src/core/clock.ts";
 import { Role, SessionLifecycle, roleKeyFor } from "../../src/domain/types.ts";
-import { ScriptedAdapter } from "./scripted-adapter.ts";
-import { HeadlessRuntimeDouble } from "./headless-runtime.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
 import { ingressSignature } from "../../src/ingress/ingress-guard.ts";
 import { buzzMessageSigningRequest } from "../../src/ingress/buzz-message.ts";
-import { generateKeyPairSync } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { createConnection } from "node:net";
 import { join } from "node:path";
 
@@ -81,50 +77,12 @@ const exchangeSocketLine = (socketPath: string, line: unknown): Promise<string> 
     });
   });
 
-class StartupAdapter extends ScriptedAdapter {
-  override readonly isProduction = true;
-}
-
 const root = process.env["ACP_STARTUP_TEST_ROOT"];
 if (!root) throw new Error("ACP_STARTUP_TEST_ROOT is required");
 
-// #246 C1b — Claude hosts the bootstrap CTO's headless turns: its double takes the session's
-// credential from main's real launch channel and attests over main's real cto.mcp.sock.
-const adapters = [
-  new HeadlessRuntimeDouble(systemClock, "claude"),
-  new StartupAdapter(systemClock, "gpt"),
-];
 const config = {
   ...defaultConfig(join(root, ".agent-control-plane")),
-  adapters,
-  ctoPreference: { provider: "claude", model: "scripted-cto", effort: null },
 };
-
-if (process.env["ACP_STARTUP_TEST_SEED"] === "1") {
-  // A real App credential pair on disk, not `TrustedCredentialStore.install`. That fixture
-  // path keeps its identity in memory, so seeding it on one instance says nothing about the
-  // store the daemon builds for itself — the doctor would still report
-  // TRUSTED_GATE_CREDENTIAL_MISSING and refuse to start. `availability()` reads these two
-  // files and checks their modes; it makes no network call, so this stays offline.
-  const credentialsDir = join(root, ".agent-control-plane", "credentials");
-  mkdirSync(credentialsDir, { recursive: true, mode: 0o700 });
-  chmodSync(credentialsDir, 0o700);
-  const privateKeyPath = join(credentialsDir, "github-app.private-key.pem");
-  const keyPair = generateKeyPairSync("rsa", { modulusLength: 2048 });
-  writeFileSync(privateKeyPath, keyPair.privateKey.export({ type: "pkcs1", format: "pem" }), { mode: 0o600 });
-  chmodSync(privateKeyPath, 0o600);
-  const envFile = join(credentialsDir, "github-app.env");
-  writeFileSync(
-    envFile,
-    [
-      "GITHUB_APP_ID=4586878",
-      "GITHUB_APP_INSTALLATION_ID=153553922",
-      `GITHUB_APP_PRIVATE_KEY_PATH=${privateKeyPath}`,
-    ].join("\n"),
-    { mode: 0o600 },
-  );
-  chmodSync(envFile, 0o600);
-}
 
 /**
  * Which projects this deployment has registered before the daemon starts, as a comma-separated
@@ -187,23 +145,6 @@ if (deadCtoProjectIds.length > 0) {
     }
   } finally {
     seed.close();
-  }
-}
-
-if (process.env["ACP_STARTUP_TEST_NO_CAPACITY"] === "1") {
-  // No routable quota from any provider. `isRoutableFor` rejects on `runtimeHealth ===
-  // "UNAVAILABLE"` before it reads buckets, so every required role is uncovered: the startup
-  // doctor reports ROLE_COVERAGE_NO_VALID_COVERAGE beside the non-blocking
-  // CAPACITY_SENSOR_FAILED. Neither blocks startup; both are availability.
-  for (const adapter of adapters) {
-    adapter.setCapacity({
-      provider: adapter.provider,
-      sensorHealth: "ERROR",
-      runtimeHealth: "UNAVAILABLE",
-      observedAt: systemClock.nowIso(),
-      source: "startup-test-no-usage-surface",
-      buckets: [],
-    });
   }
 }
 

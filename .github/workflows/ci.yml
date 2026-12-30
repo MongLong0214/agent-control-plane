@@ -58,7 +58,7 @@ jobs:
         if: always()
         with:
           name: vitest-results-${{ env.NODE_VERSION }}-shard-${{ matrix.shard }}
-          path: evidence/local/ci-vitest-results.json
+          path: .cache/vitest/results.json
           if-no-files-found: error
           overwrite: true
 

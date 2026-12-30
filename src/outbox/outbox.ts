@@ -1,5 +1,4 @@
-import { resumeReviewAttachmentMatches } from "../bootstrap/bootstrap-plan-artifact.ts";
-import { settleConcludedNotices, withdrawResolvedNotices } from "../ceo/ceo-incident-notices.ts";
+import { withdrawResolvedNotices } from "../ceo/ceo-incident-notices.ts";
 import type { Clock } from "../core/clock.ts";
 import { isoPlus } from "../core/clock.ts";
 import { type Decision, allow, deny, fail, isAcpError } from "../core/errors.ts";
@@ -13,8 +12,7 @@ import { ReasonCode } from "../core/reason-codes.ts";
 import type { AuditLog } from "../db/audit.ts";
 import type { Db } from "../db/database.ts";
 import { OUTBOX_LIFECYCLE, transition } from "../domain/lifecycles.ts";
-import { TERMINAL_RUN_STATES, isTerminal } from "../domain/run-state.ts";
-import { FailureClass as FailureClassCode, SessionLifecycle, type FailureClass, type RunState } from "../domain/types.ts";
+import { FailureClass as FailureClassCode, type FailureClass, type RunState } from "../domain/types.ts";
 import { ownerMessagePointerOf } from "../ingress/buzz-message.ts";
 import { inheritedCeoBuzzHolder } from "../session/ceo-buzz-identity.ts";
 import { IngressGuard, type TurnSettlement } from "../ingress/ingress-guard.ts";
@@ -141,27 +139,20 @@ const recordSentDestination = (
 };
 
 const DEFAULT_TTL_MS = 30 * 60 * 1000;
+
+/** What a withdrawn row of the removed run system carries as its reason (`Outbox.withdrawRunRows`). */
+export const OLD_RUN_ROW_WITHDRAWN = "OLD_RUN_ROW_WITHDRAWN";
 /** The record of the key a CEO notice's send is signed with, written before the send (`recordSendInFlight`). */
 const CEO_NOTIFICATION_SIGNED_BY = "CEO_NOTIFICATION_SIGNED_BY";
-/** The append-only record that an ESCALATION_REPLY followed a takeover, a renewal or an in-band handover; one per carry. */
-const ESCALATION_REPLY_CARRIED = "ESCALATION_REPLY_CARRIED";
-/** The append-only record that a revocation held an ESCALATION_REPLY for its owner's renewal. */
-const ESCALATION_REPLY_HELD = "ESCALATION_REPLY_HELD";
-/** The append-only record that a held ESCALATION_REPLY could no longer be carried and was rejected. */
-const ESCALATION_REPLY_HOLD_REJECTED = "ESCALATION_REPLY_HOLD_REJECTED";
 
 /**
- * The rows a revocation held for an owner's renewal that nothing has carried or settled: PENDING,
- * unclaimed, a hold record for their own generation, no carry record. Which of them stay held is
- * decided in TypeScript by `Outbox.#stillHeld`, against continuity's own recovery admission.
+ * The instruction kinds of the removed run system. Nothing writes them any more; a row still live is withdrawn
+ * (`Outbox.withdrawRunRows`), never shown to a CTO and never sent.
  */
-const heldEscalationReplyCandidatesSql = (alias: string): string => `(
-  ${alias}.kind = '${MessageKind.ESCALATION_REPLY}' AND ${alias}.status = 'PENDING' AND ${alias}.claim_token IS NULL
-  AND EXISTS (SELECT 1 FROM audit_events held WHERE held.kind = '${ESCALATION_REPLY_HELD}'
-               AND json_extract(held.evidence_json, '$.messageId') = ${alias}.message_id
-               AND json_extract(held.evidence_json, '$.fromGeneration') = ${alias}.binding_generation)
-  AND NOT EXISTS (SELECT 1 FROM audit_events carried WHERE carried.kind = '${ESCALATION_REPLY_CARRIED}'
-               AND json_extract(carried.evidence_json, '$.messageId') = ${alias}.message_id))`;
+const RUN_INSTRUCTION_KIND_SQL = [
+  MessageKind.RUN_DISPATCH, MessageKind.REVISION_REQUEST, MessageKind.ESCALATION_REPLY, MessageKind.RESUME_REVIEW,
+  MessageKind.DRAIN_REQUEST, MessageKind.HANDOFF_PACKAGE,
+].map((kind) => `'${kind}'`).join(", ");
 const MAX_RETRY_DELAY_MS = 30 * 60 * 1000;
 const RETRYABLE_FAILURE_CLASSES: ReadonlySet<FailureClass> = new Set([
   "transient",
@@ -267,26 +258,12 @@ export const handOverEligibleSql = (alias: string): string =>
  * role is woken, and the CTO's read over its own authenticated connection (`takeInBandFor`) hands
  * it over and settles it in one transaction.
  *
- * Every outward kind that can be addressed to a PRIMARY_CTO's bound session is here, so no message
- * to a canonical CTO depends on that send: `RUN_DISPATCH` (run engine, owner-decision resume),
- * `REVISION_REQUEST` (candidate pipeline, candidate invalidation), `ESCALATION_REPLY` (the CEO's
- * resolution), and `DRAIN_REQUEST` (replacement). All are settled by that read except a drain
- * request to a draining session, which stays until the replacement supersedes it. A `HANDOFF_PACKAGE`
- * is also in band when addressed to its role's current holder (bootstrap); a switchover's unbound
- * recipient keeps its Buzz route. It is listed by the read and settled only by `handoff_ack`. Left
- * out: `CEO_NOTIFICATION`, addressed to the CEO. Disjoint from `HOLDER_CLAIMED_KINDS`, which never
- * reach the sweep at all.
- *
- * `WORK_STEP` is here too: an open flow step for the CTO, which names no run. It is settled by the read like the others,
- * and lives as long as its step is open and its holder holds the role (`instructionHandoverOf`,
- * `Outbox.withdrawClosedWorkSteps`).
+ * Every outward kind that can be addressed to a PRIMARY_CTO's bound session is here, so no message to a canonical CTO
+ * depends on that send: `WORK_STEP`, an open flow step, which lives as long as its step is open and its holder holds the
+ * role (`instructionHandoverOf`, `Outbox.withdrawClosedWorkSteps`), and `CTO_NOTICE`. Both are settled by that read. Left
+ * out: `CEO_NOTIFICATION`, addressed to the CEO. Disjoint from `HOLDER_CLAIMED_KINDS`, which never reach the sweep at all.
  */
 export const IN_BAND_KINDS: ReadonlySet<MessageKind> = new Set<MessageKind>([
-  MessageKind.RUN_DISPATCH,
-  MessageKind.REVISION_REQUEST,
-  MessageKind.ESCALATION_REPLY,
-  MessageKind.RESUME_REVIEW,
-  MessageKind.DRAIN_REQUEST,
   MessageKind.WORK_STEP,
   MessageKind.CTO_NOTICE,
 ]);
@@ -372,23 +349,6 @@ export const rearmRetainedDeliveries = (
     [scope.sessionId, scope.roleKey ?? null, scope.roleKey ?? null, scope.bindingGeneration ?? null, scope.bindingGeneration ?? null],
   ).changes;
 
-/**
- * #246 C4 — the kinds a provisioned (driven) runtime receives in band: every `IN_BAND_KINDS` kind,
- * and `HANDOFF_PACKAGE`. An activation's handoff is addressed to the PRIMARY_CTO it has already
- * bound (`bootstrap-handoff:<id>`), so unlike a switchover's its recipient *is* the role's holder; a
- * driven session has no process between turns for a Buzz send to reach, so the row stays PENDING,
- * the wake runs a turn, and that turn reads it and settles it over its authenticated connection.
- * The outbox key keeps a re-delivery to one row and the row's own status keeps it to one effect.
- */
-export const PROVISIONED_IN_BAND_KINDS: ReadonlySet<MessageKind> = new Set<MessageKind>([
-  ...IN_BAND_KINDS,
-  MessageKind.HANDOFF_PACKAGE,
-]);
-
-const PROVISIONED_IN_BAND_KIND_SQL = [...PROVISIONED_IN_BAND_KINDS]
-  .map((kind) => `'${kind.replace(/'/g, "''")}'`)
-  .join(", ");
-
 /** A pending in-band row is woken for at most once per this window, per row. */
 export const IN_BAND_REWAKE_MS = 5 * 60 * 1000;
 
@@ -424,23 +384,11 @@ const inBandDispatchOf = (row: RawOutbox): InBandDispatch => ({
 });
 
 /**
- * An instruction (an in-band kind) naming a run that has ended, in any terminal state: neither the in-band read nor
- * the delivery sweep hands it to a CTO. Its row stays as it is; nothing else reads this.
- */
-export const endedRunInstruction = (outboxAlias: "o" | "outbox"): string =>
-  `(${outboxAlias}.kind IN (${IN_BAND_KIND_SQL}) AND EXISTS (SELECT 1 FROM runs ended
-     WHERE ended.run_id = ${outboxAlias}.run_id AND ended.state IN (${TERMINAL_RUN_STATES.map((state) => `'${state}'`).join(", ")})))`;
-
-/**
  * An in-band row in the generic sweep's terms: the kind is in band and the target is an adopted
  * canonical runtime. `claimDeliverable` excludes it, and every in-band read below selects it.
  */
 export const inBandRow = (outboxAlias: "o" | "outbox"): string =>
-  `(((${outboxAlias}.kind IN (${IN_BAND_KIND_SQL})
-       OR (${outboxAlias}.kind = 'HANDOFF_PACKAGE' AND ${currentRoleDeliveryTarget(outboxAlias)}))
-     AND ${adoptedCanonicalRuntimeSql(`${outboxAlias}.target_session_id`)})
-    OR (${outboxAlias}.kind IN (${PROVISIONED_IN_BAND_KIND_SQL})
-     AND ${provisionedRuntimeSql(`${outboxAlias}.target_session_id`)}))`;
+  `(${outboxAlias}.kind IN (${IN_BAND_KIND_SQL}) AND ${adoptedCanonicalRuntimeSql(`${outboxAlias}.target_session_id`)})`;
 
 /**
  * #1441 — a row the CTO's window takes and the Buzz send sweep never does: an owner or CEO message (its holder's channel
@@ -449,33 +397,6 @@ export const inBandRow = (outboxAlias: "o" | "outbox"): string =>
  */
 const windowRow = (outboxAlias: "o" | "outbox"): string =>
   `(${outboxAlias}.kind IN (${HOLDER_CLAIMED_KIND_SQL}) OR ${inBandRow(outboxAlias)})`;
-
-/**
- * #246 C1b — a provisioned session on the headless runtime: the current holder of an ACTIVE
- * BOOTSTRAP_CTO binding. Like an adopted canonical CTO it has nothing a Buzz send could reach — it
- * has no live process at all between turns — so its in-band kinds stay PENDING, the wake starts a
- * turn of its own conversation, and that turn reads and settles them over its authenticated
- * connection exactly as a canonical CTO does.
- */
-const provisionedRuntimeSql = (sessionExpr: string): string => `EXISTS (
-  SELECT 1 FROM assignments prov_a
-    LEFT JOIN conversational_actors prov_c ON prov_c.actor_id = prov_a.actor_id
-   WHERE prov_a.status = 'ACTIVE'
-     AND COALESCE(prov_c.current_session_id, prov_a.session_id) = ${sessionExpr}
-     AND prov_a.role = 'BOOTSTRAP_CTO'
-)`;
-
-/**
- * The session is the current runtime of an actor whose conversation target is a Hermes one (an adopted
- * Hermes CEO). The executor kind is a module constant, inlined for the reason `HOLDER_CLAIMED_KIND_SQL` gives.
- */
-const HERMES_EXECUTOR_KIND = "hermes";
-export const hermesCanonicalRuntimeSql = (sessionExpr: string): string => `EXISTS (
-  SELECT 1 FROM conversational_actors hermes_c
-    JOIN actor_target_bindings hermes_tb ON hermes_tb.target_actor_id = hermes_c.actor_id
-   WHERE hermes_tb.executor_kind = '${HERMES_EXECUTOR_KIND}'
-     AND hermes_c.current_session_id = ${sessionExpr}
-)`;
 
 /**
  * The CEO's Buzz route: its session's own room and key, or the session that holds an inherited key of the same CEO
@@ -578,43 +499,16 @@ const currentRoleDeliveryTarget = (outboxAlias: "o" | "outbox"): string => `EXIS
        AND s.lifecycle IN ('READY','DRAINING')
   )`;
 
-export const liveDeliveryTarget = (outboxAlias: "o" | "outbox"): string => `(
-  ${currentRoleDeliveryTarget(outboxAlias)}
-  OR EXISTS (
-    SELECT 1 FROM handoffs h
-      JOIN sessions recipient ON recipient.session_id = h.to_session_id
-      JOIN sessions outgoing ON outgoing.session_id = h.from_session_id
-      JOIN assignments a ON a.role_key = ${outboxAlias}.role_key
-                         AND a.binding_generation = ${outboxAlias}.binding_generation
-                         AND a.session_id = h.from_session_id
-                         AND a.status = 'ACTIVE'
-     WHERE ${outboxAlias}.kind = 'HANDOFF_PACKAGE'
-       AND h.kind = 'HANDOFF'
-       AND h.to_session_id = ${outboxAlias}.target_session_id
-       AND h.from_generation = ${outboxAlias}.binding_generation
-       AND h.status = 'PENDING'
-       AND ${outboxAlias}.idempotency_key = 'handoff:' || h.handoff_id
-       AND recipient.lifecycle = 'READY'
-       AND outgoing.lifecycle IN ('READY','DRAINING')
-  )
-)`;
+export const liveDeliveryTarget = (outboxAlias: "o" | "outbox"): string => `(${currentRoleDeliveryTarget(outboxAlias)})`;
 
 /**
  * ACP-R1-01 — the rows the one handover policy decides: an actionable instruction (`IN_BAND_KINDS`),
  * whatever its route, that nobody has ACKed — queued, claimed for delivery, or sent over Buzz and
  * awaiting its ACK (at-least-once: a replaced holder may have lost it, so it is delivered again under
- * the same message id). Never a reply a revocation held for a
- * provisioned owner's renewal and nothing has carried since, whatever else was done to it:
- * `carryHeldEscalationReplies` and the fences decide that one.
+ * the same message id).
  */
 export const handoverInstructionRowSql = (alias: "o" | "outbox"): string =>
-  `(${alias}.kind IN (${IN_BAND_KIND_SQL}) AND ${alias}.status IN ('PENDING','IN_FLIGHT','SENT')
-    AND NOT (${alias}.kind = '${MessageKind.ESCALATION_REPLY}'
-      AND EXISTS (SELECT 1 FROM audit_events held WHERE held.kind = '${ESCALATION_REPLY_HELD}'
-                   AND json_extract(held.evidence_json, '$.messageId') = ${alias}.message_id
-                   AND json_extract(held.evidence_json, '$.fromGeneration') = ${alias}.binding_generation)
-      AND NOT EXISTS (SELECT 1 FROM audit_events carried WHERE carried.kind = '${ESCALATION_REPLY_CARRIED}'
-                   AND json_extract(carried.evidence_json, '$.messageId') = ${alias}.message_id)))`;
+  `(${alias}.kind IN (${IN_BAND_KIND_SQL}) AND ${alias}.status IN ('PENDING','IN_FLIGHT','SENT'))`;
 
 /**
  * ACP-R1-01 — the one handover policy for an actionable instruction, asked by every path that moves
@@ -627,9 +521,7 @@ export const handoverInstructionRowSql = (alias: "o" | "outbox"): string =>
  * The instruction is never discarded for want of a holder or a delivery window. It is carried to the
  * successor with its message id (`CARRY`), kept queued for the next authenticated holder (`KEEP`), or
  * superseded, explicitly and with its reason, when it no longer addresses anything live
- * (`SUPERSEDE`): a flow step's row whose step has closed, or that has a new holder, who gets a row of its own (decided
- * before any run is asked: it names none); its run has ended, is gone or is no longer the role's; the escalation a reply
- * answers is no longer the run's open one; a drain request's replacement has happened. There is no
+ * (`SUPERSEDE`): a flow step's row whose step has closed, or that has a new holder, who gets a row of its own. There is no
  * once-only budget: the same instruction follows every authenticated recovery until it is ACKed.
  */
 const instructionHandoverOf = (
@@ -650,39 +542,6 @@ const instructionHandoverOf = (
     return to === null ? live : { kind: "SUPERSEDE", reason: "WORK_STEP_REISSUED", runState: null };
   }
   // A notice names no run; it follows the role until a holder is shown it.
-  if (row.kind === MessageKind.CTO_NOTICE) return live;
-  if (row.kind === MessageKind.DRAIN_REQUEST) {
-    // A drain request asks one conversation to make way for a replacement: the same conversation on
-    // another runtime still owes it, a different one is the replacement it asked for.
-    if (to === null) return live;
-    const actors = db.all<{ binding_generation: number; actor_id: string }>(
-      `SELECT binding_generation, actor_id FROM assignments WHERE role_key = ? AND binding_generation IN (?, ?)`,
-      [row.role_key, row.binding_generation, to.generation],
-    );
-    const from = actors.find((a) => a.binding_generation === row.binding_generation)?.actor_id;
-    const next = actors.find((a) => a.binding_generation === to.generation)?.actor_id;
-    return from !== undefined && from === next ? live : { kind: "SUPERSEDE", reason: "ROLE_REPLACED", runState: null };
-  }
-  // Every other instruction kind addresses a run; one that names none addresses nothing live.
-  if (row.run_id === null) return { kind: "SUPERSEDE", reason: "RUN_MISSING", runState: null };
-  const run = db.get<{ state: RunState; project_id: string | null; owner_role_key: string | null }>(
-    `SELECT state, project_id, owner_role_key FROM runs WHERE run_id = ?`,
-    [row.run_id],
-  );
-  if (!run) return { kind: "SUPERSEDE", reason: "RUN_MISSING", runState: null };
-  if (isTerminal(run.state)) return { kind: "SUPERSEDE", reason: "RUN_TERMINAL", runState: run.state };
-  if (run.owner_role_key !== null && run.owner_role_key !== row.role_key) {
-    return { kind: "SUPERSEDE", reason: "RUN_OWNED_ELSEWHERE", runState: run.state };
-  }
-  if (row.kind === MessageKind.RESUME_REVIEW) {
-    if (!resumeReviewAttachmentMatches(db, row.run_id, readPayload(row.payload_json))
-        || payloadDigestOf(readPayload(row.payload_json)) !== row.payload_digest) {
-      return { kind: "SUPERSEDE", reason: "BOOTSTRAP_PLAN_CHANGED", runState: run.state };
-    }
-  }
-  if (row.kind === MessageKind.ESCALATION_REPLY && !escalationReplyStillAnswers(db, row, run.project_id, to)) {
-    return { kind: "SUPERSEDE", reason: "ESCALATION_SUPERSEDED", runState: run.state };
-  }
   return live;
 };
 
@@ -716,53 +575,6 @@ export const noticeStillNeeded = (db: Pick<Db, "get">, payloadJson: string): boo
 };
 
 /**
- * Whether an ESCALATION_REPLY still answers its run: the CEO_DECISION that enqueued it is on record
- * for the run's project, no blocking escalation was opened after the one it answers (for a reply
- * naming one, that escalation is still the run's latest), and a successor's assignment has the
- * project scope of the generation the reply was addressed to. Only reads.
- */
-const escalationReplyStillAnswers = (
-  db: Pick<Db, "get" | "all">,
-  row: RawOutbox,
-  projectId: string | null,
-  to: { generation: number } | null,
-): boolean => {
-  let escalationId: unknown;
-  try {
-    escalationId = (JSON.parse(row.payload_json) as { escalationId?: unknown }).escalationId;
-  } catch {
-    return false;
-  }
-  const decision = db.get<{ event_id: number; project_id: string | null; escalation_id: unknown; non_blocking: unknown }>(
-    `SELECT event_id, project_id, json_extract(evidence_json, '$.escalationId') AS escalation_id,
-            json_extract(evidence_json, '$.nonBlocking') AS non_blocking FROM audit_events
-      WHERE run_id = ? AND kind = 'CEO_DECISION' AND json_extract(evidence_json, '$.messageId') = ?
-      ORDER BY event_id DESC LIMIT 1`,
-    [row.run_id, row.message_id],
-  );
-  if (!decision || decision.project_id !== projectId) return false;
-  const latest = db.get<{ event_id: number | null }>(
-    `SELECT MAX(event_id) AS event_id FROM audit_events WHERE run_id = ? AND kind = 'CTO_ESCALATION'
-        AND json_extract(evidence_json, '$.blocksCriticalPath') = 1`,
-    [row.run_id],
-  )?.event_id ?? null;
-  if (typeof escalationId === "number") {
-    // A non-blocking escalation's reply answers its own escalation, whatever blocking one came later.
-    if (decision.escalation_id !== escalationId || (decision.non_blocking !== 1 && latest !== escalationId)) return false;
-  } else if (escalationId !== undefined || (latest !== null && latest > decision.event_id)) {
-    return false;
-  }
-  if (to === null) return true;
-  const scopes = db.all<{ binding_generation: number; project_id: string | null }>(
-    `SELECT binding_generation, project_id FROM assignments WHERE role_key = ? AND binding_generation IN (?, ?)`,
-    [row.role_key, row.binding_generation, to.generation],
-  );
-  const from = scopes.find((scope) => scope.binding_generation === row.binding_generation);
-  const next = scopes.find((scope) => scope.binding_generation === to.generation);
-  return from !== undefined && next !== undefined && from.project_id === next.project_id;
-};
-
-/**
  * A kept instruction is left exactly as it is for the role's next authenticated holder: queued, or
  * claimed or sent to a receiver that is gone. Nothing re-sends it to the same receiver (an outcome
  * there may already have landed); the handover to a new receiver does (`HANDED_TO_NEW_RECEIVER_SQL`).
@@ -781,9 +593,7 @@ const supersedeInstruction = (
   to: { generation: number } | null,
   path: InstructionHandoverPath,
 ): boolean => {
-  const reasonCode = decision.reason === "RUN_TERMINAL" ? ReasonCode.RUN_ALREADY_TERMINAL
-    : decision.reason === "BOOTSTRAP_PLAN_CHANGED" ? ReasonCode.SNAPSHOT_DIGEST_MISMATCH
-    : ReasonCode.OUTBOX_STALE_GENERATION_REJECTED;
+  const reasonCode = ReasonCode.OUTBOX_STALE_GENERATION_REJECTED;
   const changed = transition(db, OUTBOX_LIFECYCLE, {
     from: ["PENDING", "IN_FLIGHT", "SENT"], to: "REJECTED",
     set: "reason_code = ?, claim_token = NULL, claimed_at = NULL, retry_eligible = 0, next_attempt_at = NULL",
@@ -954,12 +764,6 @@ export class Outbox {
     private readonly db: Db,
     private readonly clock: Clock,
     private readonly audit: AuditLog,
-    /**
-     * Continuity's answer to "can recovery still renew this role's `generation`?" —
-     * `BootstrapCtoStaffing.renewalPossible`. An ESCALATION_REPLY is held for a renewal only while
-     * recovery says one can come.
-     */
-    private readonly renewalPossible: (roleKey: string, generation: number) => boolean,
   ) {
     this.settlement = new IngressGuard(db, clock, audit, {});
   }
@@ -1064,15 +868,6 @@ export class Outbox {
   }
 
   /**
-   * The CEO notices whose exact request an official record concluded, settled COVERED by the incident module's own
-   * rule (`settleConcludedNotices`): out of the redelivery and watchdog-overdue sets, history and body kept. The
-   * watchdog runs it on every tick; it is idempotent.
-   */
-  settleConcludedCeoNotices(): string[] {
-    return settleConcludedNotices(this.db, this.audit);
-  }
-
-  /**
    * ACP-R1-03 — a notification withheld because its live CEO has no Buzz route is never withheld
    * silently: one `CEO_NOTIFICATION_ROUTE_UNAVAILABLE` record per message and target says so
    * (`NO_BUZZ_ROUTE`). The row stays PENDING; the Buzz route delivers it once the CEO has one.
@@ -1121,13 +916,7 @@ export class Outbox {
     const existing = this.byIdempotencyKey(input.idempotencyKey);
     if (existing) return this.replayDecision(existing, input);
 
-    if (!this.isCurrentTarget(
-      input.roleKey,
-      input.bindingGeneration,
-      input.targetSessionId,
-      input.kind,
-      input.idempotencyKey,
-    )) {
+    if (!this.isCurrentTarget(input.roleKey, input.bindingGeneration, input.targetSessionId)) {
       return deny(
         ReasonCode.OUTBOX_TARGET_NOT_CURRENT,
         "outbox target is not the ready session holding the requested role generation",
@@ -1218,7 +1007,7 @@ export class Outbox {
   claimDeliverable(limit = 50): Array<OutboxMessage & { claimToken: string }> {
     return this.db.tx(() => {
       const now = this.clock.nowIso();
-      this.expireOverdue();
+      this.withdrawRunRows();
       this.reclaimStaleLeases();
       this.#readdressCeoNotifications();
       this.#recordUnroutableCeoNotifications();
@@ -1232,8 +1021,6 @@ export class Outbox {
             -- A CEO notification is this sweep's only when its CEO has a Buzz route (ACP-R1-03); one
             -- with no route is withheld PENDING rather than handed to a send that would reject it.
             AND (o.kind <> 'CEO_NOTIFICATION' OR ${ceoBuzzRouteSql("o", inheritedCeo)})
-            -- Nor is an instruction for a run that has ended: no CTO is handed work its run no longer has.
-            AND NOT ${endedRunInstruction("o")}
             -- An instruction or a CEO notification has no delivery TTL to miss: it is never expired
             -- (expireOverdue) and is delivered whenever its target can be reached.
             AND (o.expires_at > ? OR o.kind IN (${RETAINED_KIND_SQL}))
@@ -1258,7 +1045,6 @@ export class Outbox {
 
       const claimed: Array<OutboxMessage & { claimToken: string }> = [];
       for (const row of rows) {
-        if (!this.#resumeReviewAdmitted(row)) continue;
         const token = `clm_${randomUUID().replace(/-/g, "").slice(0, 24)}`;
         const updated = transition(this.db, OUTBOX_LIFECYCLE, {
           from: ["PENDING"], to: "IN_FLIGHT", set: "claim_token = ?, claimed_at = ?", setParams: [token, now],
@@ -1926,12 +1712,6 @@ export class Outbox {
       );
     }
 
-    if (row.kind === MessageKind.RESUME_REVIEW && row.run_id !== null
-        && !resumeReviewAttachmentMatches(this.db, row.run_id, readPayload(row.payload_json))) {
-      supersedeInstruction(this.db, this.audit, row, { reason: "BOOTSTRAP_PLAN_CHANGED", runState: null }, null, "RECEIPT");
-      return deny(ReasonCode.SNAPSHOT_DIGEST_MISMATCH, "resume-review instruction is void: attached PLAN changed");
-    }
-
     transition(this.db, OUTBOX_LIFECYCLE, {
       from: ["PENDING", "IN_FLIGHT", "SENT"], to: "ACKED", set: "acked_at = ?", setParams: [this.clock.nowIso()],
       where: "message_id = ?", params: [messageId],
@@ -1939,23 +1719,13 @@ export class Outbox {
     return allow(ReasonCode.OK, undefined);
   }
 
-  /** Called by the handoff service after its package checks, in the same transaction. */
-  acknowledgeHandoffInBand(messageId: string, sessionId: string, sessionIncarnation: string): Decision<void> {
-    return this.db.tx(() => {
-      const row = this.db.get<RawOutbox>(`SELECT * FROM outbox WHERE message_id = ?`, [messageId]);
-      if (!row) return deny(ReasonCode.NOT_FOUND, "unknown message", { messageId });
-      if (row.kind !== MessageKind.HANDOFF_PACKAGE) return deny(ReasonCode.INVALID_ARGUMENT, "message is not a handoff package");
-      return this.#acknowledgeInBandInTx(row, sessionId, sessionIncarnation, { handoff: true });
-    });
-  }
-
-  /** In-band, in `claimDeliverable`'s terms: an in-band kind addressed to a canonical or provisioned runtime. */
+  /** In-band, in `claimDeliverable`'s terms: an in-band kind addressed to an adopted canonical runtime. */
   #isInBand(row: RawOutbox): boolean {
     return deliveredInBand(this.db, row.kind, row.target_session_id, row.role_key, row.binding_generation);
   }
 
   /**
-   * The one in-band settlement authority: `takeInBandFor`'s read, `handoff_ack`, and `acknowledge`.
+   * The one in-band settlement authority: `takeInBandFor`'s read and `acknowledge`.
    *
    * The caller must be the row's exact target and, through `exactHolderTarget` with the row's own
    * role key and generation, that generation's ACTIVE holder at the incarnation its connection
@@ -1968,7 +1738,7 @@ export class Outbox {
    */
   #acknowledgeInBandInTx(
     row: RawOutbox, sessionId: string, sessionIncarnation: string | null,
-    { handoff = false, from = "PENDING" }: { handoff?: boolean; from?: "PENDING" | "SENT" } = {},
+    { from = "PENDING" }: { from?: "PENDING" | "SENT" } = {},
   ): Decision<void> {
     const messageId = row.message_id;
     const refuse = (reasonCode: ReasonCode, message: string): Decision<void> => {
@@ -1991,9 +1761,6 @@ export class Outbox {
     if (from === "PENDING" && !this.#isInBand(row)) {
       return refuse(ReasonCode.INVALID_ARGUMENT, "this message is not delivered in band");
     }
-    if (row.kind === MessageKind.HANDOFF_PACKAGE && !handoff) {
-      return refuse(ReasonCode.HANDOFF_ACK_REQUIRED, "a handoff package is settled with handoff_ack");
-    }
     if (row.status === "EXPIRED") {
       return refuse(ReasonCode.OUTBOX_EXPIRED, `message is ${outboxDeliveryReadback({ status: row.status, failureClass: row.failure_class ?? null }).status} and cannot be acknowledged`);
     }
@@ -2012,11 +1779,6 @@ export class Outbox {
         ReasonCode.OUTBOX_STALE_GENERATION_REJECTED,
         "ack came from a session, generation or incarnation that does not hold this message",
       );
-    }
-    if (row.kind === MessageKind.RESUME_REVIEW && row.run_id !== null
-        && !resumeReviewAttachmentMatches(this.db, row.run_id, readPayload(row.payload_json))) {
-      supersedeInstruction(this.db, this.audit, row, { reason: "BOOTSTRAP_PLAN_CHANGED", runState: null }, null, "RECEIPT");
-      return deny(ReasonCode.SNAPSHOT_DIGEST_MISMATCH, "resume-review instruction is void: attached PLAN changed");
     }
     const now = this.clock.nowIso();
     const changed = transition(this.db, OUTBOX_LIFECYCLE, {
@@ -2039,7 +1801,6 @@ export class Outbox {
 
   /**
    * The pending in-band rows addressed to one exact runtime, oldest first.
-   * A resume-review instruction whose attachment changed is voided before its payload is exposed.
    *
    * `sessionIncarnation` comes from the caller's authenticated connection, and the row must be
    * addressed to the current holder of its own role generation down to that incarnation
@@ -2055,36 +1816,24 @@ export class Outbox {
             AND o.target_session_id = ?
             AND ${inBandRow("o")}
             AND ${exactHolderTarget("o")}
-            AND NOT ${endedRunInstruction("o")}
           ORDER BY o.created_at, o.rowid`,
         [sessionId, sessionIncarnation],
       );
-      return rows.filter(row => this.#resumeReviewAdmitted(row)).map(inBandDispatchOf);
+      return rows.map(inBandDispatchOf);
     });
   }
 
   /**
-   * `pendingInBandFor`, handed over: in the same transaction every returned in-band row except a
-   * `HANDOFF_PACKAGE` moves PENDING -> ACKED through `#acknowledgeInBandInTx`, with its
-   * compare-and-set, `exactHolderTarget` fence and `OUTBOX_ACKED_IN_BAND` audit. The read is the
-   * receipt: a lost turn after it is run state's to notice (plan recovery, the watchdog's run
-   * progress), not the outbox's. A `HANDOFF_PACKAGE` is returned unsettled, for `handoff_ack`.
+   * `pendingInBandFor`, handed over: in the same transaction every returned in-band row moves PENDING -> ACKED through
+   * `#acknowledgeInBandInTx`, with its compare-and-set, `exactHolderTarget` fence and `OUTBOX_ACKED_IN_BAND` audit. The
+   * read is the receipt.
    *
-   * A `DRAIN_REQUEST` is returned unsettled while the reader is DRAINING: no run's state re-drives it,
-   * and only the outgoing CTO's `handoff_submit` ends the drain, so a lost response would leave the
-   * project draining with its dispatches deferred. It stays PENDING, is re-woken
-   * (`wakeInBandPending`), and the replacement supersedes it (`instructionHandoverOf`). A drain
-   * request to a session that is not draining asks nothing any more and is settled.
-   *
-   * An `IN_BAND_KINDS` row already SENT over Buzz to this exact holder is returned and settled too:
-   * it was delivered, and before `run_ack` was removed it waited for one. Left SENT, every handover
-   * would carry and redeliver it (`handoverInstructionRowSql`).
+   * An `IN_BAND_KINDS` row already SENT over Buzz to this exact holder is returned and settled too: it was delivered.
+   * Left SENT, every handover would carry and redeliver it (`handoverInstructionRowSql`).
    */
   takeInBandFor(sessionId: string, sessionIncarnation: string): InBandDispatch[] {
     return this.db.tx(() => {
-      const settles = (kind: string): boolean => this.#settlesOnHandOver(kind, sessionId);
       const pending = this.pendingInBandFor(sessionId, sessionIncarnation).filter((message) => {
-        if (!settles(message.kind)) return true;
         const row = this.db.get<RawOutbox>(`SELECT * FROM outbox WHERE message_id = ?`, [message.messageId]);
         return row !== undefined && this.#acknowledgeInBandInTx(row, sessionId, sessionIncarnation).allowed;
       });
@@ -2094,33 +1843,24 @@ export class Outbox {
             AND o.kind IN (${IN_BAND_KIND_SQL})
             AND o.target_session_id = ?
             AND ${exactHolderTarget("o")}
-            AND NOT ${endedRunInstruction("o")}
           ORDER BY o.created_at, o.rowid`,
         [sessionId, sessionIncarnation],
-      ).filter((row) => settles(row.kind) && this.#resumeReviewAdmitted(row)
-        && this.#acknowledgeInBandInTx(row, sessionId, sessionIncarnation, { from: "SENT" }).allowed);
+      ).filter((row) => this.#acknowledgeInBandInTx(row, sessionId, sessionIncarnation, { from: "SENT" }).allowed);
       return [...pending, ...sent.map(inBandDispatchOf)];
     });
-  }
-
-  /** Whether handing a row to its session settles it: not a HANDOFF_PACKAGE (`handoff_ack` does), nor a drain request to a draining session. */
-  #settlesOnHandOver(kind: string, sessionId: string): boolean {
-    return kind !== MessageKind.HANDOFF_PACKAGE && !(kind === MessageKind.DRAIN_REQUEST && this.db.get<{ lifecycle: string }>(
-      `SELECT lifecycle FROM sessions WHERE session_id = ?`, [sessionId])?.lifecycle === SessionLifecycle.DRAINING);
   }
 
   /**
    * #1441 — the CTO window's channel showed this in-band row and said so with an `emitted` receipt: it is settled as
    * `takeInBandFor` settles what it hands over, through `#acknowledgeInBandInTx`, for the session the row is addressed to
-   * at that session's current incarnation. `true` when it moved; `false` when there is nothing left to move (it is not
-   * pending any more, or handing it over does not settle it).
+   * at that session's current incarnation. `true` when it moved; `false` when there is nothing left to move.
    */
   settleShownInBand(messageId: string): Decision<boolean> {
     return this.db.tx(() => {
       const row = this.db.get<RawOutbox>(`SELECT * FROM outbox WHERE message_id = ? AND status = 'PENDING'`, [messageId]);
       const incarnation = row && this.db.get<{ incarnation: string }>(
         `SELECT incarnation FROM sessions WHERE session_id = ?`, [row.target_session_id])?.incarnation;
-      if (!row || incarnation === undefined || !this.#settlesOnHandOver(row.kind, row.target_session_id)) return allow(ReasonCode.OK, false);
+      if (!row || incarnation === undefined) return allow(ReasonCode.OK, false);
       const settled = this.#acknowledgeInBandInTx(row, row.target_session_id, incarnation);
       return settled.allowed ? allow(ReasonCode.OK, true) : deny(settled.reasonCode, settled.message, settled.evidence);
     });
@@ -2158,10 +1898,9 @@ export class Outbox {
    * Run when the wake port is attached at startup. Delivery recovery otherwise follows work,
    * registration and transport-availability events. A row whose target no longer holds its role
    * generation is skipped; a wake to a former holder is the mistake `RoleConversationPort.wake` exists to refuse.
-   * A wake that fails is audited by `#wakeInBand`. Global calls respect the re-wake window;
-   * recovery may retry one exact run/owner immediately after restoring its credential.
+   * A wake that fails is audited by `#wakeInBand`. Every call respects the re-wake window.
    */
-  async wakeInBandPending(owner?: HolderIdentity & { runId: string }): Promise<void> {
+  async wakeInBandPending(): Promise<void> {
     if (!this.#inBandWake) return;
     const now = this.clock.nowIso();
     const rows = this.db.all<{ message_id: string; role_key: string }>(
@@ -2169,25 +1908,18 @@ export class Outbox {
         WHERE o.status = 'PENDING'
           AND ${inBandRow("o")}
           AND ${liveDeliveryTarget("o")}
-          ${owner ? `AND o.run_id = ? AND o.role_key = ? AND o.binding_generation = ? AND o.target_session_id = ?
-            AND ${exactHolderTarget("o")}` : ""}
         ORDER BY o.created_at, o.rowid`,
-      owner ? [owner.runId, owner.roleKey, owner.bindingGeneration, owner.targetSessionId, owner.sessionIncarnation] : [],
     );
     // The memory follows the queue: a row that left PENDING is forgotten, so it cannot grow.
     const pending = new Set(rows.map((row) => row.message_id));
-    if (!owner) {
-      for (const messageId of [...this.#inBandWokenAt.keys()]) {
-        if (!pending.has(messageId)) this.#inBandWokenAt.delete(messageId);
-      }
+    for (const messageId of [...this.#inBandWokenAt.keys()]) {
+      if (!pending.has(messageId)) this.#inBandWokenAt.delete(messageId);
     }
     const nowMs = Date.parse(now);
     const due = rows
       .filter((row) => {
         const last = this.#inBandWokenAt.get(row.message_id);
-        // Recovery has just restored this exact owner's credential. Its earlier handover wake
-        // failed before adoption, so retry those rows immediately without changing other throttles.
-        return owner !== undefined || last === undefined || nowMs - last >= IN_BAND_REWAKE_MS;
+        return last === undefined || nowMs - last >= IN_BAND_REWAKE_MS;
       })
       .map((row) => ({ messageId: row.message_id, roleKey: row.role_key }));
     await this.#wakeInBand(due, "rewake");
@@ -2264,8 +1996,7 @@ export class Outbox {
         AND (? = 0 OR kind <> 'PEER_MESSAGE')`,
       [generation, sessionId, ReasonCode.OUTBOX_RETARGETED, roleKey, deferCanonicalPeers ? 1 : 0]);
     // ACP-R1-01: the instructions a revoke or a stopped holder kept for this role are handed to the
-    // new holder under the one handover policy. A reply held for a provisioned owner's renewal stays
-    // the renewal's (`carryHeldEscalationReplies`).
+    // new holder under the one handover policy.
     const to = { generation, sessionId };
     const kept = this.db.all<RawOutbox>(
       `SELECT o.* FROM outbox o
@@ -2309,15 +2040,6 @@ export class Outbox {
        * is added to `alreadyCarried`. Every other row is decided exactly as it is without it.
        */
       holdPeerMessagesAddressedTo?: { sessionId: string; alreadyCarried: string[] };
-      /**
-       * Revoke shape only (`fromGeneration === toGeneration`), and only from `BindingRegistry.revoke`'s
-       * `holdEscalationRepliesForRenewal` — continuity's revocation of a BOOTSTRAP_CTO it recovers on
-       * the same session. A PENDING, unclaimed, never-carried ESCALATION_REPLY that still answers its
-       * run (`#escalationReplyCarriable` at this very generation) is left PENDING at this generation
-       * and recorded as held, for `carryHeldEscalationReplies` to carry or reject at the renewal.
-       * Every other row is decided exactly as it is without it.
-       */
-      holdEscalationRepliesForRenewal?: boolean;
     } = {},
   ): { retargeted: string[]; rejected: string[] } {
     const now = this.clock.nowIso();
@@ -2365,25 +2087,6 @@ export class Outbox {
         }
         continue;
       }
-      const escalationReply = row.kind === MessageKind.ESCALATION_REPLY;
-      // The renewal hold: the reply stays exactly as it is, addressed to this generation, which only
-      // the same owner's renewal at the next generation can take it from (see the option).
-      if (
-        escalationReply &&
-        toGeneration === fromGeneration &&
-        options.holdEscalationRepliesForRenewal === true &&
-        this.#escalationReplyUnclaimed(row, now) &&
-        this.#stillHeld(row)
-      ) {
-        this.audit.record({
-          kind: ESCALATION_REPLY_HELD,
-          runId: row.run_id,
-          roleKey,
-          sessionId: row.target_session_id,
-          evidence: { messageId: row.message_id, correlationId: row.message_id, fromGeneration, fromSession: row.target_session_id },
-        });
-        continue;
-      }
       // ACP-R1-01: an actionable instruction, whatever its route, follows the one handover policy —
       // carried to the successor, kept for the next authenticated binding on a revoke, or superseded
       // with its reason. A kept row is in neither list, so `BindingRegistry.revoke` does not reject it.
@@ -2397,27 +2100,16 @@ export class Outbox {
         continue;
       }
       // Every other outward delivery keeps its delivery-window rules.
-      const retargetable = escalationReply
-        ? toGeneration !== fromGeneration && this.#escalationReplyUnclaimed(row, now) &&
-          this.#escalationReplyCarriable(row, toGeneration, toSessionId)
-        : row.status === "PENDING" && RETARGETABLE_KINDS.has(row.kind as MessageKind) && row.expires_at > now;
-      const carriedOnce = escalationReply
-        ? ` AND claim_token IS NULL AND (reason_code IS NULL OR reason_code <> ?)` : "";
+      const retargetable = row.status === "PENDING" && RETARGETABLE_KINDS.has(row.kind as MessageKind) && row.expires_at > now;
       const moved = retargetable
         ? this.db.run(
             `UPDATE outbox SET binding_generation = ?, target_session_id = ?, reason_code = ?
-               WHERE message_id = ? AND status = 'PENDING'${carriedOnce}`,
-            escalationReply
-              ? [
-                  toGeneration, toSessionId, ReasonCode.OUTBOX_RETARGETED, row.message_id,
-                  ReasonCode.OUTBOX_RETARGETED,
-                ]
-              : [toGeneration, toSessionId, ReasonCode.OUTBOX_RETARGETED, row.message_id],
+               WHERE message_id = ? AND status = 'PENDING'`,
+            [toGeneration, toSessionId, ReasonCode.OUTBOX_RETARGETED, row.message_id],
           ).changes
         : 0;
       if (moved === 1) {
         retargeted.push(row.message_id);
-        if (escalationReply) this.#recordEscalationReplyCarry(row, toGeneration, toSessionId);
       } else {
         transition(this.db, OUTBOX_LIFECYCLE, {
           from: ["PENDING", "IN_FLIGHT", "SENT"], to: "REJECTED",
@@ -2590,119 +2282,6 @@ export class Outbox {
     });
   }
 
-  /** Whether a CARRIED record exists for this message: the once-only rule, and nothing else is. */
-  /**
-   * Whether a held reply stays held: its renewal is still possible. The run is live, still pinned to
-   * exactly the generation and session the reply was addressed to, and the escalation it answers is
-   * still the one resolved (`#escalationReplyCarriable` at that generation); and continuity's own
-   * recovery admission still renews that generation (`renewalPossible`). A row for which any of it
-   * fails can never be carried.
-   */
-  #stillHeld(row: RawOutbox): boolean {
-    return (
-      this.#escalationReplyCarriable(row, row.binding_generation, row.target_session_id) &&
-      this.renewalPossible(row.role_key, row.binding_generation)
-    );
-  }
-
-  /**
-   * A new generation of `roleKey` was bound by a path that is not the renewal (a bind, a switch, a
-   * replacement or takeover, even after an earlier revoke): continuity's recovery now refuses the
-   * role (`BINDING_ALREADY_ACTIVE`, and a later generation on another actor or session ends the
-   * same-runtime chain for good), so no reply held for an earlier generation can ever be carried.
-   * Every one is rejected here, in the bind's own transaction.
-   */
-  rejectHeldEscalationRepliesForRole(roleKey: string, belowGeneration: number, reason: string): string[] {
-    const now = this.clock.nowIso();
-    return this.db.all<{ run_id: string | null }>(
-      `SELECT DISTINCT o.run_id FROM outbox o WHERE o.role_key = ? AND o.binding_generation < ? AND o.kind = ?`,
-      [roleKey, belowGeneration, MessageKind.ESCALATION_REPLY],
-    ).flatMap((run) => (run.run_id === null ? [] : this.#heldEscalationReplies(run.run_id)))
-      .filter((row) => row.role_key === roleKey && row.binding_generation < belowGeneration)
-      .map((row) => {
-        this.#rejectHeldEscalationReply(row, now, reason);
-        return row.message_id;
-      });
-  }
-
-  /**
-   * The renewal half of the escalation-reply hold, called by `RunEngine.restoreRecoveredBootstrapOwner`
-   * in the transaction that pins `runId` to its owner's renewed generation, after the pin. Every reply
-   * a revocation of `fromGeneration` held for this run and role is decided here, once:
-   *
-   *   - carried to `to` when it is still PENDING, unclaimed, unexpired and never carried, and
-   *     `#escalationReplyCarriable` holds for the renewed owner — the same run, role and project, a
-   *     live run, and the escalation still the one resolved — with the carry record written;
-   *   - otherwise rejected, here and now, with ESCALATION_REPLY_HOLD_REJECTED, because no later
-   *     renewal can carry it: this one consumed the generation the hold was waiting on.
-   *
-   * The write is a compare-and-set on PENDING, unclaimed and never retargeted, so the carry happens
-   * at most once however this is reached.
-   */
-  carryHeldEscalationReplies(
-    runId: string,
-    roleKey: string,
-    fromGeneration: number,
-    to: { generation: number; sessionId: string },
-  ): { carried: string[]; rejected: string[] } {
-    const now = this.clock.nowIso();
-    const carried: string[] = [];
-    const rejected: string[] = [];
-    for (const row of this.#heldEscalationReplies(runId, { roleKey, generation: fromGeneration })) {
-      const moved = this.#escalationReplyUnclaimed(row, now) && this.#escalationReplyCarriable(row, to.generation, to.sessionId)
-        ? this.db.run(
-            `UPDATE outbox SET binding_generation = ?, target_session_id = ?, reason_code = ?
-               WHERE message_id = ? AND status = 'PENDING' AND claim_token IS NULL
-                 AND (reason_code IS NULL OR reason_code <> ?)`,
-            [to.generation, to.sessionId, ReasonCode.OUTBOX_RETARGETED, row.message_id, ReasonCode.OUTBOX_RETARGETED],
-          ).changes
-        : 0;
-      if (moved === 1) {
-        this.#recordEscalationReplyCarry(row, to.generation, to.sessionId);
-        carried.push(row.message_id);
-      } else {
-        this.#rejectHeldEscalationReply(row, now, "the renewal cannot carry it");
-        rejected.push(row.message_id);
-      }
-    }
-    return { carried, rejected };
-  }
-
-  /**
-   * Rejects every reply still held for `runId`, in the transaction that ends the run: an ended run's
-   * owner is never renewed, so nothing will ever carry them.
-   */
-  rejectHeldEscalationReplies(runId: string, reason: string): string[] {
-    const now = this.clock.nowIso();
-    return this.#heldEscalationReplies(runId).map((row) => {
-      this.#rejectHeldEscalationReply(row, now, reason);
-      return row.message_id;
-    });
-  }
-
-  /**
-   * Supersedes the run's unsent revision requests (RUN_TERMINAL), in the transaction that ends the run. A
-   * REVISION_REQUEST still PENDING, or claimed by a delivery sweep that has not posted it, is REJECTED: the in-band
-   * read lists only PENDING rows, and the sweep's last check before a post asks for its own IN_FLIGHT claim, so
-   * neither hands it to the CTO. A request already SENT is left as it is. Other in-band kinds are not withdrawn here.
-   * Once the withdrawal commits, a send of the row already under way is aborted (`onWithdrawn`): one that has not
-   * posted posts nothing, and a post the relay already accepted is not recalled.
-   */
-  withdrawUnsentRevisionRequests(runId: string, runState: RunState): string[] {
-    const withdrawn = this.db.all<RawOutbox>(
-      `SELECT o.* FROM outbox o WHERE o.run_id = ? AND o.kind = ? AND o.status IN ('PENDING','IN_FLIGHT')
-        ORDER BY o.created_at, o.rowid`,
-      [runId, MessageKind.REVISION_REQUEST],
-    ).filter((row) => supersedeInstruction(this.db, this.audit, row, { reason: "RUN_TERMINAL", runState }, null, "RUN_ENDED"))
-      .map((row) => row.message_id);
-    if (withdrawn.length > 0) {
-      this.db.afterCommit(() => {
-        for (const messageId of withdrawn) for (const listener of this.#withdrawalListeners) listener(messageId);
-      });
-    }
-    return withdrawn;
-  }
-
   /**
    * A step that closed before its row was shown is not shown: every work-step row still queued for a step that has closed
    * is superseded (WORK_STEP_CLOSED), a `WORK_STEP` queued or claimed for a send, and a CEO notification of one that is
@@ -2747,144 +2326,6 @@ export class Outbox {
     this.#withdrawalListeners.add(listener);
   }
 
-  /** Replies a revocation held for `runId` (optionally of one role generation) that are neither carried nor settled. */
-  #heldEscalationReplies(runId: string, generation?: { roleKey: string; generation: number }): RawOutbox[] {
-    return this.db.all<RawOutbox>(
-      `SELECT o.* FROM outbox o
-        WHERE o.run_id = ? AND o.kind = ? AND o.status IN ('PENDING','IN_FLIGHT','SENT')
-          ${generation ? "AND o.role_key = ? AND o.binding_generation = ?" : ""}
-          AND EXISTS (SELECT 1 FROM audit_events held WHERE held.kind = ?
-                       AND json_extract(held.evidence_json, '$.messageId') = o.message_id
-                       AND json_extract(held.evidence_json, '$.fromGeneration') = o.binding_generation)
-          AND NOT EXISTS (SELECT 1 FROM audit_events carried WHERE carried.kind = ?
-                       AND json_extract(carried.evidence_json, '$.messageId') = o.message_id)
-        ORDER BY o.created_at, o.message_id`,
-      [
-        runId, MessageKind.ESCALATION_REPLY,
-        ...(generation ? [generation.roleKey, generation.generation] : []),
-        ESCALATION_REPLY_HELD, ESCALATION_REPLY_CARRIED,
-      ],
-    );
-  }
-
-  #rejectHeldEscalationReply(row: RawOutbox, now: string, reason: string): void {
-    const expired = row.expires_at <= now;
-    transition(this.db, OUTBOX_LIFECYCLE, {
-      from: ["PENDING", "IN_FLIGHT", "SENT"], to: "REJECTED",
-      set: "reason_code = ?, claim_token = NULL, claimed_at = NULL, retry_eligible = 0, next_attempt_at = NULL",
-      setParams: [expired ? ReasonCode.OUTBOX_EXPIRED : ReasonCode.OUTBOX_STALE_GENERATION_REJECTED],
-      where: "message_id = ?", params: [row.message_id],
-    });
-    this.audit.record({
-      kind: ESCALATION_REPLY_HOLD_REJECTED,
-      runId: row.run_id,
-      roleKey: row.role_key,
-      sessionId: row.target_session_id,
-      evidence: { messageId: row.message_id, generation: row.binding_generation, ...outboxDeliveryReadback({ status: row.status, failureClass: row.failure_class ?? null }), expired, reason },
-    });
-  }
-
-  /** PENDING, unclaimed, unexpired and never retargeted: the row nobody was ever handed or moved. */
-  #escalationReplyUnclaimed(row: RawOutbox, now: string): boolean {
-    return row.status === "PENDING" &&
-      (row.claim_token ?? null) === null &&
-      (row.expires_at > now || this.#isInBand(row)) &&
-      ((row.reason_code ?? null) !== ReasonCode.OUTBOX_RETARGETED || this.#isInBand(row));
-  }
-
-  /**
-   * The carry record: the original target generation and session, the successor, and the reply's own
-   * id as the correlation id. The row keeps its message id, so the successor is handed this one row
-   * and no copy of it exists to be delivered twice.
-   */
-  #recordEscalationReplyCarry(row: RawOutbox, toGeneration: number, toSessionId: string): void {
-    this.audit.record({
-      kind: ESCALATION_REPLY_CARRIED,
-      runId: row.run_id,
-      roleKey: row.role_key,
-      sessionId: toSessionId,
-      evidence: {
-        messageId: row.message_id,
-        correlationId: row.message_id,
-        fromGeneration: row.binding_generation,
-        fromSession: row.target_session_id,
-        toGeneration,
-        toSessionId,
-      },
-    });
-  }
-
-  /**
-   * Whether a takeover may carry this PENDING, unclaimed ESCALATION_REPLY to `toGeneration`'s holder,
-   * read in the takeover's own transaction after it repointed the role's live runs. All of these:
-   *
-   *   - the successor is the run's official new owner: the run is owned by this row's role at exactly
-   *     `toGeneration` on exactly `toSessionId` — the takeover's own repoint, not any holder of the role;
-   *   - the run is live: not cancelled and not otherwise terminal;
-   *   - the reply is the one a CEO_DECISION enqueued, for the escalation its payload names, and that
-   *     escalation is still the run's latest blocking one: a newer escalation makes it stale;
-   *   - the project is the same: the run's is the one the decision was recorded under, and the
-   *     successor's assignment has the project scope of the generation the reply was addressed to;
-   *   - it was never carried before: no carry record names it.
-   */
-  #escalationReplyCarriable(row: RawOutbox, toGeneration: number, toSessionId: string): boolean {
-    if (row.run_id === null) return false;
-    const run = this.db.get<{
-      state: RunState; project_id: string | null; owner_role_key: string | null;
-      owner_binding_generation: number | null; owner_session_id: string | null;
-    }>(
-      `SELECT state, project_id, owner_role_key, owner_binding_generation, owner_session_id FROM runs WHERE run_id = ?`,
-      [row.run_id],
-    );
-    if (!run || isTerminal(run.state)) return false;
-    if (run.owner_role_key !== row.role_key || run.owner_binding_generation !== toGeneration || run.owner_session_id !== toSessionId) {
-      return false;
-    }
-    let escalationId: unknown;
-    try {
-      escalationId = (JSON.parse(row.payload_json) as { escalationId?: unknown }).escalationId;
-    } catch {
-      return false;
-    }
-    if (typeof escalationId !== "number") return false;
-    const decision = this.db.get<{ project_id: string | null; escalation_id: unknown; non_blocking: unknown }>(
-      `SELECT project_id, json_extract(evidence_json, '$.escalationId') AS escalation_id,
-              json_extract(evidence_json, '$.nonBlocking') AS non_blocking FROM audit_events
-        WHERE run_id = ? AND kind = 'CEO_DECISION' AND json_extract(evidence_json, '$.messageId') = ?
-        ORDER BY event_id DESC LIMIT 1`,
-      [row.run_id, row.message_id],
-    );
-    if (!decision || decision.escalation_id !== escalationId || decision.project_id !== run.project_id) return false;
-    const latest = this.db.get<{ event_id: number | null }>(
-      `SELECT MAX(event_id) AS event_id FROM audit_events WHERE run_id = ? AND kind = 'CTO_ESCALATION'
-          AND json_extract(evidence_json, '$.blocksCriticalPath') = 1`,
-      [row.run_id],
-    );
-    if (decision.non_blocking !== 1 && latest?.event_id !== escalationId) return false;
-    const scopes = this.db.all<{ binding_generation: number; project_id: string | null }>(
-      `SELECT binding_generation, project_id FROM assignments WHERE role_key = ? AND binding_generation IN (?, ?)`,
-      [row.role_key, row.binding_generation, toGeneration],
-    );
-    const from = scopes.find((scope) => scope.binding_generation === row.binding_generation);
-    const to = scopes.find((scope) => scope.binding_generation === toGeneration);
-    if (!from || !to || from.project_id !== to.project_id) return false;
-    return this.db.get<{ present: number }>(
-      `SELECT 1 AS present FROM audit_events WHERE kind = ? AND json_extract(evidence_json, '$.messageId') = ?`,
-      [ESCALATION_REPLY_CARRIED, row.message_id],
-    ) === undefined;
-  }
-
-  /** Receipt/claim uses the same supersession rules as handover, before exposing the payload. */
-  #resumeReviewAdmitted(row: RawOutbox): boolean {
-    // Runless in-band work has only the ordinary current-holder fence. The CEO resume-review
-    // producer always names a run; only those instructions carry attachment authority to recheck.
-    if (row.kind !== MessageKind.RESUME_REVIEW || row.run_id === null) return true;
-    const decision = this.#instructionHandover(row, null);
-    if (decision.kind !== "SUPERSEDE") return true;
-    supersedeInstruction(this.db, this.audit, row, decision, null, "RECEIPT");
-    return false;
-  }
-
   /** The one handover policy's decision for `row` (`instructionHandoverOf`). Only reads. */
   #instructionHandover(row: RawOutbox, to: { generation: number; sessionId: string } | null): InstructionHandover {
     return instructionHandoverOf(this.db, row, to);
@@ -2925,9 +2366,7 @@ export class Outbox {
           WHERE message_id = ? AND status = 'SENT'`,
         [to.generation, to.sessionId, to.generation, ReasonCode.OUTBOX_RETARGETED, row.message_id],
       ).changes;
-      if (readdressed !== 1) return false;
-      if (row.kind === MessageKind.ESCALATION_REPLY) this.#recordEscalationReplyCarry(row, to.generation, to.sessionId);
-      return true;
+      return readdressed === 1;
     }
     const now = this.clock.nowIso();
     const window = isoPlus(now, DEFAULT_TTL_MS);
@@ -2939,7 +2378,6 @@ export class Outbox {
       [to.generation, to.sessionId, to.generation, ReasonCode.OUTBOX_RETARGETED, inBand ? 1 : 0, now, window, row.message_id],
     ).changes;
     if (moved !== 1) return false;
-    if (row.kind === MessageKind.ESCALATION_REPLY) this.#recordEscalationReplyCarry(row, to.generation, to.sessionId);
     if (inBand) {
       this.db.afterCommit(() => {
         void this.#wakeInBand([{ messageId: row.message_id, roleKey: row.role_key }], "handover");
@@ -3118,16 +2556,13 @@ export class Outbox {
     if (!isPlainRecord(admitted) || digestOf(admitted) !== pointer.sourcePayloadDigest) {
       return PeerMessageCarryRefusal.SOURCE_UNREADABLE;
     }
-    // No receipt: the turn this message opened is still open, and no canonical turn ran for it.
+    // No receipt: the turn this message opened is still open.
     if (source?.turn_claim_json != null) {
       const claim = readPayload(source.turn_claim_json);
       if (!isPlainRecord(claim)) return PeerMessageCarryRefusal.SOURCE_UNREADABLE;
       if (claim["repliedAt"] !== undefined || claim["noReplyAt"] !== undefined || claim["settledAt"] !== undefined) {
         return PeerMessageCarryRefusal.ALREADY_CLAIMED;
       }
-    }
-    if (this.db.get(`SELECT 1 AS present FROM canonical_turns WHERE turn_request_id = ?`, [row.message_id])) {
-      return PeerMessageCarryRefusal.ALREADY_CLAIMED;
     }
     // Lineage: admitted for exactly the released CTO generation and session.
     const proof = admitted["peer"];
@@ -3231,31 +2666,34 @@ export class Outbox {
   }
 
   /**
-   * A queued message whose delivery window has passed. Holder-claimed kinds have no such window.
-   *
-   * `enqueue` stamps every row with `DEFAULT_TTL_MS` unless the caller names one, so an
-   * `OWNER_MESSAGE` used to become `EXPIRED` thirty minutes after it was written — silently, on the
-   * next `claimDeliverable` or `Daemon.reconcile`, and terminally: `deliverForHolder` requires
-   * `PENDING`, `fenceUndeliverable` skips a row that is neither `PENDING`/`IN_FLIGHT` nor `SENT`,
-   * and the holder never learned the message existed.
-   *
-   * A TTL is a statement about a *delivery attempt* — after this instant, stop trying to send. An
-   * owner-message is not sent; it is queued for a holder that comes and takes it, and there is no
-   * instant after which an owner's words stop being addressed to the role. So the kinds are
-   * excluded here.
+   * The removed run system's rows still live (PENDING, IN_FLIGHT, or SENT and never answered) are withdrawn: every row
+   * of a run instruction kind, and every CEO notice that names a run. An owner's or the CEO's message that names a run
+   * is kept: what a person wrote is never dropped with the run it mentions. Each becomes REJECTED with
+   * `OLD_RUN_ROW_WITHDRAWN`, with one audit record for the pass. The daemon's start runs it (`Daemon.reconcile`) and
+   * `claimDeliverable` runs it before it selects, so no such row is ever shown to a CTO or sent; a pass that finds none
+   * writes nothing. Nothing else here ends a row by its window any more: every kind the flow engine writes is a CEO
+   * notice, a holder's message or an in-band row, and none of those expires.
    */
-  expireOverdue(): number {
-    return transition(this.db, OUTBOX_LIFECYCLE, {
-      from: ["PENDING", "IN_FLIGHT"], to: "EXPIRED",
-      set: "reason_code = ?, retry_eligible = 0, next_attempt_at = NULL", setParams: [ReasonCode.OUTBOX_EXPIRED],
-      // An actionable instruction and a CEO notification end only by ACK or a recorded
-      // supersession, never by a delivery window (ACP-R1-01, ACP-R2-01).
-      where: `kind NOT IN (${HOLDER_CLAIMED_KIND_SQL}, ${RETAINED_KIND_SQL})
-          AND NOT ${inBandRow("outbox")}
-          AND expires_at <= ?`,
-      params: [this.clock.nowIso()],
+  withdrawRunRows(): string[] {
+    const where = `(kind IN (${RUN_INSTRUCTION_KIND_SQL}) OR (kind = 'CEO_NOTIFICATION' AND run_id IS NOT NULL))`;
+    return this.db.tx(() => {
+      const withdrawn = this.db.all<{ message_id: string }>(
+        `SELECT message_id FROM outbox WHERE ${where} AND status IN ('PENDING','IN_FLIGHT','SENT') ORDER BY created_at, rowid`,
+      ).map((row) => row.message_id);
+      if (withdrawn.length === 0) return withdrawn;
+      transition(this.db, OUTBOX_LIFECYCLE, {
+        from: ["PENDING", "IN_FLIGHT", "SENT"], to: "REJECTED",
+        set: "reason_code = ?, retry_eligible = 0, next_attempt_at = NULL", setParams: [OLD_RUN_ROW_WITHDRAWN],
+        where, params: [],
+      });
+      this.audit.record({ kind: OLD_RUN_ROW_WITHDRAWN, evidence: { count: withdrawn.length, messageIds: withdrawn.slice(0, 200) } });
+      this.db.afterCommit(() => {
+        for (const messageId of withdrawn) for (const listener of this.#withdrawalListeners) listener(messageId);
+      });
+      return withdrawn;
     });
   }
+
 
   byIdempotencyKey(key: string): OutboxMessage | null {
     // Until the database's full integrity_check has passed (`Db.integrityVerified`), the replay lookup reads the
@@ -3270,12 +2708,6 @@ export class Outbox {
   get(messageId: string): OutboxMessage | null {
     const row = this.db.get<RawOutbox>(`SELECT * FROM outbox WHERE message_id = ?`, [messageId]);
     return row ? hydrate(row) : null;
-  }
-
-  listByRun(runId: string): OutboxMessage[] {
-    return this.db
-      .all<RawOutbox>(`SELECT * FROM outbox WHERE run_id = ? ORDER BY created_at, message_id`, [runId])
-      .map(hydrate);
   }
 
   /** Operator/doctor/health counts use the same interpretation as individual receipts. */
@@ -3303,28 +2735,12 @@ export class Outbox {
    */
   fenceUndeliverable(): number {
     return this.db.tx(() => {
-      // The backstop for a held ESCALATION_REPLY: it is spared only while its renewal is still
-      // possible (`#stillHeld`); one whose renewal can no longer come is rejected below like any
-      // other row whose target is gone.
-      const now = this.clock.nowIso();
-      const stillHeld: string[] = [];
-      let heldRejected = 0;
-      for (const row of this.db.all<RawOutbox>(`SELECT * FROM outbox WHERE ${heldEscalationReplyCandidatesSql("outbox")}`)) {
-        if (this.#stillHeld(row)) {
-          stillHeld.push(row.message_id);
-        } else {
-          this.#rejectHeldEscalationReply(row, now, "its renewal can no longer come");
-          heldRejected += 1;
-        }
-      }
       // ACP-R1-01: an instruction whose target nobody holds is kept for the role's next holder or
       // superseded with its reason, under the one handover policy — never fenced for want of one.
       const unheld = settleUnheldInstructions(this.db, this.audit, this.db.all<RawOutbox>(
         `SELECT o.* FROM outbox o
           WHERE ${handoverInstructionRowSql("o")} AND NOT ${liveDeliveryTarget("o")}
-            AND o.message_id NOT IN (SELECT value FROM json_each(?))
           ORDER BY o.created_at, o.rowid`,
-        [JSON.stringify(stillHeld)],
       ), "FENCE");
       const changes = transition(this.db, OUTBOX_LIFECYCLE, {
         from: ["PENDING", "IN_FLIGHT"], to: "REJECTED",
@@ -3333,32 +2749,15 @@ export class Outbox {
         where: `kind NOT IN (${HOLDER_CLAIMED_KIND_SQL}, 'CEO_NOTIFICATION')
             AND NOT ${inBandRow("outbox")}
             AND NOT ${handoverInstructionRowSql("outbox")}
-            AND NOT ${liveDeliveryTarget("outbox")}
-            AND message_id NOT IN (SELECT value FROM json_each(?))`,
-        params: [JSON.stringify(stillHeld)],
+            AND NOT ${liveDeliveryTarget("outbox")}`,
+        params: [],
       });
-      return changes + heldRejected + unheld.superseded.length;
+      return changes + unheld.superseded.length;
     });
   }
 
-  /**
-   * A message must be fenced by a live binding, and its target must be a session that is
-   * legitimately addressable under that binding.
-   *
-   * Usually the target *is* the holder. A handoff package is the exception §10.1 requires:
-   * the outgoing binding stays in force until the ACK, so the package is addressed to the
-   * incoming session, which by definition does not hold the binding yet. That case is
-   * admitted only when a pending handoff from this exact generation names this session as
-   * its recipient — the fence is still the outgoing binding, so a superseded generation
-   * cannot send, and a session that is not READY cannot receive.
-   */
-  private isCurrentTarget(
-    roleKey: string,
-    bindingGeneration: number,
-    sessionId: string,
-    kind: MessageKind,
-    idempotencyKey: string,
-  ): boolean {
+  /** A message must be fenced by a live binding, and its target must be the session holding it. */
+  private isCurrentTarget(roleKey: string, bindingGeneration: number, sessionId: string): boolean {
     // The same current holder the delivery predicates use, and for the same reason: after a
     // surviving runtime move the assignment's own session names a process that is gone, so an
     // admission that asked it would refuse the owner's next message to a role that plainly has a
@@ -3372,25 +2771,7 @@ export class Outbox {
           AND a.status = 'ACTIVE' AND s.lifecycle IN ('READY','DRAINING')`,
       [roleKey, bindingGeneration, sessionId],
     );
-    if (holder) return true;
-
-    if (kind !== MessageKind.HANDOFF_PACKAGE) return false;
-
-    return Boolean(
-      this.db.get(
-        `SELECT 1 FROM handoffs h
-          JOIN sessions recipient ON recipient.session_id = h.to_session_id
-          JOIN sessions outgoing ON outgoing.session_id = h.from_session_id
-          JOIN assignments a ON a.role_key = ? AND a.binding_generation = ?
-                            AND a.session_id = h.from_session_id AND a.status = 'ACTIVE'
-          WHERE h.kind = 'HANDOFF' AND h.to_session_id = ?
-            AND h.status = 'PENDING' AND h.from_generation = ?
-            AND ? = 'handoff:' || h.handoff_id
-            AND recipient.lifecycle = 'READY'
-            AND outgoing.lifecycle IN ('READY','DRAINING')`,
-        [roleKey, bindingGeneration, sessionId, bindingGeneration, idempotencyKey],
-      ),
-    );
+    return Boolean(holder);
   }
 
   private staleClaim(messageId: string): Decision<void> {
@@ -3406,11 +2787,11 @@ export class Outbox {
  * Stored on its REFUSED carry record and shown to the successor; the schema's CHECK lists the same
  * five.
  */
-/** Which handover asked the in-band instruction policy (ACP-R1-01), or RUN_ENDED for a run's own terminal transition. */
-type InstructionHandoverPath = "RUNTIME_MOVE" | "TAKEOVER" | "REVOKE" | "ADOPTION" | "SESSION_STOPPED" | "FENCE" | "RECEIPT" | "RUN_ENDED" | "STEP_CLOSED";
+/** Which handover asked the in-band instruction policy (ACP-R1-01), or RUNS_REMOVED for the withdrawal of a run's rows. */
+type InstructionHandoverPath = "RUNTIME_MOVE" | "TAKEOVER" | "REVOKE" | "ADOPTION" | "SESSION_STOPPED" | "FENCE" | "STEP_CLOSED" | "RUNS_REMOVED";
 
 /** Why a handover superseded an in-band instruction rather than carrying it (ACP-R1-01). */
-type InstructionSupersession = "RUN_TERMINAL" | "RUN_MISSING" | "RUN_OWNED_ELSEWHERE" | "ESCALATION_SUPERSEDED" | "ROLE_REPLACED" | "BOOTSTRAP_PLAN_CHANGED" | "WORK_STEP_CLOSED" | "WORK_STEP_REISSUED" | "WORK_STEP_WAITING" | "NOTICE_WRITTEN_DOWN";
+type InstructionSupersession = "WORK_STEP_CLOSED" | "WORK_STEP_REISSUED" | "WORK_STEP_WAITING" | "NOTICE_WRITTEN_DOWN" | "RUNS_REMOVED";
 
 /** `Outbox.#instructionHandover`'s answer for one row. */
 type InstructionHandover =

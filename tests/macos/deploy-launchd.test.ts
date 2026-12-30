@@ -1047,10 +1047,8 @@ exec /bin/cp "$@"
 
   it("#785 pins each provider CLI absolutely and puts no provider directory on the daemon's PATH", () => {
     const harness = makeHarness();
-    // Two providers in two directories. `resolveExecutable` (src/runtime/cli-adapters.ts)
-    // searches the daemon's PATH for the bare names, the launcher pins that PATH to a fixed set,
-    // and a CLI installed elsewhere resolves to a bare name that never spawns — reported by the
-    // capacity parser as no quota rather than as an error.
+    // Two providers in two directories. The launcher pins the daemon's PATH to a fixed set, so a
+    // CLI installed elsewhere is reached only through its pin.
     const directories = ["a", "b"].map((suffix) => {
       const directory = join(harness.home, `acp-provider-cli-${suffix}`);
       mkdirSync(directory, { recursive: true });

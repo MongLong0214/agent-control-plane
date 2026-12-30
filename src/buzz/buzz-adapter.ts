@@ -566,36 +566,21 @@ export class BuzzAdapter {
   }
 
   /**
-   * One readable line before a CEO notification's envelope naming its project and where an answer goes, since every
-   * notice lands in the CEO's room. Null for any other kind, or a notice with no project or repository name. Built
-   * from the run and the registry only; the payload is unchanged. Send and its policy check render the same text.
+   * One readable line before a CEO notification's envelope naming its project and its room, since every notice lands
+   * in the CEO's room. Null for any other kind, or a notice whose payload names no project. Built from the payload's
+   * project and the registry only; the payload is unchanged. Send and its policy check render the same text.
    */
-  #noticeLine(message: OutboxMessage, room: string): string | null {
-    if (message.kind !== MessageKind.CEO_NOTIFICATION || message.runId === null) return null;
-    const run = this.db.get<{ project_id: string | null; name: string | null }>(
-      `SELECT r.project_id, p.name FROM runs r LEFT JOIN projects p ON p.project_id = r.project_id WHERE r.run_id = ?`,
-      [message.runId],
-    );
-    if (!run) return null;
-    const repository = run.project_id === null
-      ? this.db.get<{ identity: string }>(
-        `SELECT r.identity FROM run_repositories rr JOIN repositories r ON r.repository_id = rr.repository_id
-          WHERE rr.run_id = ? ORDER BY r.identity LIMIT 1`, [message.runId])?.identity.split("/").at(-1) ?? null
-      : null;
-    const name = run.name ?? repository;
-    if (!name) return null;
-    const projectRoom = run.project_id === null ? null : this.#ctoRoomOf(run.project_id);
+  #noticeLine(message: OutboxMessage): string | null {
+    if (message.kind !== MessageKind.CEO_NOTIFICATION) return null;
     const payload = message.payload as Record<string, unknown>;
+    // The project the notice is about, as its payload names it (`project`, or `projectId`).
+    const projectId = typeof payload["project"] === "string" ? payload["project"]
+      : typeof payload["projectId"] === "string" ? payload["projectId"] : null;
+    if (projectId === null) return null;
+    const name = this.db.get<{ name: string | null }>(`SELECT name FROM projects WHERE project_id = ?`, [projectId])?.name ?? projectId;
+    const projectRoom = this.#ctoRoomOf(projectId);
     const notification = typeof payload["notification"] === "string" ? payload["notification"] : "CEO notification";
-    if (notification !== "TRUE_ESCALATION" || typeof payload["escalationId"] !== "number") {
-      return `[${name}] ${notification}.${projectRoom ? ` Project room ${projectRoom}.` : ""}`;
-    }
-    const answer = `Answer with escalation_resolve${projectRoom ? `, or in the project's room ${projectRoom}` : ""}.`;
-    const roomOwner = this.db.get<{ name: string }>(
-      `SELECT p.name FROM assignments a JOIN sessions s ON s.session_id = a.session_id JOIN projects p ON p.project_id = a.project_id
-        WHERE a.status = 'ACTIVE' AND a.role_key LIKE 'PRIMARY_CTO:%' AND s.buzz_address = ? LIMIT 1`, [room])?.name;
-    const elsewhere = projectRoom === room ? "" : ` A reply here reaches the ${roomOwner ?? "room's"} CTO, not this one.`;
-    return `[${name}] CTO question, escalation ${payload["escalationId"]}. ${answer}${elsewhere}`;
+    return `[${name}] ${notification}.${projectRoom ? ` Project room ${projectRoom}.` : ""}`;
   }
 
   /** The Buzz room the project's current CTO is routed to, or null. */
@@ -716,7 +701,7 @@ export class BuzzAdapter {
     }
     // A reminder of a CTO's questions is asked again right before its send: an answered question is not sent.
     if (!reaskCtoQuestionsBeforeSend({ db: this.db, outbox: this.outbox, audit: this.audit, clock: this.clock }, message)) return "HELD";
-    const content = renderEnvelope(message, this.#noticeLine(message, channel));
+    const content = renderEnvelope(message, this.#noticeLine(message));
     const ceoNotice = message.kind === MessageKind.CEO_NOTIFICATION;
     this.outbox.recordSendInFlight(message.messageId, destination, ceoNotice ? (this.transport.signer?.() ?? null) : null);
     // A holder or room change since the claim must not authorize a post to the old binding.
@@ -746,7 +731,7 @@ export class BuzzAdapter {
     } catch (err) {
       // The relay stored a CEO notice and did not resolve its recipient: the CEO reads the room, so it counts as sent, and
       // what is wrong with the recipient is said once, with it. Any other kind goes to a CTO who is told only by the mention:
-      // it keeps its failure below, stays pending, and the watchdog reports it.
+      // it keeps its failure below and stays pending.
       if (message.kind === MessageKind.CEO_NOTIFICATION && isAcpError(err) && err.reasonCode === ReasonCode.BUZZ_MENTION_NOT_RESOLVED &&
         typeof err.evidence["eventId"] === "string") {
         const stored = err.evidence["eventId"];

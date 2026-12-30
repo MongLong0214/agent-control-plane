@@ -5,8 +5,8 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const repoRoot = fileURLToPath(new URL("..", import.meta.url));
-const resultPath = join(repoRoot, "evidence", "local", "ci-vitest-results.json");
-const junitPath = join(repoRoot, "evidence", "junit.xml");
+const resultPath = join(repoRoot, ".cache", "vitest", "results.json");
+const junitPath = join(repoRoot, ".cache", "vitest", "junit.xml");
 const vitestPath = join(repoRoot, "node_modules", ".bin", "vitest");
 
 const nonnegativeInteger = (value) => Number.isInteger(value) && value >= 0;

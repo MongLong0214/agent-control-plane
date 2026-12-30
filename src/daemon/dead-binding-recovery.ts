@@ -56,15 +56,6 @@ export interface DeadBindingRecoveryDeps {
    * that refusal for its successor to see.
    */
   holdPeerMessagesForSameActorSuccessor?: { readonly alreadyCarried: string[] };
-  /**
-   * Release a binding that still owns live runs instead of refusing REVOCATION_BLOCKED_ACTIVE_RUNS,
-   * naming them in `runIds`. Only the canonical self-claim sets it: it binds the same conversational
-   * actor's next generation inside this same transaction and moves exactly these runs to it
-   * (`BindingRegistry.repointLiveRunsToSameActorSuccessor`) once the succession is proven, or
-   * refuses and rolls the release back. The liveness sweep passes nothing: it binds no successor,
-   * so a binding that owns live runs is still refused there.
-   */
-  takeOverLiveRunsForSameActorSuccessor?: { readonly runIds: string[] };
 }
 
 export interface DeadBindingRecoveryReceipt {
@@ -290,10 +281,6 @@ export const recoverDeadCanonicalBinding = (
       }
     }
 
-    // No `allowBlockedRuns`. `revokePausedBinding` may pass it because it has already paused the
-    // work; nothing here has, so a role that still owns live runs is refused and the daemon goes
-    // on blocking. Sweeping that state out of sight is the outcome this whole door exists to
-    // avoid.
     const revoked = deps.bindings.revoke(
       roleKey,
       `${DEAD_CANONICAL_BINDING_RECOVERY_REASON_PREFIX}session ${request.sessionId} process ${session.osPid ?? "unknown"} is gone`,
@@ -301,9 +288,6 @@ export const recoverDeadCanonicalBinding = (
         ...(deps.holdPeerMessagesForSameActorSuccessor === undefined
           ? {}
           : { holdPeerMessagesForSameActorSuccessor: deps.holdPeerMessagesForSameActorSuccessor }),
-        ...(deps.takeOverLiveRunsForSameActorSuccessor === undefined
-          ? {}
-          : { liveRunsForSameActorSuccessor: deps.takeOverLiveRunsForSameActorSuccessor }),
       },
     );
     if (!revoked.allowed) return revoked as Decision<DeadBindingRecoveryReceipt>;

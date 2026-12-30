@@ -2,10 +2,32 @@ import type { Clock } from "../core/clock.ts";
 import { allow, deny, type Decision, type Evidence } from "../core/errors.ts";
 import { ReasonCode, type ReasonCode as ReasonCodeValue } from "../core/reason-codes.ts";
 import {
-  credentialShapeMatch, hasCredentialShape, redactCredentialShapes, type AcpLocations, type CredentialShapeMatch, type WriteSite,
+  credentialShapeMatch, hasCredentialShape, redactCredentialShapes, type AcpLocations, type CredentialShapeMatch, type RegistryView,
+  type WriteSite,
 } from "../core/credential-shapes.ts";
 import type { Db } from "./database.ts";
-import { registryView } from "./registry-view.ts";
+
+const HEX64 = /^[0-9a-f]{64}$/;
+
+/**
+ * What a stored checkout or id in a record is checked against before it is read per segment (core/credential-shapes.ts):
+ * the checkouts the repository registry stored and the Buzz events the store accepted. Read-only; a failed lookup is no.
+ */
+export const storedFacts = (db: Db): RegistryView => ({
+  records: (identity, checkoutPath) =>
+    db.get(`SELECT 1 AS found FROM repositories WHERE identity = ? AND checkout_path = ?`, [identity, checkoutPath]) !== undefined,
+  recordsForRun: () => false,
+  checkoutsOf: (identity) =>
+    db.all<{ checkout_path: string }>(`SELECT checkout_path FROM repositories WHERE identity = ?`, [identity]).map((row) => row.checkout_path),
+  runWorktrees: () => [],
+  boundReference: (_runId, token) => {
+    try {
+      return HEX64.test(token) && db.get(`SELECT 1 AS found FROM buzz_events WHERE event_id = ?`, [token]) !== undefined;
+    } catch {
+      return false;
+    }
+  },
+});
 
 export interface AuditRecord {
   kind: string;
@@ -17,20 +39,6 @@ export interface AuditRecord {
   actor?: string | null;
   evidence?: Evidence;
 }
-
-/**
- * #1213 — refusal kinds (`_REFUSED`, the repository's naming for a record of a refusal) that src records
- * and whose record naming a task does not block the bootstrap task restore. Omission is safe: a refusal
- * kind missing from this list blocks the restore, which fails closed, so the list never has to be complete.
- * Add a kind only when a refusal that names a task should not block.
- */
-export const RECORDED_REFUSAL_KINDS: ReadonlySet<string> = new Set([
-  "BOOTSTRAP_CTO_RECOVERY_REFUSED", "BRANCH_PUBLISH_REFUSED", "BUZZ_MENTION_REFUSED", "BUZZ_PEER_REFUSED",
-  "CANONICAL_CTO_RESTORE_REFUSED", "CANONICAL_SELF_CLAIM_REFUSED", "CEO_NOTIFICATION_BUZZ_REFUSED",
-  "DAEMON_START_REFUSED", "HERMES_CEO_AUTO_ADOPTION_REFUSED", "INGRESS_REFUSED", "MERGE_REFUSED",
-  "PRIMARY_CTO_RECOVERY_REFUSED", "REPAIR_REFUSED", "SESSION_BUZZ_ACTOR_BIND_REFUSED", "SESSION_TURN_REFUSED",
-  "TASK_WORKER_TURN_LATE_RESULT_REFUSED",
-]);
 
 /**
  * Append-only authority log. Deliberately not a hash chain and not the state SSOT
@@ -56,7 +64,7 @@ export class AuditLog {
    */
   record(entry: AuditRecord): Decision<number> {
     const site: WriteSite = { writer: entry.kind, runId: entry.runId ?? null, locations: this.locations,
-      registry: registryView(this.db), record: entry.evidence ?? {} };
+      registry: storedFacts(this.db), record: entry.evidence ?? {} };
     if (!isAllowlistedAuditEvidence(entry.evidence ?? {}, 0, [], site)) {
       // Keep the decision itself visible without retaining the rejected payload. An audit
       // record that might contain a private payload is less useful than a privacy breach.

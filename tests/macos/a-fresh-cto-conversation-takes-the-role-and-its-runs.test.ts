@@ -7,7 +7,7 @@ import { type Decision, allow } from "../../src/core/errors.ts";
 import { readProcessStartToken } from "../../src/core/process-argv.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
 import { canonicalCtoOperator } from "../../src/daemon/agentcpd.ts";
-import { ExecutionMode, Role, RunState, roleKeyFor } from "../../src/domain/types.ts";
+import { Role, roleKeyFor } from "../../src/domain/types.ts";
 import {
   CanonicalSelfClaim,
   hostSessionRegistryAbsent,
@@ -17,7 +17,7 @@ import {
 import { CanonicalSessionRegistry } from "../../src/registry/canonical-session-registry.ts";
 import { BUZZ_CHANNEL_SERVER, CHANNEL_DEV_FLAG } from "../../src/runtime/cto-channel-launch.ts";
 import { cleanupTempDirs } from "../helpers/fixtures.ts";
-import { bindCeo, bindWorker, bootstrapCtoProvider, makeHarness, registerFixtureProject } from "../helpers/harness.ts";
+import { bindCeo, makeHarness, registerFixtureProject } from "../helpers/harness.ts";
 
 afterAll(cleanupTempDirs);
 
@@ -30,8 +30,8 @@ afterEach(() => {
  * `agentctl cto relaunch --fresh`: a CTO whose context filled up is replaced by a new conversation. The operator's
  * canonicalCto.transfer records a pending transfer of the role from the old conversation to the new id; the old claude
  * is stopped and the new one, started with `--session-id <new>` and its Buzz channel, claims through the existing
- * self-claim. That claim takes the role at the next generation and the run in flight moves to it. The real control
- * plane, operator method, self-claim and run path; only the claim's view of the host is stated by the test.
+ * self-claim. That claim takes the role at the next generation. The real control plane, operator method and self-claim;
+ * only the claim's view of the host is stated by the test.
  */
 
 const OLD = "77777777-7777-4777-8777-777777777777";
@@ -53,18 +53,12 @@ const claudeChain = (claude: { pid: number; startedAt: string }, selector: strin
   },
 ];
 
-const contract = {
-  goal: "make app() return 2", why: "downstream callers expect 2", scope: ["src/app.js"], nonGoals: [],
-  acceptance: ["verify.js exits 0"], priority: "NORMAL" as const, humanGate: [], references: [],
-};
-
-it("a fresh conversation the operator transfers the CTO role to claims it, and the run in flight moves to it", async () => {
+it("a fresh conversation the operator transfers the CTO role to claims it", async () => {
   const harness = makeHarness();
-  const { projectId, repositoryId } = await registerFixtureProject(harness);
+  const { projectId } = await registerFixtureProject(harness);
   const roleKey = roleKeyFor(Role.PRIMARY_CTO, { projectId });
   const { cp } = harness;
   bindCeo(harness);
-  bootstrapCtoProvider(cp, harness.clock);
   const registry = new CanonicalSessionRegistry(cp.db);
   registry.grant({ sessionUuid: OLD, projectId, buzzActorId: ACTOR, buzzAddress: ROOM }, null);
 
@@ -100,7 +94,7 @@ it("a fresh conversation the operator transfers the CTO role to claims it, and t
       peerProtocolVersion: PEER_PROTOCOL, peerIdentity: PEER_IDENTITY, buzzPurpose: "continuity:PRIMARY_CTO",
     });
 
-  // The CTO as it runs before the switch: a real process, so dispatch finds its owner running.
+  // The CTO as it runs before the switch: a real process.
   const live = spawn("/bin/sleep", ["600"], { stdio: "ignore" });
   stragglers.push(live);
   await once(live, "spawn");
@@ -108,19 +102,6 @@ it("a fresh conversation the operator transfers the CTO role to claims it, and t
   if (liveStart === null) throw new Error("the stand-in process has no readable start token");
   const first = await claimAs(OLD, claudeChain({ pid: live.pid!, startedAt: liveStart }, ["--resume", OLD]), 1);
   if (!first.allowed) throw new Error(`the first claim was refused: ${JSON.stringify(first)}`);
-
-  // Work in progress, its dispatch not yet read.
-  const created = cp.runs.create({
-    projectId, executionMode: ExecutionMode.STANDARD, contract,
-    repositories: [{ repositoryId, repositoryRole: "primary", baseBranch: "dev" }],
-  });
-  if (!created.allowed) throw new Error(created.message);
-  const runId = created.value.runId;
-  const dispatched = await cp.runs.dispatch(runId);
-  if (!dispatched.allowed) throw new Error(`${dispatched.reasonCode}: ${dispatched.message}`);
-  expect(cp.tasks.submit(runId, [{ key: "impl", title: "change app()", category: "implementation" }]).allowed).toBe(true);
-  const stateBefore = cp.runs.require(runId).state;
-  expect(stateBefore).toBe(RunState.ACTIVE);
 
   // relaunch --fresh, step transfer: the operator method records the pending transfer; the old conversation keeps the role.
   const transferred = canonicalCtoOperator(cp, null)("transfer", { projectId, fromSessionUuid: OLD, toSessionUuid: NEW }, "cli:owner");
@@ -136,7 +117,6 @@ it("a fresh conversation the operator transfers the CTO role to claims it, and t
   // The new conversation holds the role at the next generation; the transfer is consumed.
   expect(claimed.allowed, JSON.stringify(claimed)).toBe(true);
   if (!claimed.allowed) return;
-  const successor = claimed.value.sessionId;
   expect(claimed.value.binding.bindingGeneration).toBe(2);
   expect(cp.db.all<{ binding_generation: number; status: string; locator: string }>(
     `SELECT a.binding_generation, a.status, tb.target_locator AS locator FROM assignments a
@@ -147,15 +127,7 @@ it("a fresh conversation the operator transfers the CTO role to claims it, and t
   ]);
   expect(registry.pendingTransferTo(NEW)).toBeNull();
   expect(registry.holder(projectId)?.sessionUuid).toBe(NEW);
-
-  // The run in flight is the new conversation's, in the state it was left in.
-  expect(cp.runs.require(runId)).toMatchObject({ ownerSessionId: successor, ownerBindingGeneration: 2, state: stateBefore });
-
-  // And it moves on under generation 2.
-  const impl = cp.tasks.ready(runId)[0]!;
-  const started = cp.tasks.startExecution({
-    runId, taskId: impl.taskId, ownerBindingGeneration: 2, workerSessionId: bindWorker(harness, impl.taskId),
-    provider: "scripted", model: "scripted-worker", repositoryId,
-  });
-  expect(started.allowed, JSON.stringify(started)).toBe(true);
+  expect(cp.audit.byKind("CANONICAL_ENTITLEMENT_TRANSFER_CLAIMED").map((event) => event.evidence)).toEqual([
+    expect.objectContaining({ fromSessionUuid: OLD, toSessionUuid: NEW, toGeneration: 2, revokedGeneration: 1 }),
+  ]);
 });

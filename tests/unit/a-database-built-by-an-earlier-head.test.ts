@@ -25,15 +25,15 @@ describe("a database whose trigger bodies came from an earlier head", () => {
     openDb(path).close();
 
     const raw = new DatabaseSync(path);
-    raw.exec("DROP TRIGGER canonical_turns_no_delete");
+    raw.exec("DROP TRIGGER actor_target_bindings_no_delete");
     raw.exec(
-      `CREATE TRIGGER canonical_turns_no_delete BEFORE DELETE ON canonical_turns
-       WHEN 0 BEGIN SELECT RAISE(ABORT, 'CANONICAL_TURN_NO_DELETE'); END`,
+      `CREATE TRIGGER actor_target_bindings_no_delete BEFORE DELETE ON actor_target_bindings
+       WHEN 0 BEGIN SELECT RAISE(ABORT, 'ACTOR_TARGET_BINDING_IMMUTABLE'); END`,
     );
     raw.close();
 
     expect(() => openDb(path)).toThrowError(
-      /load-bearing trigger canonical_turns_no_delete does not have the body this schema defines/,
+      /load-bearing trigger actor_target_bindings_no_delete does not have the body this schema defines/,
     );
   });
 });

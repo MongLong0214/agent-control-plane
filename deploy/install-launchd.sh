@@ -320,43 +320,20 @@ resolve_buzz_binary() {
   printf '%s' "$found"
 }
 
-# `resolveExecutable` (src/runtime/cli-adapters.ts) searches the daemon's PATH for the bare names
-# `claude` and `codex`. The launcher pins that PATH to a fixed set of directories, so a
-# CLI installed anywhere else is unreachable to the daemon while remaining reachable from the
-# shell that installs it. An unresolvable CLI returns as a bare name, nothing spawns, and the
-# capacity parser has no representation for "the CLI was not there" — it reports the empty stream
-# as no quota. Resolving here, while the installing shell's PATH is visible, is what makes the
-# path available to a daemon that cannot search for it.
-#
-# Only an absolute answer is baked. The daemon runs from a working directory the installing shell
-# does not share, and `resolveExecutable` does not search once an answer contains a slash — it
-# anchors it to whatever directory the daemon is in — so a relative pin turns a PATH miss into a
-# path that names nothing, or something else, wherever the spawn happens to run.
+# The CTO launch (src/cli/cto-command.ts, src/project/cto-create.ts) starts `claude` from ACP_CLAUDE_BINARY, and
+# what the engine starts for a project (a review's reviewer CLIs among it) gets the directories of ACP_CLAUDE_BINARY
+# and ACP_CODEX_BINARY on its PATH (src/flow/project-path.ts). The launcher pins the daemon's own PATH to a fixed set of
+# directories, so a CLI installed anywhere else is reachable only through these pins. Resolving here, while the
+# installing shell's PATH is visible, is what makes the path available to a daemon that cannot search for it.
 resolve_cli_binary() {
   local name="$1" found=""
   found="$(command -v "$name" 2>/dev/null || true)"
-  # The name the shell answered with, not the file behind it. The earlier rule resolved the answer
-  # to its canonical target, reasoning that a pin recording a symlink still reads as correct after
-  # the link is repointed and the daemon then runs a binary this install never accepted. That
-  # weighs one direction only. A provider CLI of this kind keeps its versions in a directory its
-  # own updater owns: the updater writes a new version, repoints the stable name, and deletes the
-  # version it replaced — so a canonical pin names a file that stops existing within days of every
-  # install. From then on each capacity probe spawns a path that is not there, the provider reports
-  # no quota rather than an error, and a role whose capacity is empty is revoked. That is the more
-  # expensive of the two failures and the one that was measured, so the stable name the updater
-  # maintains is what gets pinned. The daemon follows that name at each spawn — `resolveExecutable`
-  # (src/runtime/cli-adapters.ts) hands the name itself to the spawn rather than its canonical
-  # target, so the kernel resolves it every time — and running whichever version the name currently
-  # points at is the accepted outcome.
+  # The name the shell answered with, not the file behind it: a provider CLI's updater repoints its stable name and
+  # deletes the version it replaced, so a pin of the canonical target would name a file that is gone within days.
   #
-  # Absolute, a regular file, and executable is still required. A relative answer reaches the branch
-  # of `resolveExecutable` that a slash selects, which anchors it to the daemon's own working
-  # directory rather than searching, and that is not the directory this shell is in. The other two
-  # are what `canonical_executable` used to contribute at this site and are written out here
-  # instead: `-x` alone is true of a mode-755 FIFO, which `command -v` answers for exactly as it
-  # would for a CLI while a spawn of it blocks on an open with no writer. (`-x` is true of a
-  # directory too, but `command -v` skips those, which is why the row for this clause uses a FIFO.)
-  # Both clauses follow the link, so a stable name whose target has already gone fails them.
+  # Absolute, a regular file and executable: a relative answer would be read from the daemon's own working directory,
+  # and `-x` alone is true of a mode-755 FIFO, which `command -v` answers for while a spawn of it blocks on an open
+  # with no writer. Both clauses follow the link, so a stable name whose target has already gone fails them.
   [[ -n "$found" && "$found" == /* && -f "$found" && -x "$found" ]] || return 0
   printf '%s' "$found"
 }
@@ -368,32 +345,15 @@ write_launcher() {
   # the launcher file and an unresolvable CLI has to reach the operator's terminal instead.
   #
   # A CLI that cannot be resolved does not fail the install: a host without one must still be able
-  # to deploy. It is named on stderr instead, because a provider whose CLI is absent reports no
-  # quota rather than an error, which is indistinguishable from a provider that is simply out of
-  # quota unless the install says so.
-  #
-  # `commitlore` is resolved by the same rule (#246 B3). The daemon runs a bootstrap's CommitLore only
-  # from ACP_COMMITLORE_BINARY, an explicit absolute path, and searches no PATH for it
-  # (src/bootstrap/commitlore-pin.ts), so a launcher that never sets it refuses every bootstrap
-  # CommitLore observation. It is not a provider: it has no quota, and its notice says what an absent
-  # pin does instead. Pinning it delivers the path and nothing more — the daemon still vets the pin
-  # with its own checks, and a bootstrap can still refuse for reasons a pin does not touch. This pin is
-  # the fallback, not the operator's channel: an operator's persistent value is the Keychain item
-  # ACP_COMMITLORE_BINARY, which the launcher reads on every launch and which wins over it.
+  # to deploy. It is named on stderr instead.
   local spec cli pin_variable resolved_cli
   local cli_pins=()
-  for spec in claude:ACP_RESOLVED_CLAUDE_BINARY codex:ACP_RESOLVED_CODEX_BINARY \
-    commitlore:ACP_RESOLVED_COMMITLORE_BINARY; do
+  for spec in claude:ACP_RESOLVED_CLAUDE_BINARY codex:ACP_RESOLVED_CODEX_BINARY; do
     cli="${spec%%:*}"
     pin_variable="${spec##*:}"
     resolved_cli="$(resolve_cli_binary "$cli")"
     if [[ -z "$resolved_cli" ]]; then
-      if [[ "$cli" == commitlore ]]; then
-        printf 'agentcpd installer: could not resolve the commitlore CLI from this PATH. Nothing is pinned for it, and every bootstrap CommitLore observation will refuse until ACP_COMMITLORE_BINARY names one.\n' >&2
-      else
-        printf 'agentcpd installer: could not resolve the %s CLI from this PATH. Nothing is pinned for it, and the %s capacity probe will report no quota rather than an error.\n' \
-          "$cli" "$cli" >&2
-      fi
+      printf 'agentcpd installer: could not resolve the %s CLI from this PATH. Nothing is pinned for it, and the daemon will not find it.\n' "$cli" >&2
       continue
     fi
     cli_pins[${#cli_pins[@]}]="$pin_variable=$resolved_cli"
@@ -411,8 +371,8 @@ write_launcher() {
     # launcher written where a CLI did not resolve carries no assignment for it, and the promotion
     # below would consume a value of that name inherited from launchd (`launchctl setenv`) — a pin no
     # operator stored and no install resolved. Cleared before the baked lines, so each resolved pin is
-    # exactly what this install wrote, or nothing. (CommitLore since #1152; the others since its sibling.)
-    printf 'unset ACP_RESOLVED_BUZZ_BINARY ACP_RESOLVED_CLAUDE_BINARY ACP_RESOLVED_CODEX_BINARY ACP_RESOLVED_COMMITLORE_BINARY\n'
+    # exactly what this install wrote, or nothing.
+    printf 'unset ACP_RESOLVED_BUZZ_BINARY ACP_RESOLVED_CLAUDE_BINARY ACP_RESOLVED_CODEX_BINARY\n'
     local resolved_buzz=""
     resolved_buzz="$(resolve_buzz_binary)"
     if [[ -n "$resolved_buzz" ]]; then
@@ -525,8 +485,6 @@ unset ACP_CANONICAL_SESSIONS_JSON ACP_CANONICAL_CTO_PEER_PROTOCOL ACP_CANONICAL_
 
 export ACP_MCP_TOKEN="$(required_keychain_value ACP_MCP_TOKEN)"
 export ACP_OPERATOR_TOKEN="$(required_keychain_value ACP_OPERATOR_TOKEN)"
-# ACP_REVIEWER_CODEX_HOME is the packet reviewer's optional private Codex home override; unset, the
-# reviewer reuses this user's own authenticated Codex home.
 # ACP_BUZZ_ADMISSION_COMMAND is the resident host provisioner's Buzz admission argv (a JSON array). It
 # is read here so that an operator's value survives every re-render of this launcher; unset, the
 # provisioner keeps the default written in its own script.
@@ -534,30 +492,10 @@ for optional in ACP_OPERATOR_ACTOR BUZZ_PRIVATE_KEY ACP_BUZZ_INGRESS_SECRET ACP_
   ACP_OWNER_APPROVAL_BUZZ_IDENTITY ACP_REPO_FACTORY_PROJECT_ID ACP_BUZZ_ADMISSION_COMMAND \
   ACP_CANONICAL_SESSIONS_JSON ACP_CANONICAL_CTO_PEER_PROTOCOL ACP_CANONICAL_CTO_BUZZ_PURPOSE \
   ACP_HERMES_LINEAGE_ROOT_DIGEST ACP_HERMES_EXECUTABLE ACP_HERMES_PROFILE \
-  ACP_HERMES_HOME ACP_HERMES_EXECUTOR_RUNTIME_IDENTITY ACP_HERMES_GATEWAY_API_KEY \
-  ACP_REVIEWER_CODEX_HOME; do
+  ACP_HERMES_HOME ACP_HERMES_EXECUTOR_RUNTIME_IDENTITY ACP_HERMES_GATEWAY_API_KEY; do
   optional_keychain_value "$optional"
 done
-# ACP_COMMITLORE_BINARY is an optional account like the others and goes through the same loader, but on
-# its own line, so that the status the CommitLore block below reads is this lookup's and no other's.
-optional_keychain_value ACP_COMMITLORE_BINARY
-commitlore_keychain_status="$optional_keychain_status"
 buzz_key_from_desktop_secrets
-
-# Reviewer credential scopes are paths, not secrets, so they are derived rather than fetched
-# from the Keychain. A blind reviewer must not read the ordinary provider config tree — it can
-# hold producer conversations — and under `tools: "none"` it cannot spawn `security` to reach
-# the Keychain at all, so the credential has to live in a directory it is allowed to read.
-# Deriving the default means the operator authenticates into a known path instead of also
-# having to publish where it is; an explicit value still wins.
-# Outside $ACP_STATE_DIR on purpose. The reviewer seatbelt denies the daemon state tree, so a
-# credential placed inside it is unreadable by the process that needs it — measured as
-# `failed to read CODEX_HOME ...: Operation not permitted`. The deny is correct; the location
-# was wrong. Widening the profile to reach into daemon state would trade the boundary for the
-# convenience of one path.
-export ACP_REVIEWER_ROOT="${ACP_REVIEWER_ROOT:-$ACP_HOME/.acp-reviewer}"
-export ACP_CLAUDE_REVIEWER_CONFIG_DIR="${ACP_CLAUDE_REVIEWER_CONFIG_DIR:-$ACP_REVIEWER_ROOT/claude}"
-export ACP_CODEX_REVIEWER_HOME="${ACP_CODEX_REVIEWER_HOME:-$ACP_REVIEWER_ROOT/codex}"
 
 # A Keychain-provided ACP_BUZZ_BINARY wins; otherwise the path resolved at install time.
 #
@@ -579,37 +517,6 @@ fi
 if [[ -z "${ACP_CODEX_BINARY:-}" && -n "${ACP_RESOLVED_CODEX_BINARY:-}" ]]; then
   export ACP_CODEX_BINARY="$ACP_RESOLVED_CODEX_BINARY"
 fi
-# The CommitLore CLI (#246 B3). ACP_COMMITLORE_BINARY is the only input the daemon reads for it, and the
-# daemon searches no PATH for it. The operator's persistent value is the Keychain item of that name: it
-# is read on every launch, as ACP_BUZZ_BINARY is, and exported unchanged. A wrong one is refused by the
-# daemon's own pin checks and is never replaced here. Only when there is no item does the path resolved
-# at install time apply.
-#
-# Only "no item" falls back, and 44 is what `security` exits with when the item is not there. Every
-# other outcome that leaves the variable empty withholds the resolved pin as well:
-#   - a lookup that failed leaves it unset, as the loader leaves every optional account, and a Keychain
-#     that could not answer may hold a value the operator chose;
-#   - a lookup that succeeded with an empty value is an item the operator stored, and the loader
-#     discards an empty answer, so substituting the pin here would deliver one the operator did not.
-# The daemon then refuses each bootstrap CommitLore observation, and one line says why without naming
-# any value. This delivers the pin; it does not make a bootstrap succeed.
-if [[ -z "${ACP_COMMITLORE_BINARY:-}" ]]; then
-  case "$commitlore_keychain_status" in
-    44)
-      if [[ -n "${ACP_RESOLVED_COMMITLORE_BINARY:-}" ]]; then
-        export ACP_COMMITLORE_BINARY="$ACP_RESOLVED_COMMITLORE_BINARY"
-      fi
-      ;;
-    0)
-      printf 'agentcpd launcher: the Keychain item ACP_COMMITLORE_BINARY is present but empty; the resolved pin is withheld and bootstrap CommitLore observations will refuse\n' >&2
-      ;;
-    *)
-      printf 'agentcpd launcher: the Keychain lookup for ACP_COMMITLORE_BINARY failed (security exit %s); the resolved pin is withheld and bootstrap CommitLore observations will refuse\n' \
-        "$commitlore_keychain_status" >&2
-      ;;
-  esac
-fi
-
 # The resident host provisioner. The daemon enables resident project provisioning only when
 # ACP_HOST_PROJECT_PROVISIONER names a script, and refuses every bootstrap as
 # BOOTSTRAP_ACTIVATION_INCOMPLETE without one, so this launcher always exports it.
@@ -724,11 +631,7 @@ start_job() {
     launchctl kickstart "$job"
   fi
   job_loaded || fail "launchd job $LABEL is not loaded after start"
-  # STARTUP_CAPACITY_REFRESH_BUDGET_MS (15s) covers the sequential provider refresh.
-  # The startup doctor then has CAPACITY_SWEEP_BUDGET_MS (45s) for global and role-scoped
-  # probes (each collector up to COLLECTOR_TIMEOUT_MS, 45s; non-interactive reads use
-  # NON_INTERACTIVE_TIMEOUT_MS, 20s), the swapUsage sysctl timeout (5s), and
-  # REPOSITORY_SWEEP_BUDGET_MS (20s): 15 + 45 + 5 + 20 = 85s. Allow 95s for
+  # The start no longer waits on its host and repository checks: they run once it serves. Allow 95s for
   # process launch, startup listeners, settling, and slow local work. Some startup
   # awaits have no aggregate deadline; this is an operational cap, not a proof that
   # every healthy configuration finishes within it.

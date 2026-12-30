@@ -80,12 +80,6 @@ export interface HermesAdmittedTurn {
   peerGrant: string | null;
 }
 
-/** The bounded audit fields for an admitted turn: two values, never the provenance object itself. */
-export const hermesTurnEvidence = (
-  turn: HermesAdmittedTurn | undefined,
-): { hermesPrincipal?: HermesAdmittedTurn["principal"]; hermesPeerGrant?: string | null } =>
-  turn === undefined ? {} : { hermesPrincipal: turn.principal, hermesPeerGrant: turn.peerGrant };
-
 const PRINCIPALS: ReadonlySet<unknown> = new Set(["owner", "peer"]);
 
 const refuse = (message: string): Decision<never> =>

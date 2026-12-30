@@ -3,15 +3,8 @@ import { createHash } from "node:crypto";
 import { promisify } from "node:util";
 
 import { sha256 } from "../core/digest.ts";
-import { type Decision, deny, fail } from "../core/errors.ts";
+import { fail } from "../core/errors.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
-import {
-  WorktreeAction,
-  WriteOperation,
-  type GuardRequest,
-  type ManagedWriteGuard,
-} from "../guard/managed-write-guard.ts";
-import { canonical } from "../guard/workspace-probe.ts";
 
 const exec = promisify(execFile);
 
@@ -28,47 +21,6 @@ export interface GitResult {
   stderr: string;
   exitCode: number;
 }
-
-/** Complete authorization carried by each ACP-owned Git mutation. */
-export interface GuardedGitEffect {
-  readonly guard: ManagedWriteGuard;
-  readonly request: GuardRequest;
-}
-
-const authorizeGitMutation = async (
-  authorization: GuardedGitEffect | undefined,
-  expectedTarget: string,
-  expectedAction: WorktreeAction,
-  cwd: string,
-  effect: () => Promise<GitResult>,
-): Promise<Decision<void>> => {
-  if (!authorization) {
-    return deny(ReasonCode.WRITE_REQUIRES_MANAGED_RUN, "Git worktree mutation requires guard authorization", {
-      expectedTarget,
-    });
-  }
-  if (authorization.request.operation !== WriteOperation.GIT_WORKTREE) {
-    return deny(ReasonCode.INVALID_ARGUMENT, "Git worktree API requires a GIT_WORKTREE authorization", {
-      operation: authorization.request.operation,
-    });
-  }
-  if (authorization.request.worktreeAction !== expectedAction) {
-    return deny(ReasonCode.WRITE_TARGET_RESOURCE_MISMATCH, "Git mutation action does not match the guard request", {
-      expectedAction,
-      authorizedAction: authorization.request.worktreeAction ?? null,
-    });
-  }
-  if (!authorization.request.targetPath || canonical(authorization.request.targetPath) !== canonical(expectedTarget)) {
-    return deny(ReasonCode.WRITE_TARGET_RESOURCE_MISMATCH, "Git mutation target does not match the guard request", {
-      expectedTarget: canonical(expectedTarget),
-      authorizedTarget: authorization.request.targetPath ?? null,
-    });
-  }
-  const authorized = await authorization.guard.authorize(authorization.request, async () => {
-    await effect();
-  });
-  return authorized;
-};
 
 /**
  * How long any one git invocation may take before it is killed.
@@ -313,9 +265,6 @@ const ISOLATED_CONFIG_ENV: NodeJS.ProcessEnv = {
   XDG_CONFIG_HOME: "/dev/null",
 };
 
-export const revParse =async (cwd: string, ref: string): Promise<string> =>
-  (await git(cwd, ["rev-parse", "--verify", `${ref}^{commit}`])).stdout.trim();
-
 export const tryRevParse = async (
   cwd: string,
   ref: string,
@@ -328,15 +277,8 @@ export const tryRevParse = async (
   return out.exitCode === 0 ? out.stdout.trim() : null;
 };
 
-/** Exact tree object of a commit — the canonical content identity of a candidate. */
-export const treeOf = async (cwd: string, ref: string): Promise<string> =>
-  (await git(cwd, ["rev-parse", `${ref}^{tree}`])).stdout.trim();
-
 export const toplevel = async (cwd: string): Promise<string> =>
   (await git(cwd, ["rev-parse", "--show-toplevel"])).stdout.trim();
-
-export const currentBranch = async (cwd: string): Promise<string> =>
-  (await git(cwd, ["rev-parse", "--abbrev-ref", "HEAD"])).stdout.trim();
 
 export const remoteUrl = async (cwd: string, remote = "origin"): Promise<string | null> => {
   const out = await git(cwd, ["remote", "get-url", remote], { allowFailure: true });
@@ -645,24 +587,6 @@ export const diffDigest = async (cwd: string, base: string, head: string, withhe
   sha256(await diffPatch(cwd, base, head, withheld));
 
 /**
- * #1232 — which of `paths` git itself treats as binary in the patch between two commits: its numstat
- * reports `-` for both counts, read with the same options as `diffPatch`, so the repository's
- * attributes decide exactly as they do there. Every path is a literal, root-relative pathspec.
- */
-export const binaryPaths = async (cwd: string, base: string, head: string, paths: readonly string[]): Promise<Set<string>> => {
-  if (paths.length === 0) return new Set();
-  const listed = await git(cwd, [
-    "diff", "--numstat", "-z", "--no-renames", ...PATCH_WITHOUT_PROGRAMS, `${base}..${head}`, "--", ...paths.map((path) => `:(top,literal)${path}`),
-  ]);
-  const binary = new Set<string>();
-  for (const record of listed.stdout.split("\0")) {
-    const [added, deleted, path] = record.split("\t");
-    if (added === "-" && deleted === "-" && path !== undefined && paths.includes(path)) binary.add(path);
-  }
-  return binary;
-};
-
-/**
  * The exact bytes of one blob, or null. Read as `latin1`, one character per byte, so binary content
  * survives; the object id is re-derived from those bytes, and only when it equals the id git named
  * are they the committed bytes. A blob larger than `GIT_OUTPUT_MAX_BYTES` cannot be read whole here.
@@ -695,102 +619,3 @@ export const fileAt = async (cwd: string, ref: string, path: string): Promise<st
   return out.exitCode === 0 ? out.stdout : null;
 };
 
-export const addWorktree = async (
-  cwd: string,
-  path: string,
-  ref: string,
-  authorization?: GuardedGitEffect,
-  /** `gitOptions` go before the subcommand: `--no-replace-objects` and `-c` overrides. */
-  options: { timeoutMs?: number; gitOptions?: readonly string[] } = {},
-): Promise<Decision<void>> => {
-  return authorizeGitMutation(
-    authorization,
-    path,
-    WorktreeAction.ADD,
-    cwd,
-    () => git(cwd, [...(options.gitOptions ?? []), "-c", "core.hooksPath=/dev/null", "worktree", "add", "--detach", path, ref], {
-      ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
-    }),
-  );
-};
-
-export const removeWorktree = async (
-  cwd: string,
-  path: string,
-  authorization?: GuardedGitEffect,
-  options: { timeoutMs?: number } = {},
-): Promise<Decision<void>> => {
-  return authorizeGitMutation(
-    authorization,
-    path,
-    WorktreeAction.REMOVE,
-    cwd,
-    () => git(cwd, ["worktree", "remove", "--force", path], {
-      allowFailure: true,
-      ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
-    }),
-  );
-};
-
-/**
- * Which worktrees git knows about, or a refusal.
- *
- * This used to answer `[]` for a nonzero exit, and an empty list is not "git has no worktrees" --
- * it is "nothing was read". Every reader here decides something about the filesystem from the
- * answer, and four of the five read absence as a fact:
- *
- *   verify/worktree.ts:65   create()   -- an id already in use looks free, so the CONFLICT guard
- *                                        passes and two runs can claim one path
- *   verify/worktree.ts:133  destroy()  -- the `remaining` check certifies ISOLATION_LOST did not
- *                                        happen, having observed nothing. This was reproduced by
- *                                        a merge-gate review on a repository with two real
- *                                        worktrees: exit 128, `fatal: detected dubious ownership`,
- *                                        listing `[]`, removal "verified"
- *   verify/worktree.ts:181  orphans()  -- reports a clean root, which the doctor prints as a
- *                                        finding's absence
- *   verify/worktree.ts:111  the post-add cleanup -- skips removing a tree whose integrity check
- *                                        just failed, which is the one thing that block exists
- *                                        to prevent. That site therefore treats a refusal as
- *                                        "presence unknown" and removes anyway
- *
- * `worktree list --porcelain` exits 0 in any work tree, listing at least the main one, so a
- * nonzero exit is never the shape of an empty repository. The #869 time bound already made the
- * signal, timeout and `ENOENT` shapes throw past `allowFailure`; a genuine nonzero exit -- 128 for
- * every git fatal -- was the one that still arrived here as data.
- */
-export const listWorktrees = async (cwd: string): Promise<Array<{ path: string; head: string }>> => {
-  const out = await git(cwd, ["worktree", "list", "--porcelain"], { allowFailure: true });
-  if (out.exitCode !== 0) {
-    // No stderr in evidence: it lands in audit rows, and git's message can carry a path the
-    // caller never supplied. The exit code is what distinguishes this from an empty listing.
-    fail(ReasonCode.INTERNAL_ERROR, "the git worktree listing did not complete, so which worktrees exist is unknown", {
-      cwd,
-      exitCode: out.exitCode,
-      probe: "worktree list --porcelain",
-    });
-  }
-  const entries: Array<{ path: string; head: string }> = [];
-  let path = "";
-  for (const line of out.stdout.split("\n")) {
-    if (line.startsWith("worktree ")) path = line.slice(9).trim();
-    else if (line.startsWith("HEAD ")) entries.push({ path, head: line.slice(5).trim() });
-  }
-  return entries;
-};
-
-export const pruneWorktrees = async (
-  cwd: string,
-  authorization?: GuardedGitEffect,
-  options: { timeoutMs?: number } = {},
-): Promise<Decision<void>> => {
-  return authorizeGitMutation(
-    authorization,
-    cwd,
-    WorktreeAction.PRUNE,
-    cwd,
-    () => git(cwd, ["worktree", "prune"], {
-      allowFailure: true,
-      ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
-    }),
-  );
-};

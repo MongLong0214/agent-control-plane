@@ -4,9 +4,8 @@ import type { Clock } from "../core/clock.ts";
 import { MCP_THROWN_REFUSAL_WRITER } from "../core/credential-shapes.ts";
 import { type AcpError, type Decision, acpError, allow, deny, isAcpError } from "../core/errors.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
-import { credentialBearingField, prohibitedDurableField } from "../db/audit.ts";
+import { credentialBearingField, prohibitedDurableField, storedFacts } from "../db/audit.ts";
 import type { Db } from "../db/database.ts";
-import { registryView } from "../db/registry-view.ts";
 import { McpMutationNotExecuted, runMcpReservedMutation } from "../ingress/ingress-guard.ts";
 
 /** Shape the MCP SDK expects from a tool callback; the index signature is its contract. */
@@ -130,35 +129,6 @@ export interface McpMutationRequest {
   answersInFlight?: boolean;
 }
 
-/** What the request a progress notice answers carried, and the way back to its caller. */
-export interface ProgressCarrier {
-  _meta?: { progressToken?: string | number };
-  sendNotification: (notification: {
-    method: "notifications/progress";
-    params: { progressToken: string | number; progress: number; message: string };
-  }) => Promise<void>;
-}
-
-/**
- * A `notifications/progress` sender for a long mutation's real steps, when its caller sent a progressToken;
- * undefined otherwise, so a caller that asked for none is sent none. A notice that cannot be sent (the
- * connection is gone) is dropped: the work and its stored result never depend on it.
- */
-export const progressNotifier = (carrier: ProgressCarrier): ((message: string) => void) | undefined => {
-  const progressToken = carrier._meta?.progressToken;
-  if (progressToken === undefined) return undefined;
-  let progress = 0;
-  return (message) => {
-    progress += 1;
-    try {
-      void carrier.sendNotification({ method: "notifications/progress", params: { progressToken, progress, message } })
-        .catch(() => undefined);
-    } catch {
-      // A closed transport can refuse synchronously as well.
-    }
-  };
-};
-
 /**
  * MCP request identity preserves string bytes, including CR/LF. Artifact canonicalJson
  * intentionally normalizes newlines and must not be used for mutation request identity.
@@ -227,7 +197,7 @@ export const createMcpMutationPort = (source: McpMutationSource): McpMutationPor
  */
 const thrownRefusal = (error: AcpError, db: Db, runId: string | null): ToolResult => {
   const full = { reasonCode: error.reasonCode, message: error.message, evidence: error.evidence };
-  const site = { writer: MCP_THROWN_REFUSAL_WRITER, runId, registry: registryView(db) };
+  const site = { writer: MCP_THROWN_REFUSAL_WRITER, runId, registry: storedFacts(db) };
   return credentialBearingField(full, 0, [], site) === null && prohibitedDurableField(full) === null
     ? respond(deny(error.reasonCode, error.message, error.evidence))
     : respond(deny(error.reasonCode, "the refusal's message or evidence is not kept: it held credential-shaped or private content", {}));

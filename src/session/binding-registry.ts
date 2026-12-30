@@ -1,32 +1,22 @@
 import { randomUUID } from "node:crypto";
-import { moveRunClaimsWithOwnerPin } from "../claims/claim-registry.ts";
 import type { Clock } from "../core/clock.ts";
 import { canonicalJson, digestOf, isDigest } from "../core/digest.ts";
 import { type Decision, allow, deny, fail } from "../core/errors.ts";
 import { newAssignmentId } from "../core/ids.ts";
-import { processStartedAt } from "../core/process-identity.ts";
 import { probeSessionLiveness } from "./session-liveness.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
 import type { AuditLog } from "../db/audit.ts";
 import type { Db } from "../db/database.ts";
 import { OUTBOX_LIFECYCLE, transition } from "../domain/lifecycles.ts";
-import { isTerminal } from "../domain/run-state.ts";
 import {
-  PRODUCER_ROLES,
   ROLE_SCOPE,
   Role,
   type RoleBinding,
-  type RunState,
   SessionLifecycle,
   roleKeyFor,
 } from "../domain/types.ts";
 import type { Outbox } from "../outbox/outbox.ts";
-import {
-  type PeerMessageCarryAuthority,
-  peerMessageCarrySuccessionOf,
-  peerMessageSuccessionIsProven,
-} from "../registry/canonical-self-claim.ts";
-import type { TaskGraph } from "../run/task-graph.ts";
+import type { PeerMessageCarryAuthority } from "../registry/canonical-self-claim.ts";
 import { servedHermesHeads } from "./hermes-target-head.ts";
 import type { SessionRegistry } from "./session-registry.ts";
 
@@ -133,25 +123,6 @@ export interface BindInput {
   restoreCeo?: { actorId: string; generation: number; sessionId: string; incarnation: string };
 }
 
-export const LIVE_RUN_STATES = [
-  "QUEUED",
-  "ACTIVE",
-  "BLOCKED",
-  "READY_FOR_CEO_REVIEW",
-  "CEO_APPROVED",
-  "MERGING",
-  "POST_MERGE_VERIFYING",
-  "REVISION_REQUIRED",
-  "AWAITING_HUMAN",
-] as const;
-
-/** The live runs `sessionId` owns, by id, in the same states `RunEngine.activeRunsOwnedBy` reads. */
-export const liveRunIdsOwnedBySession = (db: Pick<Db, "all">, sessionId: string): string[] =>
-  db.all<{ run_id: string }>(
-    `SELECT run_id FROM runs WHERE owner_session_id = ? AND state IN (${LIVE_RUN_STATES.map(() => "?").join(",")}) ORDER BY run_id`,
-    [sessionId, ...LIVE_RUN_STATES],
-  ).map((row) => row.run_id);
-
 /**
  * Role bindings and their generations (PRD §9.4, §15.7).
  *
@@ -161,7 +132,6 @@ export const liveRunIdsOwnedBySession = (db: Pick<Db, "all">, sessionId: string)
  * read the same maximum.
  */
 export class BindingRegistry {
-  #tasks: TaskGraph | null = null;
   readonly #switchListeners = new Set<(binding: Readonly<RoleBinding>) => void>();
 
   constructor(
@@ -171,11 +141,6 @@ export class BindingRegistry {
     private readonly sessions: SessionRegistry,
     private readonly outbox: Outbox,
   ) {}
-
-  /** Wired after construction because TaskGraph needs no binding registry dependency. */
-  attach(ports: { tasks?: TaskGraph }): void {
-    if (ports.tasks) this.#tasks = ports.tasks;
-  }
 
   /** Daemon-local authorities observe committed binds, revocations and same-generation moves. */
   onSwitch(listener: (binding: Readonly<RoleBinding>) => void): void {
@@ -250,8 +215,6 @@ export class BindingRegistry {
     return this.db.txDecision(() => {
       const key = this.resolveRoleKey(input);
       if (!key.allowed) return key as Decision<RoleBinding>;
-      const workerScope = this.#assertWorkerScope(input);
-      if (!workerScope.allowed) return workerScope as Decision<RoleBinding>;
       const roleKey = key.value;
       const session = this.sessions.get(input.sessionId);
       if (!session) return deny(ReasonCode.NOT_FOUND, "unknown session", { sessionId: input.sessionId });
@@ -275,8 +238,6 @@ export class BindingRegistry {
         ? this.restoredCeoActor(input)
         : this.actorOwning(claimedTarget);
       if (!reused.allowed) return reused as Decision<RoleBinding>;
-      const independent = this.assertReviewSeparation(input, reused.value);
-      if (!independent.allowed) return independent as Decision<RoleBinding>;
       // Plan a new id before verification so target authentication is the last pre-write step.
       const freshCandidate = `actor:${newAssignmentId()}`;
       const provisionalActorId = reused.value ?? freshCandidate;
@@ -368,9 +329,6 @@ export class BindingRegistry {
           input.mode ?? "PREFERRED", this.clock.nowIso(),
         ],
       );
-      // A generation bound here is not the renewal, so a reply held for an earlier one is never
-      // carried now: rejected in this transaction (`Outbox.rejectHeldEscalationRepliesForRole`).
-      this.outbox.rejectHeldEscalationRepliesForRole(roleKey, generation, "the role was bound again, not renewed");
       if (input.authenticatedTarget && targetBinding.value) {
         const attested = this.recordTargetAttestation({
           targetBindingId: targetBinding.value,
@@ -451,8 +409,6 @@ export class BindingRegistry {
     return this.db.txDecision(() => {
       const key = this.resolveRoleKey(input);
       if (!key.allowed) return key as Decision<RoleBinding>;
-      const workerScope = this.#assertWorkerScope(input);
-      if (!workerScope.allowed) return workerScope as Decision<RoleBinding>;
       const roleKey = key.value;
       const current = this.active(roleKey);
 
@@ -527,24 +483,6 @@ export class BindingRegistry {
         if (proof?.matched !== 1) effectiveConversation = "REPLACED";
       }
 
-      // A plain switch must not orphan work. If the outgoing binding still owns live runs,
-      // those runs would be pinned to a revoked generation: the old session is refused
-      // because its generation is gone, and the new one because the run still names the
-      // old tuple. Either drain first, or ask for an explicit takeover.
-      // A surviving conversation strands nothing: the binding is not replaced, so live runs stay
-      // pinned to the same tuple and the same generation. The guard below exists because a *new*
-      // generation would leave them owned by a revoked one — a condition this path cannot create.
-      if (current && effectiveConversation === "REPLACED") {
-        const orphaned = this.liveRunsOwnedBy(current);
-        if (orphaned.length > 0 && !input.takeover) {
-          return deny(
-            ReasonCode.SWITCHOVER_BLOCKED_ACTIVE_RUNS,
-            "the outgoing binding still owns live runs; drain them or request a takeover",
-            { roleKey, runs: orphaned.map((r) => r.run_id) },
-          );
-        }
-      }
-
       const session = this.sessions.get(input.sessionId);
       if (!session) return deny(ReasonCode.NOT_FOUND, "unknown session", { sessionId: input.sessionId });
       if (session.lifecycle !== SessionLifecycle.READY) {
@@ -552,11 +490,6 @@ export class BindingRegistry {
           sessionId: input.sessionId,
         });
       }
-      const actor = current && effectiveConversation === "SURVIVED"
-        ? this.db.get<{ actor_id: string }>("SELECT actor_id FROM assignments WHERE assignment_id = ?", [current.assignmentId])?.actor_id ?? null
-        : null;
-      const independent = this.assertReviewSeparation(input, actor);
-      if (!independent.allowed) return independent as Decision<RoleBinding>;
       // #493 — the counterpart survived, so only its runtime moves. The binding is not
       // rewritten, which is why `binding_generation` cannot advance here: there is no new row
       // to carry a generation. Holding a generation across a rewrite would have meant weakening
@@ -663,24 +596,6 @@ export class BindingRegistry {
           input.mode ?? "PREFERRED", this.clock.nowIso(),
         ],
       );
-      // Not the renewal, whether or not the previous binding was still active: a reply held for an
-      // earlier generation can never be carried now, so it is rejected in this transaction.
-      this.outbox.rejectHeldEscalationRepliesForRole(roleKey, generation, "the role was replaced, not renewed");
-
-      // A takeover repoints the live runs in the *same* transaction, so a crash cannot
-      // leave a run pinned to a revoked generation.
-      let repointed = 0;
-      if (current && input.takeover) {
-        const to = { roleKey, sessionId: input.sessionId, generation, incarnation: session.incarnation };
-        const repointable = this.#liveRunsRepointable(current, to);
-        if (!repointable.allowed) return repointable as Decision<RoleBinding>;
-        const moved = this.#repointLiveRuns(current, to);
-        repointed = moved.repointed;
-        for (const runId of moved.runIds) {
-          this.#tasks?.abandonStaleExecutions(runId, generation, `binding takeover: ${input.reason}`);
-        }
-      }
-
       const fence = current
         ? this.outbox.retargetOrReject(
             roleKey,
@@ -709,7 +624,6 @@ export class BindingRegistry {
           toGeneration: generation,
           retargeted: fence.retargeted.length,
           rejected: fence.rejected.length,
-          runsRepointed: repointed,
           takeover: Boolean(input.takeover),
         },
       });
@@ -816,45 +730,6 @@ export class BindingRegistry {
   }
 
   /**
-   * #512 — a WORKER's run and project are its task's, read here inside the transaction that binds
-   * or switches it. A caller-supplied `runId` or `projectId` that is not the task's is refused: the
-   * managed write guard reads the row's `run_id`, and retirement reads the task's, so a row whose two
-   * disagree would let one run's end revoke another run's live worker. A task with no row has
-   * nothing to derive from and is left as it was.
-   *
-   * And a task whose run has ended gets no WORKER: retirement revokes a terminal run's WORKERs in the
-   * transaction that ends it, so whichever of the two transactions commits first, no WORKER of an
-   * ended run is ACTIVE after both. Only WORKER is fenced here; no other role reads its run this way.
-   */
-  #assertWorkerScope(input: BindInput): Decision<void> {
-    if (input.role !== Role.WORKER || !input.taskId) return allow(ReasonCode.OK, undefined);
-    const task = this.db.get<{ run_id: string; project_id: string | null; state: RunState | null }>(
-      `SELECT t.run_id, r.project_id, r.state FROM tasks t LEFT JOIN runs r ON r.run_id = t.run_id WHERE t.task_id = ?`,
-      [input.taskId],
-    );
-    if (!task) return allow(ReasonCode.OK, undefined);
-    const runConflict = (input.runId ?? null) !== null && input.runId !== task.run_id;
-    const projectConflict = (input.projectId ?? null) !== null && input.projectId !== task.project_id;
-    if (runConflict || projectConflict) {
-      return deny(ReasonCode.WRITE_TARGET_OUTSIDE_RUN_SCOPE, "a WORKER's run and project are its task's", {
-        taskId: input.taskId,
-        runId: input.runId ?? null,
-        projectId: input.projectId ?? null,
-        taskRunId: task.run_id,
-        taskProjectId: task.project_id,
-      });
-    }
-    if (task.state !== null && isTerminal(task.state)) {
-      return deny(ReasonCode.RUN_ALREADY_TERMINAL, "the WORKER's run has ended; it is not bound again", {
-        taskId: input.taskId,
-        runId: task.run_id,
-        state: task.state,
-      });
-    }
-    return allow(ReasonCode.OK, undefined);
-  }
-
-  /**
    * One actor can serve several active roles. A pointer write moves all of them, even when only
    * the initiating role receives a new generation. Record each sibling's move in that same
    * transaction, before replacing the pointer, so v51 cannot revive its anchor after S→T→S.
@@ -904,14 +779,6 @@ export class BindingRegistry {
     roleKey: string,
     reason: string,
     options: {
-      allowBlockedRuns?: boolean;
-      /**
-       * #246 C1b — also admit runs held for a revision or a human (REVISION_REQUIRED,
-       * AWAITING_HUMAN) besides BLOCKED: states in which the owner does no work until someone
-       * releases the hold. Only continuity's revocation of a provisioned session whose credential
-       * this daemon lost passes it, and that session's recovery gives the same owner back.
-       */
-      allowHeldRuns?: boolean;
       /**
        * Leave this generation's queued, never-carried peer messages addressed to the outgoing
        * runtime PENDING instead of rejecting them (`Outbox.retargetOrReject`'s hold). Only the
@@ -922,26 +789,6 @@ export class BindingRegistry {
        * carry record says an earlier restart already carried them.
        */
       holdPeerMessagesForSameActorSuccessor?: { readonly alreadyCarried: string[] };
-      /**
-       * Leave this generation's live runs pinned to it instead of refusing
-       * REVOCATION_BLOCKED_ACTIVE_RUNS, and name every one in `runIds`. Only the canonical
-       * self-claim's dead-predecessor recovery passes it, because it binds the same actor's next
-       * generation in the same transaction and then moves exactly these runs to it with
-       * `repointLiveRunsToSameActorSuccessor`, which refuses unless the succession is proven and no
-       * worker execution of those runs is still RUNNING; that refusal rolls the revoke back with the
-       * claim, and so does the claim's own check before commit that this generation owns no live run
-       * any more (`liveRunIdsOwnedBy`). Every other revoke refuses as before.
-       */
-      liveRunsForSameActorSuccessor?: { readonly runIds: string[] };
-      /**
-       * Hold this generation's PENDING, unclaimed ESCALATION_REPLY rows instead of rejecting them
-       * (`Outbox.retargetOrReject`'s escalation-reply hold), for the same session's renewal of the
-       * run's owner at the next generation to carry once (`RunEngine.restoreRecoveredBootstrapOwner`).
-       * Only continuity's revocation of a BOOTSTRAP_CTO it will recover passes it: a recoverable
-       * generation replacement. Every other revoke — a run's end, an abandoned recovery, a release
-       * — rejects them as before.
-       */
-      holdEscalationRepliesForRenewal?: boolean;
       /**
        * Further facts for this revocation's BINDING_REVOKED record, beside `reason` and `generation`,
        * which it never replaces. Continuity's runtime-loss revocation names the refused failover's
@@ -969,20 +816,6 @@ export class BindingRegistry {
           currentGeneration: current.bindingGeneration,
         });
       }
-      const ownedRuns = this.liveRunsOwnedBy(current);
-      const held: readonly string[] = options.allowHeldRuns
-        ? ["BLOCKED", "REVISION_REQUIRED", "AWAITING_HUMAN"]
-        : options.allowBlockedRuns ? ["BLOCKED"] : [];
-      const successorRuns = options.liveRunsForSameActorSuccessor;
-      successorRuns?.runIds.push(...ownedRuns.map((run) => run.run_id));
-      const orphaned = successorRuns ? [] : ownedRuns.filter((run) => !held.includes(run.state));
-      if (orphaned.length > 0) {
-        return deny(
-          ReasonCode.REVOCATION_BLOCKED_ACTIVE_RUNS,
-          "the active binding owns live runs and cannot be revoked without a takeover",
-          { roleKey, runs: orphaned.map((run) => run.run_id) },
-        );
-      }
       this.db.run(
         `UPDATE assignments SET status = 'REVOKED', revoked_at = ?, revoked_reason = ?
           WHERE assignment_id = ?`,
@@ -993,19 +826,14 @@ export class BindingRegistry {
         current.bindingGeneration,
         current.bindingGeneration,
         current.sessionId,
-        {
-          ...(options.holdPeerMessagesForSameActorSuccessor === undefined
-            ? {}
-            : {
-              holdPeerMessagesAddressedTo: {
-                sessionId: current.sessionId,
-                alreadyCarried: options.holdPeerMessagesForSameActorSuccessor.alreadyCarried,
-              },
-            }),
-          ...(options.holdEscalationRepliesForRenewal === true && current.role === Role.BOOTSTRAP_CTO
-            ? { holdEscalationRepliesForRenewal: true }
-            : {}),
-        },
+        options.holdPeerMessagesForSameActorSuccessor === undefined
+          ? {}
+          : {
+            holdPeerMessagesAddressedTo: {
+              sessionId: current.sessionId,
+              alreadyCarried: options.holdPeerMessagesForSameActorSuccessor.alreadyCarried,
+            },
+          },
       );
       // Nothing to retarget onto — everything pending for a revoked role is stale.
       for (const id of fence.retargeted) {
@@ -1038,234 +866,6 @@ export class BindingRegistry {
     alreadyCarried: readonly string[] = [],
   ): { retargeted: string[]; rejected: string[] } {
     return this.outbox.carryPeerMessagesToSameActorSuccessor(authority, alreadyCarried);
-  }
-
-  /**
-   * The second half of `revoke`'s `liveRunsForSameActorSuccessor`: the §10.3 takeover's run repoint
-   * (`#repointLiveRuns`) for one same-conversation canonical restart, with the moved runs' HELD
-   * resource claims. Executions are neither abandoned nor carried here: while any execution of a moved
-   * run is still RUNNING, or a candidate pipeline attempt still holds one, this refuses
-   * PREDECESSOR_WORKER_TURN_IN_FLIGHT, so the daemon-owned turn or attempt ends under the generation
-   * that started it and its result is kept for the next claim. Only the runs' owner pin and their
-   * claims' owner move; the run, its tasks, executions, contract, candidate and reviews are left
-   * exactly as they are, and no review is passed.
-   *
-   * The succession comes from the self-claim's authority, never from the caller, and is proven again
-   * here against this transaction's rows (`peerMessageSuccessionIsProven`: same actor, conversation
-   * UUID, role, project and Buzz identity, N to N + 1, and the predecessor's DEAD DEAD_BINDING_RECOVERED
-   * row), not taken from the answer frozen when the authority was minted; unproven, this refuses
-   * REVOCATION_BLOCKED_ACTIVE_RUNS, the refusal the revoke would have given. Exactly the runs the revoke
-   * named are moved, or nothing is. It runs only inside the caller's (the claim's) transaction.
-   */
-  repointLiveRunsToSameActorSuccessor(
-    authority: PeerMessageCarryAuthority,
-    runIds: readonly string[],
-  ): Decision<{ runIds: string[]; claims: Array<{ claimId: string; runId: string }> }> {
-    if (!this.db.inTransaction) {
-      return fail(ReasonCode.COMPLETION_AUTHORITY_DENIED, "a live-run takeover requires the self-claim's transaction", {});
-    }
-    return this.db.txDecision(() => {
-      const succession = peerMessageCarrySuccessionOf(authority, this.db);
-      if (succession === null || !peerMessageSuccessionIsProven(this.db, succession)) {
-        return deny(
-          ReasonCode.REVOCATION_BLOCKED_ACTIVE_RUNS,
-          "the released binding owns live runs and its successor is not proven to be the same conversation",
-          { roleKey: succession?.roleKey ?? null, runs: [...runIds] },
-        );
-      }
-      const from = {
-        roleKey: succession.roleKey,
-        boundSessionId: succession.fromSessionId,
-        bindingGeneration: succession.fromGeneration,
-      };
-      const owned = this.liveRunsOwnedBy(from).map((run) => run.run_id).sort();
-      if (owned.join("\n") !== [...runIds].sort().join("\n")) {
-        return deny(ReasonCode.CONFLICT, "the released generation's live runs changed before they could be moved", {
-          roleKey: succession.roleKey,
-          expected: [...runIds],
-          found: owned,
-        });
-      }
-      // Work the predecessor generation still has in flight on a moved run: a RUNNING worker execution,
-      // or a candidate pipeline attempt that still holds the run (RUNNING, unexpired, under exactly the
-      // run's pinned owner), whose verification and review would be refused once the pin moves. An
-      // expired attempt no longer holds the run whatever this does, so it does not hold the claim back.
-      const runList = owned.map(() => "?").join(",");
-      const inFlight = owned.length === 0 ? [] : this.db.all<{
-        kind: string; id: string; run_id: string; runtime_managed: number | null;
-      }>(
-        `SELECT 'EXECUTION' AS kind, execution_id AS id, run_id, runtime_managed FROM task_executions
-          WHERE status = 'RUNNING' AND run_id IN (${runList})
-         UNION ALL
-         SELECT 'PIPELINE_ATTEMPT' AS kind, attempt_id AS id, run_id, NULL AS runtime_managed FROM candidate_pipeline_attempts
-          WHERE state = 'RUNNING' AND deadline_at > ? AND owner_session_id = ? AND owner_binding_generation = ?
-            AND run_id IN (${runList})
-         ORDER BY kind, id`,
-        [...owned, this.clock.nowIso(), from.boundSessionId, from.bindingGeneration, ...owned],
-      );
-      if (inFlight.length > 0) {
-        return deny(
-          ReasonCode.PREDECESSOR_WORKER_TURN_IN_FLIGHT,
-          "the predecessor generation still has a worker turn or a candidate pipeline attempt in flight; the claim waits for it to end",
-          {
-            roleKey: succession.roleKey,
-            runs: [...new Set(inFlight.map((row) => row.run_id))],
-            // An execution says whether a runtime runs it (`runtimeManaged`): a daemon-run turn ends by
-            // itself, a CTO-reported receipt (false) only through its owner's task_receipt_submit or the
-            // next daemon restart.
-            inFlight: inFlight.map((row) => ({
-              kind: row.kind, id: row.id, runId: row.run_id,
-              ...(row.runtime_managed === null ? {} : { runtimeManaged: row.runtime_managed === 1 }),
-            })),
-          },
-        );
-      }
-      // Every refusal is above: the update below matches exactly the rows `owned` read, in this
-      // transaction, so it moves all of them.
-      const to = {
-        roleKey: succession.roleKey,
-        sessionId: succession.toSessionId,
-        generation: succession.toGeneration,
-        incarnation: succession.toSessionIncarnation,
-      };
-      const moved = this.#repointLiveRuns(from, to);
-      // The moved runs' claims follow their owner pin (`moveRunClaimsWithOwnerPin`). Safe here only: the
-      // refusal above means no turn or attempt of these runs is in flight.
-      const claims = moveRunClaimsWithOwnerPin(
-        this.db,
-        { sessionId: from.boundSessionId, generation: from.bindingGeneration },
-        to,
-        owned,
-      );
-      return allow(ReasonCode.OK, { runIds: moved.runIds, claims });
-    });
-  }
-
-  /**
-   * v57 — the run hand-over of a CEO canonical entitlement transfer, at the new conversation's first
-   * self-claim and only inside that claim's transaction: every live run pinned to one of `from` (the
-   * transferred-away conversation's generations of `roleKey`) moves to `to` (`#repointLiveRuns`), with its
-   * HELD and EXPIRED claims (`moveRunClaimsWithOwnerPin`). The new conversation is another actor, so no
-   * same-actor succession is asked for: the transfer record the caller consumes in the same transaction is
-   * the authority. Refused PREDECESSOR_WORKER_TURN_IN_FLIGHT while an execution of one of those runs is
-   * RUNNING, or a candidate pipeline attempt of one still holds it (RUNNING and unexpired), so that work
-   * ends under the generation that started it. Only owner pins and claim owners move; the runs, their
-   * tasks, executions, evidence and audit history are left as they are.
-   */
-  repointLiveRunsToTransferSuccessor(
-    roleKey: string,
-    from: ReadonlyArray<{ readonly sessionId: string; readonly generation: number }>,
-    to: { readonly sessionId: string; readonly generation: number; readonly incarnation: string },
-  ): Decision<{
-    runIds: string[];
-    from: Array<{ runId: string; sessionId: string; generation: number }>;
-    claims: Array<{ claimId: string; runId: string; fromGeneration: number }>;
-  }> {
-    if (!this.db.inTransaction) {
-      return fail(ReasonCode.COMPLETION_AUTHORITY_DENIED, "a transfer's run hand-over requires the self-claim's transaction", {});
-    }
-    return this.db.txDecision(() => {
-      const owned = from.flatMap((generation) =>
-        this.liveRunsOwnedBy({ roleKey, boundSessionId: generation.sessionId, bindingGeneration: generation.generation })
-          .map((run) => run.run_id));
-      if (owned.length > 0) {
-        const runList = owned.map(() => "?").join(",");
-        const inFlight = this.db.all<{ kind: string; id: string; run_id: string }>(
-          `SELECT 'EXECUTION' AS kind, execution_id AS id, run_id FROM task_executions
-            WHERE status = 'RUNNING' AND run_id IN (${runList})
-           UNION ALL
-           SELECT 'PIPELINE_ATTEMPT' AS kind, attempt_id AS id, run_id FROM candidate_pipeline_attempts
-            WHERE state = 'RUNNING' AND deadline_at > ? AND run_id IN (${runList})
-           ORDER BY kind, id`,
-          [...owned, this.clock.nowIso(), ...owned],
-        );
-        if (inFlight.length > 0) {
-          return deny(
-            ReasonCode.PREDECESSOR_WORKER_TURN_IN_FLIGHT,
-            "the transferred-away conversation still has a worker turn or a candidate pipeline attempt in flight; the claim waits for it to end",
-            { roleKey, inFlight: inFlight.map((row) => ({ kind: row.kind, id: row.id, runId: row.run_id })) },
-          );
-        }
-      }
-      const runIds: string[] = [];
-      const movedFrom: Array<{ runId: string; sessionId: string; generation: number }> = [];
-      const claims: Array<{ claimId: string; runId: string; fromGeneration: number }> = [];
-      for (const generation of from) {
-        const moved = this.#repointLiveRuns(
-          { roleKey, boundSessionId: generation.sessionId, bindingGeneration: generation.generation },
-          { roleKey, sessionId: to.sessionId, generation: to.generation, incarnation: to.incarnation },
-        );
-        runIds.push(...moved.runIds);
-        movedFrom.push(...moved.runIds.map((runId) => ({ runId, sessionId: generation.sessionId, generation: generation.generation })));
-        claims.push(...moveRunClaimsWithOwnerPin(this.db, generation, to, moved.runIds)
-          .map((claim) => ({ ...claim, fromGeneration: generation.generation })));
-      }
-      return allow(ReasonCode.OK, { runIds, from: movedFrom, claims });
-    });
-  }
-
-  /**
-   * The live runs `binding` still owns, by id. The self-claim asks it last, before its commit, for the
-   * generation it released with `liveRunsForSameActorSuccessor`: one still owning a live run refuses
-   * the claim, whatever the steps between said.
-   */
-  liveRunIdsOwnedBy(binding: Pick<RoleBinding, "roleKey" | "boundSessionId" | "bindingGeneration">): string[] {
-    return this.liveRunsOwnedBy(binding).map((run) => run.run_id);
-  }
-
-  /**
-   * §10.3 — whether `from`'s live runs can be moved onto `to.generation`: refused while a stale
-   * RUNNING execution has no task graph to abandon it. Read-only, so a caller refuses before it writes.
-   */
-  #liveRunsRepointable(
-    from: Pick<RoleBinding, "roleKey" | "boundSessionId" | "bindingGeneration">,
-    to: { roleKey: string; generation: number },
-  ): Decision<void> {
-    const affectedRuns = this.liveRunsOwnedBy(from);
-    const staleExecutions = affectedRuns.flatMap((affected) => this.db.all<{ execution_id: string }>(
-      `SELECT execution_id FROM task_executions
-        WHERE run_id = ? AND status = 'RUNNING' AND owner_binding_generation <> ?`,
-      [affected.run_id, to.generation],
-    ));
-    if (staleExecutions.length > 0 && !this.#tasks) {
-      return deny(
-        ReasonCode.BINDING_GENERATION_STALE,
-        "takeover cannot repoint live runs until stale executions can be abandoned",
-        {
-          roleKey: to.roleKey,
-          runs: affectedRuns.map((run) => run.run_id),
-          executions: staleExecutions.map((execution) => execution.execution_id),
-        },
-      );
-    }
-    return allow(ReasonCode.OK, undefined);
-  }
-
-  /**
-   * §10.3 — repoints every live run `from` owns onto `to`, in the caller's transaction, so a crash
-   * cannot leave a run pinned to a revoked generation. Only the owner pin: `switchTo`'s takeover then
-   * abandons the stale executions itself, and `repointLiveRunsToSameActorSuccessor` refuses while any
-   * is still RUNNING instead. Each caller asks `#liveRunsRepointable` or refuses first.
-   */
-  #repointLiveRuns(
-    from: Pick<RoleBinding, "roleKey" | "boundSessionId" | "bindingGeneration">,
-    to: { roleKey: string; sessionId: string; generation: number; incarnation: string },
-  ): { runIds: string[]; repointed: number } {
-    const affectedRuns = this.liveRunsOwnedBy(from);
-    const repointed = this.db.run(
-      `UPDATE runs SET owner_session_id = ?, owner_binding_generation = ?,
-                       owner_session_incarnation = ?, owner_role_key = ?
-        WHERE owner_session_id = ? AND owner_binding_generation = ? AND owner_role_key = ?
-          AND state IN (${LIVE_RUN_STATES.map(() => "?").join(",")})`,
-      [
-        // Both sides are identity: the new row's own binding-time runtime, and the outgoing
-        // binding's. `current.sessionId` is the live view and would fail to match the tuple
-        // the run actually holds (#493).
-        to.sessionId, to.generation, to.incarnation, to.roleKey,
-        from.boundSessionId, from.bindingGeneration, from.roleKey, ...LIVE_RUN_STATES,
-      ],
-    ).changes;
-    return { runIds: affectedRuns.map((run) => run.run_id), repointed };
   }
 
   active(roleKey: string): RoleBinding | null {
@@ -1322,226 +922,6 @@ export class BindingRegistry {
         sessionId,
       ])
       .map(hydrate);
-  }
-
-  /**
-   * CP-HI-04 producer set for a run: primary/bootstrap CTO, workers, and any
-   * non-blind reviewer. Project-scoped PRIMARY_CTO assignments are included for the
-   * run's whole dispatched lifetime, so a takeover never erases the outgoing producer.
-   */
-  producerSessions(runId: string): Set<string> {
-    const history = this.producerHistory(runId);
-    if (history.allowed) return history.value;
-    return fail(history.reasonCode, history.message, history.evidence);
-  }
-
-  private producerHistory(runId: string): Decision<Set<string>> {
-    const run = this.db.get<{
-      project_id: string | null;
-      dispatched_at: string | null;
-      ended_at: string | null;
-      owner_session_id: string | null;
-      owner_binding_generation: number | null;
-      owner_role_key: string | null;
-    }>(
-      `SELECT project_id, dispatched_at, ended_at, owner_session_id, owner_binding_generation, owner_role_key
-         FROM runs WHERE run_id = ?`,
-      [runId],
-    );
-    if (!run) return deny(ReasonCode.NOT_FOUND, "unknown run", { runId });
-    if (
-      !run.dispatched_at ||
-      !run.owner_session_id ||
-      run.owner_binding_generation === null ||
-      !run.owner_role_key
-    ) {
-      return deny(
-        ReasonCode.PRODUCER_HISTORY_UNAVAILABLE,
-        "the run has no complete dispatched owner tuple from which producer history can be reconstructed",
-        { runId },
-      );
-    }
-
-    const rows = this.db.all<{ session_id: string; live_session_id: string | null }>(
-      `SELECT DISTINCT a.session_id, c.current_session_id AS live_session_id FROM assignments a
-        LEFT JOIN conversational_actors c ON c.actor_id = a.actor_id
-        WHERE (a.run_id = ? OR a.task_id IN (SELECT task_id FROM tasks WHERE run_id = ?))
-          AND a.role IN (${PRODUCER_ROLES.map(() => "?").join(",")})`,
-      [runId, runId, ...PRODUCER_ROLES],
-    );
-    const set = new Set(rows.flatMap((row) => row.live_session_id ? [row.session_id, row.live_session_id] : [row.session_id]));
-
-    // PRIMARY_CTO is project-scoped. Its immutable assignment history therefore has to
-    // be intersected with the run lifetime rather than merely inspecting current owner.
-    if (run.project_id) {
-      const until = run.ended_at ?? this.clock.nowIso();
-      for (const row of this.db.all<{ session_id: string; live_session_id: string | null }>(
-        `SELECT DISTINCT a.session_id, c.current_session_id AS live_session_id FROM assignments a
-          LEFT JOIN conversational_actors c ON c.actor_id = a.actor_id
-          WHERE a.project_id = ? AND a.role = 'PRIMARY_CTO'
-            AND a.created_at <= ? AND (a.revoked_at IS NULL OR a.revoked_at >= ?)`,
-        [run.project_id, until, run.dispatched_at],
-      )) {
-        set.add(row.session_id);
-        if (row.live_session_id) set.add(row.live_session_id);
-      }
-    }
-
-    const owner = this.db.get<{ role: Role }>(
-      `SELECT role FROM assignments
-        WHERE role_key = ? AND binding_generation = ? AND session_id = ?`,
-      [run.owner_role_key, run.owner_binding_generation, run.owner_session_id],
-    );
-    if (!owner || !PRODUCER_ROLES.includes(owner.role)) {
-      return deny(
-        ReasonCode.PRODUCER_HISTORY_UNAVAILABLE,
-        "the run owner cannot be matched to an immutable producer binding",
-        {
-          runId,
-          roleKey: run.owner_role_key,
-          bindingGeneration: run.owner_binding_generation,
-          sessionId: run.owner_session_id,
-        },
-      );
-    }
-    set.add(run.owner_session_id);
-
-    const workers = this.workerProducerHistory(runId);
-    if (!workers.allowed) return workers;
-    for (const sessionId of workers.value) set.add(sessionId);
-    return allow(ReasonCode.OK, set);
-  }
-
-  /**
-   * CP-HI-04 worker provenance supplements the immutable WORKER bindings already in the
-   * producer set with execution rows, rather than trusting a caller to fill
-   * `worker_session_id`. A null receipt can still identify the worker through its durable
-   * process id; if it has neither that match nor a task-scoped WORKER binding, reviewer
-   * admission must fail closed rather than treating the run as producer-free.
-   */
-  private workerProducerHistory(runId: string): Decision<Set<string>> {
-    const workers = new Set<string>();
-    const executions = this.db.all<{
-      execution_id: string;
-      task_id: string;
-      worker_session_id: string | null;
-      worker_process_id: number | null;
-    }>(
-      `SELECT execution_id, task_id, worker_session_id, worker_process_id
-         FROM task_executions WHERE run_id = ?`,
-      [runId],
-    );
-
-    for (const execution of executions) {
-      const boundWorkers = this.db.all<{ session_id: string }>(
-        `SELECT DISTINCT session_id FROM assignments
-          WHERE role = ? AND task_id = ?`,
-        [Role.WORKER, execution.task_id],
-      );
-      // #505 — a pid alone does not identify a process. Pids are reused, and resolving one to a
-      // session here decides who counts as a producer: if the real producer stops matching, it
-      // can be admitted as its own blind reviewer, which is CP-HI-04 defeated. Matching the
-      // recorded start time as well makes a reused pid resolve to nothing instead of to the
-      // wrong session — unverifiable is the fail-closed answer, not a match.
-      const workerProcessIdentity =
-        execution.worker_process_id === null ? null : processStartedAt(execution.worker_process_id);
-      const processWorkers = execution.worker_process_id === null || workerProcessIdentity === null
-        ? []
-        : this.db.all<{ session_id: string }>(
-            `SELECT DISTINCT session_id FROM sessions
-              WHERE os_pid = ? AND os_process_started_at = ?`,
-            [execution.worker_process_id, workerProcessIdentity],
-          );
-      for (const binding of boundWorkers) workers.add(binding.session_id);
-      for (const processWorker of processWorkers) workers.add(processWorker.session_id);
-      if (execution.worker_session_id) workers.add(execution.worker_session_id);
-
-      if (!execution.worker_session_id && boundWorkers.length === 0 && processWorkers.length === 0) {
-        return deny(
-          ReasonCode.PRODUCER_HISTORY_UNAVAILABLE,
-          "worker execution has no recorded worker session, process identity, or task-scoped WORKER binding",
-          {
-            runId,
-            executionId: execution.execution_id,
-            taskId: execution.task_id,
-          },
-        );
-      }
-    }
-    return allow(ReasonCode.OK, workers);
-  }
-
-  assertReviewerIndependence(runId: string, sessionId: string): Decision<void> {
-    // A directly recorded producer is already disqualifying even when an older fixture
-    // or migrated row lacks enough owner history to reconstruct the whole set.
-    const directlyRecorded = this.db.get<{ session_id: string }>(
-      `SELECT session_id FROM assignments
-        WHERE session_id = ?
-          AND (run_id = ? OR task_id IN (SELECT task_id FROM tasks WHERE run_id = ?))
-          AND role IN (${PRODUCER_ROLES.map(() => "?").join(",")})
-        UNION
-       SELECT worker_session_id AS session_id FROM task_executions
-        WHERE worker_session_id = ? AND run_id = ?
-        LIMIT 1`,
-      [sessionId, runId, runId, ...PRODUCER_ROLES, sessionId, runId],
-    );
-    if (directlyRecorded) {
-      return deny(
-        ReasonCode.REVIEWER_SESSION_IS_PRODUCER,
-        "candidate reviewer session belongs to the run's producer set",
-        { runId, sessionId, producers: [sessionId] },
-      );
-    }
-
-    const producerHistory = this.producerHistory(runId);
-    if (!producerHistory.allowed) return producerHistory as Decision<void>;
-    const producers = producerHistory.value;
-    if (producers.has(sessionId)) {
-      return deny(
-        ReasonCode.REVIEWER_SESSION_IS_PRODUCER,
-        "candidate reviewer session belongs to the run's producer set",
-        { runId, sessionId, producers: [...producers] },
-      );
-    }
-    return allow(ReasonCode.OK, undefined);
-  }
-
-  /** A reviewer and an implementer remain separate on the same run, across role reuse. */
-  private assertReviewSeparation(input: BindInput, movedActorId: string | null): Decision<void> {
-    const roles = [input, ...this.db.all<{ role: Role; runId: string | null; taskId: string | null }>(
-      `SELECT role, run_id AS runId, task_id AS taskId FROM assignments
-        WHERE status = 'ACTIVE' AND actor_id = ?`, [movedActorId],
-    )];
-    for (const held of roles) {
-      const runId = held.runId ?? (held.taskId
-        ? this.db.get<{ run_id: string }>("SELECT run_id FROM tasks WHERE task_id = ?", [held.taskId])?.run_id
-        : null);
-      if (!runId) continue;
-      if (held.role === Role.BLIND_REVIEWER) {
-        const independent = this.assertReviewerIndependence(runId, input.sessionId);
-        if (!independent.allowed) return independent;
-      }
-      if (held.role === Role.WORKER && this.db.get(
-        `SELECT 1 FROM assignments reviewer
-          JOIN assignments served ON served.actor_id = reviewer.actor_id
-          LEFT JOIN conversational_actors c ON c.actor_id = reviewer.actor_id
-          WHERE reviewer.role = 'BLIND_REVIEWER' AND reviewer.run_id = ?
-            AND (served.session_id = ? OR c.current_session_id = ? OR reviewer.actor_id = ?
-              OR EXISTS (SELECT 1 FROM audit_events move
-                WHERE move.kind = 'BINDING_RUNTIME_MOVED' AND move.role_key = served.role_key AND move.session_id = ?))`,
-        [runId, input.sessionId, input.sessionId, movedActorId, input.sessionId],
-      )) {
-        return deny(ReasonCode.WORKER_SESSION_NOT_INDEPENDENT, "a reviewer cannot become a worker on the same run", {
-          runId, sessionId: input.sessionId,
-        });
-      }
-    }
-    return allow(ReasonCode.OK, undefined);
-  }
-
-  assertHeldAlone(binding: RoleBinding): Decision<void> {
-    const actorId = this.db.get<{ actor_id: string }>("SELECT actor_id FROM assignments WHERE assignment_id = ?", [binding.assignmentId])?.actor_id ?? null;
-    return this.assertReviewSeparation(binding, actorId);
   }
 
   assertFinalCeoIndependence(_runId: string, _ceoSessionId: string): Decision<void> {
@@ -2069,17 +1449,6 @@ export class BindingRegistry {
       [roleKey],
     );
     return (row?.maximum ?? 0) + 1;
-  }
-
-  private liveRunsOwnedBy(
-    binding: Pick<RoleBinding, "roleKey" | "boundSessionId" | "bindingGeneration">,
-  ): Array<{ run_id: string; state: string }> {
-    return this.db.all<{ run_id: string; state: string }>(
-      `SELECT run_id, state FROM runs
-        WHERE owner_session_id = ? AND owner_binding_generation = ? AND owner_role_key = ?
-          AND state IN (${LIVE_RUN_STATES.map(() => "?").join(",")})`,
-      [binding.boundSessionId, binding.bindingGeneration, binding.roleKey, ...LIVE_RUN_STATES],
-    );
   }
 }
 

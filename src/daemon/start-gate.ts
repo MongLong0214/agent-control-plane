@@ -6,8 +6,7 @@ import { dirname, join } from "node:path";
 import { systemClock } from "../core/clock.ts";
 import { type Decision, deny } from "../core/errors.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
-import { aggregate, gitHubGateFindings, type DoctorStatus, type Finding } from "../doctor/doctor.ts";
-import { TrustedCredentialStore } from "../github/credential-store.ts";
+import { aggregate, type DoctorStatus, type Finding } from "../doctor/doctor.ts";
 import { ensurePrivateDirectory } from "../db/state-preflight.ts";
 import { backoffSecondsFor, countStartupFailure, readCrashLoopFile } from "./crash-loop.ts";
 import { SingleInstanceLock } from "../db/single-instance.ts";
@@ -29,11 +28,6 @@ import { SingleInstanceLock } from "../db/single-instance.ts";
  */
 export interface StartGateConfig {
   databasePath: string;
-  worktreeRoot: string;
-  secretsDir: string;
-  capacityDir: string;
-  githubAppEnvFile?: string;
-  githubAppPrivateKeyPath?: string;
 }
 
 export interface StartGateJudgement {
@@ -54,18 +48,11 @@ const safeErrorMessage = (err: unknown): string =>
  * measurements it takes by writing: bindings, runs, workers and sessions, claims, the outbox, turns, and
  * capacity and role coverage; and the registered checkouts, which the serving daemon probes.
  */
-export const judgeStartBeforeOpening = async (config: StartGateConfig): Promise<StartGateJudgement> => {
+export const judgeStartBeforeOpening = async (_config: StartGateConfig): Promise<StartGateJudgement> => {
   const findings: Finding[] = [];
   const notJudged: string[] = [];
 
-  const credentials = new TrustedCredentialStore(config.secretsDir, {
-    ...(config.githubAppEnvFile ? { appEnvFile: config.githubAppEnvFile } : {}),
-    ...(config.githubAppPrivateKeyPath ? { privateKeyPath: config.githubAppPrivateKeyPath } : {}),
-  });
-  findings.push(
-    ...gitHubGateFindings({ credentialInstalled: credentials.available(), permissionsOk: credentials.permissionsOk() }),
-  );
-
+  // No GitHub App credential is asked for: the engine reads GitHub through the owner's `gh`, so a start never waits on one.
   // A checkout that is missing or does not answer git no longer refuses a start: the daemon serves first, probes its
   // checkouts once its doors are open, and holds the work on one that fails (`Daemon.start`, `WorkReadiness`). So this
   // gate neither copies the database to list them nor runs git in them.

@@ -1,17 +1,7 @@
 import Database from "better-sqlite3";
 import { type ChildProcess, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import {
-  chmodSync,
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  utimesSync,
-  writeFileSync,
-} from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -22,8 +12,7 @@ import { Daemon } from "../../src/daemon/daemon.ts";
 import type { StartGateConfig } from "../../src/daemon/start-gate.ts";
 import { SingleInstanceLock } from "../../src/db/single-instance.ts";
 import { Db } from "../../src/db/database.ts";
-import { cleanupTempDirs, gitSync, makeRepo, tempDir } from "../helpers/fixtures.ts";
-import { installGitHubAppCredential } from "../helpers/github-app-credential.ts";
+import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
 import { makeHarness } from "../helpers/harness.ts";
 
 /**
@@ -134,18 +123,6 @@ const runToExit = async (home: string, env: NodeJS.ProcessEnv = {}) => {
   return { ...exit, stdout: run.stdout(), stderr: run.stderr() };
 };
 
-interface CrashLoop {
-  failures: number;
-  retryNotBefore?: string;
-  lastRefusal?: {
-    reasonCode: string;
-    stage: string;
-    databaseWritten: boolean;
-    blockingFindings: Array<{ code: string }>;
-  };
-}
-const crashLoopOf = (root: string): CrashLoop => JSON.parse(readFileSync(join(root, "crash-loop.json"), "utf8")) as CrashLoop;
-
 const countOf = (path: string, sql: string): number => {
   const raw = new Database(path, { readonly: true, fileMustExist: true });
   try {
@@ -182,68 +159,6 @@ const expectRefusedUntouched = (
 };
 
 describe("a start the doctor will refuse leaves the database as it found it (migrate-before-start)", () => {
-  it("item 1: a first start with no credential creates no database, and still records its refusal", async () => {
-    const { home, root, database } = newHome();
-    expect(existsSync(database)).toBe(false);
-
-    const result = await runToExit(home);
-
-    expect(result.status).toBe(1);
-    expect(result.stderr).toContain(ReasonCode.DOCTOR_BLOCKED);
-    expect(result.stderr).toContain("TRUSTED_GATE_CREDENTIAL_MISSING");
-    expect(imageOf(database)).toMatchObject({ exists: false, wal: false, shm: false, journal: false });
-    const loop = crashLoopOf(root);
-    expect(loop.failures).toBe(1);
-    expect(loop.lastRefusal).toMatchObject({ reasonCode: ReasonCode.DOCTOR_BLOCKED, stage: "before-open", databaseWritten: false });
-    expect(loop.lastRefusal?.blockingFindings.map((finding) => finding.code)).toContain("TRUSTED_GATE_CREDENTIAL_MISSING");
-  }, 120_000);
-
-  it("item 1: a rollback-journal database stays a rollback-journal database", async () => {
-    const { home, database } = newHome();
-    currentDatabase(database, "DELETE");
-    const before = imageOf(database);
-    expect(before.header).toBe("0101");
-
-    const result = await runToExit(home);
-
-    expectRefusedUntouched(result, database, before, "TRUSTED_GATE_CREDENTIAL_MISSING");
-    expect(imageOf(database).header).toBe("0101");
-  }, 120_000);
-
-  it("item 2: a SIGTERM during the refusal's backoff writes nothing", async () => {
-    const { home, database } = newHome();
-    currentDatabase(database);
-    const before = imageOf(database);
-
-    const run = startDaemon(home);
-    await run.waitFor("backoff:");
-    run.child.kill("SIGTERM");
-    const exit = await run.exited;
-
-    expect(exit.status === 1 || exit.signal === "SIGTERM").toBe(true);
-    expect(imageOf(database)).toEqual(before);
-  }, 120_000);
-
-  it("item 3: the repository probe leaves the checkout's index as it found it", async () => {
-    const { home, database } = newHome();
-    currentDatabase(database);
-    const repo = makeRepo({ "README.md": "# gate\n", "src/app.js": "module.exports = 1;\n" });
-    gitSync(repo, ["status", "--porcelain"]);
-    registerCheckout(database, repo);
-    // A tracked file whose stat changed and whose content did not: what `git status` rewrites the index for.
-    const touched = join(repo, "README.md");
-    const later = new Date(Date.now() + 5_000);
-    utimesSync(touched, later, later);
-    const index = join(repo, ".git", "index");
-    const indexBefore = sha(index);
-    const before = imageOf(database);
-
-    const result = await runToExit(home);
-
-    expectRefusedUntouched(result, database, before, "TRUSTED_GATE_CREDENTIAL_MISSING");
-    expect(sha(index)).toBe(indexBefore);
-  }, 120_000);
-
   it("structural (a): a SIGTERM raised the instant the lock is published leaves no holder.json and writes nothing", async () => {
     const { home, root, database } = newHome();
     currentDatabase(database);
@@ -273,7 +188,6 @@ describe("a start the doctor will refuse leaves the database as it found it (mig
   it("stop (i): a stop seen at the last check leaves the database unchanged and the lock released", async () => {
     const { home, root, database } = newHome("/tmp");
     currentDatabase(database);
-    installGitHubAppCredential(root);
     const auditBefore = countOf(database, "SELECT COUNT(*) AS n FROM audit_events");
     // Reading it opened it, and a WAL database left its sidecars: they are the test's, not the file's.
     for (const suffix of ["-wal", "-shm"]) rmSync(`${database}${suffix}`, { force: true });
@@ -303,14 +217,12 @@ describe("a start the doctor will refuse leaves the database as it found it (mig
   it("stop (ii): a stop handled after the last check is one normal start and one normal stop, the handle closed and the lock released", async () => {
     const { home, root, database } = newHome("/tmp");
     currentDatabase(database);
-    installGitHubAppCredential(root);
 
     const run = startDaemon(home, { ACP_TEST_RAISE_SIGTERM_AT: "after-check" });
     await run.exited;
     const left = leftovers(root, database);
 
     // One start that settled, and one stop after it.
-    expect(auditCount(database, "DAEMON_RUNTIME_OBSERVED")).toBe(1);
     expect(auditCount(database, "DAEMON_STARTED")).toBe(1);
     expect(auditCount(database, "DAEMON_STOPPED")).toBe(1);
     expect(run.stdout().match(/shutting down on/g)?.length).toBe(1);
@@ -322,7 +234,6 @@ describe("a start the doctor will refuse leaves the database as it found it (mig
   it("stop (ii): SIGTERM and SIGINT together are one shutdown, and the handle is still closed and the lock still released", async () => {
     const { home, root, database } = newHome("/tmp");
     currentDatabase(database);
-    installGitHubAppCredential(root);
 
     const run = startDaemon(home, { ACP_TEST_RAISE_SIGTERM_AT: "after-check" });
     // A second stop, a different signal, once the database is open.
@@ -367,7 +278,6 @@ describe("a start the doctor will refuse leaves the database as it found it (mig
   it("stop (ii): a refused start goes through the one cleanup: the handle is closed first, the lock released after, and the stop is on record", async () => {
     const { home, root, database } = newHome("/tmp");
     currentDatabase(database);
-    installGitHubAppCredential(root);
     refusedByBackoff(root);
     const watcher = watchLockAgainstOpenHandle(root, database);
 
@@ -388,7 +298,6 @@ describe("a start the doctor will refuse leaves the database as it found it (mig
     const { home, root, database } = newHome();
     currentDatabase(database);
     // The gate passes, so what refuses this start is the lock and nothing else.
-    installGitHubAppCredential(root);
     const before = imageOf(database);
     const holder = new SingleInstanceLock(join(root, "agentcpd.lock"));
     expect(holder.acquire(new Date().toISOString()).allowed).toBe(true);
@@ -406,12 +315,11 @@ describe("a start the doctor will refuse leaves the database as it found it (mig
     { supervisor: undefined, status: 0 },
     { supervisor: "launchd", status: 143 },
   ])("a normal start still writes its usual rows, and a stop by signal records itself and exits $status (supervisor: $supervisor)", async ({ supervisor, status }) => {
-    const { home, root, database } = newHome("/tmp");
-    installGitHubAppCredential(root);
+    const { home, database } = newHome("/tmp");
 
     const run = startDaemon(home, supervisor === undefined ? {} : { ACP_DAEMON_SUPERVISOR: supervisor });
     try {
-      // The database now exists; its first writes are the runtime observation and the doctor's report.
+      // The database now exists; its first writes are the doctor's report and the start.
       const deadline = Date.now() + 90_000;
       let kinds = new Set<string>();
       while (Date.now() < deadline) {
@@ -424,10 +332,10 @@ describe("a start the doctor will refuse leaves the database as it found it (mig
             // A table not yet created, or the file mid-write: try again.
           }
         }
-        if (kinds.has("DAEMON_RUNTIME_OBSERVED") && kinds.has("DOCTOR_REPORT")) break;
+        if (kinds.has("DAEMON_STARTED") && kinds.has("DOCTOR_REPORT")) break;
         await new Promise<void>((resolveWait) => setTimeout(resolveWait, 250));
       }
-      expect(kinds).toContain("DAEMON_RUNTIME_OBSERVED");
+      expect(kinds).toContain("DAEMON_STARTED");
       expect(kinds).toContain("DOCTOR_REPORT");
       expect(run.stderr()).not.toContain("before it opened the database");
     } finally {
@@ -442,13 +350,9 @@ describe("a start the doctor will refuse leaves the database as it found it (mig
 describe("the gate before the database is opened (judgeStartBeforeOpening)", () => {
   const gateConfig = (root: string, database: string): StartGateConfig => ({
     databasePath: database,
-    worktreeRoot: join(root, "worktrees"),
-    secretsDir: join(root, "secrets"),
-    capacityDir: join(root, "capacity"),
-    githubAppEnvFile: join(root, "credentials", "github-app.env"),
   });
 
-  it("leaves a registered checkout that is gone to the serving daemon: no copy of the database, no git, no finding", async () => {
+  it("refuses nothing without the GitHub App credential, and leaves a registered checkout that is gone to the serving daemon", async () => {
     const { root, database } = newHome();
     currentDatabase(database);
     registerCheckout(database, join(root, "no-such-checkout"));
@@ -457,8 +361,9 @@ describe("the gate before the database is opened (judgeStartBeforeOpening)", () 
     const { judgeStartBeforeOpening } = await import("../../src/daemon/start-gate.ts");
     const judged = await judgeStartBeforeOpening(gateConfig(root, database));
 
-    // Only the credential refuses here; the checkout is the serving daemon's to probe, and it holds its work.
-    expect(judged.findings.map((finding) => finding.code)).toEqual(["TRUSTED_GATE_CREDENTIAL_MISSING"]);
+    // No credential is installed and none is asked for; the checkout is the serving daemon's to probe.
+    expect(judged.findings).toEqual([]);
+    expect(judged.status).toBe("HEALTHY");
     expect(judged.notJudged).toEqual([expect.stringMatching(/^repository and worktree probes: run by the daemon once its doors are open/)]);
     expect(imageOf(database)).toEqual(before);
   });
@@ -489,10 +394,9 @@ describe("the gate before the database is opened (judgeStartBeforeOpening)", () 
     }
   });
 
-  it("lets a start with a readable credential and sound paths go on, writing nothing", async () => {
+  it("lets a start with sound paths go on, writing nothing", async () => {
     const { root, database } = newHome();
     currentDatabase(database);
-    installGitHubAppCredential(root);
     const before = imageOf(database);
 
     const { refuseStartBeforeOpening } = await import("../../src/daemon/start-gate.ts");
@@ -505,7 +409,6 @@ describe("the gate before the database is opened (judgeStartBeforeOpening)", () 
 describe("a start the daemon itself starts still writes as it did", () => {
   it("(c) a normal in-process start records its report and start", async () => {
     const harness = makeHarness();
-    harness.cp.credentials.install({ token: "test-token", creatorIdentity: "acme-bot" });
     const database = join(harness.root, "state.sqlite");
     const daemon = new Daemon(harness.cp, { stateDir: tempDir("acp-gate-before-open-state-") });
 

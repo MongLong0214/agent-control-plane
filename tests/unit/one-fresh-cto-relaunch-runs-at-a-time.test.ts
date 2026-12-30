@@ -67,7 +67,7 @@ const host = (claude: Array<{ pid: number; argv: string[] }> = []) => {
     env: { ACP_OPERATOR_TOKEN: "operator-token", ACP_CLAUDE_BINARY: "/opt/claude/claude" },
     operator: { request: async (method) => { seen.methods.push(method); return allow(ReasonCode.OK, {}); } },
     state: {
-      projects: () => [record], project: () => record, openRuns: () => [],
+      projects: () => [record], project: () => record,
       // The database's scope: every conversation a transfer of the project names.
       roleScope: () => ({ projectId: PROJECT, conversationIds: [OLD, NEW], checkouts: [], bound: [] }),
       pendingTransfer: () => ({ from: OLD, to: NEW }),

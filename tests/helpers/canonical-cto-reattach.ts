@@ -15,7 +15,7 @@ import {
   type ProcessSnapshot,
 } from "../../src/registry/canonical-self-claim.ts";
 import type { ProcessLineageReader } from "../../src/session/runtime-lineage.ts";
-import { fixtureManifest, makeHarness, type Harness } from "./harness.ts";
+import { makeHarness, type Harness } from "./harness.ts";
 
 /**
  * A canonical CTO bound the way the canonical claim binds one: a runtime row for the `claude`
@@ -56,13 +56,10 @@ export const claudeProcess = (conversation: string, startedAt: string): StatedPr
 
 export const canonicalCtoFixture = (): CanonicalCtoFixture => {
   const h = makeHarness();
-  const manifest = fixtureManifest(PROJECT);
   expect(
     h.cp.projects.register({
-      projectId: manifest.projectId,
+      projectId: PROJECT,
       name: "fixture",
-      manifest,
-      authorization: h.cp.manifestAuthorizationForTests(manifest),
     }).allowed,
   ).toBe(true);
   const processes = new Map<number, StatedProcess>([
