@@ -364,6 +364,44 @@ describe("an edited request (§13.6)", () => {
   });
 });
 
+describe("an edited request that is already done or built", () => {
+  it("is settled by moving back to sync, whose next commit then closes it", () => {
+    const w = atCi();
+    w.go(w.pr("conflict", "h1"));
+    w.go({ type: "edit", request: "the same, in other words" });
+    w.go({ type: "move", step: w.item.open!.id, node: "sync", why: "the work fits; only the conflict is left" });
+    expect(w.item).toMatchObject({ node: "sync", edited: false, owed: true });
+    w.go(w.pr("conflict", "h1"));
+    expect(w.go(w.pr("pending", "h2")).opened?.node).toBe("ci");
+    expect(w.go(w.pr("merged", "h2")).newItem).toBeNull();
+  });
+
+  it("is not read for the CTO when only the CEO saw it", () => {
+    const at = (node: string) => {
+      const w = walk(newItem({ node: "ceo", steps: 4, open: { id: "w1.4", node: "ceo" }, pr: PR, edited: true, owed: true }));
+      w.go({ type: "move", step: "w1.4", node, why: "go on" });
+      return w.item;
+    };
+    expect(at("build")).toMatchObject({ edited: true, owed: true });
+    expect(at("sync")).toMatchObject({ edited: false, owed: true });
+    expect(at("ci")).toMatchObject({ edited: false, owed: false });
+  });
+
+  it("counts as built when a newer commit is pushed and merged between two looks, and as owed when that is not known", () => {
+    const edited = () => {
+      const w = atCi();
+      w.go({ type: "edit", request: "fix the logout bug too" });
+      w.done("one");
+      return w;
+    };
+    const looked = edited();
+    looked.go(looked.pr("pending", "h1"));
+    expect(looked.go(looked.pr("merged", "h2")).newItem).toBeNull();
+    const never = edited();
+    expect(never.go(never.pr("merged", "h2")).newItem).toEqual({ request: "fix the logout bug too" });
+  });
+});
+
 describe("a commit that was there before the step opened", () => {
   const rebuilt = {
     "an edit": (w: ReturnType<typeof atCi>) => { w.go({ type: "edit", request: "fix the logout bug too" }); w.done("one"); },
@@ -663,15 +701,19 @@ describe("any sequence of inputs", () => {
         // An edited request is never lost and never done twice: a merge makes a new item exactly while it is owed.
         const at = before.open?.node;
         const reads = at === "triage" || at === "plan" || at === "build" || at === "ceo";
+        const newer = (at === "build" || at === "sync") && !before.unseen && input.type === "pr" && input.head !== before.head;
         const outcome = moved.closed?.outcome;
         if (input.type === "pr" && input.verdict === "merged") {
-          expect(moved.newItem !== null).toBe(owed !== "no");
+          expect(moved.newItem !== null).toBe(owed === "unread" || (owed === "unbuilt" && !newer));
           if (moved.newItem) carried += 1;
           owed = "no";
         } else {
           expect(moved.newItem).toBeNull();
           if (input.type === "edit" && before.open) owed = "unread";
-          else if (input.type === "move" && reads && ["ci", "landing", "end", "joined", "answered"].includes(input.node)) owed = "no";
+          else if (input.type === "move" && reads && owed !== "no") {
+            if (["ci", "landing", "end", "joined", "answered"].includes(input.node)) owed = "no";
+            else if (at !== "ceo" || !["triage", "plan", "build", "ceo"].includes(input.node)) owed = "unbuilt";
+          }
           else if (owed !== "no" && moved.closed) {
             if (input.type === "result" && reads) owed = "unbuilt";
             if (owed === "unbuilt" && outcome === "ok" && (at === "build" || at === "sync")) owed = "no";
