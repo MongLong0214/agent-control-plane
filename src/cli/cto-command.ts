@@ -104,7 +104,7 @@ export interface CtoFiles {
   replace(path: string, body: string, mode?: number): void;
   /** Renames a file or a directory tree to a path that does not exist yet, creating its parent. */
   move(from: string, to: string): void;
-  /** Removes a file or a directory tree. */
+  /** Removes a file; a folder is refused. */
   remove(path: string): void;
   mtimeMs(path: string): number | null;
   /** At most the last `maxBytes` of a file. Without it the file is read whole and cut. */
@@ -1927,7 +1927,7 @@ export const createCtoPorts = async (input: {
       // The directory is made first: <state>/cto-refresh does not exist until a handoff is first written, by ACP or by the CTO.
       replace: (path, body, mode = 0o600) => { mkdirSync(dirname(path), { recursive: true, mode: 0o700 }); const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`; writeFileSync(tmp, body, { mode }); renameSync(tmp, path); },
       move: (from, to) => { mkdirSync(dirname(to), { recursive: true, mode: 0o700 }); renameSync(from, to); },
-      remove: (path) => rmSync(path, { recursive: true, force: true }),
+      remove: (path) => rmSync(path, { force: true }),
       mtimeMs: (path) => { try { return statSync(path).mtimeMs; } catch { return null; } },
       list: (dir) => { try { return readdirSync(dir); } catch { return []; } },
       tail: (path, maxBytes) => {
