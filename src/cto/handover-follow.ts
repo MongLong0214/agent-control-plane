@@ -158,19 +158,28 @@ export class HandoverFollower {
     const open = new Set(list(row.open_json));
     const told = new Set(list(row.told_json));
     const created = Date.parse(row.created_at);
-    // Open at the switch, or set going after it (started, or a subagent resumed): what the follower answers for.
-    const jobs = transcript === null ? [] : jobsOf(transcript, row.transcript)
-      .filter((job) => open.has(job.id) || lastSentTo(transcript, job) >= created);
+    const since = (at: string | undefined): boolean => at !== undefined && at !== "" && Date.parse(at) >= created;
+    const endsOf = (job: Job): TaskEnd[] => [...new Set([...(transcript!.ends.get(job.id) ?? []), ...(job.taskId === null ? [] : transcript!.ends.get(job.taskId) ?? [])])]
+      .sort((a, b) => a.at.localeCompare(b.at));
+    // Open at the switch; set going since the handover was put together (begun, moved to the background, a subagent
+    // resumed); or ended since: what the follower answers for.
+    const jobs = transcript === null ? [] : jobsOf(transcript, row.transcript).filter((job) => open.has(job.id) || lastSentTo(transcript, job) >= created
+      || since(job.startedAt) || since(transcript.resultsAt.get(job.id)) || endsOf(job).some((end) => since(end.at)));
     const alive = this.#alive(row);
     const ends = new Map(jobs.map((job) => [job.id, endOf(transcript!, job, subagentInTurn) ?? null]));
     for (const job of jobs) {
-      const end = ends.get(job.id) ?? null;
-      // Once per end, not per job: a resumed subagent that ends again is told again. An end the switch already saw is not news.
-      if (end !== null && Date.parse(end.at) < created && !open.has(job.id)) continue;
-      if (end === null && alive) continue;
-      const key = end === null ? `${job.id}@gone` : `${job.id}@${end.at}`;
-      if (told.has(key)) continue;
-      if (!this.#tell(row, roleKey, job, end, told, key)) return;
+      const current = ends.get(job.id) ?? null;
+      // Every end since the handover was put together, once each: a subagent resumed and ended twice while the daemon was
+      // down is told twice. An open job's end is told whenever its notice is dated; an end the switch already saw is not news.
+      const news = endsOf(job).filter((end) => since(end.at) || (open.has(job.id) && end.at === current?.at));
+      if (current !== null && !news.some((end) => end.at === current.at) && (since(current.at) || open.has(job.id))) news.push(current);
+      for (const end of news) {
+        const key = `${job.id}@${end.at}`;
+        if (told.has(key)) continue;
+        if (!this.#tell(row, roleKey, job, end, told, key)) return;
+      }
+      // Running when the old process ended: it ended with it.
+      if (current === null && !alive && !told.has(`${job.id}@gone`) && !this.#tell(row, roleKey, job, null, told, `${job.id}@gone`)) return;
     }
     // What the owner or another session wrote to the old conversation after its handover was put together goes to the new CTO.
     if (transcript !== null && !this.#forwardWrittenAfter(row, roleKey, transcript, told)) return;

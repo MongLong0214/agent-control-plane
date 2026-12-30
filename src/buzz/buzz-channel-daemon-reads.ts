@@ -1,7 +1,7 @@
 import { createRequire } from "node:module";
 import { join } from "node:path";
 
-import { channelStanding, movedAwayId, movedAwayText } from "../cto/handover-notices.ts";
+import { channelStanding, movedAwayId, movedAwayText, switchUnfinished } from "../cto/handover-notices.ts";
 import { Role, roleKeyFor } from "../domain/types.ts";
 import { buzzMessageEventId, ownerMessagePointerOf } from "../ingress/buzz-message.ts";
 import { MessageKind } from "../outbox/envelope.ts";
@@ -105,7 +105,8 @@ export const windowBacklog = (db: DaemonReads, projectId: string, conversation: 
   // The channel checks the binding it serves, not only its start arguments: a conversation the role moved away from is
   // shown nothing from then on but one notice of the move (docs/prd/FLOW_ENGINE_PRD.md §9.2).
   // A new conversation is shown nothing before its claim takes the role.
-  const standing = conversation === null ? "holder" : channelStanding(db, roleKey, projectId, conversation);
+  // A channel that does not know its own conversation cannot tell old from new during a switch: it waits, as for an unknown holder.
+  const standing = conversation === null ? (switchUnfinished(db, projectId) ? "waiting" : "holder") : channelStanding(db, roleKey, projectId, conversation);
   if (standing === "waiting") return [];
   if (standing !== "holder") {
     const notice = movedAwayId(conversation!, standing.movedTo);

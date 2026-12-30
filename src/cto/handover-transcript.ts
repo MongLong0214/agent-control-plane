@@ -20,6 +20,8 @@ export interface Transcript {
   uses: TranscriptUse[];
   /** Tool results, by tool use id, for the calls whose result names a task: Agent, Task, Monitor, CronCreate, SendMessage, a background or moved Bash. */
   results: Map<string, string>;
+  /** When each of those results came: for a command moved to the background, when it went there. */
+  resultsAt: Map<string, string>;
   /** Terminal task notifications, by tool use id and by task id, oldest first: a resumed subagent ends more than once. */
   ends: Map<string, TaskEnd[]>;
   owner: Array<{ at: string; text: string }>;
@@ -91,8 +93,10 @@ export function* transcriptFileLines(path: string): Generator<string> {
 export const readTranscriptFile = (path: string, projectId: string): Transcript => parseTranscriptLines(transcriptFileLines(path), projectId);
 
 export const parseTranscriptLines = (lines: Iterable<string>, projectId: string): Transcript => {
-  const read: Transcript = { uses: [], results: new Map(), ends: new Map(), owner: [], channel: [], answered: new Set(), peers: [], said: [], prUrls: [], last: null, compactions: 0, resumedAt: null, first: null };
+  const read: Transcript = { uses: [], results: new Map(), resultsAt: new Map(), ends: new Map(), owner: [], channel: [], answered: new Set(), peers: [], said: [], prUrls: [], last: null, compactions: 0, resumedAt: null, first: null };
   const taskUses = new Set<string>();
+  /** The event ids each reply or acknowledgement names, by its tool use id, until its result says whether it went out. */
+  const replies = new Map<string, string[]>();
   const useNames = new Map<string, string>();
   const ghUses = new Set<string>();
   const channelSeen = new Set<string>();
@@ -178,9 +182,9 @@ export const parseTranscriptLines = (lines: Iterable<string>, projectId: string)
         if (TASK_RESULT_TOOLS.has(block.name) || block.name === "Bash") { taskUses.add(block.id); useNames.set(block.id, block.name); }
         // A gh command's output names real pull requests: kept, short.
         if (block.name === "Bash" && typeof input["command"] === "string" && /\bgh\s/.test(input["command"])) ghUses.add(block.id);
+        // A reply or acknowledgement answers its messages only once its tool result comes back without an error.
         if (block.name === "mcp__acp-buzz-channel__reply" || block.name === "mcp__acp-buzz-channel__acknowledge") {
-          if (typeof input["event_id"] === "string") read.answered.add(input["event_id"]);
-          for (const also of Array.isArray(input["also_answers"]) ? input["also_answers"] : []) if (typeof also === "string") read.answered.add(also);
+          replies.set(block.id, [input["event_id"], ...(Array.isArray(input["also_answers"]) ? input["also_answers"] : [])].filter((id): id is string => typeof id === "string"));
         }
         if (block.name === "SendMessage" && typeof input["to"] === "string") {
           read.peers.push({ at, direction: "out", address: input["to"], text: String(input["message"] ?? input["summary"] ?? "") });
@@ -203,12 +207,16 @@ export const parseTranscriptLines = (lines: Iterable<string>, projectId: string)
     }
     if (entry.type !== "user") continue;
     if (Array.isArray(content)) {
-      for (const block of content as Array<{ type?: unknown; tool_use_id?: unknown; content?: unknown }>) {
+      for (const block of content as Array<{ type?: unknown; tool_use_id?: unknown; content?: unknown; is_error?: unknown }>) {
+        if (block?.type === "tool_result" && typeof block.tool_use_id === "string" && block.is_error !== true) for (const id of replies.get(block.tool_use_id) ?? []) read.answered.add(id);
         if (block?.type !== "tool_result" || typeof block.tool_use_id !== "string" || !taskUses.has(block.tool_use_id)) continue;
         const result = textOf(block.content);
         // A Bash result is kept only when it names a background job: most are long output nobody needs here.
         const bash = useNames.get(block.tool_use_id) === "Bash";
-        if (!bash || result.includes("running in background with ID:") || MOVED_TO_BACKGROUND.test(result)) read.results.set(block.tool_use_id, result);
+        if (!bash || result.includes("running in background with ID:") || MOVED_TO_BACKGROUND.test(result)) {
+          read.results.set(block.tool_use_id, result);
+          read.resultsAt.set(block.tool_use_id, at);
+        }
         else if (ghUses.has(block.tool_use_id)) read.results.set(block.tool_use_id, result.slice(0, 4_096));
         // Only the pull request links of other output are kept: the output itself can be megabytes.
         if (bash) for (const match of result.matchAll(/github\.com\/([A-Za-z0-9-]+\/[A-Za-z0-9._-]+)\/pull\/(\d+)/g)) read.prUrls.push({ useId: block.tool_use_id, repo: match[1]!, number: Number(match[2]) });

@@ -21,7 +21,11 @@ const UNIQUE_FIELDS = ["sessionUuid", "projectId", "buzzActorId"] as const;
 export const usableCanonicalSessions = (
   raw: string,
   checks: { registered: (projectId: string) => boolean; conflicts: (entry: CanonicalAdoptableSession) => boolean },
-): { sessions: CanonicalAdoptableSession[]; skipped: SkippedConfigEntry[] } => {
+): {
+  sessions: CanonicalAdoptableSession[]; skipped: SkippedConfigEntry[];
+  /** The variable's entry count, and a used entry's place in it (-1 for one not from it), so one skipped later is named where the operator wrote it. */
+  count: number; positionOf: (entry: CanonicalAdoptableSession) => number;
+} => {
   const variable = "ACP_CANONICAL_SESSIONS_JSON";
   let decoded: unknown;
   try {
@@ -29,9 +33,12 @@ export const usableCanonicalSessions = (
   } catch {
     decoded = undefined;
   }
-  if (!Array.isArray(decoded)) return { sessions: [], skipped: [{ variable, index: 0, count: 1, reason: "the value is not a JSON array" }] };
+  if (!Array.isArray(decoded)) {
+    return { sessions: [], skipped: [{ variable, index: 0, count: 1, reason: "the value is not a JSON array" }], count: 1, positionOf: () => -1 };
+  }
   const count = decoded.length;
   const sessions: CanonicalAdoptableSession[] = [];
+  const positions = new Map<CanonicalAdoptableSession, number>();
   const skipped: SkippedConfigEntry[] = [];
   const seen = new Map<string, Set<string>>(UNIQUE_FIELDS.map((field) => [field, new Set<string>()]));
   decoded.forEach((value: unknown, index) => {
@@ -53,6 +60,7 @@ export const usableCanonicalSessions = (
     if (checks.conflicts(entry)) return skip("it conflicts with an entitlement the database holds");
     for (const field of UNIQUE_FIELDS) seen.get(field)!.add(entry[field]);
     sessions.push(entry);
+    positions.set(entry, index);
   });
-  return { sessions, skipped };
+  return { sessions, skipped, count, positionOf: (entry) => positions.get(entry) ?? -1 };
 };
