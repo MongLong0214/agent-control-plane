@@ -944,7 +944,6 @@ export class ControlPlane {
           const holder = currentHolder(this.db, roleKey);
           return holder === null ? null : { model: holder.model, effort: holder.effort };
         },
-        settings: (projectId) => this.workSettings.forProject(projectId),
       });
       this.stepDelivery = new StepDelivery({ db: this.db, clock: this.clock, outbox: this.outbox, ledger: this.work, flows: this.flows });
       this.prReader = new PrReader({
