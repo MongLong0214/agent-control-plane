@@ -1,25 +1,23 @@
-<h1>
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/acp-logo-dark.svg">
-    <img src="assets/readme/acp-logo.svg" alt="Agent Control Plane" width="500">
-  </picture>
-</h1>
+<h1><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/readme/acp-logo-dark.svg">
+  <img src="assets/readme/acp-logo.svg" alt="Agent Control Plane" width="500">
+</picture></h1>
 
-[한국어](README.ko.md) · [First item](#try-it-on-your-mac) · [Commands](#day-to-day) · [Flows](#change-the-flow) · [Safety](#before-connecting-github)
+[한국어](README.ko.md) · [Demo](#try-it-locally) · [First PR](#use-your-own-agent) · [Merging](#what-can-merge) · [Commands](#daily-use)
 
-Agent Control Plane (ACP) is a local daemon that tracks work across coding agent sessions and can
-merge GitHub pull requests (PRs) once their checks pass.
+Agent Control Plane (ACP) keeps track of work after your coding agent signs off. It runs on one Mac for one developer.
+Its background process (the daemon) follows GitHub pull requests (PRs) and can merge them after continuous integration (CI) passes.
+You start your own agent unless you set up managed sessions. Registering a repository doesn't launch or connect an agent.
 
-After an agent signs off, you still have to watch continuous integration (CI) and explain failures to the next agent.
-ACP keeps the request on a board, routes failures to the current agent and records which PR closed the request.
+> **ACP can merge without asking.** It uses the account signed in to the daemon's GitHub command-line tool (`gh`).
+> If a project agent is assigned or configured, new PRs from that account can merge **even without a work item number**.
+> To review first, open a draft. If the repository supports drafts, you can also [convert an open PR](https://cli.github.com/manual/gh_pr_ready).<br>
+> Run `gh pr ready <n> --undo` in the checkout. Replace `<n>` with the PR number.
 
-**For one person on one Mac.** Use trusted repositories and agents. The default flow can merge without
-another prompt, using the account signed in to the GitHub command-line tool (`gh`).
+## Try it locally
 
-## Try it on your Mac
-
-You'll need Git, Node.js (22.x starting at 22.18.0, or 24+), pnpm 10, macOS `sqlite3`, Python 3 and Xcode Command Line Tools.
-Run from the repository root. Use a path without spaces to avoid a build failure in the native `peercred` module.
+Use Git, Node.js (22.18.0 or later in 22.x, or 24+), pnpm 10+, Python 3 and Xcode Command Line Tools.
+Run from the ACP repository root in a path without spaces for the native build. Tested with pnpm 10.34.5 and 11.24.0.
 
 ```bash
 pnpm install --frozen-lockfile
@@ -27,14 +25,14 @@ pnpm build
 bash docs/first-item.sh
 ```
 
-[The example](docs/first-item.sh) runs the built daemon (`agentcpd`) and client (`agentctl`) under a temporary home.
-It registers an empty checkout as `acme/widget`, supplies the agent's reply and uses [a fake `gh`](tests/process/fake-gh-merge.ts).
-No GitHub account, model or chat service is needed. The script stops its daemon and removes the temporary home on exit.
+[The script](docs/first-item.sh) runs the real daemon and client in a temporary home, then stops the daemon and removes that home.
+It supplies the agent's reply and [simulates GitHub](tests/process/fake-gh-merge.ts). No live GitHub, messaging service or model is involved.
 
-### Follow one fix
+### Follow a login fix
 
-The login fix is one work **item**, `w1`. Its **steps** are numbered `w1.1`, `w1.2` and so on.
-The board is in Korean. Here `진행 1` means one item in progress.
+One request becomes a **work item** (`w1`). A **flow** connects stages called **nodes**.
+The first, `triage`, asks how to tackle the request. Each action or wait gets its own **step** number.
+The **board** counts items by stage. Its [labels](src/flow/board.ts) are fixed in Korean, regardless of your terminal language.
 
 ```console
 $ agentctl work add "Fix login loop" --project widget
@@ -44,24 +42,29 @@ $ agentctl board
 widget  예정 0 · 대기 0 · 진행 1 · 확인 0 · 결정 필요 0 · 완료 0 · 장부 밖 0
 ```
 
-The project's coding agent is called its **CTO**. The script prints the first two lines of the message
-the daemon queued for that role. No live agent receives it.
+| Label | Meaning |
+| --- | --- |
+| 예정 | Planned |
+| 대기 | Waiting for other items |
+| 진행 | In progress |
+| 확인 | Checking, reviewing or merging |
+| 결정 필요 | Decision needed |
+| 완료 | Finished or dropped |
+| 장부 밖 | PRs or agent activity outside tracked work |
 
-```text
-[work step w1.1] Fix login loop
-project widget (widget) · flow code · node triage
-```
-
-The CTO decides that one PR will do. This closes the triage step and opens the build step.
+The script shows two lines queued for the project's assigned coding agent (the **CTO**).
+It replies `one` on the agent's behalf. One PR will do, so implementation (`build`) starts.
 
 ```console
+[work step w1.1] Fix login loop
+project widget (widget) · flow code · node triage
+
 $ agentctl work done w1.1 one
 w1 open at build, open step w1.2
 ```
 
-The script stops `agentcpd`. While it's down, the simulated PR `#7` appears on `fix/w1-login` with a passing check.
-On restart, the daemon's workflow engine finds `w1` in the branch name, checks the PR, merges it and reads it back.
-`완료 1` means one finished item. Times, notes and variables are omitted here.
+The script stops the daemon. PR #7 appears on `fix/w1-login` with a passing check. On restart, ACP finds `w1`
+in the branch name, sees the new commit and merges it. The excerpt omits timestamps, notes and variables.
 
 ```console
 $ agentctl board
@@ -79,141 +82,139 @@ w1.3  ci      pass
 w1.4  merge   merged
 ```
 
-The commit finished `build` without a second reply. The confirmed merge closed the item with `evidence pr:7`.
+`evidence pr:7` means ACP read the PR back and confirmed the merge. The agent never had to report success.
 
-## Day to day
+## Use your own agent
 
-Run `bash docs/first-item.sh --shell` to repeat the example and stay in its temporary checkout.
-Try a second request. The `chore` flow accepts a written answer as evidence.
+Give your usual Claude Code or Codex session the task. You relay any failures. No messaging service or managed session is needed.
 
-```bash
-agentctl work add "Why the loop?" \
-  --project widget --flow chore
-agentctl work list --waiting cto
-agentctl work done w2.1 done \
-  --set answer="/login loops back"
-agentctl work show w2
+```mermaid
+flowchart TD
+  T["You triage in ACP<br/>One PR will do"] -->|You request a fix| A[Agent implements it]
+  A -->|Open or update PR| G[GitHub runs CI]
+  G --> D{"ACP daemon<br/>Did CI pass?"}
+  D -->|No, you relay<br/>the failure| A
+  D -->|Yes| M["ACP asks GitHub<br/>to merge"]
 ```
 
-| Look up | Run in the example shell |
-| --- | --- |
-| Decisions and stalled work | `agentctl work brief` |
-| One project's board | `agentctl board widget` |
-| The same board as data | `agentctl board widget --json` |
-| Step history and full variable values | `agentctl work show w1 --full` |
-| Running and queued jobs | `agentctl load` |
+Start with a trusted test repository cloned at `$HOME/widget`. Use a GitHub `origin`, CI on PRs, drafts and no custom ACP settings.
+Sign in to `gh` with merge permission. **This can merge a real PR.** We tested the commands against a simulated GitHub.
 
-`agentctl work --help` covers dependencies (`plan`), when to check back (`wait`), blockers (`problem`) and changing course (`move`).
-Reply to the current step. A late answer for `w1.1` can't close `w1.2`. Type `exit` when you're ready to discard the example.
+### 1. Start the daemon
 
-## What survives a session
+Use a fresh terminal at the ACP root with no `ACP_*` variables set. Keep it open. Save the folder name printed below.
+Only ACP gets a new home. This assumes your [`gh` configuration](https://cli.github.com/manual/gh_help_environment) is in `~/.config/gh`.
 
-As **owner**, you set goals and answer questions. The **CEO** is the agent that coordinates projects and
-decides what to do when a CTO gets stuck. The engine saves each step change and its pending actions together in SQLite.
+```bash
+trial=$(mktemp -d "$HOME/acp.XXXXXX")
+echo "$trial"
+operator=$(uuidgen)
+GH_CONFIG_DIR="$HOME/.config/gh" \
+  HOME="$trial" \
+  ACP_MCP_TOKEN="$(uuidgen)" \
+  ACP_OPERATOR_TOKEN="$operator" \
+  node dist/daemon/agentcpd.js &
+acp_pid=$!
+```
 
-- **When the CTO changes**, the engine queues that role's open tasks for the new agent.
-  A [handover](src/cto/) can include notes, a list of local changes and the status of jobs still running
-  in their original processes. Session timers don't transfer.
-- **After an hour of silence** by default, the engine asks what's done, when to check back or what's blocking progress.
-  It can wait longer during an active turn. Missing agents and unanswered requests appear in the brief and can alert the CEO or owner.
-- **For heavy jobs**, [the `heavy` wrapper](deploy/heavy) asks the daemon when to start. The [scheduler](src/load/)
-  considers processor load, memory pressure and project limits. Ordinary shell commands bypass this queue.
+The daemon gets two secrets in its environment. `ACP_MCP_TOKEN` guards local Model Context Protocol connections.
+`ACP_OPERATOR_TOKEN` authorizes registration. **Work commands need neither.** Any process running as you can change items.
+
+### 2. Register the checkout and choose one PR
+
+Wait for `work socket started`. Without managed sessions, you may also see [`DEGRADED`](docs/guide.md#if-the-item-hasnt-moved).
+Use `trialctl` to run the client here. The project name and ID are both `widget`. Substitute a small [low-risk fix](docs/guide.md#review) for the login bug.
+
+```bash
+trialctl() {
+  HOME="$trial" node \
+    dist/cli/agentctl.js "$@"
+}
+ACP_OPERATOR_TOKEN="$operator" \
+  trialctl project register \
+    widget "$HOME/widget" widget
+unset operator
+trialctl work add "Fix login loop" \
+  --project widget
+trialctl work done w1.1 one
+```
+
+### 3. Give the work to your session
+
+In `widget`, give the agent the same request. Keep the item number in the branch name.
+
+> Fix the login loop on a new branch `fix/w1-login`. Add a regression test, run it and push the fix.
+> Open a **draft** PR using my `gh` account. Tell me its number and stop. Leave merging to ACP.
+
+Check the diff. When you're ready for ACP to merge, return to the ACP terminal. Replace `7` with your PR number.
+
+```bash
+(cd "$HOME/widget" && gh pr ready 7)
+trialctl work show w1
+```
+
+ACP polls every five minutes. Repeat `trialctl work show w1` to check progress. For PR #7, look for `done` and `evidence pr:7`.
+If CI fails, tell the agent which check failed and ask for a new commit on the same branch. [Troubleshooting](docs/guide.md#if-the-item-hasnt-moved)
+
+### 4. Stop and clean up
+
+```bash
+kill -TERM "$acp_pid"
+wait "$acp_pid"
+```
+
+After reboot the daemon stays off. The printed folder keeps your SQLite history and cached settings under `.agent-control-plane/`.
+[Restart with that history](docs/guide.md#restart) or move just the printed folder to the Trash after stopping.
+Deleting it leaves the checkout and the GitHub PR intact.
+
+## What can merge
+
+- Even without a CTO, ACP [links](src/flow/pr-reader.ts) a PR from its `gh` account to an open item in the same repository.
+  Put the item number in the branch name or on a line by itself in the PR body.
+- With an active CTO assignment or a `cto` setting in `.agent-control-plane/work.yaml`, ACP can create an item for an untracked PR.
+  It looks for non-draft PRs that account opened in the primary repository since ACP's first scan.
+  The setting alone is enough, even if no agent is running.
+- Giving a PR number explicitly (`--set pr=7`) skips the author check. With [`work add`](src/flow/board-canvas.ts) this starts the default flow at CI.
+- ACP [rechecks CI](src/flow/effects/merge.ts) and requests the exact commit it checked. Skipped and neutral checks count as passing.
+  No checks means wait unless `work.yaml` sets `ci: none`. A changed commit goes back to CI.
+- Setting `--set risk=high` at triage or changing a [high-risk path](src/flow/project-settings.ts) triggers [review](docs/guide.md#review).
+  Reviews can run code from the PR on your Mac. Local processes can skip steps. Keep GitHub branch protections.
+
+## Daily use
+
+Run `bash docs/first-item.sh --shell` for a disposable terminal with `agentctl`. Use `exit` to discard it.
+
+- `agentctl work brief` lists decisions and stalled items. `agentctl board widget` shows the whole project.
+- `agentctl work show w1 --full` includes variable values. [Try a second item](docs/guide.md#another-item) in the same shell.
+
+### Optional agent sessions and messages
+
+As **owner** you set goals. A coordinating agent (the **CEO**) can help unblock the CTO.
+[**Buzz**](src/buzz/) carries signed messages. A managed Claude Code CTO needs its Buzz channel to claim the role.
+The **Hermes** agent platform can supply the CEO and send [Telegram alerts](src/flow/owner-notices.ts).
+Both need [extra setup](docs/guide.md#managed-sessions). Without Hermes, ACP retries failed alerts.
+
+- After an hour of silence by default, ACP [asks for an update](src/flow/stall.ts). It can wait longer during an active turn.
+- When the CTO changes, ACP queues open tasks for the new one. It can [pass on notes and job status](src/cto/) during this handover.
+- The optional build queue ([`heavy`](deploy/heavy)) considers load, memory pressure and project limits. `agentctl load` lists jobs.
 
 ## Change the flow
 
-A **flow** is a graph of stages (nodes) written in YAML. This node from [code](flows/code.yaml)
-gives the CTO a [brief](flows/briefs/build.md). `in` names required inputs and `maybe` lists optional ones.
+Flows are YAML files. The last three lines of `build` in [the default flow](flows/code.yaml) set the next step and the attempt limit.
 
 ```yaml
-  build:
-    kind: task
-    to: cto
-    brief: briefs/build.md
-    in: [request]
-    maybe: [paths, findings, ci_log, tried]
-    sets: [pr]
     next: { ok: ci, rethink: plan }
     max: 3
     over: plan
 ```
 
-When CI fails, the item returns to `build` with a log if available. Conflicts go to `sync`.
-After three visits to `build`, the next automatic attempt goes to `plan`. After two visits to `plan`,
-the next goes to `ceo` for a decision. Each diversion resets that node's counter.
-
-- `task` assigns work. `ask` asks the owner. `run` starts a command that must be safe to repeat after a restart.
-- `split` creates child items. `switch` branches on a value. `wait` reads GitHub state.
-- `review` checks a change. `merge` tries to land it. `end` requires a merged PR, completed children or a nonempty answer.
-
-Other starting points are [chore](flows/chore.yaml) for a single task, [decide](flows/decide.yaml)
-for a CEO decision and [project](flows/project.yaml) to create a real GitHub repository and set up its CTO.
-
-To change `code`, copy the YAML to `.agent-control-plane/flows/code.yaml` in your repository.
-Edit the nodes and put custom briefs under `briefs/` next to the file. Keep `flow: code` or give a new flow
-a matching filename and name, such as `inspect.yaml` and `flow: inspect`, then select it with `--flow inspect`.
-
-Try `agentctl flow check .agent-control-plane/flows/code.yaml` in the example shell. ACP reads local flows from the checkout
-and GitHub flows from the default branch. Until the first sync it can use the bundled defaults. Open items can pick up changes at the next step.
-
-## Before connecting GitHub
-
-**The engine uses the daemon's `gh` account and its merge permissions.** It reads GitHub on startup,
-when entering a GitHub wait and every five minutes. A webhook can trigger another read.
-
-- To link that account's PR to an open item in the same repository, put the item number in the branch name
-  (`fix/w1-login`) or alone on a line in the body (`w1`). A new commit on a non-draft PR can finish `build`.
-  An edited request needs an explicit reply.
-- With an active CTO assignment or a `cto` setting, the project's primary repository can also pick up
-  non-draft PRs opened by that account since the first scan, **even without an item number**, and merge them.
-  Passing `--set pr=7` when finishing `build` skips the author match. ACP keeps watching linked PRs even without a CTO.
-- The engine rechecks CI and requests a merge of that exact commit. A changed head goes back to CI.
-  Skipped and neutral checks pass. With no checks, ACP waits unless `.agent-control-plane/work.yaml` sets `ci: none`.
-- In `code`, `--set risk=high` at triage or a matching path triggers high-risk review. The `high` list in `work.yaml`
-  replaces [the defaults](src/flow/project-settings.ts) for migrations, `schema.sql` and `deploy/`.
-- Review needs Codex or Claude Code. If one wrote the change, ACP tries the other first and can fall back.
-  Only a failure reproduced on the PR sends it back to `build`. The engine reuses a pass for an unchanged patch.
-  After two recorded model reviews per item, it only retries earlier failures. A review with no verdict is retried.
-
-**Trust the PR itself.** [Review](src/flow/review/run.ts) reads any custom `setup` and review brief from the PR.
-Setup and commands that reproduce failures can run directly on your Mac. A local process can move an item
-past review. ACP also recognizes merges made elsewhere. Keep branch protections on GitHub.
-
-## Run beyond the example
-
-You can use the board, answer steps by hand and track PRs without Buzz or Hermes.
-[**Buzz**](src/buzz/) carries signed messages. The Claude Code CTO needs its Buzz channel to claim the role.
-**Hermes** is an agent platform. Its Gateway can serve as CEO and its command-line tool sends
-[owner notifications](src/flow/owner-notices.ts) via Telegram. The engine retries failed sends.
-This setup needs identities, rooms and bridge files outside this repository. The CTO launcher uses tmux and can bypass Claude Code permission prompts.
-
-1. Set distinct `ACP_MCP_TOKEN` (Model Context Protocol) and `ACP_OPERATOR_TOKEN` secrets in the daemon's
-   environment, plus `USER` or `ACP_OPERATOR_ACTOR`. Start `node dist/daemon/agentcpd.js`.
-2. In a second terminal at the repository root, use `node dist/cli/agentctl.js` for `agentctl`.
-   With the same home, `node dist/cli/agentctl.js project register widget "$HOME/widget" widget`
-   registers an existing checkout with `widget` as both name and ID. It starts no agent. Registration needs
-   `ACP_OPERATOR_TOKEN` or, if unset, a private file named by `ACP_OPERATOR_TOKEN_FILE`.
-3. Stop a foreground daemon with Ctrl+C. Protect the database, logs and backups under `~/.agent-control-plane/`.
-   The work socket is owner-only (`0600`). Work commands check neither token nor role. Any process running as you can change your items.
-
-The optional [launchd installer](deploy/install-launchd.sh) uses Keychain service `com.agentcontrolplane.agentcpd`
-by default for both tokens and can install `~/.local/bin/agentctl`. Its `uninstall` action leaves data and backups.
-Rollback requires the ID of a sealed database and runtime pair, a separately saved digest and the expected schema,
-service generation and Node version.
+After three attempts at `build`, the next goes to planning (`plan`). After two visits to `plan`, the next goes to the CEO.
+Conflicts go to a branch update step (`sync`). [Edit a flow, choose node types and check the YAML](docs/guide.md#flows).
 
 ## Development
 
-[Client](src/cli/) requests reach [the daemon](src/daemon/). [The engine](src/flow/) advances
-items in [SQLite](src/db/schema.sql). Run the tests and check one [exam case](exam/cases/agent-control-plane-1611/case.yaml)
-from a full clone with this repository as `origin`.
+The [client](src/cli/) talks to the [daemon](src/daemon/). The [engine](src/flow/) saves each step and its pending actions in [SQLite](src/db/schema.sql).
+Run `pnpm test` after building. [Compare flows and agent instructions](docs/guide.md#exams) on past bugs.
+For automatic startup, see [launchd installation and rollback](docs/guide.md#installation-and-rollback).
 
-```bash
-pnpm test
-node dist/cli/agentctl.js \
-  exam check agent-control-plane-1611
-```
-
-The case check calls no model. Its grader must fail at the starting revision and pass on the known fix.
-The [exam](src/exam/) can use models to compare two versions of the harness (flows and briefs) on held-out cases.
-
-This walkthrough didn't exercise live GitHub, launchd, Buzz, Hermes or model calls.
-See [contributing](docs/CONTRIBUTING.md), [security](docs/SECURITY.md) and the [flow design in Korean](docs/prd/FLOW_ENGINE_PRD.md).
+[Contributing](docs/CONTRIBUTING.md) · [Security](docs/SECURITY.md) · [Flow design in Korean](docs/prd/FLOW_ENGINE_PRD.md)

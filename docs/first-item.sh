@@ -40,7 +40,10 @@ SH
 chmod 700 "$home/bin/gh" "$home/bin/agentctl"
 demo=(/usr/bin/env -i HOME="$home" USER=reader LANG=en_US.UTF-8 TMPDIR="$home/tmp" EXAMPLE_ROOT="$PWD"
   PATH="$home/bin:/usr/bin:/bin:/usr/sbin:/sbin" GIT_ALLOW_PROTOCOL=file FAKE_GH_STATE="$home/github.json")
-operator=$(uuidgen)
+token() {
+  "${demo[@]}" node -p 'require("node:crypto").randomUUID()'
+}
+operator=$(token)
 echo '{"viewer":"reader","repositories":{"acme/widget":[]},"runs":{}}' > "$home/github.json"
 "${demo[@]}" git init -q "$home/widget"
 "${demo[@]}" git -C "$home/widget" remote add origin https://github.com/acme/widget.git
@@ -57,7 +60,7 @@ wait_for() {
 }
 start_daemon() {
   : > "$home/daemon.log"
-  "${demo[@]}" ACP_MCP_TOKEN="$(uuidgen)" ACP_OPERATOR_TOKEN="$operator" \
+  "${demo[@]}" ACP_MCP_TOKEN="$(token)" ACP_OPERATOR_TOKEN="$operator" \
     node dist/daemon/agentcpd.js >> "$home/daemon.log" 2>&1 &
   pid=$!
   wait_for grep -q '^work socket started' "$home/daemon.log"
@@ -98,11 +101,16 @@ start_daemon
 show_command work add "Fix login loop" --project widget
 show_command board
 # Show the first two lines queued for the agent, exactly as the daemon wrote them.
-brief=$("${demo[@]}" sqlite3 -readonly "$home/.agent-control-plane/state.sqlite" \
-  "SELECT json_extract(payload_json, '$.text') FROM outbox WHERE kind='WORK_STEP'
-   AND json_extract(payload_json, '$.workStep')='w1.1';")
 printf '\n'
-printf '%s\n' "${brief:?No step queued for the example agent}" | sed -n '1,2p'
+"${demo[@]}" node --input-type=module <<'JS'
+import Database from "better-sqlite3";
+const db = new Database(process.env.HOME + "/.agent-control-plane/state.sqlite", { readonly: true });
+const row = db.prepare(`SELECT payload_json FROM outbox WHERE kind='WORK_STEP'
+  AND json_extract(payload_json, '$.workStep')='w1.1'`).get();
+db.close();
+if (!row) throw new Error("No step queued for the example agent");
+console.log(JSON.parse(row.payload_json).text.split("\n").slice(0, 2).join("\n"));
+JS
 show_command work "done" w1.1 one
 stop_daemon
 
