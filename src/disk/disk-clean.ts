@@ -77,6 +77,14 @@ const ORIGIN = "disk-clean:";
 
 const LOCKS = ["package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb"];
 const PYTHON_LOCKS = ["uv.lock", "poetry.lock", "Pipfile.lock", "requirements.txt"];
+/** What in a `dist` is a product rather than a build: installers, archives and media. */
+const PRODUCTS = [
+  "dmg", "pkg", "ipa", "apk", "aab", "msi", "exe", "appimage", "deb", "rpm",
+  "zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "rar",
+  "mp4", "mov", "m4v", "mkv", "webm", "avi", "wav", "mp3", "m4a", "aac", "flac", "ogg", "aif", "aiff",
+];
+const UNKNOWN = "not known to be rebuildable";
+const ASK_BYTES = 1024 * 1024 * 1024;
 
 const pulls = z.array(z.object({ number: z.number().int(), state: z.enum(["OPEN", "CLOSED", "MERGED"]), headRefOid: z.string() }));
 type Pulls = z.infer<typeof pulls>;
@@ -91,6 +99,8 @@ interface Status {
   changed: string[];
   untracked: string[];
   ignored: string[];
+  /** Tracked files git status was told not to look at, on disk. */
+  hidden: string[];
 }
 
 interface Repo {
@@ -117,7 +127,7 @@ const parseWorktrees = (out: string): Tree[] => {
 };
 
 const parseStatus = (out: string): Status => {
-  const status: Status = { changed: [], untracked: [], ignored: [] };
+  const status: Status = { changed: [], untracked: [], ignored: [], hidden: [] };
   const tokens = out.split("\0");
   for (let at = 0; at < tokens.length; at += 1) {
     const token = tokens[at]!;
@@ -191,17 +201,16 @@ export class DiskClean {
 
   clean(): Promise<DiskOutcome> {
     return this.#serial(async () => {
-      const plan = await this.#checked(await this.#plan());
+      const plan = await this.#plan();
       const skips = [...plan.skips];
       const removed: Removal[] = [];
-      const failed = new Set<string>();
+      const kept = new Set<string>();
       for (const removal of plan.removals) {
-        if (this.#stopped) {
-          skips.push({ path: removal.path, reason: "the daemon is stopping" });
-          continue;
-        }
-        const why = removal.kind === "worktree" ? await this.#worktreeStays(removal, failed) : null;
+        // A run is long: the last look at the worktree and the read of open files come right before each removal.
+        const why = this.#stopped ? "the daemon is stopping"
+          : (removal.kind === "worktree" ? await this.#worktreeStays(removal, kept) : null) ?? (await this.#busy(removal.path));
         if (why !== null) {
+          kept.add(removal.path);
           skips.push({ path: removal.path, reason: why });
           continue;
         }
@@ -210,7 +219,7 @@ export class DiskClean {
           ? await this.#ports.run("git", ["worktree", "remove", removal.path], removal.checkout)
           : await this.#ports.remove(removal.path);
         if (result.code !== 0 || (await this.#ports.stat(removal.path)) !== null) {
-          failed.add(removal.path);
+          kept.add(removal.path);
           skips.push({ path: removal.path, reason: `the removal failed: ${firstLine(result)}` });
           continue;
         }
@@ -218,7 +227,7 @@ export class DiskClean {
         await this.#ports.log(JSON.stringify({ path: removal.path, bytes, at: new Date(this.#ports.now()).toISOString() }));
       }
       const free = await this.free();
-      const asked = free !== null && free.ratio < LOW_FREE ? await this.#askCtos(free) : [];
+      const asked = free !== null && free.ratio < LOW_FREE ? await this.#askCtos(free, skips) : [];
       return { free, removals: plan.removals, skips, removed, asked };
     });
   }
@@ -353,6 +362,7 @@ export class DiskClean {
         for (const folder of folders) removals.push({ path: folder, kind: "folder", bytes: await this.#du(folder), checkout, root: path });
         const stays = [
           ...(read.value.changed.length > 0 ? [`${read.value.changed.length} changed`] : []),
+          ...(read.value.hidden.length > 0 ? [`${read.value.hidden.length} hidden from git status, like ${read.value.hidden[0]}`] : []),
           ...(read.value.untracked.length > 0 ? [`${read.value.untracked.length} untracked`] : []),
           ...(others.length > 0 ? [`${others.length} other ignored, like ${others[0]}`] : []),
         ];
@@ -413,31 +423,62 @@ export class DiskClean {
 
   async #status(root: string): Promise<{ ok: true; value: Status } | { ok: false; reason: string }> {
     const result = await this.#ports.run("git", ["status", "--porcelain=v1", "-z", "--ignored=matching", "--untracked-files=normal"], root);
-    return result.code === 0 ? { ok: true, value: parseStatus(result.stdout) } : { ok: false, reason: `git status failed: ${firstLine(result)}` };
+    if (result.code !== 0) return { ok: false, reason: `git status failed: ${firstLine(result)}` };
+    // git status does not look at a file marked skip-worktree (S) or assume-unchanged (a lower-case tag): an edit there is
+    // invisible to it, so such a file on disk counts as a change.
+    const listed = await this.#ports.run("git", ["ls-files", "-v", "-z"], root);
+    if (listed.code !== 0) return { ok: false, reason: `git ls-files failed: ${firstLine(listed)}` };
+    const status = parseStatus(result.stdout);
+    for (const token of listed.stdout.split("\0")) {
+      const tag = token.slice(0, 1);
+      if ((tag === "S" || tag !== tag.toUpperCase()) && (await this.#ports.stat(join(root, token.slice(2)))) !== null) status.hidden.push(token.slice(2));
+    }
+    return { ok: true, value: status };
   }
 
-  /** Ignored entries that a planned path covers or the table rebuilds, and the others, which keep the worktree. */
+  /**
+   * Ignored entries that a planned path covers or the table rebuilds, and the others, which keep the worktree. A table
+   * folder kept for what is in it comes first among the others, with why.
+   */
   async #classify(root: string, ignored: string[], planned: string[]): Promise<{ folders: string[]; others: string[] }> {
     const folders = new Set<string>();
     const others: string[] = [];
     const pyc = new Map<string, Set<string>>();
+    const sort = async (folder: string, entries: string[], files: Set<string> | null): Promise<void> => {
+      const kept = (await this.#ports.stat(folder)) === "dir" ? await this.#kept(folder, files) : UNKNOWN;
+      if (kept === null) folders.add(folder);
+      else if (kept === UNKNOWN) others.push(...entries);
+      else others.unshift(`${relative(root, folder)}/ (${kept})`);
+    };
     for (const entry of ignored) {
       const path = join(root, entry);
       if (planned.some((covered) => inside(path, covered))) continue;
-      if (entry.endsWith("/")) {
-        const folder = path.replace(/\/+$/u, "");
-        if ((await this.#ports.stat(folder)) === "dir" && (await this.#rebuilt(folder, null))) folders.add(folder);
-        else others.push(entry);
-      } else if (basename(dirname(path)) === "__pycache__" && path.endsWith(".pyc")) {
+      if (entry.endsWith("/")) await sort(path.replace(/\/+$/u, ""), [entry], null);
+      else if (basename(dirname(path)) === "__pycache__" && path.endsWith(".pyc")) {
         pyc.set(dirname(path), (pyc.get(dirname(path)) ?? new Set()).add(basename(path)));
       } else others.push(entry);
     }
     // A `*.pyc` pattern lists the files one by one: the folder goes when every file in it is one of them.
-    for (const [folder, files] of pyc) {
-      if ((await this.#ports.stat(folder)) === "dir" && (await this.#rebuilt(folder, files))) folders.add(folder);
-      else others.push(...[...files].map((file) => relative(root, join(folder, file))));
-    }
+    for (const [folder, files] of pyc) await sort(folder, [...files].map((file) => relative(root, join(folder, file))), files);
     return { folders: [...folders], others };
+  }
+
+  /**
+   * Null when the table below rebuilds the folder and nothing in it is more than that: no git repository of its own, and in
+   * a `dist` no installer, archive or media, which are a product. Otherwise why it stays.
+   */
+  async #kept(folder: string, ignoredFiles: Set<string> | null): Promise<string | null> {
+    if (!(await this.#rebuilt(folder, ignoredFiles))) return UNKNOWN;
+    const git = await this.#ports.run("find", [folder, "-name", ".git", "-print", "-quit"]);
+    if (git.code !== 0) return `what is in it cannot be read: ${firstLine(git)}`;
+    if (git.stdout.trim() !== "") return `it holds a git repository, ${relative(folder, dirname(git.stdout.trim())) || "."}`;
+    if (basename(folder) !== "dist") return null;
+    const products = PRODUCTS.flatMap((extension, at) => [...(at === 0 ? [] : ["-o"]), "-iname", `*.${extension}`]);
+    const product = await this.#ports.run("find", [
+      folder, "(", "(", "-type", "f", "(", ...products, ")", ")", "-o", "(", "-type", "d", "(", "-iname", "*.app", "-o", "-iname", "*.xcarchive", ")", ")", ")", "-print", "-quit",
+    ]);
+    if (product.code !== 0) return `what is in it cannot be read: ${firstLine(product)}`;
+    return product.stdout.trim() === "" ? null : `it holds ${basename(product.stdout.trim())}, an installer, archive or media, which may be a product`;
   }
 
   /**
@@ -513,35 +554,46 @@ export class DiskClean {
     }
   }
 
-  /** One read of every open file and working directory for the run; a removal under any of them is skipped. */
+  /** Every open file and working directory, by real path; why not when they cannot be read. */
+  async #openFiles(): Promise<{ ok: true; names: string[] } | { ok: false; reason: string }> {
+    const lsof = await this.#ports.run("lsof", ["-n", "-P", "-w", "-F", "n"]);
+    if (lsof.code !== 0) return { ok: false, reason: `open files cannot be read: ${firstLine(lsof)}` };
+    return { ok: true, names: lsof.stdout.split("\n").filter((line) => line.startsWith("n/")).map((line) => line.slice(1)) };
+  }
+
+  /** Why a process keeps `path`: a file open under it or its working directory in it; null when none does. */
+  async #busy(path: string): Promise<string | null> {
+    const open = await this.#openFiles();
+    if (!open.ok) return open.reason;
+    const busy = open.names.find((name) => inside(name, path));
+    return busy === undefined ? null : `a process has ${busy} open`;
+  }
+
+  /** What `show` answers: the plan with what open files keep now, read once. */
   async #checked(plan: DiskPlan): Promise<DiskPlan> {
     if (plan.removals.length === 0) return plan;
-    const lsof = await this.#ports.run("lsof", ["-n", "-P", "-w", "-F", "n"]);
-    if (lsof.code !== 0) {
-      return { ...plan, removals: [], skips: [...plan.skips, ...plan.removals.map((removal) => ({ path: removal.path, reason: `open files cannot be read: ${firstLine(lsof)}` }))] };
-    }
-    const names = lsof.stdout.split("\n").filter((line) => line.startsWith("n/")).map((line) => line.slice(1));
+    const open = await this.#openFiles();
     const removals: Removal[] = [];
     const skips = [...plan.skips];
     const kept = new Set<string>();
     for (const removal of plan.removals) {
-      const busy = names.find((name) => inside(name, removal.path));
-      if (busy !== undefined || (removal.kind === "worktree" && kept.has(removal.root))) {
+      const busy = open.ok ? open.names.find((name) => inside(name, removal.path)) : undefined;
+      const why = !open.ok ? open.reason : busy !== undefined ? `a process has ${busy} open`
+        : removal.kind === "worktree" && kept.has(removal.root) ? "something in the worktree stays" : null;
+      if (why !== null) {
         kept.add(removal.root);
-        skips.push({ path: removal.path, reason: busy !== undefined ? `a process has ${busy} open` : "something in the worktree stays" });
-        continue;
-      }
-      removals.push(removal);
+        skips.push({ path: removal.path, reason: why });
+      } else removals.push(removal);
     }
     return { ...plan, removals, skips };
   }
 
   /** Why a worktree whose folders went must still stay: one of them did not go, or something else is now in it. */
-  async #worktreeStays(removal: Removal, failed: Set<string>): Promise<string | null> {
-    if ([...failed].some((path) => inside(path, removal.path))) return "something in the worktree was not removed";
+  async #worktreeStays(removal: Removal, kept: Set<string>): Promise<string | null> {
+    if ([...kept].some((path) => inside(path, removal.path))) return "something in the worktree was not removed";
     const read = await this.#status(removal.path);
     if (!read.ok) return read.reason;
-    const left = [...read.value.changed, ...read.value.untracked, ...read.value.ignored];
+    const left = [...read.value.changed, ...read.value.hidden, ...read.value.untracked, ...read.value.ignored];
     return left.length === 0 ? null : `the worktree stays: ${left[0]} is in it`;
   }
 
@@ -551,15 +603,18 @@ export class DiskClean {
     return result.code === 0 && Number.isSafeInteger(kilobytes) ? kilobytes * 1024 : null;
   }
 
-  /** One item per project for its CTO, naming its five largest ignored folders, unless one it was given is still open. */
-  async #askCtos(free: Free): Promise<string[]> {
+  /**
+   * One item per project for its CTO naming its five largest ignored folders of 1 GB or more that stayed, each with why,
+   * unless one it was given is still open. No item when there is no such folder.
+   */
+  async #askCtos(free: Free, skips: Skip[]): Promise<string[]> {
     if (this.#ledger === null) return [];
     const asked: string[] = [];
     const projects = [...new Set(this.#repos().map((repo) => repo.project_id).filter((id): id is string => id !== null))];
     for (const projectId of projects) {
       const prefix = `${ORIGIN}${projectId}:`;
       if (this.#db.get("SELECT 1 FROM work_items WHERE state = 'open' AND substr(origin, 1, length(?)) = ?", [prefix, prefix])) continue;
-      const largest = await this.#largestIgnored(projectId);
+      const largest = await this.#largestIgnored(projectId, skips);
       if (largest.length === 0) continue;
       const added = this.#ledger.add({
         projectId,
@@ -567,8 +622,8 @@ export class DiskClean {
         title: `Disk ${(free.ratio * 100).toFixed(1)}% free: the largest ignored folders`,
         request: [
           `After the disk clean-up ${size(free.free)} of ${size(free.total)} is free (${(free.ratio * 100).toFixed(1)}%).`,
-          "These ignored folders of this project were not removed, because nothing shows they can be made again:",
-          ...largest.map((folder) => `- ${size(folder.bytes)}  ${folder.path}`),
+          "These ignored folders of this project, of 1 GB or more, were not removed:",
+          ...largest.map((folder) => `- ${size(folder.bytes)}  ${folder.path}  (${folder.reason})`),
           "Remove what is not needed, or name the paths that can always go under clean: in .agent-control-plane/work.yaml.",
         ].join("\n"),
         origin: `${prefix}${new Date(this.#ports.now()).toISOString()}`,
@@ -579,33 +634,46 @@ export class DiskClean {
     return asked;
   }
 
-  async #largestIgnored(projectId: string): Promise<{ path: string; bytes: number }[]> {
-    const found: { path: string; bytes: number }[] = [];
+  /** Why each stayed: in use where the run kept the folder or its worktree, else what the table says of it. */
+  async #largestIgnored(projectId: string, skips: Skip[]): Promise<{ path: string; bytes: number; reason: string }[]> {
+    const found: { path: string; bytes: number; root: string; main: boolean }[] = [];
     for (const repo of this.#repos().filter((one) => one.project_id === projectId)) {
       const listed = await this.#ports.run("git", ["worktree", "list", "--porcelain", "-z"], repo.checkout_path);
       const roots = listed.code === 0 ? parseWorktrees(listed.stdout).map((tree) => tree.path) : [repo.checkout_path];
-      for (const root of roots) {
-        if ((await this.#ports.stat(root)) !== "dir") continue;
+      for (const [at, given] of roots.entries()) {
+        const root = await this.#ports.realpath(given);
+        if (root === null || (await this.#ports.stat(root)) !== "dir") continue;
         const read = await this.#status(root);
         if (!read.ok) continue;
         for (const entry of read.value.ignored.filter((one) => one.endsWith("/"))) {
-          const path = join(root, entry);
+          const path = join(root, entry).replace(/\/+$/u, "");
           const bytes = await this.#du(path);
-          if (bytes !== null) found.push({ path, bytes });
+          if (bytes !== null && bytes >= ASK_BYTES) found.push({ path, bytes, root, main: at === 0 || root === (await this.#ports.realpath(repo.checkout_path)) });
         }
       }
     }
-    return found.sort((a, b) => b.bytes - a.bytes).slice(0, 5);
+    const largest = found.sort((a, b) => b.bytes - a.bytes).slice(0, 5);
+    const reasons: { path: string; bytes: number; reason: string }[] = [];
+    for (const folder of largest) {
+      const kept = await this.#kept(folder.path, null);
+      const where = skips.find((skip) => skip.path === folder.path) ?? skips.find((skip) => skip.path === folder.root);
+      const reason = kept !== null ? kept : folder.main ? "in use: it is in the checkout" : `in use: ${where?.reason ?? "its worktree stays"}`;
+      reasons.push({ path: `${folder.path}/`, bytes: folder.bytes, reason });
+    }
+    return reasons;
   }
 }
 
 const MAX_OUTPUT = 256 * 1024 * 1024;
 const COMMAND_TIMEOUT_MS = 30 * 60 * 1000;
 
+// On macOS nice lowers only the CPU; taskpolicy -b lowers the disk too, and a wide find has held up renders here before.
+const LOW = process.platform === "darwin" ? ["/usr/sbin/taskpolicy", "-b"] : ["nice", "-n", "19"];
+
 /** A command at the lowest priority, its output kept; a command that cannot start answers code null. */
 const runLow = (command: string, args: readonly string[], cwd?: string): Promise<RunResult> =>
   new Promise((resolve) => {
-    const child = spawn("nice", ["-n", "19", command, ...args], {
+    const child = spawn(LOW[0]!, [...LOW.slice(1), command, ...args], {
       cwd,
       stdio: ["ignore", "pipe", "pipe"],
       env: { ...process.env, GIT_OPTIONAL_LOCKS: "0", GH_PROMPT_DISABLED: "1", GH_NO_UPDATE_NOTIFIER: "1", LC_ALL: "C" },
@@ -670,15 +738,20 @@ export const diskPorts = (stateDir: string): DiskPorts => ({
 const SIX_HOURS = 6 * HOUR;
 const TEN_MINUTES = 10 * 60 * 1000;
 
+/** A further fall, as a share of the disk, that runs the clean-up again while free space stays low. */
+const LOW_STEP = 0.02;
+
 /**
- * Every six hours, and when a check every ten minutes finds less than 10 % free, not more than once an hour for that.
- * Runs never overlap: `DiskClean` takes one at a time. Returns the stop for shutdown.
+ * Every six hours; and when a check every ten minutes finds less than 10 % free, once, then again only after it was above
+ * 10 % in between or fell by another 2 % of the disk, and not more than once an hour. A disk that lives near 10 % would
+ * otherwise run it all day. Runs never overlap: `DiskClean` takes one at a time. Returns the stop for shutdown.
  */
 export const startDiskClean = (
   disk: Pick<DiskClean, "clean" | "free" | "stop">,
   { everyMs = SIX_HOURS, checkMs = TEN_MINUTES, lowGapMs = HOUR, now = Date.now }: { everyMs?: number; checkMs?: number; lowGapMs?: number; now?: () => number } = {},
 ): { stop(): void } => {
   let lowAt = Number.NEGATIVE_INFINITY;
+  let ranAt: number | null = null;
   const run = (): void => {
     disk.clean().catch((error: unknown) => {
       process.stderr.write(`disk: the clean-up failed and runs again on its next turn: ${error instanceof Error ? error.message : String(error)}\n`);
@@ -687,7 +760,13 @@ export const startDiskClean = (
   const every = setInterval(run, everyMs);
   const check = setInterval(() => {
     disk.free().then((free) => {
-      if (free === null || free.ratio >= LOW_FREE || now() - lowAt < lowGapMs) return;
+      if (free === null) return;
+      if (free.ratio >= LOW_FREE) {
+        ranAt = null;
+        return;
+      }
+      if ((ranAt !== null && free.ratio > ranAt - LOW_STEP) || now() - lowAt < lowGapMs) return;
+      ranAt = free.ratio;
       lowAt = now();
       run();
     }).catch(() => undefined);

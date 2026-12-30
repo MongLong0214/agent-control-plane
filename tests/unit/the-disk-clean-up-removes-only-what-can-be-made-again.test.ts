@@ -1,13 +1,13 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { afterAll, afterEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 
 import { runDiskCommand } from "../../src/cli/disk-command.ts";
 import { allow } from "../../src/core/errors.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
 import { startWorkSocket } from "../../src/daemon/agentcpd.ts";
-import { DiskClean, diskPorts, type DiskPorts } from "../../src/disk/disk-clean.ts";
+import { DiskClean, diskPorts, startDiskClean, type DiskPorts } from "../../src/disk/disk-clean.ts";
 import { SessionLifecycle } from "../../src/domain/types.ts";
 import { FlowSource } from "../../src/flow/flow-source.ts";
 import { WorkLedger } from "../../src/flow/ledger.ts";
@@ -308,24 +308,134 @@ describe("the disk clean-up", () => {
     const outcome = await cleaner(w, { run }).clean();
     expect(outcome.removed).toEqual([]);
     expect(existsSync(join(done, "node_modules"))).toBe(true);
-    expect(outcome.skips.filter((skip) => skip.reason === "open files cannot be read: lsof: cannot read")).toHaveLength(2);
+    expect(reasonFor(outcome.skips, join(done, "node_modules"))).toBe("open files cannot be read: lsof: cannot read");
+    expect(reasonFor(outcome.skips, done)).toBe("something in the worktree was not removed");
   });
 
-  it("asks the project's CTO about its largest ignored folders when too little is free, once while that item is open", async () => {
+  it("asks the project's CTO about its ignored folders of 1 GB or more, each with why it stayed, once while that item is open", async () => {
     const w = world();
     mkdirSync(join(w.checkout, "out"));
-    writeFileSync(join(w.checkout, "out", "render.bin"), "x".repeat(64 * 1024));
+    writeFileSync(join(w.checkout, "out", "render.bin"), "frames\n");
+    mkdirSync(join(w.checkout, "out-small"));
+    const ahead = worktree(w.checkout, "ahead");
+    writeFileSync(join(ahead, "work.txt"), "not pushed\n");
+    gitSync(ahead, ["add", "work.txt"]);
+    gitSync(ahead, ["commit", "-q", "-m", "local work"]);
+    nodeModules(ahead);
+    const real = diskPorts(w.stateDir);
+    // du of a folder of gigabytes, without writing gigabytes.
+    const large = new Map([[join(realpathSync(w.checkout), "out"), 2 * 1024 * 1024], [join(realpathSync(ahead), "node_modules"), 1536 * 1024]]);
+    const run: DiskPorts["run"] = async (command, args, cwd) =>
+      command === "du" && large.has(args[1]!) ? { code: 0, stdout: `${large.get(args[1]!)!}\t${args[1]!}\n`, stderr: "" } : real.run(command, args, cwd);
     const ledger = new WorkLedger({ db: w.db, clock: w.core.clock, audit: w.core.audit, flows: new FlowSource({ db: w.db, onProblem: () => undefined }) });
-    const disk = cleaner(w, { free: async () => ({ free: 5, total: 100 }) }, { ledger });
+    const disk = cleaner(w, { run, free: async () => ({ free: 5, total: 100 }) }, { ledger });
 
     const first = await disk.clean();
     expect(first.asked).toHaveLength(1);
     const item = ledger.get(first.asked[0]!)!;
     expect(item.flow).toBe("chore");
     expect(item.open?.roleKey).toBe("PRIMARY_CTO:p1");
-    expect(item.request).toMatch(/checkout\/out\//u);
+    const lines = item.request.split("\n").filter((line) => line.startsWith("- "));
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toMatch(/^- 2\.0 GB {2}\S+checkout\/out\/ {2}\(not known to be rebuildable\)$/u);
+    expect(lines[1]).toMatch(/^- 1\.5 GB {2}\S+ahead\/node_modules\/ {2}\(in use: its HEAD is not in the default branch/u);
 
     expect((await disk.clean()).asked).toEqual([]);
+  });
+
+  it("adds no item when no ignored folder of 1 GB or more stayed", async () => {
+    const w = world();
+    mkdirSync(join(w.checkout, "out"));
+    writeFileSync(join(w.checkout, "out", "render.bin"), "frames\n");
+    const ledger = new WorkLedger({ db: w.db, clock: w.core.clock, audit: w.core.audit, flows: new FlowSource({ db: w.db, onProblem: () => undefined }) });
+
+    expect((await cleaner(w, { free: async () => ({ free: 5, total: 100 }) }, { ledger }).clean()).asked).toEqual([]);
+  });
+
+  it("keeps a worktree with an edit git status was told not to look at", async () => {
+    for (const flag of ["--skip-worktree", "--assume-unchanged"]) {
+      const w = world();
+      const local = worktree(w.checkout, "local-edit");
+      gitSync(local, ["update-index", flag, "README.md"]);
+      writeFileSync(join(local, "README.md"), "# my own words, committed nowhere\n");
+
+      const outcome = await cleaner(w).clean();
+      expect(outcome.removed).toEqual([]);
+      expect(readFileSync(join(local, "README.md"), "utf8")).toBe("# my own words, committed nowhere\n");
+      expect(reasonFor(outcome.skips, local)).toBe("the worktree stays: 1 hidden from git status, like README.md");
+    }
+  });
+
+  it("keeps a node_modules that holds a git repository of its own, and its worktree", async () => {
+    const w = world();
+    const nested = worktree(w.checkout, "nested");
+    const own = join(nested, "node_modules", "mine");
+    mkdirSync(own, { recursive: true });
+    gitSync(own, ["init", "-q"]);
+    writeFileSync(join(own, "a.txt"), "only here\n");
+    gitSync(own, ["add", "-A"]);
+    gitSync(own, ["commit", "-q", "-m", "only here"]);
+
+    const outcome = await cleaner(w).clean();
+    expect(outcome.removed).toEqual([]);
+    expect(existsSync(join(own, ".git"))).toBe(true);
+    expect(reasonFor(outcome.skips, nested)).toBe("the worktree stays: 1 other ignored, like node_modules/ (it holds a git repository, mine)");
+  });
+
+  it("keeps a dist that holds an installer, and says so", async () => {
+    const w = world();
+    const release = worktree(w.checkout, "release");
+    writeFileSync(join(release, "package.json"), "{\"name\":\"fixture\",\"scripts\":{\"build\":\"make\"}}\n");
+    writeFileSync(join(release, ".gitignore"), "dist/\n");
+    gitSync(release, ["add", "-A"]);
+    gitSync(release, ["commit", "-q", "-m", "build"]);
+    gitSync(release, ["push", "-q", "origin", "HEAD:main"]);
+    gitSync(w.checkout, ["fetch", "-q", "origin"]);
+    mkdirSync(join(release, "dist", "mac"), { recursive: true });
+    writeFileSync(join(release, "dist", "mac", "Final-3.2.0-notarized.dmg"), "disk image\n");
+
+    const outcome = await cleaner(w).clean();
+    expect(outcome.removed).toEqual([]);
+    expect(existsSync(join(release, "dist", "mac", "Final-3.2.0-notarized.dmg"))).toBe(true);
+    expect(reasonFor(outcome.skips, release)).toContain("dist/ (it holds Final-3.2.0-notarized.dmg, an installer, archive or media");
+  });
+
+  it("reads open files again right before each removal", async () => {
+    const w = world();
+    const first = worktree(w.checkout, "aaa");
+    const second = worktree(w.checkout, "bbb");
+    nodeModules(first);
+    nodeModules(second);
+    const real = diskPorts(w.stateDir);
+    let started = false;
+    const remove: DiskPorts["remove"] = async (path) => {
+      // A job starts in the second worktree while the first is being cleaned.
+      if (!started) {
+        started = true;
+        await holder({ cwd: second });
+      }
+      return real.remove(path);
+    };
+
+    const outcome = await cleaner(w, { remove }).clean();
+    expect(existsSync(first)).toBe(false);
+    expect(existsSync(second)).toBe(true);
+    expect(reasonFor(outcome.skips, second)).toMatch(/^a process has .*bbb open$/u);
+  });
+
+  it("looks at a worktree once more before it goes", async () => {
+    const w = world();
+    const late = worktree(w.checkout, "late");
+    nodeModules(late);
+    const real = diskPorts(w.stateDir);
+    const remove: DiskPorts["remove"] = async (path) => {
+      writeFileSync(join(late, "late.mp4"), "rendered during the run\n");
+      return real.remove(path);
+    };
+
+    const outcome = await cleaner(w, { remove }).clean();
+    expect(existsSync(join(late, "late.mp4"))).toBe(true);
+    expect(reasonFor(outcome.skips, late)).toBe("the worktree stays: late.mp4 is in it");
   });
 
   it("answers agentctl disk through the work socket", async () => {
@@ -344,6 +454,41 @@ describe("the disk clean-up", () => {
       expect((JSON.parse(out) as { removed: unknown[] }).removed).toHaveLength(2);
     } finally {
       await socket.close();
+    }
+  });
+});
+
+describe("the disk clean-up's schedule", () => {
+  it("runs on low space once, then again only after it was above 10 % or fell by another 2 % of the disk", async () => {
+    vi.useFakeTimers();
+    try {
+      // Each check reads the next value: a disk that lives at 9.9 %, recovers, falls again, then falls further.
+      const ratios = [0.099, 0.099, 0.099, 0.099, 0.11, 0.099, 0.099, 0.08, 0.078, 0.078];
+      let checks = 0;
+      let runs = 0;
+      let clock = 0;
+      const schedule = startDiskClean({
+        clean: async () => {
+          runs += 1;
+          return null as never;
+        },
+        free: async () => {
+          const ratio = ratios[Math.min(checks, ratios.length - 1)]!;
+          checks += 1;
+          return { path: "/", free: ratio * 1000, total: 1000, ratio };
+        },
+        stop: () => undefined,
+      }, { everyMs: 24 * HOUR, checkMs: 10 * 60 * 1000, now: () => clock });
+      const after = [] as number[];
+      for (let at = 0; at < ratios.length; at += 1) {
+        clock += 2 * HOUR;
+        await vi.advanceTimersByTimeAsync(10 * 60 * 1000);
+        after.push(runs);
+      }
+      schedule.stop();
+      expect(after).toEqual([1, 1, 1, 1, 1, 2, 2, 2, 3, 3]);
+    } finally {
+      vi.useRealTimers();
     }
   });
 });
