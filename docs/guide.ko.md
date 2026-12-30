@@ -118,6 +118,8 @@ GitHub 저장소라면 ACP가 [기본 브랜치의 사본](../src/flow/repo-conf
 
 - Claude Code를 띄울 때 tmux를 쓰며 건별 확인을 생략할 수 있습니다. [Buzz 채널](../src/cli/buzz-channel.ts)에는 계정과 대화방이 필요합니다.
   [Hermes 게이트웨이](../src/daemon/agentcpd.ts)가 조율을 맡을 수 있습니다. 이 연동에는 저장소 밖에서 준비할 설정이 있습니다.
+- [`IN_BAND_MESSAGES_UNSEEN`](../src/doctor/doctor.ts) 경고가 뜨면 CTO의 Buzz 채널을 확인하세요.
+  10분이 지나도록 전송을 한 번도 시도하지 못한 지시나 알림이 대기열에 남아 있다는 뜻입니다.
 - CTO가 바뀌면 열린 작업을 새 담당자에게 다시 보냅니다. [인계 자료](../src/cto/handover-facts.ts)에는 메모, 로컬 변경, 열린 단계와
   이전 프로세스에서 여전히 돌아가는 작업의 상태를 담을 수 있습니다. 세션 타이머는 새 세션으로 옮겨지지 않습니다.
 - [`cto finish`](../src/cli/cto-command.ts)는 무엇을 종료할지 먼저 보여 줍니다. `--job`을 생략하고 `--apply`로 실행하면

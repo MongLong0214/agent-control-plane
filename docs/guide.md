@@ -118,6 +118,8 @@ To deliver tasks automatically, ACP needs a session assigned to the CTO role and
 
 - The Claude Code launcher uses tmux and can bypass permission prompts. Its [Buzz channel](../src/cli/buzz-channel.ts) needs an identity and a room.
   The [Hermes Gateway](../src/daemon/agentcpd.ts) can serve as the coordinator. These integrations require configuration outside this checkout.
+- If ACP reports [`IN_BAND_MESSAGES_UNSEEN`](../src/doctor/doctor.ts), a step or notice has waited at least ten minutes without a delivery attempt.
+  Check the CTO's Buzz channel. The message is still queued.
 - ACP queues open work for the new CTO when the role changes. [Handover notes](../src/cto/handover-facts.ts) can include
   local changes, open steps and jobs still running in the old process. Session timers don't move to the new session.
 - The [`cto finish` command](../src/cli/cto-command.ts) previews what it would stop. Using `--apply` without `--job` can end
