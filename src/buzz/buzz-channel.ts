@@ -702,6 +702,8 @@ export class BuzzChannelRelay {
         // A flow step, and a notice, is asked again right before it is shown: one that closed or was withdrawn meanwhile is not
         // shown at all.
         if ((row.kind === MessageKind.WORK_STEP || row.kind === MessageKind.CTO_NOTICE) && !this.#stillRedeliverable(row.messageId)) continue;
+        // And every row is asked for again: the role may have moved away from this conversation while the ones ahead were shown.
+        if (!this.#stillListed(row.messageId)) continue;
         // Recorded before it is shown, so no process ever shows it a second time, a crash right after included.
         this.#attempts.add(key);
         if (!this.#save()) {
@@ -739,6 +741,7 @@ export class BuzzChannelRelay {
     const shown = event === undefined ? this.#work.has(row.messageId) : this.#notified.has(row.messageId) || this.#notified.has(event.id);
     if (!shown && (row.redelivered !== undefined || row.kind === MessageKind.WORK_STEP || row.kind === MessageKind.CTO_NOTICE)
       && !this.#stillRedeliverable(row.messageId)) return false;
+    if (!shown && !this.#stillListed(row.messageId)) return false;
     if (!shown) {
       try {
         await this.#o.onNotification(this.#notificationOf(row));
@@ -914,6 +917,19 @@ export class BuzzChannelRelay {
   }
 
   /** Whether a row about to be shown again still may be; a read that fails says not now, and the next drain asks again. */
+  /**
+   * Whether the daemon still routes the row to this window, read again right before it is shown: the backlog was read before
+   * the rows ahead of it were shown, and the role may have moved meanwhile. A read that fails says not now.
+   */
+  #stillListed(messageId: string): boolean {
+    if (this.#o.backlog === undefined) return true;
+    try {
+      return this.#o.backlog().some((row) => row.messageId === messageId);
+    } catch {
+      return false;
+    }
+  }
+
   #stillRedeliverable(messageId: string): boolean {
     try {
       return this.#o.redeliverable?.(messageId) !== false;
