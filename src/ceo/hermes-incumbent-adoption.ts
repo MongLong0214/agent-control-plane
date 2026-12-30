@@ -4,7 +4,7 @@ import { processStartedAt } from "../core/process-identity.ts";
 import { type Decision, allow, deny } from "../core/errors.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
 import { Role, SessionLifecycle, roleKeyFor, type RoleBinding } from "../domain/types.ts";
-import { isRuntimeLossRevocationReason } from "../continuity/continuity-kernel.ts";
+import { isRuntimeLossRevocationReason } from "../continuity/revocation-reasons.ts";
 import { deadBindingRecoveredSql } from "../daemon/dead-binding-recovery.ts";
 import { probeSessionLiveness } from "../session/session-liveness.ts";
 import { runHermesTargetBind, type HermesTargetBindResponse } from "../runtime/hermes-target-bind.ts";
