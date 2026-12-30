@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -224,7 +224,8 @@ const until = async (what: string, check: () => boolean, detail: () => string, t
 
 const github = (state: string, pulls: MergePull[]): void => {
   const gh: MergeGitHub = { viewer: "flow-test-owner", repositories: { "acme/widget": pulls }, runs: {} };
-  writeFileSync(state, JSON.stringify(gh));
+  writeFileSync(`${state}.next`, JSON.stringify(gh));
+  renameSync(`${state}.next`, state);
 };
 
 const pr = (more: Partial<MergePull>): MergePull => ({
