@@ -1,9 +1,11 @@
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
+import { sweep } from "../../src/flow/review/git.ts";
 import { review, sweepReviewWorktrees, workDirOf, type ReviewOutcome, type ReviewRequest } from "../../src/flow/review/index.ts";
 import { defect, reviewFixture, workSettings, type ReviewFixture } from "./review-fixture.ts";
 
@@ -173,6 +175,47 @@ describe("a review whose daemon is killed", () => {
     rmSync(join(late, ".git"));
     expectFailed(await running);
     expect(f.reviewWorktrees()).toEqual([]);
+  });
+
+  /** A person's worktree at `path`, with a file nobody committed. */
+  const personal = (path: string): string => {
+    rmSync(path, { recursive: true, force: true });
+    execFileSync("git", ["-C", f.checkout, "worktree", "add", "--quiet", "--detach", path, "HEAD"]);
+    writeFileSync(join(path, "notes"), "draft\n");
+    return path;
+  };
+  const kept = (paths: string[]): void => {
+    for (const path of paths) expect(readFileSync(join(path, "notes"), "utf8"), path).toBe("draft\n");
+    expect(f.reviewWorktrees()).toEqual(expect.arrayContaining(paths));
+  };
+
+  it("leaves a person's worktrees named like its own, beside the checkout and beside or in its folder, through a sweep, a review and a start", async () => {
+    const folder = join(realpathSync(tmpdir()), "acp-review");
+    mkdirSync(folder, { recursive: true });
+    const paths = [join(f.root, "acp-review-notes"), join(folder, "..", "acp-review-mine"), join(folder, "acp-review-mine")].map(personal);
+    sweep(f.checkout);
+    const { request } = prepare();
+    f.writePlan({ codex: [{ reply: { findings: [slowCheck] } }] });
+    expectFailed(await review(request));
+    await sweepReviewWorktrees(f.checkout);
+    kept(paths.map((path) => realpathSync(path)));
+  });
+
+  it("leaves at its end what is named like its own worktrees but is a person's, or another review's", async () => {
+    const { request, work } = prepare();
+    f.writePlan({ codex: [{ sleepMs: 600, reply: { findings: [slowCheck] } }] });
+    const running = review(request);
+    while (!existsSync(join(work, "reviewer-1", "codex", "run-1", "pid.json"))) await new Promise((resolve) => setTimeout(resolve, 20));
+    const own = readFileSync(join(work, "reviewer-1", "worktree"), "utf8");
+    const elsewhere = personal(join(f.root, `${basename(own)}-personal`));
+    // Inside the folder, in the exact form, but noted by another review that still runs.
+    const other = join(f.root, "other-review", "reviewer-1");
+    mkdirSync(other, { recursive: true });
+    const noted = personal(own.replace(/-[0-9a-f]{8}$/, "-0ddba11e"));
+    writeFileSync(`${noted}.owner`, other);
+    expectFailed(await running);
+    await sweepReviewWorktrees(f.checkout);
+    kept([elsewhere, noted]);
   });
 
   it("leaves a worktree that the next start removes once its review is gone", async () => {

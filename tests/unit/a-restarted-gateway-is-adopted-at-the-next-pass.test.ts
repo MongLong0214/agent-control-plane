@@ -43,3 +43,26 @@ it("adopts a restarted Gateway at the pass after its first refusal, however long
   expect(outcomes.map((outcome) => outcome.attempted && outcome.decision.allowed)).toEqual([false, false, false, false, true]);
   expect(outcomes.every((outcome) => outcome.attempted)).toBe(true);
 });
+
+it("counts an adoption that threw, which may have written a session, toward the wait", async () => {
+  h = makeHarness();
+  bindCeo(h);
+  expect(h.cp.bindings.revoke(roleKeyFor(Role.CEO), CONTINUITY_RUNTIME_LOST_REVOCATION_REASON).allowed).toBe(true);
+  const start = h.clock.now().getTime();
+  let calls = 0;
+  const pass = createHermesAutoAdoption(h.cp, {
+    liveness: () => "DEAD",
+    adopt: async () => {
+      calls += 1;
+      throw new Error("the session row was written, then the database failed");
+    },
+  });
+  const outcomes = [];
+  for (let at = 0; at <= 90_000; at += 30_000) {
+    h.clock.set(start + at);
+    outcomes.push(await pass.tick("periodic"));
+  }
+  // 15 s after the first, 30 s after the second, 60 s after the third: the fourth pass waits.
+  expect(calls).toBe(3);
+  expect(outcomes.at(-1)).toEqual({ attempted: false, skipped: "BACKING_OFF" });
+});

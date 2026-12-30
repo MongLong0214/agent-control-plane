@@ -385,6 +385,7 @@ const runInstaller = (
   // what the installer does with a relative answer have to run it from the directory that answer
   // is relative to, or the shell resolves nothing and the row measures absence instead.
   cwd?: string,
+  timeout?: number,
 ): CommandResult => {
   // `detached: true` so a timeout group-kills this subtree instead of leaving it behind: orphaned
   // `install-launchd.sh install` and `fake-bin/security` processes with PPID 1 were observed
@@ -395,6 +396,7 @@ const runInstaller = (
     env: harness.env,
     detached: true,
     ...(cwd ? { cwd } : {}),
+    ...(timeout ? { timeout } : {}),
   });
   return { status: result.status, stdout: result.stdout, stderr: result.stderr };
 };
@@ -748,7 +750,8 @@ exec /bin/cp "$@"
     harness.env["ACP_BOOTOUT_PRINT_LAG"] = "1000";
     writeFileSync(harness.launchLog, "");
 
-    const restarted = runInstaller(installer, ["restart"], harness);
+    // Over a thousand polls: 15 to 17 s on a Mac, 45 s and once over 55 s on GitHub's Intel runner.
+    const restarted = runInstaller(installer, ["restart"], harness, undefined, 170_000);
     const actions = subcommands(harness.launchLog);
 
     expect(restarted.status).not.toBe(0);
@@ -757,7 +760,7 @@ exec /bin/cp "$@"
     expect(actions.filter((action) => action === "bootstrap")).toHaveLength(1);
     expect(actions.filter((action) => action === "kickstart")).toHaveLength(1);
     expect(existsSync(harness.loaded)).toBe(true);
-  });
+  }, 180_000);
 
   it.each(["stop", "uninstall"])("does not recover a late bootout during intentional %s", (command) => {
     const harness = makeHarness();

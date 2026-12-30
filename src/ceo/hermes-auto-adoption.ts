@@ -34,8 +34,8 @@ import { type AutomaticAdoptionIncumbent, INCUMBENT_NOT_ESTABLISHED } from "./he
  * that generation or nothing: the Gateway is read between this check and the bind, and a generation
  * bound and revoked by a decision in that window is not one this pass may restore (ACP1053-01).
  *
- * A refused attempt is retried on a later pass, no sooner than an exponential backoff allows (one that wrote nothing,
- * as while the Gateway restarts, on the next pass). Its
+ * A refused attempt is retried on a later pass, no sooner than an exponential backoff allows (one known to have written
+ * nothing, as while the Gateway restarts, on the next pass). Its
  * audit row is written once per distinct refusal of a revoked generation, not once per pass: the
  * newest refusal row is compared first, so a Gateway that stays down for a day leaves one row.
  */
@@ -142,7 +142,7 @@ export const createHermesAutoAdoption = (cp: ControlPlane, options: HermesAutoAd
     try {
       decision = await options.adopt(eligible);
     } catch {
-      decision = deny(ReasonCode.CONFLICT, INCUMBENT_NOT_ESTABLISHED, {});
+      decision = deny(ReasonCode.CONFLICT, "the Gateway adoption stopped with an error, perhaps after it wrote a session", {});
     } finally {
       inFlight = false;
     }
@@ -158,8 +158,9 @@ export const createHermesAutoAdoption = (cp: ControlPlane, options: HermesAutoAd
       }
       return { attempted: true, decision };
     }
-    // Tries that wrote nothing, as while the Gateway restarts, count toward no backoff: else they leave the first refusal
-    // after it answers a long wait (12-30: 120 s after the fourth try, though the next pass came 30 s later).
+    // Only a refusal known to have written nothing (INCUMBENT_NOT_ESTABLISHED, given before any session row, as while the
+    // Gateway restarts) counts toward no backoff: else such tries leave the first refusal after it answers a long wait
+    // (12-30: 120 s after the fourth try, though the next pass came 30 s later). A thrown error counts.
     if (decision.message === INCUMBENT_NOT_ESTABLISHED) {
       failure = null;
     } else {

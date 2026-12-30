@@ -1158,14 +1158,21 @@ export const createConfiguredHermesIncumbentAdoption = (
   });
   // `automatic` is the daemon's own pass's eligible generation; the operator method passes none.
   return async (automatic) => {
+    const refused = (message: string) => ports.authorityHeld && !ports.authorityHeld()
+      ? deny(ReasonCode.DAEMON_LOCK_LOST, "daemon lock was lost during incumbent adoption", {})
+      : deny(ReasonCode.CONFLICT, message, {});
+    let proof: GatewayIncumbentProof;
     try {
-      const proof = await gatewayOrigin();
-      return adoption.adopt({ gatewayPid: proof.process_pid, gatewayStartToken: proof.process_started_at,
+      proof = await gatewayOrigin();
+    } catch {
+      // Nothing is written before the Gateway answers.
+      return refused(INCUMBENT_NOT_ESTABLISHED);
+    }
+    try {
+      return await adoption.adopt({ gatewayPid: proof.process_pid, gatewayStartToken: proof.process_started_at,
         ...(automatic ? { automatic } : {}) });
     } catch {
-      return ports.authorityHeld && !ports.authorityHeld()
-        ? deny(ReasonCode.DAEMON_LOCK_LOST, "daemon lock was lost during incumbent adoption", {})
-        : deny(ReasonCode.CONFLICT, INCUMBENT_NOT_ESTABLISHED, {});
+      return refused("the Gateway adoption stopped with an error, perhaps after it wrote a session");
     }
   };
 };

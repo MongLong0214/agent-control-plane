@@ -135,9 +135,9 @@ Its `uninstall` action removes the launchd files and leaves the database and bac
 Before you [approve a database upgrade](../src/db/database.ts), back up your database and the matching ACP installation.
 The [migration to schema 64](../src/db/migrations.ts) drops obsolete tables and their contents. The walkthrough starts with an empty database.
 
-**Restore the database and the version of ACP that ran it together.** The installer needs the saved pair's ID,
-the checksum kept separately and the expected database schema, service generation and Node.js version.
-It [checks the pair](../src/deploy/rollback-pair.ts) before stopping the service.
+**Go back by upgrading to the earlier generation:** `deploy/install-launchd.sh upgrade --app-root <that generation>`.
+If the database has moved past what that generation opens, first put back the copy of the stopped database you kept.
+[deploy/README.md](../deploy/README.md) has the details.
 The walkthrough doesn't install launchd or perform a rollback.
 
 ## Exams

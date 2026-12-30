@@ -1,9 +1,9 @@
 import { execFile, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 
 import { projectPath } from "../project-path.ts";
 
@@ -114,6 +114,43 @@ const root = (): string => join(realpathSync(tmpdir()), "acp-review");
 
 const hashOf = (workDir: string): string => createHash("sha256").update(workDir).digest("hex").slice(0, 16);
 
+/** The one name `freshWorktree` gives a worktree: the prefix, 16 hex of its work's hash, "-", 8 hex of this attempt. */
+const MADE_NAME = /^acp-review-([0-9a-f]{16})-[0-9a-f]{8}$/;
+
+/**
+ * Whether `path` is a worktree this module made: a name of the exact form, and a real path (its parent's while the folder
+ * is gone) directly in `root()`. Only such a path is ever removed; whatever else a note or git names is left alone.
+ */
+const madeHere = (path: string): boolean => {
+  if (!MADE_NAME.test(basename(path))) return false;
+  try {
+    const base = root();
+    if (dirname(resolve(path)) !== base || realpathSync(base) !== base) return false;
+    try {
+      return realpathSync(path) === resolve(path);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false;
+      // Gone, and not a link to something gone.
+      try {
+        lstatSync(path);
+        return false;
+      } catch {
+        return true;
+      }
+    }
+  } catch {
+    return false;
+  }
+};
+
+const noteOf = (path: string): string | null => {
+  try {
+    return readFileSync(`${path}.owner`, "utf8");
+  } catch {
+    return null;
+  }
+};
+
 /** Written whole: a reader sees the old content or the new, never half. */
 const writeWhole = (path: string, content: string): void => {
   writeFileSync(`${path}.${process.pid}.tmp`, content);
@@ -166,6 +203,7 @@ export const freshWorktree = (checkout: string, workDir: string, commit: string)
 };
 
 export const removeWorktree = (checkout: string, path: string): void => {
+  if (!madeHere(path) || resolve(path) === resolve(checkout)) return;
   tryGit(checkout, ["worktree", "remove", "--force", "--force", path]);
   try {
     rmSync(path, { recursive: true, force: true });
@@ -182,7 +220,8 @@ export const removeWorktree = (checkout: string, path: string): void => {
 /** Removes every worktree made for the work in `workDir`: its current one and what killed attempts left. */
 export const dropWorktrees = (checkout: string, workDir: string): void => {
   const paths = new Set([worktreeOf(workDir), ...notes().filter(([, owner]) => owner === workDir).map(([path]) => path)]);
-  for (const path of paths) removeWorktree(checkout, path);
+  // Never one another work noted.
+  for (const path of paths) if ((noteOf(path) ?? workDir) === workDir) removeWorktree(checkout, path);
 };
 
 /** Marks the work in `workDir` finished and removes its worktrees; a crash in between leaves them for `sweep`. */
@@ -193,34 +232,31 @@ export const finishWork = (checkout: string, workDir: string): void => {
 };
 
 /**
- * Removes every worktree git lists under the name of a work in `work` (each one that ever had a worktree holds a
- * `worktree` file): for a review that has ended, when all of its work is over. What a killed attempt's git wrote after
- * its note was gone, or late, goes with it.
+ * Removes every worktree git lists that this module made for a work in `work` (each one that ever had a worktree holds a
+ * `worktree` file), unless another work's note names it: for a review that has ended, when all of its work is over. What
+ * a killed attempt's git wrote after its note was gone, or late, goes with it.
  */
 export const dropNamed = (checkout: string, work: string): void => {
-  const names = new Set<string>();
+  const hashes = new Set<string>();
   const walk = (dir: string): void => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       if (entry.isDirectory()) walk(join(dir, entry.name));
-      else if (entry.name === "worktree") names.add(`${PREFIX}${hashOf(dir)}`);
+      else if (entry.name === "worktree") hashes.add(hashOf(dir));
     }
   };
   walk(work);
+  const ours = (owner: string | null): boolean => owner === null || owner === work || owner.startsWith(`${work}${sep}`);
   const porcelain = tryGit(checkout, ["worktree", "list", "--porcelain"]);
   for (const path of porcelain === null ? [] : listed(porcelain)) {
-    if (names.has(basename(path).slice(0, PREFIX.length + 16))) removeWorktree(checkout, path);
+    const hash = MADE_NAME.exec(basename(path))?.[1];
+    if (hash !== undefined && hashes.has(hash) && ours(noteOf(path))) removeWorktree(checkout, path);
   }
 };
 
 /** A review worktree whose work finished or no longer exists: what a crash left behind. */
 const leftOver = (path: string): boolean => {
-  if (!basename(path).startsWith(PREFIX)) return false;
-  let owner: string | null = null;
-  try {
-    owner = readFileSync(`${path}.owner`, "utf8");
-  } catch {
-    owner = null;
-  }
+  if (!madeHere(path)) return false;
+  const owner = noteOf(path);
   return owner === null || !existsSync(owner) || existsSync(join(owner, "finished"));
 };
 
@@ -251,8 +287,8 @@ const strays = (): string[] => {
   }
   const noted = new Set(notes().map(([path]) => path));
   const notes_ = [...noted].filter((path) => !existsSync(path) && leftOver(path)).map((path) => `${path}.owner`);
-  const folders = names.filter((name) => name.startsWith(PREFIX) && !name.includes(".")).map((name) => join(root(), name))
-    .filter((path) => !noted.has(path));
+  const folders = names.filter((name) => MADE_NAME.test(name)).map((name) => join(root(), name))
+    .filter((path) => !noted.has(path) && madeHere(path));
   return [...notes_, ...folders];
 };
 
