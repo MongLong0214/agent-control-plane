@@ -37,6 +37,8 @@ export interface CtoCreateIo {
   stateDir: string;
   databasePath: string;
   env: NodeJS.ProcessEnv;
+  /** The project of the engine's project item this runs for, whatever the file names: its CTO is the one made. */
+  project?: string;
 }
 
 interface Entitlement { session_uuid: string; buzz_actor_id: string; buzz_address: string }
@@ -96,7 +98,7 @@ export const createCto = async (file: ProjectFile, notes: string, io: CtoCreateI
     const identity = `github:${repository}`;
 
     // The project, by id or name, and everything that refuses: all of it before anything is registered or made.
-    const ref = file.project ?? file.name;
+    const ref = io.project ?? file.project ?? file.name;
     const projects = db.all<{ project_id: string }>("SELECT project_id FROM projects WHERE (project_id = ? OR name = ?) AND retired_at IS NULL", [ref, ref]);
     if (projects.length > 1) throw new StepFailed(`${projects.length} projects answer to ${ref}: ${projects.map((one) => one.project_id).join(", ")}; name one by its id in project:`);
     const known = projects[0]?.project_id ?? null;

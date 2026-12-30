@@ -28,6 +28,8 @@ export interface ProjectCreateIo {
   webhook(repository: string): Promise<{ ok: boolean; detail: string }>;
   /** Whether this Mac's settings name an address for a webhook. */
   webhookAddress(): boolean;
+  /** The project of the engine's project item this runs for, whatever the file names. */
+  project?: string;
 }
 
 interface Repo {
@@ -79,7 +81,7 @@ export const createProject = async (file: ProjectFile, io: ProjectCreateIo): Pro
   const { run, say } = io;
   const owner = file.owner ?? String((ghOk(run, "GET", "user") as { login: string }).login);
   const repository = `${owner}/${file.name}`;
-  const project = file.project ?? file.name;
+  const project = io.project ?? file.project ?? file.name;
   const markFile = join(io.stateDir, "repositories", owner.toLowerCase(), `${file.name.toLowerCase()}.json`);
   let mark: Mark | null = null;
   try {

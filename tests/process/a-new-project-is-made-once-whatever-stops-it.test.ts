@@ -417,6 +417,21 @@ describe("agentctl cto create", () => {
     expect(new Set(started.map((one) => one.uuid)).size).toBe(1);
   }, 120_000);
 
+  it("makes the repository and the CTO of the project item the engine runs them for, whatever the file names", async () => {
+    const w = world();
+    // `work add --flow project "Word Counter"` registered the item's project under its title.
+    const db = new Database(join(w.state, "state.sqlite"));
+    db.prepare("INSERT INTO projects (project_id, name, created_at) VALUES ('word-counter', 'Word Counter', ?)").run(new Date().toISOString());
+    db.close();
+    const item = { ACP_WORK_PROJECT: "word-counter" };
+    expect((await agentctl(w, ["project", "create", w.file], item)).code).toBe(0);
+    expect(JSON.parse(readFileSync(join(w.state, "repositories", "acme", "widget.json"), "utf8"))).toMatchObject({ project: "word-counter" });
+    const run = await agentctl(w, ["cto", "create", w.file], item);
+    expect(run.code, run.stderr).toBe(0);
+    expect(query(w, "SELECT project_id FROM projects")).toEqual([{ project_id: "word-counter" }]);
+    expectOneCto(w, "word-counter", join(w.root, "projects", "widget"));
+  }, 120_000);
+
   it("gives a CTO to a project whose repository is there and that has none, in the checkout it already has", async () => {
     const w = world();
     expect((await agentctl(w, ["project", "create", w.file])).code).toBe(0);
