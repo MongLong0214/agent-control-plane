@@ -316,6 +316,67 @@ describe("what a step the item cannot go on from shows", () => {
   });
 });
 
+describe("what the review of #1639 asked for", () => {
+  const breakFlow = (f: CanonicalCtoFixture): void => void f.h.cp.db.run("UPDATE work_items SET flow = 'nosuch' WHERE id = 1");
+  const repairFlow = (f: CanonicalCtoFixture): void => void f.h.cp.db.run("UPDATE work_items SET flow = 'code' WHERE id = 1");
+  const texts = (f: CanonicalCtoFixture): string[] => workRows(f).map((row) => (row.payload as { text: string }).text);
+
+  it("D1, D2: a holder told of a broken flow is shown the step once it is repaired, and one shown the step is told when it breaks, each once", () => {
+    for (const first of ["broken", "whole"] as const) {
+      const { f, step } = start();
+      if (first === "broken") breakFlow(f);
+      passes(f.h.cp.stepDelivery);
+      expect(rows(f, step), first).toHaveLength(1);
+      if (first === "broken") repairFlow(f); else breakFlow(f);
+      passes(f.h.cp.stepDelivery);
+      passes(restarted(f));
+      expect(rows(f, step), first).toHaveLength(2);
+      expect(texts(f).filter((text) => text.includes("This step cannot go on as it is")), first).toHaveLength(1);
+      expect(texts(f).filter((text) => text.includes("agentctl work done w1.1 one")), first).toHaveLength(1);
+      // Broken and repaired again, nobody is told twice.
+      breakFlow(f);
+      passes(f.h.cp.stepDelivery);
+      repairFlow(f);
+      passes(f.h.cp.stepDelivery);
+      expect(rows(f, step), first).toHaveLength(2);
+    }
+  });
+
+  it("D3: shows a request whole while anything else can give way, and the end of a CI log", () => {
+    const f = canonicalCtoFixture();
+    const request = `${"a requirement. ".repeat(200)}LAST-REQUIREMENT`;
+    const item = value(f.h.cp.work.add({ projectId: PROJECT, title: "t", request }));
+    f.h.cp.stepDelivery.deliverOpenSteps();
+    expect(texts(f)[0]).toContain(request);
+    value(f.h.cp.work.done(item.open!.id, "one"));
+    value(f.h.cp.work.observePr(item.id, { pr: 7, head: "h1", draft: false, verdict: "pending" }));
+    value(f.h.cp.work.observePr(item.id, { pr: 7, head: "h1", draft: false, verdict: "fail", log: `${"ok some test line\n".repeat(400)}FAIL src/x.test.ts: expected 1 to be 2` }));
+    f.h.cp.stepDelivery.deliverOpenSteps();
+    const build = texts(f).at(-1)!;
+    expect(build).toContain(request);
+    expect(build).toContain("FAIL src/x.test.ts: expected 1 to be 2");
+    expect(build.length).toBeLessThanOrEqual(MAX_BRIEF_CHARACTERS);
+  });
+
+  it("D4: one step that cannot be read is reported once and holds back no other step", () => {
+    const { f, step } = start();
+    const second = value(f.h.cp.work.add({ projectId: PROJECT, title: "second", request: "r2" }));
+    f.h.cp.db.run("UPDATE work_items SET vars_json = 'not json' WHERE id = 1");
+    const problems: string[] = [];
+    const { db, clock, audit, outbox } = f.h.cp;
+    const flows = new FlowSource({ db, onProblem: () => undefined });
+    const delivery = new StepDelivery({ db, clock, outbox, flows, ledger: new WorkLedger({ db, clock, audit, flows }), onProblem: (problem) => problems.push(problem) });
+    passes(delivery);
+    expect(rows(f, step)).toEqual([]);
+    expect(rows(f, second.open!.id)).toHaveLength(1);
+    expect(problems).toHaveLength(1);
+    expect(problems[0]).toContain("step w1.1 could not be delivered");
+    f.h.cp.db.run("UPDATE work_items SET vars_json = '{}' WHERE id = 1");
+    passes(delivery);
+    expect(rows(f, step)).toHaveLength(1);
+  });
+});
+
 describe("the brief a holder reads", () => {
   it("says, when a parent plans again, which parts merged with which PR and which were dropped and why, besides earlier builds", () => {
     const { f } = start();

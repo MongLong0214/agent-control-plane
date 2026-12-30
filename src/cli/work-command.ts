@@ -5,7 +5,7 @@ import { createConnection } from "node:net";
  * opens the database; with no daemon it says so and exits 1. `list` and `show` print a short table, or JSON with `--json`.
  */
 
-export const WORK_USAGE = `agentctl work add "<title>" --project <id|name> [--flow code] [--due <time>] [--request -|<text>]
+export const WORK_USAGE = `agentctl work add "<title>" --project <id|name> [--repo <owner/name>] [--flow code] [--due <time>] [--request -|<text>]
 agentctl work list [--project <id|name>] [--waiting owner|ceo|cto] [--all]
 agentctl work show w12 [--full]
 agentctl work edit w12 --request -|<text>
@@ -75,22 +75,30 @@ const setValue = (raw: string): [string, unknown] => {
   return [key, value];
 };
 
-const exchange = (socketPath: string, request: { method: string; params: Record<string, unknown> }): Promise<Answer | { unreachable: string }> =>
+/** `sent` says whether the request left: with no answer after that, the daemon may still have done it. */
+type Unreachable = { unreachable: string; sent: boolean };
+
+const exchange = (socketPath: string, request: { method: string; params: Record<string, unknown> }): Promise<Answer | Unreachable> =>
   new Promise((resolve) => {
     const socket = createConnection(socketPath);
     let received = "";
     let done = false;
-    const finish = (answer: Answer | { unreachable: string }): void => {
+    let sent = false;
+    const unreachable = (why: string): void => finish({ unreachable: why, sent });
+    const finish = (answer: Answer | Unreachable): void => {
       if (done) return;
       done = true;
       clearTimeout(timer);
       socket.destroy();
       resolve(answer);
     };
-    const timer = setTimeout(() => finish({ unreachable: `no answer within ${WORK_TIMEOUT_MS / 1000}s` }), WORK_TIMEOUT_MS);
+    const timer = setTimeout(() => unreachable(`no answer within ${WORK_TIMEOUT_MS / 1000}s`), WORK_TIMEOUT_MS);
     timer.unref();
     socket.setEncoding("utf8");
-    socket.once("connect", () => socket.write(`${JSON.stringify(request)}\n`));
+    socket.once("connect", () => {
+      sent = true;
+      socket.write(`${JSON.stringify(request)}\n`);
+    });
     socket.on("data", (chunk: string) => {
       received += chunk;
       const boundary = received.indexOf("\n");
@@ -98,11 +106,11 @@ const exchange = (socketPath: string, request: { method: string; params: Record<
       try {
         finish(JSON.parse(received.slice(0, boundary)) as Answer);
       } catch {
-        finish({ unreachable: "the daemon's answer is not JSON" });
+        unreachable("the daemon's answer is not JSON");
       }
     });
-    socket.once("error", (error: NodeJS.ErrnoException) => finish({ unreachable: error.code ?? error.message }));
-    socket.once("close", () => finish({ unreachable: "the socket closed before an answer" }));
+    socket.once("error", (error: NodeJS.ErrnoException) => unreachable(error.code ?? error.message));
+    socket.once("close", () => unreachable("the socket closed before an answer"));
   });
 
 const pad = (rows: string[][]): string => {
@@ -154,14 +162,15 @@ const build = async (args: readonly string[], io: WorkCommandIo): Promise<{ meth
   const [sub, ...rest] = args;
   const request = async (value: string | undefined): Promise<string | undefined> => (value === "-" ? (await io.readStdin()).trim() : value);
   if (sub === "add") {
-    const p = parse(rest, ["--project", "--flow", "--due", "--request"], ["--json"]);
+    const p = parse(rest, ["--project", "--repo", "--flow", "--due", "--request"], ["--json"]);
     if (p.positional.length !== 1) throw new Usage("work add takes one title");
     const project = p.one("--project");
     if (project === undefined) throw new Usage("work add needs --project");
+    const repo = p.one("--repo");
     const flow = p.one("--flow");
     const due = p.one("--due");
     const text = await request(p.one("--request"));
-    return { method: "work.add", params: { title: p.positional[0], project, ...(flow ? { flow } : {}), ...(due ? { due } : {}), ...(text ? { request: text } : {}) }, json: p.flag("--json"), view: "write" };
+    return { method: "work.add", params: { title: p.positional[0], project, ...(repo ? { repo } : {}), ...(flow ? { flow } : {}), ...(due ? { due } : {}), ...(text ? { request: text } : {}) }, json: p.flag("--json"), view: "write" };
   }
   if (sub === "list") {
     const p = parse(rest, ["--project", "--waiting"], ["--json", "--all"]);
@@ -235,6 +244,7 @@ export const runWorkCommand = async (args: readonly string[], io: WorkCommandIo)
   const answer = await exchange(io.socketPath, { method: built.method, params: built.params });
   if ("unreachable" in answer) {
     io.stderr.write(`agentcpd is not running or not answering at ${io.socketPath} (${answer.unreachable}); work commands go through the daemon\n`);
+    if (built.method === "work.add" && answer.sent) io.stderr.write("the item may have been added; look at agentctl work list before adding it again\n");
     return 1;
   }
   if (built.json) {

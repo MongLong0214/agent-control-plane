@@ -68,7 +68,8 @@ const statOf = (path: string): Read | null => {
 };
 
 /**
- * Flow files and their briefs. A project's `<primary checkout>/.agent-control-plane/flows/<name>.yaml` replaces the
+ * Flow files and their briefs. `<checkout>/.agent-control-plane/flows/<name>.yaml` in the item's own repository, else in the
+ * project's primary one, replaces the
  * default `<name>.yaml`; its `briefs/` replace the default briefs one file at a time. A file is read again when its
  * mtime or size changes. One that no longer reads or parses keeps the last good one in use and is reported once,
  * through `onProblem`; with no last good one it is reported once too, the flow is unavailable and `flowFor` answers why.
@@ -88,9 +89,9 @@ export class FlowSource {
     this.#onProblem = onProblem;
   }
 
-  flowFor(projectId: string, name: string): FlowLookup {
+  flowFor(projectId: string, name: string, repositoryId: string | null = null): FlowLookup {
     if (!/^[a-z0-9][a-z0-9_-]*$/i.test(name)) return { ok: false, problem: `${name} is not a flow name` };
-    const projectDir = this.projectDir(projectId);
+    const projectDir = this.projectDir(projectId, repositoryId);
     const own = projectDir === null ? null : join(projectDir, `${name}.yaml`);
     const path = own !== null && existsSync(own) ? own : join(this.#defaultDir, `${name}.yaml`);
     const cached = this.readFlow(path, name);
@@ -112,9 +113,16 @@ export class FlowSource {
     };
   }
 
-  /** `<registered primary checkout>/.agent-control-plane/flows`, or null for a project without one. */
-  private projectDir(projectId: string): string | null {
-    const row = this.#db.get<{ checkout_path: string }>(
+  /**
+   * `.agent-control-plane/flows` in the checkout of the item's repository, which may be another project's whose work this
+   * project does, else in the project's registered primary one; null for a project without one.
+   */
+  private projectDir(projectId: string, repositoryId: string | null): string | null {
+    const own = repositoryId === null ? undefined : this.#db.get<{ checkout_path: string }>(
+      "SELECT checkout_path FROM repositories WHERE repository_id = ? AND retired_at IS NULL AND registration = 'REGISTERED'",
+      [repositoryId],
+    );
+    const row = own ?? this.#db.get<{ checkout_path: string }>(
       `SELECT checkout_path FROM repositories
         WHERE project_id = ? AND repository_role = 'primary' AND retired_at IS NULL AND registration = 'REGISTERED'
         ORDER BY created_at, repository_id LIMIT 1`,

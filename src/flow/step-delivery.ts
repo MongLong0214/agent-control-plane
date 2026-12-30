@@ -34,9 +34,15 @@ export const currentHolder = (db: Pick<Db, "get">, roleKey: string): RoleHolder 
   return row ? { generation: row.generation, sessionId: row.session_id, model: row.model, effort: row.effort } : null;
 };
 
-/** Every row of one step's delivery carries this key prefix: `work-step:<step>:<generation>:<session>`. */
-export const workStepKey = (step: string, generation: number, sessionId: string): string =>
-  `work-step:${step}:${generation}:${sessionId}`;
+const PROBLEM = ":problem";
+
+/**
+ * The key of one step's row for one holder: `work-step:<step>:<generation>:<session>`. A step that cannot go on (its node is
+ * gone, its flow does not read) is told under a key of its own, `...:problem`, so that a holder told of it is still shown the
+ * step once the file is repaired, and one who was shown the step is still told when its flow breaks.
+ */
+export const workStepKey = (step: string, generation: number, sessionId: string, problem = false): string =>
+  `work-step:${step}:${generation}:${sessionId}${problem ? PROBLEM : ""}`;
 
 export interface DeliveryPass {
   /** Message ids queued by this pass. */
@@ -62,8 +68,14 @@ export class StepDelivery {
   readonly #outbox: Outbox;
   readonly #ledger: WorkLedger;
   readonly #flows: Flows;
+  readonly #onProblem: (problem: string) => void;
+  /** What each step that could not be delivered last failed with, so it is reported once and not on every pass. */
+  readonly #failed = new Map<string, string>();
 
-  constructor({ db, clock, outbox, ledger, flows }: { db: Db; clock: Clock; outbox: Outbox; ledger: WorkLedger; flows: Flows }) {
+  constructor({ db, clock, outbox, ledger, flows, onProblem = (problem) => process.stderr.write(`work: ${problem}\n`) }: {
+    db: Db; clock: Clock; outbox: Outbox; ledger: WorkLedger; flows: Flows; onProblem?: (problem: string) => void;
+  }) {
+    this.#onProblem = onProblem;
     this.#db = db;
     this.#clock = clock;
     this.#outbox = outbox;
@@ -75,8 +87,16 @@ export class StepDelivery {
     const withdrawn = this.#outbox.withdrawClosedWorkSteps();
     const enqueued: string[] = [];
     for (const step of this.#ledger.openSteps()) {
-      const queued = this.#deliver(step);
-      if (queued !== null) enqueued.push(queued);
+      // One step that cannot be read or queued must not hold back the steps of every other project.
+      try {
+        const queued = this.#deliver(step);
+        if (queued !== null) enqueued.push(queued);
+        this.#failed.delete(step.id);
+      } catch (error) {
+        const why = error instanceof Error ? error.message : String(error);
+        if (this.#failed.get(step.id) !== why) this.#onProblem(`step ${step.id} could not be delivered and is tried again on every pass: ${why}`);
+        this.#failed.set(step.id, why);
+      }
     }
     return { enqueued, withdrawn };
   }
@@ -85,7 +105,7 @@ export class StepDelivery {
   #deliver(step: WorkStep & { projectId: string }): string | null {
     const item = this.#ledger.get(step.itemId);
     if (!item) return null;
-    const lookup = this.#flows.flowFor(step.projectId, item.flow);
+    const lookup = this.#flows.flowFor(step.projectId, item.flow, item.repositoryId);
     const flow = lookup.ok ? lookup.flow : null;
     const node = flow === null ? undefined : nodeOf(flow, step.node);
     // An item whose node is gone, or whose flow does not read, would wait in silence: whoever can move it is shown it.
@@ -97,7 +117,7 @@ export class StepDelivery {
     if (roleKey === null) return null;
     const holder = currentHolder(this.#db, roleKey);
     // No holder: the next one gets it.
-    if (holder === null || this.#addressed(step.id, holder)) return null;
+    if (holder === null || this.#addressed(step.id, holder, problem !== null)) return null;
 
     const task = node?.kind === "task" ? node : null;
     const engine = this.#engineVars(item.id);
@@ -116,10 +136,10 @@ export class StepDelivery {
       now: this.#clock.nowIso(),
     });
     const payload = { workStep: step.id, item: `w${item.id}`, project: item.projectId, node: step.node, text };
-    const key = workStepKey(step.id, holder.generation, holder.sessionId);
+    const key = workStepKey(step.id, holder.generation, holder.sessionId, problem !== null);
     return this.#db.tx(() => {
       // Read again in the queueing transaction: another pass may have addressed it since.
-      if (this.#addressed(step.id, holder)) return null;
+      if (this.#addressed(step.id, holder, problem !== null)) return null;
       const queued = roleKey === roleKeyFor(Role.CEO)
         ? enqueueCeoNotice(this.#outbox, { roleKey, bindingGeneration: holder.generation, sessionId: holder.sessionId }, { idempotencyKey: key, runId: null, payload })
         : this.#outbox.enqueue({
@@ -135,12 +155,14 @@ export class StepDelivery {
     });
   }
 
-  /** Whether a row of `step` was queued for this holder, or is a CEO notification re-addressed to it. */
-  #addressed(step: string, holder: RoleHolder): boolean {
+  /**
+   * Whether a row of `step`, or of its problem, was queued for this holder, or is a CEO notification re-addressed to it.
+   */
+  #addressed(step: string, holder: RoleHolder, problem: boolean): boolean {
     return this.#db.get(
-      `SELECT 1 FROM outbox WHERE idempotency_key >= ? AND idempotency_key < ?
+      `SELECT 1 FROM outbox WHERE idempotency_key >= ? AND idempotency_key < ? AND (idempotency_key LIKE '%${PROBLEM}') = ?
           AND (idempotency_key = ? OR (binding_generation = ? AND target_session_id = ?)) LIMIT 1`,
-      [`work-step:${step}:`, `work-step:${step};`, workStepKey(step, holder.generation, holder.sessionId), holder.generation, holder.sessionId],
+      [`work-step:${step}:`, `work-step:${step};`, problem ? 1 : 0, workStepKey(step, holder.generation, holder.sessionId, problem), holder.generation, holder.sessionId],
     ) !== undefined;
   }
 

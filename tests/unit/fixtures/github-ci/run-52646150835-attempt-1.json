@@ -1,0 +1,70 @@
+{
+  "data": {
+    "repository": {
+      "object": {
+        "oid": "1f327e0fe84c5bd682238ea17ec3e18b9d756d48",
+        "statusCheckRollup": {
+          "contexts": {
+            "pageInfo": {
+              "hasNextPage": false,
+              "endCursor": null
+            },
+            "nodes": [
+              {
+                "__typename": "CheckRun",
+                "name": "vitest",
+                "status": "COMPLETED",
+                "conclusion": "CANCELLED",
+                "startedAt": "2026-12-30T00:29:36Z",
+                "completedAt": "2026-12-30T00:44:37Z",
+                "detailsUrl": "https://github.com/MongLong0214/agent-control-plane/actions/runs/52646150835/job/162919956047",
+                "steps": {
+                  "totalCount": 0
+                },
+                "checkSuite": {
+                  "workflowRun": {
+                    "databaseId": 52646150835
+                  }
+                }
+              },
+              {
+                "__typename": "CheckRun",
+                "name": "typecheck, lint, build",
+                "status": "COMPLETED",
+                "conclusion": "SUCCESS",
+                "startedAt": "2026-12-30T00:29:53Z",
+                "completedAt": "2026-12-30T00:30:27Z",
+                "detailsUrl": "https://github.com/MongLong0214/agent-control-plane/actions/runs/52646150835/job/162919956418",
+                "steps": {
+                  "totalCount": 11
+                },
+                "checkSuite": {
+                  "workflowRun": {
+                    "databaseId": 52646150835
+                  }
+                }
+              },
+              {
+                "__typename": "CheckRun",
+                "name": "verify",
+                "status": "COMPLETED",
+                "conclusion": "FAILURE",
+                "startedAt": "2026-12-30T00:44:43Z",
+                "completedAt": "2026-12-30T00:44:45Z",
+                "detailsUrl": "https://github.com/MongLong0214/agent-control-plane/actions/runs/52646150835/job/162927412343",
+                "steps": {
+                  "totalCount": 3
+                },
+                "checkSuite": {
+                  "workflowRun": {
+                    "databaseId": 52646150835
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    }
+  }
+}
