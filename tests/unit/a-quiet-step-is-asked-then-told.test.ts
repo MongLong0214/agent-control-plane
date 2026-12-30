@@ -43,27 +43,29 @@ describe("asking the holder", () => {
     expect(asks(w)).toHaveLength(1);
   });
 
-  it("puts three quiet steps of one holder in one message with three texts, cut to fit with each title, request and finishing lines", async () => {
+  it("asks about each quiet step of a holder in a row of its own, with its whole text within 6,000 characters", async () => {
     const w = await flowWorld();
     const short = [w.add("one"), w.add("two"), w.add("three")];
     at(w, HOUR);
-    w.stall.pass();
-    expect(asks(w)).toHaveLength(1);
-    const text = asks(w)[0]!.payload.text;
-    expect(asks(w)[0]!.payload.steps).toEqual(short.map((item) => `w${item.id}.1`));
-    for (const item of short) expect(text).toContain(`[work step w${item.id}.1] ${item.title}`);
+    expect(w.stall.pass().asked).toHaveLength(3);
+    expect(asks(w).map((row) => row.payload.steps)).toEqual(short.map((item) => [`w${item.id}.1`]));
+    asks(w).forEach((row, at) => {
+      expect(row.payload.workStep).toBe(`w${short[at]!.id}.1`);
+      expect(row.payload.text).toContain(`[work step w${short[at]!.id}.1] ${short[at]!.title}`);
+    });
 
     const big = await flowWorld();
-    const long = ["alpha", "beta", "gamma"].map((title) => value(big.ledger.add({ projectId: "p1", title, request: `${title} `.repeat(600) })));
+    const long = ["alpha", "beta", "gamma"].map((title) => value(big.ledger.add({ projectId: "p1", title, request: `${title} `.repeat(1_400) })));
     at(big, HOUR);
     big.stall.pass();
-    const cut = asks(big)[0]!.payload.text;
-    expect(cut.length).toBeLessThanOrEqual(MAX_BRIEF_CHARACTERS);
-    for (const item of long) {
-      expect(cut).toContain(`[work step w${item.id}.1] ${item.title}`);
-      expect(cut).toContain(`request: ${item.title} ${item.title}`);
-      expect(cut).toContain(`agentctl work done w${item.id}.1 one`);
-    }
+    expect(asks(big)).toHaveLength(3);
+    asks(big).forEach((row, at) => {
+      const item = long[at]!;
+      expect(row.payload.text.length).toBeLessThanOrEqual(MAX_BRIEF_CHARACTERS);
+      expect(row.payload.text).toContain(`[work step w${item.id}.1] ${item.title}`);
+      expect(row.payload.text).toContain(`request: ${item.title} ${item.title}`);
+      expect(row.payload.text).toContain(`agentctl work done w${item.id}.1 one`);
+    });
   });
 
   it("does not ask while a work wait covers now or a work run runs, and counts from their end", async () => {
