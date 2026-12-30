@@ -53,6 +53,8 @@ const UNSENT = "('REJECTED','EXPIRED')";
 const ASK = "work-ask:";
 const ASK_CEO = "work-ask-ceo:";
 const PROBLEM = "work-problem:";
+/** A role that lost its holder less than this ago is changing hands, not abandoned. */
+const SWITCH_MS = 10 * MINUTE;
 
 const latest = (...times: (string | null | undefined)[]): number =>
   Math.max(...times.map((time) => (time ? Date.parse(time) : Number.NEGATIVE_INFINITY)).filter((ms) => Number.isFinite(ms)));
@@ -180,6 +182,7 @@ export class StallWatch {
         const holder = currentHolder(this.#db, quiet.roleKey);
         // Nobody holds the role: nobody can answer a question, so the CEO is told of the step now it is quiet.
         if (holder === null) {
+          if (this.#changingHands(quiet.roleKey, now)) continue;
           toTell.push({ ...quiet, why: "unheld", asked: null });
           continue;
         }
@@ -211,9 +214,11 @@ export class StallWatch {
     }
 
     const forCeo: Escalation[] = [];
+    const ceoAway = ceo === null && this.#changingHands(ceoKey, now);
     for (const quiet of toTell) {
       // The owner when the CEO was the one asked or told, the item waits for the CEO, or there is no CEO to tell: once per
       // step, `tellStuck` records nothing the second time.
+      if (ceoAway && quiet.why !== "ceo") continue;
       if (quiet.why === "ceo" || quiet.roleKey === ceoKey || quiet.step.node === "ceo" || ceo === null) {
         const told = this.#ledger.tellStuck(quiet.step.id, {
           item: `w${quiet.step.itemId}`,
@@ -259,6 +264,7 @@ export class StallWatch {
     const steps = new Map(this.#ledger.openSteps().map((step) => [step.id, step]));
     const ceoKey = roleKeyFor(Role.CEO);
     const ceo = currentHolder(this.#db, ceoKey);
+    if (ceo === null && this.#changingHands(ceoKey, this.#clock.now().getTime())) return told;
     for (const row of rows) {
       try {
         const step = steps.get(row.step);
@@ -309,6 +315,12 @@ export class StallWatch {
     if (brief.problem || brief.kind === "task") return brief.roleKey;
     const ctoKey = roleKeyFor(Role.PRIMARY_CTO, { projectId: step.projectId });
     return this.#db.get("SELECT 1 FROM assignments WHERE role_key = ? LIMIT 1", [ctoKey]) ? ctoKey : roleKeyFor(Role.CEO);
+  }
+
+  /** Whether a role without a holder lost it only just now, as in every switch, restart and deployment: the next one comes. */
+  #changingHands(roleKey: string, now: number): boolean {
+    const at = this.#db.get<{ at: string | null }>("SELECT MAX(revoked_at) AS at FROM assignments WHERE role_key = ?", [roleKey])?.at;
+    return typeof at === "string" && now - Date.parse(at) < SWITCH_MS;
   }
 
   /** When the last problem was written on the step: an answer, so news. */

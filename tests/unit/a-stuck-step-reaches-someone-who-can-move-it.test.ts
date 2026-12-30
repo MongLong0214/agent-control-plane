@@ -107,6 +107,20 @@ describe("the owner hears of a step nobody moves", () => {
     expect(effects(w).map((one) => [one.kind, one.input["step"], one.input["why"]])).toEqual([["tell_stuck", "w1.1", "ceo"], ["tell_stuck", "w2.1", "ceo"]]);
   });
 
+  it("says nothing of a role between two holders, or a CEO that is away for a moment: every switch has such a gap", async () => {
+    const w = await flowWorld();
+    w.add();
+    w.clock.advance(3 * HOUR);
+    value(w.core.bindings.revoke(CTO, "test: replaced"));
+    value(w.core.bindings.revoke(CEO, "test: replaced"));
+    value(w.service.handle("work.problem", { step: "w1.1", text: "no keys" }));
+    w.clock.advance(5 * 60_000);
+    expect(w.stall.pass()).toEqual({ asked: [], ceo: [], owner: [] });
+    w.clock.advance(6 * 60_000);
+    expect(w.stall.pass().owner).toEqual(["w1.1"]);
+    expect(effects(w).map((one) => one.kind)).toEqual(["tell_problem"]);
+  });
+
   it("tells the owner instead when no CEO is bound, once, and a problem too", async () => {
     const w = await flowWorld();
     const item = w.add();
