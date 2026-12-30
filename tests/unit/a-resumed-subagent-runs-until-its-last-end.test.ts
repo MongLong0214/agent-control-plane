@@ -67,6 +67,20 @@ describe("a subagent sent on again", () => {
     expect(endOf(done.read, done.job(), subagentInTurn)?.at).toBe(at(BASE, 5));
   });
 
+  it("stopped, killed or failed has ended though its own transcript ends in a tool call, as has one a stop went through", () => {
+    const start = backgroundAgent(at(BASE, 0), "toolu_agent", AGENT, "Review", "review it");
+    const inTool = tool(at(BASE, 1), "toolu_x", "Bash", { command: "make" });
+    for (const status of ["stopped", "killed", "failed"]) {
+      const w = world([...start, notified(at(BASE, 3), notification("toolu_agent", AGENT, status, "Stopped by user"))], inTool);
+      expect(endOf(w.read, w.job(), subagentInTurn)?.status).toBe(status);
+    }
+    const stopped = world([...start, tool(at(BASE, 2), "toolu_stop", "TaskStop", { task_id: AGENT }), result(at(BASE, 2), "toolu_stop", "stopped")], inTool);
+    expect(endOf(stopped.read, stopped.job(), subagentInTurn)?.status).toBe("killed");
+    // A resumed CTO is not told to redo it.
+    const told = world([...start, notified(at(BASE, 3), notification("toolu_agent", AGENT, "stopped", "Stopped by user")), said(at(BASE, 4), "stopped it")], inTool);
+    expect(resumeNotice(told.path, "p")).toBeNull();
+  });
+
   it("a resumed subagent the previous process left running is in the resume notice", () => {
     const w = world([...backgroundAgent(at(BASE, 0), "toolu_agent", AGENT, "Review", "review it"), ended(5), ...resume(10, "toolu_sm1", AGENT)]);
     expect(resumeNotice(w.path, "p")).toContain(`subagent toolu_agent (task ${AGENT}): Review`);

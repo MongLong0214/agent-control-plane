@@ -153,8 +153,8 @@ export class HandoverFollower {
       } else {
         // The switch is under way. A dead old process ends nothing here: what was written to it still goes to the new CTO
         // once the role moves. A start that failed removes this record itself (cto relaunch's undo); one that never finished
-        // and whose transfer is gone is closed after the half hour.
-        if (ports.now() - Date.parse(row.created_at) >= SWITCH_EXPLAINS_MS && !this.#transferPending(row)) this.#finish(row, "the switch did not finish: the role never moved");
+        // and whose transfer was revoked or never made is closed after the half hour; a claimed one waits for its new holder.
+        if (ports.now() - Date.parse(row.created_at) >= SWITCH_EXPLAINS_MS && !this.#transferStands(row)) this.#finish(row, "the switch did not finish: the role never moved");
         return;
       }
     }
@@ -202,7 +202,7 @@ export class HandoverFollower {
     const checked = row.socket !== null && transcript.peers.some((m) => m.direction === "out" && Date.parse(m.at) >= Date.parse(moved!))
       && transcript.peers.some((m) => m.direction === "in" && Date.parse(m.at) >= Date.parse(moved!));
     if (!checked && ports.now() - Date.parse(moved) < CHECK_WAIT_MS) return;
-    await this.#stop(row, checked ? "nothing of it runs and the new CTO has had its check" : "nothing of it runs and an hour has passed since the switch");
+    await this.#stop(row, roleKey, told, checked ? "nothing of it runs and the new CTO has had its check" : "nothing of it runs and an hour has passed since the switch");
   }
 
   /** Queues the notice for the role's holder and records it told, in one transaction; false when nobody holds the role now. */
@@ -269,13 +269,19 @@ export class HandoverFollower {
     return true;
   }
 
-  /** SIGTERM to exactly the recorded process, read again right before; its exit is waited for a moment, else the next pass sees it. */
-  async #stop(row: HandoverRow, why: string): Promise<void> {
+  /**
+   * SIGTERM to exactly the recorded process, read again right before; its exit is waited for a moment, else the next pass sees
+   * it. Once it is gone, what was written to it up to its end and what it never read are told, as for one dead already, before
+   * the record is finished: a daemon killed in between finds it dead on its next pass and tells them there, once.
+   */
+  async #stop(row: HandoverRow, roleKey: string, told: Set<string>, why: string): Promise<void> {
     const ports = this.#ports;
     if (row.pid === null || ports.startToken(row.pid) !== row.start_token) return;
     try { ports.signal(row.pid, "SIGTERM"); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
     for (const deadline = ports.now() + EXIT_WAIT_MS; ports.now() < deadline && this.#alive(row);) await ports.sleep(250);
     if (this.#alive(row)) return;
+    const transcript = this.#transcript(row.transcript, row.project_id);
+    if (transcript !== null && !(this.#forwardWrittenAfter(row, roleKey, transcript, told) && this.#tellUnread(row, roleKey, told))) return;
     this.#closeTmux(row);
     this.#finish(row, why);
   }
@@ -287,11 +293,14 @@ export class HandoverFollower {
     else this.#ports.tmux(["kill-session", "-t", `=${row.tmux}`]);
   }
 
-  /** Whether the transfer this switch made is still pending; a read that fails says it is. */
-  #transferPending(row: HandoverRow): boolean {
+  /**
+   * Whether the transfer this switch made stands, pending or claimed: a claimed one whose new holder is away for the moment
+   * (its binding released) still gets the old conversation's last words. A read that fails says it stands.
+   */
+  #transferStands(row: HandoverRow): boolean {
     try {
-      return this.#ports.db.get(`SELECT 1 AS pending FROM canonical_entitlement_transfers WHERE project_id = ? AND lower(from_session_uuid) = lower(?)
-          AND lower(to_session_uuid) = lower(?) AND claimed_at IS NULL AND revoked_at IS NULL`, [row.project_id, row.conversation, row.next_conversation]) !== undefined;
+      return this.#ports.db.get(`SELECT 1 AS stands FROM canonical_entitlement_transfers WHERE project_id = ? AND lower(from_session_uuid) = lower(?)
+          AND lower(to_session_uuid) = lower(?) AND revoked_at IS NULL`, [row.project_id, row.conversation, row.next_conversation]) !== undefined;
     } catch { return true; }
   }
 

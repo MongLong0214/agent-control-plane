@@ -50,10 +50,12 @@ const textOf = (content: unknown): string => (typeof content === "string" ? cont
 /** What Claude Code and ACP wrap around text that is not the owner's own words: a command's echo, its output, a notice. */
 const NOT_OWNER_WRAPPERS = [
   "<command-name>", "<command-message>", "<command-args>", "<local-command-stdout>", "<local-command-stderr>", "<local-command-caveat>",
-  "<bash-input>", "<bash-stdout>", "<bash-stderr>", "<system-reminder>", "<task-notification>", "<channel source=", "<cross-session-message",
+  "<bash-input>", "<bash-stdout>", "<bash-stderr>", "<system-reminder>", "<task-notification>", "<channel source=",
   "<user-memory-input>", "[Request interrupted by user", "[SYSTEM NOTIFICATION - NOT USER INPUT", "[Cross-session delivery notice",
   "[Cross-session idle notice", "[Your previous response had no visible output",
 ];
+/** How another session's message begins: judged by its text only on an entry without an origin, as a pasted one is the owner's. */
+const PEER_LOOKALIKES = ["<cross-session-message", "Another Claude session sent a message"];
 /** A typed copy of a queued message (Claude Code writes both for some) lands within this of it. */
 const SAME_MESSAGE_MS = 10 * 60_000;
 const TASK_RESULT_TOOLS = new Set(["Agent", "Task", "Monitor", "CronCreate", "SendMessage"]);
@@ -105,13 +107,13 @@ export const parseTranscriptLines = (lines: Iterable<string>, projectId: string)
   const ownerSource = new Map<{ at: string; text: string }, "queued" | "typed">();
   /** Owner messages already paired with their copy of the other source: a pair is used up. */
   const paired = new Set<{ at: string; text: string }>();
-  const ownerSaid = (at: string, said: string, source: "queued" | "typed", id: string): void => {
+  const ownerSaid = (at: string, said: string, source: "queued" | "typed", id: string, human: boolean): void => {
     const one = said.trim();
     // Only the wrappers Claude Code and ACP put around what is not the owner's words, by name: a message that merely begins
     // with a bracket ("[중요] ...") or a paste is the owner's.
     if (!one || NOT_OWNER_WRAPPERS.some((wrapper) => one.startsWith(wrapper)) || one.includes("<task-notification>") || one.includes("--- handoff ---")
       || one.startsWith(`You are ${projectId} CTO.`) || one.startsWith(`You are ${projectId}'s CTO`) || one.startsWith("This session is being continued from a previous conversation")
-      || one.startsWith("Another Claude session sent a message") || one.startsWith("ACP handover:")) return;
+      || (!human && PEER_LOOKALIKES.some((start) => one.startsWith(start))) || one.startsWith("ACP handover:")) return;
     // Two rows are one message only when one is the queued copy of the other, and each pairs once; the same words typed twice
     // are two answers.
     const when = Date.parse(at);
@@ -219,7 +221,7 @@ export const parseTranscriptLines = (lines: Iterable<string>, projectId: string)
       notifications(at, said);
       channelMessages(at, said);
       if (entry.attachment.origin?.kind === "peer") peerIn(at, said, entry.attachment.origin, entryId);
-      if (entry.attachment.origin?.kind === "human") ownerSaid(at, said, "queued", entryId);
+      if (entry.attachment.origin?.kind === "human") ownerSaid(at, said, "queued", entryId, true);
       continue;
     }
     if (entry.type !== "user") continue;
@@ -249,7 +251,7 @@ export const parseTranscriptLines = (lines: Iterable<string>, projectId: string)
       : Array.isArray(content) && !(content as Array<{ type?: unknown }>).some((block) => block?.type === "tool_result") ? textOf(content) : "";
     if (typed.startsWith("ACP handover: this conversation was resumed")) read.resumedAt = at;
     const kind = entry.origin?.kind;
-    if (entry.isMeta !== true && entry.isCompactSummary !== true && (kind === undefined || kind === "human")) ownerSaid(at, typed, "typed", entryId);
+    if (entry.isMeta !== true && entry.isCompactSummary !== true && (kind === undefined || kind === "human")) ownerSaid(at, typed, "typed", entryId, kind === "human");
   }
   read.owner.sort((a, b) => a.at.localeCompare(b.at));
   read.said.sort((a, b) => a.at.localeCompare(b.at));
@@ -339,17 +341,18 @@ export const lastSentTo = (read: Transcript, job: Job): number => {
 
 /**
  * How a job ended, or undefined while it runs: the last end of its tool call or task that is later than the last time it
- * was set going (`lastSentTo`). A subagent whose own transcript stands inside a turn runs, whatever the parent's notice
- * said (`inTurn`). A stopped task ends it too, and a watch ends by itself at its expiry.
+ * was set going (`lastSentTo`). A subagent whose own transcript stands inside a turn runs, though the parent was told it
+ * completed (`inTurn`). A stopped task ends it too, and a watch ends by itself at its expiry.
  */
 export const endOf = (read: Transcript, job: Job, inTurn?: (job: Job) => boolean): TaskEnd | undefined => {
   const sent = lastSentTo(read, job);
   const ends = [...new Set([...(read.ends.get(job.id) ?? []), ...(job.taskId === null ? [] : read.ends.get(job.taskId) ?? [])])]
     .filter((end) => Date.parse(end.at) > sent || (end.at !== "" && Date.parse(end.at) === sent && job.kind !== "subagent"))
     .sort((a, b) => a.at.localeCompare(b.at));
-  if (job.kind === "subagent" && inTurn?.(job)) return undefined;
   const end = ends.at(-1);
-  if (end) return end;
+  // Only a notice of completed is overruled by a subagent's own transcript that stands inside a turn (`inTurn`): one killed,
+  // stopped or failed has ended, as has one a stop went through, though its transcript may end in a tool call for ever.
+  if (end && !(end.status === "completed" && job.kind === "subagent" && inTurn?.(job))) return end;
   if (job.taskId !== null) {
     const stop = read.uses.find((use) => (use.name === "TaskStop" || use.name === "KillShell" || use.name === "KillBash")
       && (use.input["task_id"] === job.taskId || use.input["shell_id"] === job.taskId) && Date.parse(use.at) >= sent);

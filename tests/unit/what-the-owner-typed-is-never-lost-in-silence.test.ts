@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { afterAll, describe, expect, it } from "vitest";
@@ -103,5 +103,53 @@ describe("D7 a CTO resumed in the same conversation", () => {
 
   it("is told nothing when everything was answered", () => {
     expect(notice([owner(at(BASE, 0), "first"), said(at(BASE, 1), "done")])).toBeNull();
+  });
+
+  it("that died inside a turn goes on: a line of progress is no answer, and a command typed before the last answer and read after it is open", () => {
+    const told = notice([
+      owner(at(BASE, 0), "first"), said(at(BASE, 1), "done"),
+      owner(at(BASE, 2), "Which release is live?"), waiting(at(BASE, 3)),
+      said(at(BASE, 4), "Let me check.", "tool_use"),
+      // Typed at minute 3, before "Let me check.", and read after it.
+      queued(at(BASE, 3), "Stop the deployment"),
+    ]) ?? "";
+    expect(told).toContain("The previous process ended in the middle of a turn");
+    expect(told).toContain("    Which release is live?");
+    expect(told).toContain("    Stop the deployment");
+    expect(told).not.toContain("    first");
+    // Typed before the last answer, read after it: still open.
+    const late = notice([owner(at(BASE, 0), "first"), waiting(at(BASE, 1)), said(at(BASE, 2), "done"), queued(at(BASE, 1), "LATE one more thing"), said(at(BASE, 3), "on it", "tool_use")]) ?? "";
+    expect(late).toContain("    LATE one more thing");
+  });
+});
+
+describe("D6 at a switch, the transcript read once", () => {
+  const build = async (entries: Entry[], during?: (transcript: string) => void) => {
+    const dir = tempDir("acp-unread-once-");
+    const transcript = join(dir, `${OLD}.jsonl`);
+    writeFileSync(transcript, transcriptLines(entries));
+    const built = await buildHandover({
+      projectId: "p", oldConversation: OLD, newConversation: "new", transcript, folder: join(dir, "out"), handoff: { missing: "none" },
+      oldSocket: null, oldPid: 42, oldTmux: null, scratchpad: null, now: at(BASE, 9), since: null, run: () => ({ status: 1, stdout: "", stderr: "" }),
+      ledger: () => { during?.(transcript); return { items: [], steps: [] }; },
+    }, dir);
+    return { document: built.document, owner: readFileSync(join(dir, "out", "handover-owner.md"), "utf8") };
+  };
+
+  it("names a waiting message that a turn takes in while the file is put together: its time stands, as it was read", async () => {
+    const { document } = await build([said(at(BASE, 0), "Working", "tool_use"), waiting(at(BASE, 1))],
+      (transcript) => appendFileSync(transcript, transcriptLines([queued(at(BASE, 1), "Hold the release")])));
+    expect(document).toContain(`a message the owner typed at ${at(BASE, 1)} had not been read`);
+  });
+
+  it("does not ask again about one a resume asked the owner about", async () => {
+    const { document, owner: ownerFile } = await build([
+      said(at(BASE, 0), "ok"), waiting(at(BASE, 1)),
+      owner(at(BASE, 2), "ACP handover: this conversation was resumed in a new process. What the previous process left is in /x.md: read all of it before anything else."),
+      said(at(BASE, 3), "What did your last message say?"),
+      waiting(at(BASE, 4)), dequeued(at(BASE, 4)), owner(at(BASE, 4), "Stop the release."), said(at(BASE, 5), "Release stopped."),
+    ]);
+    expect(document).not.toMatch(/ask the owner what it said/);
+    expect(ownerFile).not.toMatch(/ask the owner what it said/);
   });
 });

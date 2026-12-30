@@ -2,8 +2,8 @@ import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, wri
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 
 import { describeJob, lastOf, subagentInTurn, tailOf } from "./handover-resume.ts";
-import { type Job, type Transcript, openJobs, readTranscriptFile, timersOf, transcriptFileLines } from "./handover-transcript.ts";
-import { unreadOwnerMessages, unreadOwnerLine } from "./handover-unread.ts";
+import { type Job, type Transcript, openJobs, timersOf, transcriptFileLines } from "./handover-transcript.ts";
+import { readTranscriptWithUnread, unreadOwnerLine } from "./handover-unread.ts";
 
 /**
  * Everything the new CTO reads at a switch (docs/prd/FLOW_ENGINE_PRD.md §9.2 B), put together by machine from the old
@@ -557,7 +557,14 @@ const sizeOfLines = (lines: readonly string[]): number => lines.reduce((sum, lin
 export const buildHandover = async (input: HandoverInput, home: string): Promise<Handover> => {
   const unread: string[] = [];
   let read: Transcript | null = null;
-  try { read = readTranscriptFile(input.transcript, input.projectId); } catch (error) {
+  // What the owner typed while a turn ran and the old conversation had not taken in (only its time is on disk), from the same
+  // read as its messages; one an earlier resume asked the owner about is not asked again.
+  let lost: Array<{ at: string }> = [];
+  try {
+    const both = readTranscriptWithUnread(input.transcript, input.projectId);
+    read = both.read;
+    lost = both.unread.filter((one) => both.read.resumedAt === null || Date.parse(one.at) > Date.parse(both.read.resumedAt));
+  } catch (error) {
     unread.push(`the old transcript ${input.transcript} could not be read (${(error as Error).message}): owner and Buzz messages, jobs, timers and what it touched are missing below`);
   }
   const open = read === null ? [] : openJobs(read, input.transcript, input.since, subagentInTurn);
@@ -585,9 +592,6 @@ export const buildHandover = async (input: HandoverInput, home: string): Promise
   const handoffText = "text" in input.handoff ? input.handoff.text : null;
   const handoffFile = handoffText !== null && handoffText.length > HANDOFF_FIRST_CHARS ? aside("handover-handoff.md", "The old CTO's handoff, whole", [handoffText]) : null;
   const jobsFile = aside("handover-jobs.md", "What still runs in the old conversation, with each one's prompt or command and its last words", open.map((job) => describeJob(job, lastOf(job))));
-  // What the owner typed while a turn ran and the old conversation had not taken in: only its time is on disk.
-  let lost: Array<{ at: string }> = [];
-  if (read !== null) { try { lost = unreadOwnerMessages(transcriptFileLines(input.transcript), input.projectId); } catch { /* the transcript was read above */ } }
   const lostLines = lost.map((one) => unreadOwnerLine(one, false));
   const ownerFile = aside("handover-owner.md", "Every message the owner typed in the old conversation, oldest first",
     [...(read?.owner ?? []).map((m) => ({ at: m.at, line: `- ${m.at}:\n${block(m.text)}` })), ...lost.map((one, n) => ({ at: one.at, line: lostLines[n]! }))]
