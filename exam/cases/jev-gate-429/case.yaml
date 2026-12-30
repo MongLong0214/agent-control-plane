@@ -1,0 +1,17 @@
+repository: MongLong0214/jev-gate
+grade: build
+split: held_out
+title: "Route a plugin agent's model from its installed agent file"
+request: |-
+  A plugin agent (`<plugin>:<name>`, for example `claude-security:scan-researcher`) is never asked about its model: the Router skips `plugin:name` types when it looks for the agent's file, so the spawn reads as `type_unverified`, the model question is turned off and the agent keeps its parent's model. 165 such agents ran on Opus in 30 hours.
+  Have the Router read `agents/<name>.md` from the plugin's install that the session loads (the user install, or a project install for this session's directory, as the host's `plugins/installed_plugins.json` lists them) and assess it like a user agent: `inherit` or no `model:` is the parent's model, a declared model is that model. Leave unread, as today: installs whose files differ, a file whose `name:` names another agent, a missing or unreadable registry or file. Jev Gate's own workers keep their Gate path.
+setup: npm ci --prefer-offline --no-audit && node scripts/plugin-version.mjs
+merged: 2026-12-04
+pr: 429
+start: f32be286900b5d14eb052d1600629d0574224de5
+answer: 7a191b2f0c8ef5fe0a7e16d49c63e7af6ed01d9b
+grader:
+  files:
+    - tests/router/register.test.ts
+  command: npx vitest run tests/router/register.test.ts --maxWorkers=1
+  minutes: 10

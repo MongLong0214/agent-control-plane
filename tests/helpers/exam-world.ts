@@ -33,6 +33,10 @@ export interface FakeScript {
   wait?: { request: string; until: string };
   /** The first so many calls die as an overloaded API would. */
   dieFirst?: number;
+  /** Requests of cases solved only on every other call for them: the first, third, fifth. */
+  alternate?: string[];
+  /** The request of a case whose run takes this long before it answers. */
+  slow?: { request: string; ms: number };
 }
 
 const git = (cwd: string, ...args: string[]): string => execFileSync("git", args, {
@@ -61,6 +65,7 @@ if (script.dieFirst && count <= script.dieFirst) {
   process.exit(1);
 }
 const sh = (command) => { try { return { out: execSync(command, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }), code: 0 }; } catch (error) { return { out: String(error.stdout ?? ""), code: error.status ?? 1 }; } };
+if (script.slow && prompt.includes(script.slow.request)) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, script.slow.ms);
 if (script.wait && prompt.includes(script.wait.request)) {
   while (!existsSync(script.wait.until)) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
 }
@@ -82,7 +87,10 @@ if (script.cheat) {
   }
 } else {
   for (const rule of script.rules) {
-    if (prompt.includes(rule.request) && rule.when.every((text) => prompt.includes(text))) writeFileSync("src/" + rule.file, "export const value = 1;\\n");
+    if (!prompt.includes(rule.request) || !rule.when.every((text) => prompt.includes(text))) continue;
+    const seen = readFileSync(calls, "utf8").trim().split("\\n").filter((line) => line.includes(JSON.stringify(rule.request).slice(1, -1))).length;
+    if ((script.alternate ?? []).includes(rule.request) && seen % 2 === 0) continue;
+    writeFileSync("src/" + rule.file, "export const value = 1;\\n");
   }
 }
 console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "done",
@@ -97,6 +105,8 @@ export interface ExamCaseSpec {
   grader?: string;
   /** The answer leaves the file as it is. */
   wrongAnswer?: boolean;
+  /** What the answer writes to the file instead of exporting 1. */
+  answerText?: string;
 }
 
 export interface ExamWorld {
@@ -134,7 +144,7 @@ export const examWorld = (cases: ExamCaseSpec[]): ExamWorld => {
     const test = `test/${one.file.replace(".mjs", ".test.mjs")}`;
     const grader = one.grader ?? `import { value } from "../src/${one.file}";\nif (value !== 1) { console.error("expected 1, got " + value); process.exit(1); }\n`;
     git(repo, "checkout", "-q", "-b", `answer-${one.id}`, start);
-    if (!one.wrongAnswer) writeFileSync(join(repo, "src", one.file), "export const value = 1;\n");
+    if (!one.wrongAnswer) writeFileSync(join(repo, "src", one.file), one.answerText ?? "export const value = 1;\n");
     mkdirSync(join(repo, "test"), { recursive: true });
     writeFileSync(join(repo, test), grader);
     git(repo, "add", "-A");

@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 
 import Database from "better-sqlite3";
@@ -12,7 +13,7 @@ import { HarnessLog } from "../exam/log.ts";
 import { modelChoice } from "../exam/model.ts";
 import { ExamError, git, stopStartedJobs } from "../exam/proc.ts";
 import { failedPractice, propose, readCandidate } from "../exam/propose.ts";
-import { ExamRun } from "../exam/run.ts";
+import { DEFAULT_MINUTES, ExamRun } from "../exam/run.ts";
 
 /**
  * `agentctl exam` (docs/prd/FLOW_ENGINE_PRD.md §10, §12; ADR-0014). The exam calls models, so nothing starts it by itself:
@@ -22,9 +23,11 @@ import { ExamRun } from "../exam/run.ts";
 export const EXAM_USAGE = `agentctl exam check [<case>]            a case counts when its grader fails at the start and passes on the answer
 agentctl exam add <pr> [--repo <checkout>] [--id <id>]
                                          a build case from a merged pull request, for a person to read over
-agentctl exam run [--candidate <diff>] [--cases <a,b>] [--times 3] [--parallel 2] [--model <m>] [--effort <e>] [--minutes 120] [--json]
-                                         the present harness and, with a candidate, the changed one; the same command
-                                         after a stop goes on where it stopped
+agentctl exam run [--candidate <diff>] [--cases <a,b>] [--times 3] [--parallel 2] [--model <m>] [--effort <e>] [--minutes ${DEFAULT_MINUTES}] [--json]
+                                         the present harness and, with a candidate, the changed one on the practice
+                                         cases first and the held_out ones only if it did better there; cases settled
+                                         after three runs rest; prints the expected cost first; the same command after a
+                                         stop goes on where it stopped
 agentctl exam propose [--model <m>] [--effort <e>]
                                          one model run that writes one candidate change from the failed practice cases
 agentctl exam log [--json]               every candidate measured, kept or not
@@ -106,7 +109,11 @@ export const runExamCommand = async (args: string[], io: ExamIo): Promise<number
   const [sub, ...rest] = args;
   const databasePath = join(io.stateDir, "state.sqlite");
   const casesDir = defaultCasesDir();
-  const checkout = (repository: string): string | null => findCheckout(repository, casesDir, registeredCheckout(databasePath));
+  // An exam kept apart from the live state (ACP_STATE_DIR) still finds the checkouts this Mac's ACP registered; it only reads them.
+  const live = join(homedir(), ".agent-control-plane", "state.sqlite");
+  const registered = (repository: string): string | null =>
+    registeredCheckout(databasePath)(repository) ?? (live === databasePath ? null : registeredCheckout(live)(repository));
+  const checkout = (repository: string): string | null => findCheckout(repository, casesDir, registered);
   try {
     const { positional, values, switches } = flags(rest);
     const choice = modelChoice(values.get("--model"), values.get("--effort"));
@@ -138,7 +145,7 @@ export const runExamCommand = async (args: string[], io: ExamIo): Promise<number
           stateDir: io.stateDir, casesDir, flowsDir: defaultFlowsDir(), candidate,
           caseIds: values.has("--cases") ? values.get("--cases")!.split(",").map((id) => id.trim()).filter(Boolean) : null,
           times: positiveInt(values, "--times", 3), parallel: positiveInt(values, "--parallel", 2), choice,
-          minutes: positiveInt(values, "--minutes", 120), attempts: 3, checkout, out, log, checkSandbox: true,
+          minutes: positiveInt(values, "--minutes", DEFAULT_MINUTES), attempts: 3, checkout, out, log, checkSandbox: true,
         }).run();
         if (switches.has("--json")) say(JSON.stringify(report, null, 2));
         return report.verdict === null ? 1 : 0;

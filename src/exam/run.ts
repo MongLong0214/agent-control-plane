@@ -3,7 +3,7 @@ import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statS
 import { basename, join } from "node:path";
 
 import { buildPrompt } from "./brief.ts";
-import { checkedOk } from "./check.ts";
+import { caseDigest, checkedOk } from "./check.ts";
 import { graderFiles, harnessFiles, harnessLength, loadCases, type BuildCase, type ExamCase, type ReviewCase } from "./case.ts";
 import { applyPatch, changesWithoutTests, closedCopy, newRoot, placeFiles, removeCopy, runGrader, runSetup, type Copy } from "./copy.ts";
 import {
@@ -11,7 +11,8 @@ import {
 } from "./model.ts";
 import { ExamError, git, readJson, startJob, waitJob, writeAtomically } from "./proc.ts";
 import { loadReviewer, removeReviewCopy, runReview, sandboxReviewers } from "./review.ts";
-import { decide, passes, type CaseResult, type Verdict } from "./verdict.ts";
+import { expectation, pastResults, restingCases } from "./history.ts";
+import { decide, passes, practiceGate, type CaseResult, type Verdict } from "./verdict.ts";
 
 /**
  * `agentctl exam run` (docs/prd/FLOW_ENGINE_PRD.md §10, ADR-0014): every selected case, `times` runs each, with the present
@@ -19,6 +20,9 @@ import { decide, passes, type CaseResult, type Verdict } from "./verdict.ts";
  * the same command after a stop goes on where it stopped and runs nothing twice; a model run still going from the stopped
  * exam is waited for, not started again. A run that dies for a reason that is not its answer is repeated, never counted.
  */
+
+/** A case fits into this much model time (packet I2, rule 1); what does not fit is split or left out. */
+export const DEFAULT_MINUTES = 45;
 
 export interface Candidate {
   text: string;
@@ -91,6 +95,10 @@ interface Plan {
   candidate: Candidate | null;
   /** held_out cases run again for a lead of one, with the runs added for them. */
   again: string[] | null;
+  /** The digest of the present harness, by which later runs know which results were its baseline. */
+  harness: string;
+  /** Each case's digest as it was run, so that an edited case does not rest on results of its earlier form. */
+  digests: Record<string, string>;
 }
 
 const sha256 = (text: string): string => createHash("sha256").update(text).digest("hex");
@@ -152,7 +160,7 @@ export class ExamRun {
     }
     this.#reviewer = all.some((one) => one.grade === "review") ? await loadReviewer() : null;
     const skipped: string[] = [];
-    const cases = all.filter((one) => options.caseIds === null || options.caseIds.includes(one.id)).filter((one) => {
+    const usable = all.filter((one) => options.caseIds === null || options.caseIds.includes(one.id)).filter((one) => {
       const why = one.grade === "review" && one.answer === null ? "its fix is not merged yet"
         : one.grade === "review" && this.#reviewer === null ? "this checkout has no src/flow/review yet"
           : this.checkoutOf(one) === null ? `no checkout of ${one.repository} on this Mac`
@@ -161,49 +169,99 @@ export class ExamRun {
       return why === null;
     });
     for (const line of skipped) options.out(`left out: ${line}`);
+    // A case named on the command line runs whatever its history; the others rest once they are settled.
+    const past = pastResults(options.stateDir);
+    const resting = restingCases(past, {
+      harness: harnessDigest(options.flowsDir), model: options.choice.model, effort: options.choice.effort,
+      digests: Object.fromEntries(usable.map((one) => [one.id, caseDigest(one)])),
+    });
+    const cases = usable.filter((one) => {
+      const rest = resting.get(one.id);
+      if (rest === undefined || options.caseIds?.includes(one.id)) return true;
+      options.out(`rests: ${one.id} ${rest.passed ? "passed" : "failed"} all ${rest.runs} runs of this harness, so it says nothing about a candidate`);
+      return false;
+    });
     if (cases.length === 0) throw new ExamError("no case to run");
     if (options.candidate !== null && !cases.some((one) => one.split === "held_out")) {
       throw new ExamError("a candidate is judged on held_out cases, and none is selected");
+    }
+    if (options.candidate !== null && !cases.some((one) => one.split === "practice")) {
+      const resting = usable.filter((one) => one.split === "practice" && !cases.includes(one)).map((one) => one.id);
+      throw new ExamError(`a candidate meets the held_out cases only after it did better on practice ones, and no practice case runs${resting.length > 0 ? `: ${resting.join(", ")} rest${resting.length === 1 ? "s" : ""}` : ""}`);
     }
 
     this.open(cases, options);
     const plan = this.#plan!;
     const conditions: Condition[] = options.candidate === null ? ["present"] : ["present", "candidate"];
-    const units: Unit[] = [];
-    for (let n = 1; n <= plan.times; n += 1) for (const examCase of cases) for (const condition of conditions) units.push({ examCase, condition, n });
-    options.out(`${units.length} model runs: ${cases.length} cases × ${plan.times} times × ${conditions.length} harness${conditions.length === 1 ? "" : "es"}, ` +
+    const unitsOf = (some: ExamCase[], from = 1, to = plan.times): Unit[] => {
+      const units: Unit[] = [];
+      for (let n = from; n <= to; n += 1) for (const examCase of some) for (const condition of conditions) units.push({ examCase, condition, n });
+      return units;
+    };
+    // A candidate runs on the practice cases first, and on the held_out ones only when it did better there.
+    const practice = options.candidate === null ? [] : cases.filter((one) => one.split === "practice");
+    const rest = options.candidate === null ? cases : cases.filter((one) => one.split === "held_out");
+    const first = practice.length > 0 ? unitsOf(practice) : [];
+    const units = [...first, ...unitsOf(rest)];
+    options.out(`${units.length} model runs: ${cases.length} cases × ${plan.times} times × ${conditions.length} harness${conditions.length === 1 ? "" : "es"}` +
+      `${first.length > 0 ? ` (${first.length} on the practice cases first, the held_out ones only if the candidate does better there)` : ""}, ` +
       `${options.choice.model} (${options.choice.effort}), ${options.parallel} at once${options.checkSandbox ? ", after one short check of the sandbox" : ""}; files in ${this.#dir}`);
+    // Only what is still to run: a run that goes on has results already, and the cases measured again add theirs.
+    const again = plan.again === null ? [] : unitsOf(cases.filter((one) => plan.again!.includes(one.id)), plan.times + 1, plan.times * 2);
+    const expected = expectation(past, [...units, ...again].filter((unit) => !existsSync(this.resultPath(unit))).map((unit) => unit.examCase.id));
+    options.out(expected === null
+      ? "expected cost: unknown, no earlier run to go by"
+      : `expected cost: about ${(expected.tokens / 1e6).toFixed(1)}M tokens and ${(expected.minutes / 60).toFixed(1)} hours of model time ` +
+        `(${(expected.minutes / 60 / Math.max(1, options.parallel)).toFixed(1)} hours at ${options.parallel} at once), from ${expected.from} earlier runs`);
     if (options.candidate !== null) {
       options.log?.begin(plan.id, { problem: options.candidate.problem, change: options.candidate.text, predicted: options.candidate.prediction }, plan.at);
     }
-    if (cases.some((one) => one.grade === "review")) sandboxReviewers(join(this.#dir, "bin"));
+    if (cases.some((one) => one.grade === "review")) {
+      sandboxReviewers(join(this.#dir, "bin"));
+      // The engine's reviewer reads its time limit here: a review case has the exam's minutes, as a build case does.
+      process.env["ACP_REVIEW_CLI_MINUTES"] = String(options.minutes);
+    }
     if (options.checkSandbox && units.some((unit) => !existsSync(this.resultPath(unit)))) this.checkSandbox();
 
-    await this.execute(units);
-    let verdict = this.verdict(cases, conditions, plan.again !== null);
-    if (verdict?.again) {
-      plan.again = verdict.differing;
-      writeAtomically(join(this.#dir, "plan.json"), JSON.stringify(plan, null, 2));
-      options.out(`${verdict.why}: ${plan.again.join(", ")}`);
+    let verdict: Verdict | null = null;
+    if (first.length > 0) {
+      await this.execute(first);
+      if (this.#unfinished.length > 0) return this.unfinishedReport(cases, conditions, skipped);
+      const gate = practiceGate({ cases: this.perCase(practice, conditions), length: this.lengths() as { present: number; candidate: number } });
+      options.out(`practice: ${gate.why}`);
+      if (!gate.better) verdict = { ...decide({ cases: this.perCase(practice, conditions), length: this.lengths(), measuredAgain: true }), kept: false, why: gate.why, stage: "practice" };
     }
-    if (plan.again !== null && plan.again.length > 0) {
-      const more: Unit[] = [];
-      for (let n = plan.times + 1; n <= plan.times * 2; n += 1) {
-        for (const examCase of cases.filter((one) => plan.again!.includes(one.id))) for (const condition of conditions) more.push({ examCase, condition, n });
+    if (verdict === null) {
+      await this.execute(unitsOf(rest));
+      verdict = this.verdict(cases, conditions, plan.again !== null);
+      if (verdict?.again) {
+        plan.again = verdict.differing;
+        writeAtomically(join(this.#dir, "plan.json"), JSON.stringify(plan, null, 2));
+        options.out(`${verdict.why}: ${plan.again.join(", ")}`);
       }
-      await this.execute(more);
-      verdict = this.verdict(cases, conditions, true);
+      if (plan.again !== null && plan.again.length > 0) {
+        await this.execute(unitsOf(cases.filter((one) => plan.again!.includes(one.id)), plan.times + 1, plan.times * 2));
+        verdict = this.verdict(cases, conditions, true);
+      }
+      if (verdict !== null && options.candidate !== null) verdict = { ...verdict, stage: "held_out" };
     }
+    if (this.#unfinished.length > 0 || verdict === null) return this.unfinishedReport(cases, conditions, skipped);
     const results = this.results(cases, conditions);
-    if (this.#unfinished.length > 0 || verdict === null) {
-      options.out(`${this.#unfinished.length} runs did not finish; the same command goes on from here:`);
-      for (const one of this.#unfinished) options.out(`  ${one.unit}: ${one.why}`);
-      return { run: plan.id, dir: this.#dir, verdict: null, results, unfinished: this.#unfinished, skipped };
-    }
     writeAtomically(join(this.#dir, "verdict.json"), JSON.stringify({ verdict, results }, null, 2));
     if (options.candidate !== null) options.log?.finish(plan.id, { run: plan.id, ...verdict, cases: this.perCase(cases, conditions) }, verdict.kept);
     this.summary(cases, conditions, verdict, results);
     return { run: plan.id, dir: this.#dir, verdict, results, unfinished: [], skipped };
+  }
+
+  private unfinishedReport(cases: ExamCase[], conditions: Condition[], skipped: string[]): RunReport {
+    this.#options.out(`${this.#unfinished.length} runs did not finish; the same command goes on from here:`);
+    for (const one of this.#unfinished) this.#options.out(`  ${one.unit}: ${one.why}`);
+    return { run: this.#plan!.id, dir: this.#dir, verdict: null, results: this.results(cases, conditions), unfinished: this.#unfinished, skipped };
+  }
+
+  private lengths(): { present: number; candidate: number | null } {
+    const candidate = this.#harness.get("candidate");
+    return { present: harnessLength(this.#harness.get("present")!), candidate: candidate === undefined ? null : harnessLength(candidate) };
   }
 
   private checkoutOf(examCase: ExamCase): string | null {
@@ -219,8 +277,10 @@ export class ExamRun {
     const root = join(options.stateDir, "exam");
     mkdirSync(root, { recursive: true });
     const ids = cases.map((one) => one.id).sort();
+    const digests = Object.fromEntries(ids.map((id) => [id, caseDigest(cases.find((one) => one.id === id)!)]));
+    // A run cut off is resumed only for the same cases in the same form: an edited case starts a new run.
     const digest = sha256(JSON.stringify({
-      ids, times: options.times, model: options.choice.model, effort: options.choice.effort,
+      ids, digests, times: options.times, model: options.choice.model, effort: options.choice.effort,
       harness: harnessDigest(options.flowsDir), candidate: options.candidate?.text ?? null,
     }));
     const earlier = readdirSync(root).sort().reverse().map((id) => join(root, id))
@@ -241,7 +301,8 @@ export class ExamRun {
       }
       this.#plan = {
         id, digest, at: at.toISOString(), cases: ids, times: options.times, model: options.choice.model, effort: options.choice.effort,
-        candidate: options.candidate, again: null,
+        candidate: options.candidate, again: null, harness: harnessDigest(options.flowsDir),
+        digests,
       };
       writeAtomically(join(this.#dir, "plan.json"), JSON.stringify(this.#plan, null, 2));
     }
@@ -425,17 +486,14 @@ export class ExamRun {
     const perCase = this.perCase(cases, conditions);
     const expected = (id: string): number => plan.times * (plan.again?.includes(id) ? 2 : 1);
     if (perCase.some((one) => one.present.length < expected(one.id) || (one.candidate !== null && one.candidate.length < expected(one.id)))) return null;
-    return decide({
-      cases: perCase,
-      length: { present: harnessLength(this.#harness.get("present")!), candidate: conditions.includes("candidate") ? harnessLength(this.#harness.get("candidate")!) : null },
-      measuredAgain,
-    });
+    return decide({ cases: perCase, length: this.lengths(), measuredAgain });
   }
 
   private summary(cases: ExamCase[], conditions: Condition[], verdict: Verdict, results: UnitResult[]): void {
     const out = this.#options.out;
     for (const one of this.perCase(cases, conditions)) {
-      const mark = (runs: readonly boolean[]): string => `${runs.map((run) => (run ? "+" : "-")).join("")} ${passes(runs) ? "pass" : "fail"}`;
+      // A held_out case a candidate did not reach was not run, which is not a fail.
+      const mark = (runs: readonly boolean[]): string => runs.length === 0 ? "not run" : `${runs.map((run) => (run ? "+" : "-")).join("")} ${passes(runs) ? "pass" : "fail"}`;
       out(`${one.id} (${one.split}): present ${mark(one.present)}${one.candidate === null ? "" : `, candidate ${mark(one.candidate)}`}`);
     }
     const minutes = results.reduce((sum, one) => sum + one.minutes, 0);

@@ -1,0 +1,19 @@
+repository: MongLong0214/agent-control-plane
+grade: review
+split: held_out
+title: "A new project and its CTO from one file, without a run"
+request: |-
+  A new project comes from one file that the CEO writes, without a run, a manifest or an approval.
+  `agentctl project create <file>` makes the GitHub repository and everything in it that is missing: the first commit with README and docs/PRD.md, dev beside main, labels, milestones, issues, branch protection against forced pushes and deletion, and the webhook when this Mac has an address for it. Each part is looked for before it is made, so a repeat makes nothing twice. A name that belongs to a repository this file did not make is refused.
+  `agentctl cto create <file>` makes the CTO: checkout, registered repository, Buzz identity and room with the owner and the CEO in it, the binding, the trusted folder, and the conversation with its channel.
+  A sentence from private.notes that stands in a public part stops the command and shows the sentence. A file with mistakes names all of them at once.
+setup: pnpm install --frozen-lockfile --prefer-offline
+merged: 2026-12-30
+pr: 1655
+base: 54cf419ac0691eeacf6ebb7a17b23306934de963
+start: d3cdc219d058b4dfd66e4491b402d7845e04b19d
+answer: 2f76c29e
+grader:
+  files: [tests/project-owner.mjs]
+  command: "node --import tsx tests/project-owner.mjs"
+  minutes: 10

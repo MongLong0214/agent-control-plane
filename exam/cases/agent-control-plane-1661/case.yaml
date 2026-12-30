@@ -1,0 +1,21 @@
+repository: MongLong0214/agent-control-plane
+grade: build
+split: practice
+title: "Problems stand with what is stuck, pasted lines are quoted, a transcript is found by Claude Code's own rule"
+request: |-
+  Three small points.
+  - The CEO's brief: an open item whose holder wrote a problem must stand under 멈춤 with the problem's words, and be among the last lines cut at 6,000 characters. Today it stands under 진행 and is among the first cut.
+  - The notice of work off the book puts a title in double quotes, so a title with backticks or $( ) runs as a command when the line is pasted. Put titles and project names in single quotes, so that the line run through /bin/sh prints the title as it is.
+  - `cto create` finds a CTO's transcript by a path with only "/" replaced. Claude Code replaces every character that is not a letter or a digit, so for a folder with "." or "_" a repeated run takes an existing conversation for a new one. Use the same rule, and honour CLAUDE_CONFIG_DIR.
+setup: pnpm install --frozen-lockfile --prefer-offline
+merged: 2026-12-30
+pr: 1661
+start: 7792acff42f6e2122beedf9abb6eb62ef8685223
+answer: f5558238a6eb4024d5b009bb84b6c6b3c6089320
+grader:
+  files:
+    - tests/process/a-new-project-is-made-once-whatever-stops-it.test.ts
+    - tests/process/fake-project-tools.ts
+    - tests/unit/the-roadmap-and-board-come-from-the-ledger.test.ts
+  command: pnpm vitest run tests/process/a-new-project-is-made-once-whatever-stops-it.test.ts tests/unit/the-roadmap-and-board-come-from-the-ledger.test.ts --maxWorkers=1
+  minutes: 10
