@@ -12,7 +12,7 @@
 # The state folder is $HOME/.agent-control-plane, as for deploy/install-launchd.sh. From the environment:
 #   ACP_DEPLOY_SOURCE  the checkout to build from (default: the one this script is in)
 #   ACP_DEPLOY_KEEP    where this update's build log and stopped database go (default: <state>/deploys/<sha8>)
-#   ACP_NODE_PATH      the node the daemon runs on (default: node on PATH, which the build uses too)
+#   ACP_NODE_PATH      the node the new generation is built and run with (default: the one the daemon runs on now)
 set -euo pipefail
 MODE=${1:-}; NEW=${2:-}; S=${NEW:0:8}
 [[ "$MODE" =~ ^(prepare|switch)$ ]] && [[ "$NEW" =~ ^[0-9a-f]{40}$ ]] || { echo "usage: deploy.sh prepare|switch <full sha>"; exit 1; }
@@ -21,7 +21,6 @@ SRC=${ACP_DEPLOY_SOURCE:-$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --s
 GEN=$ACP/runtime/generation-$S
 SVC=com.agentcontrolplane.agentcpd
 KEEP=${ACP_DEPLOY_KEEP:-$ACP/deploys/$S}
-NODE=${ACP_NODE_PATH:-$(command -v node)}; [ -x "$NODE" ] || { echo "no node at '$NODE'"; exit 1; }
 unset ACP_STATE_DIR ACP_RESOLVED_CLAUDE_BINARY ACP_RESOLVED_BUZZ_BINARY ACP_RESOLVED_CODEX_BINARY ACP_HOST_PROJECT_PROVISIONER
 (umask 077; mkdir -p "$KEEP")
 say() { echo "[$(date '+%H:%M:%S')] $*"; }
@@ -31,7 +30,10 @@ health() { jq -c '{pid, mode, blocking: (.blockingFindings | length)}' "$ACP/hea
 OLD=$(readlink "$ACP/current"); PID=$(livepid)
 [ -n "$PID" ] && [ "$(jq -r .pid "$ACP/health.json")" = "$PID" ] && [ "$(ps -o command= -p "$PID" | awk '{print $1}')" = "$OLD/dist/bin/node" ] \
   || { echo "current ($OLD), the daemon (pid ${PID:-none}) and health.json do not agree; nothing was done"; exit 1; }
-OLDSHA=$(git -C "$SRC" rev-parse --verify --quiet "${OLD##*/generation-}^{commit}")
+OLDSHA=$(git -C "$SRC" rev-parse --verify --quiet "${OLD##*/generation-}^{commit}") || { echo "$SRC does not know the commit of $OLD; nothing was done"; exit 1; }
+# The node of the generation that serves: its native modules were built for it, so going back must not take another.
+OLDNODE=$(realpath "$OLD/dist/bin/node"); NODE=${ACP_NODE_PATH:-$OLDNODE}
+[ -x "$NODE" ] || { echo "no node at '$NODE'"; exit 1; }
 say "serving: ${OLDSHA:0:8}, pid $PID, $(health)"
 
 if [ "$MODE" = prepare ]; then
@@ -43,7 +45,7 @@ if [ "$MODE" = prepare ]; then
   if [ ! -f "$GEN/dist/daemon/agentcpd.js" ]; then
     [ ! -e "$GEN" ] || { echo "$GEN exists and is not whole; look at it and take it away"; exit 1; }
     say "building $GEN"; mkdir -p "$GEN"; git -C "$SRC" archive "$NEW" | tar -x -C "$GEN"
-    (cd "$GEN" && pnpm install --frozen-lockfile --config.confirm-modules-purge=false && pnpm build) > "$KEEP/build.log" 2>&1 \
+    (cd "$GEN" && PATH=$(dirname "$NODE"):$PATH && pnpm install --frozen-lockfile --config.confirm-modules-purge=false && pnpm build) > "$KEEP/build.log" 2>&1 \
       || { echo "the build failed: $(tail -5 "$KEEP/build.log")"; exit 1; }
   fi
   for f in dist/daemon/agentcpd.js dist/db/state-admin.js dist/cli/agentctl.js deploy/install-launchd.sh; do [ -f "$GEN/$f" ] || { echo "$GEN lacks $f"; exit 1; }; done
@@ -81,7 +83,7 @@ back() { # <why>
   trap - ERR
   [ -n "$STOPPED" ] || { echo "$1; nothing was stopped"; exit 1; }
   say "BACK TO ${OLDSHA:0:8}: $1"
-  bash "$OLD/deploy/install-launchd.sh" upgrade --app-root "$OLD" --node "$NODE" || { echo "THE OLD GENERATION DID NOT START. The daemon is down; escalate."; exit 2; }
+  bash "$OLD/deploy/install-launchd.sh" upgrade --app-root "$OLD" --node "$OLDNODE" || { echo "THE OLD GENERATION DID NOT START. The daemon is down; escalate."; exit 2; }
   sleep 20; say "running again: $(readlink "$ACP/current"), pid $(livepid), $(health)"; exit 1
 }
 trap 'back "unexpected error at line $LINENO"' ERR

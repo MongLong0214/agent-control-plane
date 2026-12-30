@@ -301,7 +301,8 @@ scripts/deploy.sh switch <full sha>    # stops, keeps the stopped database, star
 with the new build when `src/db` changed. When the new generation does not start or does not hold for the minute,
 `switch` starts the old one again on the database as it is and exits 1; exit 2 means the old one did not start either.
 The build log and the stopped database stay in `~/.agent-control-plane/deploys/<sha8>` (`ACP_DEPLOY_KEEP`); the
-checkout is `ACP_DEPLOY_SOURCE` and the node `ACP_NODE_PATH` when they are not this one and the one on PATH.
+checkout is `ACP_DEPLOY_SOURCE` when it is not this one, and the node `ACP_NODE_PATH` when it is not the one the daemon
+runs on now. Going back always takes the node the old generation ran on.
 
 `uninstall` removes only the LaunchAgent plist and launcher. It intentionally leaves the
 database and backups intact.
