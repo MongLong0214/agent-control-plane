@@ -15,7 +15,6 @@ import {
   DEFAULT_AT_ONCE,
   DEFAULT_PRIORITY,
   GB,
-  KEEP_FREE,
   NO_PROJECT,
   PEAK_RUNS,
   SWAP_GROWTH_CRITICAL,
@@ -25,6 +24,7 @@ import {
   expectedRun,
   kindOf,
   queueOrder,
+  roomNow,
   type JobClass,
   type LoadSettings,
   type Machine,
@@ -184,11 +184,14 @@ interface Waiting extends Job {
 interface Running extends Job {
   startedAt: number;
   footprint: number;
+  /** The footprint known when the machine was last read: what of its memory that reading already counts as used. */
+  readAs: number;
   peak: number;
   lastBeat: number;
 }
 
 const iso = (ms: number): string => new Date(ms).toISOString();
+const orderKey = (job: Pick<Job, "job" | "since">): string => `${job.job}@${job.since}`;
 
 export class LoadService {
   readonly #db: Db;
@@ -300,11 +303,11 @@ export class LoadService {
     entry.lastAsk = now;
     this.#waiting.set(p.job, entry);
     // After a quiet spell the reading may be a minute old: the caller asks again in two seconds, on a fresh one.
-    if (idle && now - this.#lastSample > FRESH_MS) {
+    if ((idle || this.#sampling) && now - this.#lastSample > FRESH_MS) {
       void this.#sampleOnce().catch(() => undefined);
       return allow(ReasonCode.OK, { start: false, code: "reading", reason: "reading the machine", position: 1 });
     }
-    this.#evaluate(now);
+    this.#evaluate(now, p.job);
     if (this.#running.has(p.job)) return allow(ReasonCode.OK, { start: true });
     const ordered = queueOrder([...this.#waiting.values()], this.#settings());
     return allow(ReasonCode.OK, {
@@ -321,7 +324,7 @@ export class LoadService {
     // A daemon that restarted, or that took the job for over, learns what runs from the beats.
     if (!entry) {
       this.#waiting.delete(p.job);
-      entry = { ...this.#describe(p), startedAt: p.startedAt, footprint: 0, peak: 0, lastBeat: 0 };
+      entry = { ...this.#describe(p), startedAt: p.startedAt, footprint: 0, readAs: 0, peak: 0, lastBeat: 0 };
       this.#running.set(p.job, entry);
     }
     entry.lastBeat = this.#clock.now().getTime();
@@ -332,7 +335,7 @@ export class LoadService {
 
   #end(p: Identity & { peak: number; startedAt: number; exit: number | null; waited: number; why: string | null; code?: string | null }): Decision<unknown> {
     this.#claim(p);
-    const entry = this.#running.get(p.job) ?? { ...this.#describe(p), startedAt: p.startedAt, footprint: 0, peak: 0, lastBeat: 0 };
+    const entry = this.#running.get(p.job) ?? { ...this.#describe(p), startedAt: p.startedAt, footprint: 0, readAs: 0, peak: 0, lastBeat: 0 };
     this.#record(entry, { peak: Math.max(entry.peak, p.peak), exit: p.exit, waited: p.waited, why: p.why, code: p.code ?? null, startedAt: p.startedAt });
     this.#running.delete(p.job);
     this.#waiting.delete(p.job);
@@ -351,12 +354,10 @@ export class LoadService {
   }
 
   #describe(p: Identity): Job {
-    const project = p.project ?? this.projectOf(p.cwd, p.gitDir);
+    // A name no project has would keep every item about its jobs from the CEO.
+    const named = p.project !== undefined && this.#db.get("SELECT 1 FROM projects WHERE project_id = ? AND retired_at IS NULL", [p.project]) !== undefined;
+    const project = named ? p.project! : this.projectOf(p.cwd, p.gitDir);
     const kind = kindOf(p.argv);
-    const last = this.#db.all<{ peak_bytes: number; ran_s: number }>(
-      "SELECT peak_bytes, ran_s FROM load_jobs WHERE project_id IS ? AND kind = ? AND exit_code IS NOT NULL ORDER BY ended_at DESC, id DESC LIMIT ?",
-      [project, kind, PEAK_RUNS],
-    );
     return {
       job: p.job,
       pid: p.pid,
@@ -365,9 +366,17 @@ export class LoadService {
       cls: classOf(p.priority, p.estimate),
       redo: p.redo === true,
       since: p.since,
-      expectedPeak: expectedPeak(last.map((row) => row.peak_bytes)),
-      expectedRun: expectedRun(last.map((row) => row.ran_s * SECOND)),
+      ...this.#expected(project, kind),
     };
+  }
+
+  /** What a job of this kind is expected to take, from the last runs recorded. */
+  #expected(project: string | null, kind: string): Pick<Job, "expectedPeak" | "expectedRun"> {
+    const last = this.#db.all<{ peak_bytes: number; ran_s: number }>(
+      "SELECT peak_bytes, ran_s FROM load_jobs WHERE project_id IS ? AND kind = ? AND exit_code IS NOT NULL ORDER BY ended_at DESC, id DESC LIMIT ?",
+      [project, kind, PEAK_RUNS],
+    );
+    return { expectedPeak: expectedPeak(last.map((row) => row.peak_bytes)), expectedRun: expectedRun(last.map((row) => row.ran_s * SECOND)) };
   }
 
   #record(job: Job, end: { peak: number; exit: number | null; waited: number; why: string | null; code?: string | null; startedAt: number }): void {
@@ -380,32 +389,39 @@ export class LoadService {
          ran_s = excluded.ran_s, peak_bytes = max(peak_bytes, excluded.peak_bytes), exit_code = excluded.exit_code, ended_at = excluded.ended_at`,
       [job.job, job.project, job.kind, job.cls, end.waited, end.code ?? null, end.why, Math.max(0, (now - end.startedAt) / SECOND), Math.round(end.peak), end.exit, iso(job.since), iso(end.startedAt), iso(now)],
     );
+    // The ones of its kind that wait are judged by this run too.
+    for (const entry of this.#waiting.values()) {
+      if (entry.project === job.project && entry.kind === job.kind) Object.assign(entry, this.#expected(entry.project, entry.kind));
+    }
   }
 
-  /** Starts what the policy starts, whoever asked: a job told to start is counted as running before anyone else asks. */
-  #evaluate(now: number): void {
+  /**
+   * Starts the job that asks when the policy starts it, counted as running before anyone else asks. Another one the policy
+   * would start has its place kept and is told when it asks itself, within two seconds, by what is true then.
+   */
+  #evaluate(now: number, asking: string): void {
     this.#forgetGone(now);
     const settings = this.#settings();
     if (this.#reading === null) return;
-    if (settings.order.some((id) => !this.#waiting.has(id))) {
-      settings.order = settings.order.filter((id) => this.#waiting.has(id));
-      this.#put("order", JSON.stringify(settings.order));
+    const settling = this.#heardAt === null || now - this.#heardAt < SETTLE_MS;
+    // After a restart the jobs put first ask again one by one: none has gone before all had the time to.
+    if (!settling) {
+      const live = new Set([...this.#waiting.values()].map(orderKey));
+      this.#keepOrder(this.#order().filter((key) => live.has(key)));
     }
     const decision = decide({
       now,
       waiting: [...this.#waiting.values()],
-      running: [...this.#running.values()],
+      running: [...this.#running.values()].map((entry) => ({ ...entry, footprint: entry.readAs })),
       machine: this.#reading,
       settings,
-      settling: this.#heardAt === null || now - this.#heardAt < SETTLE_MS,
+      settling,
     });
-    for (const id of decision.start) {
-      const entry = this.#waiting.get(id)!;
-      this.#waiting.delete(id);
-      this.#running.set(id, { ...entry, startedAt: now, footprint: 0, peak: 0, lastBeat: now });
-    }
-    if (decision.start.some((id) => settings.order.includes(id))) {
-      this.#put("order", JSON.stringify(settings.order.filter((id) => !decision.start.includes(id))));
+    if (decision.start.includes(asking)) {
+      const entry = this.#waiting.get(asking)!;
+      this.#waiting.delete(asking);
+      this.#running.set(asking, { ...entry, startedAt: now, footprint: 0, readAs: 0, peak: 0, lastBeat: now });
+      this.#keepOrder(this.#order().filter((key) => key !== orderKey(entry)));
     }
     for (const [id, wait] of Object.entries(decision.wait)) {
       const entry = this.#waiting.get(id);
@@ -436,7 +452,9 @@ export class LoadService {
   // ---- the machine ------------------------------------------------------------------------------------------------
 
   async sample(): Promise<Machine> {
+    const footprints = new Map([...this.#running].map(([id, entry]) => [id, entry.footprint]));
     const raw = await this.#machine.read();
+    for (const [id, entry] of this.#running) entry.readAs = footprints.get(id) ?? 0;
     const now = this.#clock.now().getTime();
     if (raw.cpu) this.#cpu = [...this.#cpu.filter((s) => now - s.at <= CPU_WINDOW_MS), { at: now, ...raw.cpu }];
     this.#swap = [...this.#swap.filter((s) => now - s.at <= SWAP_WINDOW_MS), { at: now, swap: raw.swap }];
@@ -452,8 +470,9 @@ export class LoadService {
     const pressured = machine.pressure !== "normal" || machine.swapGrowth >= SWAP_GROWTH_CRITICAL;
     this.#pressuredSince = pressured ? (this.#pressuredSince ?? now) : null;
     const elapsed = this.#lastSample === 0 ? 0 : now - this.#lastSample;
+    const room = roomNow(machine.free, [...this.#running.values()].map((entry) => ({ ...entry, footprint: entry.readAs })));
     for (const entry of this.#waiting.values()) {
-      if (machine.idle !== null && machine.idle >= ROOM_IDLE && entry.expectedPeak + KEEP_FREE <= machine.free) entry.roomMs += elapsed;
+      if (machine.idle !== null && machine.idle >= ROOM_IDLE && entry.expectedPeak <= room) entry.roomMs += elapsed;
     }
     this.#lastSample = now;
     this.#reading = machine;
@@ -559,7 +578,10 @@ export class LoadService {
       "SELECT count(*) AS n FROM load_machine WHERE at >= ? AND at < ? AND (pressure <> 'normal' OR swap_growth >= ?)",
       [iso(from), iso(to), SWAP_GROWTH_CRITICAL],
     )!.n;
-    return { waits: jobs.waits, waited: Math.round(jobs.waited ?? 0), pressure, failures };
+    // One that still runs has no row yet, and the comparison is written once.
+    const still = [...this.#running.values()].filter((entry) => entry.startedAt >= from && entry.startedAt < to)
+      .map((entry) => (entry.startedAt - entry.since) / SECOND).filter((waited) => waited > 60);
+    return { waits: jobs.waits + still.length, waited: Math.round((jobs.waited ?? 0) + still.reduce((sum, waited) => sum + waited, 0)), pressure, failures };
   }
 
   #hourNumbers(now: number): string {
@@ -608,8 +630,17 @@ export class LoadService {
       atOnce: Number(values.get("at_once") ?? DEFAULT_AT_ONCE),
       holdAll: values.get("hold_all") === "1",
       projects,
-      order: JSON.parse(values.get("order") ?? "[]") as string[],
+      order: this.#order().flatMap((key) => [...this.#waiting.values()].filter((entry) => orderKey(entry) === key).map((entry) => entry.job)),
     };
+  }
+
+  /** The jobs the CEO put first, by pid and arrival: a pid used again is another job. */
+  #order(): string[] {
+    return JSON.parse(this.#db.get<{ value: string }>("SELECT value FROM load_settings WHERE key = 'order'")?.value ?? "[]") as string[];
+  }
+
+  #keepOrder(order: string[]): void {
+    if (order.length !== this.#order().length) this.#put("order", JSON.stringify(order));
   }
 
   #put(key: string, value: string): void {
@@ -635,9 +666,10 @@ export class LoadService {
   }
 
   #moveFirst(id: string): Decision<unknown> {
-    if (!this.#waiting.has(id)) return deny(ReasonCode.NOT_FOUND, `${id} is not waiting`);
-    const order = this.#settings().order.filter((other) => other !== id && this.#waiting.has(other));
-    return this.#change(`move ${id} first`, () => this.#put("order", JSON.stringify([id, ...order])));
+    const entry = this.#waiting.get(id);
+    if (!entry) return deny(ReasonCode.NOT_FOUND, `${id} is not waiting`);
+    const key = orderKey(entry);
+    return this.#change(`move ${id} first`, () => this.#put("order", JSON.stringify([key, ...this.#order().filter((other) => other !== key)])));
   }
 
   #hold(ref: string | undefined, held: boolean): Decision<unknown> {

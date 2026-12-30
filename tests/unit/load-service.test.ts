@@ -142,15 +142,65 @@ describe("load service", () => {
     expect(ask(svc, waiting)).toMatchObject({ start: false, code: "at_once" });
   });
 
-  it("admits a job a restarted daemon has not heard from when the machine is plainly empty", async () => {
+  it("counts no memory twice when a job has grown since the machine was read", async () => {
     const h = harness();
-    const svc = h.make();
-    h.reading.cpu = { idle: 0, total: 0 };
+    h.reading.free = 6 * GB;
+    const svc = await ready(h);
+    const first = caller(h, "p1");
+    expect(ask(svc, first).start).toBe(true);
+    h.clock.advance(1_000);
+    beat(svc, first, 4 * GB);
+    const second = caller(h, "p2");
+    expect(ask(svc, second)).toMatchObject({ start: false, code: "memory" });
+    h.reading.free = 2 * GB;
     await svc.sample();
-    h.reading.cpu = { idle: 95, total: 100 };
-    h.clock.advance(2_000);
+    expect(ask(svc, second)).toMatchObject({ start: false, code: "memory" });
+    h.reading.free = 6 * GB;
     await svc.sample();
-    expect(ask(svc, caller(h, "p1")).start).toBe(true);
+    expect(ask(svc, second).start).toBe(true);
+  });
+
+  it("lets every caller wait for the reading a first ask after a quiet spell sets off", async () => {
+    const h = harness();
+    const svc = await ready(h);
+    h.clock.advance(30_000);
+    h.reading.pressure = "critical";
+    const [first, second] = [caller(h, "p1"), caller(h, "p2")];
+    expect(ask(svc, first)).toMatchObject({ start: false, code: "reading" });
+    expect(ask(svc, second)).toMatchObject({ start: false, code: "reading" });
+    await svc.sample();
+    expect(ask(svc, second)).toMatchObject({ start: false, code: "memory_critical" });
+  });
+
+  it("starts a job only when it asks itself, by what is true then", async () => {
+    const h = harness();
+    const svc = await ready(h);
+    value(svc.handle("load.set", { at_once: 1 }));
+    const [running, next, other] = [caller(h, "p1"), caller(h, "p1"), caller(h, "p2")];
+    ask(svc, running);
+    ask(svc, next);
+    end(svc, running);
+    // The place is the next one's, but it has not asked: it neither runs nor loses its turn.
+    expect(ask(svc, other)).toMatchObject({ start: false, position: 2 });
+    expect((svc.status()["running"] as unknown[])).toEqual([]);
+    value(svc.handle("load.hold", { project: "p1" }));
+    expect(ask(svc, next)).toMatchObject({ start: false, code: "held" });
+    expect(ask(svc, other).start).toBe(true);
+  });
+
+  it("judges a waiting job by a run of its kind that ended while it waited", async () => {
+    const h = harness();
+    h.reading.free = 12 * GB;
+    const svc = await ready(h);
+    const [running, first, second] = [caller(h, "p2"), caller(h, "p1"), caller(h, "p1")];
+    ask(svc, running);
+    value(svc.handle("load.set", { at_once: 2 }));
+    ask(svc, first);
+    expect(ask(svc, second)).toMatchObject({ start: false, code: "at_once" });
+    end(svc, first, { peak: 12 * GB });
+    beat(svc, running, 1 * GB);
+    expect(ask(svc, second)).toMatchObject({ start: false, code: "memory" });
+    expect(ask(svc, second).reason).toMatch(/needs 12\.0 GB/u);
   });
 
   it("ends a job whose process is gone, and forgets a waiting caller that is gone", async () => {
@@ -526,6 +576,77 @@ describe("load service", () => {
     h.alive.delete(gone.pid);
     ask(svc, caller(h, "p2"));
     expect(JSON.parse(h.db.get<{ value: string }>("SELECT value FROM load_settings WHERE key = 'order'")!.value)).toEqual([]);
+  });
+
+  it("keeps the CEO's order across a restart, and gives it to no later job with the same pid", async () => {
+    const h = harness();
+    const before = await ready(h);
+    value(before.handle("load.set", { at_once: 1 }));
+    const [blocker, early, first] = [caller(h, "p1"), caller(h, "p1"), caller(h, "p2")];
+    for (const one of [blocker, early, first]) ask(before, one);
+    value(before.handle("load.move", { job: first.job }));
+    before.stop();
+    const after = h.make();
+    await after.sample();
+    beat(after, blocker);
+    expect(ask(after, early).position).toBe(1);
+    expect(ask(after, first).position).toBe(1);
+    for (let tick = 0; tick < 4; tick += 1) {
+      h.clock.advance(3_000);
+      await after.sample();
+      for (const one of [early, first]) ask(after, one);
+    }
+    expect(ask(after, first).position).toBe(1);
+    h.clock.advance(1_000);
+    expect(ask(after, { ...first, since: h.clock.now().getTime() }).position).toBe(2);
+  });
+
+  it("puts a wait under the change that ended it although the job still runs", async () => {
+    const h = harness();
+    const svc = await ready(h);
+    value(svc.handle("load.set", { at_once: 1 }));
+    const [blocker, long] = [caller(h, "p1"), caller(h, "p1")];
+    ask(svc, blocker);
+    ask(svc, long);
+    h.clock.advance(90_000);
+    beat(svc, blocker);
+    value(svc.handle("load.set", { at_once: 2 }));
+    await svc.sample();
+    expect(ask(svc, long).start).toBe(true);
+    h.clock.advance(15 * MINUTE);
+    svc.minute();
+    expect(h.db.all<{ line: string }>("SELECT line FROM load_changes ORDER BY id").at(-1)!.line).toMatch(/waits over a minute 0 \/ 1 \(0 s \/ 90 s\)/u);
+  });
+
+  it("calls the CEO about pressure although the biggest job names a project that does not exist", async () => {
+    const h = harness();
+    const svc = await ready(h);
+    const stray = caller(h, "p2", { project: "no-such-project" });
+    ask(svc, stray);
+    beat(svc, stray, 9 * GB);
+    h.reading.pressure = "warn";
+    await svc.sample();
+    h.clock.advance(5 * MINUTE);
+    await svc.sample();
+    svc.minute();
+    expect(h.db.all("SELECT project_id FROM work_items")).toEqual([{ project_id: "p2" }]);
+  });
+
+  it("does not call memory free that running jobs may still grow into", async () => {
+    const h = harness();
+    h.reading.free = 6 * GB;
+    const svc = await ready(h);
+    const [growing, waiting] = [caller(h, "p1"), caller(h, "p2")];
+    ask(svc, growing);
+    for (let tick = 0; tick <= 200; tick += 1) {
+      beat(svc, growing, 1 * GB);
+      h.reading.cpu = { idle: 50 * tick, total: 100 * tick };
+      await svc.sample();
+      expect(ask(svc, waiting)).toMatchObject({ start: false, code: "memory" });
+      if (tick % 30 === 0) svc.minute();
+      h.clock.advance(2_000);
+    }
+    expect(h.db.all("SELECT title FROM work_items")).toEqual([]);
   });
 
   it("calls the CEO when the front job has waited twenty minutes for anything but a hold", async () => {

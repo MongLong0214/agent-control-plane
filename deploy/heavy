@@ -39,7 +39,11 @@ def footprint_kb(pid, fallback):
 
 def tree(root):
     """The job's process group plus every descendant by parent pid: swift-driver starts children in their own groups."""
-    out = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,pgid=,rss="], capture_output=True, text=True).stdout
+    try:
+        out = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,pgid=,rss="], capture_output=True, text=True).stdout
+    except (OSError, subprocess.SubprocessError):
+        # The job is started already: it is watched by its own process alone rather than not at all.
+        return {root: footprint_kb(root, 0)}
     rows = [tuple(int(x) for x in line.split()) for line in out.splitlines() if len(line.split()) == 4]
     kids = {}
     for pid, ppid, _, _ in rows:
@@ -152,6 +156,7 @@ def admit(ident):
             if answer is not None and not told:
                 print("heavy: waiting: the daemon refused: %s" % answer.get("message"), file=sys.stderr, flush=True)
                 told = True
+            # A daemon that refuses every request is no better than none: held back by it, no work would ever start.
             if now - answered >= AWAY_S:
                 stream = open(lock_path(), "a")
                 try:
@@ -243,10 +248,12 @@ def main():
         return 127
 
     def fwd(sig, _):
-        try:
-            os.killpg(p.pid, sig)
-        except (ProcessLookupError, PermissionError):
-            pass
+        # The whole tree: a child in a group of its own would run on after its place was given away.
+        for pid in tree(p.pid):
+            try:
+                os.kill(pid, sig)
+            except (ProcessLookupError, PermissionError):
+                pass
     for sg in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sg, fwd)
     killed, limit = False, max_gb * 1024 * 1024

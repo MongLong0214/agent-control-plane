@@ -50,7 +50,7 @@ export interface RunningJob {
   job: string;
   project: string | null;
   expectedPeak: number;
-  /** Its present footprint, 0 until its first beat. */
+  /** Its footprint when the machine was read, 0 until its first beat: a newer one would count memory as free twice. */
   footprint: number;
   expectedRun: number | null;
   startedAt: number;
@@ -134,9 +134,9 @@ export const timeLeft = (job: Pick<RunningJob, "expectedRun" | "startedAt">, now
   return job.expectedRun === null ? Math.max(elapsed, MINUTE) : Math.max(job.expectedRun - elapsed, elapsed / 4, 30 * SECOND);
 };
 
-/** Nothing is known to run and the machine shows it: a restart need not wait to hear from anyone. */
-const plainlyEmpty = (input: LoadInput): boolean =>
-  input.running.length === 0 && input.machine.pressure === "normal" && input.machine.idle !== null && input.machine.idle >= 0.9;
+/** What a new job may use: free memory less what the running jobs may still grow to and what is always kept. */
+export const roomNow = (free: number, running: readonly Pick<RunningJob, "expectedPeak" | "footprint">[]): number =>
+  free - KEEP_FREE - running.reduce((sum, job) => sum + Math.max(0, job.expectedPeak - job.footprint), 0);
 
 export const decide = (input: LoadInput): LoadDecision => {
   const { machine, settings, now } = input;
@@ -148,17 +148,17 @@ export const decide = (input: LoadInput): LoadDecision => {
   };
   const critical = memoryCritical(machine);
   if (critical !== null) return all("memory_critical", critical);
-  if (input.settling && !plainlyEmpty(input)) return all("settling", "the daemon has just started and is hearing from the jobs that run");
+  // A job that waits for the disk or sleeps leaves the machine as idle as no job at all, so an idle one is not taken for empty.
+  if (input.settling) return all("settling", "the daemon has just started and is hearing from the jobs that run");
 
   let running = input.running.length;
   const perProject = new Map<string, number>();
   for (const job of input.running) perProject.set(projectKey(job.project), (perProject.get(projectKey(job.project)) ?? 0) + 1);
-  // What the running jobs may still grow to is not free for a new one.
-  let budget = machine.free - KEEP_FREE - input.running.reduce((sum, job) => sum + Math.max(0, job.expectedPeak - job.footprint), 0);
+  let budget = roomNow(machine.free, input.running);
   // What each running job gives back when it ends, and when that is.
   const occupants = input.running.map((job) => ({ hold: Math.max(job.expectedPeak, job.footprint), left: timeLeft(job, now) }));
   /** A front job that waits for memory: when it fits, and what is then left beside it. */
-  let front: { job: string; at: number; leftover: number } | null = null;
+  let front: { job: string; project: string; at: number; leftover: number } | null = null;
   /** A front job that waits for anything else stops the ones behind it. */
   let blockedBy: string | null = null;
 
@@ -190,14 +190,16 @@ export const decide = (input: LoadInput): LoadDecision => {
     }
     if (front !== null) {
       const endsFirst = job.expectedRun !== null && job.expectedRun <= front.at;
-      if (stop !== null || (!endsFirst && job.expectedPeak > front.leftover)) {
+      // Beside the front job only with memory to spare, and never in the last place under the cap of its project.
+      const takesItsPlace = projectKey(job.project) === front.project && project.cap !== null && mine + 1 >= project.cap;
+      if (stop !== null || (!endsFirst && (job.expectedPeak > front.leftover || takesItsPlace))) {
         decision.wait[job.job] = { code: "behind", reason: `behind ${front.job}, which starts in about ${about(front.at)}` };
         continue;
       }
       if (!endsFirst) front.leftover -= job.expectedPeak;
     } else if (stop !== null) {
       if (stop.code === "memory") {
-        front = reserve(job, budget, occupants);
+        front = { ...reserve(job, budget, occupants), project: projectKey(job.project) };
         stop.reason += front.leftover < 0 ? "; it starts when nothing else runs" : `; enough should be free in about ${about(front.at)}`;
         front.leftover = Math.max(0, front.leftover);
       } else {

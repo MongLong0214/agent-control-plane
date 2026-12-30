@@ -70,7 +70,9 @@ beforeAll(async () => {
     clock: { now: () => new Date(Date.now() + ahead), nowIso: () => new Date(Date.now() + ahead).toISOString() },
     machine: { read: () => Promise.resolve({ free: 40 * GB, pressure: "normal", swap: 0, cpu: { idle: 95 * (ticks += 1), total: 100 * ticks } }) },
   });
+  svc.handle("load.ask", { job: "j1", pid: 1, cwd: "/", argv: ["true"], since: 0 });
   ahead = 20_000;
+  svc.sweep();
   await svc.sample();
   await svc.sample();
   svc.start();
@@ -104,6 +106,30 @@ describe("heavy", () => {
     run.child.kill("SIGTERM");
     expect((await run.done).code).toBe(128 + 15);
     await until(() => running().length === 0);
+  }, 20_000);
+
+  it("passes a signal on to a child in a process group of its own", async () => {
+    const file = join(tempDir("acp-heavy-group-"), "pid");
+    const parent = `import subprocess, sys; p = subprocess.Popen(["sleep", "30"], start_new_session=True); open(sys.argv[1], "w").write(str(p.pid)); p.wait()`;
+    const run = heavy([PYTHON, "-c", parent, file]);
+    await until(() => existsSync(file) && readFileSync(file, "utf8") !== "" && (running()[0]?.footprint ?? 0) > 0);
+    const pid = Number(readFileSync(file, "utf8"));
+    run.child.kill("SIGTERM");
+    await run.done;
+    await until(() => {
+      try {
+        process.kill(pid, 0);
+        return false;
+      } catch {
+        return true;
+      }
+    });
+  }, 20_000);
+
+  it("stays with its job when the process table cannot be read", async () => {
+    const run = heavy(["/bin/sh", "-c", "/bin/sleep 1; exit 6"], { PATH: tempDir("acp-heavy-nopath-") });
+    expect((await run.done).code).toBe(6);
+    expect(db.get("SELECT exit_code FROM load_jobs ORDER BY id DESC LIMIT 1")).toEqual({ exit_code: 6 });
   }, 20_000);
 
   it("runs a nested heavy at once, inside the job that holds the only place", async () => {

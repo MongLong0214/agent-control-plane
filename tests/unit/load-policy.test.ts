@@ -185,14 +185,14 @@ const cases: { rule: string; input: LoadInput; start: string[]; wait?: Record<st
     start: ["big"],
   },
   {
-    rule: "for ten seconds after a daemon start nothing new is admitted",
-    input: input({ settling: true, waiting: [waiting("a")] }),
+    rule: "for ten seconds after a daemon start nothing new is admitted, however idle the machine: a job may be waiting for the disk",
+    input: input({ settling: true, machine: machine({ idle: 0.95 }), waiting: [waiting("a")] }),
     start: [], wait: { a: "settling" },
   },
   {
-    rule: "unless the machine is plainly empty",
-    input: input({ settling: true, machine: machine({ idle: 0.95 }), waiting: [waiting("a")] }),
-    start: ["a"],
+    rule: "a job behind the front job does not take the last place under the cap of its project beyond the front job's turn",
+    input: { ...backfill([later("b", { expectedPeak: 2 * GB, expectedRun: 900 * S })], { running: { project: "p2" } }), settings: settings({ projects: { p1: { priority: 5, cap: 1, held: false } } }) },
+    start: [], wait: { f: "memory", b: "behind" },
   },
 ];
 
