@@ -15,6 +15,7 @@ import { ControlPlane, defaultConfig, type ControlPlaneConfig } from "../app/con
 import { REPOSITORY_SWEEP_BUDGET_MS } from "../doctor/doctor.ts";
 import {
   createHermesIncumbentAdoption,
+  INCUMBENT_NOT_ESTABLISHED,
   type AutomaticAdoptionIncumbent,
   type GatewayIncumbentProof,
 } from "../ceo/hermes-incumbent-adoption.ts";
@@ -1164,7 +1165,7 @@ export const createConfiguredHermesIncumbentAdoption = (
     } catch {
       return ports.authorityHeld && !ports.authorityHeld()
         ? deny(ReasonCode.DAEMON_LOCK_LOST, "daemon lock was lost during incumbent adoption", {})
-        : deny(ReasonCode.CONFLICT, "authenticated live Gateway incumbent cannot be established", {});
+        : deny(ReasonCode.CONFLICT, INCUMBENT_NOT_ESTABLISHED, {});
     }
   };
 };

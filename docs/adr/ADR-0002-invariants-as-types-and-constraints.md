@@ -1,6 +1,6 @@
 # ADR-0002 — Hard invariants live in typed code and DB constraints, never in a policy engine
 
-- **Status:** Accepted
+- **Status:** Superseded 2026-12-30 (schema v64) by [Flow Engine PRD](../prd/FLOW_ENGINE_PRD.md) §3 and §6.7: the engine refuses only what would lose work, send it to the wrong place, or call it done when it is not. The CP-HI invariants of runs and tasks went with their tables; the triggers on the tables kept are in `src/db/schema.sql`.
 - **Date:** 2026-08-12
 - **Drivers:** PRD §35.1, §35.3, §30.2, §13.3, §40 Maintainability
 

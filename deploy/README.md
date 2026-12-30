@@ -156,9 +156,8 @@ The two kinds of executable path this installer records are not recorded the sam
 they have different owners.
 
 The `--node` answer is resolved through its symlinks and directory components and must end at an
-absolute regular executable, and that canonical file is then copied into the runtime closure. A
-sealed generation's guarantee is that its own bytes plus the interpreter it names are the whole
-runtime, so the interpreter it carries has to be the file itself rather than a name for one.
+absolute regular executable, and that canonical file is then copied into the runtime closure, so a
+generation runs the interpreter it was installed with rather than whatever a name points at later.
 
 Each provider CLI is pinned at the name the installing shell answered with — the stable name the
 provider's own updater maintains — and is required to be absolute, a regular file and executable,
@@ -170,12 +169,12 @@ whichever version the name currently points at. Repointing the name after an ins
 which binary the daemon runs, and that is the accepted outcome; nothing here notices a pinned name
 whose target has gone.
 
-`install`, `upgrade` and `rollback` canonicalise `--app-root` and then refuse two shapes, before
+`install` and `upgrade` canonicalise `--app-root` and then refuse two shapes, before
 any file is written, any service is stopped and the runtime interpreter is copied — so a refused
 run leaves nothing behind. A canonical path containing `:` is refused because the launcher exports
 the app root's runtime interpreter directory as a POSIX `PATH` entry, where `:` separates entries.
 The canonical filesystem root is refused because every derived path would carry a leading `//`,
-which the sealed rollback binding canonicalises differently. Both are judged after canonicalisation
+whose meaning POSIX leaves open. Both are judged after canonicalisation
 rather than on the supplied string, since a path with neither property can resolve onto one, and
 neither refusal repeats the path back.
 
@@ -208,7 +207,7 @@ deploy/install-launchd.sh upgrade --app-root /absolute/release --node /absolute/
 
 **Moving to or from the SQLite daemon lock** (#1070; builds up to main `56c1d019`, and every
 generation deployed so far, hold the pathname lock). The order is always: the old holder stops,
-`agentcpd.lock` disappears, then the new holder acquires. `upgrade` and `rollback` already do exactly
+`agentcpd.lock` disappears, then the new holder acquires. `upgrade` already does exactly
 that — bootout, `wait_for_stop` until `agentcpd.lock` is gone, then promote and start — so do not
 start either build's `agentcpd` by hand beside the other, and do not run an earlier build's
 `agentcpd-state` against this state directory. The two schemes meet only at `agentcpd.lock`: an
@@ -232,15 +231,16 @@ and does not know the SQLite lock on `agentcpd.lock.db`. They are kept apart the
   reaches its lock ("database schema is newer than this build").
 
 A clean stop of the new build removes its record and then the directory, leaving `agentcpd.lock`
-absent, which is what `wait_for_stop` (`[[ ! -e … ]]`) and a restored earlier generation need, so a
-rollback has no marker to remove. On that empty path an earlier build can still take its own lock
+absent, which is what `wait_for_stop` (`[[ ! -e … ]]`) and a restored earlier generation need, so
+going back has no marker to remove. On that empty path an earlier build can still take its own lock
 where it reaches the lock before any schema check — `agentcpd-state suspend-project`, which then
 refuses on the schema version, or an earlier daemon whose database open came before the migration to
 41 — and the new build then refuses while that record stands, so the two never hold together. If the
-new build was killed, its directory stays, keeping earlier builds out, and `rollback` stops at
-`wait_for_stop` as for any record left behind; the next start of the new build reclaims it. To roll
-back instead, remove `agentcpd.lock` (`rm -r`) only after confirming that no `agentcpd` of either
-build is running (`agentcpd.lock/holder.json` names the pid), then run the rollback again.
+new build was killed, its directory stays, keeping earlier builds out, and an `upgrade` to an earlier
+generation stops at `wait_for_stop` as for any record left behind; the next start of the new build
+reclaims it. To go back instead, remove `agentcpd.lock` (`rm -r`) only after confirming that no
+`agentcpd` of either build is running (`agentcpd.lock/holder.json` names the pid), then run the
+`upgrade` again.
 
 Database snapshots are available through the dedicated maintenance executable. A backup is
 online; restore requires the job to be stopped and an explicit confirmation. Restore validates
@@ -258,7 +258,7 @@ restart declares. The refusal exits 0, so `KeepAlive { SuccessfulExit = false }`
 stopped rather than retrying every `ThrottleInterval`; it leaves `migration-refusal.json` in the
 state directory and `agentctl daemon status` reports it with no daemon running. The installer
 therefore reports a failed start even though launchd retains the job. A database this build refuses
-as it stands (`SCHEMA_VERSION_UNSUPPORTED`: older than v61, restore a v61 backup) uses the same record
+as it stands (`SCHEMA_VERSION_UNSUPPORTED`: older than v63, restore a v63 backup) uses the same record
 and status, and exits 0 only under the rendered plist, which sets `ACP_DAEMON_SUPERVISOR=launchd`; that 0
 is the stop signal, not a successful start. Run any other way, the same refusal exits 78 every time.
 Nothing reads an earlier record to choose the exit. `migration-plan`
@@ -286,74 +286,8 @@ whose `ACP_OPERATOR_ACTOR` differs from that account must also declare `cli:<acc
 binding cannot be suspended offline, because nothing offline can checkpoint that work. Its missing
 checkout keeps blocking startup until the checkout is restored.
 
-To roll back, restore one **sealed rollback pair**: a UUID-named directory under
-`~/.agent-control-plane/rollback-pairs/` holding a WAL-complete database backup, the runtime
-closure that reads it, and the launchd generation and config that starts it, together with an
-exact inventory and a self-excluding `SHA256SUMS`. The database, runtime and launchd members are
-taken **only** from that one validated pair — the operator does not name them separately and the
-script discovers nothing. There is no `latest`, no newest-by-name, and no separately chosen
-pre-migration backup: two independently selected halves are not a pair, and an older binary must
-not guess at a newer schema.
-
-```bash
-deploy/install-launchd.sh rollback \
-  --pair-id <uuid> --expected-index-digest sha256:<hex>
-```
-
-`--expected-index-digest` is the `SHA256(SHA256SUMS)` retained **outside** the pair, because a
-pair that vouches for its own index vouches for a forgery of itself just as readily. Before
-anything is stopped or replaced, the rollback validates the pair id, that digest, the exact
-inventory and every file digest, the declared schema, runtime and service identity, that every
-member is a regular non-symlink file, and that every member is still inside the pair root after
-its path is resolved.
-
-The validation and the rollback itself run in the installer's **own checkout's**
-`dist/deploy/rollback-pair.js`, not the deployment's: the deployment's is the runtime being
-replaced, a deployment built before a check would skip it, and a rollback into an older generation
-installs that generation's copy. The installer first asks that build (`rollback-pair.js guards`)
-whether it refuses a pair the live database has moved past, and stops there if it does not. Run
-from inside a deployment that a rollback took back to such a generation, the installer therefore
-refuses; run the next rollback from a checkout built with the check, with
-`--app-root <deployment>`.
-
-Seal a pair with `node dist/deploy/rollback-pair.js seal …` — run
-`node dist/deploy/rollback-pair.js --help` for its flags. It states every identity on the command
-line rather than reading any of it from the host, so the same command seals the generation being
-left and, later, the one being moved to; it prints the pair id and the index digest to retain.
-`docs/ops/owner-actions.md` carries the full procedure.
-
-When the live database has been converted past the pair's generation by an approved migration, the
-pair's own image is not the database to put back: it lacks every write made after it was sealed. Roll
-back with a **replacement database** instead, a converted copy of the stopped live database made with
-`state-admin backup --database <copy> --output IMAGE`. Record where it came from while the daemon is
-still stopped:
-
-```bash
-node dist/deploy/rollback-pair.js record-replacement <the same identity flags as validate> \
-  --source ~/.agent-control-plane/state.sqlite --image IMAGE
-deploy/install-launchd.sh rollback --pair-id <uuid> --expected-index-digest sha256:<hex> \
-  --expect-schema-version N --expect-service-generation NAME --expect-node-version vX.Y.Z \
-  --replacement-database IMAGE
-```
-
-`record-replacement` requires the source to be quiescent (no lock holder, no `-journal`, an empty or
-absent `-wal`), shows that IMAGE is the pair's generation and exactly the source minus the approved
-migration, hashes the source main file, and writes `IMAGE.source.json` (mode 0600, never over an
-existing one):
-
-```json
-{ "format": "agent-control-plane.rollback-replacement/v1",
-  "sourceMainSha256": "sha256:<hex of the stopped source main file>",
-  "imageSha256": "sha256:<hex of IMAGE>" }
-```
-
-`validate` and `rollback` then run every live-database check against IMAGE, refuse with
-`ROLLBACK_PAIR_STALE_DATABASE` unless the approved-migration replay explains the live database, and
-require the live main file to still be that source, quiescent, immediately before the database is
-replaced. A write after the conversion, a missing retired approval, or no flag at all still refuses.
-The pair's runtime closure, plist and launcher install as usual. The coordinator cannot hold
-`agentcpd.lock` across the restore (the sealed restore refuses while it is held), so keep the daemon
-stopped until the rollback returns.
+To go back to an earlier generation, `upgrade --app-root <that generation>`; when the database moved
+past what that generation opens, put back the copy of the stopped database the deployment kept first.
 
 `uninstall` removes only the LaunchAgent plist and launcher. It intentionally leaves the
 database and backups intact.

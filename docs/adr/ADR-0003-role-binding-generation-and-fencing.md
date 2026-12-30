@@ -1,6 +1,6 @@
 # ADR-0003 — Role binding generation is the fencing token for all authority
 
-- **Status:** Accepted
+- **Status:** Accepted; partly superseded 2026-12-30 (schema v64): the run, task and claim authority it fences is gone. The binding generation still fences what reaches a role's holder ([ADR-0012](ADR-0012-events-go-to-the-holder.md), [Flow Engine PRD](../prd/FLOW_ENGINE_PRD.md) §4).
 - **Date:** 2026-08-12
 - **Drivers:** PRD §9.4, §11.1, §15.7, §29.4, §34.4
 

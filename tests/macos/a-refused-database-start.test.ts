@@ -126,7 +126,7 @@ describe("a daemon start on a database this build refuses as it stands", () => {
       expect(run.stderr).toContain(`"reasonCode": "${code}"`);
       expect(run.stderr).toContain("Exit 78: this start failed");
       expect(run.stderr).not.toContain("INTERNAL_ERROR");
-      expect(run.stderr).toContain("restore from a v61 backup");
+      expect(run.stderr).toContain("restore from a v63 backup");
       expect(imageOf(path)).toEqual(before);
       const record = recordOf(home);
       expect(record).toMatchObject({ reasonCode: code, supervisor: null, exitCode: 78 });

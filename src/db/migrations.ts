@@ -11,11 +11,10 @@ import { ReasonCode } from "../core/reason-codes.ts";
 export const SCHEMA_VERSION = 64;
 
 /**
- * The oldest on-disk version this build opens (#1551). The steps v12..v61 and their frozen schema
- * snapshots were squashed into schema.sql at v61; a database older than this is refused, never
- * upgraded, and the way back is a v61 backup.
+ * The oldest on-disk version this build opens: v63, the version of the copies kept from before v64. The steps up to v63
+ * are squashed into schema.sql; a database older than this is refused, never upgraded, and the way back is a v63 backup.
  */
-export const OLDEST_SUPPORTED_SCHEMA_VERSION = 61;
+export const OLDEST_SUPPORTED_SCHEMA_VERSION = 63;
 
 const schemaPath = fileURLToPath(new URL("./schema.sql", import.meta.url));
 export const schemaSql = (): string => readFileSync(schemaPath, "utf8");
@@ -25,7 +24,7 @@ export const schemaDdl = (): string =>
   schemaSql().replace(/^\s*PRAGMA\s+(?:journal_mode|foreign_keys|synchronous)\s*=\s*[^;]+;\s*$/gim, "");
 
 /**
- * One ordered step from `fromVersion` to `toVersion`. A step added after v61 also makes its change in
+ * One ordered step from `fromVersion` to `toVersion`. A step also makes its change in
  * schema.sql, so a fresh database and a migrated one reach the same shape, and raises SCHEMA_VERSION.
  */
 export interface SchemaMigration {
@@ -109,17 +108,6 @@ const ledgerTriggerDdl = (): string => {
 };
 
 /**
- * SEC-OD1 — what an owner decision is, defined once; the schema's guards spell `ownerDecisionShapeSql` over
- * `NEW.`/`OLD.content_json` token for token.
- */
-const OWNER_DECISION_KIND = "OWNER_DECISION";
-
-/** The guards' shape test over a content column: valid JSON with any top-level member `kind` = OWNER_DECISION. */
-export const ownerDecisionShapeSql = (column: string): string =>
-  `json_valid(${column}) = 1 AND EXISTS ( SELECT 1 FROM json_each(${column}) member WHERE member.key = 'kind' ` +
-  `AND member.value = '${OWNER_DECISION_KIND}' )`;
-
-/**
  * The floor admission uses for a time v51 derived (an anchor, or the migration itself): that time
  * rounded up to a whole second, for conservative refusal only. A Buzz event is signed in whole
  * seconds, so one signed in the time's own second cannot be shown to postdate a sub-second time;
@@ -131,29 +119,6 @@ export const ownerDecisionShapeSql = (column: string): string =>
 export const wholeSecondFloor = (iso: string): string => {
   const ms = Date.parse(iso);
   return ms % 1000 === 0 ? iso : new Date(Math.ceil(ms / 1000) * 1000).toISOString();
-};
-
-/**
- * v62 (#1445) drops the canonical CTO rotation (v58): the canonical_cto_rotations table with its four guards, and
- * the rewrite actor_target_bindings_immutable admitted for it, recreated as schema.sql defines it (no UPDATE at
- * all). Nothing writes a rotation any more; the rows the table still holds go with it. No other table or row moves.
- */
-const V62_ID = "v62-drop-canonical-cto-rotation";
-const v62Sql = (): string => [
-  "DROP TRIGGER IF EXISTS canonical_cto_rotations_no_replace;",
-  "DROP TRIGGER IF EXISTS canonical_cto_rotations_rides_a_pending_transfer;",
-  "DROP TRIGGER IF EXISTS canonical_cto_rotations_acknowledged_once;",
-  "DROP TRIGGER IF EXISTS canonical_cto_rotations_no_delete;",
-  "DROP TRIGGER IF EXISTS actor_target_bindings_immutable;",
-  "DROP TABLE IF EXISTS canonical_cto_rotations;",
-  schemaTriggerDdl("actor_target_bindings_immutable"),
-].join("\n");
-const v62: SchemaMigration = {
-  id: V62_ID,
-  fromVersion: 61,
-  toVersion: 62,
-  apply: (raw) => raw.exec(v62Sql()),
-  checksum: () => sha256(`${V62_ID}\n${v62Sql()}`),
 };
 
 /** A table or index definition, read out of schema.sql by name as `schemaTriggerDdl` reads a trigger. */
@@ -168,53 +133,16 @@ const schemaObjectDdl = (kind: "TABLE" | "INDEX" | "UNIQUE INDEX", name: string,
   return match[0];
 };
 
-/** v63, load control (PRD §9.3): finished `heavy` jobs, a machine reading a minute, and the CEO's settings. */
-const v63LoadSql = (ddl: string): string[] => [
-  schemaObjectDdl("TABLE", "load_jobs", ddl),
-  schemaObjectDdl("INDEX", "load_jobs_kind", ddl),
-  schemaObjectDdl("INDEX", "load_jobs_ended", ddl),
-  ...["load_machine", "load_settings", "load_projects", "load_changes"].map((table) => schemaObjectDdl("TABLE", table, ddl)),
-];
-
 /**
- * v63 adds the flow engine's ledger (docs/prd/FLOW_ENGINE_PRD.md §11): four tables, the index that keeps one open
- * step per item and one to find an item's steps, defined in schema.sql and read from it by name. Additive: no trigger, and no existing table moves.
- *
- * One change to rows: a resident project's repository, registered at the clone its worker turns ran in, is registered at the
- * CTO's own clone again (`allocation_json.clonePath`). No worker turn runs any more and nothing keeps the worker clone up to
- * date, while the engine's `run` steps, the reviewer and load control go by `checkout_path`.
+ * A resident project's repository, registered at the clone its worker turns ran in, is registered at the CTO's own clone
+ * again (`allocation_json.clonePath`): no worker turn runs any more, while the engine's `run` steps, the reviewer and load
+ * control go by `checkout_path`.
  */
-const v63ResidentCheckoutSql = `UPDATE repositories
+const residentCheckoutSql = `UPDATE repositories
    SET checkout_path = (SELECT json_extract(p.allocation_json, '$.clonePath') FROM resident_project_provisioning p WHERE p.project_id = repositories.project_id)
  WHERE retired_at IS NULL AND repository_role = 'primary' AND checkout_path LIKE '%/.acp-worker-checkouts/%'
    AND EXISTS (SELECT 1 FROM resident_project_provisioning p
                 WHERE p.project_id = repositories.project_id AND p.status = 'COMPLETE' AND json_type(p.allocation_json, '$.clonePath') = 'text');`;
-const V63_ID = "v63-flow-ledger";
-const v63Sql = (): string => {
-  const ddl = schemaDdl();
-  return [
-    ...["work_items", "work_after", "work_steps"].map((table) => schemaObjectDdl("TABLE", table, ddl)),
-    schemaObjectDdl("UNIQUE INDEX", "work_steps_one_open", ddl),
-    schemaObjectDdl("INDEX", "work_steps_item", ddl),
-    schemaObjectDdl("TABLE", "work_effects", ddl),
-    // A CTO conversation finishing after its role moved (§9.2).
-    schemaObjectDdl("TABLE", "cto_handovers", ddl),
-    schemaObjectDdl("INDEX", "cto_handovers_project", ddl),
-    ...v63LoadSql(ddl),
-    schemaObjectDdl("TABLE", "cto_questions", ddl),
-    schemaObjectDdl("INDEX", "cto_questions_open", ddl),
-    ...["work_goals", "work_unlinked_prs", "work_board_sent", "work_changes"].map((table) => schemaObjectDdl("TABLE", table, ddl)),
-    schemaObjectDdl("TABLE", "harness_log", ddl),
-    v63ResidentCheckoutSql,
-  ].join("\n\n");
-};
-const v63: SchemaMigration = {
-  id: V63_ID,
-  fromVersion: 62,
-  toVersion: 63,
-  apply: (raw) => raw.exec(v63Sql()),
-  checksum: () => sha256(`${V63_ID}\n${v63Sql()}`),
-};
 
 /** The tables of the removed run, bootstrap, capacity and canonical-turn code; their triggers and indexes go with them. */
 export const V64_DROPPED_TABLES: readonly string[] = [
@@ -232,8 +160,8 @@ export const V64_DROPPED_TABLES: readonly string[] = [
 /**
  * v64 drops the removed code's tables (V64_DROPPED_TABLES). Every other table keeps its rows and rowids, except:
  * an ACTIVE assignment of a removed role is revoked; a live outbox row of the run system is withdrawn exactly as
- * `Outbox.withdrawRunRows` does; a resident repository still at its worker clone goes back to the CTO's clone (v63's
- * statement); and `resident_project_provisioning` is rebuilt, same name, columns, rows and rowids, without its
+ * `Outbox.withdrawRunRows` does; a resident repository still at its worker clone goes back to the CTO's clone
+ * (`residentCheckoutSql`); and `resident_project_provisioning` is rebuilt, same name, columns, rows and rowids, without its
  * foreign key to `runs`. First go the triggers on kept tables that name a dropped table. Foreign keys are off while
  * it runs, or dropping `runs` would delete through them.
  */
@@ -250,7 +178,7 @@ const v64Sql = (): string => {
  WHERE status IN ('PENDING', 'IN_FLIGHT', 'SENT')
    AND (kind IN ('RUN_DISPATCH', 'REVISION_REQUEST', 'ESCALATION_REPLY', 'RESUME_REVIEW', 'DRAIN_REQUEST', 'HANDOFF_PACKAGE')
         OR (kind = 'CEO_NOTIFICATION' AND run_id IS NOT NULL));`,
-    v63ResidentCheckoutSql,
+    residentCheckoutSql,
     `CREATE TEMP TABLE v64_resident_project_provisioning AS SELECT rowid AS row_id, ${provisioningColumns} FROM main.resident_project_provisioning;`,
     "DROP TABLE main.resident_project_provisioning;",
     schemaObjectDdl("TABLE", "resident_project_provisioning", ddl),
@@ -271,14 +199,12 @@ const v64: SchemaMigration = {
   foreignKeysOffDuringApply: true,
 };
 
-/** Steps after v61, in order. */
-export const MIGRATIONS: readonly SchemaMigration[] = Object.freeze([v62, v63, v64]);
+/** Steps after the oldest supported version, in order. */
+export const MIGRATIONS: readonly SchemaMigration[] = Object.freeze([v64]);
 
 interface RequiredTrigger {
   name: string;
   sentinel: string;
-  /** The schema version whose migration made this trigger load-bearing. */
-  introducedIn?: number;
 }
 
 const REQUIRED_TRIGGERS: ReadonlyArray<RequiredTrigger> = [
@@ -405,8 +331,7 @@ const REQUIRED_LEDGER_TRIGGERS: ReadonlyArray<RequiredTrigger> = [
 
 /**
  * Names alone are not enough: a same-named no-op trigger would make a corrupt database look
- * healthy. A supported image older than this build is checked against the registry at its recorded
- * schema version (`introducedIn`), so it is not rejected because a later step added a trigger.
+ * healthy.
  *
  * The denial marker is not enough either, and that is what this file learned the expensive way. A
  * database created at `132309a` kept a settlement trigger calling a four-argument marker that no
@@ -448,7 +373,6 @@ export const assertLoadBearingInvariants = (
     ...REQUIRED_LEDGER_TRIGGERS,
   ];
   for (const trigger of expected) {
-    if (trigger.introducedIn !== undefined && trigger.introducedIn > schemaVersion) continue;
     const row = raw
       .prepare("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?")
       .get(trigger.name) as { sql?: string | null } | undefined;

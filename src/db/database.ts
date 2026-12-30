@@ -1,5 +1,5 @@
 import Database from "better-sqlite3";
-import { existsSync, realpathSync, statSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 import { acpError, fail, isAcpError, type Decision } from "../core/errors.ts";
@@ -153,84 +153,6 @@ export interface DbOpenOptions {
    */
   integrityCheck?: "integrity_check" | "quick_check";
 }
-const EVIDENCE_WRITE_MINT: unique symbol = Symbol("evidence-write-mint");
-const RUN_STATE_TRANSITION_MINT: unique symbol = Symbol("run-state-transition-mint");
-
-/** Issuance follows the file rather than a connection, so a second Db cannot remint authority. */
-const ISSUED_EVIDENCE_WRITE_PORTS = new Set<string>();
-const ISSUED_RUN_STATE_TRANSITION_AUTHORITIES = new Set<string>();
-
-/**
- * Opaque authority to enter the evidence-write marker. The token never crosses the
- * ArtifactStore boundary: a producer capability carries it in a module-private WeakMap.
- */
-class EvidenceWritePortToken {
-  readonly #minted = true;
-  readonly #db: Db;
-
-  constructor(mint: symbol, db: Db) {
-    this.#db = db;
-    if (mint !== EVIDENCE_WRITE_MINT) {
-      fail(
-        ReasonCode.COMPLETION_AUTHORITY_DENIED,
-        "an evidence-write port cannot be constructed outside its issuer",
-        {},
-      );
-    }
-  }
-
-  static belongsTo(value: unknown, db: Db): value is EvidenceWritePort {
-    if (typeof value !== "object" || value === null || !(#minted in value)) return false;
-    return value.#db === db;
-  }
-}
-
-export type EvidenceWritePort = EvidenceWritePortToken;
-
-/**
- * Opaque authority held by the run engine. It turns on the connection-local marker only
- * while the one transition operation records its proof, enqueues its envelope, and updates.
- */
-class RunStateTransitionAuthorityToken {
-  readonly #minted = true;
-  readonly #db: Db;
-
-  constructor(mint: symbol, db: Db) {
-    this.#db = db;
-    if (mint !== RUN_STATE_TRANSITION_MINT) {
-      fail(
-        ReasonCode.RUN_STATE_TRANSITION_AUTHORITY_DENIED,
-        "a run-state transition authority cannot be constructed outside its issuer",
-        {},
-      );
-    }
-  }
-
-  static belongsTo(value: unknown, db: Db): value is RunStateTransitionAuthority {
-    if (typeof value !== "object" || value === null || !(#minted in value)) return false;
-    return value.#db === db;
-  }
-}
-
-export type RunStateTransitionAuthority = RunStateTransitionAuthorityToken;
-
-/** The first two admissions must succeed before the marker can cover the state update. */
-export interface RunStateTransitionWork<T> {
-  /** The only row and target state for which this operation may raise the marker. */
-  runId: string;
-  toState: string;
-  /**
-   * Records the evidence for this transition, and answers whether that worked.
-   *
-   * The value is `unknown` because this seam cares only about the decision. `AuditLog.record`
-   * answers with the row's real identity for callers that need to cite it; a caller that only
-   * needs "did it land" should not be forced to name a type it will discard.
-   */
-  recordTransitionEvidence(): Decision<unknown>;
-  enqueueTransitionEnvelope(): Decision<unknown>;
-  updateState(): T;
-}
-
 /**
  * SQLite handle plus the transaction discipline required by PRD §30.3.
  *
@@ -246,9 +168,7 @@ export class Db {
   #depth = 0;
   #afterCommit: Array<() => void> = [];
   #poisoned = false;
-  #evidenceWriteMarkerDepth = 0;
   #schemaMigrationMarkerDepth = 0;
-  #runStateTransitionMarkers: Array<{ runId: string; toState: string }> = [];
   #ingressClaimMarkers: Array<{ channel: string; nonce: string; claimJson: string }> = [];
   #ingressDeleteMarkers: Array<{ channel: string }> = [];
   /** The one succession a peer-message carry may record, while the self-claim's carry writes. */
@@ -256,14 +176,8 @@ export class Db {
   /** The one refusal-notice entry the outbox may write, while it writes it (ACP-RESTART-04). */
   #peerMessageNoticeMarkers: PeerMessageNoticeEntry[] = [];
 
-  /**
-   * The file this connection opened. Capability issuance is keyed by it: two `Db` objects
-   * over the same file are the same resource, and keying by instance let a second one mint
-   * a fresh set of evidence writers for rows the composition root already owned (#352).
-   */
+  /** The file this connection opened, symlinks resolved. */
   readonly file: string;
-  /** What the once-per-database capabilities are keyed by: the file itself, not a name for it. */
-  readonly identity: string;
   /** The connection's observed SQLite temporary-storage policy. */
   readonly temporaryStorage: "DEFAULT" | "FILE" | "MEMORY";
   /**
@@ -317,28 +231,10 @@ export class Db {
     }
     this.temporaryStorage = temporaryStorage;
     if (persistent) finalizeNewPrivateDatabaseFiles(filename, databaseExisted);
-    // `resolve()` only removes lexical path segments. It leaves a symlink alias distinct,
-    // which would let two connections to one SQLite file receive separate capabilities.
-    // Resolve after SQLite creates the file so the issuance key names the actual file.
+    // Resolved after SQLite creates the file, so it names the actual file.
     this.file = filename === ":memory:" ? `:memory:${Math.random()}` : realpathSync(filename);
-    // `realpath` collapses symlinks and leaves hard links alone: two names for one inode resolve
-    // to two different strings, and a capability keyed by the string then issues twice for one
-    // database. Measured — an owner claimed through the real path and a second handle claimed
-    // through a hard link, both live. The identity of a file is its (device, inode); the path is
-    // a way to reach it, and this comment used to say realpath was enough.
-    this.identity =
-      filename === ":memory:"
-        ? this.file
-        : ((): string => {
-            const stat = statSync(this.file);
-            return `${stat.dev}:${stat.ino}`;
-          })();
-    // What the pathname resolved to at the moment this connection opened it (#747).
-    //
-    // `this.identity` answers "which resource is this" for capability issuance. This answers a
-    // different question that only matters later: does the name still lead to the file this
-    // handle holds. They are computed together and diverge only if something replaces the file
-    // between them, which is itself the condition worth refusing on.
+    // What the pathname resolved to at the moment this connection opened it (#747): does the name still lead to the
+    // file this handle holds.
     this.#openedTarget = persistent ? targetIdentityOf(this.file) : null;
     this.#raw.pragma("foreign_keys = ON");
     this.#raw.pragma("busy_timeout = 10000");
@@ -356,15 +252,6 @@ export class Db {
     }
     // These functions are connection-local markers, not caller-supplied values. A raw SQL
     // caller can invoke them but cannot make either return true outside the owning operation.
-    this.#raw.function("acp_evidence_write_authorized", () =>
-      this.#evidenceWriteMarkerDepth > 0 ? 1 : 0,
-    );
-    this.#raw.function("acp_run_state_transition_authorized", (runId: unknown, toState: unknown) => {
-      const marker = this.#runStateTransitionMarkers[this.#runStateTransitionMarkers.length - 1];
-      return marker && marker.runId === runId && marker.toState === toState ? 1 : 0;
-    });
-    // The canonical turn ledger's writer is gone (#1551); its triggers still call this, and nothing may settle a turn.
-    this.#raw.function("acp_turn_materialization_authorized", () => 0);
     this.#raw.function("acp_ingress_claim_authorized", (channel: unknown, nonce: unknown, claimJson: unknown) => {
       const marker = this.#ingressClaimMarkers[this.#ingressClaimMarkers.length - 1];
       return marker && marker.channel === channel && marker.nonce === nonce && marker.claimJson === claimJson ? 1 : 0;
@@ -433,12 +320,6 @@ export class Db {
         ? 1
         : 0;
     });
-    // The worker runner is gone; the task_executions triggers still call these until v64 drops them, and nothing is authorized.
-    this.#raw.function("acp_worker_process_record_authorized", { varargs: true }, () => 0);
-    this.#raw.function("acp_worker_process_release_authorized", { varargs: true }, () => 0);
-    // acp-daemon-notice/v1 is removed, and with it every writer of a delivery entry: the insert trigger of
-    // `peer_message_notice_deliveries` asks this, and nothing is authorized.
-    this.#raw.function("acp_peer_message_notice_delivery_authorized", { varargs: true }, () => 0);
     this.raw = Object.freeze({
       name: this.#raw.name,
       pragma: (source: string, options?: Database.PragmaOptions): unknown => {
@@ -900,52 +781,6 @@ export class Db {
     return this.#depth > 0;
   }
 
-  /** Claimed by ArtifactStore while the composition root is still being constructed. */
-  /** What *this* handle issued, so closing it releases its own slots and nobody else's. */
-  readonly #issuedHere = new Set<"evidence" | "runState">();
-
-  /**
-   * Releases registered by capability issuers that live in other modules.
-   *
-   * `ArtifactStore` and `RunEngine` each keep their own once-per-database set, and this class
-   * cannot import them without a cycle. Without a hook their slots outlived the handle: a control
-   * plane that threw while constructing took the evidence-writer slot with it, and every corrected
-   * retry in that process was refused. Measured.
-   */
-  readonly #releases = new Set<() => void>();
-
-  /** Called by an issuer that keeps its own registry, so `close()` hands that slot back as well. */
-  releaseOnClose(release: () => void): void {
-    this.#releases.add(release);
-  }
-
-  claimEvidenceWritePort(): EvidenceWritePort {
-    if (ISSUED_EVIDENCE_WRITE_PORTS.has(this.identity)) {
-      fail(
-        ReasonCode.COMPLETION_AUTHORITY_DENIED,
-        "evidence-write authority was already issued for this database",
-        {},
-      );
-    }
-    ISSUED_EVIDENCE_WRITE_PORTS.add(this.identity);
-    this.#issuedHere.add("evidence");
-    return new EvidenceWritePortToken(EVIDENCE_WRITE_MINT, this);
-  }
-
-  /** Claimed by RunEngine at construction; raw callers never receive this capability. */
-  claimRunStateTransitionAuthority(): RunStateTransitionAuthority {
-    if (ISSUED_RUN_STATE_TRANSITION_AUTHORITIES.has(this.identity)) {
-      fail(
-        ReasonCode.RUN_STATE_TRANSITION_AUTHORITY_DENIED,
-        "run-state transition authority was already issued for this database",
-        {},
-      );
-    }
-    ISSUED_RUN_STATE_TRANSITION_AUTHORITIES.add(this.identity);
-    this.#issuedHere.add("runState");
-    return new RunStateTransitionAuthorityToken(RUN_STATE_TRANSITION_MINT, this);
-  }
-
   /** The ingress guard mints a token for one validated row and the exact claim bytes. */
   withIngressClaim<T>(authority: IngressClaimAuthority, channel: string, nonce: string, claimJson: string, write: () => T): T {
     if (!isIngressClaimAuthority(authority, this, channel, nonce, claimJson)) {
@@ -1009,31 +844,6 @@ export class Db {
     try { return write(); } finally { this.#ingressDeleteMarkers.pop(); }
   }
 
-  applyRunStateTransition<T>(
-    authority: RunStateTransitionAuthority,
-    work: RunStateTransitionWork<T>,
-  ): T {
-    if (!RunStateTransitionAuthorityToken.belongsTo(authority, this)) {
-      fail(
-        ReasonCode.RUN_STATE_TRANSITION_AUTHORITY_DENIED,
-        "run-state updates require the authority held by the run engine",
-        {},
-      );
-    }
-    return this.tx(() => {
-      const evidence = this.guardSync(work.recordTransitionEvidence());
-      if (!evidence.allowed) fail(evidence.reasonCode, evidence.message, evidence.evidence);
-      const envelope = this.guardSync(work.enqueueTransitionEnvelope());
-      if (!envelope.allowed) fail(envelope.reasonCode, envelope.message, envelope.evidence);
-      this.#runStateTransitionMarkers.push({ runId: work.runId, toState: work.toState });
-      try {
-        return this.guardSync(work.updateState());
-      } finally {
-        this.#runStateTransitionMarkers.pop();
-      }
-    });
-  }
-
   /**
    * Every write enters through `run` or `tx`, and this is asked there, right before it: work a stopped daemon set off
    * and gave up on writes nothing more (`background-work.ts`).
@@ -1093,31 +903,6 @@ export class Db {
 
   close(): void {
     if (this.#raw.open) this.#raw.close();
-    this.releaseIssuedCapabilities();
-  }
-
-  /**
-   * Hands the once-per-file capability slots back when the connection they belong to is gone.
-   *
-   * Without this the issuance is a process-lifetime lockout rather than an exclusion: measured on
-   * 2026-08-22, opening a database, closing it and opening it again refused the second claim with
-   * COMPLETION_AUTHORITY_DENIED, so any path that reopens the same file in one process — a
-   * fail-closed rebuild, a doctor repair, a control plane restarted in place — could not construct
-   * its coordinator at all.
-   *
-   * It releases only what *this* handle issued. The first version released by file, so any second
-   * connection on the same path — one that had claimed nothing — freed the owner's slot merely by
-   * closing, and the next claimant became a second materializer while the owner's brand-checked
-   * token went on working. Measured, on the head this paragraph was written for: a bystander's
-   * close handed the authority away. Brand-checking the token was never the part at risk; the
-   * bookkeeping was.
-   */
-  private releaseIssuedCapabilities(): void {
-    if (this.#issuedHere.has("evidence")) ISSUED_EVIDENCE_WRITE_PORTS.delete(this.identity);
-    if (this.#issuedHere.has("runState")) ISSUED_RUN_STATE_TRANSITION_AUTHORITIES.delete(this.identity);
-    this.#issuedHere.clear();
-    for (const release of this.#releases) release();
-    this.#releases.clear();
   }
 
   private assertUsable(): void {
@@ -1132,7 +917,6 @@ export class Db {
   private poison(): void {
     this.#poisoned = true;
     if (this.#raw.open) this.#raw.close();
-    this.releaseIssuedCapabilities();
   }
 }
 
@@ -1185,40 +969,13 @@ const TRIGGER_CODES: Record<string, ReasonCode> = {
   BINDING_REVOKED_TERMINAL: ReasonCode.BINDING_REVOKED,
   ACTOR_REGISTRATION_GENERATION_NOT_MONOTONIC: ReasonCode.CONFLICT,
   ACTOR_REGISTRATION_RETIREMENT_TERMINAL: ReasonCode.CONFLICT,
-  TASK_EXECUTION_WORKER_BINDING_REQUIRED: ReasonCode.WORKER_BINDING_REQUIRED,
   // #512 (v41) — a WORKER binding, or a WORKER actor's live pointer, named a session that owns the
   // task's run or holds another role.
   WORKER_SESSION_NOT_INDEPENDENT: ReasonCode.WORKER_SESSION_NOT_INDEPENDENT,
-  // #1070 ACP-WORKER-03 — a worker process is released only by the runner that confirmed it gone,
-  // and its record is never rewritten, cleared or deleted while it may still run.
-  TASK_EXECUTION_WORKER_PROCESS_RECORD_AUTHORITY_DENIED: ReasonCode.COMPLETION_AUTHORITY_DENIED,
-  TASK_EXECUTION_WORKER_PROCESS_RELEASE_AUTHORITY_DENIED: ReasonCode.COMPLETION_AUTHORITY_DENIED,
-  TASK_EXECUTION_WORKER_PROCESS_IMMUTABLE: ReasonCode.CONFLICT,
-  // and whether the runtime launched an execution is fixed at insert.
-  TASK_EXECUTION_RUNTIME_MANAGED_IMMUTABLE: ReasonCode.CONFLICT,
-  TASK_EXECUTION_WORKER_IDENTITY_IMMUTABLE: ReasonCode.CONFLICT,
-  TASK_INSERT_RUN_SEALED: ReasonCode.RUN_TRANSITION_ILLEGAL,
-  PINNED_MANIFEST_IMMUTABLE: ReasonCode.CANDIDATE_CANNOT_WEAKEN_CONTRACT,
-  PINNED_RUN_SCOPED_COMMANDS_IMMUTABLE: ReasonCode.CANDIDATE_CANNOT_WEAKEN_CONTRACT,
-  RUN_STATE_TRANSITION_ILLEGAL: ReasonCode.RUN_TRANSITION_ILLEGAL,
-  RUN_KIND_IMMUTABLE: ReasonCode.CONFLICT,
-  RUN_STATE_TRANSITION_AUTHORITY_DENIED: ReasonCode.RUN_STATE_TRANSITION_AUTHORITY_DENIED,
-  EVIDENCE_CANDIDATE_MISMATCH: ReasonCode.SNAPSHOT_DIGEST_MISMATCH,
-  EVIDENCE_WRITE_AUTHORITY_DENIED: ReasonCode.COMPLETION_AUTHORITY_DENIED,
-  // SEC-OD1 (v47) — an owner decision written without the production gate's capability; the same
-  // code `putOwnerDecision` refuses with, so the two refusals of one condition read alike.
-  OWNER_DECISION_WRITE_AUTHORITY_DENIED: ReasonCode.OWNER_AUTHORITY_NOT_DELEGABLE,
-  // SEC-OD1 (v48) — an owner decision's superseded mark set without that capability withdraws the
-  // decision as surely as a forged one adds it, so it reads as the same refusal.
-  OWNER_DECISION_SUPERSEDE_AUTHORITY_DENIED: ReasonCode.OWNER_AUTHORITY_NOT_DELEGABLE,
-  ARTIFACT_IMMUTABLE: ReasonCode.CONFLICT,
-  GITHUB_RECEIPT_IMMUTABLE: ReasonCode.CONFLICT,
-  GITHUB_RECEIPT_PROTOCOL_VIOLATION: ReasonCode.GITHUB_RECEIPT_PROTOCOL_VIOLATION,
   MANIFEST_IMMUTABLE: ReasonCode.CONFLICT,
   AUDIT_APPEND_ONLY: ReasonCode.CONFLICT,
   SCHEMA_MIGRATION_AUTHORITY_DENIED: ReasonCode.COMPLETION_AUTHORITY_DENIED,
   SCHEMA_MIGRATION_RECEIPT_IMMUTABLE: ReasonCode.CONFLICT,
-  BASELINE_RECORD_IMMUTABLE: ReasonCode.CONFLICT,
   // #631 — the admitted payload is write-once on both verbs. A caller that trips either of
   // these is trying to rewrite the sender's own words, which is a conflict with a row that
   // already holds them, not an internal fault.
@@ -1241,10 +998,6 @@ const TRIGGER_CODES: Record<string, ReasonCode> = {
   PEER_MESSAGE_NOTICE_AUTHORITY_DENIED: ReasonCode.COMPLETION_AUTHORITY_DENIED,
   PEER_MESSAGE_NOTICE_NO_REPLACE: ReasonCode.CONFLICT,
   PEER_MESSAGE_NOTICE_IMMUTABLE: ReasonCode.CONFLICT,
-  // acp-daemon-notice/v1 — the daemon's delivery of a notice is evidence only the outbox may write.
-  PEER_MESSAGE_NOTICE_DELIVERY_AUTHORITY_DENIED: ReasonCode.COMPLETION_AUTHORITY_DENIED,
-  PEER_MESSAGE_NOTICE_DELIVERY_NO_REPLACE: ReasonCode.CONFLICT,
-  PEER_MESSAGE_NOTICE_DELIVERY_IMMUTABLE: ReasonCode.CONFLICT,
   INBOUND_BUZZ_SOURCE_KEY_IMMUTABLE: ReasonCode.CONFLICT,
   // Review finding 01 — a holder-claimed message's departure from PENDING is never rewritten,
   // replaced or removed.
@@ -1256,56 +1009,12 @@ const TRIGGER_CODES: Record<string, ReasonCode> = {
   OUTBOX_DEPARTED_ROW_NO_DELETE: ReasonCode.CONFLICT,
   HOLDER_MESSAGE_SOURCE_DEPARTURE_NO_REPLACE: ReasonCode.CONFLICT,
   HOLDER_MESSAGE_SOURCE_DEPARTURE_IMMUTABLE: ReasonCode.CONFLICT,
-  // #246 C3 — a bootstrap application's reservation is held by one run, never replaced, reused or
-  // removed; its identity and digests are fixed and its phase only moves forward.
-  BOOTSTRAP_APPLICATION_NO_REPLACE: ReasonCode.BOOTSTRAP_APPLICATION_RESERVED,
+  // The write-once guard of project retirements, resident provisioning and canonical entitlements.
   BOOTSTRAP_APPLICATION_IMMUTABLE: ReasonCode.CONFLICT,
-  BOOTSTRAP_APPLICATION_PHASE_INVALID: ReasonCode.CONFLICT,
   // v57 — a canonical entitlement transfer is never replaced or erased, keeps its identity, and is claimed or
   // revoked once; an entitlement is never granted to a conversation or a held Buzz actor a transfer names.
   CANONICAL_ENTITLEMENT_TRANSFER_IMMUTABLE: ReasonCode.CONFLICT,
-  REPOSITORY_RENAME_IMMUTABLE: ReasonCode.CONFLICT,
-  // #246 B2-b — a manifest activation grant is one per run, fixed once written, consumed once; the
-  // project's pointer moves only with a consumed grant, and a CONTRACT_CHANGE completes only with its own.
-  MANIFEST_GRANT_NO_REPLACE: ReasonCode.CONFLICT,
   PROJECT_NO_REPLACE: ReasonCode.CONFLICT,
-  MANIFEST_GRANT_IMMUTABLE: ReasonCode.CONFLICT,
-  MANIFEST_GRANT_CONSUMED: ReasonCode.MANIFEST_ACTIVATION_GRANT_CONSUMED,
-  MANIFEST_ACTIVATION_AUTHORITY_DENIED: ReasonCode.MANIFEST_ACTIVATION_AUTHORITY_DENIED,
-  CONTRACT_CHANGE_NOT_ACTIVATED: ReasonCode.CONTRACT_CHANGE_NOT_ACTIVATED,
-  // #512 (schema v45) — a first-activation grant is born only on a NULL project for its NULL-pinned
-  // CONTRACT_CHANGE run and own registration, and is consumed only while the project is still NULL.
-  MANIFEST_FIRST_ACTIVATION_DENIED: ReasonCode.MANIFEST_ACTIVATION_AUTHORITY_DENIED,
-  // The canonical-turn ledger, which had no entries here at all: every one of its denials came
-  // out of `db.tx` as a raw Error rather than as a typed refusal, so a claim whose source insert
-  // tripped a guard threw instead of denying. The guards are what this ledger is *for*, and the
-  // callers were the one part not told which one spoke.
-  CANONICAL_TURN_IDENTITY_IMMUTABLE: ReasonCode.CONFLICT,
-  CANONICAL_TURN_NOT_BORN_IN_DOUBT: ReasonCode.CONFLICT,
-  CANONICAL_TURN_LIFECYCLE_NOT_MONOTONE: ReasonCode.CONFLICT,
-  CANONICAL_TURN_OUTCOME_WEAKENED: ReasonCode.CONFLICT,
-  CANONICAL_TURN_CONSISTENCY_NOT_MONOTONE: ReasonCode.CONFLICT,
-  CANONICAL_TURN_SETTLEMENT_PROVENANCE_IMMUTABLE: ReasonCode.CONFLICT,
-  CANONICAL_TURN_NO_DELETE: ReasonCode.CONFLICT,
-  CANONICAL_TURN_NO_REPLACE: ReasonCode.CONFLICT,
-  CANONICAL_TURN_OVERRIDE_AUTHORITY_DENIED: ReasonCode.COMPLETION_AUTHORITY_DENIED,
-  CANONICAL_TURN_OVERRIDE_INVALID: ReasonCode.CONFLICT,
-  CANONICAL_TURN_OVERRIDE_IMMUTABLE: ReasonCode.CONFLICT,
-  CANONICAL_TURN_MATERIALIZATION_AUTHORITY_DENIED: ReasonCode.COMPLETION_AUTHORITY_DENIED,
-  CANONICAL_TURN_OBSERVATION_AUTHORITY_DENIED: ReasonCode.COMPLETION_AUTHORITY_DENIED,
-  CANONICAL_TURN_DISPATCH_AUTHORITY_DENIED: ReasonCode.COMPLETION_AUTHORITY_DENIED,
-  CANONICAL_TURN_DISPATCH_IMMUTABLE: ReasonCode.CONFLICT,
-  CANONICAL_TURN_DISPATCH_NO_REPLACE: ReasonCode.CONFLICT,
-  CANONICAL_TURN_OBSERVATION_APPEND_ONLY: ReasonCode.CONFLICT,
-  CANONICAL_TURN_OBSERVATION_NO_REPLACE: ReasonCode.CONFLICT,
-  CANONICAL_TURN_SOURCE_IMMUTABLE: ReasonCode.CONFLICT,
-  CANONICAL_TURN_SOURCE_NO_REPLACE: ReasonCode.CONFLICT,
-  CANONICAL_TURN_SOURCE_NOT_CLAIM_TIME: ReasonCode.CONFLICT,
-  CANONICAL_TURN_ADJUDICATION_AUTHORITY_DENIED: ReasonCode.COMPLETION_AUTHORITY_DENIED,
-  CANONICAL_TURN_ADJUDICATION_APPEND_ONLY: ReasonCode.CONFLICT,
-  CANONICAL_TURN_ADJUDICATION_CITATION_AUTHORITY_DENIED: ReasonCode.COMPLETION_AUTHORITY_DENIED,
-  CANONICAL_TURN_ADJUDICATION_CITATION_APPEND_ONLY: ReasonCode.CONFLICT,
-  CANONICAL_TURN_ADJUDICATION_CITATION_FOREIGN: ReasonCode.CONFLICT,
   ACTOR_TARGET_BINDING_IMMUTABLE: ReasonCode.CONFLICT,
   ACTOR_TARGET_BINDING_NO_REPLACE: ReasonCode.CONFLICT,
   ACTOR_TARGET_ATTESTATION_APPEND_ONLY: ReasonCode.CONFLICT,
@@ -1315,32 +1024,16 @@ const TRIGGER_CODES: Record<string, ReasonCode> = {
   CONVERSATIONAL_ACTOR_NO_REPLACE: ReasonCode.CONFLICT,
   MANIFEST_NO_REPLACE: ReasonCode.CONFLICT,
   AUDIT_NO_REPLACE: ReasonCode.CONFLICT,
-  BASELINE_RECORD_NO_REPLACE: ReasonCode.CONFLICT,
-  TELEGRAM_PROMPT_NO_REPLACE: ReasonCode.CONFLICT,
-  // Found by the same census, and older than this branch: five sentinels the schema raises that
-  // nothing here translated. A guard whose denial arrives untyped is a guard whose caller cannot
-  // tell it apart from a bug.
-  // The ten a corrected census found. Its first pattern could not see `BEFORE UPDATE OF`,
-  // which is the form four of this schema's most load-bearing guards take.
   SESSION_NO_REPLACE: ReasonCode.CONFLICT,
-  RUN_NO_REPLACE: ReasonCode.CONFLICT,
   ASSIGNMENT_NO_REPLACE: ReasonCode.CONFLICT,
-  TASK_EXECUTION_NO_REPLACE: ReasonCode.CONFLICT,
   CONVERSATIONAL_ACTOR_REGISTRATION_NO_REPLACE: ReasonCode.CONFLICT,
   OUTBOX_NO_REPLACE: ReasonCode.CONFLICT,
-  RUN_ARTIFACT_NO_REPLACE: ReasonCode.CONFLICT,
-  GITHUB_RECEIPT_NO_REPLACE: ReasonCode.CONFLICT,
-  CANONICAL_TURN_ADJUDICATION_NO_REPLACE: ReasonCode.CONFLICT,
-  CANONICAL_TURN_ADJUDICATION_CITATION_NO_REPLACE: ReasonCode.CONFLICT,
-  TELEGRAM_PROMPT_IMMUTABLE: ReasonCode.CONFLICT,
   ACTOR_RETIREMENT_TERMINAL: ReasonCode.CONFLICT,
   ACTOR_RUNTIME_NOT_READY: ReasonCode.CONFLICT,
   SESSION_WORKDIR_IMMUTABLE: ReasonCode.CONFLICT,
   SESSION_SECRET_HASH_IMMUTABLE: ReasonCode.CONFLICT,
   // #246 C1b — the credential epoch moves only as a rotation, by one, with a new secret.
   SESSION_CREDENTIAL_EPOCH_INVALID: ReasonCode.SESSION_CREDENTIAL_EPOCH_STALE,
-  // #246 C1b — a continuity hold is written only by the transition that moves the run's state.
-  RUN_CONTINUITY_HOLD_DENIED: ReasonCode.RUN_STATE_TRANSITION_AUTHORITY_DENIED,
 };
 
 /**
@@ -1350,15 +1043,8 @@ const TRIGGER_CODES: Record<string, ReasonCode> = {
 const INDEX_CODES: Array<[RegExp, ReasonCode, string]> = [
   [/assignments\.project_id/, ReasonCode.PRIMARY_CTO_ALREADY_BOUND, "project already has an active primary CTO binding"],
   [/assignments\.role_key/, ReasonCode.BINDING_ALREADY_ACTIVE, "role key already has an active binding"],
-  [/resource_claims\.worktree_id/, ReasonCode.CLAIM_WORKTREE_CONFLICT, "worktree already claimed by another holder"],
-  [/resource_claims\.branch/, ReasonCode.CLAIM_BRANCH_CONFLICT, "branch already claimed by another holder"],
-  [/resource_claims\.declared_path/, ReasonCode.CLAIM_PATH_CONFLICT, "declared write path already claimed by another holder"],
   [/outbox\.idempotency_key/, ReasonCode.OUTBOX_DUPLICATE_SUPPRESSED, "outbox idempotency key already used"],
   [/sessions\.buzz_actor_id/, ReasonCode.SESSION_BUZZ_ACTOR_ALREADY_BOUND, "buzz channel identity identity is already bound to a live session"],
-  [/github_receipts\.idempotency_key/, ReasonCode.MERGE_IDEMPOTENT_REPLAY, "github operation already executed"],
-  [/capacity_snapshots\./, ReasonCode.CONFLICT, "duplicate capacity snapshot"],
-  [/verification_results\./, ReasonCode.CONFLICT, "duplicate verification result for this candidate"],
-  [/task_executions\./, ReasonCode.CONFLICT, "duplicate task execution attempt"],
   [/manifests\./, ReasonCode.CONFLICT, "manifest digest already stored"],
 ];
 

@@ -12,6 +12,10 @@ Run what CI runs:
 pnpm gates   # typecheck, lint, build, test
 ```
 
+CI (`.github/workflows/ci.yml`) runs these on Linux with Node 22.23.2: typecheck, lint and build in one
+job, the suite in two shards, and `verify`, the job branch protection reads, which passes only when both
+did. `tests/macos` does not run there; for a change it covers, run `pnpm test:macos` on a Mac.
+
 Do not hand-edit generated evidence or status counts. A document that names a
 changing number must derive it from a command, query, or generated artifact. A test that
 passes after its enforcement is removed is not adequate regression evidence; say which
@@ -64,7 +68,7 @@ It does **not** answer *is the peer on this socket that process*. Only a kernel 
 (`LOCAL_PEERCRED`) does, and #539 tracks absorbing one.
 
 **Update:** the owner has since approved this repository's own native-addon build convention
-(ADR-0010 — `binding.gyp` + `node-addon-api`, prebuilt on the `macos-15` CI runner, modelled on how
+(ADR-0010 — `binding.gyp` + `node-addon-api`, built at install on a Mac, modelled on how
 `better-sqlite3` is consumed) rather than importing the pinned-toolchain regime found elsewhere on
 this machine. `src/core/peercred.ts` and `native/peercred/` now exist and build on Darwin. That is
 not the same event as the gap below closing — see the next paragraph.

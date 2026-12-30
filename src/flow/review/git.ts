@@ -172,6 +172,9 @@ export const removeWorktree = (checkout: string, path: string): void => {
   } catch {
     // something still writes there; once its note is gone, `sweep` takes what is left
   }
+  // A `git worktree add` killed before it wrote the folder's `.git` leaves an entry git keeps locked, so prune skips it
+  // and the first remove refuses it; with the folder gone, a second remove takes it.
+  tryGit(checkout, ["worktree", "remove", "--force", "--force", path]);
   tryGit(checkout, ["worktree", "prune"]);
   rmSync(`${path}.owner`, { force: true });
 };
@@ -187,6 +190,26 @@ export const finishWork = (checkout: string, workDir: string): void => {
   mkdirSync(workDir, { recursive: true });
   writeFileSync(join(workDir, "finished"), "");
   dropWorktrees(checkout, workDir);
+};
+
+/**
+ * Removes every worktree git lists under the name of a work in `work` (each one that ever had a worktree holds a
+ * `worktree` file): for a review that has ended, when all of its work is over. What a killed attempt's git wrote after
+ * its note was gone, or late, goes with it.
+ */
+export const dropNamed = (checkout: string, work: string): void => {
+  const names = new Set<string>();
+  const walk = (dir: string): void => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.isDirectory()) walk(join(dir, entry.name));
+      else if (entry.name === "worktree") names.add(`${PREFIX}${hashOf(dir)}`);
+    }
+  };
+  walk(work);
+  const porcelain = tryGit(checkout, ["worktree", "list", "--porcelain"]);
+  for (const path of porcelain === null ? [] : listed(porcelain)) {
+    if (names.has(basename(path).slice(0, PREFIX.length + 16))) removeWorktree(checkout, path);
+  }
 };
 
 /** A review worktree whose work finished or no longer exists: what a crash left behind. */

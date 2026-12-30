@@ -159,6 +159,22 @@ describe("a review whose daemon is killed", () => {
     expect(longest).toBeLessThan(1_000);
   });
 
+  it("removes at its end a worktree a killed attempt's git wrote under one of its names after its note was gone", async () => {
+    const { request, work } = prepare();
+    f.writePlan({ codex: [{ sleepMs: 600, reply: { findings: [slowCheck] } }] });
+    const running = review(request);
+    const run = join(work, "reviewer-1", "codex", "run-1");
+    while (!existsSync(join(run, "pid.json"))) await new Promise((resolve) => setTimeout(resolve, 20));
+    // Half made, as a `git worktree add` killed before it wrote the folder's `.git` leaves it: locked, with no note.
+    const late = readFileSync(join(work, "reviewer-1", "worktree"), "utf8").replace(/-[0-9a-f]+$/, "-0dead0ff");
+    execFileSync("git", ["-C", f.checkout, "worktree", "add", "--quiet", "--detach", late, "HEAD"]);
+    const admin = execFileSync("git", ["-C", late, "rev-parse", "--absolute-git-dir"], { encoding: "utf8" }).trim();
+    writeFileSync(join(admin, "locked"), "initializing");
+    rmSync(join(late, ".git"));
+    expectFailed(await running);
+    expect(f.reviewWorktrees()).toEqual([]);
+  });
+
   it("leaves a worktree that the next start removes once its review is gone", async () => {
     const { request, work } = prepare();
     f.writePlan({ codex: [{ sleepMs: 300, reply: { findings: [] } }] });

@@ -109,3 +109,9 @@ lane it fed and the `agentctl conversation` commands: no Buzz turn was ever writ
 So the decision above now reads: the owner's one door into ACP is the Buzz room, and the CEO answers
 through one transport, the Hermes Gateway conversation. The MCP sampling hand-off this ADR chose is
 gone.
+
+## Amendment — 2026-12-30: no runs (schema v64)
+
+The runs and receipts an owner command became are gone with their tables. Work is an item in a flow
+([Flow Engine PRD](../prd/FLOW_ENGINE_PRD.md) §4, §6), and what an item needs goes to its holder
+([ADR-0012](ADR-0012-events-go-to-the-holder.md)). The Buzz room stays the owner's one door.
