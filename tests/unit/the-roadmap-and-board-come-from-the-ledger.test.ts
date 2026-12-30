@@ -525,6 +525,10 @@ describe("the board (PRD §13.18)", () => {
     expect(h.db.get<{ kind: string }>("SELECT kind FROM outbox WHERE message_id = ?", [h.told()[0]!.message_id])!.kind).toBe("CTO_NOTICE");
     expect(IN_BAND_KINDS.has(MessageKind.CTO_NOTICE)).toBe(true);
     expect(h.told()[0]!.text).not.toContain("--set pr=42");
+    // Writing a ready one down gets it merged once its CI passes, and the notice says so, with the way to hold it back.
+    expect(h.told()[0]!.text).toContain("초안을 풀면 CI가 통과하는 대로 ACP가 병합합니다");
+    expect(h.told()[0]!.text).not.toContain("--undo");
+    expect(h.told()[1]!.text).toMatch(/적으면 CI가 통과하는 대로 ACP가 병합합니다.*gh pr ready 42 --repo \S+ --undo/u);
     expect(h.told().some((one) => one.text.includes("열린 step 없이"))).toBe(false);
     // Past 30 minutes, the stretch is told, but within the hour no second message goes.
     h.clock.advance(31 * 60_000);

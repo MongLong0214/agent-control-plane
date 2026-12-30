@@ -301,6 +301,11 @@ export const ctoBuzzIdentity = (db: Pick<Db, "get">, home: string, projectId: st
 
 // ---- the runner ---------------------------------------------------------------------------------------------------
 
+/** What putting a pull request on the book sets going, said with the command: a ready one is merged as soon as its CI passes. */
+const mergeNote = (pull: { github: string; number: number; draft: boolean }): string => pull.draft
+  ? "\n  초안이라 적어 두기만 합니다. 초안을 풀면 CI가 통과하는 대로 ACP가 병합합니다."
+  : `\n  초안이 아니라서, 적으면 CI가 통과하는 대로 ACP가 병합합니다. 아직 병합하면 안 되면 먼저 초안으로 돌리세요: gh pr ready ${pull.number} --repo ${pull.github} --undo`;
+
 /** What the CTO is told of work off the book: the text, and the pull requests and the stretch of work it is about. */
 export interface OffBookNotice {
   text: string;
@@ -459,7 +464,7 @@ export class BoardRunner {
     const head = `[work off the book] ${name}: 장부에 없는 일이 보입니다. 보드는 장부에서 그려지므로, 장부에 적어 주세요.`;
     const notices: OffBookNotice[] = [
       ...pulls.map((pull) => ({
-        text: `${head}\n- PR #${pull.number} ${fold(pull.title)} (${pull.github}): agentctl work add ${shellWord(fold(pull.title))} --project ${shellWord(projectId)} --repo ${pull.github} --set pr=${pull.number}`,
+        text: `${head}\n- PR #${pull.number} ${fold(pull.title)} (${pull.github}): agentctl work add ${shellWord(fold(pull.title))} --project ${shellWord(projectId)} --repo ${pull.github} --set pr=${pull.number}${mergeNote(pull)}`,
         pulls: [{ repository: pull.repository, number: pull.number }],
         stretch: null,
       })),
