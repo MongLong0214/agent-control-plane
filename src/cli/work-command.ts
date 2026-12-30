@@ -14,6 +14,7 @@ import { briefText, changesText, type BriefChange, type BriefProject } from "../
 
 export const WORK_USAGE = `agentctl work add "<title>" --project <id|name> [--repo <owner/name>] [--flow code] [--due <time>] [--request -|<text>]
     [--goal "<name>"] [--goal-due <time>] [--issue 12] [--set pr=12]...
+  with --flow project the title is the new project's name and --project may be left out
 agentctl work plan "<title>" --project <id|name> [--goal "<name>"] [--goal-due <time>] [--before w12] [--after w3]... [--issue 12]
     [--flow f] [--repo <owner/name>] [--due <time>] [--request -|<text>]
 agentctl work plan w12 [--before w9]          move a planned item; to the end without --before
@@ -201,16 +202,16 @@ const build = async (args: readonly string[], io: WorkCommandIo): Promise<{ meth
     const p = parse(rest, ["--project", "--repo", "--flow", "--due", "--request", "--goal", "--goal-due", "--issue", "--set"], ["--json"]);
     if (p.positional.length !== 1) throw new Usage("work add takes one title");
     const project = p.one("--project");
-    if (project === undefined) throw new Usage("work add needs --project");
-    const repo = p.one("--repo");
     const flow = p.one("--flow");
+    if (project === undefined && flow !== "project") throw new Usage("work add needs --project");
+    const repo = p.one("--repo");
     const due = p.one("--due");
     const text = await request(p.one("--request"));
     const set = Object.fromEntries(p.all("--set").map(setValue));
     return {
       method: "work.add",
       params: {
-        title: p.positional[0], project, ...(repo ? { repo } : {}), ...(flow ? { flow } : {}), ...(due ? { due } : {}), ...(text ? { request: text } : {}),
+        title: p.positional[0], ...(project ? { project } : {}), ...(repo ? { repo } : {}), ...(flow ? { flow } : {}), ...(due ? { due } : {}), ...(text ? { request: text } : {}),
         ...roadmapParams(p), ...(Object.keys(set).length > 0 ? { set } : {}),
       },
       json: p.flag("--json"),

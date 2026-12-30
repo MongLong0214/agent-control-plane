@@ -27,7 +27,7 @@ const issue = z.number().int().positive();
 
 const requests = {
   "work.add": z.object({
-    title: text, project: text, flow: text.optional(), due: text.optional(), request: text.optional(), repo: repo.optional(),
+    title: text, project: text.optional(), flow: text.optional(), due: text.optional(), request: text.optional(), repo: repo.optional(),
     goal: text.optional(), goalDue: text.optional(), issue: issue.optional(), set: z.record(z.string(), z.unknown()).optional(),
   }).strict(),
   "work.plan": z.object({
@@ -119,8 +119,11 @@ export class WorkService {
   #dispatch(method: WorkMethod, p: Record<string, unknown>): Decision<unknown> {
     const handlers: Record<WorkMethod, () => Decision<unknown>> = {
       "work.add": () => {
-        const project = this.#project(p["project"] as string);
-        if (!project.allowed) return project;
+        // A project item's title is the new project's name; the ledger registers a project that is not there yet.
+        const ref = (p["project"] as string | undefined) ?? (p["flow"] === "project" ? p["title"] as string : undefined);
+        if (ref === undefined) return deny(ReasonCode.INVALID_ARGUMENT, "project: work add needs a project");
+        const project = this.#project(ref);
+        if (!project.allowed && !(p["flow"] === "project" && project.reasonCode === ReasonCode.NOT_FOUND)) return project;
         let repositoryId: string | undefined;
         if (p["repo"] !== undefined) {
           const repo = this.#repository(p["repo"] as string);
@@ -128,7 +131,7 @@ export class WorkService {
           repositoryId = repo.value;
         }
         return this.#ledger.add({
-          projectId: project.value,
+          projectId: project.allowed ? project.value : ref,
           title: p["title"] as string,
           request: (p["request"] as string | undefined) ?? (p["title"] as string),
           ...(p["flow"] === undefined ? {} : { flow: p["flow"] as string }),
