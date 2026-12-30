@@ -73,8 +73,9 @@ if (mode === "seed") {
     "  done:    { kind: end, evidence: answer }",
     "",
   ].join("\\n"));
+  // Not on GitHub, so its flow is read from the checkout.
   cp.db.run(
-    "INSERT INTO repositories (repository_id, identity, checkout_path, project_id, repository_role, created_at) VALUES ('r1', 'github:acme/widget', ?, 'p1', 'primary', ?)",
+    "INSERT INTO repositories (repository_id, identity, checkout_path, project_id, repository_role, created_at) VALUES ('r1', 'local:widget', ?, 'p1', 'primary', ?)",
     [checkout, new Date().toISOString()],
   );
   const session = cp.sessions.create({ provider: "claude", model: "scripted-cto", effort: "high" });

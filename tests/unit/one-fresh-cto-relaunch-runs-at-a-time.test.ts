@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 
 import { afterAll, afterEach, expect, it } from "vitest";
 
-import { type CtoPorts, type CtoRecord, runCtoCommand } from "../../src/cli/cto-command.ts";
+import { type CtoPorts, type CtoRecord, type HandoverRecord, runCtoCommand } from "../../src/cli/cto-command.ts";
 import { allow } from "../../src/core/errors.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
 import { SingleInstanceLock } from "../../src/db/single-instance.ts";
@@ -61,6 +61,7 @@ const host = (claude: Array<{ pid: number; argv: string[] }> = []) => {
   // A clock the waits advance, so a step that waits gives up at once instead of polling for minutes.
   let clock = Date.now();
   const seen = { lines: [] as Record<string, unknown>[], methods: [] as string[], runs: [] as string[][], detached: [] as string[] };
+  const handovers = new Map<string, HandoverRecord>();
   const ports: CtoPorts = {
     home, stateDir, databasePath: join(stateDir, "state.sqlite"),
     env: { ACP_OPERATOR_TOKEN: "operator-token", ACP_CLAUDE_BINARY: "/opt/claude/claude" },
@@ -98,6 +99,14 @@ const host = (claude: Array<{ pid: number; argv: string[] }> = []) => {
     sleep: async (ms) => { clock += ms; },
     newUuid: () => randomUUID(),
     write: (line) => { seen.lines.push(line); },
+    handovers: {
+      get: (conversation) => handovers.get(conversation) ?? null,
+      record: (row) => { handovers.set(row.conversation, { ...row, movedAt: null, finishedAt: null }); },
+      moved: (conversation, at) => { const row = handovers.get(conversation); if (row) row.movedAt = at; },
+      remove: (conversation) => { if (handovers.get(conversation)?.movedAt == null) handovers.delete(conversation); },
+      finish: (conversation, at) => { const row = handovers.get(conversation); if (row) row.finishedAt = at; },
+      unfinished: () => [...handovers.values()].filter((row) => row.finishedAt == null),
+    },
     node: process.execPath,
     scripts: { provisioner: null },
     detach: (log) => { seen.detached.push(log); return 4242; },
@@ -117,7 +126,8 @@ it("a second relaunch --fresh while one runs changes nothing and names the runni
   for (const line of seen.lines) expect(line).toMatchObject({ alreadyRunning: { pid: process.pid }, log, nothingChanged: true });
   expect(seen.lines).toHaveLength(2);
   expect(seen.detached).toEqual([]);
-  expect(seen.methods).toEqual(["daemon.status", "daemon.status"]);
+  // No token, so nothing is asked of the daemon before the lock is seen held.
+  expect(seen.methods).toEqual([]);
   expect(seen.runs).toEqual([]);
 
   first.release();
@@ -156,5 +166,5 @@ it("the launch starts no claude while a process already runs the new conversatio
   expect(await runCtoCommand(FRESH, { ...ports, env: { ...ports.env, ACP_CTO_FRESH_DETACHED: "1" } })).toBe(1);
   expect(seen.lines).toContainEqual(expect.objectContaining({ step: "launch", result: "failed", reason: expect.stringContaining(`pid=70001`) }));
   expect(seen.lines).toContainEqual(expect.objectContaining({ step: "launch", result: "failed", reason: expect.stringContaining(`conversation=${NEW}`) }));
-  expect(seen.runs.filter(([bin]) => bin === "tmux")).toEqual([]);
+  expect(seen.runs.filter(([bin, verb]) => bin === "tmux" && (verb === "new-session" || verb === "new-window"))).toEqual([]);
 });

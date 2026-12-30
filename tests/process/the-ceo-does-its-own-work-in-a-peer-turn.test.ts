@@ -250,10 +250,10 @@ describe("the CEO's work tools in a peer turn", () => {
       expect(answered, String(principal)).toMatchObject({ isError: true, reasonCode: ReasonCode.OWNER_AUTHORITY_NOT_DELEGABLE });
       expect(answered.text).toContain("only the owner's own message can answer the owner's question");
     }
-    // In the owner's own turn nothing stands in the way: this branch's agentctl does not know the subcommand yet.
+    // In the owner's own turn nothing stands in the way: the command runs and says what it lacks.
     const owner = await as("owner")("agentctl", { args: ["work", "answer", "good"] });
     expect(owner.isError, owner.text).toBe(false);
-    expect(owner.text).toContain("unknown work subcommand: answer");
+    expect(owner.text).toContain("work answer needs --written");
   });
 });
 

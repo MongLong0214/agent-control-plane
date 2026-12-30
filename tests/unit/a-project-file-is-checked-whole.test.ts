@@ -66,8 +66,36 @@ describe("the project file", () => {
     expect(read.ok).toBe(false);
     if (read.ok) return;
     expect(read.problems).toEqual([`private.notes says "The owner keeps the client's name to himself.", and so does the public issues[0].body; take it out of one of them`]);
-    // A sentence too short to mean anything is not looked for.
-    expect(readProjectFile(write(GOOD.replace("Counts words.", "Counts words. Short one."))).ok).toBe(true);
+    // A short sentence is looked for too, as whole words: the CEO is told rather than a private sentence published.
+    const short = readProjectFile(write(GOOD.replace("Counts words.", "Counts words. Short one.")));
+    expect(!short.ok && short.problems).toEqual([`private.notes says "Short one.", and so does the public description; take it out of one of them`]);
+    expect(readProjectFile(write(GOOD.replace("Counts words.", "Counts words in shortones."))).ok).toBe(true);
+  });
+
+  it("finds a private sentence in any string that reaches GitHub: a label an issue names, a short Korean sentence", () => {
+    const read = (extra: string) => readProjectFile(`name: widget\nvisibility: public\ndescription: Counts words.\n${extra}`);
+    const label = read('private: {notes: "Do not announce the merger yet."}\nissues: [{title: Launch, labels: ["Do not announce the merger yet."]}]');
+    expect(!label.ok && label.problems.join("\n")).toContain("issues[0].labels[0]");
+    const korean = read('private: {notes: "매각은 비밀이다."}\nreadme: "매각은 비밀이다."');
+    expect(!korean.ok && korean.problems.join("\n")).toContain("readme");
+    // A Korean word takes its particle without a space, and a long sentence counts wherever it stands.
+    const particle = read('private: {notes: "삼성"}\nreadme: "삼성과 함께 만든다."');
+    expect(!particle.ok && particle.problems.join("\n")).toContain("readme");
+    const inside = read('private: {notes: "매각 상대는 아직 정하지 않았다"}\nreadme: "그래서 매각 상대는 아직 정하지 않았다고 한다."');
+    expect(!inside.ok && inside.problems.join("\n")).toContain("readme");
+    expect(read('private: {notes: "cat"}\nreadme: "It concatenates words."').ok).toBe(true);
+  });
+
+  it("takes titles as the schema keeps them, and says every problem of a file at once, a private sentence too", () => {
+    const read = (extra: string) => readProjectFile(`name: widget\nvisibility: public\ndescription: Counts words.\n${extra}`);
+    const blanks = read('milestones: [{title: Alpha}, {title: " Alpha "}]\nissues: [{title: Launch, body: First, milestone: " Alpha"}, {title: "Launch ", body: Second}]');
+    expect(!blanks.ok && blanks.problems).toEqual([
+      "milestones[1].title: Alpha is already the title of another milestone",
+      "issues[1].title: Launch is already the title of another issue",
+    ]);
+    const all = read('private: {notes: "Keep the merger confidential."}\nreadme: "Keep the merger confidential."\nissues: [{title: Launch, milestone: Missing}]');
+    expect(!all.ok && all.problems.some((problem) => problem.includes("Missing"))).toBe(true);
+    expect(!all.ok && all.problems.some((problem) => problem.includes("Keep the merger confidential."))).toBe(true);
   });
 
   it("says when the file cannot be read or is not YAML", () => {

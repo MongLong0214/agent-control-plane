@@ -1,0 +1,286 @@
+#!/usr/bin/env python3
+"""heavy <cmd...> runs a heavy command when the ACP daemon admits it (docs/prd/FLOW_ENGINE_PRD.md 9.3). heavy --status."""
+import ctypes
+import fcntl
+import json
+import math
+import os
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+STATE = os.environ.get("ACP_STATE_DIR") or os.path.expanduser("~/.agent-control-plane")
+SOCKET = os.path.join(STATE, "agentcpd.work.sock")
+ASK_S = float(os.environ.get("HEAVY_ASK_S", "2"))
+# With no answer for this long, one job at a time behind a file lock: work never waits on an absent daemon.
+AWAY_S = float(os.environ.get("HEAVY_AWAY_S", "30"))
+
+try:
+    _libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
+except OSError:
+    _libproc = None
+
+
+class _RUsage(ctypes.Structure):
+    _fields_ = [("uuid", ctypes.c_uint8 * 16)] + [(n, ctypes.c_uint64) for n in
+        ("user", "system", "idle", "intr", "pageins", "wired", "resident", "footprint", "start", "exit")]
+
+
+def footprint_kb(pid, fallback):
+    """phys_footprint (top's MEM), not RSS: a 55 GB Blender, 52 GB of it compressed, had a small RSS."""
+    if _libproc is None:
+        return fallback
+    ru = _RUsage()
+    return ru.footprint // 1024 if _libproc.proc_pid_rusage(int(pid), 0, ctypes.byref(ru)) == 0 else fallback
+
+
+def tree(root):
+    """The job's process group plus every descendant by parent pid: swift-driver starts children in their own groups."""
+    try:
+        out = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,pgid=,rss="], capture_output=True, text=True).stdout
+    except (OSError, subprocess.SubprocessError):
+        # The job is started already: it is watched by its own process alone rather than not at all.
+        return {root: footprint_kb(root, 0)}
+    rows = [tuple(int(x) for x in line.split()) for line in out.splitlines() if len(line.split()) == 4]
+    kids = {}
+    for pid, ppid, _, _ in rows:
+        kids.setdefault(ppid, []).append(pid)
+    seen, stack = {root}, [root]
+    while stack:
+        for child in kids.get(stack.pop(), []):
+            if child not in seen:
+                seen.add(child)
+                stack.append(child)
+    return {pid: footprint_kb(pid, rss) for pid, ppid, pgid, rss in rows if pid in seen or pgid == root}
+
+
+def kill_tree(root):
+    # macOS answers EPERM, not ESRCH, for a process or group that is only zombies: the job died first.
+    for pid in tree(root):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
+def call(method, params, timeout=5.0):
+    """One request on the daemon's work socket; None when it does not answer."""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(timeout)
+            conn.connect(SOCKET)
+            conn.sendall((json.dumps({"method": method, "params": params}) + "\n").encode())
+            data = b""
+            while b"\n" not in data:
+                chunk = conn.recv(65536)
+                if not chunk:
+                    return None
+                data += chunk
+            return json.loads(data.split(b"\n", 1)[0])
+    except (OSError, ValueError):
+        return None
+
+
+def lock_path():
+    if os.path.isdir(STATE):
+        return os.path.join(STATE, "heavy.lock")
+    return os.path.join(tempfile.gettempdir(), "heavy-%d.lock" % os.getuid())
+
+
+def git_dir(cwd):
+    """The git common directory of cwd, so the daemon can tell the project of a worktree without running git."""
+    try:
+        out = subprocess.run(["git", "-C", cwd, "rev-parse", "--git-common-dir"], capture_output=True, text=True, timeout=2)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    found = out.stdout.strip()
+    return os.path.realpath(os.path.join(cwd, found)) if out.returncode == 0 and found else None
+
+
+def identity(args):
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        cwd = "/"
+    ident = {"job": "j%d" % os.getpid(), "pid": os.getpid(), "cwd": cwd, "argv": [a[:4096] for a in args[:256]],
+             "redo": os.environ.get("HEAVY_REDO") == "1", "since": int(time.time() * 1000)}
+    project = os.environ.get("ACP_PROJECT_ID", "").strip()
+    if project:
+        ident["project"] = project[:200]
+    common = git_dir(cwd)
+    if common:
+        ident["gitDir"] = common[:4096]
+    priority = os.environ.get("HEAVY_PRIORITY", "").strip()
+    if priority:
+        ident["priority"] = priority[:32]
+    if os.environ.get("HEAVY_ESTIMATE_S"):
+        estimate = float(os.environ["HEAVY_ESTIMATE_S"])
+        if not math.isfinite(estimate) or estimate <= 0:
+            raise ValueError("invalid HEAVY_ESTIMATE_S")
+        ident["estimate"] = estimate
+    return ident
+
+
+def admit(ident):
+    """Asks until the daemon says start, or takes the file lock once the daemon has been away for AWAY_S."""
+    began = time.time()
+    answered = began
+    told = False
+    held = {}  # reason code -> [seconds, latest text]
+    last = None
+    while True:
+        answer = call("load.ask", ident)
+        now = time.time()
+        if last is not None:
+            held[last[0]][0] += now - last[1]
+            last = None
+        if answer is not None and answer.get("allowed"):
+            answered = now
+            value = answer.get("value") or {}
+            if value.get("start"):
+                if told:
+                    print("heavy: resumed (waited %ds)" % (now - began), file=sys.stderr, flush=True)
+                return None, now - began, why(held)
+            reason = value.get("reason") or "waiting"
+            code = value.get("code") or reason
+            held.setdefault(code, [0.0, reason])[1] = reason
+            last = (code, now)
+            # A first ask after a quiet spell waits two seconds for a fresh reading; that is not a wait to report.
+            if not told and code != "reading":
+                print("heavy: waiting: %s" % reason, file=sys.stderr, flush=True)
+                told = True
+        else:
+            if answer is not None and not told:
+                print("heavy: waiting: the daemon refused: %s" % answer.get("message"), file=sys.stderr, flush=True)
+                told = True
+            # A daemon that refuses every request is no better than none: held back by it, no work would ever start.
+            if now - answered >= AWAY_S:
+                stream = open(lock_path(), "a")
+                try:
+                    fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    stream.close()
+                else:
+                    print("heavy: the daemon has not answered for %ds; running one job at a time behind %s"
+                          % (now - answered, lock_path()), file=sys.stderr, flush=True)
+                    held.setdefault("away", [0.0, "the daemon did not answer"])[0] += now - answered
+                    return stream, now - began, why(held)
+                if not told:
+                    print("heavy: waiting: the daemon does not answer and another job holds %s" % lock_path(), file=sys.stderr, flush=True)
+                    told = True
+        time.sleep(ASK_S)
+
+
+def why(held):
+    """The code and the text of what it waited for longest."""
+    if not held:
+        return None, None
+    code = max(held, key=lambda one: held[one][0])
+    return code[:40], held[code][1][:400]
+
+
+def status():
+    answer = call("load.status", {})
+    if answer is None:
+        print("heavy: the daemon does not answer at %s; heavy runs one job at a time behind %s" % (SOCKET, lock_path()))
+        return 1
+    if not answer.get("allowed"):
+        print("heavy: refused: %s" % answer.get("message"))
+        return 1
+    value = answer["value"]
+    gb = lambda n: "?" if not isinstance(n, (int, float)) else "%.1f GB" % (n / 1024 ** 3)
+    settings = value.get("settings") or {}
+    print("running %d of %s at once" % (len(value["running"]), settings.get("atOnce")))
+    for job in value["running"]:
+        print("  %s %s %s %ss footprint %s expects %s" % (job["job"], job["project"] or "none", job["kind"], job["seconds"], gb(job["footprint"]), gb(job["expectedPeak"])))
+    print("waiting %d" % len(value["waiting"]))
+    for job in value["waiting"]:
+        print("  %s %s %s %ss expects %s: %s" % (job["job"], job["project"] or "none", job["kind"], job["seconds"], gb(job["expectedPeak"]), job["reason"]))
+    machine = value.get("machine")
+    if machine:
+        idle = machine.get("idle")
+        print("machine: free %s, pressure %s, swap grew %s in 10 minutes, CPU idle %s" % (
+            gb(machine["free"]), machine["pressure"], gb(machine["swapGrowth"]), "?" if idle is None else "%d%%" % (idle * 100)))
+    today = value.get("today") or {}
+    print("today: %s jobs, %s waited over a minute (%s s), %s failed" % (today.get("jobs"), today.get("waits"), today.get("waited"), today.get("failures")))
+    return 0
+
+
+def main():
+    a = sys.argv[1:]
+    if not a or a[0] in ("-h", "--help"):
+        print("usage: heavy <cmd...> | heavy --status   (env: HEAVY_MAX_GB<=14, HEAVY_PRIORITY=short|normal|test, HEAVY_ESTIMATE_S, HEAVY_REDO=1)")
+        return 2
+    if a[0] == "--status":
+        return status()
+    if os.environ.get("HEAVY_INSIDE") == "1":  # nested heavy already runs inside an admitted job; waiting would deadlock
+        os.execvp(a[0], a)
+    max_gb = float(os.environ.get("HEAVY_MAX_GB", "14"))
+    if max_gb > 14 and os.environ.get("HEAVY_ALLOW_OVER") != "1":
+        print("heavy: HEAVY_MAX_GB=%g capped to 14 (set HEAVY_ALLOW_OVER=1 to exceed)" % max_gb, file=sys.stderr)
+        max_gb = 14
+    if not math.isfinite(max_gb) or max_gb <= 0:
+        print("heavy: invalid HEAVY_MAX_GB", file=sys.stderr)
+        return 2
+    try:
+        ident = identity(a)
+    except ValueError as exc:
+        print("heavy: %s" % exc, file=sys.stderr)
+        return 2
+    lock, waited, reason = admit(ident)
+
+    started = int(time.time() * 1000)
+    peak = 0
+
+    def end(rc):
+        call("load.end", dict(ident, peak=peak * 1024, startedAt=started, exit=rc, waited=round(waited, 1), code=reason[0], why=reason[1]), timeout=2.0)
+        if lock is not None:
+            lock.close()
+
+    try:
+        p = subprocess.Popen(a, start_new_session=True, env=dict(os.environ, HEAVY_INSIDE="1"))
+    except OSError as e:
+        print("heavy: %s" % e, file=sys.stderr)
+        end(127)
+        return 127
+
+    def fwd(sig, _):
+        # The whole tree: a child in a group of its own would run on after its place was given away.
+        for pid in tree(p.pid):
+            try:
+                os.kill(pid, sig)
+            except (ProcessLookupError, PermissionError):
+                pass
+    for sg in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sg, fwd)
+    killed, limit = False, max_gb * 1024 * 1024
+    interval = float(os.environ.get("HEAVY_SAMPLE_S", "2"))
+    cmd = " ".join(a).replace("\n", " ")[:200]
+    while p.poll() is None:
+        kb = sum(tree(p.pid).values())
+        peak = max(peak, kb)
+        if kb > limit:
+            killed = True
+            print("heavy: KILLED: process tree memory %.2f GB > limit %g GB: %s" % (kb / 1048576, max_gb, cmd), file=sys.stderr, flush=True)
+            kill_tree(p.pid)
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            p.wait()
+            break
+        call("load.beat", dict(ident, footprint=kb * 1024, peak=peak * 1024, startedAt=started), timeout=1.0)
+        try:
+            p.wait(timeout=interval)
+        except subprocess.TimeoutExpired:
+            pass
+    rc = 137 if killed else (p.returncode if p.returncode >= 0 else 128 - p.returncode)
+    end(rc)
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

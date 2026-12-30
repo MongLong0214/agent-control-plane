@@ -116,14 +116,14 @@ const poke = (socketPath: string): Promise<void> =>
  * Starts the supervisor of one run, detached, and answers once it runs: the run's id and its log. The command runs in `cwd`
  * with this process's environment and outlives it.
  */
-export const startWorkRun = async (input: { stateDir: string; socketPath: string; step: string; argv: readonly string[]; cwd: string }): Promise<{ id: string; log: string }> => {
+export const startWorkRun = async (input: { stateDir: string; socketPath: string; step: string; argv: readonly string[]; cwd: string; env?: NodeJS.ProcessEnv }): Promise<{ id: string; log: string }> => {
   const dir = workRunsDir(input.stateDir);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const id = `${input.step}-${Date.now()}-${randomBytes(3).toString("hex")}`;
   const child = spawn(
     process.execPath,
     [...process.execArgv, fileURLToPath(import.meta.url), "supervise", dir, id, input.step, input.socketPath, "--", ...input.argv],
-    { cwd: input.cwd, detached: true, stdio: "ignore", env: process.env },
+    { cwd: input.cwd, detached: true, stdio: "ignore", env: input.env ?? process.env },
   );
   await new Promise<void>((resolve, reject) => {
     child.once("spawn", resolve);

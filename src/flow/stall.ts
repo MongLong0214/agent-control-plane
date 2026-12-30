@@ -393,15 +393,14 @@ export class StallWatch {
       (output === null || now - Date.parse(output) < this.capMinutes(step.projectId, step.node, settings) * MINUTE)) return null;
     const news = latest(step.startedAt, this.#ledger.headSeenAt(step.itemId), this.#runs?.lastEnd(step.id), step.againAt, this.#problemAt(step.id), output);
     if (now - news < quietMs) return null;
-    // The engine's own steps: an ask waits for the owner, who answers when he can, so only its due time speaks up; a review,
-    // run or merge is quiet only while its effect keeps failing, and the question says why.
-    if (step.roleKey === OWNER_ROLE_KEY) return null;
+    // The engine's own steps are quiet only while their effect keeps failing, and the question says why; an ask sent waits for
+    // the owner, who answers when he can, so only its due time speaks up.
     const failing = this.#db.get<{ why: string | null }>(
       `SELECT json_extract(input_json, '$.failing') AS why FROM work_effects
-        WHERE step_id = ? AND kind IN ('review','run','merge') AND state IN ('pending','started')`,
+        WHERE step_id = ? AND kind IN ('review','run','merge','ask_owner') AND state IN ('pending','started')`,
       [step.id],
     )?.why;
-    if (failing === null) return null;
+    if (failing === null || (failing === undefined && step.roleKey === OWNER_ROLE_KEY)) return null;
     const brief = this.#delivery.briefOf(step);
     if (brief === null || brief.kind === "split") return null;
     const roleKey = this.#roleOf(step, brief);

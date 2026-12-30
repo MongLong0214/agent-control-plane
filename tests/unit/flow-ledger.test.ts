@@ -631,10 +631,10 @@ describe("schema v63", () => {
     seed(db, tempDir("acp-ledger-v63-checkout-"));
     db.run("INSERT INTO audit_events (at, kind, evidence_json) VALUES (?, 'FIXTURE', '{}')", [NOW]);
     db.close();
-    // Take the file back to v62: without the work tables, with a v62 receipt in place of the v63 one.
+    // Take the file back to v62: without the tables v63 adds, with a v62 receipt in place of the v63 one.
     const raw = new Database(path);
     const guards = raw.prepare("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'schema_migrations'").all() as { sql: string }[];
-    const workTables = (raw.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'work\\_%' ESCAPE '\\'").all() as { name: string }[])
+    const workTables = (raw.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND (name LIKE 'work\\_%' ESCAPE '\\' OR name IN ('cto_handovers', 'cto_questions'))").all() as { name: string }[])
       .map((table) => table.name);
     raw.pragma("foreign_keys = OFF");
     raw.exec(`
@@ -649,7 +649,7 @@ describe("schema v63", () => {
     raw.pragma("user_version = 62");
     raw.close();
     const v62 = rows(path, ["schema_migrations"]);
-    expect(Object.keys(v62).filter((name) => name.startsWith("work_"))).toEqual([]);
+    expect(Object.keys(v62).filter((name) => name.startsWith("work_") || name === "cto_handovers")).toEqual([]);
 
     approveMigration(path, "flow-ledger test");
     const migrated = new Db(path);
@@ -662,7 +662,7 @@ describe("schema v63", () => {
 
     expect(shape(path)).toEqual(shape(freshPath));
     const after = rows(path, ["schema_migrations"]);
-    expect(Object.fromEntries(Object.entries(after).filter(([name]) => !name.startsWith("work_")))).toEqual(v62);
+    expect(Object.fromEntries(Object.entries(after).filter(([name]) => !workTables.includes(name)))).toEqual(v62);
     expect(workTables.map((name) => after[name])).toEqual(workTables.map(() => []));
   });
 });

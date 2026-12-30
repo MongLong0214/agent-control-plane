@@ -183,7 +183,7 @@ export const runBuzzChannel = async (argv: readonly string[]): Promise<number> =
       store: withAttempts(fileChannelStateStore(args.stateDir, args.projectId), join(channelDir(args.stateDir), `${args.projectId}.state.json`)),
       // What the daemon routed to this window, read from its database (opened for each read and closed again, so a deploy
       // finds no holder) at the first drain and whenever the daemon rings the inbox.
-      backlog: windowReader(args.stateDir, args.projectId),
+      backlog: windowReader(args.stateDir, args.projectId, undefined, sessionId ?? null),
       redeliverable: redeliveryReader(args.stateDir),
       emitted: () => emittedIds(args.stateDir, args.projectId),
       ...(args.historyBefore === null ? {} : { historyBefore: args.historyBefore }),
