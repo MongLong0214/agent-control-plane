@@ -244,6 +244,27 @@ describe("the disk clean-up", () => {
     expect(existsSync(merged)).toBe(false);
   });
 
+  it("removes a worktree without a branch when its commit is on a remote branch, and keeps it when the commit is only here", async () => {
+    const w = world();
+    const commit = (name: string, push: boolean): string => {
+      const made = worktree(w.checkout, `${name}-made`);
+      writeFileSync(join(made, `${name}.txt`), name);
+      gitSync(made, ["add", "-A"]);
+      gitSync(made, ["commit", "-q", "-m", name]);
+      if (push) gitSync(made, ["push", "-q", "origin", `HEAD:refs/heads/${name}`]);
+      gitSync(w.checkout, ["fetch", "-q"]);
+      const look = join(dirname(w.checkout), `${name}-look`);
+      gitSync(w.checkout, ["worktree", "add", "-q", "--detach", look, gitSync(made, ["rev-parse", "HEAD"])]);
+      return look;
+    };
+    const pushed = commit("pushed", true);
+    const local = commit("local", false);
+    const outcome = await cleaner(w).clean();
+    expect(outcome.removed.map((removal) => removal.path.split("/").at(-1))).toEqual(["pushed-look"]);
+    expect(existsSync(pushed)).toBe(false);
+    expect(reasonFor(outcome.skips, local)).toBe("it has no branch and its HEAD is on no remote branch");
+  });
+
   it("keeps a worktree something wrote in within 12 hours", async () => {
     const w = world();
     const fresh = worktree(w.checkout, "fresh");

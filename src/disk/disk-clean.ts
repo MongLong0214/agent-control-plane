@@ -380,7 +380,8 @@ export class DiskClean {
 
   /**
    * Null when the worktree's work is kept elsewhere: its HEAD is in the remote's default branch, or a pull request for its
-   * branch is merged or closed and its HEAD is on a remote branch or is that pull request's head. Otherwise why not.
+   * branch is merged or closed and its HEAD is on a remote branch or is that pull request's head, or it has no branch and its
+   * HEAD is on a remote branch. Otherwise why not.
    */
   async #finished(
     path: string,
@@ -393,7 +394,16 @@ export class DiskClean {
       if (merged.code === 0) return null;
       if (merged.code !== 1) return `whether its HEAD is in ${defaultRef} cannot be read: ${firstLine(merged)}`;
     }
-    if (branch === null) return defaultRef === null ? "the remote has no default branch here and the worktree no branch" : "its HEAD is not in the default branch and it has no branch";
+    const onRemote = async (): Promise<string | null | false> => {
+      const remote = await this.#ports.run("git", ["for-each-ref", "--contains", "HEAD", "--format=%(refname)", "refs/remotes"], path);
+      if (remote.code !== 0) return `whether its HEAD is on a remote branch cannot be read: ${firstLine(remote)}`;
+      return remote.stdout.trim() !== "" ? null : false;
+    };
+    // A worktree with no branch only looks at a commit, for a review say: nothing goes on in it, and a pushed commit stays.
+    if (branch === null) {
+      const pushed = await onRemote();
+      return pushed === false ? "it has no branch and its HEAD is on no remote branch" : pushed;
+    }
     const read = await readPrs();
     if (!read.ok) return `its HEAD is not in the default branch, and its pull requests cannot be read: ${read.reason}`;
     if (read.value.length === 0) return "its HEAD is not in the default branch and no pull request has its branch";
@@ -402,9 +412,8 @@ export class DiskClean {
     const head = await this.#ports.run("git", ["rev-parse", "HEAD"], path);
     if (head.code !== 0) return `its HEAD cannot be read: ${firstLine(head)}`;
     if (read.value.some((pull) => pull.headRefOid === head.stdout.trim())) return null;
-    const remote = await this.#ports.run("git", ["for-each-ref", "--contains", "HEAD", "--format=%(refname)", "refs/remotes"], path);
-    if (remote.code !== 0) return `whether its HEAD is on a remote branch cannot be read: ${firstLine(remote)}`;
-    return remote.stdout.trim() !== "" ? null : "its pull request is finished but its HEAD is on no remote branch";
+    const pushed = await onRemote();
+    return pushed === false ? "its pull request is finished but its HEAD is on no remote branch" : pushed;
   }
 
   async #pulls(github: string | null, branch: string | null): Promise<{ ok: true; value: Pulls } | { ok: false; reason: string }> {
