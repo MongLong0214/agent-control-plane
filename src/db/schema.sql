@@ -4632,3 +4632,58 @@ CREATE TABLE IF NOT EXISTS work_effects (
   at         TEXT NOT NULL,
   UNIQUE (step_id, kind)
 );
+
+-- ---------------------------------------------------------------------------
+-- load_jobs, load_machine, load_settings, load_projects, load_changes  (FLOW_ENGINE_PRD §9.3, v63)
+--   `heavy` jobs and how they ended, one machine reading a minute, and the
+--   settings the CEO changes at run time (src/load/load-service.ts). Jobs and
+--   readings are kept 30 days.
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS load_jobs (
+  id          INTEGER PRIMARY KEY,
+  job         TEXT NOT NULL,
+  project_id  TEXT,
+  kind        TEXT NOT NULL,
+  class       TEXT NOT NULL,
+  waited_s    REAL NOT NULL,
+  wait_why    TEXT,
+  ran_s       REAL NOT NULL,
+  peak_bytes  INTEGER NOT NULL,
+  exit_code   INTEGER,
+  started_at  TEXT NOT NULL,
+  ended_at    TEXT NOT NULL,
+  UNIQUE (job, started_at)
+);
+CREATE INDEX IF NOT EXISTS load_jobs_kind ON load_jobs(project_id, kind, ended_at);
+CREATE INDEX IF NOT EXISTS load_jobs_ended ON load_jobs(ended_at);
+
+CREATE TABLE IF NOT EXISTS load_machine (
+  at          TEXT PRIMARY KEY,
+  free_bytes  INTEGER NOT NULL,
+  pressure    TEXT NOT NULL,
+  swap_bytes  INTEGER NOT NULL,
+  swap_growth INTEGER NOT NULL,
+  cpu_idle    REAL,
+  running     INTEGER NOT NULL,
+  waiting     INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS load_settings (
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS load_projects (
+  project_id TEXT PRIMARY KEY,
+  priority   INTEGER,
+  cap        INTEGER,
+  held       INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS load_changes (
+  id          INTEGER PRIMARY KEY,
+  at          TEXT NOT NULL,
+  change      TEXT NOT NULL,
+  line        TEXT,
+  attached_at TEXT
+);
