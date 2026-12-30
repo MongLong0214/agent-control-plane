@@ -479,7 +479,7 @@ export class Db {
     const version = Number(this.#raw.pragma("user_version", { simple: true }));
     const alreadyPopulated =
       this.#raw
-        .prepare(`SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name = 'runs'`)
+        .prepare(`SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name = 'projects'`)
         .get() as { n: number };
 
     if (version > SCHEMA_VERSION) {

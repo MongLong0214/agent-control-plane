@@ -280,6 +280,8 @@ export const parseTranscriptLines = (lines: Iterable<string>, projectId: string)
     const typed = typeof content === "string" ? content
       : Array.isArray(content) && !(content as Array<{ type?: unknown }>).some((block) => block?.type === "tool_result") ? textOf(content) : "";
     if (typed.startsWith("ACP handover: this conversation was resumed")) read.resumedAt = at;
+    // A side chain's entry (a subagent's prompt) is never the owner's, nor takes in what the owner queued.
+    if (entry.isSidechain === true) continue;
     const kind = entry.origin?.kind;
     // Taken in from the queue (its own enqueue and dequeue just before): a message of its own, never a queued one's copy.
     const fromQueue = ownerDequeued;

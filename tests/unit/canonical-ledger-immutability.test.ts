@@ -6,8 +6,8 @@ import { makeHarness } from "../helpers/harness.ts";
 afterAll(cleanupTempDirs);
 
 /**
- * Raw SQL against the canonical ledger. Nothing in ACP writes a canonical turn any more (#1551); the rows it holds
- * are history, and the schema still refuses the writes that would rewrite them. These are the counterexamples.
+ * Raw SQL against the actor-target ledger: its bindings and attestations are history, and the schema refuses the
+ * writes that would rewrite them. These are the counterexamples.
  */
 type Harness = ReturnType<typeof makeHarness>;
 
@@ -70,36 +70,5 @@ describe("a binding and its attestations are append-only", () => {
     expect(() => h.cp.db.run(`DELETE FROM actor_target_bindings`)).toThrow(
       /ACTOR_TARGET_BINDING_IMMUTABLE/,
     );
-  });
-});
-
-describe("an outcome may only be recorded under an authority that could have observed it", () => {
-  const settledRow = (outcome: string, authority: string, auditId = 1) => `
-    INSERT INTO canonical_turns
-      (turn_request_id, target_actor_id, target_binding_id, target_attestation_id,
-       executor_session_id, executor_session_incarnation, binding_generation,
-       prompt_digest, claimed_at, claim_audit_event_id, lifecycle_state, outcome_kind, settled_at,
-       resolution_authority, reason_code, evidence_digest)
-    VALUES ('x','a','b','t','ses','inc',1,'p','${NOW}',${auditId},'SETTLED','${outcome}','${NOW}',
-            '${authority}','OK','e')`;
-
-  it("refuses COMPLETED under pre-dispatch authority", () => {
-    // Measured before the CHECK existed: accepted. An authority that by definition saw nothing
-    // run was recording a completion.
-    const h = makeHarness();
-    target(h);
-    h.cp.db.run(`INSERT INTO audit_events (at, kind, evidence_json) VALUES (?, 'FIXTURE', '{}')`, [NOW]);
-
-    expect(() => h.cp.db.run(settledRow("COMPLETED", "ACP_PRE_DISPATCH"))).toThrow();
-  });
-
-  it("refuses COMPLETED under ACP's own observation, because watching is not proving", () => {
-    // The authority argument, as a constraint. ACP seeing a reply come back is real evidence and
-    // is recorded as an observation — but a turn marked COMPLETED is never re-run, so getting it
-    // wrong loses the owner's message rather than duplicating it.
-    const h = makeHarness();
-    target(h);
-
-    expect(() => h.cp.db.run(settledRow("COMPLETED", "ACP_OBSERVED_HERMES_REPLY"))).toThrow();
   });
 });

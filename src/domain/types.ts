@@ -78,16 +78,6 @@ export const RunKind = {
 } as const;
 export type RunKind = (typeof RunKind)[keyof typeof RunKind];
 
-export const TaskState = {
-  PENDING: "PENDING",
-  READY: "READY",
-  RUNNING: "RUNNING",
-  SUCCEEDED: "SUCCEEDED",
-  FAILED: "FAILED",
-  CANCELLED: "CANCELLED",
-} as const;
-export type TaskState = (typeof TaskState)[keyof typeof TaskState];
-
 /** PRD §31.2 controlled vocabulary. */
 export const TaskCategory = {
   mechanical: "mechanical",
