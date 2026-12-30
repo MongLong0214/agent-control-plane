@@ -220,11 +220,12 @@ pnpm gates           # typecheck, lint, build, test — CI가 실행하는 것
 
 | 스크립트 | 용도 |
 |---|---|
-| `pnpm test` | 전체 vitest 실행 (`test:unit`, `test:scenarios`는 일부만 실행) |
+| `pnpm test` | `tests/macos`를 뺀 전체 vitest 실행 (`test:unit`은 단위 테스트만) |
+| `pnpm test:macos` | `tests/macos`: launchd, seatbelt, 네이티브 애드온. 이것을 건드리는 배포 전에 Mac에서 직접 실행 |
 | `pnpm typecheck` | `tsc --noEmit` |
 | `pnpm lint` | `eslint .` |
 
-CI는 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)입니다. 한 job이 typecheck, lint, build를 실행하고, 네 샤드가 테스트를 실행하며, 마지막 `verify` job이 이 모두의 성공을 요구합니다.
+CI는 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)입니다. 한 job이 typecheck, lint, build를 실행하고, 리눅스 샤드 두 개가 테스트를 실행하며, 마지막 `verify` job이 이 모두의 성공을 요구합니다.
 
 변경하기 전에 [CONTRIBUTING](docs/CONTRIBUTING.md)을 읽으세요. 강제 로직을 바꾸는 변경에는 그 강제를 제거하면 테스트가 실패한다는 증명을 붙이고, 픽스처나 로컬 테스트를 실제 GitHub, Buzz, Telegram, launchd, 프로바이더 증거로 제시하지 마세요. Pull request는 `pnpm merge <number> --subject <text> --body-file <path>`로 머지합니다.
 
