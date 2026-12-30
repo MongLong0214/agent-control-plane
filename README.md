@@ -159,7 +159,6 @@ Environment variables you will meet first:
 | `ACP_OPERATOR_TOKEN` | Credential for `agentctl`. Required by `agentcpd`; must differ from `ACP_MCP_TOKEN` |
 | `ACP_OPERATOR_ACTOR` | Operator identity, when the host `USER` is not the actor in `owner-identities` |
 | `ACP_STATE_DIR` | State root override, read by `agentctl` |
-| `ACP_BUZZ_SEND_POLICY_FILE` | Absolute path of the Buzz send policy; required by launchd install and upgrade |
 
 The daemon does not guess its owner, provider, Buzz or ingress configuration. Optional integrations are configured through the launchd Keychain accounts listed in [`deploy/README.md`](deploy/README.md).
 
@@ -171,7 +170,6 @@ Run it as a per-user launchd job:
 pnpm build
 security add-generic-password -U -s com.agentcontrolplane.agentcpd -a ACP_MCP_TOKEN -w
 security add-generic-password -U -s com.agentcontrolplane.agentcpd -a ACP_OPERATOR_TOKEN -w
-export ACP_BUZZ_SEND_POLICY_FILE=/absolute/path/to/buzz-send-policy.json
 deploy/install-launchd.sh install --app-root "$(pwd)" --node "$(command -v node)"
 ```
 

@@ -1,8 +1,8 @@
 /**
  * Property: the CTO channel posts a reply into a thread exactly when the relay holds fewer than 6 replies in it, counted the
  * way the relay counts them, whatever the channel itself happened to hear, however the relay echoes its own replies, and
- * however replies race; every reply it posts names the thread's real root, so the relay files it in that thread; and a new
- * thread it starts instead is top-level and names the thread it continues.
+ * however replies race; past that every reply is still posted, as a new top-level thread naming the one it continues; every
+ * reply it posts in a thread names the thread's real root, so the relay files it there. No reply is refused for the count.
  *
  * Bugs this property covers:
  * - 1a0a2756 a thread is counted from the relay, and each reply once (an echo before its OK was counted twice)
@@ -14,7 +14,6 @@ import { finalizeEvent, generateSecretKey, getPublicKey } from "nostr-tools/pure
 import { describe, expect, it } from "vitest";
 
 import { BuzzChannelRelay, MAX_THREAD_REPLIES, THREAD_CONTINUES_TAG, type ReplyOutcome, type WindowRow } from "../../src/buzz/buzz-channel.ts";
-import { ReasonCode } from "../../src/core/reason-codes.ts";
 import { FakeBuzzRelay, fakeScheduler, type RelayEvent } from "./fake-buzz-relay.ts";
 import { forAll, type Random } from "./random.ts";
 
@@ -100,11 +99,12 @@ describe("a Buzz thread never gets a seventh reply from the CTO channel", () => 
       const targets = (): RelayEvent[] =>
         relay.stored.filter((event) => shown.has(event.id) && (event.id === root.id || relayRootOf(event) === root.id));
 
-      const checkPosted = (outcome: ReplyOutcome, target: RelayEvent, newThread: boolean): void => {
+      const checkPosted = (outcome: ReplyOutcome, target: RelayEvent): void => {
+        expect(outcome.ok, `every reply is posted: ${JSON.stringify(outcome)}`).toBe(true);
         if (!outcome.ok) return;
         const posted = relay.accepted.find((event) => event.id === outcome.eventId)!;
         expect(posted, "the reply the channel reported is on the relay").toBeDefined();
-        if (newThread) {
+        if (outcome.newThread === true) {
           expect(posted.tags.filter((tag) => tag[0] === "e"), "a new thread names no parent").toEqual([]);
           expect(posted.tags).toContainEqual([THREAD_CONTINUES_TAG, root.id, target.id]);
         } else {
@@ -137,29 +137,24 @@ describe("a Buzz thread never gets a seventh reply from the CTO channel", () => 
           expect(answered.map((outcome) => outcome !== null), `both racing replies are answered (same: ${same})`).toEqual([true, true]);
           const outcomes = await Promise.all(racing);
           if (same) {
-            expect(outcomes.map((outcome) => outcome.ok), `the same reply twice at ${before}`).toEqual(
-              [before < MAX_THREAD_REPLIES, before < MAX_THREAD_REPLIES]);
             if (outcomes[0]!.ok && outcomes[1]!.ok) expect(outcomes[1]!.eventId).toBe(outcomes[0]!.eventId);
             expect(repliesOnRelay(relay, root.id), "the same reply twice is one reply on the relay").toBe(
               before + (before < MAX_THREAD_REPLIES ? 1 : 0));
           } else {
-            const posted = outcomes.filter((outcome) => outcome.ok).length;
-            expect(posted, `two racing replies at ${before}`).toBe(Math.min(2, Math.max(0, MAX_THREAD_REPLIES - before)));
+            const inThread = outcomes.filter((outcome) => outcome.ok && outcome.newThread !== true).length;
+            expect(inThread, `two racing replies at ${before}`).toBe(Math.min(2, Math.max(0, MAX_THREAD_REPLIES - before)));
           }
-          checkPosted(outcomes[0]!, a, false);
-          checkPosted(outcomes[1]!, b, false);
+          checkPosted(outcomes[0]!, a);
+          checkPosted(outcomes[1]!, b);
         } else {
           const target = rng.pick(targets());
           const before = repliesOnRelay(relay, root.id);
-          const newThread = before >= MAX_THREAD_REPLIES && rng.bool(0.5);
-          const outcome = await channel.reply({ room: ROOM, eventId: target.id, kind: "report", text: `reply ${step}`, newThread });
+          const asked = before >= MAX_THREAD_REPLIES && rng.bool(0.5);
+          const outcome = await channel.reply({ room: ROOM, eventId: target.id, kind: "report", text: `reply ${step}`, newThread: asked });
           await settle();
-          if (newThread) expect(outcome.ok, "a new thread is always open").toBe(true);
-          else {
-            expect(outcome.ok, `a reply with ${before} replies on the relay: ${JSON.stringify(outcome)}`).toBe(before < MAX_THREAD_REPLIES);
-            if (!outcome.ok) expect(outcome.reasonCode, outcome.reason).toBe(ReasonCode.BUZZ_THREAD_REPLY_CAP_REACHED);
-          }
-          checkPosted(outcome, target, newThread);
+          expect(outcome.ok && outcome.newThread === true, `a reply with ${before} replies on the relay: ${JSON.stringify(outcome)}`)
+            .toBe(asked || before >= MAX_THREAD_REPLIES);
+          checkPosted(outcome, target);
         }
         scheduler.advance(rng.int(0, 3) * 1_000);
       }
