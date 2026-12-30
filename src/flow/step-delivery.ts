@@ -105,7 +105,7 @@ export class StepDelivery {
    * What a holder is shown of `step` and the role that holder is asked through: the step's role, or, for a step that cannot
    * go on as it is (`problem`), the project's CTO or the CEO. Null for a step whose item is gone.
    */
-  briefOf(step: WorkStep & { projectId: string }): { roleKey: string | null; problem: boolean; kind: string | null; input: StepBriefInput } | null {
+  briefOf(step: WorkStep & { projectId: string }): { roleKey: string | null; problem: boolean; kind: string | null; nodes: string[]; input: StepBriefInput } | null {
     const item = this.#ledger.get(step.itemId);
     if (!item) return null;
     const lookup = this.#flows.flowFor(step.projectId, item.flow, item.repositoryId);
@@ -123,6 +123,7 @@ export class StepDelivery {
       roleKey,
       problem: problem !== null,
       kind: node?.kind ?? null,
+      nodes: flow === null ? [] : [...Object.keys(flow.nodes), "ceo"],
       input: {
         step: { id: step.id, node: step.node },
         item: { id: item.id, title: item.title, projectId: item.projectId, flow: item.flow, vars: item.vars, pr: item.pr, createdAt: item.createdAt },
