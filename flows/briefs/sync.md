@@ -13,6 +13,6 @@ PR이 기준 브랜치와 충돌한다. 충돌을 풀어 PR이 다시 CI를 받�
 끝나면
 - 엔진이 새 커밋을 보지 못했으면: agentctl work done <step> ok
 - 충돌 때문에 방법을 바꿔야 하면: agentctl work done <step> rethink --note "<한 줄>"
-- 밖의 일을 기다리면: agentctl work wait <step> --until <시각> --note "<무엇을 기다리나>"
+- 밖의 일을 기다리면: agentctl work wait <step> --until <시각> [--note "<무엇을 기다리나>"]
 - 막히면: agentctl work problem <step> "<무엇이 안 되나>"
-- 이 흐름에 맞지 않으면: agentctl work move <step> <node> --why "<한 줄>"
+- 이 흐름에 맞지 않으면: agentctl work move <step> <node> [--why "<한 줄>"]
