@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { defaultConfig } from "../app/control-plane.ts";
 import { AUTO_GENERATION, runAdoptedCeoAttachRelay, runAttachRelayCommand, type AttachRelayClaim } from "./attach-relay.ts";
 import { createCtoPorts, runCtoCommand } from "./cto-command.ts";
+import { runRecallCommand } from "./recall-command.ts";
 import { readOperatorToken } from "./operator-token.ts";
 import { readAllStdin, runWorkCommand } from "./work-command.ts";
 import { runLoadCommand } from "./load-command.ts";
@@ -64,6 +65,9 @@ const USAGE = `agentctl — Agent Control Plane operator CLI
                                            one command per CTO lifecycle step, composed from the ones
                                            below; prints its plan and changes nothing without --apply;
                                            no token. agentctl cto help for the arguments
+  agentctl cto recall <words> | --read <conversation>:<row>
+                                           search the CTO's transcripts, predecessors and subagents
+                                           included; no daemon, no token. agentctl cto recall --help
   agentctl adopt hermes                   ask the daemon to bind the live Hermes incumbent;
                                            binding alone does not mean the conversation is ready
   agentctl claim canonical-cto --claimed-session-id <uuid> --project-id <id> [--expected-binding-generation <n>|auto]
@@ -191,6 +195,7 @@ export const main = async (argv: string[]): Promise<number> => {
   }
 
   // A CTO's lifecycle reaches the daemon through the work socket too, with no token (src/cli/cto-command.ts).
+  if (command === "cto" && rest[0] === "recall") return runRecallCommand(rest.slice(1), { env: process.env, cwd: process.cwd(), databasePath: config.databasePath, write: (text) => process.stdout.write(text) });
   if (command === "cto" && rest[0] === "create") return runCtoCreate(rest.slice(1), { databasePath: config.databasePath, stdout: process.stdout, stderr: process.stderr });
   if (command === "cto") return runCtoCommand(rest, await createCtoPorts({ databasePath: config.databasePath, env: process.env }));
   // The flow engine's commands are every participant's, so they read no token either (PRD §12).

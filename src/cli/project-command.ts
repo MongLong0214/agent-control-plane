@@ -34,7 +34,8 @@ const fileOf = (args: readonly string[], io: ProjectCommandIo): ReturnType<typeo
 };
 
 const failed = (error: unknown, io: ProjectCommandIo): number => {
-  io.stderr.write(`${error instanceof StepFailed ? error.message : `stopped: ${error instanceof Error ? error.message : String(error)}`}\nrunning the same command again goes on from here\n`);
+  // One line, the last: what is not done, and that a second run goes on.
+  io.stderr.write(`${error instanceof StepFailed ? error.message : `stopped: ${error instanceof Error ? error.message : String(error)}`}; running the same command again goes on from here\n`);
   return 1;
 };
 
@@ -47,6 +48,7 @@ export const runProjectCreate = async (args: readonly string[], io: ProjectComma
     await createProject(read.file, {
       run: exec,
       say: (line) => io.stdout.write(`${line}\n`),
+      stateDir,
       webhookAddress: () => {
         try {
           const settings = JSON.parse(readFileSync(join(stateDir, "settings.json"), "utf8")) as { webhook?: { url?: unknown } };

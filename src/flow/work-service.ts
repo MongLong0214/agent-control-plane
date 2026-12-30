@@ -126,7 +126,7 @@ export class WorkService {
         // A project item's title is the new project's name; the ledger registers a project that is not there yet.
         const ref = (p["project"] as string | undefined) ?? (p["flow"] === "project" ? p["title"] as string : undefined);
         if (ref === undefined) return deny(ReasonCode.INVALID_ARGUMENT, "project: work add needs a project");
-        const project = this.#project(ref);
+        const project = this.#project(ref, p["flow"] === "project");
         if (!project.allowed && !(p["flow"] === "project" && project.reasonCode === ReasonCode.NOT_FOUND)) return project;
         let repositoryId: string | undefined;
         if (p["repo"] !== undefined) {
@@ -396,8 +396,9 @@ export class WorkService {
   }
 
   /** A project by id, or by name when exactly one has it. */
-  #project(ref: string): Decision<string> {
-    if (this.#db.get("SELECT 1 FROM projects WHERE project_id = ?", [ref])) return allow(ReasonCode.OK, ref);
+  /** `active`: a retired project's id does not answer, as for a new project item named like it. */
+  #project(ref: string, active = false): Decision<string> {
+    if (this.#db.get(`SELECT 1 FROM projects WHERE project_id = ?${active ? " AND retired_at IS NULL" : ""}`, [ref])) return allow(ReasonCode.OK, ref);
     const named = this.#db.all<{ project_id: string }>("SELECT project_id FROM projects WHERE name = ? AND retired_at IS NULL", [ref]);
     if (named.length === 1) return allow(ReasonCode.OK, named[0]!.project_id);
     return named.length === 0

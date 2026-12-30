@@ -97,9 +97,9 @@ export const configProblem = (path: string, text: string | null, paths: Readonly
   return problems.length > 0 ? problems.join("; ") : null;
 };
 
-const TIP_QUERY = `query($owner: String!, $name: String!) {
+const TIP_QUERY = `query($owner: String!, $name: String!, $after: String) {
   repository(owner: $owner, name: $name) {
-    defaultBranchRef { name target { ... on Commit { oid statusCheckRollup { contexts(first: 100) { nodes {
+    defaultBranchRef { name target { ... on Commit { oid statusCheckRollup { contexts(first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes {
       __typename
       ... on CheckRun { name status conclusion startedAt completedAt detailsUrl steps(first: 1) { totalCount } checkSuite { app { databaseId } workflowRun { databaseId workflow { databaseId } } } }
       ... on StatusContext { context state createdAt targetUrl }
@@ -114,7 +114,12 @@ const tipAnswer = z.object({
         name: z.string(),
         target: z.object({
           oid: z.string().min(1),
-          statusCheckRollup: z.object({ contexts: z.object({ nodes: z.array(z.record(z.string(), z.unknown())) }) }).nullable(),
+          statusCheckRollup: z.object({
+            contexts: z.object({
+              pageInfo: z.object({ hasNextPage: z.boolean(), endCursor: z.string().nullable() }).optional(),
+              nodes: z.array(z.record(z.string(), z.unknown())),
+            }),
+          }).nullable(),
         }),
       }).nullable(),
     }),
@@ -150,29 +155,43 @@ const tipCheckOf = (node: Record<string, unknown>): Check | null => {
   };
 };
 
-/** The default branch's tip through `gh api graphql`, one call. */
+/** At most this many pages of a tip's checks are read: a hundred each. */
+const TIP_PAGES = 20;
+
+/** The default branch's tip through `gh api graphql`, its checks page by page. */
 export const ghTipReader = (exec: GhExec): TipReader => ({
   async defaultBranchTip(owner, name, signal) {
-    const result = await exec(
-      ["api", "graphql", "-f", `query=${TIP_QUERY}`, "-f", `owner=${owner}`, "-f", `name=${name}`],
-      { timeoutMs: 60_000, maxBytes: 8 * 1024 * 1024, ...(signal === undefined ? {} : { signal }) },
-    );
-    if (result.failure !== null) return { ok: false, reason: result.failure };
-    if (result.code !== 0) return { ok: false, reason: `gh exited ${result.code ?? "by a signal"}: ${(result.stderr || result.stdout).trim().split("\n")[0]?.slice(0, 300) ?? ""}` };
-    let parsed: ReturnType<typeof tipAnswer.safeParse>;
-    try {
-      parsed = tipAnswer.safeParse(JSON.parse(result.stdout));
-    } catch {
-      return { ok: false, reason: "the answer is not JSON" };
+    const checks: Check[] = [];
+    let tip: { branch: string; sha: string } | null = null;
+    let after: string | null = null;
+    for (let page = 0; page < TIP_PAGES; page += 1) {
+      const result = await exec(
+        ["api", "graphql", "-f", `query=${TIP_QUERY}`, "-f", `owner=${owner}`, "-f", `name=${name}`, ...(after === null ? [] : ["-f", `after=${after}`])],
+        { timeoutMs: 60_000, maxBytes: 8 * 1024 * 1024, ...(signal === undefined ? {} : { signal }) },
+      );
+      if (result.failure !== null) return { ok: false, reason: result.failure };
+      if (result.code !== 0) return { ok: false, reason: `gh exited ${result.code ?? "by a signal"}: ${(result.stderr || result.stdout).trim().split("\n")[0]?.slice(0, 300) ?? ""}` };
+      let parsed: ReturnType<typeof tipAnswer.safeParse>;
+      try {
+        parsed = tipAnswer.safeParse(JSON.parse(result.stdout));
+      } catch {
+        return { ok: false, reason: "the answer is not JSON" };
+      }
+      if (!parsed.success) return { ok: false, reason: "the answer has no default branch" };
+      const ref = parsed.data.data.repository.defaultBranchRef;
+      if (ref === null) return { ok: true, value: null };
+      // A tip that moved while its checks were paged is read again at the next pass.
+      if (tip !== null && ref.target.oid !== tip.sha) return { ok: false, reason: "the default branch moved while its checks were read" };
+      tip = { branch: ref.name, sha: ref.target.oid };
+      const contexts = ref.target.statusCheckRollup?.contexts;
+      for (const node of contexts?.nodes ?? []) {
+        const check = tipCheckOf(node);
+        if (check !== null) checks.push(check);
+      }
+      if (contexts?.pageInfo?.hasNextPage !== true || contexts.pageInfo.endCursor === null) return { ok: true, value: { ...tip, checks } };
+      after = contexts.pageInfo.endCursor;
     }
-    if (!parsed.success) return { ok: false, reason: "the answer has no default branch" };
-    const ref = parsed.data.data.repository.defaultBranchRef;
-    if (ref === null) return { ok: true, value: null };
-    const checks = (ref.target.statusCheckRollup?.contexts.nodes ?? []).flatMap((node) => {
-      const check = tipCheckOf(node);
-      return check === null ? [] : [check];
-    });
-    return { ok: true, value: { branch: ref.name, sha: ref.target.oid, checks } };
+    return { ok: false, reason: `the default branch has more checks than ${TIP_PAGES} pages` };
   },
 });
 
@@ -198,6 +217,8 @@ interface Pass {
   stepsAtRead: Map<number, string>;
   /** Every pull request that could be linked was linked without an error: what merged before the read need not be read again. */
   clean: boolean;
+  /** Pull requests that named an open item while it had another one, read by number now that it has none. */
+  named: number[];
 }
 
 export class PrReader {
@@ -425,6 +446,7 @@ export class PrReader {
       }
       pass = {
         repo, where: `${repo.owner}/${repo.name}`, settings: this.#settings(repo.repositoryId), moved: false, observed: new Set(), stepsAtRead: new Map(), clean: true,
+        named: this.#ledger.namedPrs(repositoryId),
       };
       attachedAt = this.#attachedAt(repo);
       rows = this.#db.all<{ id: number; pr_number: number }>(
@@ -443,7 +465,7 @@ export class PrReader {
       this.#report(problem, `repository ${repositoryId} could not be prepared for a read, which is tried again at the next pass: ${messageOf(error)}`);
       return;
     }
-    const numbers = [...new Set(rows.map((row) => row.pr_number))];
+    const numbers = [...new Set([...rows.map((row) => row.pr_number), ...pass.named])];
     const read = await github.readRepository(pass.repo.owner, pass.repo.name, numbers, this.#abort.signal, { mergedSince: since, config: this.#configDir !== null });
     if (this.#stopped) return;
     if (!read.ok) {
@@ -534,7 +556,7 @@ export class PrReader {
   async #configPass(repo: RepositoryToRead): Promise<void> {
     const pass: Pass = {
       repo, where: `${repo.owner}/${repo.name}`, settings: this.#settings(repo.repositoryId), moved: false, observed: new Set(), stepsAtRead: new Map(), clean: true,
-      state: { viewer: "", open: [], merged: [], mergedComplete: true, pulls: new Map(), missing: [], unchecked: new Map(), config: null },
+      named: [], state: { viewer: "", open: [], merged: [], mergedComplete: true, pulls: new Map(), missing: [], unchecked: new Map(), config: null },
     };
     await this.#syncConfig(pass, () => this.#github!.readConfig(repo.owner, repo.name, this.#abort.signal));
     if (!this.#stopped && this.repositories().some((one) => one.repositoryId === repo.repositoryId)) await this.#pass(repo.repositoryId);
@@ -601,7 +623,7 @@ export class PrReader {
    * after the item was made. A stranger's, or one whose author cannot be read, is left alone.
    */
   async #link(pass: Pass): Promise<void> {
-    for (const number of [...pass.state.open, ...pass.state.merged]) {
+    for (const number of new Set([...pass.state.open, ...pass.state.merged, ...pass.named])) {
       if (this.#stopped) return;
       const pull = pass.state.pulls.get(number);
       if (!pull || pull.author === null || pull.author !== pass.state.viewer) continue;
@@ -887,8 +909,12 @@ export class PrReader {
             this.#report(key, `PR ${number} of ${pass.where} names w${item.id}, which was dropped, and is not followed; agentctl work add takes it up again`);
             continue;
           }
-          // Its own item is open: linked at a pass where the item has no pull request.
-          if (item.state === "open") continue;
+          // Its own item is open: linked at a pass where the item has no pull request, which reads this one again by number,
+          // merged meanwhile or not.
+          if (item.state === "open") {
+            if (item.pr !== null && item.pr !== number) this.#ledger.noteNamedPr(item.id, number);
+            continue;
+          }
         }
         const added = this.#ledger.add({
           projectId: pass.settings.cto ?? pass.repo.projectId,
