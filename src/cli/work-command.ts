@@ -5,7 +5,7 @@ import { createConnection } from "node:net";
  * opens the database; with no daemon it says so and exits 1. `list` and `show` print a short table, or JSON with `--json`.
  */
 
-export const WORK_USAGE = `agentctl work add "<title>" --project <id|name> [--flow code] [--due <time>] [--request -|<text>]
+export const WORK_USAGE = `agentctl work add "<title>" --project <id|name> [--repo <owner/name>] [--flow code] [--due <time>] [--request -|<text>]
 agentctl work list [--project <id|name>] [--waiting owner|ceo|cto] [--all]
 agentctl work show w12 [--full]
 agentctl work edit w12 --request -|<text>
@@ -162,14 +162,15 @@ const build = async (args: readonly string[], io: WorkCommandIo): Promise<{ meth
   const [sub, ...rest] = args;
   const request = async (value: string | undefined): Promise<string | undefined> => (value === "-" ? (await io.readStdin()).trim() : value);
   if (sub === "add") {
-    const p = parse(rest, ["--project", "--flow", "--due", "--request"], ["--json"]);
+    const p = parse(rest, ["--project", "--repo", "--flow", "--due", "--request"], ["--json"]);
     if (p.positional.length !== 1) throw new Usage("work add takes one title");
     const project = p.one("--project");
     if (project === undefined) throw new Usage("work add needs --project");
+    const repo = p.one("--repo");
     const flow = p.one("--flow");
     const due = p.one("--due");
     const text = await request(p.one("--request"));
-    return { method: "work.add", params: { title: p.positional[0], project, ...(flow ? { flow } : {}), ...(due ? { due } : {}), ...(text ? { request: text } : {}) }, json: p.flag("--json"), view: "write" };
+    return { method: "work.add", params: { title: p.positional[0], project, ...(repo ? { repo } : {}), ...(flow ? { flow } : {}), ...(due ? { due } : {}), ...(text ? { request: text } : {}) }, json: p.flag("--json"), view: "write" };
   }
   if (sub === "list") {
     const p = parse(rest, ["--project", "--waiting"], ["--json", "--all"]);

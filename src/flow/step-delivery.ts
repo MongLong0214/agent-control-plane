@@ -105,7 +105,7 @@ export class StepDelivery {
   #deliver(step: WorkStep & { projectId: string }): string | null {
     const item = this.#ledger.get(step.itemId);
     if (!item) return null;
-    const lookup = this.#flows.flowFor(step.projectId, item.flow);
+    const lookup = this.#flows.flowFor(step.projectId, item.flow, item.repositoryId);
     const flow = lookup.ok ? lookup.flow : null;
     const node = flow === null ? undefined : nodeOf(flow, step.node);
     // An item whose node is gone, or whose flow does not read, would wait in silence: whoever can move it is shown it.

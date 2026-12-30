@@ -5,11 +5,13 @@ import { ReasonCode } from "../core/reason-codes.ts";
 import type { AuditLog } from "../db/audit.ts";
 import type { Db } from "../db/database.ts";
 import type { WorkItem, WorkLedger } from "./ledger.ts";
+import type { PrReader } from "./pr-reader.ts";
 import type { StepDelivery } from "./step-delivery.ts";
 
 /**
  * `agentctl work` on the daemon's side (docs/prd/FLOW_ENGINE_PRD.md §12): one request, one answer, through the ledger.
- * No token and no role check. After every write that moved something, the open steps are delivered again.
+ * No token and no role check. After every write that moved something, the open steps are delivered again, and the steps it
+ * opened are told to the pull request reader, which reads GitHub at once for an item that now waits on it.
  */
 
 /** A value longer than this is shown cut by `show` without `full`. */
@@ -20,7 +22,10 @@ const stepId = z.string().regex(/^w\d+\.\d+$/u, "a step is named like w12.3");
 const itemRef = z.string().regex(/^w\d+$/u, "an item is named like w12");
 
 const requests = {
-  "work.add": z.object({ title: text, project: text, flow: text.optional(), due: text.optional(), request: text.optional() }).strict(),
+  "work.add": z.object({
+    title: text, project: text, flow: text.optional(), due: text.optional(), request: text.optional(),
+    repo: z.string().trim().regex(/^[^/\s]+\/[^/\s]+$/u, "a repository is named owner/name").optional(),
+  }).strict(),
   "work.list": z.object({ project: text.optional(), waiting: z.enum(["owner", "ceo", "cto"]).optional(), all: z.boolean().optional() }).strict(),
   "work.show": z.object({ item: itemRef, full: z.boolean().optional() }).strict(),
   "work.edit": z.object({ item: itemRef, request: text }).strict(),
@@ -54,12 +59,20 @@ export class WorkService {
   readonly #audit: AuditLog;
   readonly #ledger: WorkLedger;
   readonly #delivery: Pick<StepDelivery, "deliverOpenSteps">;
+  readonly #reader: Pick<PrReader, "stepsOpened"> | null;
 
-  constructor({ db, audit, ledger, delivery }: { db: Db; audit: AuditLog; ledger: WorkLedger; delivery: Pick<StepDelivery, "deliverOpenSteps"> }) {
+  constructor({ db, audit, ledger, delivery, reader = null }: {
+    db: Db;
+    audit: AuditLog;
+    ledger: WorkLedger;
+    delivery: Pick<StepDelivery, "deliverOpenSteps">;
+    reader?: Pick<PrReader, "stepsOpened"> | null;
+  }) {
     this.#db = db;
     this.#audit = audit;
     this.#ledger = ledger;
     this.#delivery = delivery;
+    this.#reader = reader;
   }
 
   handle(method: unknown, params: unknown): Decision<unknown> {
@@ -71,8 +84,13 @@ export class WorkService {
       const issue = parsed.error.issues[0]!;
       return deny(ReasonCode.INVALID_ARGUMENT, `${issue.path.join(".") || "request"}: ${issue.message}`);
     }
+    const writes = method !== "work.list" && method !== "work.show";
+    const before = writes ? this.#openStepIds() : null;
     const answer = this.#dispatch(method as WorkMethod, parsed.data as Record<string, unknown>);
-    if (answer.allowed && method !== "work.list" && method !== "work.show") this.#deliver();
+    if (answer.allowed && before !== null) {
+      this.#deliver();
+      this.#opened(before);
+    }
     return answer;
   }
 
@@ -81,12 +99,19 @@ export class WorkService {
       "work.add": () => {
         const project = this.#project(p["project"] as string);
         if (!project.allowed) return project;
+        let repositoryId: string | undefined;
+        if (p["repo"] !== undefined) {
+          const repo = this.#repository(p["repo"] as string);
+          if (!repo.allowed) return repo;
+          repositoryId = repo.value;
+        }
         return this.#ledger.add({
           projectId: project.value,
           title: p["title"] as string,
           request: (p["request"] as string | undefined) ?? (p["title"] as string),
           ...(p["flow"] === undefined ? {} : { flow: p["flow"] as string }),
           ...(p["due"] === undefined ? {} : { dueAt: p["due"] as string }),
+          ...(repositoryId === undefined ? {} : { repositoryId }),
         });
       },
       "work.list": () => this.#list(p),
@@ -194,6 +219,29 @@ export class WorkService {
     } catch (error) {
       process.stderr.write(`work: the delivery pass after a write failed and is retried on the next pass: ${error instanceof Error ? error.message : String(error)}\n`);
     }
+  }
+
+  #openStepIds(): Set<string> {
+    return new Set(this.#db.all<{ id: string }>("SELECT id FROM work_steps WHERE ended_at IS NULL").map((row) => row.id));
+  }
+
+  /** The steps this write opened, cascades included, told to the reader; a failure is the periodic read's to make good. */
+  #opened(before: Set<string>): void {
+    if (this.#reader === null) return;
+    try {
+      this.#reader.stepsOpened([...this.#openStepIds()].filter((id) => !before.has(id)));
+    } catch (error) {
+      process.stderr.write(`work: the read after a write could not be asked for and the periodic read makes it: ${error instanceof Error ? error.message : String(error)}\n`);
+    }
+  }
+
+  /** A registered GitHub repository by `owner/name`, whichever project it belongs to; the ledger decides whether it takes the work. */
+  #repository(name: string): Decision<string> {
+    const row = this.#db.get<{ repository_id: string }>(
+      "SELECT repository_id FROM repositories WHERE lower(identity) = lower(?) AND retired_at IS NULL ORDER BY created_at, repository_id LIMIT 1",
+      [`github:${name}`],
+    );
+    return row ? allow(ReasonCode.OK, row.repository_id) : deny(ReasonCode.NOT_FOUND, `there is no registered repository ${name}`);
   }
 
   /** A project by id, or by name when exactly one has it. */
