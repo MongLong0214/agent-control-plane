@@ -14,6 +14,8 @@ export interface EngineGitHub {
   pull(owner: string, name: string, pr: number, signal?: AbortSignal): Promise<Read<PullRequest>>;
   files(owner: string, name: string, pr: number, signal?: AbortSignal): Promise<Read<string[]>>;
   methods(owner: string, name: string, signal?: AbortSignal): Promise<Read<Record<MergeMethod, boolean>>>;
+  /** GitHub's `mergeable_state` of the pull request: `behind` where the base moved on and the branch must be brought up to date. */
+  mergeState(owner: string, name: string, pr: number, signal?: AbortSignal): Promise<Read<string>>;
   /** `gh pr merge`; what it says is kept for a person, the result is read from the pull request. */
   merge(owner: string, name: string, pr: number, method: MergeMethod, head: string, message: { title: string; body: string }, signal?: AbortSignal): Promise<GhResult>;
 }
@@ -65,6 +67,12 @@ export class GhEngineGitHub implements EngineGitHub {
     } catch {
       return { ok: false, reason: "the repository's merge settings did not read as JSON" };
     }
+  }
+
+  async mergeState(owner: string, name: string, pr: number, signal?: AbortSignal): Promise<Read<string>> {
+    const result = await this.#exec(["api", `repos/${owner}/${name}/pulls/${pr}`, "--jq", ".mergeable_state"], withSignal(SMALL, signal));
+    const failure = failureOf(result);
+    return failure === null ? { ok: true, value: result.stdout.trim() } : { ok: false, reason: failure };
   }
 
   merge(owner: string, name: string, pr: number, method: MergeMethod, head: string, message: { title: string; body: string }, signal?: AbortSignal): Promise<GhResult> {

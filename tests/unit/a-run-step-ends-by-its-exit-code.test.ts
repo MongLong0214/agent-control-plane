@@ -135,7 +135,8 @@ describe("the run step", () => {
     expect(world.item(id).state).toBe("done");
     expect(records(world)).toHaveLength(2);
     expect(String(world.item(id).vars["run_log"])).toContain("second run");
-    const problems = world.db.all<{ problem: string }>("SELECT json_extract(evidence_json, '$.problem') AS problem FROM audit_events WHERE kind = 'WORK_PROBLEM'");
-    expect(problems.map((row) => row.problem)).toEqual([`w1.2 runs again: its supervisor ${first.pid} is gone without a result`]);
+    // A failure the engine tries again is kept on the effect and said in the log, not written on the step for the CEO.
+    expect(world.db.all("SELECT 1 FROM audit_events WHERE kind = 'WORK_PROBLEM'")).toEqual([]);
+    expect(world.problems).toContain(`run for w1.2 failed and is tried again: started 2 times: its supervisor ${first.pid} is gone without a result`);
   });
 });
