@@ -7,14 +7,14 @@ import type { WorkEffect, WorkItem, WorkLedger } from "./ledger.ts";
 
 /**
  * Notices to the owner (docs/prd/FLOW_ENGINE_PRD.md §9, §13.10): the effects `tell_done`, `tell_dropped`, `tell_merged`,
- * `tell_stuck` and `tell_late`, one Telegram message each through `hermes send`. No model is called.
+ * `tell_stuck`, `tell_problem` and `tell_late`, one Telegram message each through `hermes send`. No model is called.
  *
  * Each effect is started before it is sent and finished after the send succeeded; one found started after a restart is sent
  * again, since a second notice is better than none. A send that fails is tried again after a pause that grows to 15 minutes,
  * and each distinct reason is reported once. A stuck or late notice whose step or item ended before it went out is dropped.
  */
 
-export const NOTICE_KINDS: ReadonlySet<string> = new Set(["tell_done", "tell_dropped", "tell_merged", "tell_stuck", "tell_late"]);
+export const NOTICE_KINDS: ReadonlySet<string> = new Set(["tell_done", "tell_dropped", "tell_merged", "tell_stuck", "tell_problem", "tell_late"]);
 
 /** What a send answered: null when it went out, else why not. */
 export type NoticeSend = (program: string, text: string) => Promise<string | null>;
@@ -158,7 +158,7 @@ export class OwnerNotices {
   /** A late notice for an item that ended, or a stuck one for a step that closed, says nothing true any more. */
   #stillTrue(effect: WorkEffect, item: WorkItem | null): boolean {
     if (effect.kind === "tell_late") return item?.state === "open";
-    if (effect.kind === "tell_stuck") return item?.open?.id === effect.stepId;
+    if (effect.kind === "tell_stuck" || effect.kind === "tell_problem") return item?.open?.id === effect.stepId;
     return true;
   }
 
@@ -200,10 +200,22 @@ export class OwnerNotices {
       case "tell_stuck": {
         const minutes = typeof input["minutes"] === "number" ? input["minutes"] : 0;
         lines.push(`${name} — ${duration(minutes)}째 소식이 없습니다.`);
-        const holder = input["holder"] === "CEO" ? "CEO" : String(input["holder"] ?? "담당자");
-        lines.push(input["why"] === "unseen"
-          ? `${holder}에게 보낸 질문이 보이지 않았습니다. 세션이나 채널이 죽었을 수 있습니다.`
-          : `${holder}에게 물었지만 답이 없습니다.`);
+        const holder = String(input["holder"] ?? "담당자");
+        const why = {
+          quiet: `${holder}에게 물었지만 답이 없습니다.`,
+          unseen: `${holder}에게 보낸 질문이 보이지 않았습니다. 세션이나 채널이 죽었을 수 있습니다.`,
+          dead: `${holder}의 세션 프로세스가 죽어 질문이 보이지 않습니다.`,
+          unheld: `이 단계를 맡은 세션이 없습니다(${holder}).`,
+          ceo: `CEO에게 ${shortTime(String(input["toldAt"] ?? ""))}에 알렸지만 그 뒤로도 소식이 없습니다. 맡은 쪽: ${holder}`,
+        }[String(input["why"])] ?? `${holder}에게 물었지만 답이 없습니다.`;
+        lines.push(input["noCeo"] === true ? `${why} 알릴 CEO가 없어 소유자에게 보냅니다.` : why);
+        break;
+      }
+      case "tell_problem": {
+        const problems = Array.isArray(input["problems"]) ? (input["problems"] as { text?: unknown }[]).map((one) => String(one.text ?? "")) : [];
+        lines.push(`${name} — 막혔다고 적었습니다.`);
+        for (const problem of problems) lines.push(`문제: ${problem}`);
+        lines.push(`맡은 쪽: ${String(input["holder"] ?? "담당자")}${input["noCeo"] === true ? ". 알릴 CEO가 없어 소유자에게 보냅니다." : ""}`);
         break;
       }
       case "tell_late": {

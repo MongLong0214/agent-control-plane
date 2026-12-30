@@ -89,7 +89,7 @@ import { WorkService } from "../flow/work-service.ts";
 import { EngineSettings } from "../flow/engine-settings.ts";
 import { OwnerNotices } from "../flow/owner-notices.ts";
 import { ghTipReader } from "../flow/pr-reader.ts";
-import { ctoActivity, roleActivity } from "../flow/session-activity.ts";
+import { ctoActivity, roleActivity, roleProcessGone } from "../flow/session-activity.ts";
 import { StallWatch } from "../flow/stall.ts";
 import { WebhookServer } from "../flow/webhook.ts";
 import { WorkRuns } from "../flow/work-runs.ts";
@@ -968,10 +968,15 @@ export class ControlPlane {
         },
       });
       this.stepDelivery = new StepDelivery({ db: this.db, clock: this.clock, outbox: this.outbox, ledger: this.work, flows: this.flows });
-      // After a write the owner's notice it made goes out at once, not at the next tick.
+      // After a write the owner's notice and a problem's message it made go out at once, not at the next tick.
       const afterWrite = {
         deliverOpenSteps: () => {
           const pass = this.stepDelivery.deliverOpenSteps();
+          try {
+            this.stall.tellProblems();
+          } catch {
+            // The next tick tells it.
+          }
           void this.ownerNotices.run().catch(() => undefined);
           return pass;
         },
@@ -994,6 +999,7 @@ export class ControlPlane {
         db: this.db, clock: this.clock, outbox: this.outbox, ledger: this.work, delivery: this.stepDelivery, runs: this.workRuns,
         settings: () => this.engineSettings.current(),
         activity: (roleKey) => roleActivity(this.db, roleKey),
+        gone: (roleKey) => roleProcessGone(this.db, roleKey),
       });
       this.ownerNotices = new OwnerNotices({ db: this.db, clock: this.clock, ledger: this.work, program: () => this.engineSettings.current().hermes });
       this.webhook = new WebhookServer({ stateDir, readNow: (repository) => this.prReader.readNow(repository) });

@@ -661,6 +661,9 @@ describe("the board after the final review", () => {
     at(250 * MINUTE);
     expect(w.stall.stuck().map((one) => [one.item, one.why])).toEqual([[asked.id, "quiet"], [unseen.id, "unseen"]]);
     value(w.core.bindings.revoke(roleKeyFor(Role.PRIMARY_CTO, { projectId: "p2" }), "test: the session is gone"));
+    // For the first ten minutes the role is only changing hands.
+    expect(w.stall.stuck()).toEqual([]);
+    at(261 * MINUTE);
     expect(w.stall.stuck().map((one) => [one.item, one.why])).toEqual([[asked.id, "gone"], [unseen.id, "gone"]]);
     brief = source.brief().text;
     expect(brief).toContain("맡은 세션 없음");
