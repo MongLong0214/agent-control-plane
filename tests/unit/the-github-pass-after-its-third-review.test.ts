@@ -30,6 +30,27 @@ describe("1: a merge that came before a changed request", () => {
     expect(w.item(item.id)).toMatchObject({ state: "done", evidence: "pr:7" });
     expect(w.ledger.list().filter((one) => one.state === "open").map((one) => one.request)).toEqual(["also fix logout"]);
   });
+
+  it("does the same for a pull request that named the item while it had another one", async () => {
+    const w = await flowWorld();
+    const item = w.atBuild("login");
+    w.clock.advance(MINUTE);
+    w.pull(7, { headRefName: `feat/w${item.id}`, committedDate: w.clock.nowIso() });
+    await w.pass();
+    expect(w.item(item.id)).toMatchObject({ node: "ci", pr: 7 });
+    w.pull(8, { headRefName: `feat/w${item.id}-again`, committedDate: w.clock.nowIso() });
+    await w.pass();
+    w.clock.advance(MINUTE);
+    w.pull(8, { state: "MERGED", mergedAt: w.clock.nowIso() });
+    w.clock.advance(10 * MINUTE);
+    const edited = value(w.ledger.edit(item.id, "also fix logout"));
+    value(w.ledger.done(edited.open!.id, "one"));
+    w.pull(7, { state: "CLOSED" });
+    await w.pass();
+    await w.pass();
+    expect(w.item(item.id)).toMatchObject({ state: "done", evidence: "pr:8" });
+    expect(w.ledger.list().filter((one) => one.state === "open").map((one) => one.request)).toEqual(["also fix logout"]);
+  });
 });
 
 describe("2: a pull request merged before the item existed", () => {
