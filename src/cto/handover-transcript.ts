@@ -20,6 +20,8 @@ export interface Transcript {
   uses: TranscriptUse[];
   /** Tool results, by tool use id, for the calls whose result names a task: Agent, Task, Monitor, CronCreate, SendMessage, a background or moved Bash. */
   results: Map<string, string>;
+  /** When each of those results came: for a command moved to the background, when it went there. */
+  resultsAt: Map<string, string>;
   /** Terminal task notifications, by tool use id and by task id, oldest first: a resumed subagent ends more than once. */
   ends: Map<string, TaskEnd[]>;
   owner: Array<{ at: string; text: string }>;
@@ -34,6 +36,8 @@ export interface Transcript {
   /** The last entry of the main conversation: whether a turn is under way. */
   last: { type: string; stopReason: string | null; at: string } | null;
   compactions: number;
+  /** When the conversation began: its first entry with a time. */
+  first: string | null;
   /** When the conversation was last told, on a resume, what its previous process left unfinished. */
   resumedAt: string | null;
 }
@@ -41,6 +45,13 @@ export interface Transcript {
 const textOf = (content: unknown): string => (typeof content === "string" ? content
   : Array.isArray(content) ? content.map((block: { type?: unknown; text?: unknown }) => (block?.type === "text" && typeof block.text === "string" ? block.text : "")).join("\n") : "");
 
+/** What Claude Code and ACP wrap around text that is not the owner's own words: a command's echo, its output, a notice. */
+const NOT_OWNER_WRAPPERS = [
+  "<command-name>", "<command-message>", "<command-args>", "<local-command-stdout>", "<local-command-stderr>", "<local-command-caveat>",
+  "<bash-input>", "<bash-stdout>", "<bash-stderr>", "<system-reminder>", "<task-notification>", "<channel source=", "<cross-session-message",
+  "<user-memory-input>", "[Request interrupted by user", "[SYSTEM NOTIFICATION - NOT USER INPUT", "[Cross-session delivery notice",
+  "[Cross-session idle notice", "[Your previous response had no visible output",
+];
 /** A typed copy of a queued message (Claude Code writes both for some) lands within this of it. */
 const SAME_MESSAGE_MS = 10 * 60_000;
 const TASK_RESULT_TOOLS = new Set(["Agent", "Task", "Monitor", "CronCreate", "SendMessage"]);
@@ -82,19 +93,27 @@ export function* transcriptFileLines(path: string): Generator<string> {
 export const readTranscriptFile = (path: string, projectId: string): Transcript => parseTranscriptLines(transcriptFileLines(path), projectId);
 
 export const parseTranscriptLines = (lines: Iterable<string>, projectId: string): Transcript => {
-  const read: Transcript = { uses: [], results: new Map(), ends: new Map(), owner: [], channel: [], answered: new Set(), peers: [], said: [], prUrls: [], last: null, compactions: 0, resumedAt: null };
+  const read: Transcript = { uses: [], results: new Map(), resultsAt: new Map(), ends: new Map(), owner: [], channel: [], answered: new Set(), peers: [], said: [], prUrls: [], last: null, compactions: 0, resumedAt: null, first: null };
   const taskUses = new Set<string>();
+  /** The event ids each reply or acknowledgement names, by its tool use id, until its result says whether it went out. */
+  const replies = new Map<string, string[]>();
   const useNames = new Map<string, string>();
   const ghUses = new Set<string>();
   const channelSeen = new Set<string>();
-  const ownerSaid = (at: string, said: string): void => {
+  const ownerSource = new Map<{ at: string; text: string }, "queued" | "typed">();
+  const ownerSaid = (at: string, said: string, source: "queued" | "typed"): void => {
     const one = said.trim();
-    if (!one || /^[<[]/.test(one) || one.includes("<task-notification>") || one.includes("--- handoff ---") || one.startsWith(`You are ${projectId} CTO.`)
-      || one.startsWith(`You are ${projectId}'s CTO`) || one.startsWith("This session is being continued from a previous conversation")
+    // Only the wrappers Claude Code and ACP put around what is not the owner's words, by name: a message that merely begins
+    // with a bracket ("[중요] ...") or a paste is the owner's.
+    if (!one || NOT_OWNER_WRAPPERS.some((wrapper) => one.startsWith(wrapper)) || one.includes("<task-notification>") || one.includes("--- handoff ---")
+      || one.startsWith(`You are ${projectId} CTO.`) || one.startsWith(`You are ${projectId}'s CTO`) || one.startsWith("This session is being continued from a previous conversation")
       || one.startsWith("Another Claude session sent a message") || one.startsWith("ACP handover:")) return;
+    // Two rows are one message only when one is the queued copy of the other; the same words typed twice are two answers.
     const when = Date.parse(at);
-    if (read.owner.some((m) => m.text === one && Math.abs(Date.parse(m.at) - when) <= SAME_MESSAGE_MS)) return;
-    read.owner.push({ at, text: one });
+    if (read.owner.some((m) => m.text === one && ownerSource.get(m) !== source && Math.abs(Date.parse(m.at) - when) <= SAME_MESSAGE_MS)) return;
+    const message = { at, text: one };
+    ownerSource.set(message, source);
+    read.owner.push(message);
     read.said.push({ at, who: "owner", text: one });
   };
   const notifications = (at: string, said: string): void => {
@@ -135,6 +154,7 @@ export const parseTranscriptLines = (lines: Iterable<string>, projectId: string)
   for (const line of lines) {
     if (line.length === 0) continue;
     if (line.includes('"subtype":"compact_boundary"')) read.compactions += 1;
+    if (read.first === null) read.first = /"timestamp":"([^"]+)"/.exec(line)?.[1] ?? null;
     const assistant = line.includes('"type":"assistant"');
     const queued = line.includes('"queued_command"') || line.includes('"queue-operation"');
     const user = line.includes('"type":"user"');
@@ -162,9 +182,9 @@ export const parseTranscriptLines = (lines: Iterable<string>, projectId: string)
         if (TASK_RESULT_TOOLS.has(block.name) || block.name === "Bash") { taskUses.add(block.id); useNames.set(block.id, block.name); }
         // A gh command's output names real pull requests: kept, short.
         if (block.name === "Bash" && typeof input["command"] === "string" && /\bgh\s/.test(input["command"])) ghUses.add(block.id);
+        // A reply or acknowledgement answers its messages only once its tool result comes back without an error.
         if (block.name === "mcp__acp-buzz-channel__reply" || block.name === "mcp__acp-buzz-channel__acknowledge") {
-          if (typeof input["event_id"] === "string") read.answered.add(input["event_id"]);
-          for (const also of Array.isArray(input["also_answers"]) ? input["also_answers"] : []) if (typeof also === "string") read.answered.add(also);
+          replies.set(block.id, [input["event_id"], ...(Array.isArray(input["also_answers"]) ? input["also_answers"] : [])].filter((id): id is string => typeof id === "string"));
         }
         if (block.name === "SendMessage" && typeof input["to"] === "string") {
           read.peers.push({ at, direction: "out", address: input["to"], text: String(input["message"] ?? input["summary"] ?? "") });
@@ -182,17 +202,21 @@ export const parseTranscriptLines = (lines: Iterable<string>, projectId: string)
       notifications(at, said);
       channelMessages(at, said);
       peerIn(at, said);
-      if (entry.attachment.origin?.kind === "human") ownerSaid(at, said);
+      if (entry.attachment.origin?.kind === "human") ownerSaid(at, said, "queued");
       continue;
     }
     if (entry.type !== "user") continue;
     if (Array.isArray(content)) {
-      for (const block of content as Array<{ type?: unknown; tool_use_id?: unknown; content?: unknown }>) {
+      for (const block of content as Array<{ type?: unknown; tool_use_id?: unknown; content?: unknown; is_error?: unknown }>) {
+        if (block?.type === "tool_result" && typeof block.tool_use_id === "string" && block.is_error !== true) for (const id of replies.get(block.tool_use_id) ?? []) read.answered.add(id);
         if (block?.type !== "tool_result" || typeof block.tool_use_id !== "string" || !taskUses.has(block.tool_use_id)) continue;
         const result = textOf(block.content);
         // A Bash result is kept only when it names a background job: most are long output nobody needs here.
         const bash = useNames.get(block.tool_use_id) === "Bash";
-        if (!bash || result.includes("running in background with ID:") || MOVED_TO_BACKGROUND.test(result)) read.results.set(block.tool_use_id, result);
+        if (!bash || result.includes("running in background with ID:") || MOVED_TO_BACKGROUND.test(result)) {
+          read.results.set(block.tool_use_id, result);
+          read.resultsAt.set(block.tool_use_id, at);
+        }
         else if (ghUses.has(block.tool_use_id)) read.results.set(block.tool_use_id, result.slice(0, 4_096));
         // Only the pull request links of other output are kept: the output itself can be megabytes.
         if (bash) for (const match of result.matchAll(/github\.com\/([A-Za-z0-9-]+\/[A-Za-z0-9._-]+)\/pull\/(\d+)/g)) read.prUrls.push({ useId: block.tool_use_id, repo: match[1]!, number: Number(match[2]) });
@@ -208,7 +232,7 @@ export const parseTranscriptLines = (lines: Iterable<string>, projectId: string)
       : Array.isArray(content) && !(content as Array<{ type?: unknown }>).some((block) => block?.type === "tool_result") ? textOf(content) : "";
     if (typed.startsWith("ACP handover: this conversation was resumed")) read.resumedAt = at;
     const kind = entry.origin?.kind;
-    if (entry.isMeta !== true && entry.isCompactSummary !== true && (kind === undefined || kind === "human")) ownerSaid(at, typed);
+    if (entry.isMeta !== true && entry.isCompactSummary !== true && (kind === undefined || kind === "human")) ownerSaid(at, typed, "typed");
   }
   read.owner.sort((a, b) => a.at.localeCompare(b.at));
   read.said.sort((a, b) => a.at.localeCompare(b.at));

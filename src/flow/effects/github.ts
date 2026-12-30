@@ -51,7 +51,7 @@ export class GhEngineGitHub implements EngineGitHub {
   }
 
   async files(owner: string, name: string, pr: number, signal?: AbortSignal): Promise<Read<string[]>> {
-    const result = await this.#exec(["api", "--paginate", `repos/${owner}/${name}/pulls/${pr}/files?per_page=100`, "--jq", ".[].filename"], withSignal(FILES, signal));
+    const result = await this.#exec(["api", "--paginate", `repos/${owner}/${name}/pulls/${pr}/files?per_page=100`, "--jq", ".[] | .filename, (.previous_filename // empty)"], withSignal(FILES, signal));
     const failure = failureOf(result);
     return failure === null ? { ok: true, value: result.stdout.split("\n").filter((line) => line !== "") } : { ok: false, reason: failure };
   }

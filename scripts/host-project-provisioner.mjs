@@ -11,7 +11,7 @@ import { OwnRoleRefused, publishOwnRole } from '../src/buzz/own-role-change.ts';
 import { canonicalJson } from '../src/core/digest.ts';
 import { readProcessStartToken } from '../src/core/process-argv.ts';
 import { channelEmittedBy, confirmChannelStartup, ctoCommandLine, firstPromptFileOf, freshSocketOf, tmuxChannelDriver, trustLaunchFolder } from '../src/runtime/cto-channel-launch.ts';
-import { resumeNotice } from '../src/cto/handover-resume.ts';
+import { resumeNotice, resumeNoticeFileOf, resumeNoticePrompt } from '../src/cto/handover-resume.ts';
 import { assertNoOtherCtoProcess, ctoRoleScope, unreadableScopeVerdict } from '../src/cto/one-cto-per-project.ts';
 import { formatHostProvisionerReason, hostProvisionerReason, hostReasonKind, hostRefusalText, recordedResidentExitStatus } from '../src/runtime/host-provisioner-reason.ts';
 const home = process.env.HOME;
@@ -750,7 +750,10 @@ try {
         // A conversation `cto relaunch --fresh` started opens with the handover put together for it; a resumed one with what
         // its previous process left unfinished, when anything was.
         let handover = null; try {handover = !resumes && tookOverFrom ? readFileSync(firstPromptFileOf(state,tookOverFrom),'utf8') : null;} catch { /* none */ }
-        const notice = resumes ? resumeNotice(transcript,a.projectId) : null;
+        // What its previous process left unfinished goes to a 0600 file the first message names: argv is readable by any process.
+        const noticeText = resumes ? resumeNotice(transcript,a.projectId) : null;
+        if (noticeText !== null) atomic(resumeNoticeFileOf(state,a.sessionUuid),noticeText,0o600);
+        const notice = noticeText === null ? null : resumeNoticePrompt(resumeNoticeFileOf(state,a.sessionUuid));
         const prompt = handover ?? notice ?? (resumes ? null : `You are ${a.projectId} CTO. Connect to acp-cto, read role_dispatch_pending, and acknowledge the bootstrap handoff with handoff_ack. The handoff contains the approved genesis bytes and product intent.`);
         // Two processes cannot serve one messaging socket: a conversation that took over has its own.
         const socketPath = tookOverFrom ? freshSocketOf(state,a.projectId,a.sessionUuid) : a.socketPath;

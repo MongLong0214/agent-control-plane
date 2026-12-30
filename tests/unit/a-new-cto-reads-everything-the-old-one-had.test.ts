@@ -73,6 +73,7 @@ const bigTranscript = (dir: string, work: string): { path: string; owners: strin
   entries.push(
     channel(at(base, 5), "ceo", "msg_a", ROOM, "e".repeat(64), "@cto ship the parser by Friday"),
     tool(at(base, 6), "toolu_reply", "mcp__acp-buzz-channel__reply", { room: ROOM, event_id: "e".repeat(64), kind: "report", text: "on it" }),
+    result(at(base, 6), "toolu_reply", "posted"),
     channel(at(base, 500), "ceo", "msg_b", ROOM, "f".repeat(64), "@cto ruling: drop the old flag, no migration"),
     channel(at(base, 520), "owner", "msg_c", ROOM, "a".repeat(64), "do not deploy before 9"),
     tool(at(base, 530), "toolu_git", "Bash", { command: `cd ${work} && git checkout -b feature-x && git commit -am wip && gh pr view 12` }, work),

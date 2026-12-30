@@ -13,6 +13,8 @@ import { answer, type FakeGitHub, type FakePull } from "./fake-gh.ts";
 
 export type MergePull = FakePull & {
   files?: string[];
+  /** Where files were moved from: GitHub's `previous_filename` of a renamed file. */
+  movedFrom?: string[];
   /** GitHub's `mergeable_state`; `clean` when absent. `behind` refuses a merge until the branch is brought up to date. */
   mergeState?: string;
   /** How it was merged: the method, subject and body `gh pr merge` was given. */
@@ -41,7 +43,9 @@ export const mergeAnswer = (gh: MergeGitHub, args: readonly string[]): GhResult 
     const files = /^repos\/([^/]+\/[^/]+)\/pulls\/(\d+)\/files/u.exec(rest[1] ?? "");
     if (files) {
       const pull = gh.repositories[files[1]!]?.find((one) => one.number === Number(files[2]));
-      return pull ? ok((pull.files ?? []).map((path) => `${path}\n`).join("")) : fail("gh: Not Found (HTTP 404)");
+      // What `--jq` picks: a file's old name only when the expression asks for `previous_filename`, as GitHub's API answers.
+      const old = (after(rest, "--jq") ?? "").includes("previous_filename") ? pull?.movedFrom ?? [] : [];
+      return pull ? ok([...(pull.files ?? []), ...old].map((path) => `${path}\n`).join("")) : fail("gh: Not Found (HTTP 404)");
     }
     const one = /^repos\/([^/]+\/[^/]+)\/pulls\/(\d+)$/u.exec(rest[1] ?? "");
     if (one && rest.includes("--jq")) {
