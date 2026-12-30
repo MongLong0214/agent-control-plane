@@ -21,6 +21,8 @@ export interface CheckRun {
   runId: number | null;
   /** The workflow that run is of: two workflows may have a job of the same name. */
   workflowId: number | null;
+  /** The app that made the check: two CI apps may each have a check of the same name. */
+  appId?: number | null;
   url: string | null;
 }
 
@@ -47,6 +49,10 @@ export interface PullRequest {
   title: string;
   body: string;
   createdAt: string;
+  /** When it merged; null or absent when it did not. */
+  mergedAt?: string | null;
+  /** When the head commit was made (its committer date); null or absent when GitHub did not say. */
+  committedAt?: string | null;
   author: string | null;
   /** The checks of the head commit: [] when it has none, null when they could not be read for that commit. */
   checks: Check[] | null;
@@ -73,11 +79,11 @@ type Class = "good" | "failed" | "unstarted" | "cancelled" | "pending";
 
 const at = (time: string | null): number => (time === null ? Number.POSITIVE_INFINITY : Date.parse(time));
 
-/** The latest attempt of each check of each workflow: the one started last, one not started yet counting as the latest. */
+/** The latest attempt of each check of each app and workflow: the one started last, one not started yet counting as the latest. */
 const latest = (checks: readonly Check[]): Check[] => {
   const kept = new Map<string, Check>();
   for (const check of checks) {
-    const key = check.kind === "check" ? `check:${check.workflowId ?? ""}:${check.name}` : `status:${check.context}`;
+    const key = check.kind === "check" ? `check:${check.appId ?? ""}:${check.workflowId ?? ""}:${check.name}` : `status:${check.context}`;
     const before = kept.get(key);
     const time = check.kind === "check" ? check.startedAt : check.createdAt;
     const beforeTime = before === undefined ? null : before.kind === "check" ? before.startedAt : before.createdAt;
