@@ -290,6 +290,19 @@ checkout keeps blocking startup until the checkout is restored.
 To go back to an earlier generation, `upgrade --app-root <that generation>`; when the database moved
 past what that generation opens, put back the copy of the stopped database the deployment kept first.
 
+**A code-only update** to a commit of main is `scripts/deploy.sh`, run from a checkout of this repository:
+
+```bash
+scripts/deploy.sh prepare <full sha>   # stops nothing: builds ~/.agent-control-plane/runtime/generation-<sha8>, waits for main's checks
+scripts/deploy.sh switch <full sha>    # stops, keeps the stopped database, starts the new generation, watches it a minute
+```
+
+`prepare` refuses a commit that changes `src/db/schema.sql` or `SCHEMA_VERSION`, and opens a copy of the live database
+with the new build when `src/db` changed. When the new generation does not start or does not hold for the minute,
+`switch` starts the old one again on the database as it is and exits 1; exit 2 means the old one did not start either.
+The build log and the stopped database stay in `~/.agent-control-plane/deploys/<sha8>` (`ACP_DEPLOY_KEEP`); the
+checkout is `ACP_DEPLOY_SOURCE` and the node `ACP_NODE_PATH` when they are not this one and the one on PATH.
+
 `uninstall` removes only the LaunchAgent plist and launcher. It intentionally leaves the
 database and backups intact.
 
