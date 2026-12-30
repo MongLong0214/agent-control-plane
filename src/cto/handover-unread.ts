@@ -1,4 +1,4 @@
-import { parseTranscriptLines } from "./handover-transcript.ts";
+import { type Transcript, parseTranscriptLines, transcriptFileLines } from "./handover-transcript.ts";
 
 /**
  * What the owner typed that a conversation never took in. Claude Code (2.1.323) records a message typed while a turn runs
@@ -48,6 +48,24 @@ export const unreadOwnerMessages = (lines: Iterable<string>, projectId: string):
     if (newest >= 0) waiting.splice(newest, 1);
   }
   return waiting.map((at) => ({ at }));
+};
+
+/**
+ * A transcript read once: what the reader makes of it and what the owner typed that it never read, from the same lines, so
+ * nothing written between two reads falls out of both or stands in both. `each` sees every line as it goes by.
+ */
+export const readTranscriptWithUnread = (path: string, projectId: string, each?: (line: string) => void): { read: Transcript; unread: UnreadOwnerMessage[] } => {
+  const kept: string[] = [];
+  function* lines(): Generator<string> {
+    for (const line of transcriptFileLines(path)) {
+      // Only these can be the owner's or a waiting message, as unreadOwnerMessages reads them: the rest is not held.
+      if (line.includes('"queue-operation"') || line.includes('"human"')) kept.push(line);
+      each?.(line);
+      yield line;
+    }
+  }
+  const read = parseTranscriptLines(lines(), projectId);
+  return { read, unread: unreadOwnerMessages(kept, projectId) };
 };
 
 /** The line that names one, for the new CTO, a resumed one, or the owner. */
