@@ -1,11 +1,19 @@
 import { createConnection } from "node:net";
 
+import { briefText, changesText, type BriefChange, type BriefProject } from "../flow/board.ts";
+
 /**
  * `agentctl work` (docs/prd/FLOW_ENGINE_PRD.md §12): one JSON line to `agentcpd.work.sock`, the answer printed. It never
  * opens the database; with no daemon it says so and exits 1. `list` and `show` print a short table, or JSON with `--json`.
  */
 
 export const WORK_USAGE = `agentctl work add "<title>" --project <id|name> [--repo <owner/name>] [--flow code] [--due <time>] [--request -|<text>]
+    [--goal "<name>"] [--goal-due <time>] [--issue 12] [--set pr=12]...
+agentctl work plan "<title>" --project <id|name> [--goal "<name>"] [--goal-due <time>] [--before w12] [--after w3]... [--issue 12]
+    [--flow f] [--repo <owner/name>] [--due <time>] [--request -|<text>]
+agentctl work plan w12 [--before w9]          move a planned item; to the end without --before
+agentctl work start w12
+agentctl work brief [--since <n>] [--limit <n>]
 agentctl work list [--project <id|name>] [--waiting owner|ceo|cto] [--all]
 agentctl work show w12 [--full]
 agentctl work edit w12 --request -|<text>
@@ -25,7 +33,7 @@ export interface WorkCommandIo {
   readStdin: () => Promise<string>;
 }
 
-interface Answer {
+export interface Answer {
   allowed: boolean;
   reasonCode: string;
   message?: string;
@@ -76,9 +84,9 @@ const setValue = (raw: string): [string, unknown] => {
 };
 
 /** `sent` says whether the request left: with no answer after that, the daemon may still have done it. */
-type Unreachable = { unreachable: string; sent: boolean };
+export type Unreachable = { unreachable: string; sent: boolean };
 
-const exchange = (socketPath: string, request: { method: string; params: Record<string, unknown> }): Promise<Answer | Unreachable> =>
+export const exchange = (socketPath: string, request: { method: string; params: Record<string, unknown> }): Promise<Answer | Unreachable> =>
   new Promise((resolve) => {
     const socket = createConnection(socketPath);
     let received = "";
@@ -158,11 +166,32 @@ const summary = (value: Row): string => {
   ].join("\n");
 };
 
-const build = async (args: readonly string[], io: WorkCommandIo): Promise<{ method: string; params: Record<string, unknown>; json: boolean; view: "list" | "show" | "write" }> => {
+/** `--goal`, `--goal-due` and `--issue`, shared by add and plan. */
+const roadmapParams = (p: ReturnType<typeof parse>): Record<string, unknown> => {
+  const goal = p.one("--goal");
+  const goalDue = p.one("--goal-due");
+  const issue = p.one("--issue");
+  if (issue !== undefined && !/^\d+$/u.test(issue)) throw new Usage("--issue takes an issue number");
+  return { ...(goal ? { goal } : {}), ...(goalDue ? { goalDue } : {}), ...(issue ? { issue: Number(issue) } : {}) };
+};
+
+const count = (value: string | undefined, name: string): number | undefined => {
+  if (value === undefined) return undefined;
+  if (!/^\d+$/u.test(value)) throw new Usage(`${name} takes a number`);
+  return Number(value);
+};
+
+/** The brief as text: the projects within the budget, or the changes and the number to ask from next. */
+const briefView = (value: Row): string => {
+  if (Array.isArray(value["changes"])) return changesText(value["changes"] as BriefChange[], Number(value["omitted"]), Number(value["last"]));
+  return `${briefText(value["projects"] as BriefProject[]).text}\n다음: agentctl work brief --since ${str(value["last"])}`;
+};
+
+const build = async (args: readonly string[], io: WorkCommandIo): Promise<{ method: string; params: Record<string, unknown>; json: boolean; view: "list" | "show" | "write" | "brief" }> => {
   const [sub, ...rest] = args;
   const request = async (value: string | undefined): Promise<string | undefined> => (value === "-" ? (await io.readStdin()).trim() : value);
   if (sub === "add") {
-    const p = parse(rest, ["--project", "--repo", "--flow", "--due", "--request"], ["--json"]);
+    const p = parse(rest, ["--project", "--repo", "--flow", "--due", "--request", "--goal", "--goal-due", "--issue", "--set"], ["--json"]);
     if (p.positional.length !== 1) throw new Usage("work add takes one title");
     const project = p.one("--project");
     if (project === undefined) throw new Usage("work add needs --project");
@@ -170,7 +199,52 @@ const build = async (args: readonly string[], io: WorkCommandIo): Promise<{ meth
     const flow = p.one("--flow");
     const due = p.one("--due");
     const text = await request(p.one("--request"));
-    return { method: "work.add", params: { title: p.positional[0], project, ...(repo ? { repo } : {}), ...(flow ? { flow } : {}), ...(due ? { due } : {}), ...(text ? { request: text } : {}) }, json: p.flag("--json"), view: "write" };
+    const set = Object.fromEntries(p.all("--set").map(setValue));
+    return {
+      method: "work.add",
+      params: {
+        title: p.positional[0], project, ...(repo ? { repo } : {}), ...(flow ? { flow } : {}), ...(due ? { due } : {}), ...(text ? { request: text } : {}),
+        ...roadmapParams(p), ...(Object.keys(set).length > 0 ? { set } : {}),
+      },
+      json: p.flag("--json"),
+      view: "write",
+    };
+  }
+  if (sub === "plan") {
+    const p = parse(rest, ["--project", "--repo", "--flow", "--due", "--request", "--goal", "--goal-due", "--issue", "--before", "--after"], ["--json"]);
+    if (p.positional.length !== 1) throw new Usage("work plan takes one title, or one item to move like w12");
+    const before = p.one("--before");
+    const moving = /^w\d+$/u.test(p.positional[0]!);
+    if (moving) return { method: "work.plan", params: { item: p.positional[0], ...(before ? { before } : {}) }, json: p.flag("--json"), view: "write" };
+    const project = p.one("--project");
+    if (project === undefined) throw new Usage("work plan needs --project");
+    const repo = p.one("--repo");
+    const flow = p.one("--flow");
+    const due = p.one("--due");
+    const text = await request(p.one("--request"));
+    const after = p.all("--after");
+    return {
+      method: "work.plan",
+      params: {
+        title: p.positional[0], project, ...(repo ? { repo } : {}), ...(flow ? { flow } : {}), ...(due ? { due } : {}), ...(text ? { request: text } : {}),
+        ...(before ? { before } : {}), ...(after.length > 0 ? { after } : {}), ...roadmapParams(p),
+      },
+      json: p.flag("--json"),
+      view: "write",
+    };
+  }
+  if (sub === "start") {
+    const p = parse(rest, [], ["--json"]);
+    if (p.positional.length !== 1) throw new Usage("work start takes one item, like w12");
+    return { method: "work.start", params: { item: p.positional[0] }, json: p.flag("--json"), view: "write" };
+  }
+  if (sub === "brief") {
+    const p = parse(rest, ["--since", "--limit"], ["--json"]);
+    if (p.positional.length !== 0) throw new Usage("work brief takes no item");
+    const since = count(p.one("--since"), "--since");
+    const limit = count(p.one("--limit"), "--limit");
+    if (limit !== undefined && since === undefined) throw new Usage("--limit goes with --since");
+    return { method: "work.brief", params: { ...(since === undefined ? {} : { since }), ...(limit === undefined ? {} : { limit }) }, json: p.flag("--json"), view: "brief" };
   }
   if (sub === "list") {
     const p = parse(rest, ["--project", "--waiting"], ["--json", "--all"]);
@@ -261,6 +335,6 @@ export const runWorkCommand = async (args: readonly string[], io: WorkCommandIo)
     return 1;
   }
   const value = answer.value;
-  io.stdout.write(`${built.view === "list" ? listTable(value as Row[]) : built.view === "show" ? showTable(value as Row) : summary(value as Row)}\n`);
+  io.stdout.write(`${built.view === "list" ? listTable(value as Row[]) : built.view === "show" ? showTable(value as Row) : built.view === "brief" ? briefView(value as Row) : summary(value as Row)}\n`);
   return 0;
 };
