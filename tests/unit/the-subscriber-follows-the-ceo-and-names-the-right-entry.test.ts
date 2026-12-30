@@ -68,6 +68,59 @@ describe("the live subscription after a change of CEO", () => {
   });
 });
 
+describe("a refresh of the live subscription that fails", () => {
+  const CEO = "a".repeat(64);
+  for (const fault of ["a failed read of the CEO", "a failed socket write"] as const) {
+    it(`${fault}: nothing leaves rejudge, and the CEO is in the live request by the next pass`, async () => {
+      let bound = fault === "a failed read of the CEO";
+      let reads = 0;
+      let failWrite = fault === "a failed socket write";
+      let live: string[] = [];
+      const handle = startBuzzMentionSubscriber({
+        config: { relayUrl: "wss://relay.test", identities: [{ privateKeyFile: keyFile(), encoding: "hex", rooms: ["room"] }] },
+        registry: { primaryCtoBindingFor: (buzzActorId) => ({ buzzActorId, roleKey: "PRIMARY_CTO:demo", room: "room" }) },
+        sink: { admit: async () => "DURABLE" },
+        ceoAuthors: () => {
+          // The second read of the CEO fails: a request built from one read and remembered from another would differ.
+          if (fault === "a failed read of the CEO" && ++reads === 2) throw new Error("registry not available");
+          return bound ? [CEO] : [];
+        },
+        openSocket: (_url, socket) => {
+          queueMicrotask(() => socket.onFrame(JSON.stringify(["AUTH", "challenge"])));
+          return {
+            close: () => undefined,
+            send: (raw) => {
+              const [op, data, ...filters] = JSON.parse(raw) as [string, { id: string }, ...Array<{ limit?: number; authors?: string[] }>];
+              if (op === "AUTH") socket.onFrame(JSON.stringify(["OK", data.id, true, ""]));
+              if (op !== "REQ" || filters[0]?.limit !== 0) return;
+              if (bound && failWrite) {
+                failWrite = false;
+                throw new Error("socket write failed");
+              }
+              live = filters.flatMap((filter) => filter.authors ?? []);
+            },
+          };
+        },
+      });
+      const settle = async () => {
+        for (let n = 0; n < 4; n += 1) {
+          await new Promise((resolve) => setImmediate(resolve));
+          await handle.settled();
+        }
+      };
+      try {
+        await settle();
+        bound = true;
+        for (let pass = 0; pass < 2; pass += 1) {
+          expect(() => handle.rejudge()).not.toThrow();
+          await settle();
+        }
+        expect(live).toContain(CEO);
+      } finally { handle.close(); }
+    });
+  }
+});
+
 describe("a skipped configuration entry", () => {
   it("is named by its place in the subscriber file, whichever entries before it were skipped", () => {
     const lines: string[] = [];
