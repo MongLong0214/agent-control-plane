@@ -33,7 +33,8 @@ export const switchUnfinished = (db: RoleReads, projectId: string): boolean => {
   try { return db.all("SELECT 1 AS one FROM cto_handovers WHERE project_id = ? AND finished_at IS NULL LIMIT 1", [projectId]).length > 0; } catch { return false; }
 };
 
-export const movedAwayId = (conversation: string, next: string): string => `handover-moved:${conversation}:${next}`;
+/** One per conversation, whatever holds the role after it: a second switch in a row does not tell it again. */
+export const movedAwayId = (conversation: string): string => `handover-moved:${conversation}`;
 
 /**
  * Where a channel serving `conversation` stands, so that a message is never shown by two conversations and never lost:

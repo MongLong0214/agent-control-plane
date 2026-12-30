@@ -79,10 +79,14 @@ describe("the daemon starts a CTO whose process died", () => {
     expect(w.started).toHaveLength(3);
     expect(w.told).toHaveLength(1);
     expect(w.told[0]!.text).toContain(`${PROJECT}'s CTO (conversation ${CONVERSATION}) died and was started again 3 times within an hour`);
-    // Healthy again: the next death starts at once.
+    // A short life in between does not start the count again: within the hour of its first start, a next death waits.
     w.setAlive(true);
     w.reviver.pass();
     w.setAlive(false);
+    w.reviver.pass();
+    expect(w.started).toHaveLength(3);
+    // Once the hour of those starts has passed, it is started again.
+    w.advance(31 * 60_000);
     w.reviver.pass();
     expect(w.started).toHaveLength(4);
   });
