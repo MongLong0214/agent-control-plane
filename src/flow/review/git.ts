@@ -1,6 +1,6 @@
 import { execFile, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -121,7 +121,11 @@ export const freshWorktree = (checkout: string, workDir: string, commit: string)
   const path = worktreeOf(workDir);
   removeWorktree(checkout, path);
   mkdirSync(root(), { recursive: true });
-  writeFileSync(`${path}.owner`, workDir);
+  // The work's directory before its note, and the note whole: another review's sweep then never reads a note that names
+  // no work, or half a note, and takes the worktree away while its work goes on.
+  mkdirSync(workDir, { recursive: true });
+  writeFileSync(`${path}.owner.${process.pid}`, workDir);
+  renameSync(`${path}.owner.${process.pid}`, `${path}.owner`);
   git(checkout, ["worktree", "add", "--detach", "--force", path, commit]);
   return path;
 };

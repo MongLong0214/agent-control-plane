@@ -158,6 +158,17 @@ const isolated = (worktree: string): Record<string, string> => {
   return { ACP_STATE_DIR: state, TMPDIR: temporary };
 };
 
+/**
+ * An end the machine caused, not the command: nothing started (the shell and codex are always there, so a start that fails
+ * is the machine's), or it was killed from outside, as by the system when memory runs out. Such a run says nothing about
+ * the change and is run again.
+ */
+const byTheMachine = (end: JobEnd): string | null => {
+  if (end.error !== null) return end.error;
+  if (!end.timedOut && end.signal !== null && ["SIGKILL", "SIGTERM", "SIGHUP", "SIGINT"].includes(end.signal)) return `it was killed from outside (${end.signal})`;
+  return null;
+};
+
 /** How a command that ran in the project's way ended, as a reason; null when it ended well. */
 const trouble = (end: JobEnd, minutes: number): string | null => {
   if (end.error !== null) return end.error;
@@ -382,8 +393,18 @@ class Review {
       clearJob(runJobDir);
       removeWorktree(this.#checkout, worktree);
     };
+    // A run the machine ended, or whose worktree went away under it, is run again from a fresh worktree.
+    let lastLoss = "its job vanished";
+    const lost = (why: string): void => {
+      lastLoss = why;
+      again();
+    };
     for (let losses = 0; ; losses += 1) {
-      if (losses === LOSSES) throw new NoVerdict(`a reproduction at ${short(commit)} was lost ${LOSSES} times before it ended`);
+      if (losses === LOSSES) {
+        const why = `a reproduction at ${short(commit)} ended for a reason of the machine ${LOSSES} times (last: ${lastLoss})`;
+        if (atHead) throw new NoVerdict(why);
+        return done({ outcome: "nothing", code: null, why, tail: "" });
+      }
       if (this.#setup !== null) {
         if (jobState(setupDir).kind === "new") {
           freshWorktree(this.#checkout, runDir, commit);
@@ -391,7 +412,12 @@ class Review {
         }
         const end = await waitJob(setupDir);
         if (end === "lost") {
-          again();
+          lost("its setup's job vanished");
+          continue;
+        }
+        const machine = byTheMachine(end) ?? (existsSync(worktree) ? null : "its worktree went away during the setup");
+        if (machine !== null) {
+          lost(machine);
           continue;
         }
         const failure = trouble(end, this.#cliMinutes);
@@ -407,7 +433,7 @@ class Review {
       if (jobState(runJobDir).kind === "new") {
         if (this.#setup === null) freshWorktree(this.#checkout, runDir, commit);
         else if (!existsSync(worktree)) {
-          again();
+          lost("its worktree went away after the setup");
           continue;
         }
         const refused = applyFiles(filesDir, worktree);
@@ -416,12 +442,16 @@ class Review {
       }
       const end = await waitJob(runJobDir);
       if (end === "lost") {
-        again();
+        lost("its job vanished");
+        continue;
+      }
+      const machine = byTheMachine(end) ?? (existsSync(worktree) ? null : "its worktree went away while it ran");
+      if (machine !== null) {
+        lost(machine);
         continue;
       }
       trimFile(join(runJobDir, "out"), KEPT_OUTPUT_BYTES);
       const tail = tailOf(join(runJobDir, "out"), TAIL_CHARACTERS);
-      if (end.error !== null) return done({ outcome: "nothing", code: null, why: `it could not start: ${end.error}`, tail });
       if (end.timedOut) return done({ outcome: "nothing", code: null, why: `it ran out of time after ${this.#reproMinutes} minutes`, tail });
       if (end.code === 0) return done({ outcome: "passed", code: 0, why: null, tail });
       if (end.code === 126 || end.code === 127) {
@@ -467,7 +497,8 @@ class Review {
           startJob(setupDir, this.shell(worktree, this.#setup, this.#cliMinutes));
         }
         const end = await waitJob(setupDir);
-        if (end === "lost") {
+        // Lost, ended by the machine, or its worktree gone: the setup runs again in a fresh one.
+        if (end === "lost" || byTheMachine(end) !== null || !existsSync(worktree)) {
           clearJob(setupDir);
           continue;
         }

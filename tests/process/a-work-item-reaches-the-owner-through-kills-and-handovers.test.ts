@@ -7,7 +7,7 @@ import Database from "better-sqlite3";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 
 import { isWithin, LIVE_STATE_ROOT } from "../helpers/live-state-root.ts";
-import type { FakeGitHub, FakePull } from "./fake-gh.ts";
+import type { MergeGitHub, MergePull } from "./fake-gh-merge.ts";
 
 /**
  * Everything together against a real daemon (`agentcpd` main, its own composition) in a temporary state root, with a fake
@@ -118,7 +118,7 @@ const stateRoot = (): Root => {
   const bin = join(root, "bin");
   mkdirSync(bin);
   const gh = join(bin, "gh");
-  writeFileSync(gh, `#!/bin/sh\ncd ${JSON.stringify(ROOT)} && exec ${JSON.stringify(process.execPath)} --import tsx ${JSON.stringify(join(ROOT, "tests/process/fake-gh.ts"))} "$@"\n`);
+  writeFileSync(gh, `#!/bin/sh\ncd ${JSON.stringify(ROOT)} && exec ${JSON.stringify(process.execPath)} --import tsx ${JSON.stringify(join(ROOT, "tests/process/fake-gh-merge.ts"))} "$@"\n`);
   chmodSync(gh, 0o755);
   const hermesLog = join(root, "hermes.log");
   const hermesHold = join(root, "hermes.hold");
@@ -222,13 +222,13 @@ const until = async (what: string, check: () => boolean, detail: () => string, t
   }
 };
 
-const github = (state: string, pulls: FakePull[]): void => {
-  const gh: FakeGitHub = { viewer: "flow-test-owner", repositories: { "acme/widget": pulls }, runs: {} };
+const github = (state: string, pulls: MergePull[]): void => {
+  const gh: MergeGitHub = { viewer: "flow-test-owner", repositories: { "acme/widget": pulls }, runs: {} };
   writeFileSync(`${state}.next`, JSON.stringify(gh));
   renameSync(`${state}.next`, state);
 };
 
-const pr = (more: Partial<FakePull>): FakePull => ({
+const pr = (more: Partial<MergePull>): MergePull => ({
   number: 7, state: "OPEN", isDraft: false, mergeable: "MERGEABLE", headRefOid: "c0ffee1", headRefName: "feat/w1-login", title: "Fix the login bug",
   body: "w1", createdAt: new Date().toISOString(), author: "flow-test-owner", checks: [], ...more,
 });
@@ -272,16 +272,11 @@ describe("a work item reaches the owner's notice through kills and handovers (PR
     await until("w1 reaching ci", () => item(at.root)?.node === "ci", daemon.output);
     await daemon.kill();
 
-    // The CTO is replaced again while the item waits; CI passes.
+    // The CTO is replaced again while the item waits; CI passes and the engine merges. The daemon dies right after the item
+    // closed, while its notice is being sent.
     await replace();
-    github(at.state, [pr({ checks: [check("SUCCESS")] })]);
-    daemon = await startDaemon(at);
-    await until("w1 reaching the merge", () => item(at.root)?.node === "merge", daemon.output);
-    await daemon.kill();
-
-    // The PR merged; the daemon dies right after the item closed, while its notice is being sent.
     writeFileSync(at.hermesHold, "");
-    github(at.state, [pr({ state: "MERGED", checks: [check("SUCCESS")] })]);
+    github(at.state, [pr({ checks: [check("SUCCESS")] })]);
     daemon = await startDaemon(at);
     await until("w1 done", () => item(at.root)?.state === "done", daemon.output);
     await until("the notice in its send", () => existsSync(`${at.hermesHold}.seen`), daemon.output);
@@ -296,7 +291,8 @@ describe("a work item reaches the owner's notice through kills and handovers (PR
     expect(stopped.stderr).not.toContain("the stop did not complete");
 
     expect(item(at.root)).toEqual({ node: "end", state: "done", pr: 7, evidence: "pr:7" });
-    expect(effects(at.root)).toEqual([{ kind: "tell_late", state: "done" }, { kind: "merge", state: "done" }, { kind: "tell_done", state: "done" }]);
+    // The engine's merge is an effect too; the owner's notices are the two.
+    expect(effects(at.root).filter((one) => one.kind.startsWith("tell_"))).toEqual([{ kind: "tell_late", state: "done" }, { kind: "tell_done", state: "done" }]);
     const sent = notices(at.hermesLog);
     expect(sent).toHaveLength(2);
     expect(sent[0]).toMatch(/^send --to telegram --quiet\nw1 login bug — 약속한 시각\(\d\d-\d\d \d\d:\d\d\)을 넘겼습니다\. 지금 CTO의 결과를 기다립니다\.\nw1\.1$/u);
