@@ -101,9 +101,9 @@ export const closedCopy = (request: CopyRequest): Copy => {
 };
 
 /** The project's setup in a copy, before anyone works in it; the reason when it fails, else null. */
-export const runSetup = async (copy: Copy, setup: string | null, jobDir: string, minutes = 30): Promise<string | null> => {
+export const runSetup = async (copy: Copy, setup: string | null, jobDir: string, minutes = 30, env = cleanEnv({ CI: "1" })): Promise<string | null> => {
   if (setup === null) return null;
-  const end = await runJob(jobDir, { argv: ["/bin/sh", "-c", setup], cwd: copy.dir, env: cleanEnv({ CI: "1" }), limitMs: minutes * 60_000 });
+  const end = await runJob(jobDir, { argv: ["/bin/sh", "-c", setup], cwd: copy.dir, env, limitMs: minutes * 60_000 });
   if (end === "lost") return `the setup \`${setup}\` stopped without an end`;
   if (end.timedOut) return `the setup \`${setup}\` ran out of time after ${minutes} minutes`;
   if (end.code !== 0) return `the setup \`${setup}\` ended with exit ${end.code}: ${tail(join(jobDir, "err"), 600).trim() || tail(join(jobDir, "out"), 600).trim()}`;

@@ -277,8 +277,10 @@ export class ExamRun {
     const root = join(options.stateDir, "exam");
     mkdirSync(root, { recursive: true });
     const ids = cases.map((one) => one.id).sort();
+    const digests = Object.fromEntries(ids.map((id) => [id, caseDigest(cases.find((one) => one.id === id)!)]));
+    // A run cut off is resumed only for the same cases in the same form: an edited case starts a new run.
     const digest = sha256(JSON.stringify({
-      ids, times: options.times, model: options.choice.model, effort: options.choice.effort,
+      ids, digests, times: options.times, model: options.choice.model, effort: options.choice.effort,
       harness: harnessDigest(options.flowsDir), candidate: options.candidate?.text ?? null,
     }));
     const earlier = readdirSync(root).sort().reverse().map((id) => join(root, id))
@@ -300,7 +302,7 @@ export class ExamRun {
       this.#plan = {
         id, digest, at: at.toISOString(), cases: ids, times: options.times, model: options.choice.model, effort: options.choice.effort,
         candidate: options.candidate, again: null, harness: harnessDigest(options.flowsDir),
-        digests: Object.fromEntries(cases.map((one) => [one.id, caseDigest(one)])),
+        digests,
       };
       writeAtomically(join(this.#dir, "plan.json"), JSON.stringify(this.#plan, null, 2));
     }

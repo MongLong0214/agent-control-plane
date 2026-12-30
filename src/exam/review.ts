@@ -1,7 +1,9 @@
+import { spawnSync } from "node:child_process";
 import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { projectPath } from "../flow/project-path.ts";
 import { closedCopy, newRoot, removeCopy, runSetup, type Copy } from "./copy.ts";
 import type { ReviewCase } from "./case.ts";
 import { readRun, type Provider, type Usage } from "./model.ts";
@@ -46,6 +48,25 @@ export const sandboxReviewers = (binDir: string): void => {
   }
 };
 
+/**
+ * ACP's state and temporary files for what runs in a review's worktree, inside it, as the engine sets them there
+ * (`src/flow/review/run.ts`). The stand-in gives them to every call it starts, so a reproduction at the fix gets exactly
+ * what one at the change gets, and neither reaches the live state.
+ */
+export const isolation = (dir: string): Record<string, string> => {
+  const state = join(dir, ".acp-review", "state");
+  const temporary = join(dir, ".acp-review", "tmp");
+  mkdirSync(state, { recursive: true });
+  mkdirSync(temporary, { recursive: true });
+  return { ACP_STATE_DIR: state, TMPDIR: temporary };
+};
+
+/** What the engine starts in a worktree is given: its PATH and the isolation; here for what runs at the fix. */
+const engineEnv = (dir: string): Record<string, string> => cleanEnv({ PATH: projectPath(), ...isolation(dir) });
+
+/** A reproduction as the engine runs one at the change: through the stand-in's `codex sandbox`, which builds its environment. */
+const reproductionArgv = (command: string): string[] => [process.env["ACP_REVIEW_CODEX_COMMAND"]!, "sandbox", "--", "/bin/sh", "-c", command];
+
 /** Tokens of every reviewer run under a review's directory. */
 export const reviewUsage = (dir: string): Usage => {
   const total: Usage = { input: 0, cachedInput: 0, output: 0, costUsd: null };
@@ -89,6 +110,12 @@ export const runReview = async (input: {
   readFile: (path: string) => string | null;
 }): Promise<ReviewRun> => {
   const { examCase, attempt } = input;
+  // Without codex's sandbox the engine runs reproductions bare, where they could reach this Mac's home: no review then.
+  const [codex, ...probeArgs] = reproductionArgv("exit 0");
+  const probe = spawnSync(codex!, probeArgs, { cwd: attempt, env: engineEnv(attempt), stdio: "ignore", timeout: 60_000 });
+  if (probe.error !== undefined || probe.status !== 0) {
+    return { kind: "died", why: "codex sandbox does not run here, so a reproduction could reach this Mac's home", usage: { input: 0, cachedInput: 0, output: 0, costUsd: null } };
+  }
   const extra = reviewExtras(examCase, input.flowsDir, input.readFile);
   let copy = readJson<Copy>(join(attempt, "copy.json"));
   if (copy === null || !existsSync(copy.dir)) {
@@ -107,11 +134,11 @@ export const runReview = async (input: {
     const fix = closedCopy({ checkout: input.checkout, name: input.name, commit: examCase.answer, extra, root: newRoot() });
     try {
       const jobDir = join(attempt, `at-fix-${at + 1}`);
-      const setupProblem = await runSetup(fix, examCase.setup, join(jobDir, "setup"));
+      const setupProblem = await runSetup(fix, examCase.setup, join(jobDir, "setup"), 30, engineEnv(fix.dir));
       if (setupProblem !== null) return { kind: "died", why: setupProblem, usage };
       cpSync(finding.repro!.dir, fix.dir, { recursive: true });
       const end = await runJob(join(jobDir, "run"), {
-        argv: ["/bin/sh", "-c", finding.repro!.command], cwd: fix.dir, env: cleanEnv({ CI: "1" }), limitMs: examCase.grader.minutes * 60_000,
+        argv: reproductionArgv(finding.repro!.command), cwd: fix.dir, env: engineEnv(fix.dir), limitMs: examCase.grader.minutes * 60_000,
       });
       if (end !== "lost" && !end.timedOut && end.code === 0) {
         return { kind: "finished", passed: true, usage, detail: `"${finding.title}" fails at the change and passes at the fix` };

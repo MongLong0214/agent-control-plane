@@ -79,6 +79,29 @@ describe("the exam's rules", () => {
     expect((await new ExamRun(world.options()).run()).results).toHaveLength(1);
   });
 
+  it("goes on with a stopped run only when no case changed, so an edited case's runs never count for its earlier form", async () => {
+    const world = examWorld([{ id: "a", file: "a.mjs", split: "practice" }]);
+    await world.check();
+    const file = join(world.casesDir, "a", "case.yaml");
+    const original = readFileSync(file, "utf8");
+    world.setScript({ rules: [], dieFirst: 3 });
+    const stopped = await new ExamRun(world.options({ times: 3, attempts: 1, parallel: 1 })).run();
+    expect(stopped.unfinished).toHaveLength(3);
+
+    writeFileSync(file, original.replace("instead of 0.", "instead of 0. Keep the file to one line."));
+    await world.check();
+    const lines: string[] = [];
+    const edited = await new ExamRun(world.options({ times: 3, attempts: 1, parallel: 1, out: (line) => lines.push(line) })).run();
+    expect(lines.filter((line) => line.startsWith("going on"))).toEqual([]);
+    expect(edited.run).not.toBe(stopped.run);
+    expect(edited.results).toHaveLength(3);
+
+    // The original form has no finished run, so it does not rest.
+    writeFileSync(file, original);
+    await world.check();
+    expect((await new ExamRun(world.options()).run()).results).toHaveLength(1);
+  });
+
   it("expects the cost of only the runs still to go when it goes on after a stop", async () => {
     const world = examWorld([{ id: "a", file: "a.mjs", split: "practice" }]);
     await world.check();

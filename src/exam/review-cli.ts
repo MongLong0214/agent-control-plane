@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import { dirname, isAbsolute, join } from "node:path";
 
 import { CLAUDE_TOOLS, claudeSettings, codexProfile, modelEnv, prepareSurroundings } from "./model.ts";
+import { isolation } from "./review.ts";
 
 /**
  * The stand-in the engine's reviewer starts in place of `codex` or `claude` during an exam (`review.ts`): the same
@@ -48,8 +49,8 @@ if (provider === "codex") {
 }
 
 prepareSurroundings(join(cwd, ".acp-tmp"));
-// The engine points ACP's state into the worktree; without it an agentctl in a reproduction would look for the live one.
-const state = process.env["ACP_STATE_DIR"];
-const env = { ...modelEnv(join(cwd, ".acp-tmp")), TMPDIR: process.env["TMPDIR"] ?? join(cwd, ".acp-tmp"), ...(state ? { ACP_STATE_DIR: state } : {}) };
+// ACP's state and TMPDIR inside the worktree, built here from it whoever starts the call: the engine at the change, the
+// exam at the fix (review.ts). Without them an agentctl in a reproduction would look for the live state.
+const env = { ...modelEnv(join(cwd, ".acp-tmp")), ...isolation(cwd) };
 const result = spawnSync(real!, rewritten, { stdio: "inherit", env, cwd });
 process.exit(result.status ?? 1);

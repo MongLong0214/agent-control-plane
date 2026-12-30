@@ -135,6 +135,28 @@ describe("a review case", () => {
     expect(wrong.results[0]!.why).toMatch(/^no reproduction failed at the change/);
   }, 120_000);
 
+  it("runs a reproduction at the fix as at the change, and neither reads ACP's state in the home", async () => {
+    const w = world();
+    await runCheck({ stateDir: w.stateDir, casesDir: w.casesDir, caseId: null, checkout: () => w.repo, out: () => undefined });
+    // Only the home's default state has the file: no revision brings one.
+    const home = join(w.root, "home");
+    mkdirSync(join(home, ".agent-control-plane"), { recursive: true });
+    writeFileSync(join(home, ".agent-control-plane", "registered"), "");
+    const saved = process.env["HOME"];
+    process.env["HOME"] = home;
+    try {
+      const reply = { reply: { findings: [finding('test -f "${ACP_STATE_DIR:-$HOME/.agent-control-plane}/registered"', {})] } };
+      w.setPlan("state", { codex: [reply, reply, reply], claude: [reply, reply, reply] });
+      const report = await new ExamRun({
+        stateDir: w.stateDir, casesDir: w.casesDir, flowsDir: w.flowsDir, candidate: null, caseIds: null, times: 1, parallel: 1,
+        choice: modelChoice(), minutes: 2, attempts: 1, checkout: () => w.repo, out: () => undefined, log: null, checkSandbox: false,
+      }).run();
+      expect(report.results[0]?.why, evidence(report.dir)).toMatch(/^none of 1 failing reproductions passes at the fix/);
+    } finally {
+      process.env["HOME"] = saved;
+    }
+  }, 120_000);
+
   it("runs the engine's reproductions with the worktree's ACP state, in a sandbox that cannot read the home", () => {
     const root = tempDir("acp-exam-repro-");
     const home = join(root, "home");
@@ -153,10 +175,10 @@ describe("a review case", () => {
     const seen = JSON.parse(execFileSync(process.env["ACP_REVIEW_CODEX_COMMAND"]!, ["sandbox", ...REPRO_SANDBOX, "--", "/bin/sh", "-c", "true"], {
       cwd: worktree, encoding: "utf8", env: { ...process.env, HOME: home, ACP_STATE_DIR: state, TMPDIR: join(worktree, ".acp-review", "tmp") },
     })) as { args: string[]; state: string | null };
-    expect(seen.state).toBe(state);
+    const own = realpathSync(worktree);
+    expect(seen.state).toBe(join(own, ".acp-review", "state"));
     const filesystem = seen.args.find((arg) => arg.startsWith("permissions.box.filesystem="))!;
     expect(filesystem).toContain(`${JSON.stringify(home)}="deny"`);
-    const own = realpathSync(worktree);
     expect(filesystem).toContain(`${JSON.stringify(own)}="write"`);
     // Its TMPDIR lies in the worktree and stays open to it.
     expect(filesystem).not.toContain(`${own}/`);
