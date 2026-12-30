@@ -53,7 +53,7 @@ describe("a problem is an answer", () => {
     expect(told[0]).toMatchObject({ kind: "CEO_NOTIFICATION" });
     expect(told[0]!.payload.text).toContain(`[work problem] ${step} "login bug" (project p1, node triage), held by ${CTO}, says what does not work:\nno access to the server`);
     expect(told[0]!.payload.text).toContain(`agentctl work move ${step} <node>`);
-    expect(told[0]!.payload.text).toContain("nodes: triage, plan, parts, build, ci, landing, sync, end, joined, answered, ceo");
+    expect(told[0]!.payload.text).toContain("nodes: triage, plan, parts, build, ci, sync, risk, review, merge, end, joined, answered, ceo");
     expect(told[1]!.payload.text).toContain("the server answers 403");
     // A restart tells no problem again.
     expect(w.make().stall.tellProblems()).toEqual({ ceo: [], owner: [] });

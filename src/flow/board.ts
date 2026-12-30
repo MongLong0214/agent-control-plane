@@ -299,7 +299,8 @@ export const briefOf = (boards: Board[]): BriefProject[] =>
     return {
       id: board.project.id,
       name: board.project.name,
-      deciding: column("deciding"),
+      // A question to the owner first.
+      deciding: [...column("deciding")].sort((a, b) => Number(b.holder === "소유자") - Number(a.holder === "소유자")),
       stuck: open.filter((item) => item.stuck !== null),
       running: open.filter((item) => item.stuck === null),
       roadmap: column("planned").slice(0, 2),
