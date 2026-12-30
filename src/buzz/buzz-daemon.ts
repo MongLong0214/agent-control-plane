@@ -95,7 +95,8 @@ export const ringWindowOnBindingSwitch = (cp: Pick<ControlPlane, "bindings" | "c
       } catch {
         return;
       }
-      ringWindow(cp.config.databasePath, projectId, carried);
+      // Rung whether or not anything is carried: the conversation the role left learns of the move now, not at the next message.
+      ringWindow(cp.config.databasePath, projectId, carried.length > 0 ? carried : [`role-switch:${binding.roleKey}:${binding.bindingGeneration}`]);
     });
   });
 };

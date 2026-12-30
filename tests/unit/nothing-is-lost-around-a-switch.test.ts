@@ -191,7 +191,7 @@ describe("6. an exit record of another launch", () => {
 describe("7. a pull request number that does not exist", () => {
   it("is said to be none, and the repository's other pull requests stand as read", async () => {
     const touched = { folders: new Set<string>(), branches: new Map<string, string | null>(), prs: [12, 99999].map((number) => ({ number, repo: "acme/widget", cwd: null, fromResult: true })) };
-    const checkout = { root: "/w", branch: "dev", dirty: [], branches: [], remotes: ["acme/widget"], folders: ["/w"] };
+    const checkout = { root: "/w", branch: "dev", dirty: [], branches: [], remotes: ["acme/widget"], folders: ["/w"], detached: 0 };
     const read = await pullRequestsNow(touched, [checkout], () => ({
       status: 1,
       stdout: JSON.stringify({ data: { repository: { p12: { number: 12, state: "OPEN", title: "Parser", headRefName: "x", url: "u", isDraft: false }, p99999: null } },

@@ -1,12 +1,15 @@
 import { closeSync, fstatSync, openSync, readSync } from "node:fs";
 import { join } from "node:path";
 
-import { type Job, type Transcript, openJobs, readTranscriptFile } from "./handover-transcript.ts";
+import { type Job, type Transcript, betweenTurns, openJobs, parseTranscriptLines } from "./handover-transcript.ts";
+import { type UnreadOwnerMessage, readTranscriptWithUnread, unreadOwnerLine } from "./handover-unread.ts";
 
 /**
  * What a conversation resumed in a new process is told first: the subagents and background jobs its previous process
  * had not finished. They ended with that process (a crash, a reboot, a plain relaunch), and the conversation would
  * otherwise wait for notifications that never come. Each names what it was for, its last words and its transcript or log.
+ * And the messages of the owner and the CEO that have no answer yet, word for word, and what the owner typed that the
+ * previous process never read: nothing else starts a turn on them.
  *
  * Runs from source under Node's type stripping (the host provisioner imports it): erasable syntax and builtins only.
  */
@@ -84,20 +87,70 @@ export const resumeNoticeFileOf = (stateDir: string, conversation: string): stri
 /** The first message of a resumed conversation whose notice stands in `file`. It begins as the notice does, so a later resume knows it. */
 export const resumeNoticePrompt = (file: string): string =>
   `ACP handover: this conversation was resumed in a new process. What the previous process left unfinished (its subagents and ` +
-  `background jobs, with their last words) is in ${file}: read all of it before anything else.`;
+  `background jobs, with their last words, and messages of the owner and the CEO without an answer) is in ${file}: read all of it before anything else.`;
+
+/**
+ * The time of a transcript line that ends what came before it, else null: a text of the main conversation that ended its turn
+ * (the one thing that answers), or Claude Code's own line that the owner interrupted the turn (what was cancelled is not asked for).
+ */
+export const answeredAt = (line: string): string | null => {
+  const ends = line.includes('"type":"assistant"') && (line.includes('"end_turn"') || line.includes('"stop_sequence"'));
+  if (!ends && !(line.includes('"type":"user"') && line.includes("[Request interrupted by user"))) return null;
+  try {
+    const entry = JSON.parse(line) as { type?: unknown; timestamp?: unknown; isSidechain?: unknown; message?: { stop_reason?: unknown; content?: unknown } };
+    const content = entry.message?.content;
+    const texts = typeof content === "string" ? [content]
+      : Array.isArray(content) ? content.flatMap((block: { type?: unknown; text?: unknown }) => (block?.type === "text" && typeof block.text === "string" ? [block.text] : [])) : [];
+    const at = typeof entry.timestamp === "string" ? entry.timestamp : "";
+    if (entry.isSidechain === true) return null;
+    if (entry.type === "user") return texts.some((text) => text.trimStart().startsWith("[Request interrupted by user")) ? at : null;
+    return entry.type === "assistant" && (entry.message?.stop_reason === "end_turn" || entry.message?.stop_reason === "stop_sequence")
+      && texts.some((text) => text.trim() !== "") ? at : null;
+  } catch { return null; }
+};
 
 export const resumeNotice = (transcriptPath: string, projectId: string, since: number | null = null): string | null => {
   let read: Transcript;
-  try { read = readTranscriptFile(transcriptPath, projectId); } catch { return null; }
+  let unread: UnreadOwnerMessage[];
+  // The owner's lines read after the last answer, by their place in the file: a queued command carries the time it was typed,
+  // which can stand before an answer it was read after, and a line of progress before a tool call answers nothing.
+  let sinceAnswer: string[] = [];
+  try {
+    ({ read, unread } = readTranscriptWithUnread(transcriptPath, projectId, (line) => {
+      if (answeredAt(line) !== null) sinceAnswer = [];
+      // A tool's output is never the owner's and can be megabytes: not held.
+      else if ((line.includes('"type":"user"') || line.includes('"queued_command"')) && !line.includes('"type":"tool_result"')) sinceAnswer.push(line);
+    }));
+  } catch { return null; }
   // A job an earlier resume already listed is not listed again.
   const told = read.resumedAt === null ? null : Date.parse(read.resumedAt);
-  const open = openJobs(read, transcriptPath, told === null ? since : Math.max(told, since ?? 0));
-  if (open.length === 0) return null;
+  // A subagent whose own transcript stands inside a turn ran when the process ended, whatever its parent was notified before.
+  const open = openJobs(read, transcriptPath, told === null ? since : Math.max(told, since ?? 0), subagentInTurn);
+  // The owner's typed messages no answer came after, and Buzz messages of the owner or the CEO it never answered.
+  const unanswered = new Set(parseTranscriptLines(sinceAnswer, projectId).owner.map((m) => m.id));
+  const typed = read.owner.filter((m) => unanswered.has(m.id));
+  const buzz = read.channel.filter((m) => (m.principal === "owner" || m.principal === "ceo") && m.eventId && !read.answered.has(m.eventId));
+  // What the owner typed that the previous process never read, since an earlier resume told of the ones before it.
+  const lost = unread.filter((one) => told === null || Date.parse(one.at) > told);
+  const midTurn = read.last !== null && !betweenTurns(read);
+  if (!midTurn && open.length === 0 && typed.length === 0 && buzz.length === 0 && lost.length === 0) return null;
+  const indented = (text: string): string => text.split("\n").map((line) => `    ${line}`).join("\n");
   return [
-    "ACP handover: this conversation was resumed in a new process. The subagents and background jobs below had not finished " +
-      "in the previous process and ended with it; no notification will come for them. ACP did not verify what each finished: " +
-      "check its real result (files, branches, the remote state it changes) before redoing anything, and redo only what is missing.",
-    ...open.map((job) => describeJob(job, lastOf(job))),
+    "ACP handover: this conversation was resumed in a new process.",
+    ...(midTurn ? ["The previous process ended in the middle of a turn: go on with that turn's work from where it stopped. " +
+      "Check what it had already done (files, branches, the remote state) before redoing anything."] : []),
+    ...(open.length === 0 ? [] : [
+      "The subagents and background jobs below had not finished in the previous process and ended with it; no notification will " +
+        "come for them. ACP did not verify what each finished: check its real result (files, branches, the remote state it changes) " +
+        "before redoing anything, and redo only what is missing.",
+      ...open.map((job) => describeJob(job, lastOf(job))),
+    ]),
+    ...(typed.length + buzz.length === 0 ? [] : [
+      "These messages of the owner and the CEO have no answer yet; answer them now (a Buzz message with the reply tool, its room and event as given):",
+      ...typed.map((m) => `- ${m.at} the owner typed:\n${indented(m.text)}`),
+      ...buzz.map((m) => `- ${m.at} ${m.principal} on Buzz (room ${m.room}, event ${m.eventId}):\n${indented(m.text)}`),
+    ]),
+    ...(lost.length === 0 ? [] : ["What the owner typed that the previous process never read:", ...lost.map((one) => unreadOwnerLine(one, true))]),
     `Transcript of this conversation: ${transcriptPath}`,
   ].join("\n");
 };

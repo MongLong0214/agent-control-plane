@@ -83,7 +83,8 @@ const bigTranscript = (dir: string, work: string): { path: string; owners: strin
     ...backgroundBash(at(base, 550), "toolu_watch", "bwatch1", "while true; do gh pr checks 12; sleep 60; done", join(dir, "tasks"), "Watch CI of #12"),
     ...backgroundAgent(at(base, 560), "toolu_agent", "a1b2c3d4", "Review the parser", "Review src/parser.ts for edge cases and write findings"),
     tool(at(base, 570), "toolu_sm", "SendMessage", { to: "uds:/state/cc-session-other.sock", message: "is the relay up?" }),
-    { type: "user", timestamp: at(base, 571), message: { role: "user", content: "Another Claude session sent a message:\n<cross-session-message from=\"uds:/state/cc-session-other.sock\" from-name=\"other CTO\">yes, up since 08:00</cross-session-message>" } },
+    // As Claude Code delivers another session's message: its origin says peer.
+    { type: "user", timestamp: at(base, 571), isMeta: true, origin: { kind: "peer" }, message: { role: "user", content: "Another Claude session sent a message:\n<cross-session-message from=\"uds:/state/cc-session-other.sock\" from-name=\"other CTO\">yes, up since 08:00</cross-session-message>" } },
     said(at(base, 600), "done for now"),
   );
   const path = join(dir, `${OLD}.jsonl`);
@@ -265,8 +266,12 @@ describe("what the new CTO reads at a switch", () => {
     expect(notice).toContain("checked scenes 1 and 2");
     expect(notice).toContain(`transcript: ${subagent}`);
     expect(notice).not.toContain("toolu_b");
-    // Once told (the notice is the conversation's next message), a later resume does not list it again.
-    writeFileSync(path, transcriptLines([...entries, { type: "user", timestamp: at(base, 3), message: { role: "user", content: notice } }]));
+    // Once told (the notice is the conversation's next message), a later resume does not list it again: one that died
+    // inside the turn on the notice is told only that, and one that answered it is told nothing.
+    const told = [...entries, { type: "user", timestamp: at(base, 3), message: { role: "user", content: notice } }];
+    writeFileSync(path, transcriptLines(told));
+    expect(resumeNotice(path, PROJECT)).not.toContain("toolu_a");
+    writeFileSync(path, transcriptLines([...told, said(at(base, 4), "on it")]));
     expect(resumeNotice(path, PROJECT)).toBeNull();
   });
 });

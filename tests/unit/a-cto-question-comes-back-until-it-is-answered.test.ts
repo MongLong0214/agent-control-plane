@@ -108,3 +108,28 @@ describe("a reminder of many questions", () => {
     } finally { h.cp.close(); }
   });
 });
+
+describe("a split reminder after one of its questions was answered", () => {
+  it("says no count that is out of date, and how often each question was really sent before", async () => {
+    const h = setup();
+    try {
+      const asked = Array.from({ length: 30 }, (_, n) => ask(h, n + 1, `${"x".repeat(299)}?`));
+      h.clock.advance(60 * 60_000);
+      expect(remindUnansweredCtoQuestions(h.cp).length).toBeGreaterThan(1);
+      closeAnsweredCtoQuestions(h.cp, ceoPost(h, 1, [["e", asked[0]!, "", "reply"]]), CEO);
+      for (let pass = 0; pass < 3; pass += 1) await h.buzzAdapter.deliverPending();
+      const posts = h.buzz.sent.map((post) => post.content);
+      for (const id of asked.slice(1)) expect(posts.filter((post) => post.includes(id))).toHaveLength(1);
+      expect(posts.some((post) => post.includes(asked[0]!))).toBe(false);
+      // Every number of questions a post names is the number it lists.
+      for (const post of posts) {
+        const listed = [...post.matchAll(/"eventId": "([0-9a-f]{64})"/g)].length;
+        for (const named of post.matchAll(/(\d+) (?:of \d+ )?question\(s\)/g)) expect(Number(named[1])).toBe(listed);
+        expect(post).not.toMatch(/of \d+ question\(s\)/);
+      }
+      const before = posts.flatMap((post) => [...post.matchAll(/"remindedBefore": (\d+)/g)].map((m) => Number(m[1])));
+      expect(before).toHaveLength(29);
+      expect(new Set(before)).toEqual(new Set([0]));
+    } finally { h.cp.close(); }
+  });
+});

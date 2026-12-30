@@ -3,10 +3,12 @@ import { join } from "node:path";
 
 import { afterAll, describe, expect, it } from "vitest";
 
-import { BuzzAdapter, BuzzCliTransport, type BuzzCliMessage, type BuzzSendReceipt, type BuzzTransport } from "../../src/buzz/buzz-adapter.ts";
+import { BuzzAdapter, BuzzCliTransport, InMemoryBuzzTransport, type BuzzCliMessage, type BuzzSendReceipt, type BuzzTransport } from "../../src/buzz/buzz-adapter.ts";
 import { enqueueCeoNotice } from "../../src/ceo/ceo-incident-notices.ts";
+import { watchdogStallFindings } from "../../src/doctor/watchdog.ts";
 import { Role, roleKeyFor } from "../../src/domain/types.ts";
-import { cleanupTempDirs } from "../helpers/fixtures.ts";
+import { MessageKind } from "../../src/outbox/envelope.ts";
+import { cleanupTempDirs, makeCore, seedRun } from "../helpers/fixtures.ts";
 import { bindCeo, makeHarness, type Harness } from "../helpers/harness.ts";
 
 afterAll(cleanupTempDirs);
@@ -167,5 +169,25 @@ describe("a CEO notice the relay stored without resolving its recipient", () => 
       expect(said).toHaveLength(1);
       expect(said[0]!.evidence).toMatchObject({ messageId: id, unresolved: ["ceo-key"], eventId: "event-1" });
     } finally { h.cp.close(); }
+  });
+});
+
+describe("an instruction to a CTO the relay stored without resolving its recipient", () => {
+  it("is not counted as sent: the CTO was never told, so it stays pending and the watchdog reports it", async () => {
+    const { db, clock, audit, sessions, bindings, outbox } = makeCore();
+    try {
+      const run = seedRun({ db, clock, repoPath: process.cwd() });
+      db.run(`UPDATE sessions SET buzz_address = 'room', buzz_actor_id = 'cto-key' WHERE session_id = ?`, [run.sessionId]);
+      const queued = outbox.enqueue({ idempotencyKey: "dispatch", roleKey: run.roleKey, bindingGeneration: run.generation,
+        targetSessionId: run.sessionId, runId: run.runId, kind: MessageKind.RUN_DISPATCH, payload: { runId: run.runId } });
+      if (!queued.allowed) throw new Error(queued.message);
+      const relay = new InMemoryBuzzTransport();
+      relay.setUnresolvable(["cto-key"]);
+      await new BuzzAdapter(db, clock, audit, sessions, bindings, outbox, relay).deliverPending();
+      expect(db.get<{ status: string }>(`SELECT status FROM outbox WHERE message_id = ?`, [queued.value.messageId])?.status).toBe("PENDING");
+      clock.advance(11 * 60_000);
+      expect(watchdogStallFindings(db, clock.nowIso(), "system", null).map((finding) => finding.scope))
+        .toContain(`outbox:${queued.value.messageId}`);
+    } finally { db.close(); }
   });
 });

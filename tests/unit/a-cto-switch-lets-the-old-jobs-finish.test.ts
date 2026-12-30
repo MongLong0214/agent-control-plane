@@ -186,7 +186,7 @@ describe("the old conversation finishes beside the new one", () => {
       ...backgroundBash(at(BASE, 0), "toolu_watch", "bwatch", "while true; do sleep 1; done", w.tasks, "Watch CI"),
       said(at(BASE, 1), "watching"),
       // The new CTO's check arrived and the old one answered it.
-      { type: "user", timestamp: at(BASE, 3), message: { role: "user", content: `Another Claude session sent a message:\n<cross-session-message from="uds:${freshSocketOf(w.stateDir, w.projectId, NEW)}">goal: ship</cross-session-message>` } },
+      { type: "user", timestamp: at(BASE, 3), isMeta: true, origin: { kind: "peer" }, message: { role: "user", content: `Another Claude session sent a message:\n<cross-session-message from="uds:${freshSocketOf(w.stateDir, w.projectId, NEW)}">goal: ship</cross-session-message>` } },
       { type: "assistant", timestamp: at(BASE, 4), message: { role: "assistant", content: [{ type: "tool_use", id: "toolu_sm", name: "SendMessage", input: { to: `uds:${freshSocketOf(w.stateDir, w.projectId, NEW)}`, message: "missing: the deploy is at 9" } }], stop_reason: "tool_use" } },
       said(at(BASE, 5), "answered"),
     ]));
@@ -223,4 +223,34 @@ describe("the old conversation finishes beside the new one", () => {
     await w.follower().pass();
     expect(w.notices()).toEqual([]);
   }, 60_000);
+
+  it.each([["the daemon finishes the record", false], ["the daemon is killed between the stop and the record", true]])(
+    "the daemon ends the old process itself: what was written to it and what it never read are told once (%s)", async (_name, killed) => {
+      const w = await world();
+      const { claude, pid } = fakeClaude([]);
+      await waitFor(() => processStartToken(pid) !== null, "the old claude");
+      // After the handover was written (at minute 1): a typed line the old turn took in, and one the owner typed that it never read.
+      writeFileSync(w.transcript, transcriptLines([
+        said(at(BASE, 0), "ok"),
+        { type: "user", timestamp: at(BASE, 3), origin: { kind: "human" }, message: { role: "user", content: "WRITTEN-LATE 배포 보류" } },
+        said(at(BASE, 3), "보류합니다."),
+        { type: "queue-operation", operation: "enqueue", timestamp: at(BASE, 4), sessionId: OLD },
+      ]));
+      w.record(pid, []);
+      w.advance(60 * 60_000);
+      // Killed after the process is gone, before the unread one is told: its notice never commits.
+      const dying: Pick<Outbox, "enqueue"> = { enqueue: (message) => {
+        if (message.idempotencyKey.includes(":unread@")) throw new Error("the daemon was killed");
+        return w.h.cp.outbox.enqueue(message);
+      } };
+      await w.follower(killed ? dying : undefined).pass();
+      await waitFor(() => claude.exitCode !== null || claude.signalCode !== null, "the old claude to exit");
+      expect(w.handover().finished_at === null).toBe(killed);
+      await w.follower().pass();
+      await w.follower().pass();
+      const texts = w.notices().map((n) => (JSON.parse(n.payload_json) as { text: string }).text);
+      expect(texts.filter((text) => text.includes("WRITTEN-LATE 배포 보류"))).toHaveLength(1);
+      expect(texts.filter((text) => text.includes(`a message the owner typed at ${at(BASE, 4)} was not read before the process ended`))).toHaveLength(1);
+      expect(w.handover()).toMatchObject({ finish_reason: killed ? "its process has ended" : "nothing of it runs and an hour has passed since the switch" });
+    }, 60_000);
 });
