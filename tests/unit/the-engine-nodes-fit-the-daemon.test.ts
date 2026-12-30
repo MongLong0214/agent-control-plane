@@ -8,7 +8,7 @@ import { reviewHandler } from "../../src/flow/effects/review-step.ts";
 import { EffectRunner } from "../../src/flow/effects/runner.ts";
 import { runHandler } from "../../src/flow/effects/run.ts";
 import type { GhExec } from "../../src/flow/github-state.ts";
-import { projectPath } from "../../src/flow/project-path.ts";
+import { projectEnv, projectPath } from "../../src/flow/project-path.ts";
 import { cleanEnv } from "../../src/flow/review/git.ts";
 import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
 import { engineWorld, toMerge, value, type EngineWorld } from "../helpers/flow-engine-world.ts";
@@ -76,6 +76,9 @@ describe("what the engine starts for a project", () => {
     process.env["HOME"] = home;
     process.env["PATH"] = DAEMON_PATH;
     process.env["ACP_CODEX_BINARY"] = "/Applications/Codex.app/Contents/bin/codex";
+    const given = projectEnv({ PATH: "/bin", HOME: "/home/x", ACP_MCP_TOKEN: "secret", GH_TOKEN: "secret", ACP_STATE_DIR: "/state" });
+    expect(Object.values(given)).not.toContain("secret");
+    expect(given).toMatchObject({ HOME: "/home/x", ACP_STATE_DIR: "/state" });
     for (const path of [projectPath(), cleanEnv().PATH!]) {
       expect(path.split(":")).toEqual(expect.arrayContaining([join(home, ".local", "bin"), "/Applications/Codex.app/Contents/bin", ...DAEMON_PATH.split(":")]));
     }
