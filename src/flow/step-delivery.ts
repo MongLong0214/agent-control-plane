@@ -182,15 +182,21 @@ export class StepDelivery {
       "SELECT id, outcome, note FROM work_steps WHERE item_id = ? AND node = 'build' AND ended_at IS NOT NULL ORDER BY rowid",
       [itemId],
     ).map((build) => `${build.id} build: ${build.outcome ?? "closed"}${build.note ? ` (${build.note})` : ""}`);
-    const parts = this.#db.all<{ id: number; title: string; state: string; node: string; evidence: string | null }>(
+    return [...builds, ...this.#parts(itemId)];
+  }
+
+  /** What became of the parts of an item's splits, and of theirs. */
+  #parts(itemId: number, depth = 0): string[] {
+    return this.#db.all<{ id: number; title: string; state: string; node: string; evidence: string | null }>(
       `SELECT id, title, state, node, evidence FROM work_items
         WHERE split_step IN (SELECT id FROM work_steps WHERE item_id = ?) ORDER BY id`,
       [itemId],
-    ).map((part) => {
-      const name = `part "${part.title}" (w${part.id})`;
+    ).flatMap((part) => {
+      const name = `${"  ".repeat(depth)}part "${part.title}" (w${part.id})`;
+      const below = this.#parts(part.id, depth + 1);
       if (part.state === "done") {
         const pr = /^pr:(\d+)$/.exec(part.evidence ?? "")?.[1];
-        return `${name}: ${pr === undefined ? `done (${part.evidence ?? ""})` : `merged PR ${pr}`}`;
+        return [`${name}: ${pr === undefined ? `done (${part.evidence ?? ""})` : `merged PR ${pr}`}`, ...below];
       }
       if (part.state === "dropped") {
         const why = this.#db.get<{ reason: string | null }>(
@@ -198,11 +204,10 @@ export class StepDelivery {
             WHERE kind = 'WORK_DROPPED' AND json_extract(evidence_json, '$.item') = ? ORDER BY event_id DESC LIMIT 1`,
           [`w${part.id}`],
         )?.reason;
-        return `${name}: dropped${why ? ` (${why})` : ""}`;
+        return [`${name}: dropped (${why ?? "no reason given"})`, ...below];
       }
-      return `${name}: open at ${part.node}`;
+      return [`${name}: open at ${part.node}`, ...below];
     });
-    return [...builds, ...parts];
   }
 }
 
