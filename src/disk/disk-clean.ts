@@ -469,7 +469,9 @@ export class DiskClean {
    */
   async #kept(folder: string, ignoredFiles: Set<string> | null): Promise<string | null> {
     if (!(await this.#rebuilt(folder, ignoredFiles))) return UNKNOWN;
-    const git = await this.#ports.run("find", [folder, "-name", ".git", "-print", "-quit"]);
+    // SwiftPM clones the dependencies into these two itself; without this no `.build` with a dependency would ever go.
+    const cloned = basename(folder) === ".build" ? ["(", "-path", join(folder, "checkouts"), "-o", "-path", join(folder, "repositories"), ")", "-prune", "-o"] : [];
+    const git = await this.#ports.run("find", [folder, ...cloned, "-name", ".git", "-print", "-quit"]);
     if (git.code !== 0) return `what is in it cannot be read: ${firstLine(git)}`;
     if (git.stdout.trim() !== "") return `it holds a git repository, ${relative(folder, dirname(git.stdout.trim())) || "."}`;
     if (basename(folder) !== "dist") return null;
@@ -743,7 +745,7 @@ const LOW_STEP = 0.02;
 
 /**
  * Every six hours; and when a check every ten minutes finds less than 10 % free, once, then again only after it was above
- * 10 % in between or fell by another 2 % of the disk, and not more than once an hour. A disk that lives near 10 % would
+ * 12 % in between or fell by another 2 % of the disk, and not more than once an hour. A disk that lives near 10 % would
  * otherwise run it all day. Runs never overlap: `DiskClean` takes one at a time. Returns the stop for shutdown.
  */
 export const startDiskClean = (
@@ -762,7 +764,8 @@ export const startDiskClean = (
     disk.free().then((free) => {
       if (free === null) return;
       if (free.ratio >= LOW_FREE) {
-        ranAt = null;
+        // Clearly above, not back and forth over the line.
+        if (free.ratio >= LOW_FREE + LOW_STEP) ranAt = null;
         return;
       }
       if ((ranAt !== null && free.ratio > ranAt - LOW_STEP) || now() - lowAt < lowGapMs) return;

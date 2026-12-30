@@ -382,6 +382,36 @@ describe("the disk clean-up", () => {
     expect(reasonFor(outcome.skips, nested)).toBe("the worktree stays: 1 other ignored, like node_modules/ (it holds a git repository, mine)");
   });
 
+  it("removes a .build with the clones SwiftPM made in it, and keeps one with any other repository", async () => {
+    const w = world();
+    const repository = (at: string): void => {
+      mkdirSync(at, { recursive: true });
+      gitSync(at, ["init", "-q"]);
+    };
+    const swift = (name: string): string => {
+      const path = worktree(w.checkout, name);
+      writeFileSync(join(path, "Package.swift"), `// swift-tools-version:6.0\n// ${name}\n`);
+      writeFileSync(join(path, ".gitignore"), ".build/\n");
+      gitSync(path, ["add", "-A"]);
+      gitSync(path, ["commit", "-q", "-m", name]);
+      gitSync(path, ["push", "-q", "--force", "origin", "HEAD:main"]);
+      gitSync(w.checkout, ["fetch", "-q"]);
+      return path;
+    };
+    const built = swift("built");
+    repository(join(built, ".build", "checkouts", "swift-log"));
+    repository(join(built, ".build", "repositories", "swift-log-1a2b"));
+    expect((await cleaner(w).clean()).removed.map((removal) => removal.kind)).toEqual(["folder", "worktree"]);
+    expect(existsSync(built)).toBe(false);
+
+    const mixed = swift("mixed");
+    repository(join(mixed, ".build", "checkouts", "swift-log"));
+    repository(join(mixed, ".build", "mine"));
+    const outcome = await cleaner(w).clean();
+    expect(outcome.removed).toEqual([]);
+    expect(reasonFor(outcome.skips, mixed)).toBe("the worktree stays: 1 other ignored, like .build/ (it holds a git repository, mine)");
+  });
+
   it("keeps a dist that holds an installer, and says so", async () => {
     const w = world();
     const release = worktree(w.checkout, "release");
@@ -459,11 +489,11 @@ describe("the disk clean-up", () => {
 });
 
 describe("the disk clean-up's schedule", () => {
-  it("runs on low space once, then again only after it was above 10 % or fell by another 2 % of the disk", async () => {
+  it("runs on low space once, then again only after it was above 12 % or fell by another 2 % of the disk", async () => {
     vi.useFakeTimers();
     try {
-      // Each check reads the next value: a disk that lives at 9.9 %, recovers, falls again, then falls further.
-      const ratios = [0.099, 0.099, 0.099, 0.099, 0.11, 0.099, 0.099, 0.08, 0.078, 0.078];
+      // Each check reads the next value: a disk that lives at 9.9 %, goes back and forth over the line, recovers, falls again, falls further.
+      const ratios = [0.099, 0.099, 0.101, 0.099, 0.13, 0.099, 0.099, 0.08, 0.078, 0.078];
       let checks = 0;
       let runs = 0;
       let clock = 0;
