@@ -2,10 +2,32 @@ import type { Clock } from "../core/clock.ts";
 import { allow, deny, type Decision, type Evidence } from "../core/errors.ts";
 import { ReasonCode, type ReasonCode as ReasonCodeValue } from "../core/reason-codes.ts";
 import {
-  credentialShapeMatch, hasCredentialShape, redactCredentialShapes, type AcpLocations, type CredentialShapeMatch, type WriteSite,
+  credentialShapeMatch, hasCredentialShape, redactCredentialShapes, type AcpLocations, type CredentialShapeMatch, type RegistryView,
+  type WriteSite,
 } from "../core/credential-shapes.ts";
 import type { Db } from "./database.ts";
-import { registryView } from "./registry-view.ts";
+
+const HEX64 = /^[0-9a-f]{64}$/;
+
+/**
+ * What a stored checkout or id in a record is checked against before it is read per segment (core/credential-shapes.ts):
+ * the checkouts the repository registry stored and the Buzz events the store accepted. Read-only; a failed lookup is no.
+ */
+export const storedFacts = (db: Db): RegistryView => ({
+  records: (identity, checkoutPath) =>
+    db.get(`SELECT 1 AS found FROM repositories WHERE identity = ? AND checkout_path = ?`, [identity, checkoutPath]) !== undefined,
+  recordsForRun: () => false,
+  checkoutsOf: (identity) =>
+    db.all<{ checkout_path: string }>(`SELECT checkout_path FROM repositories WHERE identity = ?`, [identity]).map((row) => row.checkout_path),
+  runWorktrees: () => [],
+  boundReference: (_runId, token) => {
+    try {
+      return HEX64.test(token) && db.get(`SELECT 1 AS found FROM buzz_events WHERE event_id = ?`, [token]) !== undefined;
+    } catch {
+      return false;
+    }
+  },
+});
 
 export interface AuditRecord {
   kind: string;
@@ -56,7 +78,7 @@ export class AuditLog {
    */
   record(entry: AuditRecord): Decision<number> {
     const site: WriteSite = { writer: entry.kind, runId: entry.runId ?? null, locations: this.locations,
-      registry: registryView(this.db), record: entry.evidence ?? {} };
+      registry: storedFacts(this.db), record: entry.evidence ?? {} };
     if (!isAllowlistedAuditEvidence(entry.evidence ?? {}, 0, [], site)) {
       // Keep the decision itself visible without retaining the rejected payload. An audit
       // record that might contain a private payload is less useful than a privacy breach.

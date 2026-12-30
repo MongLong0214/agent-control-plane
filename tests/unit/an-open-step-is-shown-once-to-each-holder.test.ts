@@ -202,14 +202,9 @@ describe("an open step is shown once to each holder (PRD §13.8)", () => {
     expect(workRows(f).map((row) => (row.payload as { workStep: string }).workStep)).toEqual(["w1.2"]);
   });
 
-  it("keeps a run-less WORK_STEP while nobody holds the role and reissues it to the next holder, and still supersedes every other run-less kind as RUN_MISSING", () => {
+  it("keeps a run-less WORK_STEP while nobody holds the role and reissues it to the next holder", () => {
     const { f, step } = start();
     f.h.cp.stepDelivery.deliverOpenSteps();
-    const binding = f.h.cp.bindings.active(CTO)!;
-    const dispatch = value(f.h.cp.outbox.enqueue({
-      idempotencyKey: "runless-dispatch", roleKey: CTO, bindingGeneration: binding.bindingGeneration, targetSessionId: binding.sessionId,
-      runId: null, kind: MessageKind.RUN_DISPATCH, payload: { instruction: "no run" },
-    }));
     const [mine] = rows(f, step);
     value(f.h.cp.bindings.revoke(CTO, "test: its session is gone"));
     expect(rows(f, step).map((row) => row.status)).toEqual(["PENDING"]);
@@ -217,13 +212,8 @@ describe("an open step is shown once to each holder (PRD §13.8)", () => {
     value(f.h.cp.bindings.bind({ role: Role.PRIMARY_CTO, projectId: PROJECT, sessionId, authenticatedTarget: target(sessionId, OTHER_CONVERSATION) }));
     f.h.cp.stepDelivery.deliverOpenSteps();
     expect(rows(f, step).map((row) => [row.status, row.generation])).toEqual([["REJECTED", 1], ["PENDING", 2]]);
-    expect(f.h.cp.outbox.get(dispatch.messageId)!.status).toBe("REJECTED");
     const why = f.h.cp.audit.byKind("OUTBOX_INSTRUCTION_SUPERSEDED").map((event) => (event.evidence as { messageId: string; reason: string }));
-    expect(why).toHaveLength(2);
-    expect(why).toEqual(expect.arrayContaining([
-      expect.objectContaining({ messageId: dispatch.messageId, reason: "RUN_MISSING" }),
-      expect.objectContaining({ messageId: mine!.message_id, reason: "WORK_STEP_REISSUED" }),
-    ]));
+    expect(why).toEqual([expect.objectContaining({ messageId: mine!.message_id, reason: "WORK_STEP_REISSUED" })]);
   });
 
   it("delivers again on its own when the role's holder changes, once the daemon's work socket is up", async () => {

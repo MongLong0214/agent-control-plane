@@ -95,7 +95,7 @@ const daemonState = (state: string) => {
     SELECT 'target-cto', actor_id, ?, 'conversation', 'sha256:conversation', 't' FROM assignments WHERE role_key = ?`, [SELF_CLAIM_EXECUTOR_KIND, run.roleKey]);
   const to = { roleKey: run.roleKey, bindingGeneration: run.generation, targetSessionId: run.sessionId };
   const enqueue = (key: string): string => {
-    const queued = outbox.enqueue({ ...to, idempotencyKey: key, runId: run.runId, kind: MessageKind.RESUME_REVIEW, payload: { runId: run.runId } });
+    const queued = outbox.enqueue({ ...to, idempotencyKey: key, runId: run.runId, kind: MessageKind.CTO_NOTICE, payload: { runId: run.runId } });
     if (!queued.allowed) throw new Error(queued.message);
     return queued.value.messageId;
   };

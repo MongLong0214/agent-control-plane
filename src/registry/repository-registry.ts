@@ -6,7 +6,6 @@ import { allow, deny, isAcpError, type Decision } from "../core/errors.ts";
 import { newRepositoryId, normalizeRemoteIdentity } from "../core/ids.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
 import type { AuditLog } from "../db/audit.ts";
-import { bootstrapReservationsHolding } from "../bootstrap/bootstrap-applications.ts";
 import type { Db } from "../db/database.ts";
 import { git, mergeBase, remoteUrl, toplevel, tryRevParse, withoutRepositoryPrograms } from "../git/git.ts";
 import { canonical, isWithin } from "../guard/workspace-probe.ts";
@@ -150,6 +149,13 @@ const checkoutSnapshot = async (path: string): Promise<{ head: string | null; br
   };
 };
 
+/** The branch the checkout's `origin/HEAD` points at (`main` for `refs/remotes/origin/main`), or undefined when it has none. */
+const originDefaultBranch = async (path: string): Promise<string | undefined> => {
+  const { stdout, exitCode } = await git(path, ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"], { allowFailure: true });
+  const ref = stdout.trim();
+  return exitCode === 0 && ref.startsWith("refs/remotes/origin/") ? ref.slice("refs/remotes/origin/".length) : undefined;
+};
+
 export class RepositoryRegistry {
   constructor(
     private readonly db: Db,
@@ -250,11 +256,6 @@ export class RepositoryRegistry {
       return allow(ReasonCode.OK, existing);
     }
 
-    // #246 C3 — an identity a bootstrap run reserved is bound into that run's project alone, which only
-    // its activation registers; every other binding of it is refused, whatever the reservation's phase.
-    const reserved = this.reservedForAnother(identity, input.projectId ?? null);
-    if (!reserved.allowed) return reserved as Decision<RepositoryRecord>;
-
     const record: RepositoryRecord = {
       repositoryId: newRepositoryId(),
       identity,
@@ -301,30 +302,16 @@ export class RepositoryRegistry {
   }
 
   /**
-   * #246 C3 — whether a bootstrap reservation holds `identity` for a project other than `projectId`.
-   * A reservation's identity is bound only into the project the same reservation holds, which only
-   * that run's activation registers (`ProjectRegistry.register` refuses everyone else).
+   * Accept clean default-branch descendants; all other observations retain the baseline. The default branch is the one
+   * the checkout's `origin/HEAD` names; a checkout without one accepts nothing.
    */
-  private reservedForAnother(identity: string, projectId: string | null): Decision<void> {
-    const reservedBy = bootstrapReservationsHolding(this.db, { repositoryIdentity: identity })
-      .filter((reservation) => reservation.repositoryIdentity === identity && reservation.projectId !== projectId);
-    if (reservedBy.length === 0) return allow(ReasonCode.OK, undefined);
-    return deny(ReasonCode.BOOTSTRAP_APPLICATION_RESERVED, "the repository identity is reserved by a bootstrap run", {
-      identity,
-      projectId,
-      reservedBy: reservedBy.map((reservation) => ({ runId: reservation.runId, phase: reservation.phase })),
-    });
-  }
-
-  /** Accept clean default-branch descendants; all other observations retain the baseline. */
   async observe(repositoryId: string): Promise<RepositoryRecord | null> {
     const record = this.byId(repositoryId);
     if (!record) return null;
     let inspection: RepositoryInspection;
     try {
       inspection = (await this.inspect(repositoryId))!;
-      const manifest = record.projectId ? this.projects.activeManifest(record.projectId) : null;
-      const defaultBranch = manifest?.manifest.branchProfile.defaultBranch;
+      const defaultBranch = await originDefaultBranch(record.checkoutPath);
       const onDefaultBranch = defaultBranch !== undefined && inspection.branch !== null && inspection.branch === defaultBranch;
       if (defaultBranch && inspection.observedHead && !onDefaultBranch) inspection.driftState = "DRIFTED";
       if (onDefaultBranch && inspection.clean && inspection.observedHead) {
@@ -336,8 +323,7 @@ export class RepositoryRegistry {
           // branch/status/HEAD probes can reproduce the same combination that never existed.
           const latest = await checkoutSnapshot(record.checkoutPath);
           if (latest.branch === defaultBranch && latest.clean && latest.head === inspection.observedHead &&
-              this.byId(repositoryId)?.lastObservedHead === record.lastObservedHead &&
-              this.projects.get(record.projectId!)?.activeManifestDigest === manifest?.digest) {
+              this.byId(repositoryId)?.lastObservedHead === record.lastObservedHead) {
             if (descendant) {
               this.acknowledgeHead(repositoryId, inspection.observedHead);
               return this.byId(repositoryId);

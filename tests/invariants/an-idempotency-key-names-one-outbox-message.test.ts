@@ -23,7 +23,7 @@ describe("an idempotency key names one outbox message", () => {
     const seeded = seedRun({ db: core.db, clock: core.clock, repoPath: tempDir("acp-invariant-idempotency-"), claim: false });
     const enqueue = (key: string, goal: string) => core.outbox.enqueue({
       idempotencyKey: key, roleKey: seeded.roleKey, bindingGeneration: 1, targetSessionId: seeded.sessionId,
-      runId: seeded.runId, kind: MessageKind.RUN_DISPATCH, payload: { goal },
+      runId: seeded.runId, kind: MessageKind.CTO_NOTICE, payload: { goal },
     });
     for (const status of STATUSES) for (const goal of ["same", "different"]) {
       const key = `invariant-${status}-${goal}`;

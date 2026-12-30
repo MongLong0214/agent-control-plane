@@ -23,7 +23,7 @@ const EARLIER = "2026-11-28T09:00:00.000Z";
 
 describe("retryOutboxRefusal", () => {
   it("names each row a retry cannot deliver, with its code and reason, and passes a pushed row with a failed attempt", () => {
-    const row = { kind: MessageKind.RUN_DISPATCH as string, status: "PENDING", attempts: 2, expires_at: LATER };
+    const row = { kind: MessageKind.CTO_NOTICE as string, status: "PENDING", attempts: 2, expires_at: LATER };
     expect(retryOutboxRefusal(row, NOW)).toBeNull();
     expect(retryOutboxRefusal({ ...row, kind: MessageKind.PEER_MESSAGE }, NOW)).toEqual({
       refusal: "HOLDER_CLAIMED",
@@ -42,7 +42,7 @@ describe("retryOutboxRefusal", () => {
 });
 
 describe("a delivery stall reaches the CEO only when a retry can deliver it", () => {
-  it("an unattempted RUN_DISPATCH and a holder-claimed PEER_MESSAGE, both past the delivery deadline, are refused by the same test", async () => {
+  it("an unattempted CTO_NOTICE and a holder-claimed PEER_MESSAGE, both past the delivery deadline, are refused by the same test", async () => {
     const harness = makeHarness();
     const { projectId } = await registerFixtureProject(harness);
     bindCeo(harness);
@@ -52,7 +52,7 @@ describe("a delivery stall reaches the CEO only when a retry can deliver it", ()
     const bound = harness.cp.bindings.bind({ role: Role.PRIMARY_CTO, sessionId: cto.sessionId, projectId });
     if (!bound.allowed) throw new Error(`CTO binding failed: ${bound.message}`);
     const to = { roleKey: ctoRoleKey, bindingGeneration: bound.value.bindingGeneration, targetSessionId: cto.sessionId, runId: null };
-    const dispatch = harness.cp.outbox.enqueue({ ...to, idempotencyKey: "dispatch", kind: MessageKind.RUN_DISPATCH, payload: { note: "dispatch" } });
+    const dispatch = harness.cp.outbox.enqueue({ ...to, idempotencyKey: "dispatch", kind: MessageKind.CTO_NOTICE, payload: { note: "dispatch" } });
     if (!dispatch.allowed) throw new Error(`enqueue failed: ${dispatch.message}`);
     const nonce = "buzz-message:event-stalled";
     const admitted = { text: "please look at the queue", mention: "npub-cto" };

@@ -8,7 +8,6 @@ import {
   manifestDigest,
 } from "../contracts/manifest.ts";
 import type { AuditLog } from "../db/audit.ts";
-import { bootstrapReservationsHolding } from "../bootstrap/bootstrap-applications.ts";
 import type { Db } from "../db/database.ts";
 import { type Activity, type Availability, Role } from "../domain/types.ts";
 import { type CompletionAuthority, isDaemonFinalizerCompletion } from "../run/run-engine.ts";
@@ -64,7 +63,8 @@ export class ProjectRegistry {
     private readonly db: Db,
     private readonly clock: Clock,
     private readonly audit: AuditLog,
-    private readonly guard: ManagedWriteGuard,
+    /** Asked only by the manifest writes, which step 4 deletes with their callers; without one they are refused. */
+    private readonly guard?: ManagedWriteGuard,
   ) {}
 
   /** Read-only preflight, repeated under registration's write transaction to close competing claims. */
@@ -127,17 +127,6 @@ export class ProjectRegistry {
       }
       return deny(ReasonCode.CONFLICT, "project already registered", { projectId });
     }
-    // #246 C3 — a project id a bootstrap run reserved is registered by that run's activation alone;
-    // every other registration of it is refused, whatever its phase: a reservation is never reused.
-    const reservedBy = bootstrapReservationsHolding(this.db, { projectId })
-      .filter((reservation) => reservation.projectId === projectId && reservation.runId !== input.authorization?.runId);
-    if (reservedBy.length > 0) {
-      return deny(ReasonCode.BOOTSTRAP_APPLICATION_RESERVED, "the project id is reserved by another bootstrap run", {
-        projectId,
-        reservedBy: reservedBy.map((reservation) => ({ runId: reservation.runId, phase: reservation.phase })),
-      });
-    }
-
     let digest: string | null = null;
     if (input.manifest) {
       if (input.manifest.projectId !== projectId) {
@@ -434,7 +423,7 @@ export class ProjectRegistry {
     manifest: ProjectManifest,
     authorization: ManagedManifestWrite,
   ): Decision<void> {
-    if (!authorization) {
+    if (!authorization || !this.guard) {
       return deny(ReasonCode.WRITE_REQUIRES_MANAGED_RUN, "manifest mutation requires managed authorization", {});
     }
     const digest = manifestDigest(manifest);

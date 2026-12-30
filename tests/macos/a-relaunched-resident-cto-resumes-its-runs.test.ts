@@ -6,7 +6,8 @@ import { afterAll, afterEach, expect, it } from "vitest";
 import { type Decision, allow } from "../../src/core/errors.ts";
 import { readProcessStartToken } from "../../src/core/process-argv.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
-import { ExecutionMode, Role, RunState, roleKeyFor } from "../../src/domain/types.ts";
+import { Role, roleKeyFor } from "../../src/domain/types.ts";
+import { MessageKind } from "../../src/outbox/envelope.ts";
 import {
   CanonicalSelfClaim,
   hostSessionRegistryAbsent,
@@ -15,11 +16,11 @@ import {
 } from "../../src/registry/canonical-self-claim.ts";
 import { BUZZ_CHANNEL_SERVER, CHANNEL_DEV_FLAG } from "../../src/runtime/cto-channel-launch.ts";
 import { cleanupTempDirs } from "../helpers/fixtures.ts";
-import { bindCeo, bindWorker, bootstrapCtoProvider, makeHarness, registerFixtureProject } from "../helpers/harness.ts";
+import { bindCeo, bootstrapCtoProvider, makeHarness, registerFixtureProject } from "../helpers/harness.ts";
 
 afterAll(cleanupTempDirs);
 
-/** The first CTO process's stand-in: live while its run is dispatched, killed before the relaunch. */
+/** The first CTO process's stand-in: live while it holds the role, killed before the relaunch. */
 const stragglers: ChildProcess[] = [];
 afterEach(() => {
   for (const child of stragglers.splice(0)) if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
@@ -28,12 +29,10 @@ afterEach(() => {
 /**
  * #1447 — a resident CTO whose claude process died is relaunched as `claude --resume <its conversation>`
  * (by the fleet watcher; ACP has no relauncher of its own). The relaunched process's relay self-claims
- * the role: the same conversation, a new process. The claim releases the dead generation and moves its
- * live runs to the new one, so the instruction queued before the crash and the run it names carry on
- * under the relaunched CTO. Everything is the real control plane, the real self-claim and the real run
- * path; only the claim's view of the process table, the image, the transcript and the Buzz room are
- * stated by the test, and the first claude is a real process because dispatch pins a canonical CTO's
- * run only to a running one.
+ * the role: the same conversation, a new process. The claim releases the dead generation, and the
+ * instruction queued before the crash carries on under the relaunched CTO. Everything is the real control
+ * plane and the real self-claim; only the claim's view of the process table, the image, the transcript and
+ * the Buzz room are stated by the test, and the first claude is a real process.
  */
 
 const CONVERSATION = "66666666-6666-4666-8666-666666666666";
@@ -60,24 +59,12 @@ const claudeChain = (claude: { pid: number; startedAt: string }): ProcessSnapsho
   },
 ];
 
-const contract = {
-  goal: "make app() return 2",
-  why: "downstream callers expect 2",
-  scope: ["src/app.js"],
-  nonGoals: [],
-  acceptance: ["verify.js exits 0"],
-  priority: "NORMAL" as const,
-  humanGate: [],
-  references: [],
-};
-
-it("a relaunched resident CTO reclaims its conversation, and the run in flight before the crash is handed to it and moves on", async () => {
+it("a relaunched resident CTO reclaims its conversation, and what was queued for it before the crash is handed to it", async () => {
   const harness = makeHarness();
-  const { projectId, repositoryId } = await registerFixtureProject(harness);
+  const { projectId } = await registerFixtureProject(harness);
   const roleKey = roleKeyFor(Role.PRIMARY_CTO, { projectId });
   const { cp } = harness;
   bindCeo(harness);
-  // The canonical CTO's provider is `claude`; dispatch asks its capacity before it pins the owner.
   bootstrapCtoProvider(cp, harness.clock);
 
   const claimAs = (chain: ProcessSnapshot[], expectedBindingGeneration: number): Promise<Decision<CanonicalSelfClaimReceipt>> =>
@@ -119,7 +106,7 @@ it("a relaunched resident CTO reclaims its conversation, and the run in flight b
       buzzPurpose: "continuity:PRIMARY_CTO",
     });
 
-  // The resident CTO as first launched: a real process, so dispatch finds it running.
+  // The resident CTO as first launched: a real process.
   const live = spawn("/bin/sleep", ["600"], { stdio: "ignore" });
   stragglers.push(live);
   await once(live, "spawn");
@@ -129,20 +116,12 @@ it("a relaunched resident CTO reclaims its conversation, and the run in flight b
   if (!first.allowed) throw new Error(`the first claim was refused: ${JSON.stringify(first)}`);
   const predecessor = first.value.sessionId;
 
-  // Work in progress: a dispatched run with its PLAN's tasks, and its dispatch not yet read by the CTO.
-  const created = cp.runs.create({
-    projectId, executionMode: ExecutionMode.STANDARD, contract,
-    repositories: [{ repositoryId, repositoryRole: "primary", baseBranch: "dev" }],
+  // Work queued for it and not yet read.
+  const queued = cp.outbox.enqueue({
+    idempotencyKey: "before-the-crash", roleKey, bindingGeneration: 1, targetSessionId: predecessor,
+    runId: null, kind: MessageKind.CTO_NOTICE, payload: { notice: "before-the-crash", text: "read me" },
   });
-  if (!created.allowed) throw new Error(created.message);
-  const runId = created.value.runId;
-  const dispatched = await cp.runs.dispatch(runId);
-  if (!dispatched.allowed) throw new Error(`${dispatched.reasonCode}: ${dispatched.message}`);
-  expect(dispatched.value).toMatchObject({ ownerSessionId: predecessor, ownerBindingGeneration: 1 });
-  const tasks = cp.tasks.submit(runId, [{ key: "impl", title: "change app()", category: "implementation" }]);
-  if (!tasks.allowed) throw new Error(tasks.message);
-  const stateBefore = cp.runs.require(runId).state;
-  expect(stateBefore).toBe(RunState.ACTIVE);
+  if (!queued.allowed) throw new Error(queued.message);
 
   // The claude process dies; nothing revokes its binding. The fleet watcher relaunches it on the same conversation.
   live.kill("SIGKILL");
@@ -163,21 +142,6 @@ it("a relaunched resident CTO reclaims its conversation, and the run in flight b
   ]);
   expect(assignments[1]!.actor_id).toBe(assignments[0]!.actor_id);
 
-  // The run in flight is now the relaunched CTO's, in the state it was left in.
-  const run = cp.runs.require(runId);
-  expect(run).toMatchObject({ ownerSessionId: successor, ownerBindingGeneration: 2, state: stateBefore });
-
-  // It picks up the dispatch queued before the crash.
-
-  // And the run moves on under it: its task's worker starts and finishes under generation 2.
-  const impl = cp.tasks.ready(runId)[0]!;
-  const started = cp.tasks.startExecution({
-    runId, taskId: impl.taskId, ownerBindingGeneration: 2, workerSessionId: bindWorker(harness, impl.taskId),
-    provider: "scripted", model: "scripted-worker", repositoryId,
-  });
-  expect(started.allowed, JSON.stringify(started)).toBe(true);
-  if (!started.allowed) return;
-  expect(cp.tasks.finishExecution(started.value.executionId, { status: "SUCCEEDED", resultDigest: `sha256:${"a".repeat(64)}` }).allowed)
-    .toBe(true);
-  expect(cp.tasks.executions(runId).map((row) => row.status)).toEqual(["SUCCEEDED"]);
+  // What was queued before the crash is the relaunched CTO's, still to be read.
+  expect(cp.outbox.get(queued.value.messageId)).toMatchObject({ status: "PENDING", bindingGeneration: 2, targetSessionId: successor });
 });

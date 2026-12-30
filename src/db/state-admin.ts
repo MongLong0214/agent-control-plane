@@ -8,9 +8,6 @@ import { isAcpError } from "../core/errors.ts";
 import { systemClock } from "../core/clock.ts";
 import { readOwnerIdentities } from "../ceo/owner-authority.ts";
 import { SingleInstanceLock, holderProvenGone } from "./single-instance.ts";
-import { TERMINAL_RUN_STATES } from "../domain/run-state.ts";
-import { realWorkspaceProbe } from "../guard/workspace-probe.ts";
-import { ManagedWriteGuard } from "../guard/managed-write-guard.ts";
 import { ProjectRegistry } from "../registry/project-registry.ts";
 import { AuditLog } from "./audit.ts";
 import { backupDatabase, pruneAutomaticBackups, restoreDatabase } from "./backup.ts";
@@ -27,7 +24,6 @@ import {
 import { SCHEMA_VERSION } from "./migrations.ts";
 import { targetIdentityOf } from "./target-identity.ts";
 import { assertPrivateDatabaseFiles, assertPrivatePath, databaseSidecarPaths, ensurePrivateDirectory } from "./state-preflight.ts";
-import { classifyStaleRows, expireStaleRows, parseBuzzEvents, type StaleEvidence, type StaleRow } from "../outbox/expire-stale.ts";
 
 const readApprovalForReport = (databasePath: string): unknown => {
   try {
@@ -56,7 +52,6 @@ const USAGE = `agentcpd-state — database backup, restore, migration approval a
   agentcpd-state approve-migration --approved-by <who> --confirm-migration [--database /absolute/state.sqlite]
   agentcpd-state suspend-project --project-id <id> --approved-by <who> --confirm-suspend [--database /absolute/state.sqlite]
   agentcpd-state migrate-approved --database /absolute/state.sqlite --confirm-migration
-  agentcpd-state expire-stale [--buzz-events /absolute/events.json] [--superseded <messageId>=<eventId>]... [--apply] [--database /absolute/state.sqlite]
 
 Backup uses SQLite's online backup API and may run while agentcpd is running.
 Restore refuses a live agentcpd lock; stop the launchd job first. It preserves the
@@ -82,14 +77,6 @@ opens the database exactly as the daemon's first open does (the approval check, 
 internal backup, the approval retired), holds agentcpd.lock for the whole command, and refuses a held
 lock, a missing approval, a database at no migratable version, and a missing database. It has no
 default --database. It starts nothing and writes nothing but the migration's own rows.
-
-expire-stale classifies, row by row, the outbox rows the removed CEO notice route left behind and the owner and
-peer messages SENT to a CTO and never settled (src/outbox/expire-stale.ts) and prints each id with its verdict and reason. It reads a
-private copy and changes nothing unless --apply is given; --apply refuses a live agentcpd, moves the EXPIRE rows
-to EXPIRED and writes one audit record per batch. --buzz-events is the relay events of the rooms those messages
-came from (the output of \`buzz messages get\`, as an array or one per line); an event counts only when its id
-matches its fields (and its signature, when it carries one). --superseded names a later event in that file that
-superseded a message.
 `;
 
 const COMMANDS = [
@@ -99,7 +86,6 @@ const COMMANDS = [
   "approve-migration",
   "suspend-project",
   "migrate-approved",
-  "expire-stale",
 ] as const;
 type Command = (typeof COMMANDS)[number];
 
@@ -116,9 +102,6 @@ interface Parsed {
   confirmedMigration: boolean;
   projectId: string | null;
   confirmedSuspend: boolean;
-  buzzEvents: string | null;
-  superseded: Map<string, string>;
-  apply: boolean;
 }
 
 const parse = (argv: string[]): Parsed => {
@@ -132,9 +115,6 @@ const parse = (argv: string[]): Parsed => {
   let confirmedMigration = false;
   let projectId: string | null = null;
   let confirmedSuspend = false;
-  let buzzEvents: string | null = null;
-  const superseded = new Map<string, string>();
-  let apply = false;
   for (let index = 0; index < tokens.length; index += 1) {
     const token = tokens[index];
     if (token === undefined) continue;
@@ -156,26 +136,13 @@ const parse = (argv: string[]): Parsed => {
       confirmedSuspend = true;
     } else if (token === "--confirm-restore") {
       confirmed = true;
-    } else if (command === "expire-stale" && token === "--buzz-events" && buzzEvents === null) {
-      buzzEvents = tokens[index + 1] ?? "";
-      index += 1;
-    } else if (command === "expire-stale" && token === "--superseded") {
-      const [messageId = "", eventId = ""] = (tokens[index + 1] ?? "").split("=");
-      if (!messageId || !/^[0-9a-f]{64}$/u.test(eventId)) {
-        throw new Error(`--superseded takes <messageId>=<64-hex event id>\n\n${USAGE}`);
-      }
-      superseded.set(messageId, eventId);
-      index += 1;
-    } else if (command === "expire-stale" && token === "--apply") {
-      apply = true;
     } else if (!token.startsWith("--") && command === "restore" && backupPath === null) {
       backupPath = token;
     } else {
       throw new Error(`unknown or misplaced argument: ${token}\n\n${USAGE}`);
     }
   }
-  if (!isAbsolute(databasePath) || (output !== null && !isAbsolute(output)) || (backupPath !== null && !isAbsolute(backupPath)) ||
-      (buzzEvents !== null && !isAbsolute(buzzEvents))) {
+  if (!isAbsolute(databasePath) || (output !== null && !isAbsolute(output)) || (backupPath !== null && !isAbsolute(backupPath))) {
     throw new Error("database, output and backup paths must be absolute");
   }
   if (command === "restore" && (!backupPath || !confirmed)) {
@@ -237,9 +204,6 @@ const parse = (argv: string[]): Parsed => {
     confirmedMigration,
     projectId,
     confirmedSuspend,
-    buzzEvents,
-    superseded,
-    apply,
   };
 };
 
@@ -388,55 +352,6 @@ const migrateApprovedInPlace = (databasePath: string): {
   }
 };
 
-/** `expire-stale`: a dry run reads a private copy; `--apply` holds the daemon's lock and writes in one transaction. */
-const expireStale = (parsed: Parsed): { databasePath: string; applied: boolean; summary: Record<string, { expire: number; keep: number }>; rows: StaleRow[] } => {
-  const evidence: StaleEvidence = {
-    events: parsed.buzzEvents === null ? [] : parseBuzzEvents(readFileSync(parsed.buzzEvents, "utf8")),
-    superseded: parsed.superseded,
-  };
-  const report = (rows: StaleRow[], applied: boolean) => {
-    const summary: Record<string, { expire: number; keep: number }> = {};
-    for (const row of rows) {
-      const counts = summary[row.batch] ??= { expire: 0, keep: 0 };
-      if (row.verdict === "EXPIRE") counts.expire += 1;
-      else counts.keep += 1;
-    }
-    return { databasePath: parsed.databasePath, applied, summary, rows };
-  };
-  if (!parsed.apply) return report(withDatabaseSnapshot(parsed.databasePath, (copy) => classifyStaleRows({
-    get: <T>(sql: string, params: unknown[] = []) => copy.prepare(sql).get(...params) as T | undefined,
-    all: <T>(sql: string, params: unknown[] = []) => copy.prepare(sql).all(...params) as T[],
-  }, evidence)), false);
-  const holder = daemonIsLive(parsed.databasePath);
-  if (holder) {
-    throw new Error(`refusing to expire rows while agentcpd pid ${holder.pid} holds the state lock (started ${holder.startedAt})`);
-  }
-  const lock = new SingleInstanceLock(join(dirname(parsed.databasePath), "agentcpd.lock"));
-  const acquired = lock.acquire(systemClock.nowIso());
-  if (!acquired.allowed) throw new Error(`refusing to expire rows while another process holds the state lock: ${acquired.message}`);
-  try {
-    const version = offlineSchemaVersion(parsed.databasePath);
-    if (version !== SCHEMA_VERSION) {
-      throw new Error(`refusing to expire rows: database schema version ${version} differs from build ${SCHEMA_VERSION}`);
-    }
-    const db = new Db(parsed.databasePath, { migrationLock: lock });
-    try {
-      const audit = new AuditLog(db, systemClock);
-      return report(db.tx(() => {
-        const rows = classifyStaleRows(db, evidence);
-        const expired = new Set(expireStaleRows(db, audit, rows).map((row) => row.messageId));
-        // A row classified EXPIRE that had moved meanwhile was left alone; it is reported as kept.
-        return rows.map((row) => row.verdict === "EXPIRE" && !expired.has(row.messageId)
-          ? { ...row, verdict: "KEEP" as const, reason: "MOVED_BEFORE_EXPIRY" } : row);
-      }), true);
-    } finally {
-      db.close();
-    }
-  } finally {
-    lock.release();
-  }
-};
-
 export const main = async (argv: string[]): Promise<number> => {
   const parsed = parse(argv);
   if (parsed.command === "backup") {
@@ -531,35 +446,21 @@ export const main = async (argv: string[]): Promise<number> => {
       const db = new Db(parsed.databasePath, { migrationLock: lock });
       try {
         const audit = new AuditLog(db, systemClock);
-        const guard = new ManagedWriteGuard(db, realWorkspaceProbe, audit, systemClock);
-        const projects = new ProjectRegistry(db, systemClock, audit, guard);
+        const projects = new ProjectRegistry(db, systemClock, audit);
         db.tx(() => {
           if (!projects.get(parsed.projectId!)) {
             throw new Error(`unknown project id: ${parsed.projectId}`);
           }
-          // Offline, nothing can checkpoint a run or stop a CTO the way CtoLifecycle.suspendProject
-          // does, and suspending under live work would leave that work authorised while the doctor
-          // stops reporting its missing checkout. So this door opens only on a quiet project.
-          const terminal = TERMINAL_RUN_STATES.map(() => "?").join(", ");
-          const openRuns = db.get<{ n: number }>(
-            `SELECT COUNT(*) AS n FROM runs WHERE project_id = ? AND state NOT IN (${terminal})`,
-            [parsed.projectId!, ...TERMINAL_RUN_STATES],
-          )?.n ?? 0;
-          // Matched on the project, not on the role key's text: run- and task-scoped keys end in
-          // their own ids, and a suffix pattern also matches another project's key.
+          // Offline nothing can stop a CTO, so this door opens only on a project no one holds.
+          // Matched on the project, not on the role key's text: a suffix pattern also matches another project's key.
           const activeBindings = db.get<{ n: number }>(
-            `SELECT COUNT(*) AS n FROM assignments a
-              WHERE a.status = 'ACTIVE'
-                AND (a.project_id = ?
-                     OR a.run_id IN (SELECT run_id FROM runs WHERE project_id = ?)
-                     OR a.task_id IN (SELECT t.task_id FROM tasks t JOIN runs r ON r.run_id = t.run_id
-                                       WHERE r.project_id = ?))`,
-            [parsed.projectId!, parsed.projectId!, parsed.projectId!],
+            `SELECT COUNT(*) AS n FROM assignments a WHERE a.status = 'ACTIVE' AND a.project_id = ?`,
+            [parsed.projectId!],
           )?.n ?? 0;
-          if (openRuns > 0 || activeBindings > 0) {
+          if (activeBindings > 0) {
             throw new Error(
-              `refusing to suspend project ${parsed.projectId} offline: ${openRuns} unfinished run(s) and ` +
-              `${activeBindings} active binding(s); suspend it through the running daemon's owner path instead`,
+              `refusing to suspend project ${parsed.projectId} offline: ${activeBindings} active binding(s); ` +
+              `suspend it through the running daemon's owner path instead`,
             );
           }
           const result = projects.setSuspended(parsed.projectId!, true, true, {
@@ -584,11 +485,6 @@ export const main = async (argv: string[]): Promise<number> => {
 
   if (parsed.command === "migrate-approved") {
     process.stdout.write(`${JSON.stringify(migrateApprovedInPlace(parsed.databasePath), null, 2)}\n`);
-    return 0;
-  }
-
-  if (parsed.command === "expire-stale") {
-    process.stdout.write(`${JSON.stringify(expireStale(parsed), null, 2)}\n`);
     return 0;
   }
 

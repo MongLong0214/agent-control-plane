@@ -110,7 +110,7 @@ const fresh = (): World => {
     bindingGeneration: 1,
     targetSessionId: seeded.sessionId,
     runId: seeded.runId,
-    kind: MessageKind.RUN_DISPATCH,
+    kind: MessageKind.CTO_NOTICE,
     payload: { goal: "at most once" },
   });
   if (!queued.allowed) throw new Error(queued.message);

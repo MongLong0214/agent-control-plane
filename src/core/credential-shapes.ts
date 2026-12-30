@@ -1,7 +1,6 @@
 import { readFileSync } from "node:fs";
-import { basename, join, resolve } from "node:path";
+import { resolve } from "node:path";
 import { sha256 } from "./digest.ts";
-import { attemptCheckoutPath, githubLedgerPath, repositoryCheckoutPath } from "./repo-factory-paths.ts";
 import { residentBootPacket, residentClonePath, residentPrivateKeyFile, residentSessionSocket } from "./resident-allocation-paths.ts";
 
 /**
@@ -525,41 +524,6 @@ const allocatedClone: LocationContract = (text, field) => {
     && text === residentClonePath(home, repositoryIdentity);
 };
 
-const PATH_SAFE_RUN_ID = /^[A-Za-z0-9_-]+$/;
-/** A repository role as repo-factory-producer.ts admits it: kebab-case. */
-const REPOSITORY_ROLE = /^[a-z0-9][a-z0-9-]*$/;
-
-/** The run's work directory, `join(workRoot, runId)`, for the run the record is filed under; or null. */
-const runWorkDir = (field: EvidenceField): string | null => {
-  const workRoot = field.site?.locations?.repoFactoryWorkRoot;
-  const runId = field.site?.runId;
-  return typeof workRoot === "string" && typeof runId === "string" && PATH_SAFE_RUN_ID.test(runId) ? join(workRoot, runId) : null;
-};
-
-/** `githubLedgerPath(join(workRoot, runId), role)` for a kebab-case role. With no work root or run known, nothing is. */
-const runLedger: LocationContract = (text, field) => {
-  const workDir = runWorkDir(field);
-  const role = basename(text, ".json");
-  return workDir !== null && REPOSITORY_ROLE.test(role) && text === githubLedgerPath(workDir, role);
-};
-
-/**
- * The producer's checkout for the result's own `role`, beside it: `repositoryCheckoutPath` or an
- * attempt's `attemptCheckoutPath` under the run's work directory, `join(workRoot, runId)`, from the
- * configured work root and the run the result is filed under. Once activation registered the binding,
- * the registry's stored record of the result's identity at exactly this checkout is it too.
- */
-const factoryCheckout: LocationContract = (text, field) => {
-  const identity = sibling(field, "identity");
-  if (typeof identity === "string" && field.site?.registry?.records(identity, text) === true) return true;
-  const workDir = runWorkDir(field);
-  const role = sibling(field, "role");
-  if (workDir === null || typeof role !== "string" || !REPOSITORY_ROLE.test(role)) return false;
-  if (text === repositoryCheckoutPath(workDir, role)) return true;
-  const attempt = /\.attempt-(\d{1,9})$/.exec(text);
-  return attempt !== null && text === attemptCheckoutPath(workDir, role, Number(attempt[1]));
-};
-
 /**
  * bootstrap-runtime-observation.ts records the served entrypoint's canonical path beside the digest
  * of its bytes, `entrypointSha256`. It is exactly the entrypoint the daemon resolved for itself at
@@ -651,7 +615,6 @@ const storedLocalIdentity: LocationContract = (text, field) => {
  * not meet its contract, and every other field, is read whole.
  */
 const VERIFIED_LOCATIONS: ReadonlyMap<string, ReadonlyMap<string, LocationContract>> = new Map([
-  ["artifact:REPO_FACTORY_RESULT", new Map([["repositories.proposedCheckoutPath", factoryCheckout]])],
   ["artifact:BOOTSTRAP_ACTIVATION_RESULT", new Map([
     ["localBindings.checkoutPath", registeredBindingCheckout], ["localBindings.identity", registeredBindingIdentity],
     ["provisioning.allocation.clonePath", allocatedClone],
@@ -662,14 +625,11 @@ const VERIFIED_LOCATIONS: ReadonlyMap<string, ReadonlyMap<string, LocationContra
   ])],
   ["artifact:CANDIDATE_SNAPSHOT", new Map([["repositories.identity", runRepositoryIdentity]])],
   ["artifact:VERIFICATION", new Map([["results.repositoryIdentity", runRepositoryIdentity], ["results.output.repositoryIdentity", runRepositoryIdentity]])],
-  // doctor/repair.ts: a reservation release's preconditions name the ledger the run's attempts wrote.
-  ["artifact:REPAIR_RECEIPT", new Map([["preconditionsChecked.evidence.ledgerPath", runLedger]])],
   ["audit:REPOSITORY_REGISTERED", new Map([["checkoutPath", storedRegistrationCheckout], ["identity", storedRegistrationIdentity]])],
   ["audit:REPOSITORY_TEMPORARY_BINDING", new Map([["checkoutPath", storedRegistrationCheckout], ["identity", storedRegistrationIdentity]])],
   ["audit:MANAGED_WRITE_GUARD_CONSUMED", new Map([
     ["resolvedPath", insideGrantRoot], ["targetWorktreeId", insideGrantRoot], ["repositoryIdentity", storedLocalIdentity],
   ])],
-  ["audit:REPAIR_REFUSED", new Map([["preconditions.evidence.ledgerPath", runLedger]])],
   ["audit:DAEMON_RUNTIME_OBSERVED", new Map([["resolvedPath", observedEntrypoint]])],
 ]);
 
