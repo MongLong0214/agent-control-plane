@@ -47,8 +47,10 @@ interface CachedFlow extends Read {
 }
 
 const declaredNames = (node: FlowNode): string[] => [
-  ...(node.kind === "task" ? [...node.in, ...(node.maybe ?? []), ...(node.sets ?? [])] : []),
-  ...(node.kind === "wait" ? node.in : []),
+  ...("in" in node ? node.in : []),
+  ...("maybe" in node ? node.maybe ?? [] : []),
+  ...("sets" in node ? node.sets ?? [] : []),
+  ...(node.kind === "ask" ? [node.send] : []),
   ...(node.kind === "split" ? [node.each] : []),
   ...(node.kind === "switch" ? [node.by] : []),
 ];

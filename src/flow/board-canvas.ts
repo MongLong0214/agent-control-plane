@@ -10,15 +10,14 @@ import { ReasonCode } from "../core/reason-codes.ts";
 import type { Db } from "../db/database.ts";
 import { Role, roleKeyFor } from "../domain/types.ts";
 import { daemonBuzzSigner } from "../outbox/ceo-buzz-signer.ts";
-import { MessageKind } from "../outbox/envelope.ts";
 import type { Outbox } from "../outbox/outbox.ts";
 import {
   boardCanvas, briefOf, briefText, buildBoard, fold, shortTime, TEXT_BUDGET,
   type Board, type BoardRowItem, type BoardRows, type Brief, type BriefChange, type StuckWhy,
 } from "./board.ts";
+import { queueCtoNotice } from "./cto-notice.ts";
 import { nodeOf } from "./flow-file.ts";
 import type { Flows } from "./ledger.ts";
-import { currentHolder } from "./step-delivery.ts";
 
 /**
  * The board read from the database (`BoardSource`), and where it shows besides `agentctl board`: each project's Buzz room
@@ -316,22 +315,10 @@ export type TellCto = (projectId: string, notice: OffBookNotice) => boolean;
  * The notice as a `CTO_NOTICE` for the CTO's current session. The outbox withdraws it once every pull request it names has an
  * item; one withdrawn or superseded before it was shown counts as never sent, so the next pass tells the holder again.
  */
-export const tellCtoByOutbox = (db: Pick<Db, "get">, outbox: Pick<Outbox, "enqueue">, clock: Clock): TellCto => (projectId, notice) => {
-  const roleKey = roleKeyFor(Role.PRIMARY_CTO, { projectId });
-  const holder = currentHolder(db, roleKey);
-  if (holder === null) return false;
-  const key = `${OFF_BOOK_NOTICE}${holder.generation}:${holder.sessionId}:${clock.nowIso()}:${projectId}`;
-  const queued = outbox.enqueue({
-    idempotencyKey: key,
-    roleKey,
-    bindingGeneration: holder.generation,
-    targetSessionId: holder.sessionId,
-    runId: null,
-    kind: MessageKind.CTO_NOTICE,
-    payload: { notice: key, text: notice.text, project: projectId, pulls: notice.pulls, stretch: notice.stretch },
-  });
-  return queued.allowed;
-};
+export const tellCtoByOutbox = (db: Pick<Db, "get">, outbox: Pick<Outbox, "enqueue">, clock: Clock): TellCto => (projectId, notice) =>
+  queueCtoNotice(db, outbox, projectId, (holder) => `${OFF_BOOK_NOTICE}${holder.generation}:${holder.sessionId}:${clock.nowIso()}:${projectId}`, {
+    text: notice.text, pulls: notice.pulls, stretch: notice.stretch,
+  }) === true;
 
 /**
  * One pass, run by the daemon: the engine takes the next planned items, then for each project the canvas and the CTO's status
