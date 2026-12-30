@@ -71,7 +71,7 @@ const statOf = (path: string): Read | null => {
  * Flow files and their briefs. A project's `<primary checkout>/.agent-control-plane/flows/<name>.yaml` replaces the
  * default `<name>.yaml`; its `briefs/` replace the default briefs one file at a time. A file is read again when its
  * mtime or size changes. One that no longer reads or parses keeps the last good one in use and is reported once,
- * through `onProblem`; with no last good one the flow is unavailable and `flowFor` answers why.
+ * through `onProblem`; with no last good one it is reported once too, the flow is unavailable and `flowFor` answers why.
  */
 export class FlowSource {
   readonly #db: Db;
@@ -141,7 +141,10 @@ export class FlowSource {
     }
     const next: CachedFlow = { ...stat, good: good ?? before?.good ?? null, problem };
     this.#flows.set(path, next);
-    if (problem !== null && next.good) this.#onProblem(`${problem} (the last good ${name} stays in use)`);
+    // Once per change of the file, and also with no last good one to keep, as after a restart.
+    if (problem !== null) {
+      this.#onProblem(next.good ? `${problem} (the last good ${name} stays in use)` : `${problem} (flow ${name} is unavailable until it parses)`);
+    }
     return next;
   }
 

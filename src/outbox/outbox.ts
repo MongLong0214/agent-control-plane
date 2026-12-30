@@ -278,6 +278,10 @@ export const handOverEligibleSql = (alias: string): string =>
  * recipient keeps its Buzz route. It is listed by the read and settled only by `handoff_ack`. Left
  * out: `CEO_NOTIFICATION`, addressed to the CEO. Disjoint from `HOLDER_CLAIMED_KINDS`, which never
  * reach the sweep at all.
+ *
+ * `WORK_STEP` is here too: an open flow step for the CTO, which names no run. It is settled by the read like the others,
+ * and lives as long as its step is open and its holder holds the role (`instructionHandoverOf`,
+ * `Outbox.withdrawClosedWorkSteps`).
  */
 export const IN_BAND_KINDS: ReadonlySet<MessageKind> = new Set<MessageKind>([
   MessageKind.RUN_DISPATCH,
@@ -285,6 +289,7 @@ export const IN_BAND_KINDS: ReadonlySet<MessageKind> = new Set<MessageKind>([
   MessageKind.ESCALATION_REPLY,
   MessageKind.RESUME_REVIEW,
   MessageKind.DRAIN_REQUEST,
+  MessageKind.WORK_STEP,
 ]);
 
 /** The literal list for `IN_BAND_KINDS`, built the way `HOLDER_CLAIMED_KIND_SQL` is. */
@@ -632,7 +637,8 @@ export const handoverInstructionRowSql = (alias: "o" | "outbox"): string =>
  * The instruction is never discarded for want of a holder or a delivery window. It is carried to the
  * successor with its message id (`CARRY`), kept queued for the next authenticated holder (`KEEP`), or
  * superseded, explicitly and with its reason, when it no longer addresses anything live
- * (`SUPERSEDE`): its run has ended, is gone or is no longer the role's; the escalation a reply
+ * (`SUPERSEDE`): a flow step's row whose step has closed, or that has a new holder, who gets a row of its own (decided
+ * before any run is asked: it names none); its run has ended, is gone or is no longer the role's; the escalation a reply
  * answers is no longer the run's open one; a drain request's replacement has happened. There is no
  * once-only budget: the same instruction follows every authenticated recovery until it is ACKed.
  */
@@ -646,6 +652,13 @@ const instructionHandoverOf = (
     return { kind: "OUT_OF_SCOPE" };
   }
   const live = to === null ? { kind: "KEEP" as const } : { kind: "CARRY" as const };
+  // A flow step names no run. It is kept while nobody holds the role, but never carried to a new holder: a channel passes by
+  // a message id any session before it was shown or receipted, so a carried row could be settled without its new holder
+  // having seen it. The flow engine queues that holder a row of its own (`StepDelivery`).
+  if (row.kind === MessageKind.WORK_STEP) {
+    if (!workStepOpen(db, row.payload_json)) return { kind: "SUPERSEDE", reason: "WORK_STEP_CLOSED", runState: null };
+    return to === null ? live : { kind: "SUPERSEDE", reason: "WORK_STEP_REISSUED", runState: null };
+  }
   if (row.kind === MessageKind.DRAIN_REQUEST) {
     // A drain request asks one conversation to make way for a replacement: the same conversation on
     // another runtime still owes it, a different one is the replacement it asked for.
@@ -679,6 +692,18 @@ const instructionHandoverOf = (
     return { kind: "SUPERSEDE", reason: "ESCALATION_SUPERSEDED", runState: run.state };
   }
   return live;
+};
+
+/** The step a work-step row (`WORK_STEP`, or a CEO notification of one) names in its payload, or null. */
+const workStepOf = (payloadJson: string): string | null => {
+  const step = (readPayload(payloadJson) as { workStep?: unknown } | null)?.workStep;
+  return typeof step === "string" ? step : null;
+};
+
+/** Whether the step a work-step row names is still open. A row that names none addresses nothing live. */
+const workStepOpen = (db: Pick<Db, "get">, payloadJson: string): boolean => {
+  const step = workStepOf(payloadJson);
+  return step !== null && db.get(`SELECT 1 FROM work_steps WHERE id = ? AND ended_at IS NULL`, [step]) !== undefined;
 };
 
 /**
@@ -2763,6 +2788,32 @@ export class Outbox {
     return withdrawn;
   }
 
+  /**
+   * A step that closed before its row was shown is not shown: every work-step row still queued for a step that has closed
+   * is superseded (WORK_STEP_CLOSED), a `WORK_STEP` queued or claimed for a send, and a CEO notification of one that is
+   * still queued. A notification already being sent is left to its send. Once the withdrawal commits, a send of the row
+   * under way is aborted (`onWithdrawn`). Idempotent; the flow engine runs it on every delivery pass.
+   */
+  withdrawClosedWorkSteps(): string[] {
+    return this.db.tx(() => {
+      const withdrawn = this.db.all<RawOutbox>(
+        `SELECT o.* FROM outbox o
+          WHERE o.status IN ('PENDING','IN_FLIGHT')
+            AND (o.kind = '${MessageKind.WORK_STEP}' OR (o.kind = '${MessageKind.CEO_NOTIFICATION}' AND o.status = 'PENDING'))
+            AND (CASE WHEN json_valid(o.payload_json) THEN json_type(o.payload_json, '$.workStep') END) = 'text'
+          ORDER BY o.created_at, o.rowid`,
+      ).filter((row) => !workStepOpen(this.db, row.payload_json) &&
+        supersedeInstruction(this.db, this.audit, row, { reason: "WORK_STEP_CLOSED", runState: null }, null, "STEP_CLOSED"))
+        .map((row) => row.message_id);
+      if (withdrawn.length > 0) {
+        this.db.afterCommit(() => {
+          for (const messageId of withdrawn) for (const listener of this.#withdrawalListeners) listener(messageId);
+        });
+      }
+      return withdrawn;
+    });
+  }
+
   /** Told the id of every row a committed withdrawal ended, so a send of it still under way is aborted. */
   onWithdrawn(listener: (messageId: string) => void): void {
     this.#withdrawalListeners.add(listener);
@@ -3428,10 +3479,10 @@ export class Outbox {
  * five.
  */
 /** Which handover asked the in-band instruction policy (ACP-R1-01), or RUN_ENDED for a run's own terminal transition. */
-type InstructionHandoverPath = "RUNTIME_MOVE" | "TAKEOVER" | "REVOKE" | "ADOPTION" | "SESSION_STOPPED" | "FENCE" | "RECEIPT" | "RUN_ENDED";
+type InstructionHandoverPath = "RUNTIME_MOVE" | "TAKEOVER" | "REVOKE" | "ADOPTION" | "SESSION_STOPPED" | "FENCE" | "RECEIPT" | "RUN_ENDED" | "STEP_CLOSED";
 
 /** Why a handover superseded an in-band instruction rather than carrying it (ACP-R1-01). */
-type InstructionSupersession = "RUN_TERMINAL" | "RUN_MISSING" | "RUN_OWNED_ELSEWHERE" | "ESCALATION_SUPERSEDED" | "ROLE_REPLACED" | "BOOTSTRAP_PLAN_CHANGED";
+type InstructionSupersession = "RUN_TERMINAL" | "RUN_MISSING" | "RUN_OWNED_ELSEWHERE" | "ESCALATION_SUPERSEDED" | "ROLE_REPLACED" | "BOOTSTRAP_PLAN_CHANGED" | "WORK_STEP_CLOSED" | "WORK_STEP_REISSUED";
 
 /** `Outbox.#instructionHandover`'s answer for one row. */
 type InstructionHandover =

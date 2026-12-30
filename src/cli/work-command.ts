@@ -1,0 +1,251 @@
+import { createConnection } from "node:net";
+
+/**
+ * `agentctl work` (docs/prd/FLOW_ENGINE_PRD.md §12): one JSON line to `agentcpd.work.sock`, the answer printed. It never
+ * opens the database; with no daemon it says so and exits 1. `list` and `show` print a short table, or JSON with `--json`.
+ */
+
+export const WORK_USAGE = `agentctl work add "<title>" --project <id|name> [--flow code] [--due <time>] [--request -|<text>]
+agentctl work list [--project <id|name>] [--waiting owner|ceo|cto] [--all]
+agentctl work show w12 [--full]
+agentctl work edit w12 --request -|<text>
+agentctl work drop w12 --why "<one line>"
+agentctl work done w12.3 <outcome> [--set key=value]... [--note "<one line>"]
+agentctl work wait w12.3 --until <time> --note "<what it waits for>"
+agentctl work move w12.3 <node> --why "<one line>"
+agentctl work problem w12.3 "<what does not work>"
+  every one takes --json; no token is read`;
+
+const WORK_TIMEOUT_MS = 30_000;
+
+export interface WorkCommandIo {
+  socketPath: string;
+  stdout: { write(text: string): unknown };
+  stderr: { write(text: string): unknown };
+  readStdin: () => Promise<string>;
+}
+
+interface Answer {
+  allowed: boolean;
+  reasonCode: string;
+  message?: string;
+  value?: unknown;
+}
+
+class Usage extends Error {}
+
+/** Splits `--flag value` options (and the bare `--json`, `--full`, `--all`) from the positional arguments. */
+const parse = (args: readonly string[], valued: readonly string[], bare: readonly string[]) => {
+  const positional: string[] = [];
+  const options = new Map<string, string[]>();
+  const flags = new Set<string>();
+  for (let at = 0; at < args.length; at += 1) {
+    const arg = args[at]!;
+    if (bare.includes(arg)) flags.add(arg);
+    else if (valued.includes(arg)) {
+      const value = args[at + 1];
+      if (value === undefined) throw new Usage(`${arg} needs a value`);
+      options.set(arg, [...(options.get(arg) ?? []), value]);
+      at += 1;
+    } else if (arg.startsWith("--")) throw new Usage(`unknown option ${arg}`);
+    else positional.push(arg);
+  }
+  const one = (name: string): string | undefined => {
+    const values = options.get(name) ?? [];
+    if (values.length > 1) throw new Usage(`${name} is given twice`);
+    return values[0];
+  };
+  return { positional, one, all: (name: string) => options.get(name) ?? [], flag: (name: string) => flags.has(name) };
+};
+
+/** `key=value`: a PR number is read as a number, a list or object written as JSON as such, anything else as text. */
+const setValue = (raw: string): [string, unknown] => {
+  const at = raw.indexOf("=");
+  if (at <= 0) throw new Usage(`--set takes key=value, not ${raw}`);
+  const key = raw.slice(0, at);
+  const value = raw.slice(at + 1);
+  if (key === "pr" && /^\d+$/u.test(value)) return [key, Number(value)];
+  if (/^[[{]/u.test(value)) {
+    try {
+      return [key, JSON.parse(value) as unknown];
+    } catch {
+      throw new Usage(`--set ${key}: the value starts like JSON and does not parse`);
+    }
+  }
+  return [key, value];
+};
+
+const exchange = (socketPath: string, request: { method: string; params: Record<string, unknown> }): Promise<Answer | { unreachable: string }> =>
+  new Promise((resolve) => {
+    const socket = createConnection(socketPath);
+    let received = "";
+    let done = false;
+    const finish = (answer: Answer | { unreachable: string }): void => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      socket.destroy();
+      resolve(answer);
+    };
+    const timer = setTimeout(() => finish({ unreachable: `no answer within ${WORK_TIMEOUT_MS / 1000}s` }), WORK_TIMEOUT_MS);
+    timer.unref();
+    socket.setEncoding("utf8");
+    socket.once("connect", () => socket.write(`${JSON.stringify(request)}\n`));
+    socket.on("data", (chunk: string) => {
+      received += chunk;
+      const boundary = received.indexOf("\n");
+      if (boundary === -1) return;
+      try {
+        finish(JSON.parse(received.slice(0, boundary)) as Answer);
+      } catch {
+        finish({ unreachable: "the daemon's answer is not JSON" });
+      }
+    });
+    socket.once("error", (error: NodeJS.ErrnoException) => finish({ unreachable: error.code ?? error.message }));
+    socket.once("close", () => finish({ unreachable: "the socket closed before an answer" }));
+  });
+
+const pad = (rows: string[][]): string => {
+  const widths = rows[0]!.map((_, column) => Math.max(...rows.map((row) => row[column]!.length)));
+  return rows.map((row) => row.map((cell, column) => (column === row.length - 1 ? cell : cell.padEnd(widths[column]!))).join("  ")).join("\n");
+};
+
+const short = (text: string, limit: number): string => (text.length <= limit ? text : `${text.slice(0, limit - 1)}…`);
+
+type Row = Record<string, unknown>;
+const str = (value: unknown): string => (value === null || value === undefined ? "-" : String(value));
+
+const listTable = (items: Row[]): string =>
+  items.length === 0 ? "no items" : pad([
+    ["item", "project", "node", "step", "waiting", "pr", "title"],
+    ...items.map((item) => [str(item["item"]), str(item["project"]), str(item["node"]), str(item["step"]), str(item["waiting"]), str(item["pr"]), short(str(item["title"]), 60)]),
+  ]);
+
+const showTable = (item: Row): string => {
+  const steps = (item["steps"] as Row[] | undefined) ?? [];
+  const vars = Object.entries((item["vars"] as Row | undefined) ?? {});
+  return [
+    `${str(item["item"])} ${str(item["title"])}`,
+    `project ${str(item["project"])} · flow ${str(item["flow"])} · ${str(item["state"])} at ${str(item["node"])} · waiting ${str(item["waiting"])} · pr ${str(item["pr"])} · due ${str(item["due"])}`,
+    ...(item["evidence"] ? [`evidence ${str(item["evidence"])}`] : []),
+    ...((item["waitsFor"] as string[] | undefined)?.length ? [`waits for ${(item["waitsFor"] as string[]).join(", ")}`] : []),
+    "",
+    pad([
+      ["step", "node", "outcome", "started", "ended", "note"],
+      ...steps.map((step) => [str(step["step"]), str(step["node"]), str(step["outcome"]), str(step["startedAt"]), str(step["endedAt"]), short(str(step["note"]), 60)]),
+    ]),
+    "",
+    ...vars.map(([name, value]) => `${name}: ${typeof value === "string" ? value : JSON.stringify(value)}`),
+  ].join("\n");
+};
+
+/** One line for a write that went through: where the item is now. */
+const summary = (value: Row): string => {
+  if (value["recorded"] === true) return `recorded on ${str(value["step"])}`;
+  const open = value["open"] as Row | null | undefined;
+  const already = value["already"] as Row | undefined;
+  return [
+    ...(already ? [`${str(already["step"])} was already closed with ${str(already["outcome"])} at ${str(already["endedAt"])}`] : []),
+    `w${str(value["id"])} ${str(value["state"])} at ${str(value["node"])}${open ? `, open step ${str(open["id"])}` : ""}`,
+  ].join("\n");
+};
+
+const build = async (args: readonly string[], io: WorkCommandIo): Promise<{ method: string; params: Record<string, unknown>; json: boolean; view: "list" | "show" | "write" }> => {
+  const [sub, ...rest] = args;
+  const request = async (value: string | undefined): Promise<string | undefined> => (value === "-" ? (await io.readStdin()).trim() : value);
+  if (sub === "add") {
+    const p = parse(rest, ["--project", "--flow", "--due", "--request"], ["--json"]);
+    if (p.positional.length !== 1) throw new Usage("work add takes one title");
+    const project = p.one("--project");
+    if (project === undefined) throw new Usage("work add needs --project");
+    const flow = p.one("--flow");
+    const due = p.one("--due");
+    const text = await request(p.one("--request"));
+    return { method: "work.add", params: { title: p.positional[0], project, ...(flow ? { flow } : {}), ...(due ? { due } : {}), ...(text ? { request: text } : {}) }, json: p.flag("--json"), view: "write" };
+  }
+  if (sub === "list") {
+    const p = parse(rest, ["--project", "--waiting"], ["--json", "--all"]);
+    if (p.positional.length !== 0) throw new Usage("work list takes no item");
+    const project = p.one("--project");
+    const waiting = p.one("--waiting");
+    return { method: "work.list", params: { ...(project ? { project } : {}), ...(waiting ? { waiting } : {}), ...(p.flag("--all") ? { all: true } : {}) }, json: p.flag("--json"), view: "list" };
+  }
+  if (sub === "show") {
+    const p = parse(rest, [], ["--json", "--full"]);
+    if (p.positional.length !== 1) throw new Usage("work show takes one item, like w12");
+    return { method: "work.show", params: { item: p.positional[0], ...(p.flag("--full") ? { full: true } : {}) }, json: p.flag("--json"), view: "show" };
+  }
+  if (sub === "edit") {
+    const p = parse(rest, ["--request"], ["--json"]);
+    if (p.positional.length !== 1) throw new Usage("work edit takes one item, like w12");
+    const text = await request(p.one("--request"));
+    if (!text) throw new Usage("work edit needs --request - or --request <text>");
+    return { method: "work.edit", params: { item: p.positional[0], request: text }, json: p.flag("--json"), view: "write" };
+  }
+  if (sub === "drop") {
+    const p = parse(rest, ["--why"], ["--json"]);
+    if (p.positional.length !== 1) throw new Usage("work drop takes one item, like w12");
+    return { method: "work.drop", params: { item: p.positional[0], why: p.one("--why") ?? "" }, json: p.flag("--json"), view: "write" };
+  }
+  if (sub === "done") {
+    const p = parse(rest, ["--set", "--note"], ["--json"]);
+    if (p.positional.length !== 2) throw new Usage("work done takes a step and an outcome, like w12.3 ok");
+    const set = Object.fromEntries(p.all("--set").map(setValue));
+    const note = p.one("--note");
+    return { method: "work.done", params: { step: p.positional[0], outcome: p.positional[1], ...(Object.keys(set).length > 0 ? { set } : {}), ...(note ? { note } : {}) }, json: p.flag("--json"), view: "write" };
+  }
+  if (sub === "wait") {
+    const p = parse(rest, ["--until", "--note"], ["--json"]);
+    if (p.positional.length !== 1) throw new Usage("work wait takes one step, like w12.3");
+    return { method: "work.wait", params: { step: p.positional[0], until: p.one("--until") ?? "", note: p.one("--note") ?? "" }, json: p.flag("--json"), view: "write" };
+  }
+  if (sub === "move") {
+    const p = parse(rest, ["--why"], ["--json"]);
+    if (p.positional.length !== 2) throw new Usage("work move takes a step and a node, like w12.3 build");
+    return { method: "work.move", params: { step: p.positional[0], node: p.positional[1], why: p.one("--why") ?? "" }, json: p.flag("--json"), view: "write" };
+  }
+  if (sub === "problem") {
+    const p = parse(rest, [], ["--json"]);
+    if (p.positional.length !== 2) throw new Usage("work problem takes a step and what does not work");
+    return { method: "work.problem", params: { step: p.positional[0], text: p.positional[1] }, json: p.flag("--json"), view: "write" };
+  }
+  throw new Usage(sub === undefined ? "work needs a subcommand" : `unknown work subcommand: ${sub}`);
+};
+
+/** All of this process's standard input, for `--request -`. */
+export const readAllStdin = async (): Promise<string> => {
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+  return Buffer.concat(chunks).toString("utf8");
+};
+
+export const runWorkCommand = async (args: readonly string[], io: WorkCommandIo): Promise<number> => {
+  if (args[0] === "help" || args[0] === "--help") {
+    io.stdout.write(`${WORK_USAGE}\n`);
+    return 0;
+  }
+  let built: Awaited<ReturnType<typeof build>>;
+  try {
+    built = await build(args, io);
+  } catch (error) {
+    if (!(error instanceof Usage)) throw error;
+    io.stderr.write(`${error.message}\n\n${WORK_USAGE}\n`);
+    return 2;
+  }
+  const answer = await exchange(io.socketPath, { method: built.method, params: built.params });
+  if ("unreachable" in answer) {
+    io.stderr.write(`agentcpd is not running or not answering at ${io.socketPath} (${answer.unreachable}); work commands go through the daemon\n`);
+    return 1;
+  }
+  if (built.json) {
+    io.stdout.write(`${JSON.stringify(answer.allowed ? answer.value : answer, null, 2)}\n`);
+    return answer.allowed ? 0 : 1;
+  }
+  if (!answer.allowed) {
+    io.stdout.write(`refused (${answer.reasonCode}): ${answer.message ?? ""}\n`);
+    return 1;
+  }
+  const value = answer.value;
+  io.stdout.write(`${built.view === "list" ? listTable(value as Row[]) : built.view === "show" ? showTable(value as Row) : summary(value as Row)}\n`);
+  return 0;
+};

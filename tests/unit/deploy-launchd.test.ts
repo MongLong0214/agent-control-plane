@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
   chmodSync,
@@ -1437,6 +1438,28 @@ exec /bin/cp "$@"
       runInstaller(installer, ["upgrade", "--app-root", secondRoot, "--node", harness.node], harness).status,
     ).toBe(0);
     expect(readlinkSync(link), "current was not repointed after upgrade").toBe(secondRoot);
+  });
+
+  it("puts an agentctl that runs the current generation on the owner's PATH, and leaves a foreign one alone", () => {
+    const harness = makeHarness();
+    const root = makeDisposableAppRoot();
+    const command = join(harness.home, ".local", "bin", "agentctl");
+    const install = () => runInstaller(installer, ["install", "--app-root", root, "--node", harness.node], harness);
+    expect(install().status).toBe(0);
+    expect(lstatSync(command).mode & 0o777).toBe(0o755);
+    // What it runs is found through `current`, so the next deployment changes it without touching this file.
+    const dist = join(currentLinkPath(harness), "dist");
+    mkdirSync(join(dist, "cli"), { recursive: true });
+    writeFileSync(join(dist, "cli", "agentctl.js"), "process.stdout.write(process.argv.slice(2).join('|'));");
+    writeFileSync(join(dist, "bin", "node"), `#!/bin/sh\nexec "${process.execPath}" "$@"\n`, { mode: 0o755 });
+    const ran = spawnSync(command, ["work", "done", "w1.2", "ok"], { encoding: "utf8" });
+    expect([ran.status, ran.stdout], ran.stderr).toEqual([0, "work|done|w1.2|ok"]);
+
+    writeFileSync(command, "#!/bin/sh\necho mine\n", { mode: 0o755 });
+    const again = install();
+    expect(again.status, again.stderr).toBe(0);
+    expect(again.stderr).toContain("was not written by this installer");
+    expect(readFileSync(command, "utf8")).toBe("#!/bin/sh\necho mine\n");
   });
 
   it("does not repoint current when upgrade fails before completing, including failure during startup", () => {

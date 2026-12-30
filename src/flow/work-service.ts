@@ -1,0 +1,208 @@
+import { z } from "zod";
+
+import { allow, deny, type Decision } from "../core/errors.ts";
+import { ReasonCode } from "../core/reason-codes.ts";
+import type { AuditLog } from "../db/audit.ts";
+import type { Db } from "../db/database.ts";
+import type { WorkItem, WorkLedger } from "./ledger.ts";
+import type { StepDelivery } from "./step-delivery.ts";
+
+/**
+ * `agentctl work` on the daemon's side (docs/prd/FLOW_ENGINE_PRD.md §12): one request, one answer, through the ledger.
+ * No token and no role check. After every write that moved something, the open steps are delivered again.
+ */
+
+/** A value longer than this is shown cut by `show` without `full`. */
+const SHOW_CUT = 400;
+
+const text = z.string().trim().min(1);
+const stepId = z.string().regex(/^w\d+\.\d+$/u, "a step is named like w12.3");
+const itemRef = z.string().regex(/^w\d+$/u, "an item is named like w12");
+
+const requests = {
+  "work.add": z.object({ title: text, project: text, flow: text.optional(), due: text.optional(), request: text.optional() }).strict(),
+  "work.list": z.object({ project: text.optional(), waiting: z.enum(["owner", "ceo", "cto"]).optional(), all: z.boolean().optional() }).strict(),
+  "work.show": z.object({ item: itemRef, full: z.boolean().optional() }).strict(),
+  "work.edit": z.object({ item: itemRef, request: text }).strict(),
+  "work.drop": z.object({ item: itemRef, why: text }).strict(),
+  "work.done": z.object({ step: stepId, outcome: text, set: z.record(z.string(), z.unknown()).optional(), note: text.optional() }).strict(),
+  "work.wait": z.object({ step: stepId, until: text, note: text }).strict(),
+  "work.move": z.object({ step: stepId, node: text, why: text }).strict(),
+  "work.problem": z.object({ step: stepId, text }).strict(),
+} as const;
+
+export type WorkMethod = keyof typeof requests;
+export const WORK_METHODS = Object.keys(requests) as WorkMethod[];
+
+/** Who must act on an item now: the role of its open step, the engine for a step with none, or another item it waits for. */
+const waitingOf = (item: WorkItem): "cto" | "ceo" | "owner" | "engine" | "after" | null => {
+  if (item.state !== "open") return null;
+  if (item.open === null) return "after";
+  if (item.open.roleKey === "CEO") return "ceo";
+  if (item.open.roleKey?.startsWith("PRIMARY_CTO:")) return "cto";
+  return "engine";
+};
+
+const cutValue = (value: unknown, full: boolean): unknown => {
+  if (full) return value;
+  const shown = typeof value === "string" ? value : JSON.stringify(value);
+  return shown.length <= SHOW_CUT ? value : `${shown.slice(0, SHOW_CUT)}… (${shown.length} characters; --full shows all)`;
+};
+
+export class WorkService {
+  readonly #db: Db;
+  readonly #audit: AuditLog;
+  readonly #ledger: WorkLedger;
+  readonly #delivery: Pick<StepDelivery, "deliverOpenSteps">;
+
+  constructor({ db, audit, ledger, delivery }: { db: Db; audit: AuditLog; ledger: WorkLedger; delivery: Pick<StepDelivery, "deliverOpenSteps"> }) {
+    this.#db = db;
+    this.#audit = audit;
+    this.#ledger = ledger;
+    this.#delivery = delivery;
+  }
+
+  handle(method: unknown, params: unknown): Decision<unknown> {
+    if (typeof method !== "string" || !Object.hasOwn(requests, method)) {
+      return deny(ReasonCode.INVALID_ARGUMENT, `unknown work method ${String(method)}; one of ${WORK_METHODS.join(", ")}`);
+    }
+    const parsed = requests[method as WorkMethod].safeParse(params ?? {});
+    if (!parsed.success) {
+      const issue = parsed.error.issues[0]!;
+      return deny(ReasonCode.INVALID_ARGUMENT, `${issue.path.join(".") || "request"}: ${issue.message}`);
+    }
+    const answer = this.#dispatch(method as WorkMethod, parsed.data as Record<string, unknown>);
+    if (answer.allowed && method !== "work.list" && method !== "work.show") this.#deliver();
+    return answer;
+  }
+
+  #dispatch(method: WorkMethod, p: Record<string, unknown>): Decision<unknown> {
+    const handlers: Record<WorkMethod, () => Decision<unknown>> = {
+      "work.add": () => {
+        const project = this.#project(p["project"] as string);
+        if (!project.allowed) return project;
+        return this.#ledger.add({
+          projectId: project.value,
+          title: p["title"] as string,
+          request: (p["request"] as string | undefined) ?? (p["title"] as string),
+          ...(p["flow"] === undefined ? {} : { flow: p["flow"] as string }),
+          ...(p["due"] === undefined ? {} : { dueAt: p["due"] as string }),
+        });
+      },
+      "work.list": () => this.#list(p),
+      "work.show": () => this.#show(p["item"] as string, p["full"] === true),
+      "work.edit": () => this.#ledger.edit(p["item"] as string, p["request"] as string),
+      "work.drop": () => this.#ledger.drop(p["item"] as string, p["why"] as string),
+      "work.done": () => this.#done(p["step"] as string, p["outcome"] as string, p["set"] as Record<string, unknown> | undefined, p["note"] as string | undefined),
+      "work.wait": () => this.#ledger.wait(p["step"] as string, p["until"] as string, p["note"] as string),
+      "work.move": () => this.#ledger.move(p["step"] as string, p["node"] as string, p["why"] as string),
+      "work.problem": () => this.#problem(p["step"] as string, p["text"] as string),
+    };
+    return handlers[method]();
+  }
+
+  #list(p: Record<string, unknown>): Decision<unknown> {
+    let projectId: string | undefined;
+    if (p["project"] !== undefined) {
+      const project = this.#project(p["project"] as string);
+      if (!project.allowed) return project;
+      projectId = project.value;
+    }
+    const items = this.#ledger.list({ ...(projectId === undefined ? {} : { projectId }), ...(p["all"] === true ? {} : { state: "open" as const }) })
+      .filter((item) => p["waiting"] === undefined || waitingOf(item) === p["waiting"]);
+    return allow(ReasonCode.OK, items.map((item) => ({
+      item: `w${item.id}`,
+      project: item.projectId,
+      title: item.title,
+      state: item.state,
+      node: item.node,
+      step: item.open?.id ?? null,
+      waiting: waitingOf(item),
+      pr: item.pr,
+      due: item.dueAt,
+      updatedAt: item.updatedAt,
+    })));
+  }
+
+  #show(ref: string, full: boolean): Decision<unknown> {
+    const item = this.#ledger.get(ref);
+    if (!item) return deny(ReasonCode.NOT_FOUND, `there is no item ${ref}`);
+    const steps = this.#db.all<{ id: string; node: string; role_key: string | null; outcome: string | null; note: string | null; again_at: string | null; started_at: string; ended_at: string | null }>(
+      "SELECT id, node, role_key, outcome, note, again_at, started_at, ended_at FROM work_steps WHERE item_id = ? ORDER BY rowid",
+      [item.id],
+    );
+    return allow(ReasonCode.OK, {
+      item: `w${item.id}`,
+      project: item.projectId,
+      title: item.title,
+      flow: item.flow,
+      node: item.node,
+      state: item.state,
+      waiting: waitingOf(item),
+      pr: item.pr,
+      due: item.dueAt,
+      evidence: item.evidence,
+      waitsFor: item.waitsFor.map((id) => `w${id}`),
+      vars: Object.fromEntries(Object.entries(item.vars).map(([name, value]) => [name, cutValue(value, full)])),
+      steps: steps.map((step) => ({
+        step: step.id, node: step.node, role: step.role_key, outcome: step.outcome, note: step.note,
+        againAt: step.again_at, startedAt: step.started_at, endedAt: step.ended_at,
+      })),
+      createdAt: item.createdAt,
+      updatedAt: item.updatedAt,
+    });
+  }
+
+  /**
+   * A caller that lost the answer asks again: the same outcome for a step already closed with it answers what happened,
+   * whoever closed it. Any other result for a closed step is the ledger's late result, refused and recorded.
+   */
+  #done(step: string, outcome: string, set: Record<string, unknown> | undefined, note: string | undefined): Decision<unknown> {
+    const closed = this.#db.get<{ item_id: number; outcome: string | null; ended_at: string | null }>(
+      "SELECT item_id, outcome, ended_at FROM work_steps WHERE id = ?",
+      [step],
+    );
+    if (closed?.ended_at && closed.outcome === outcome) {
+      return allow(ReasonCode.OK, { ...this.#ledger.get(closed.item_id)!, already: { step, outcome, endedAt: closed.ended_at } }, { idempotent: true });
+    }
+    return this.#ledger.done(step, outcome, { ...(set === undefined ? {} : { set }), ...(note === undefined ? {} : { note }) });
+  }
+
+  /** A problem is recorded on the open step it names (`WORK_PROBLEM`), for the harness to learn from (PRD §7, §10). */
+  #problem(step: string, problem: string): Decision<unknown> {
+    const row = this.#db.get<{ item_id: number; node: string; ended_at: string | null; project_id: string }>(
+      "SELECT s.item_id, s.node, s.ended_at, i.project_id FROM work_steps s JOIN work_items i ON i.id = s.item_id WHERE s.id = ?",
+      [step],
+    );
+    if (!row) return deny(ReasonCode.NOT_FOUND, `there is no step ${step}`);
+    if (row.ended_at !== null) {
+      const open = this.#db.get<{ id: string }>("SELECT id FROM work_steps WHERE item_id = ? AND ended_at IS NULL", [row.item_id]);
+      return deny(ReasonCode.CONFLICT, open ? `${step} is not open; the open step is ${open.id}` : `${step} is not open; w${row.item_id} has no open step`);
+    }
+    this.#audit.record({
+      kind: "WORK_PROBLEM",
+      projectId: row.project_id,
+      evidence: { item: `w${row.item_id}`, step, node: row.node, problem },
+    });
+    return allow(ReasonCode.OK, { item: `w${row.item_id}`, step, recorded: true });
+  }
+
+  /** The answer is already committed; a delivery that fails is the next pass's to do, and never the caller's error. */
+  #deliver(): void {
+    try {
+      this.#delivery.deliverOpenSteps();
+    } catch (error) {
+      process.stderr.write(`work: the delivery pass after a write failed and is retried on the next pass: ${error instanceof Error ? error.message : String(error)}\n`);
+    }
+  }
+
+  /** A project by id, or by name when exactly one has it. */
+  #project(ref: string): Decision<string> {
+    if (this.#db.get("SELECT 1 FROM projects WHERE project_id = ?", [ref])) return allow(ReasonCode.OK, ref);
+    const named = this.#db.all<{ project_id: string }>("SELECT project_id FROM projects WHERE name = ? AND retired_at IS NULL", [ref]);
+    if (named.length === 1) return allow(ReasonCode.OK, named[0]!.project_id);
+    return named.length === 0
+      ? deny(ReasonCode.NOT_FOUND, `there is no project ${ref}`)
+      : deny(ReasonCode.INVALID_ARGUMENT, `${named.length} projects are named ${ref}; give its id: ${named.map((row) => row.project_id).join(", ")}`);
+  }
+}

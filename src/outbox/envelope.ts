@@ -46,6 +46,12 @@ export const MessageKind = {
    * see `IDENTITY_BOUND_KINDS`.
    */
   PEER_MESSAGE: "PEER_MESSAGE",
+  /**
+   * An open flow step shown to its role's holder (docs/prd/FLOW_ENGINE_PRD.md §9). It names no run: its payload names the
+   * step (`workStep`), and it is live while that step is open. The flow engine queues one per holder (`StepDelivery`), so it
+   * is never carried from one to the next; a CTO's channel shows it and the daemon settles it like every other in-band row.
+   */
+  WORK_STEP: "WORK_STEP",
 } as const;
 export type MessageKind = (typeof MessageKind)[keyof typeof MessageKind];
 
