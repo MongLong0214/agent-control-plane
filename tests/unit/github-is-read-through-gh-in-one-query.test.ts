@@ -45,7 +45,8 @@ describe("the repository query", () => {
     expect(query).toBe(`query=${repositoryQuery([3, 9])}`);
     for (const field of ["pullRequests(states: OPEN, first: 50, orderBy: { field: UPDATED_AT, direction: DESC })", "pr3: pullRequest(number: 3)",
       "pr9: pullRequest(number: 9)", "viewer { login }", "isDraft", "mergeable", "headRefOid", "headRefName", "baseRefName", "body", "createdAt",
-      "author { login }", "commits(last: 1)", "contexts(first: 100)", "steps(first: 1) { totalCount }", "checkSuite { workflowRun { databaseId workflow { databaseId } } }",
+      "author { login }", "commits(last: 1)", "contexts(first: 100)", "steps(first: 1) { totalCount }", "checkSuite { app { databaseId } workflowRun { databaseId workflow { databaseId } } }",
+      "mergedAt", "commit { oid committedDate",
       "... on StatusContext { context state createdAt"]) {
       expect(query, field).toContain(field);
     }
@@ -78,8 +79,8 @@ describe("the repository query", () => {
     expect(calls[1]).toContain("after=c2");
   });
 
-  it("refuses checks that changed while they were paged", async () => {
-    const gh: FakeGitHub = { viewer: "owner", repositories: { "acme/one": [pullOf(4, { checks: ["a", "b", "c"].map(job) })] }, runs: {}, pageSize: 2 };
+  it("leaves unread the checks that changed while they were paged, and only those of that pull request", async () => {
+    const gh: FakeGitHub = { viewer: "owner", repositories: { "acme/one": [pullOf(4, { checks: ["a", "b", "c"].map(job) }), pullOf(5, { checks: [job("a")] })] }, runs: {}, pageSize: 2 };
     let first = true;
     const exec: GhExec = async (args) => {
       const result = answer(gh, args);
@@ -90,7 +91,11 @@ describe("the repository query", () => {
       return result;
     };
     const read = await new GhGitHub(exec).readRepository("acme", "one", []);
-    expect(read).toEqual({ ok: false, reason: "the checks of PR 4 changed or did not read while they were paged" });
+    expect(read.ok).toBe(true);
+    if (!read.ok) return;
+    expect(read.value.unchecked).toEqual(new Map([[4, "the checks of PR 4 changed or did not read while they were paged"]]));
+    expect(read.value.pulls.get(4)).toMatchObject({ headRefOid: "head4", checks: null });
+    expect(read.value.pulls.get(5)!.checks).toHaveLength(1);
   });
 
   it("is no answer when it fails, is partial, is junk or has an error other than a number that names nothing", async () => {
