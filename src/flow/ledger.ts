@@ -152,6 +152,7 @@ export interface PrObservation {
   draft: boolean;
   verdict: Verdict;
   log?: string;
+  failed?: readonly string[];
 }
 
 interface ItemRow {
