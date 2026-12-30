@@ -1,12 +1,15 @@
 import { closeSync, fstatSync, openSync, readSync } from "node:fs";
 import { join } from "node:path";
 
-import { type Job, type Transcript, openJobs, readTranscriptFile } from "./handover-transcript.ts";
+import { type Job, type Transcript, openJobs, readTranscriptFile, transcriptFileLines } from "./handover-transcript.ts";
+import { unreadOwnerMessages, unreadOwnerLine } from "./handover-unread.ts";
 
 /**
  * What a conversation resumed in a new process is told first: the subagents and background jobs its previous process
  * had not finished. They ended with that process (a crash, a reboot, a plain relaunch), and the conversation would
  * otherwise wait for notifications that never come. Each names what it was for, its last words and its transcript or log.
+ * And the messages of the owner and the CEO that have no answer yet, word for word, and what the owner typed that the
+ * previous process never read: nothing else starts a turn on them.
  *
  * Runs from source under Node's type stripping (the host provisioner imports it): erasable syntax and builtins only.
  */
@@ -84,7 +87,7 @@ export const resumeNoticeFileOf = (stateDir: string, conversation: string): stri
 /** The first message of a resumed conversation whose notice stands in `file`. It begins as the notice does, so a later resume knows it. */
 export const resumeNoticePrompt = (file: string): string =>
   `ACP handover: this conversation was resumed in a new process. What the previous process left unfinished (its subagents and ` +
-  `background jobs, with their last words) is in ${file}: read all of it before anything else.`;
+  `background jobs, with their last words, and messages of the owner and the CEO without an answer) is in ${file}: read all of it before anything else.`;
 
 export const resumeNotice = (transcriptPath: string, projectId: string, since: number | null = null): string | null => {
   let read: Transcript;
@@ -92,12 +95,29 @@ export const resumeNotice = (transcriptPath: string, projectId: string, since: n
   // A job an earlier resume already listed is not listed again.
   const told = read.resumedAt === null ? null : Date.parse(read.resumedAt);
   const open = openJobs(read, transcriptPath, told === null ? since : Math.max(told, since ?? 0));
-  if (open.length === 0) return null;
+  // The owner's typed messages after the CTO last said anything, and Buzz messages of the owner or the CEO it never answered.
+  const lastSaid = read.said.filter((one) => one.who === "cto").at(-1)?.at;
+  const typed = read.owner.filter((m) => lastSaid === undefined || Date.parse(m.at) > Date.parse(lastSaid));
+  const buzz = read.channel.filter((m) => (m.principal === "owner" || m.principal === "ceo") && m.eventId && !read.answered.has(m.eventId));
+  // What the owner typed that the previous process never read, since an earlier resume told of the ones before it.
+  let lost: Array<{ at: string }> = [];
+  try { lost = unreadOwnerMessages(transcriptFileLines(transcriptPath), projectId).filter((one) => told === null || Date.parse(one.at) > told); } catch { /* read above */ }
+  if (open.length === 0 && typed.length === 0 && buzz.length === 0 && lost.length === 0) return null;
+  const indented = (text: string): string => text.split("\n").map((line) => `    ${line}`).join("\n");
   return [
-    "ACP handover: this conversation was resumed in a new process. The subagents and background jobs below had not finished " +
-      "in the previous process and ended with it; no notification will come for them. ACP did not verify what each finished: " +
-      "check its real result (files, branches, the remote state it changes) before redoing anything, and redo only what is missing.",
-    ...open.map((job) => describeJob(job, lastOf(job))),
+    "ACP handover: this conversation was resumed in a new process.",
+    ...(open.length === 0 ? [] : [
+      "The subagents and background jobs below had not finished in the previous process and ended with it; no notification will " +
+        "come for them. ACP did not verify what each finished: check its real result (files, branches, the remote state it changes) " +
+        "before redoing anything, and redo only what is missing.",
+      ...open.map((job) => describeJob(job, lastOf(job))),
+    ]),
+    ...(typed.length + buzz.length === 0 ? [] : [
+      "These messages of the owner and the CEO have no answer yet; answer them now (a Buzz message with the reply tool, its room and event as given):",
+      ...typed.map((m) => `- ${m.at} the owner typed:\n${indented(m.text)}`),
+      ...buzz.map((m) => `- ${m.at} ${m.principal} on Buzz (room ${m.room}, event ${m.eventId}):\n${indented(m.text)}`),
+    ]),
+    ...(lost.length === 0 ? [] : ["What the owner typed that the previous process never read:", ...lost.map((one) => unreadOwnerLine(one, true))]),
     `Transcript of this conversation: ${transcriptPath}`,
   ].join("\n");
 };
