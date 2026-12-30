@@ -4,7 +4,7 @@ import { basename, dirname, join } from "node:path";
 import type BetterSqlite3 from "better-sqlite3";
 
 import { transcriptFolderOf } from "../buzz/session-transcript.ts";
-import { WHO, mask, parseRowId, readRow, recall, termsOf, transcriptOfRow, transcriptsOf, type RecallSources, type Who } from "../cto/recall.ts";
+import { WHO, echo, mask, parseRowId, readRow, recall, termsOf, transcriptOfRow, transcriptsOf, type RecallSources, type Who } from "../cto/recall.ts";
 
 /**
  * `agentctl cto recall`: search a CTO's own record (src/cto/recall.ts). No daemon and no token: ACP's database is opened read
@@ -127,12 +127,19 @@ export const runRecallCommand = async (args: readonly string[], ports: RecallPor
   if (flags.has("--who")) {
     const named = flags.get("--who")!.split(",").map((one) => one.trim()).filter(Boolean);
     const unknown = named.filter((one) => !(WHO as readonly string[]).includes(one));
-    if (unknown.length > 0 || named.length === 0) return fail(`--who takes ${WHO.join(", ")}; not ${unknown.join(", ") || "nothing"}`);
+    if (unknown.length > 0 || named.length === 0) return fail(`--who takes ${WHO.join(", ")}; not ${echo(unknown.join(", ") || "nothing", 200)}`);
     who = new Set(named as Who[]);
   }
+  // --before <time>, or <time>@<row id> as a next page names it: the rows of that same time below that row come too.
   const beforeText = flags.get("--before");
-  const before = beforeText === undefined ? null : Date.parse(beforeText);
-  if (before !== null && !Number.isFinite(before)) return fail(`--before needs a time, as 2026-12-30T05:00:00Z; not ${beforeText}`);
+  let before: { ms: number; id: string | null } | null = null;
+  if (beforeText !== undefined) {
+    const at = beforeText.indexOf("@");
+    const ms = Date.parse(at < 0 ? beforeText : beforeText.slice(0, at));
+    const id = at < 0 ? null : beforeText.slice(at + 1);
+    if (!Number.isFinite(ms) || (id !== null && parseRowId(id) === null)) return fail(`--before needs a time, as 2026-12-30T05:00:00Z, or a time and a row as a next page gives it; not ${echo(beforeText, 200)}`);
+    before = { ms, id };
+  }
   const fromText = flags.get("--from");
   const from = fromText === undefined ? 0 : Number(fromText);
   if (!Number.isInteger(from) || from < 0) return fail("--from needs a character number");
@@ -158,8 +165,8 @@ export const runRecallCommand = async (args: readonly string[], ports: RecallPor
   // The project's transcript folder holds the conversations from before any record of them: the folder of the present or
   // bound conversation and of the handed-over ones, not of every conversation found (one may have run in the home folder).
   const anchors = new Set([present, facts.conversations[0]].filter((id): id is string => Boolean(id)));
-  const folders = new Set([...facts.transcripts, ...transcripts.filter((t) => !t.sub && anchors.has(basename(t.path, ".jsonl"))).map((t) => t.path)]
-    .map((path) => dirname(path)));
+  const folders = new Set([...facts.transcripts.map((path) => dirname(path)),
+    ...transcripts.filter((t) => anchors.has(t.conversation)).map((t) => (t.sub ? dirname(dirname(dirname(t.path))) : dirname(t.path)))]);
   if (folders.size > 0) transcripts = transcriptsOf({ ...sources, folders: [...sources.folders, ...folders] });
   let label = facts.projectId ?? "";
   if (transcripts.length === 0 && explicit === null) {
@@ -171,19 +178,21 @@ export const runRecallCommand = async (args: readonly string[], ports: RecallPor
 
   if (read !== null) {
     const row = parseRowId(read);
-    if (row === null) return fail(`--read takes <conversation>:<row> as an answer names it, as 3f2a1b9c:1832 or 3f2a1b9c/a0b3cafd:44; not ${read}`);
+    if (row === null) return fail(`--read takes <conversation>:<row> as an answer names it, as 3f2a1b9c:1832 or 3f2a1b9c/a0b3cafd:44; not ${echo(read, 200)}`);
     const file = transcriptOfRow(row, transcripts, claudeDir);
     if (typeof file === "string") { write(`agentctl cto recall: ${file}\n`); return 1; }
     write(readRow(file.path, file.id, row, { from, projectId, sub: row.agent !== null }));
     return 0;
   }
   if (transcripts.length === 0) {
-    write(`agentctl cto recall: no transcript of ${explicit ?? facts.projectId ?? ports.cwd} was found under ${join(claudeDir, "projects")}\n`);
+    write(`agentctl cto recall: no transcript of ${echo(explicit ?? facts.projectId ?? ports.cwd, 200)} was found under ${join(claudeDir, "projects")}\n`);
     return 1;
   }
   const mains = transcripts.filter((t) => !t.sub).length;
-  const again = (beforeIso: string): string => ["agentctl cto recall", ...words.map(shellWord),
-    ...(flags.has("--who") ? ["--who", shellWord(flags.get("--who")!)] : []), ...(explicit ? ["--project", shellWord(explicit)] : []), "--before", beforeIso].join(" ");
+  // The options first, then the words; after `--` when one of them could be taken for an option.
+  const again = (next: string): string => ["agentctl cto recall",
+    ...(flags.has("--who") ? ["--who", shellWord(flags.get("--who")!)] : []), ...(explicit ? ["--project", shellWord(explicit)] : []), "--before", shellWord(next),
+    ...(words.some((word) => word.startsWith("-")) ? ["--"] : []), ...words.map(shellWord)].join(" ");
   const answer = recall(transcripts, { terms, who, before, projectId }, {
     label: `${label ? `${label}: ` : ""}${mains} conversation${mains === 1 ? "" : "s"}${present ? ` (present ${present.slice(0, 8)})` : ""} and ${transcripts.length - mains} subagents`,
     again,
