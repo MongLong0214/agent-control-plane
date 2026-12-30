@@ -278,3 +278,51 @@ describe("agentctl cto recall", () => {
     expect((await recall(w, ["--read", "22222222:50"])).out).toContain("past the end");
   });
 });
+
+describe("agentctl cto recall when no row has every word", () => {
+  const story = (w: World): void => {
+    write(join(w.folder, `${PRESENT}.jsonl`), [
+      said(at(BASE, 0), "배포 승인 받았고 롤백 계획도 적었다"),
+      said(at(BASE, 1), "모니터 배포 승인 끝"),
+      said(at(BASE, 2), "롤백 모니터 둘 다 확인"),
+      said(at(BASE, 3), "배포만 했다"),
+      owner(at(BASE, 4), "점심 뭐 먹지"),
+    ]);
+  };
+
+  it("shows the rows with the most of the words, most first and then the newest, and says so first", async () => {
+    const w = world();
+    story(w);
+    const four = await recall(w, ["배포", "승인", "롤백", "모니터"]);
+    expect(four.out.split("\n")[0]).toContain("most words first, then newest");
+    expect(four.out.split("\n")[0]).toContain("no row has all 4 words; these have 3 down to 2 (3 rows in 1 of 1 transcripts searched)");
+    // The row with one common word of the four is no answer.
+    expect(rows(four.out).map((row) => [row.id, row.text.slice(0, 5)])).toEqual([["11111111:2", "[3/4]"], ["11111111:1", "[3/4]"], ["11111111:3", "[2/4]"]]);
+    const five = await recall(w, ["배포", "승인", "롤백", "모니터", "점심"]);
+    expect(five.out.split("\n")[0]).toContain("no row has all 5 words; these have 3 (2 rows");
+    expect(rows(five.out).map((row) => row.id)).toEqual(["11111111:2", "11111111:1"]);
+  });
+
+  it("needs both of two words, and every quoted phrase", async () => {
+    const w = world();
+    story(w);
+    const two = await recall(w, ["배포", "점심"]);
+    expect(rows(two.out)).toEqual([]);
+    expect(two.out).toContain("holds all of 배포 점심: try fewer or other words.");
+    const phrase = await recall(w, ['"배포 승인"', "롤백", "모니터"]);
+    expect(phrase.out.split("\n")[0]).toContain("no row has all 3 words; these have 2");
+    // Row 3 holds both words but not the phrase.
+    expect(rows(phrase.out).map((row) => row.id)).toEqual(["11111111:2", "11111111:1"]);
+    const none = await recall(w, ['"승인 롤백"', "점심", "모니터"]);
+    expect(rows(none.out)).toEqual([]);
+    expect(none.out).toContain("nor 2 of them");
+  });
+
+  it("shows only the rows with every word, newest first, when there are any", async () => {
+    const w = world();
+    story(w);
+    const { out } = await recall(w, ["배포", "승인", "모니터"]);
+    expect(out.split("\n")[0]).not.toContain("no row has all");
+    expect(rows(out).map((row) => [row.id, row.text])).toEqual([["11111111:2", "모니터 배포 승인 끝"]]);
+  });
+});
