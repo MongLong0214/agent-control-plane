@@ -320,6 +320,7 @@ export class WorkLedger {
       if (input.repositoryId !== undefined && !this.#db.get("SELECT 1 FROM repositories WHERE repository_id = ?", [input.repositoryId])) {
         refuse(ReasonCode.NOT_FOUND, `there is no repository ${input.repositoryId}`);
       }
+      this.placePr(projectId, repositoryId, pr, "the item");
       const lookup = this.flowFor(projectId, flowName, repositoryId);
       // Only an ask sets what the owner approved: an item is not added with it.
       const approval = approvalIn(lookup.flow, declared);
@@ -424,8 +425,11 @@ export class WorkLedger {
     return this.write(() => allow(ReasonCode.OK, this.nextTaken()));
   }
 
-  /** The holder's result for an open step. A result for a step that is no longer open changes nothing and is recorded. */
-  done(step: string, outcome: string, more: { set?: Record<string, unknown>; note?: string } = {}): Decision<WorkItem> {
+  /**
+   * The holder's result for an open step. A result for a step that is no longer open changes nothing and is recorded.
+   * `repositoryId` ties the item to that repository of its project first: the one its pull request is in.
+   */
+  done(step: string, outcome: string, more: { set?: Record<string, unknown>; note?: string; repositoryId?: string } = {}): Decision<WorkItem> {
     return this.write(() => {
       const id = this.itemOfStep(step);
       const input: Input = {
@@ -453,6 +457,8 @@ export class WorkLedger {
       const asked = this.askOf(step);
       if (asked !== null && asked.sentAt === undefined) refuse(ReasonCode.CONFLICT, `${step} was not sent yet: nothing answers a question that is not sent`);
       if (asked !== null && outcome === "good" && input.type === "result") input.set = { ...input.set, [asked.sets]: asked.copy };
+      if (more.repositoryId !== undefined) this.moveInto(id, more.repositoryId);
+      this.placePr(row.project_id, this.row(id)!.repository_id, more.set?.["pr"], `w${id}`);
       this.apply(id, input);
       return allow(ReasonCode.OK, this.view(id));
     });
@@ -528,11 +534,25 @@ export class WorkLedger {
     });
   }
 
-  /** What GitHub shows of the item's pull request now. */
-  observePr(item: ItemRef, observation: PrObservation): Decision<WorkItem> {
+  /** What GitHub shows of the item's pull request now; `into`, the repository of the pull request it is linked to now. */
+  observePr(item: ItemRef, observation: PrObservation, into?: string): Decision<WorkItem> {
     return this.write(() => {
       const id = this.itemOf(item);
+      if (into !== undefined) this.moveInto(id, into);
       this.apply(id, { type: "pr", ...observation });
+      return allow(ReasonCode.OK, this.view(id));
+    });
+  }
+
+  /** The item's pull request is not in `where`, its repository: back to the step that gave the number, which is told so. */
+  prMissing(item: ItemRef, pr: number, where: string): Decision<WorkItem> {
+    return this.write(() => {
+      const id = this.itemOf(item);
+      const gave = this.#db.get<{ node: string }>(
+        "SELECT node FROM work_steps WHERE item_id = ? AND json_extract(output_json, '$.pr') = ? ORDER BY rowid DESC LIMIT 1",
+        [id, pr],
+      );
+      this.apply(id, { type: "missing", pr, back: gave?.node ?? null, why: `#${pr} is not in ${where}: give it as --set pr=<owner/name>#${pr} or its URL` });
       return allow(ReasonCode.OK, this.view(id));
     });
   }
@@ -1539,13 +1559,45 @@ export class WorkLedger {
     return projectId;
   }
 
+  /** The project's primary repository; none when it has several, so none is taken silently: the item's first step asks which. */
   private primaryRepository(projectId: string): string | null {
-    return this.#db.get<{ repository_id: string }>(
-      `SELECT repository_id FROM repositories
+    const all = this.repositoriesOf(projectId);
+    return all.length === 1 ? all[0]!.id : null;
+  }
+
+  /** The project's registered primary repositories, `owner/name` for a GitHub one, the first registered first. */
+  repositoriesOf(projectId: string): { id: string; name: string }[] {
+    return this.#db.all<{ repository_id: string; identity: string }>(
+      `SELECT repository_id, identity FROM repositories
         WHERE project_id = ? AND repository_role = 'primary' AND retired_at IS NULL AND registration = 'REGISTERED'
-        ORDER BY created_at, repository_id LIMIT 1`,
+        ORDER BY created_at, repository_id`,
       [projectId],
-    )?.repository_id ?? null;
+    ).map((row) => ({ id: row.repository_id, name: row.identity.replace(/^github:/u, "") }));
+  }
+
+  /**
+   * A pull request number given to an item of no repository, in a project with several: it could be in any of them, so it is
+   * not taken. Nothing is refused for a project with one or none.
+   */
+  private placePr(projectId: string, repositoryId: string | null, pr: unknown, item: string): void {
+    if (pr === undefined || repositoryId !== null) return;
+    const all = this.repositoriesOf(projectId);
+    if (all.length > 1) {
+      refuse(ReasonCode.INVALID_ARGUMENT, `${item} has no repository yet, and PR ${String(pr)} could be in any of ${all.map((one) => one.name).join(", ")}: ` +
+        `give it as --set pr=<owner/name>#${String(pr)} or its URL`);
+    }
+  }
+
+  /** Ties an item to another repository of its project: where its pull request is. */
+  private moveInto(id: number, repositoryId: string): void {
+    const row = this.row(id)!;
+    if (row.repository_id === repositoryId) return;
+    const repo = this.#db.get<{ project_id: string | null; identity: string }>("SELECT project_id, identity FROM repositories WHERE repository_id = ? AND retired_at IS NULL", [repositoryId]);
+    if (!repo) return refuse(ReasonCode.NOT_FOUND, `there is no repository ${repositoryId}`);
+    const name = repo.identity.replace(/^github:/u, "");
+    if (repo.project_id !== row.project_id) refuse(ReasonCode.CONFLICT, `${name} is not a repository of w${id}'s project ${row.project_id}`, { item: `w${id}` });
+    this.#db.run("UPDATE work_items SET repository_id = ?, updated_at = ? WHERE id = ?", [repositoryId, this.#clock.nowIso(), id]);
+    this.change(id, row.project_id, `w${id} 저장소: ${name}`);
   }
 
   private state(row: ItemRow): ItemState {

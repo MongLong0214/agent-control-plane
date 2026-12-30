@@ -245,16 +245,23 @@ describe("observing (PRD §13.2, §13.7)", () => {
     expect(w.count("run view")).toBe(0);
   });
 
-  it("closes a pull request that two reads in a row cannot find", async () => {
+  it("sends an item whose PR is not in its repository back to the step that gave the number, saying so; a PR closed is said too", async () => {
     const w = await world();
     const item = w.atBuild();
     value(w.ledger.done(item.open!.id, "ok", { set: { pr: 99 } }));
     expect(w.item(item.id).node).toBe("ci");
     await w.pass();
-    expect(w.item(item.id)).toMatchObject({ node: "ci", pr: 99 });
+    expect(w.item(item.id)).toMatchObject({ node: "build", pr: null });
+    const shown = (step: string) => w.delivery.briefOf({ ...w.item(item.id).open!, projectId: "p1", id: step })!;
+    const back = w.item(item.id).open!;
+    expect(shown(back.id).input.where).toContain("#99 is not in acme/widget: give it as --set pr=<owner/name>#99 or its URL (w1.3 ci)");
+
+    w.pull(7, { headRefName: `feat/w${item.id}` });
+    value(w.ledger.done(back.id, "ok", { set: { pr: 7 } }));
+    w.pull(7, { state: "CLOSED" });
     await w.pass();
     expect(w.item(item.id)).toMatchObject({ node: "triage", pr: null });
-    expect(w.steps(item.id).at(-2)).toMatchObject({ node: "ci", outcome: "closed" });
+    expect(shown(w.item(item.id).open!.id).input.where).toContain(`PR #7 was closed (${w.steps(item.id).at(-2)!.id} ci)`);
   });
 });
 
