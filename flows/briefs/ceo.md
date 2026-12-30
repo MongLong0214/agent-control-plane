@@ -11,7 +11,7 @@
 - request: 맡긴 일
 
 끝나면
-- agentctl work move <step> <node> --why "<한 줄>"
-- agentctl work drop w<id> --why "<한 줄>"
+- agentctl work move <step> <node> [--why "<한 줄>"]
+- agentctl work drop w<id> [--why "<한 줄>"]
 - 요청을 고쳐야 하면: agentctl work edit w<id> --request -
 - 막히면: agentctl work problem <step> "<무엇이 안 되나>"
