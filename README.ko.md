@@ -10,16 +10,19 @@ Agent Control Plane(ACP)은 코딩 에이전트가 세션을 닫은 뒤에도 �
 별도로 세션 관리를 설정하지 않으면 에이전트는 직접 실행합니다. 저장소를 등록해도 새 에이전트가 뜨거나 열어 둔 세션에 연결되지는 않습니다.
 
 > **ACP는 병합 전에 묻지 않습니다.** 데몬이 쓰는 GitHub 명령줄 도구(`gh`)의 로그인 계정으로 병합합니다.
-> 프로젝트에 담당 에이전트를 배정하거나 설정해 두면 그 계정으로 새로 연 PR은 **작업 번호가 없어도 병합될 수 있습니다.**
-> 먼저 검토하려면 초안으로 여세요. 초안을 지원하는 저장소에서는 [이미 연 PR도 초안으로 돌릴 수 있습니다](https://cli.github.com/manual/gh_pr_ready).<br>
+> 작업 번호를 적은 PR은 CI를 통과하면 병합됩니다. 담당 에이전트까지 배정하면 그 계정으로 새로 연 PR은 **작업 번호가 없어도 병합됩니다.**
+> [아래 실습](#평소-쓰는-에이전트에게-맡기기)에서는 담당 에이전트를 배정하지 않습니다.<br>
+> **초안은 병합하지 않습니다.** 먼저 검토하려면 초안으로 여세요. 초안을 지원하는 저장소에서는 [이미 연 PR도 초안으로 돌릴 수 있습니다](https://cli.github.com/manual/gh_pr_ready).<br>
 > 해당 저장소에서 `gh pr ready <n> --undo`를 실행하세요. `<n>` 자리에 PR 번호를 넣습니다.
 
 ## 내 Mac에서 돌려 보기
 
 Git, Node.js(22.18.0 이상의 22.x 또는 24 이상), [pnpm 10.5.0 이상](https://github.com/pnpm/pnpm/releases/tag/v10.5.0), Python 3, Xcode 명령줄 도구가 필요합니다.
-네이티브 모듈을 빌드하므로 경로에 공백이 없는 폴더에 ACP를 받아 루트에서 실행하세요. pnpm 10.5.0, 10.34.5, 11.24.0에서 확인했습니다.
+네이티브 모듈을 빌드하므로 경로에 공백이 없는 폴더에 받으세요. pnpm 10.5.0, 10.34.5, 11.24.0에서 확인했습니다.
 
 ```bash
+git clone https://github.com/MongLong0214/agent-control-plane.git
+cd agent-control-plane
 pnpm install --frozen-lockfile
 pnpm build
 bash docs/first-item.sh
@@ -91,7 +94,7 @@ flowchart TD
 ```
 
 믿을 수 있는 연습용 저장소를 `$HOME/widget`에 받아 두세요. `origin`이 GitHub를 가리키고 PR에 CI가 돌며 초안을 지원하는 저장소를 고릅니다.
-별도 ACP 설정이 없는 저장소에서 시작하세요. `gh`에는 병합 권한이 있는 계정으로 로그인해 둡니다.
+다른 저장소를 쓰려면 이 경로와 아래 명령의 `widget`을 바꾸면 됩니다. 별도 ACP 설정이 없는 저장소에서 시작하세요. `gh`에는 병합 권한이 있는 계정으로 로그인해 둡니다.
 **여기부터는 실제 PR이 병합될 수 있습니다.** 아래 절차는 담당 세션을 등록하지 않고 모의 GitHub로 확인했습니다.
 
 ### 1. 데몬 켜기
@@ -117,7 +120,7 @@ acp_pid=$!
 ### 2. 저장소를 등록하고 PR 하나로 고칠 일 맡기기
 
 `work socket started`가 보이면 같은 터미널에서 실행하세요. 담당 세션이 없으면 [`DEGRADED`](docs/guide.ko.md#다음-단계로-넘어가지-않을-때)도 함께 뜰 수 있습니다.
-`trialctl`은 방금 켠 데몬에 연결할 명령입니다. 프로젝트 이름과 ID는 둘 다 `widget`으로 정합니다.
+`trialctl`은 방금 켠 데몬에 연결할 명령입니다. 프로젝트 이름과 ID는 둘 다 `widget`으로 정합니다. `one`은 분류에 대한 답으로, PR 하나면 된다는 뜻입니다.
 `Fix login loop` 자리에 [위험이 낮은](docs/guide.ko.md#리뷰) 작은 수정 사항을 적으세요.
 
 ```bash
@@ -168,8 +171,8 @@ wait "$acp_pid"
   CTO가 없어도 같은 저장소에 열린 작업과 [연결됩니다](src/flow/pr-reader.ts).
 - CTO를 배정했거나 `.agent-control-plane/work.yaml`에 `cto`를 지정했다면 주 저장소를 처음 확인한 시점부터 그 계정이 새로 연 PR도 살핍니다.
   연결된 작업이 없고 초안이 아니면 ACP가 직접 작업을 만들어 CI 단계부터 진행합니다.
-  에이전트를 실행하지 않아도 `cto` 설정만 있으면 이렇게 동작합니다.
-- `--set pr=7`처럼 PR을 직접 지정하면 작성자가 달라도 연결합니다. [`work add`에 지정하면](src/flow/board-canvas.ts) 기본 흐름은 곧바로 CI 단계에서 시작합니다.
+  에이전트를 실행하지 않아도 `cto` 설정만 있으면 이렇게 동작합니다. 둘 다 없으면 작업 번호가 없는 PR은 건드리지 않습니다.
+- `agentctl work add "제목" --project widget --set pr=7`은 [누가 연 PR이든](src/flow/board-canvas.ts) 7번 PR을 따라갑니다. 기본 흐름에서는 CI를 통과하면 병합합니다.
 - 병합 직전에 [CI를 다시 확인](src/flow/effects/merge.ts)하고 검사한 커밋을 지정합니다. 커밋이 바뀌면 CI로 돌아갑니다.
   건너뛴 검사와 중립 판정은 통과로 셉니다. 검사가 하나도 없으면 `work.yaml`에 `ci: none`을 설정한 경우에만 통과합니다.
 - 분류할 때 `--set risk=high`로 표시하거나 [위험 경로](src/flow/project-settings.ts)의 파일을 바꾸면 [리뷰](docs/guide.ko.md#리뷰)를 거칩니다.

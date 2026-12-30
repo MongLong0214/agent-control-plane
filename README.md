@@ -10,16 +10,19 @@ Its background process (the daemon) follows GitHub pull requests (PRs) and can m
 You start your own agent unless you set up managed sessions. Registering a repository doesn't launch or connect an agent.
 
 > **ACP can merge without asking.** It uses the account signed in to the daemon's GitHub command-line tool (`gh`).
-> If a project agent is assigned or configured, new PRs from that account can merge **even without a work item number**.
-> To review first, open a draft. If the repository supports drafts, you can also [convert an open PR](https://cli.github.com/manual/gh_pr_ready).<br>
+> A PR that names a work item merges once CI passes. If you also assign a project agent, new PRs from that account merge
+> **even without a work item number**. The [walkthrough below](#use-your-own-agent) assigns none.<br>
+> **A draft never merges.** Open one to review first, or [convert an open PR](https://cli.github.com/manual/gh_pr_ready) if the repository supports drafts.<br>
 > Run `gh pr ready <n> --undo` in the checkout. Replace `<n>` with the PR number.
 
 ## Try it locally
 
 Use Git, Node.js (22.18.0 or later in 22.x, or 24+), [pnpm 10.5.0+](https://github.com/pnpm/pnpm/releases/tag/v10.5.0), Python 3 and Xcode Command Line Tools.
-Run from the ACP repository root in a path without spaces for the native build. Tested with pnpm 10.5.0, 10.34.5 and 11.24.0.
+Use a path without spaces for the native build. Tested with pnpm 10.5.0, 10.34.5 and 11.24.0.
 
 ```bash
+git clone https://github.com/MongLong0214/agent-control-plane.git
+cd agent-control-plane
 pnpm install --frozen-lockfile
 pnpm build
 bash docs/first-item.sh
@@ -98,6 +101,7 @@ flowchart TD
 ```
 
 Start with a trusted test repository cloned at `$HOME/widget`. Use a GitHub `origin`, CI on PRs, drafts and no custom ACP settings.
+For another repository, change that path and the name `widget` in the commands below.
 Sign in to `gh` with merge permission. **This can merge a real PR.** We tested the commands against a simulated GitHub.
 
 ### 1. Start the daemon
@@ -123,7 +127,7 @@ The daemon gets two secrets in its environment. `ACP_MCP_TOKEN` guards local Mod
 ### 2. Register the checkout and choose one PR
 
 Wait for `work socket started`. Without managed sessions, you may also see [`DEGRADED`](docs/guide.md#if-the-item-hasnt-moved).
-Use `trialctl` to run the client here. The project name and ID are both `widget`. Substitute a small [low-risk fix](docs/guide.md#review) for the login bug.
+Use `trialctl` to run the client here. The project name and ID are both `widget`. `one` answers triage: one PR will do. Substitute a small [low-risk fix](docs/guide.md#review) for the login bug.
 
 ```bash
 trialctl() {
@@ -173,8 +177,8 @@ Deleting it leaves the checkout and the GitHub PR intact.
   Put the item number in the branch name or on a line by itself in the PR body.
 - With an active CTO assignment or a `cto` setting in `.agent-control-plane/work.yaml`, ACP can create an item for an untracked PR.
   It looks for non-draft PRs that account opened in the primary repository since ACP's first scan.
-  The setting alone is enough, even if no agent is running.
-- Giving a PR number explicitly (`--set pr=7`) skips the author check. With [`work add`](src/flow/board-canvas.ts) this starts the default flow at CI.
+  That `cto` setting alone is enough, even if no agent is running. Without either, untracked PRs are left alone.
+- `agentctl work add "Title" --project widget --set pr=7` follows PR 7 [whoever opened it](src/flow/board-canvas.ts). By default it merges once CI passes.
 - ACP [rechecks CI](src/flow/effects/merge.ts) and requests the exact commit it checked. Skipped and neutral checks count as passing.
   No checks means wait unless `work.yaml` sets `ci: none`. A changed commit goes back to CI.
 - Setting `--set risk=high` at triage or changing a [high-risk path](src/flow/project-settings.ts) triggers [review](docs/guide.md#review).
