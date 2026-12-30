@@ -1,18 +1,30 @@
 import type { ControlPlane } from "../app/control-plane.ts";
-import { enqueueCeoNotice, NotificationKind } from "../ceo/ceo-incident-notices.ts";
-import { Role, roleKeyFor } from "../domain/types.ts";
-import { CLOSES_TAG, REPLY_KIND_TAG } from "./buzz-channel.ts";
+import { CEO_NOTIFICATION_WITHDRAWN, enqueueCeoNotice, NotificationKind } from "../ceo/ceo-incident-notices.ts";
+import type { Clock } from "../core/clock.ts";
+import { ReasonCode } from "../core/reason-codes.ts";
+import { newMessageId } from "../core/ids.ts";
+import type { AuditLog } from "../db/audit.ts";
+import type { Db } from "../db/database.ts";
+import { OUTBOX_LIFECYCLE, transition } from "../domain/lifecycles.ts";
+import { Role, type RoleBinding, roleKeyFor } from "../domain/types.ts";
+import { MessageKind, payloadDigestOf } from "../outbox/envelope.ts";
+import type { Outbox, OutboxMessage } from "../outbox/outbox.ts";
+import { CLOSES_TAG, MAX_REPLY_CHARACTERS, REPLY_KIND_TAG, replyParentOf, threadRootOf } from "./buzz-channel.ts";
+import { renderEnvelope } from "./buzz-envelope.ts";
 
 /**
  * A CTO's question or ruling request to the CEO that stays unanswered comes back to the CEO by itself: an hour after it was
- * asked, then every three hours while it is open, every open one of a project in one notice.
+ * asked, then every three hours while it is open, every open one of a project in one notice, split into as many as it
+ * takes for each to fit in one Buzz post.
  *
  * Each question is a `cto_questions` row, written when the daemon sees the CTO's own post and closed for good when a later
- * post in its room answers it: a question asked with the reply tool's kind closes on a post that names it in an `e` tag (an
- * answer in its thread, or an acknowledgement there); one only guessed from its text closes on any later post of the CEO in
- * that room, since the CEO often answers in a new message. The CTO closes its own question with a report whose `acp-closes`
- * tag names it (the channel tool's `closes`). A pass reads only the open rows, through their partial index, and
- * a reminder's row update commits with its notice, so a restart neither forgets a question nor repeats a reminder.
+ * post in its room answers it: a question asked with the reply tool's kind closes on a reply to it by Buzz's thread markers
+ * (its `reply` marker names the question, or its thread's root is the question); a mention of it, or a lone `root` marker,
+ * is no reply. One only guessed from its text closes on any later post of the CEO in that room, since the CEO often answers
+ * in a new message. The CTO closes its own question with a report whose `acp-closes` tag names it (the channel tool's
+ * `closes`). A pass reads only the open rows, through their partial index, and a reminder's row update commits with its
+ * notice, so a restart neither forgets a question nor repeats a reminder. A reminder's questions are asked again right
+ * before each send of it (`reaskCtoQuestionsBeforeSend`), so one answered while it waited is not sent.
  */
 export const FIRST_REMINDER_MS = 60 * 60 * 1000;
 export const NEXT_REMINDER_MS = 3 * 60 * 60 * 1000;
@@ -63,10 +75,10 @@ const closesOwn = (question: Pick<QuestionRow, "event_id" | "asker">, post: Sign
   post.pubkey === question.asker && tagValue(post, REPLY_KIND_TAG) === "report" &&
   post.tags.some((tag) => tag[0] === CLOSES_TAG && tag[1] === question.event_id);
 
-/** Whether `post`, in the question's room, closes it: someone else's answer, or the asker's own report that names it. */
+/** Whether `post`, in the question's room, closes it: someone else's reply to it, or the asker's own report that names it. */
 const closes = (question: Pick<QuestionRow, "event_id" | "guessed" | "asked_at" | "asker">, post: SignedPost, ceoIdentity: string | null): boolean =>
   closesOwn(question, post) || (post.pubkey !== question.asker && post.id !== question.event_id &&
-  (post.tags.some((tag) => tag[0] === "e" && tag[1] === question.event_id) ||
+  (replyParentOf(post) === question.event_id || threadRootOf(post) === question.event_id ||
     (question.guessed === 1 && ceoIdentity !== null && post.pubkey === ceoIdentity && post.created_at >= question.asked_at)));
 
 const close = (cp: ControlPlane, eventId: string, by: string): void => {
@@ -133,30 +145,104 @@ export const remindUnansweredCtoQuestions = (cp: ControlPlane): string[] => {
     if (!ceo || listed.length === 0 || !questions.some((question) => dueAt(question) <= now)) continue;
     const projectId = roleKey.slice("PRIMARY_CTO:".length);
     const name = cp.db.get<{ name: string | null }>(`SELECT name FROM projects WHERE project_id = ?`, [projectId])?.name ?? projectId;
-    const messageId = cp.db.tx((): string | null => {
-      const enqueued = enqueueCeoNotice(cp.outbox, ceo, {
-        idempotencyKey: `cto-questions:${projectId}:${nowIso}`,
-        runId: null,
-        payload: {
-          notification: NotificationKind.TRUE_ESCALATION,
-          source: "UNANSWERED_CTO_QUESTIONS",
-          projectId,
-          project: name,
-          questions: listed.map((question) => ({
-            eventId: question.event_id, room: question.room, kind: question.kind,
-            askedAt: new Date(question.asked_at * 1000).toISOString(), remindedBefore: question.reminders, text: question.text,
-          })),
-          whyItMatters: `${listed.length} question(s) of the ${name} CTO to the CEO are unanswered. Answer each in its own thread ` +
-            "in its room; a reply there (an acknowledgement too) closes it, and until then this comes back every three hours.",
-        },
-      });
-      if (!enqueued.allowed) return null;
+    const messageIds = cp.db.tx((): string[] | null => {
+      const enqueued = queueReminders(cp.outbox, ceo, `cto-questions:${projectId}:${nowIso}`, projectId, name, listed, nowIso);
+      if (enqueued === null) return null;
       for (const question of listed) {
         cp.db.run(`UPDATE cto_questions SET reminded_at = ?, reminders = reminders + 1 WHERE event_id = ?`, [nowIso, question.event_id]);
       }
-      return enqueued.value.messageId;
+      return enqueued;
     });
-    if (messageId !== null) queued.push(messageId);
+    if (messageIds !== null) queued.push(...messageIds);
   }
   return queued;
+};
+
+const REMINDER_SOURCE = "UNANSWERED_CTO_QUESTIONS";
+
+const reminderPayload = (projectId: string, name: string, questions: readonly QuestionRow[], of: number) => ({
+  notification: NotificationKind.TRUE_ESCALATION,
+  source: REMINDER_SOURCE,
+  projectId,
+  project: name,
+  questions: questions.map((question) => ({
+    eventId: question.event_id, room: question.room, kind: question.kind,
+    askedAt: new Date(question.asked_at * 1000).toISOString(), remindedBefore: question.reminders, text: question.text,
+  })),
+  whyItMatters: `${questions.length === of ? "" : `${questions.length} of `}${of} question(s) of the ${name} CTO to the CEO are ` +
+    "unanswered. Answer each in its own thread in its room; a reply there (an acknowledgement too) closes it, and until then this " +
+    "comes back every three hours.",
+});
+
+/**
+ * Queues the reminder of `questions`, in as many notices as it takes for each post to fit in Buzz's limit: the whole post
+ * measured as the adapter renders it (a notice with no run carries no line before its envelope). Inside the caller's
+ * transaction. The message ids, or null when the outbox refused one.
+ */
+const queueReminders = (
+  outbox: Pick<Outbox, "enqueue">,
+  ceo: Pick<RoleBinding, "roleKey" | "bindingGeneration" | "sessionId">,
+  key: string,
+  projectId: string,
+  name: string,
+  questions: readonly QuestionRow[],
+  nowIso: string,
+): string[] | null => {
+  const fits = (part: readonly QuestionRow[]): boolean => {
+    const payload = reminderPayload(projectId, name, part, questions.length);
+    return renderEnvelope({ roleKey: ceo.roleKey, bindingGeneration: ceo.bindingGeneration, targetSessionId: ceo.sessionId, runId: null,
+      messageId: newMessageId(), payloadDigest: payloadDigestOf(payload), expiresAt: nowIso, kind: MessageKind.CEO_NOTIFICATION, payload,
+    }).length <= MAX_REPLY_CHARACTERS;
+  };
+  const parts: QuestionRow[][] = [];
+  for (const question of questions) {
+    const last = parts.at(-1);
+    if (last !== undefined && fits([...last, question])) last.push(question);
+    else parts.push([question]);
+  }
+  const ids: string[] = [];
+  for (const [index, part] of parts.entries()) {
+    const enqueued = enqueueCeoNotice(outbox, ceo, { idempotencyKey: index === 0 ? key : `${key}:${index + 1}`, runId: null,
+      payload: reminderPayload(projectId, name, part, questions.length) });
+    if (!enqueued.allowed) return null;
+    ids.push(enqueued.value.messageId);
+  }
+  return ids;
+};
+
+/**
+ * A reminder's questions, asked again right before a send of it. One answered meanwhile is not sent: a reminder whose every
+ * question is answered is withdrawn, and one with some answered is withdrawn for a new one naming only those still open.
+ * True when the message goes as it is (any other message too).
+ */
+export const reaskCtoQuestionsBeforeSend = (
+  ports: { db: Db; outbox: Pick<Outbox, "enqueue">; audit: Pick<AuditLog, "record">; clock: Clock },
+  message: OutboxMessage & { claimToken: string },
+): boolean => {
+  const payload = message.payload as { source?: unknown; projectId?: unknown; project?: unknown; questions?: unknown } | null;
+  if (message.kind !== MessageKind.CEO_NOTIFICATION || payload?.source !== REMINDER_SOURCE || !Array.isArray(payload.questions)) return true;
+  const listed = payload.questions.length;
+  const open = ports.db.all<QuestionRow>(`SELECT * FROM cto_questions WHERE closed_at IS NULL
+    AND event_id IN (SELECT json_extract(value, '$.eventId') FROM json_each(?)) ORDER BY asked_at, event_id`, [JSON.stringify(payload.questions)]);
+  if (open.length === listed) return true;
+  const nowIso = ports.clock.nowIso();
+  ports.db.tx(() => {
+    const withdrawn = transition(ports.db, OUTBOX_LIFECYCLE, {
+      from: ["IN_FLIGHT"], to: "REJECTED",
+      set: "reason_code = ?, claim_token = NULL, claimed_at = NULL, retry_eligible = 0, next_attempt_at = NULL",
+      setParams: [ReasonCode.CEO_NOTIFICATION_COVERED], where: "message_id = ? AND claim_token = ?", params: [message.messageId, message.claimToken],
+    });
+    if (withdrawn !== 1) return;
+    ports.audit.record({ kind: CEO_NOTIFICATION_WITHDRAWN, reasonCode: ReasonCode.CEO_NOTIFICATION_COVERED, roleKey: message.roleKey,
+      sessionId: message.targetSessionId, evidence: { messageId: message.messageId, why: "its questions were answered before it was sent",
+        stillOpen: open.map((question) => question.event_id) } });
+    if (open.length === 0) return;
+    const projectId = typeof payload.projectId === "string" ? payload.projectId : "";
+    const name = typeof payload.project === "string" ? payload.project : projectId;
+    const ceo = { roleKey: message.roleKey, bindingGeneration: message.bindingGeneration, sessionId: message.targetSessionId };
+    if (queueReminders(ports.outbox, ceo, `${message.idempotencyKey}|open:${nowIso}`, projectId, name, open, nowIso) === null) {
+      throw new Error("the reminder of the questions still open could not be queued");
+    }
+  });
+  return false;
 };
