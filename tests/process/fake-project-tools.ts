@@ -164,6 +164,12 @@ const room = (id) => buzz.channels.find((one) => one.channel_id === id);
 const [group, verb] = args;
 if (group === "users" && verb === "set-profile") { buzz.users[signer] = option(args, "--name"); save(file, buzz); wrote(); out({}); }
 if (group === "channels" && verb === "search") out(buzz.channels.filter((one) => one.name === option(args, "--query") && one.members.some((m) => m.pubkey === signer)).map(({ members, ...rest }) => rest));
+if (group === "canvas" && verb === "set") out({});
+if (group === "channels" && verb === "get") {
+  const found = room(option(args, "--channel"));
+  if (!found) { process.stderr.write("no such channel\\n"); process.exit(1); }
+  const { members, ...shown } = found; out(shown);
+}
 if (group === "channels" && verb === "members") {
   const found = room(option(args, "--channel"));
   if (!found || !found.members.some((m) => m.pubkey === signer)) { process.stderr.write("not a member\\n"); process.exit(1); }
@@ -184,6 +190,7 @@ process.exit(2);
 `;
 
 const CLAUDE = `${PRELUDE}
+import { spawn } from "node:child_process";
 const args = process.argv.slice(2);
 const home = process.env.HOME;
 if (args[0] === "mcp") {
@@ -210,10 +217,19 @@ const tick = setInterval(() => {
   writeFileSync(pane + ".screen", ${JSON.stringify(CHANNEL_REGISTERED_LINE)});
   const receipts = join(option(server, "--state-dir"), "buzz-channel", option(server, "--project-id") + ".receipts.jsonl");
   mkdirSync(dirname(receipts), { recursive: true });
-  appendFileSync(receipts, JSON.stringify({ type: "registered", launchId }) + "\\n");
+  appendFileSync(receipts, JSON.stringify({ type: "registered", registeredAt: Math.floor(Date.now() / 1000), launchId }) + "\\n");
   const transcript = join(home, ".claude", "projects", realpathSync(process.cwd()).replaceAll("/", "-"), uuid + ".jsonl");
   mkdirSync(dirname(transcript), { recursive: true });
   writeFileSync(transcript, "{}\\n");
+  // As the acp-cto entry would, a CTO that is told to claims its role from inside this process.
+  if (process.env.FAKE_CLAUDE_CLAIM) {
+    const claim = spawn(JSON.parse(process.env.FAKE_CLAUDE_CLAIM)[0], [...JSON.parse(process.env.FAKE_CLAUDE_CLAIM).slice(1), "--claimed-session-id", uuid, "--project-id", option(server, "--project-id")],
+      { cwd: process.env.FAKE_CLAUDE_CLAIM_CWD, env: process.env, stdio: ["ignore", "pipe", "pipe"] });
+    let said = "";
+    claim.stdout.on("data", (chunk) => (said += chunk));
+    claim.stderr.on("data", (chunk) => (said += chunk));
+    claim.on("exit", (code) => appendFileSync(process.env.FAKE_CLAUDE_LOG, JSON.stringify({ claim: code, said: said.slice(-2000) }) + "\\n"));
+  }
   setTimeout(() => process.exit(0), 600000);
 }, 100);
 `;
@@ -259,8 +275,11 @@ process.exit(2);
 /** Writes the fakes into `bin`; `admit` is the relay's admission command. */
 export const writeFakeTools = (bin: string): void => {
   mkdirSync(bin, { recursive: true });
-  for (const [name, body] of [["gh", GH], ["buzz", BUZZ], ["admit", BUZZ], ["claude", CLAUDE], ["tmux", TMUX]] as const) {
+  for (const [name, body] of [["gh", GH], ["buzz", BUZZ], ["admit", BUZZ], ["claude.mjs", CLAUDE], ["tmux", TMUX]] as const) {
     writeFileSync(join(bin, name), `#!${process.execPath}\n${body}`);
     chmodSync(join(bin, name), 0o755);
   }
+  // A process whose first argument is a path named claude, as the kernel shows Claude Code's to the claim.
+  writeFileSync(join(bin, "claude"), `#!/bin/bash\nexec -a "$0" ${JSON.stringify(process.execPath)} ${JSON.stringify(join(bin, "claude.mjs"))} "$@"\n`);
+  chmodSync(join(bin, "claude"), 0o755);
 };

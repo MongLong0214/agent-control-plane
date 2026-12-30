@@ -4,9 +4,11 @@ import { allow, deny, type Decision } from "../core/errors.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
 import type { AuditLog } from "../db/audit.ts";
 import type { Db } from "../db/database.ts";
+import type { BoardSource } from "./board-canvas.ts";
 import type { WorkItem, WorkLedger } from "./ledger.ts";
 import type { PrReader } from "./pr-reader.ts";
 import type { StepDelivery } from "./step-delivery.ts";
+import type { WorkRuns } from "./work-runs.ts";
 
 /**
  * `agentctl work` on the daemon's side (docs/prd/FLOW_ENGINE_PRD.md §12): one request, one answer, through the ledger.
@@ -20,12 +22,21 @@ const SHOW_CUT = 400;
 const text = z.string().trim().min(1);
 const stepId = z.string().regex(/^w\d+\.\d+$/u, "a step is named like w12.3");
 const itemRef = z.string().regex(/^w\d+$/u, "an item is named like w12");
+const repo = z.string().trim().regex(/^[^/\s]+\/[^/\s]+$/u, "a repository is named owner/name");
+const issue = z.number().int().positive();
 
 const requests = {
   "work.add": z.object({
-    title: text, project: text.optional(), flow: text.optional(), due: text.optional(), request: text.optional(),
-    repo: z.string().trim().regex(/^[^/\s]+\/[^/\s]+$/u, "a repository is named owner/name").optional(),
+    title: text, project: text.optional(), flow: text.optional(), due: text.optional(), request: text.optional(), repo: repo.optional(),
+    goal: text.optional(), goalDue: text.optional(), issue: issue.optional(), set: z.record(z.string(), z.unknown()).optional(),
   }).strict(),
+  "work.plan": z.object({
+    item: itemRef.optional(), title: text.optional(), project: text.optional(), flow: text.optional(), due: text.optional(), request: text.optional(),
+    repo: repo.optional(), goal: text.optional(), goalDue: text.optional(), issue: issue.optional(), before: itemRef.optional(), after: z.array(itemRef).optional(),
+  }).strict(),
+  "work.start": z.object({ item: itemRef }).strict(),
+  "work.board": z.object({ project: text.optional() }).strict(),
+  "work.brief": z.object({ since: z.number().int().nonnegative().optional(), limit: z.number().int().positive().optional() }).strict(),
   "work.list": z.object({ project: text.optional(), waiting: z.enum(["owner", "ceo", "cto"]).optional(), all: z.boolean().optional() }).strict(),
   "work.show": z.object({ item: itemRef, full: z.boolean().optional() }).strict(),
   "work.edit": z.object({ item: itemRef, request: text }).strict(),
@@ -34,13 +45,18 @@ const requests = {
   "work.wait": z.object({ step: stepId, until: text, note: text.optional() }).strict(),
   "work.move": z.object({ step: stepId, node: text, why: text.optional() }).strict(),
   "work.problem": z.object({ step: stepId, text }).strict(),
+  /** Whether a `work run` may start on the step: it must be open. The command itself is started by the caller. */
+  "work.run": z.object({ step: stepId }).strict(),
+  /** A run's supervisor wrote its end: the runs folder is read now. */
+  "work.ran": z.object({}).passthrough(),
 } as const;
 
 export type WorkMethod = keyof typeof requests;
 export const WORK_METHODS = Object.keys(requests) as WorkMethod[];
 
 /** Who must act on an item now: the role of its open step, the engine for a step with none, or another item it waits for. */
-const waitingOf = (item: WorkItem): "cto" | "ceo" | "owner" | "engine" | "after" | null => {
+const waitingOf = (item: WorkItem): "cto" | "ceo" | "owner" | "engine" | "after" | "planned" | null => {
+  if (item.state === "planned") return "planned";
   if (item.state !== "open") return null;
   if (item.open === null) return "after";
   if (item.open.roleKey === "CEO") return "ceo";
@@ -56,23 +72,29 @@ const cutValue = (value: unknown, full: boolean): unknown => {
 
 export class WorkService {
   readonly #db: Db;
-  readonly #audit: AuditLog;
   readonly #ledger: WorkLedger;
   readonly #delivery: Pick<StepDelivery, "deliverOpenSteps">;
   readonly #reader: Pick<PrReader, "stepsOpened"> | null;
+  readonly #runs: Pick<WorkRuns, "scan"> | null;
+  readonly #board: Pick<BoardSource, "board" | "boards" | "brief" | "changes"> | null;
 
-  constructor({ db, audit, ledger, delivery, reader = null }: {
+  constructor({ db, ledger, delivery, reader = null, runs = null, board = null }: {
     db: Db;
-    audit: AuditLog;
+    /** Unused since problems are the ledger's to record; kept so callers need not change. */
+    audit?: AuditLog;
     ledger: WorkLedger;
     delivery: Pick<StepDelivery, "deliverOpenSteps">;
     reader?: Pick<PrReader, "stepsOpened"> | null;
+    /** The daemon's view of `work run`s, read again when a supervisor pokes. */
+    runs?: Pick<WorkRuns, "scan"> | null;
+    board?: Pick<BoardSource, "board" | "boards" | "brief" | "changes"> | null;
   }) {
     this.#db = db;
-    this.#audit = audit;
     this.#ledger = ledger;
     this.#delivery = delivery;
     this.#reader = reader;
+    this.#runs = runs;
+    this.#board = board;
   }
 
   handle(method: unknown, params: unknown): Decision<unknown> {
@@ -84,7 +106,7 @@ export class WorkService {
       const issue = parsed.error.issues[0]!;
       return deny(ReasonCode.INVALID_ARGUMENT, `${issue.path.join(".") || "request"}: ${issue.message}`);
     }
-    const writes = method !== "work.list" && method !== "work.show";
+    const writes = !["work.list", "work.show", "work.run", "work.ran", "work.board", "work.brief"].includes(method);
     const before = writes ? this.#openStepIds() : null;
     const answer = this.#dispatch(method as WorkMethod, parsed.data as Record<string, unknown>);
     if (answer.allowed && before !== null) {
@@ -115,7 +137,18 @@ export class WorkService {
           ...(p["flow"] === undefined ? {} : { flow: p["flow"] as string }),
           ...(p["due"] === undefined ? {} : { dueAt: p["due"] as string }),
           ...(repositoryId === undefined ? {} : { repositoryId }),
+          ...this.#roadmapOptions(p),
+          ...(p["set"] === undefined ? {} : { set: p["set"] as Record<string, unknown> }),
         });
+      },
+      "work.plan": () => this.#plan(p),
+      "work.start": () => this.#ledger.start(p["item"] as string),
+      "work.board": () => this.#boardOf(p["project"] as string | undefined),
+      "work.brief": () => {
+        if (this.#board === null) return deny(ReasonCode.NOT_FOUND, "this control plane draws no board");
+        return p["since"] === undefined
+          ? allow(ReasonCode.OK, this.#board.brief())
+          : allow(ReasonCode.OK, this.#board.changes(p["since"] as number, p["limit"] === undefined ? {} : { limit: p["limit"] as number }));
       },
       "work.list": () => this.#list(p),
       "work.show": () => this.#show(p["item"] as string, p["full"] === true),
@@ -124,9 +157,59 @@ export class WorkService {
       "work.done": () => this.#done(p["step"] as string, p["outcome"] as string, p["set"] as Record<string, unknown> | undefined, p["note"] as string | undefined),
       "work.wait": () => this.#ledger.wait(p["step"] as string, p["until"] as string, p["note"] as string | undefined),
       "work.move": () => this.#ledger.move(p["step"] as string, p["node"] as string, p["why"] as string | undefined),
-      "work.problem": () => this.#problem(p["step"] as string, p["text"] as string),
+      "work.problem": () => this.#ledger.problem(p["step"] as string, p["text"] as string),
+      "work.run": () => this.#runnable(p["step"] as string),
+      "work.ran": () => {
+        this.#runs?.scan();
+        return allow(ReasonCode.OK, { read: this.#runs !== null });
+      },
     };
     return handlers[method]();
+  }
+
+  #roadmapOptions(p: Record<string, unknown>): { goal?: string; goalDue?: string; issue?: number } {
+    return {
+      ...(p["goal"] === undefined ? {} : { goal: p["goal"] as string }),
+      ...(p["goalDue"] === undefined ? {} : { goalDue: p["goalDue"] as string }),
+      ...(p["issue"] === undefined ? {} : { issue: p["issue"] as number }),
+    };
+  }
+
+  /** `work plan "<title>"` puts a new item on the roadmap; `work plan w12 [--before w9]` moves one already there. */
+  #plan(p: Record<string, unknown>): Decision<unknown> {
+    if (p["item"] !== undefined) {
+      const extra = Object.keys(p).filter((key) => key !== "item" && key !== "before");
+      if (extra.length > 0) return deny(ReasonCode.INVALID_ARGUMENT, `work plan w12 only moves a planned item; it takes --before, not ${extra.join(", ")}`);
+      return this.#ledger.reorder(p["item"] as string, p["before"] as string | undefined);
+    }
+    if (p["title"] === undefined || p["project"] === undefined) return deny(ReasonCode.INVALID_ARGUMENT, "work plan takes a title and --project, or an item to move");
+    const project = this.#project(p["project"] as string);
+    if (!project.allowed) return project;
+    let repositoryId: string | undefined;
+    if (p["repo"] !== undefined) {
+      const repo = this.#repository(p["repo"] as string);
+      if (!repo.allowed) return repo;
+      repositoryId = repo.value;
+    }
+    return this.#ledger.plan({
+      projectId: project.value,
+      title: p["title"] as string,
+      request: (p["request"] as string | undefined) ?? (p["title"] as string),
+      ...(p["flow"] === undefined ? {} : { flow: p["flow"] as string }),
+      ...(p["due"] === undefined ? {} : { dueAt: p["due"] as string }),
+      ...(repositoryId === undefined ? {} : { repositoryId }),
+      ...(p["before"] === undefined ? {} : { before: p["before"] as string }),
+      ...(p["after"] === undefined ? {} : { after: p["after"] as string[] }),
+      ...this.#roadmapOptions(p),
+    });
+  }
+
+  /** One project's board, or one board per project when none is named. */
+  #boardOf(ref: string | undefined): Decision<unknown> {
+    if (this.#board === null) return deny(ReasonCode.NOT_FOUND, "this control plane draws no board");
+    if (ref === undefined) return allow(ReasonCode.OK, this.#board.boards());
+    const project = this.#project(ref);
+    return project.allowed ? allow(ReasonCode.OK, this.#board.board(project.value)) : project;
   }
 
   #list(p: Record<string, unknown>): Decision<unknown> {
@@ -136,7 +219,7 @@ export class WorkService {
       if (!project.allowed) return project;
       projectId = project.value;
     }
-    const items = this.#ledger.list({ ...(projectId === undefined ? {} : { projectId }), ...(p["all"] === true ? {} : { state: "open" as const }) })
+    const items = this.#ledger.list({ ...(projectId === undefined ? {} : { projectId }), ...(p["all"] === true ? {} : { states: ["open", "planned"] as WorkItem["state"][] }) })
       .filter((item) => p["waiting"] === undefined || waitingOf(item) === p["waiting"]);
     return allow(ReasonCode.OK, items.map((item) => ({
       item: `w${item.id}`,
@@ -196,23 +279,15 @@ export class WorkService {
     return this.#ledger.done(step, outcome, { ...(set === undefined ? {} : { set }), ...(note === undefined ? {} : { note }) });
   }
 
-  /** A problem is recorded on the open step it names (`WORK_PROBLEM`), for the harness to learn from (PRD §7, §10). */
-  #problem(step: string, problem: string): Decision<unknown> {
-    const row = this.#db.get<{ item_id: number; node: string; ended_at: string | null; project_id: string }>(
-      "SELECT s.item_id, s.node, s.ended_at, i.project_id FROM work_steps s JOIN work_items i ON i.id = s.item_id WHERE s.id = ?",
-      [step],
-    );
+  /** A step that is no longer open is refused at the start of a `work run`; one that closes later does not stop it. */
+  #runnable(step: string): Decision<unknown> {
+    const row = this.#db.get<{ item_id: number; ended_at: string | null }>("SELECT item_id, ended_at FROM work_steps WHERE id = ?", [step]);
     if (!row) return deny(ReasonCode.NOT_FOUND, `there is no step ${step}`);
     if (row.ended_at !== null) {
       const open = this.#db.get<{ id: string }>("SELECT id FROM work_steps WHERE item_id = ? AND ended_at IS NULL", [row.item_id]);
       return deny(ReasonCode.CONFLICT, open ? `${step} is not open; the open step is ${open.id}` : `${step} is not open; w${row.item_id} has no open step`);
     }
-    this.#audit.record({
-      kind: "WORK_PROBLEM",
-      projectId: row.project_id,
-      evidence: { item: `w${row.item_id}`, step, node: row.node, problem },
-    });
-    return allow(ReasonCode.OK, { item: `w${row.item_id}`, step, recorded: true });
+    return allow(ReasonCode.OK, { step, item: `w${row.item_id}` });
   }
 
   /** The answer is already committed; a delivery that fails is the next pass's to do, and never the caller's error. */

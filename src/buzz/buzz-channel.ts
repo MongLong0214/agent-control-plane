@@ -2,7 +2,7 @@ import { finalizeEvent, getEventHash, getPublicKey, validateEvent, verifyEvent }
 import { makeAuthEvent } from "nostr-tools/nip42";
 import { randomUUID } from "node:crypto";
 
-import { ReasonCode } from "../core/reason-codes.ts";
+import type { ReasonCode } from "../core/reason-codes.ts";
 import { MessageKind } from "../outbox/envelope.ts";
 import {
   BUZZ_MENTION_KIND,
@@ -32,8 +32,11 @@ export const BUZZ_CHANNEL_SERVER_NAME = "acp-buzz-channel";
 /** The relay's cap on a body this module will sign. */
 export const MAX_REPLY_CHARACTERS = 16_000;
 
-/** The owner's rule: one Buzz thread holds at most this many replies. Past it, the poster summarizes the thread in a new top-level message. */
+/** The owner's rule for reading: one Buzz thread holds at most this many replies. A reply past it starts a new thread by itself. */
 export const MAX_THREAD_REPLIES = 6;
+
+/** The first line of a reply that starts a new thread because its own was full: it names the old thread. */
+export const continuesLine = (root: string): string => `(continues thread ${root}, which holds ${MAX_THREAD_REPLIES} replies)`;
 
 /** How long a published reply waits for the relay's verdict. */
 export const PUBLISH_TIMEOUT_MS = 10_000;
@@ -49,8 +52,8 @@ export const KEEPALIVE_INTERVAL_MS = 45_000;
 export const KEEPALIVE_ANSWER_MS = 15_000;
 
 /**
- * How long a shown event stays remembered as a parent that can still be answered, counted from its thread's last activity.
- * A thread that goes quiet for longer than this is no longer one this CTO is in.
+ * How long a shown event stays remembered, counted from its thread's last activity. A message still open in the daemon's
+ * queue is answerable past it (`#openInBacklog`); this only bounds what the channel keeps.
  */
 export const ANSWERABLE_RETENTION_SECONDS = 24 * 60 * 60;
 
@@ -372,7 +375,7 @@ export interface AcknowledgeInput {
 export type AcknowledgeOutcome = { readonly ok: true } | { readonly ok: false; readonly reason: string };
 
 export type ReplyOutcome =
-  | { readonly ok: true; readonly eventId: string; readonly ack: "ACCEPTED" | "DUPLICATE" }
+  | { readonly ok: true; readonly eventId: string; readonly ack: "ACCEPTED" | "DUPLICATE"; readonly newThread?: true }
   | { readonly ok: false; readonly reason: string; readonly reasonCode?: ReasonCode };
 
 export interface BuzzChannelStatus {
@@ -947,30 +950,27 @@ export class BuzzChannelRelay {
   }
 
   /**
-   * Signs with this CTO's key, threads under `eventId` in `room`, and waits for the relay's verdict. A thread already holding
-   * `MAX_THREAD_REPLIES` replies is refused before anything is signed; `newThread` posts a top-level message in the room
-   * instead, answering `eventId` and naming its thread.
+   * Signs with this CTO's key, threads under `eventId` in `room`, and waits for the relay's verdict. A reply to a thread that
+   * already holds `MAX_THREAD_REPLIES` replies starts a new top-level message by itself, its first line naming the old
+   * thread; `newThread` asks for that outright. Either way it still answers `eventId`.
    */
   async reply(input: ReplyInput): Promise<ReplyOutcome> {
-    // Nothing is signed for a reply that does not say what it is: no kind, or one of any other spelling.
-    if (typeof input.kind !== "string" || !(REPLY_KINDS as readonly string[]).includes(input.kind)) {
-      return { ok: false, reason: `kind must be exactly one of ${REPLY_KINDS.join(", ")}` };
-    }
     if (!this.#o.rooms.includes(input.room)) return { ok: false, reason: "room is not one of this CTO's rooms" };
     if (!HEX64.test(input.eventId)) return { ok: false, reason: "eventId is not a Buzz event id" };
     if (input.text.trim().length === 0) return { ok: false, reason: "the reply is empty" };
     if (input.text.length > MAX_REPLY_CHARACTERS) return { ok: false, reason: "the reply is too long" };
-    // Only an event this channel delivered can be answered, and only in the room it was written in: the
-    // reply is addressed to that event's author, so a parent nobody here received has no one to answer.
-    const parent = this.#events.get(input.eventId);
+    // Only an event shown on this channel can be answered, and only in the room it was written in: the reply is addressed to
+    // that event's author. One no longer remembered is still answerable while the daemon holds it open.
+    const parent = this.#events.get(input.eventId) ?? this.#openInBacklog(input.eventId, input.room);
     if (parent === undefined || parent.author === "") return { ok: false, reason: "that event was not received on this channel" };
     if (parent.room !== input.room) return { ok: false, reason: "that event was written in another room" };
     const recipient = parent.author;
     if (recipient === this.pubkey) return { ok: false, reason: "that event is this CTO's own" };
-    // Read from the principal the message was shown as, so what the session was shown is what is enforced.
-    if (input.kind !== "report" && parent.principal === "owner") {
-      return { ok: false, reason: "under an owner's message the only kind is report: nothing is asked of the owner" };
-    }
+    // Under an owner's message whatever kind is given is sent as a report: nothing is asked of the owner. Read from the
+    // principal the message was shown as. Under any other, a reply says what it is.
+    const kind: ReplyKind | null = parent.principal === "owner" ? "report"
+      : (REPLY_KINDS as readonly string[]).includes(input.kind) ? input.kind : null;
+    if (kind === null) return { ok: false, reason: `kind must be exactly one of ${REPLY_KINDS.join(", ")}` };
     const alsoAnswers = [...new Set(input.alsoAnswers ?? [])].filter((id) => id !== input.eventId);
     for (const id of alsoAnswers) {
       const refused = this.#notShownHere(id, input.room);
@@ -987,25 +987,24 @@ export class BuzzChannelRelay {
         this.#events.set(input.eventId, { ...parent, root, exactRoot: true });
       }
     }
-    const newThread = input.newThread === true;
-    // NIP-10: a direct answer to the thread's root names it once, as the reply; anything deeper names the root and the parent.
-    // A new thread carries no `e` tag, so the relay reads it as top-level; its own tag names the old thread and the message.
-    const thread = newThread
-      ? []
-      : root === input.eventId ? [["e", input.eventId, "", "reply"]] : [["e", root, "", "root"], ["e", input.eventId, "", "reply"]];
-    /** The reply as it would be signed now: the same reply in the same second is the same event, by the same id. */
+    let newThread = input.newThread === true;
+    /**
+     * The reply as it would be signed now: the same reply in the same second is the same event, by the same id. NIP-10: a
+     * direct answer to the thread's root names it once, as the reply; anything deeper names the root and the parent. A new
+     * thread carries no `e` tag, so the relay reads it as top-level; its own tag names the old thread and the message.
+     */
     const draft = () => ({
       kind: BUZZ_MENTION_KIND,
       created_at: this.#sched.nowSeconds(),
       tags: [
         ["h", input.room],
-        ...thread,
+        ...(newThread ? [] : root === input.eventId ? [["e", input.eventId, "", "reply"]] : [["e", root, "", "root"], ["e", input.eventId, "", "reply"]]),
         ["p", recipient],
-        [REPLY_KIND_TAG, input.kind],
+        [REPLY_KIND_TAG, kind],
         ...(newThread ? [[THREAD_CONTINUES_TAG, root, input.eventId]] : []),
         ...alsoAnswers.map((id) => [ALSO_ANSWERS_TAG, id]),
       ],
-      content: input.text,
+      content: newThread && input.newThread !== true ? `${continuesLine(root)}\n${input.text}` : input.text,
     });
     let template = draft();
     if (!newThread) {
@@ -1018,31 +1017,19 @@ export class BuzzChannelRelay {
       let replies = this.#repliesIn(root, input.room);
       replies.delete(own());
       if (replies.size < MAX_THREAD_REPLIES) {
+        // A count the relay does not give stops nothing: the reply goes into the thread on what this channel heard.
         const shown = await this.#askRelayForThread(root, input.room);
-        if (shown === null) {
-          return {
-            ok: false,
-            reasonCode: ReasonCode.BUZZ_THREAD_REPLY_COUNT_UNAVAILABLE,
-            reason:
-              "the relay did not say how many replies this thread holds, so nothing was posted rather than risk a seventh: " +
-              "try again, or post a new top-level message (reply with new_thread set to true)",
-          };
-        }
         // Counted again after the wait, for the reply as it is signed now: a reply of this channel's own may have been sent
         // or remembered meanwhile.
         template = draft();
         replies = this.#repliesIn(root, input.room);
-        for (const id of shown) replies.add(id);
+        for (const id of shown ?? []) replies.add(id);
         replies.delete(own());
       }
+      // Six replies a thread is the owner's rule for reading: a seventh starts a new thread rather than being lost.
       if (replies.size >= MAX_THREAD_REPLIES) {
-        return {
-          ok: false,
-          reasonCode: ReasonCode.BUZZ_THREAD_REPLY_CAP_REACHED,
-          reason:
-            `this thread already holds ${MAX_THREAD_REPLIES} replies, the most one thread may hold: ` +
-            "post a summary of it as a new top-level message (reply with new_thread set to true)",
-        };
+        newThread = true;
+        template = draft();
       }
     }
     // Nothing waits between here and the publish being recorded as pending, so no other reply can be counted in between.
@@ -1072,7 +1059,24 @@ export class BuzzChannelRelay {
     } catch {
       this.#o.onDiagnostic?.("a reply receipt could not be written; the message it answers stays delivered, not answered");
     }
-    return { ok: true, eventId: event.id, ack: ack.status };
+    return { ok: true, eventId: event.id, ack: ack.status, ...(newThread ? { newThread: true as const } : {}) };
+  }
+
+  /**
+   * An open message the daemon still holds for this CTO (its window backlog) that this channel no longer remembers, such as
+   * one older than the retention: remembered again from its signed event, so it can be answered as long as it is open.
+   */
+  #openInBacklog(eventId: string, room: string): KnownEvent | undefined {
+    let rows: readonly WindowRow[];
+    try {
+      rows = this.#o.backlog?.() ?? [];
+    } catch {
+      return undefined;
+    }
+    const row = rows.find((one) => one.event?.id === eventId && roomOf(one.event) === room);
+    if (row?.event === undefined) return undefined;
+    this.#remember(row.event, row.principal, this.#sched.nowSeconds());
+    return this.#events.get(eventId);
   }
 
   /**
@@ -1103,7 +1107,7 @@ export class BuzzChannelRelay {
   /** Why `eventId` is not a message this channel showed the session in `room`, or `null` when it is one. */
   #notShownHere(eventId: string, room: string): string | null {
     if (!HEX64.test(eventId)) return "not a Buzz event id";
-    const shown = this.#events.get(eventId);
+    const shown = this.#events.get(eventId) ?? this.#openInBacklog(eventId, room);
     if (shown === undefined || !shown.delivered || shown.author === "" || shown.author === this.pubkey) {
       return "that event was not delivered to this CTO on this channel";
     }

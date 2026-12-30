@@ -58,11 +58,10 @@ export const runProjectCreate = async (args: readonly string[], io: ProjectComma
       webhook: async (repository) => {
         let said = "";
         const buffer = { write: (text: string) => (said += text) };
-        // The command lives in `work`; a build without it answers with its usage and code 2.
         const code = await runWorkCommand(["webhook", repository], {
           socketPath: join(stateDir, "agentcpd.work.sock"), stdout: buffer, stderr: buffer, readStdin: async () => "",
         });
-        return code === 2 && said.includes("unknown work subcommand") ? null : { ok: code === 0, detail: said.trim().split("\n")[0] ?? "" };
+        return { ok: code === 0, detail: said.trim().split("\n")[0] ?? "" };
       },
     });
     return 0;

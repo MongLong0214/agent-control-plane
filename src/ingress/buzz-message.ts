@@ -539,9 +539,8 @@ export class BuzzMessageIngress {
           event.id !== input.eventId || event.pubkey !== input.actor || event.content !== input.text ||
           event.created_at !== input.createdAt || event.kind !== 9 ||
           !event.tags.some((tag) => tag[0] === "h" && tag[1] === input.conversation) ||
-          (event.tags.some((tag) => tag[0] === "p")
-            ? !event.tags.some((tag) => tag[0] === "p" && tag[1] === input.mention)
-            : !this.#ownerActors.has(input.actor.trim()))) {
+          // Untagged, it is an owner's or (the peer rule passed above) the current CEO's, addressed to the room's CTO.
+          (event.tags.some((tag) => tag[0] === "p") && !event.tags.some((tag) => tag[0] === "p" && tag[1] === input.mention))) {
         return deny(ReasonCode.INGRESS_SIGNATURE_INVALID, "the signed event does not bind this delivery");
       }
     }

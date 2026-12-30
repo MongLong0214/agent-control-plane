@@ -11,6 +11,7 @@ import { createCtoPorts, runCtoCommand } from "./cto-command.ts";
 import { readOperatorToken } from "./operator-token.ts";
 import { readAllStdin, runWorkCommand } from "./work-command.ts";
 import { runCtoCreate, runProjectCreate } from "./project-command.ts";
+import { runBoardCommand } from "./board-command.ts";
 import { digestOf } from "../core/digest.ts";
 import { type Decision, deny, isAcpError } from "../core/errors.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
@@ -96,6 +97,7 @@ const USAGE = `agentctl — Agent Control Plane operator CLI
   agentctl project create <file>          a project file's repository on GitHub, made once; no token
   agentctl cto create <file>              that repository's CTO: checkout, Buzz identity and room,
                                            conversation with its channel, made once; no token
+  agentctl board [<project>] [--json]     the board drawn from the ledger; one line per project without one
 `;
 
 export interface OperatorClientOptions {
@@ -185,6 +187,7 @@ export const main = async (argv: string[]): Promise<number> => {
   if (command === "work") return runWorkCommand(rest, { socketPath: join(config.databasePath, "..", "agentcpd.work.sock"), stdout: process.stdout, stderr: process.stderr, readStdin: readAllStdin });
   if (command === "project" && rest[0] === "create") return runProjectCreate(rest.slice(1), { databasePath: config.databasePath, stdout: process.stdout, stderr: process.stderr });
   if (command === "cto" && rest[0] === "create") return runCtoCreate(rest.slice(1), { databasePath: config.databasePath, stdout: process.stdout, stderr: process.stderr });
+  if (command === "board") return runBoardCommand(rest, { socketPath: join(config.databasePath, "..", "agentcpd.work.sock"), stdout: process.stdout, stderr: process.stderr });
 
   const owner = rest.includes("--owner");
   const args = command === "adopt" ? rest : rest.filter((arg) => arg !== "--owner");

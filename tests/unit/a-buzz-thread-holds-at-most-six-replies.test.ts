@@ -1,10 +1,9 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { finalizeEvent, generateSecretKey, getPublicKey, verifyEvent } from "nostr-tools/pure";
-import type * as NostrPure from "nostr-tools/pure";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 
-import { BuzzChannelRelay, type ChannelReceipt, type ChannelScheduler, type ReplyInput, type ReplyOutcome, type WindowRow } from "../../src/buzz/buzz-channel.ts";
+import { BuzzChannelRelay, continuesLine, type ChannelReceipt, type ChannelScheduler, type ReplyInput, type ReplyOutcome, type WindowRow } from "../../src/buzz/buzz-channel.ts";
 import { buildChannelMcpServer, CHANNEL_INSTRUCTIONS } from "../../src/buzz/buzz-channel-mcp.ts";
 import { applyChannelReceipts, type ChannelQueueDeps, type ChannelQueueMessage } from "../../src/buzz/buzz-channel-queue.ts";
 import type { BuzzRelaySocketFactory } from "../../src/buzz/buzz-mention-subscriber.ts";
@@ -13,23 +12,10 @@ import { ReasonCode } from "../../src/core/reason-codes.ts";
 import { outboxDeliveryReadback } from "../../src/outbox/outbox.ts";
 
 /**
- * The owner's rule: one Buzz thread holds at most 6 replies. Past that the poster summarizes the thread and starts a new
- * top-level one. The CTO channel enforces it before it signs anything, and its reply tool can post that new top-level
- * message, which still answers the message it was written for.
+ * The owner's rule for reading: one Buzz thread holds at most 6 replies. A seventh reply is never refused: the CTO channel
+ * posts it as a new top-level message by itself, its first line naming the old thread, and it still answers the message it
+ * was written for. A thread count the relay does not give stops no reply.
  */
-
-/** Every signature made in this file, the channel's included: a refusal before signing leaves the count where it was. */
-const signing = vi.hoisted(() => ({ count: 0 }));
-vi.mock("nostr-tools/pure", async (importOriginal) => {
-  const actual = await importOriginal<typeof NostrPure>();
-  return {
-    ...actual,
-    finalizeEvent: (...args: Parameters<typeof actual.finalizeEvent>) => {
-      signing.count += 1;
-      return actual.finalizeEvent(...args);
-    },
-  };
-});
 
 const ROOM = "11111111-1111-4111-8111-111111111111";
 const NOW = 2_000;
@@ -175,41 +161,53 @@ const fullThread = async (h: Harness) => {
   return { root, last };
 };
 
-describe("a Buzz thread holds at most six replies", () => {
-  it("publishes replies one through six and refuses the seventh before anything is signed", async () => {
+/** The replies the relay holds under `root`, by its own marker rule. */
+const inThread = (h: Harness, root: string): Signed[] =>
+  h.published().filter((event) => event.tags.some((t) => t[0] === "e" && t[1] === root));
+
+/** A post the relay reads as top-level, continuing the thread `root` and answering `answers`, its first line naming the old one. */
+const expectNewThread = (event: Signed, root: string, answers: string): void => {
+  expect(event.tags.filter((t) => t[0] === "e")).toEqual([]);
+  expect(event.tags).toContainEqual(["acp-continues", root, answers]);
+  expect(event.content.split("\n")[0]).toBe(continuesLine(root));
+};
+
+describe("a Buzz thread holds at most six replies, and a seventh starts a new thread by itself", () => {
+  it("publishes replies one through six in the thread and the seventh as a new top-level message", async () => {
     const h = await harness();
     const root = sign(ceo, [["h", ROOM], ["p", ctoPub]], "the topic");
     await h.deliver(root);
     for (let n = 1; n <= 6; n += 1) {
       await expect(h.relay.reply({ room: ROOM, eventId: root.id, kind: "report", text: `reply ${n}` })).resolves.toMatchObject({ ok: true, ack: "ACCEPTED" });
     }
-    expect(h.published()).toHaveLength(6);
+    expect(inThread(h, root.id)).toHaveLength(6);
 
-    const signaturesBefore = signing.count;
     const seventh = await h.relay.reply({ room: ROOM, eventId: root.id, kind: "report", text: "reply 7" });
-    expect(seventh).toMatchObject({ ok: false, reasonCode: "BUZZ_THREAD_REPLY_CAP_REACHED" });
-    expect(seventh.ok ? "" : seventh.reason).toMatch(/6 replies.*new top-level message.*new_thread/u);
-    expect(signing.count).toBe(signaturesBefore);
-    expect(h.published()).toHaveLength(6);
-    expect(h.replied()).toHaveLength(6);
+    expect(seventh).toMatchObject({ ok: true, newThread: true });
+    expect(h.published()).toHaveLength(7);
+    expect(inThread(h, root.id)).toHaveLength(6);
+    expectNewThread(h.published().at(-1)!, root.id, root.id);
+    expect(h.published().at(-1)!.content).toContain("reply 7");
+    expect(h.replied()).toHaveLength(7);
   });
 
-  it("counts a reply still waiting for the relay, so two sent at once cannot both take the last place", async () => {
+  it("counts a reply still waiting for the relay, so of two sent at once one takes the last place and the other starts a thread", async () => {
     const h = await harness();
     const root = sign(ceo, [["h", ROOM], ["p", ctoPub]], "the topic");
     await h.deliver(root);
     for (let n = 1; n <= 5; n += 1) posted(await h.relay.reply({ room: ROOM, eventId: root.id, kind: "report", text: `reply ${n}` }));
 
-    const [sixth, seventh] = await Promise.all([
+    const both = await Promise.all([
       h.relay.reply({ room: ROOM, eventId: root.id, kind: "report", text: "reply 6" }),
       h.relay.reply({ room: ROOM, eventId: root.id, kind: "report", text: "reply 7" }),
     ]);
-    expect(sixth).toMatchObject({ ok: true });
-    expect(seventh).toMatchObject({ ok: false, reasonCode: "BUZZ_THREAD_REPLY_CAP_REACHED" });
-    expect(h.published()).toHaveLength(6);
+    expect(both.map((outcome) => outcome.ok)).toEqual([true, true]);
+    expect(both.filter((outcome) => outcome.ok && outcome.newThread === true)).toHaveLength(1);
+    expect(h.published()).toHaveLength(7);
+    expect(inThread(h, root.id)).toHaveLength(6);
   });
 
-  it("asks the relay for the whole thread when it has not heard all of it, and refuses the seventh it would otherwise post", async () => {
+  it("asks the relay for the whole thread when it has not heard all of it, and posts the seventh as a new thread", async () => {
     const h = await harness();
     // A thread written before this channel started: only its sixth reply reaches the subscription.
     const root = sign(ceo, [["h", ROOM], ["p", ctoPub]], "the topic", NOW - 3_000);
@@ -224,11 +222,10 @@ describe("a Buzz thread holds at most six replies", () => {
     await h.deliver(sixth);
     expect(h.notified).toEqual([sixth.id]);
 
-    const signaturesBefore = signing.count;
     const seventh = await h.relay.reply({ room: ROOM, eventId: sixth.id, kind: "report", text: "reply 7" });
-    expect(seventh).toMatchObject({ ok: false, reasonCode: "BUZZ_THREAD_REPLY_CAP_REACHED" });
-    expect(signing.count).toBe(signaturesBefore);
-    expect(h.published()).toEqual([]);
+    expect(seventh).toMatchObject({ ok: true, newThread: true });
+    expect(h.published()).toHaveLength(1);
+    expectNewThread(h.published()[0]!, root.id, sixth.id);
     expect(h.threadQuestions()).toHaveLength(1);
     expect(h.threadQuestions()[0]![2]).toMatchObject({ kinds: [9], "#e": [root.id], "#h": [ROOM] });
   });
@@ -236,7 +233,7 @@ describe("a Buzz thread holds at most six replies", () => {
   it.each([
     ["closes the question", "close"],
     ["never answers it", "silent"],
-  ] as const)("refuses with its own reason, rather than risk a seventh, when the relay %s", async (_how, threads) => {
+  ] as const)("still replies in the thread, on what it heard, when the relay %s", async (_how, threads) => {
     const h = await harness();
     const root = sign(ceo, [["h", ROOM], ["p", ctoPub]], "the topic", NOW - 3_000);
     h.seed(root);
@@ -247,10 +244,9 @@ describe("a Buzz thread holds at most six replies", () => {
     const pending = h.relay.reply({ room: ROOM, eventId: asked.id, kind: "report", text: "answer" });
     await h.flush();
     h.scheduler.advance(0);
-    const outcome = await pending;
-    expect(outcome).toMatchObject({ ok: false, reasonCode: "BUZZ_THREAD_REPLY_COUNT_UNAVAILABLE" });
-    expect(outcome.ok ? "" : outcome.reason).toMatch(/relay did not say how many replies.*rather than risk a seventh/u);
-    expect(h.published()).toEqual([]);
+    await expect(pending).resolves.toMatchObject({ ok: true });
+    expect(h.published()).toHaveLength(1);
+    expect(h.published()[0]!.tags).toContainEqual(["e", asked.id, "", "reply"]);
   });
 
   it("counts its own reply once when the relay shows it back before acknowledging it", async () => {
@@ -267,6 +263,7 @@ describe("a Buzz thread holds at most six replies", () => {
     const sixth = h.relay.reply({ room: ROOM, eventId: root.id, kind: "report", text: "reply 6" });
     await h.flush();
     expect(h.published()).toHaveLength(6);
+    expect(inThread(h, root.id)).toHaveLength(6);
     for (const event of h.published().slice(4)) await h.ack(event.id);
     await expect(fifth).resolves.toMatchObject({ ok: true });
     await expect(sixth).resolves.toMatchObject({ ok: true });
@@ -274,16 +271,12 @@ describe("a Buzz thread holds at most six replies", () => {
 
   it("counts every reply in the thread, the CEO's as well as this CTO's", async () => {
     const h = await harness();
-    const { last } = await fullThread(h);
+    const { root, last } = await fullThread(h);
     expect(h.published()).toHaveLength(3);
 
-    const signaturesBefore = signing.count;
-    await expect(h.relay.reply({ room: ROOM, eventId: last.id, kind: "report", text: "cto 4" })).resolves.toMatchObject({
-      ok: false,
-      reasonCode: "BUZZ_THREAD_REPLY_CAP_REACHED",
-    });
-    expect(signing.count).toBe(signaturesBefore);
-    expect(h.published()).toHaveLength(3);
+    await expect(h.relay.reply({ room: ROOM, eventId: last.id, kind: "report", text: "cto 4" })).resolves.toMatchObject({ ok: true, newThread: true });
+    expect(h.published()).toHaveLength(4);
+    expectNewThread(h.published().at(-1)!, root.id, last.id);
   });
 });
 
@@ -337,13 +330,11 @@ describe("a full thread is continued as a new top-level message", () => {
 });
 
 describe("the reply tool", () => {
-  it("offers new_thread, tells the session the cap and the way out, and names the refusal's code", async () => {
+  it("offers new_thread, tells the session a full thread continues by itself, and says when a reply started one", async () => {
     const calls: ReplyInput[] = [];
     const server = buildChannelMcpServer(async (input) => {
       calls.push(input);
-      return calls.length === 1
-        ? { ok: false, reasonCode: ReasonCode.BUZZ_THREAD_REPLY_CAP_REACHED, reason: "this thread already holds 6 replies" }
-        : { ok: true, eventId: "ab".repeat(32), ack: "ACCEPTED" };
+      return { ok: true, eventId: "ab".repeat(32), ack: "ACCEPTED", ...(calls.length === 1 ? { newThread: true as const } : {}) };
     });
     const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
     const client = new Client({ name: "claude-code-stand-in", version: "0" }, { capabilities: {} });
@@ -353,12 +344,13 @@ describe("the reply tool", () => {
     expect((tool.inputSchema.properties as Record<string, { type?: string }>)["new_thread"]).toMatchObject({ type: "boolean" });
     expect(tool.inputSchema.required).toEqual(["room", "event_id", "kind", "text"]);
     expect(CHANNEL_INSTRUCTIONS).toMatch(/at most 6 replies/u);
-    expect(CHANNEL_INSTRUCTIONS).toMatch(/new_thread/u);
+    expect(CHANNEL_INSTRUCTIONS).toMatch(/starts a new top-level message in the same room by itself/u);
+    expect(CHANNEL_INSTRUCTIONS).not.toMatch(/refused/u);
 
     const args = { room: ROOM, event_id: "cd".repeat(32), kind: "report", text: "x" };
-    const refused = await client.callTool({ name: "reply", arguments: args });
-    expect(refused.isError).toBe(true);
-    expect(JSON.stringify(refused.content)).toContain("BUZZ_THREAD_REPLY_CAP_REACHED: this thread already holds 6 replies");
+    await expect(client.callTool({ name: "reply", arguments: args })).resolves.toMatchObject({
+      content: [{ text: `posted ${"ab".repeat(32)} as a new top-level message` }],
+    });
     expect(calls[0]!.newThread).toBeUndefined();
 
     await expect(client.callTool({ name: "reply", arguments: { ...args, new_thread: true } })).resolves.toMatchObject({ content: [{ text: `posted ${"ab".repeat(32)}` }] });

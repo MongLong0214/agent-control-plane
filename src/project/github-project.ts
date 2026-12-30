@@ -5,8 +5,8 @@ import { type Exec, ghApi, ghOk, StepFailed } from "./tools.ts";
  * `agentctl project create <file>` (docs/prd/FLOW_ENGINE_PRD.md §6.4): the project's GitHub side through the owner's `gh`.
  * Each part is looked for before it is made, by name or by a marker, so any number of runs, stopped anywhere, leave one of
  * each: the repository, its first commit with README.md and docs/PRD.md, `dev` as the default branch beside `main`, the
- * labels, milestones and issues, protection of both branches against force pushes and deletion only, and the webhook when
- * this Mac has an address for one.
+ * labels, milestones and issues, protection of both branches against force pushes and deletion only, and the webhook
+ * (`agentctl work webhook`) when this Mac's settings name an address for one.
  *
  * Whose repository it is: an empty one at the name is taken over, since nothing in it can be lost; one with commits is
  * this file's only when a commit on its default branch carries the trailer of the first commit. Any other is refused.
@@ -15,8 +15,8 @@ import { type Exec, ghApi, ghOk, StepFailed } from "./tools.ts";
 export interface ProjectCreateIo {
   run: Exec;
   say(line: string): void;
-  /** `agentctl work webhook <owner/name>`; null when this build has no such command. */
-  webhook(repository: string): Promise<{ ok: boolean; detail: string } | null>;
+  /** `agentctl work webhook <owner/name>`. */
+  webhook(repository: string): Promise<{ ok: boolean; detail: string }>;
   /** Whether this Mac's settings name an address for a webhook. */
   webhookAddress(): boolean;
 }
@@ -213,8 +213,7 @@ export const createProject = async (file: ProjectFile, io: ProjectCreateIo): Pro
     say("webhook: skipped, this Mac's settings name no address");
   } else {
     const hook = await io.webhook(repository);
-    say(hook === null ? "webhook: skipped, this build has no agentctl work webhook"
-      : hook.ok ? `webhook: ${hook.detail || "set"}` : `webhook: not set, the engine reads GitHub every five minutes meanwhile (${hook.detail})`);
+    say(hook.ok ? `webhook: ${hook.detail || "set"}` : `webhook: not set, the engine reads GitHub every five minutes meanwhile (${hook.detail})`);
   }
   say(`done: ${repository}`);
 };
