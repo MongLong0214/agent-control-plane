@@ -27,6 +27,12 @@ export const movedAwayText = (projectId: string, next: string): string =>
   "running jobs, promises to the owner), answer once with only what is missing or wrong.";
 
 /** The notice's own id: one per old conversation and the conversation the role moved to. */
+/** Whether a switch of the project has not finished: some conversation of it is still recorded as finishing. */
+export const switchUnfinished = (db: RoleReads, projectId: string): boolean => {
+  // A table this database does not have (older than v63) holds no switch.
+  try { return db.all("SELECT 1 AS one FROM cto_handovers WHERE project_id = ? AND finished_at IS NULL LIMIT 1", [projectId]).length > 0; } catch { return false; }
+};
+
 export const movedAwayId = (conversation: string, next: string): string => `handover-moved:${conversation}:${next}`;
 
 /**

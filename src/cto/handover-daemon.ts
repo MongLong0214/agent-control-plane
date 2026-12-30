@@ -11,7 +11,7 @@ import type { AuthenticatedOperatorPeer } from "../daemon/daemon.ts";
 import { Role, roleKeyFor } from "../domain/types.ts";
 import { enqueueCeoNotice } from "../ceo/ceo-incident-notices.ts";
 import { currentHolder } from "../flow/step-delivery.ts";
-import { transferCanonicalEntitlementAudited } from "../registry/canonical-session-registry.ts";
+import { cancelCanonicalEntitlementTransferAudited, transferCanonicalEntitlementAudited } from "../registry/canonical-session-registry.ts";
 import { HandoverFollower } from "./handover-follow.ts";
 import { CtoReviver } from "./handover-revive.ts";
 import { processStartToken } from "./one-cto-per-project.ts";
@@ -39,8 +39,16 @@ export const ctoWorkMethods = (
 ): CtoWorkMethods => {
   const peer: AuthenticatedOperatorPeer = { channel: "cli", peerId: `cli:${actor}`, actor, incarnation: `cto-command:${randomUUID()}` };
   return (method, params) => {
-    if (method !== "cto.transfer" && method !== "cto.operator") return null;
+    if (method !== "cto.transfer" && method !== "cto.cancelTransfer" && method !== "cto.operator") return null;
     const given = typeof params === "object" && params !== null ? params as Record<string, unknown> : {};
+    if (method === "cto.cancelTransfer") {
+      // A switch that failed withdraws its pending transfer, so the old conversation is the plain holder again (and revived).
+      const { projectId, fromSessionUuid, toSessionUuid } = given;
+      if (typeof projectId !== "string" || typeof fromSessionUuid !== "string" || typeof toSessionUuid !== "string") {
+        return Promise.resolve(deny(ReasonCode.INVALID_ARGUMENT, "cto.cancelTransfer takes projectId, fromSessionUuid and toSessionUuid", {}));
+      }
+      return Promise.resolve(cancelCanonicalEntitlementTransferAudited(cp, { projectId, fromSessionUuid, toSessionUuid }, `cli:${actor}`));
+    }
     if (method === "cto.transfer") {
       const { projectId, fromSessionUuid, toSessionUuid } = given;
       if (typeof projectId !== "string" || typeof fromSessionUuid !== "string" || typeof toSessionUuid !== "string") {

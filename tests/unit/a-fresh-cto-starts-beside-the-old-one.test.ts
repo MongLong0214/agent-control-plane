@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 import { afterAll, describe, expect, it } from "vitest";
@@ -163,6 +163,30 @@ const step = (lines: Record<string, unknown>[], id: string) => lines.filter((lin
 const FRESH = ["relaunch", PROJECT, "--fresh", "--apply"];
 
 describe("relaunch --fresh with the two conversations overlapping", () => {
+  it("takes the record's time before the transcript is read: what the owner writes while the file is put together falls after it", async () => {
+    const h = host();
+    const ports = await h.ready();
+    const transcript = join(h.home, ".claude", "projects", h.cwd.replace(/[^A-Za-z0-9]/g, "-"), `${OLD}.jsonl`);
+    const ledger = ports.state.ledger!;
+    let written: string | null = null;
+    ports.state.ledger = (project) => {
+      // Read after the transcript: the owner types meanwhile.
+      if (written === null) {
+        void ports.sleep(5_000);
+        written = new Date(ports.now()).toISOString();
+        appendFileSync(transcript, transcriptLines([owner(written, "배포는 내일로 미뤄")]));
+        void ports.sleep(5_000);
+      }
+      return ledger(project);
+    };
+    expect(await runCtoCommand(FRESH, ports)).toBe(0);
+    const row = h.handovers().get(OLD)!;
+    expect(written).not.toBeNull();
+    expect(readFileSync(join(h.stateDir, "handover", OLD, "handover.md"), "utf8")).not.toContain("배포는 내일로 미뤄");
+    // The daemon forwards what is later than the record's time; this message is.
+    expect(Date.parse(row.createdAt)).toBeLessThan(Date.parse(written!));
+  });
+
   it("starts the new conversation in its own tmux session and socket beside the old one, stops nothing, and the role moves to it", async () => {
     const h = host();
     expect(await runCtoCommand(FRESH, await h.ready())).toBe(0);
