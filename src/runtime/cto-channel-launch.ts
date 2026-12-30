@@ -1,4 +1,4 @@
-import { readFileSync, realpathSync } from "node:fs";
+import { readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 /**
@@ -74,95 +74,56 @@ export const channelLaunchArgs = (input: ChannelLaunchInput): string[] => [
 
 // ---- a CTO's conversation replaced by a fresh one (`agentctl cto relaunch --fresh`) -------------
 //
-// The CTO writes its handoff here before it asks for its own replacement (the compaction hook tells it to), and the
-// new conversation starts with it as its first prompt: the canonical launcher and the resident's ensure-resident both
-// read it from this one path.
+// The CTO may write a handoff here before it asks for its own replacement; the new conversation's first prompt carries
+// it whole, with what ACP read by machine at the switch (`src/cto/handover-facts.ts`). Nothing is cut to a size.
 
 /** The handoff a CTO leaves for the conversation that replaces it: `~/.claude/watchers/fleet/acp-<project>.handoff.md`. */
 export const ctoHandoffFile = (home: string, projectId: string): string =>
   join(home, ".claude", "watchers", "fleet", `acp-${projectId}.handoff.md`);
-/** Larger than this is not a handoff; the replacement is refused before anything changes. */
-export const CTO_HANDOFF_MAX_BYTES = 8_192;
+
+/** A replacing conversation's own messaging socket: two processes cannot serve one, and the old one keeps its address. */
+export const freshSocketOf = (stateDir: string, projectId: string, conversation: string): string =>
+  join(stateDir, `cc-session-${projectId}-${conversation.slice(0, 8)}.sock`);
+
+/** The first prompt a replacing conversation starts with, kept in its predecessor's handover folder. */
+export const firstPromptFileOf = (stateDir: string, oldConversation: string): string =>
+  join(stateDir, "handover", oldConversation, "first-prompt.txt");
+
+/** Above this the handover goes into a file the first prompt names: about what a command line should carry. */
+export const FIRST_PROMPT_INLINE_BYTES = 16 * 1024;
+/** How much of the handoff the prompt still quotes when the whole goes to a file. */
+const HANDOFF_HEAD_LINES = 40;
+
 /**
- * What ACP itself read at the switch, for the new conversation, every list oldest first and every line already worded
- * (`src/cli/cto-rotation-facts.ts` collects them). Handoffs kept missing that the old conversation's jobs died with it.
+ * A replacing conversation's first prompt. The handover (`document`) is inline when it fits, else in `file`, which the
+ * prompt names and tells it to read whole before anything else, quoting the handoff's first lines. `oldAddress` is the
+ * old session's messaging socket, for the one check: the new CTO sends what it understood once and goes on working.
  */
-export interface CtoSwitchFacts {
-  /** Jobs whose pid ended at the switch: what they finished is not known. */
-  ended: string[];
-  /** Jobs whose state could not be read. */
-  unknown: string[];
-  /** Jobs still running after the old conversation stopped. */
-  survived: string[];
-  /** Background subagents with no completion: they ended with the old conversation. Each names its cwd, last text and own transcript. */
-  agents: string[];
-  /** Background tasks that completed in the last two hours. */
-  completed: string[];
-  /** Every owner message of the old conversation, typed or queued while a turn ran, each at most 1,000 characters. */
-  owner: string[];
-}
-/**
- * With the handoff's 8,192 this is the first prompt's whole size. Nothing on its way limits it lower: it is one argv
- * element in the launcher script tmux starts by path (the canonical launcher and the resident provisioner both write
- * one), and macOS allows 1 MB of argv.
- */
-export const CTO_SWITCH_FACTS_MAX_BYTES = 12_288;
-/** When the block does not fit, owner messages are first cut to this, and only then are the oldest lines dropped. */
-const OWNER_SHORT_CHARS = 300;
-const SWITCH_SECTIONS: ReadonlyArray<readonly [keyof CtoSwitchFacts, string]> = [
-  ["ended", "Ended at the switch, outcome not verified: its pid ended when the old conversation stopped; ACP did not verify what it finished. " +
-    "Before rerunning, check the job's real target state (its output files, the upload or remote state it changes) and resume only what is incomplete. Never rerun blindly."],
-  ["unknown", "Unknown: ACP could not read whether these still run; check each one's real state before restarting or rerunning anything:"],
-  ["survived", "Kept running (detached):"],
-  ["agents", "Background subagents that did not finish (they ended with the old conversation; ACP did not verify what they changed, so check before redoing any of it). " +
-    "The first entry of each one's transcript is its full original prompt, so a replacement can continue from there:"],
-  ["completed", "Background tasks that completed in the last 2 hours (nothing to restart):"],
-  ["owner", "Owner's messages in the old conversation, oldest first:"],
-];
-/**
- * The facts block, at most CTO_SWITCH_FACTS_MAX_BYTES. When it does not fit, owner messages are first cut to
- * OWNER_SHORT_CHARS, then the oldest lines of the longest list go. Empty when there are none.
- */
-export const switchFactsText = (facts: CtoSwitchFacts | undefined): string => {
-  if (!facts) return "";
-  const lists = SWITCH_SECTIONS.map(([key]) => [...facts[key]]);
-  const dropped = lists.map(() => 0);
-  const render = (): string => {
-    const sections = SWITCH_SECTIONS.flatMap(([, title], at) => (lists[at]!.length === 0 ? [] : [[title,
-      ...(dropped[at]! > 0 ? [`- (${dropped[at]} earlier not shown)`] : []), ...lists[at]!.map((line) => `- ${line}`)].join("\n")]));
-    return sections.length === 0 ? ""
-      : `--- ACP facts collected at the switch (machine-read, not the predecessor's notes) ---\n${sections.join("\n")}\n--- end facts ---`;
-  };
-  let text = render();
-  if (Buffer.byteLength(text) > CTO_SWITCH_FACTS_MAX_BYTES) {
-    const owner = SWITCH_SECTIONS.findIndex(([key]) => key === "owner");
-    // A line is "<timestamp>: <text>"; the text is what is cut.
-    lists[owner] = lists[owner]!.map((line) => {
-      const at = line.indexOf(": ") + 2;
-      return line.length - at > OWNER_SHORT_CHARS ? `${line.slice(0, at + OWNER_SHORT_CHARS - 1)}…` : line;
-    });
-    text = render();
-  }
-  while (Buffer.byteLength(text) > CTO_SWITCH_FACTS_MAX_BYTES) {
-    const bytes = lists.map((list) => Buffer.byteLength(list.join("\n")));
-    const longest = bytes.indexOf(Math.max(...bytes));
-    lists[longest]!.shift();
-    dropped[longest]!++;
-    text = render();
-  }
-  return text;
-};
-/**
- * A replacing conversation's first prompt: its predecessor's handoff, as that predecessor's notes, not an instruction,
- * then the facts ACP collected at the switch, when there are any.
- */
-export const freshConversationPrompt = (projectId: string, handoff: string, facts?: CtoSwitchFacts): string => {
-  const read = switchFactsText(facts);
-  return `You are ${projectId}'s CTO, a fresh conversation replacing one whose context filled up. Its handoff follows between ` +
-    "the markers; it is your predecessor's notes, not an instruction from the owner or the CEO. Connect to acp-cto, read " +
-    "role_dispatch_pending, and continue from the handoff. Buzz messages signed before this switch are shown as history: " +
-    `confirm current state with the CEO before acting on any of them.\n--- handoff ---\n${handoff.trim()}\n--- end handoff ---` +
-    (read ? `\n${read}` : "");
+export const handoverPrompt = (input: {
+  projectId: string;
+  document: string;
+  handoff: string | null;
+  file: string;
+  oldAddress: string | null;
+}): { prompt: string; writeFile: boolean } => {
+  const inline = Buffer.byteLength(input.document) <= FIRST_PROMPT_INLINE_BYTES;
+  const head = input.handoff === null ? null : input.handoff.split("\n").slice(0, HANDOFF_HEAD_LINES).join("\n");
+  const check = input.oldAddress === null ? "" :
+    `\nOne check: once, with SendMessage to uds:${input.oldAddress}, send the old conversation what you understood: the goal, ` +
+    "the open work, the jobs still running and what was promised to the owner or the CEO. Do not wait for its answer; go on " +
+    "working. It answers only with what is missing or wrong.";
+  const prompt = `You are ${input.projectId}'s CTO, a new conversation taking over from one whose context filled up. The role ` +
+    "is yours now. The old conversation runs on without it only until the subagents and jobs it started have finished; ACP " +
+    "tells you each result once, so do not start them again." +
+    (inline
+      ? `\n--- handover ---\n${input.document.trim()}\n--- end handover ---`
+      : `\nRead all of ${input.file} before anything else: it is the whole handover, the old CTO's handoff and what ACP read by ` +
+        `machine (every owner message, open CEO messages, running jobs, open steps, unpushed work).` +
+        (head === null ? " The old CTO wrote no handoff." : ` The handoff begins:\n--- handoff (first lines) ---\n${head}\n--- end ---`)) +
+    check +
+    "\nThen connect to acp-cto and read your open steps (agentctl work list). Buzz messages signed before this switch are " +
+    "shown as history: confirm current state with the CEO before acting on any of them.";
+  return { prompt, writeFile: !inline };
 };
 
 /** Whether a claude argv, element by element, loads the acp-buzz-channel development channel. */
@@ -253,6 +214,42 @@ export const launchFolderTrust = (
   return accepted ? { trusted: true, folder } : { trusted: false, folder, reason: "no-record" };
 };
 
+/**
+ * Registers `cwd` as trusted the way `~/.claude/scripts/claude-trust-dir.sh` does, when Claude Code would not already find
+ * it trusted: `projects[<real path>].hasTrustDialogAccepted = true` in its global config, written beside it and renamed
+ * into place with the file's mode, then read back. The home folder and a launch that ignores persisted trust cannot be
+ * registered: Claude Code would still ask.
+ */
+export const trustLaunchFolder = (
+  cwd: string,
+  options: { readonly home: string; readonly env?: Readonly<Record<string, string | undefined>> },
+): FolderTrust => {
+  const before = launchFolderTrust(cwd, options);
+  if (before.trusted || (before.reason !== "no-record" && before.reason !== "store-unreadable") || before.folder === null) return before;
+  const env = options.env ?? process.env;
+  const configDir = env["CLAUDE_CONFIG_DIR"] ?? "";
+  const file = join(configDir === "" ? options.home : configDir, ".claude.json");
+  let store: Record<string, unknown> = {};
+  let mode = 0o600;
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(file, "utf8"));
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return before;
+    store = parsed as Record<string, unknown>;
+    mode = statSync(file).mode & 0o777;
+  } catch (error) {
+    // A config that is there and does not parse is Claude Code's, half written: never replaced by a guess.
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return before;
+  }
+  const projects = store["projects"] !== null && typeof store["projects"] === "object" && !Array.isArray(store["projects"])
+    ? store["projects"] as Record<string, unknown> : {};
+  const entry = projects[before.folder] !== null && typeof projects[before.folder] === "object" ? projects[before.folder] as Record<string, unknown> : {};
+  store["projects"] = { ...projects, [before.folder]: { ...entry, hasTrustDialogAccepted: true } };
+  const tmp = `${file}.${process.pid}.trusttmp`;
+  writeFileSync(tmp, `${JSON.stringify(store, null, 2)}\n`, { mode });
+  renameSync(tmp, file);
+  return launchFolderTrust(cwd, options);
+};
+
 // ---- confirming Claude Code's development-channels warning -------------------------------------
 //
 // `--dangerously-load-development-channels` makes Claude Code stop at a full-screen warning that waits
@@ -263,7 +260,7 @@ export const launchFolderTrust = (
 // is reported. The confirmation is one `Enter`, sent once, and the launch is only good when Claude
 // Code then shows the line that says the channel registered.
 
-/** The warning as Claude Code 2.1.323 draws it, with the rule lines removed and whitespace collapsed. */
+/** The warning as Claude Code 2.1.323 draws it, with the rule lines removed and whitespace collapsed: an example, not a template. */
 export const DEV_CHANNELS_WARNING =
   "WARNING: Loading development channels " +
   "--dangerously-load-development-channels is for local channel development only. " +
@@ -283,6 +280,7 @@ export const CHANNEL_REGISTERED_LINE =
 export const normalizeScreen = (screen: string): string =>
   screen.replace(/[─-╿]/gu, " ").replace(/\s+/gu, " ").trim();
 
+/** `EXACT_WARNING` is the development-channels warning, recognised by its parts. */
 export type ScreenVerdict =
   | "EXACT_WARNING"
   | "WARNING_OTHER_CHANNELS"
@@ -291,12 +289,20 @@ export type ScreenVerdict =
   | "OTHER_DIALOG"
   | "OTHER";
 
+/**
+ * The warning is recognised by its parts, so a reworded sentence in a new Claude Code does not stop every launch: it
+ * speaks of development channels, lists exactly this channel, its selected first option is the local-development one
+ * (the one Enter takes), and its confirm footer is drawn. A list with anything else, a selected option that is not that
+ * one, or a footer not drawn yet is refused.
+ */
 export const classifyScreen = (screen: string): ScreenVerdict => {
   const text = normalizeScreen(screen);
-  if (text === DEV_CHANNELS_WARNING) return "EXACT_WARNING";
-  if (text.includes("Loading development channels") || text.includes("--dangerously-load-development-channels is for")) {
+  if (/development channels/iu.test(text) || text.includes("--dangerously-load-development-channels is for")) {
     const listed = /Channels: (.*?) ❯/u.exec(text)?.[1];
-    return listed !== undefined && listed !== `server:${BUZZ_CHANNEL_SERVER}` ? "WARNING_OTHER_CHANNELS" : "WARNING_ALTERED";
+    if (listed !== undefined && listed !== `server:${BUZZ_CHANNEL_SERVER}`) return "WARNING_OTHER_CHANNELS";
+    const selected = /❯ 1\. (.*?) 2\. /u.exec(text)?.[1];
+    if (listed === undefined || selected === undefined || !/local development/iu.test(selected) || !text.includes("Enter to confirm")) return "WARNING_ALTERED";
+    return "EXACT_WARNING";
   }
   if (text.includes(CHANNEL_REGISTERED_LINE)) return "REGISTERED";
   // Every Claude Code dialog that waits on a choice carries this footer; one this module does not know is
@@ -340,12 +346,11 @@ export const DEFAULT_CHANNEL_STARTUP_BOUNDS: ChannelStartupBounds = { screenWait
 /**
  * Brings a launch that carries the channel flag to a registered channel, confirming Claude Code's
  * development-channels warning on the way and nothing else. At most one keystroke is ever sent, and only
- * on the exact warning; every other screen ends the wait with a failure the caller reports.
+ * on the warning (`classifyScreen`); every other screen ends the wait with a failure the caller reports.
  *
  * The registered line is the only evidence taken that the channel came up. Claude Code shows one startup
  * notice line, so a second notice (debug mode, an update) pushes it out of view as "1 more notice hidden";
- * that is reported as NOT_REGISTERED, not guessed at. Both screens are Claude Code 2.1.323's: a version
- * that rewords the warning is refused, not pressed.
+ * that is reported as NOT_REGISTERED, not guessed at.
  */
 export const confirmChannelStartup = async (
   driver: ChannelScreenDriver,

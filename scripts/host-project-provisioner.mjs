@@ -10,7 +10,8 @@ import { currentCanonicalCeoBuzzRoute, daemonBuzzSigner } from '../src/outbox/ce
 import { OwnRoleRefused, publishOwnRole } from '../src/buzz/own-role-change.ts';
 import { canonicalJson } from '../src/core/digest.ts';
 import { readProcessStartToken } from '../src/core/process-argv.ts';
-import { CTO_HANDOFF_MAX_BYTES, channelEmittedBy, channelLaunchArgs, confirmChannelStartup, ctoHandoffFile, ctoModelArgs, freshConversationPrompt, launchFolderTrust, tmuxChannelDriver } from '../src/runtime/cto-channel-launch.ts';
+import { channelEmittedBy, channelLaunchArgs, confirmChannelStartup, ctoModelArgs, firstPromptFileOf, freshSocketOf, tmuxChannelDriver, trustLaunchFolder } from '../src/runtime/cto-channel-launch.ts';
+import { resumeNotice } from '../src/cto/handover-resume.ts';
 import { assertNoOtherCtoProcess, ctoRoleScope, unreadableScopeVerdict } from '../src/cto/one-cto-per-project.ts';
 import { formatHostProvisionerReason, hostProvisionerReason, hostReasonKind, hostRefusalText, recordedResidentExitStatus } from '../src/runtime/host-provisioner-reason.ts';
 const home = process.env.HOME;
@@ -67,7 +68,9 @@ const atomic = (path, body, mode = 0o600) => {
   renameSync(tmp,path);const dirfd = openSync(dirname(path),'r');try {fsyncSync(dirfd);} finally {closeSync(dirfd);}
 };
 const read = p => JSON.parse(readFileSync(p,'utf8'));
-const lock = join(state ?? '/invalid','host-provisioner.lock');
+// One lock per project, taken by waiting: two projects never wait on each other, and a second operation on the same
+// project waits for the first instead of failing.
+let lock = null;
 let locked = false;
 let ownLock = null;
 let ceoSigner = false;
@@ -106,6 +109,8 @@ try {
   // a conversation transferred from is never named again, neither in acp-cto nor in a launch.
   const switchedFrom = new Set();
   let oneCtoScope = null;
+  // A conversation a `cto relaunch --fresh` started: the old one it took over from, whose folder holds its first prompt.
+  let tookOverFrom = null;
   const stateDb = ceoSigner ? null : process.env.ACP_HOST_DATABASE_PATH || join(state,'state.sqlite');
   if (stateDb && existsSync(stateDb)) {
     const db = new Database(stateDb,{readonly:true,fileMustExist:true});
@@ -120,6 +125,8 @@ try {
         }
         if (current !== a.sessionUuid) a = {...a,sessionUuid:current};
       }
+      if (req.operation === 'ensure-resident' && db.prepare(`SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name = 'cto_handovers'`).get().n === 1)
+        tookOverFrom = db.prepare(`SELECT conversation FROM cto_handovers WHERE next_conversation = ?`).get(a.sessionUuid)?.conversation ?? null;
       // The role's conversations, checkouts and bound process, for the one-CTO check at launch: only ensure-resident launches.
       if (req.operation === 'ensure-resident') oneCtoScope = ctoRoleScope((sql,params) => db.prepare(sql).all(...params),a.projectId,{conversationIds:[a.sessionUuid,...switchedFrom],checkouts:[a.clonePath]});
     } catch (error) {
@@ -134,13 +141,19 @@ try {
   ownLock = join(state,`.host-provisioner-${process.pid}-${randomUUID()}`);
   mkdirSync(ownLock,{mode:0o700});
   atomic(join(ownLock,'owner.json'),JSON.stringify({pid:process.pid,start:readProcessStartToken(process.pid)}));
-  try {symlinkSync(ownLock,lock);} catch {
-    const owner = read(join(lock,'owner.json'));
-    let dead = false;try {process.kill(owner.pid,0);} catch(e) {dead = e.code === 'ESRCH';}
-    const start = readProcessStartToken(owner.pid);
-    check(dead || (start !== null && owner.start !== null && start !== owner.start),'provisioner busy');
-    check(lstatSync(lock).isSymbolicLink(),'unrecognized provisioner lock');
-    rmSync(lock);symlinkSync(ownLock,lock);
+  lock = join(state,`host-provisioner-${ceoSigner ? 'ceo' : a.projectId}.lock`);
+  for (;;) {
+    try {symlinkSync(ownLock,lock);break;} catch {
+      let owner = null;try {owner = read(join(lock,'owner.json'));} catch { /* taken over or released meanwhile */ }
+      let dead = owner === null;
+      if (owner !== null) {try {process.kill(owner.pid,0);} catch(e) {dead = e.code === 'ESRCH';}}
+      const start = owner === null ? null : readProcessStartToken(owner.pid);
+      if (dead || (start !== null && owner.start !== null && start !== owner.start)) {
+        check(!existsSync(lock) || lstatSync(lock).isSymbolicLink(),'unrecognized provisioner lock');
+        rmSync(lock,{force:true});continue;
+      }
+      await new Promise(r => setTimeout(r,250));
+    }
   }
   locked = true;
   const origin = ceoSigner ? null : `https://github.com/${match[1]}/${repoName}.git`;
@@ -156,6 +169,13 @@ try {
   const checkoutRequirement = req.operation === 'ensure-resident' || a.checkoutRequirement === 'development' ? 'development' : 'bootstrap';
   check(a.checkoutRequirement === undefined || a.checkoutRequirement === 'development','checkout requirement');
   const checkout = (requirement) => {
+    if (req.operation === 'ensure-resident') {
+      // A restart needs only the folder and the right repository; the CTO owns what it holds.
+      check(existsSync(a.clonePath),'clone missing');
+      check(run('git',['remote','get-url','origin'],{cwd:a.clonePath}).trim().replace(/\.git$/,'') === origin.replace(/\.git$/,''),'clone origin conflict');
+      const head = run('git',['rev-parse','--verify','HEAD^{commit}'],{cwd:a.clonePath}).trim();
+      return {path:a.clonePath,origin,head,repositoryNodeId:a.repositoryNodeId};
+    }
     check(existsSync(identityFile),'clone receipt missing');
     const identity = read(identityFile);
     check(identity.projectId === a.projectId && identity.nodeId === a.repositoryNodeId && identity.origin === origin,'clone identity conflict');
@@ -677,7 +697,8 @@ try {
     case 'ensure-resident': {
       // Also the fleet watcher's recovery path after a CTO dies: it relaunches over unfinished work.
       const observedCheckout = checkout(checkoutRequirement);
-      run(join(home,'.claude','scripts','claude-trust-dir.sh'),[a.clonePath]);
+      // Trusted the way claude-trust-dir.sh trusts it, so no trust dialog waits for a key.
+      const trust = trustLaunchFolder(a.clonePath,{home});
       const runtimeNode = join(state,'current','dist','bin','node');
       const runtimeCli = join(state,'current','dist','cli','agentctl.js');
       const runtimeUnavailable = 'agentctl runtime unavailable in ensure-resident';
@@ -717,20 +738,25 @@ try {
         }
         // Claude Code is not started in a folder whose trust it would ask about: the launcher's one keystroke is sent on a
         // screen read a moment before, and a trust dialog must not be able to take it. Only read here; the owner records trust.
-        if (!launchFolderTrust(a.clonePath,{home}).trusted) throw new ProvisionerRefusal(formatHostProvisionerReason({binary:'claude',operation:'ensure-resident',kind:hostReasonKind.launchFolderNotTrusted}));
+        if (!trust.trusted) throw new ProvisionerRefusal(formatHostProvisionerReason({binary:'claude',operation:'ensure-resident',kind:hostReasonKind.launchFolderNotTrusted}));
         const launch = randomUUID();
         const launcher = join(state,`resident-${a.projectId}.sh`);
         const quote = v => `'${String(v).replaceAll("'", "'\\''")}'`;
         // Resumed when this conversation ran here before: the recorded resident names it, or its transcript exists. A new
         // conversation `agentctl cto relaunch --fresh` moved the role to starts with the handoff its predecessor left.
         let recorded = null; try {recorded = read(sessionFile).sessionUuid;} catch { /* none recorded yet */ }
-        const resumes = recorded === a.sessionUuid || existsSync(join(home,'.claude','projects',a.clonePath.replaceAll('/','-'),`${a.sessionUuid}.jsonl`));
-        let handoff = ''; try {handoff = resumes ? '' : readFileSync(ctoHandoffFile(home,a.projectId),'utf8').trim();} catch { /* a first start has none */ }
-        if (Buffer.byteLength(handoff) > CTO_HANDOFF_MAX_BYTES) handoff = '';
-        // What `cto relaunch --fresh` read at the switch (jobs that ended or kept running, owner messages), for this conversation only.
-        let switchFacts; try {const f = read(join(state,`cto-fresh-${a.projectId}.facts.json`)); if (handoff && f.to === a.sessionUuid) switchFacts = f.facts;} catch { /* none */ }
-        const args = [resolvedBinary('claude'),...ctoModelArgs(),...channelLaunchArgs({runtimeNode,runtimeCli,projectId:a.projectId,keyFile:a.privateKeyFile,roomId:a.roomId,stateDir:state,launchId:launch,...(handoff ? {historyBefore:Math.floor(Date.now()/1000)} : {})}),resumes ? '--resume' : '--session-id',a.sessionUuid,'--name',`${a.projectId} CTO`,'--remote-control',`${a.projectId} CTO`,'--messaging-socket-path',a.socketPath,'--permission-mode','bypassPermissions','--dangerously-skip-permissions',handoff ? freshConversationPrompt(a.projectId,handoff,switchFacts) : `You are ${a.projectId} CTO. Connect to acp-cto, read role_dispatch_pending, and acknowledge the bootstrap handoff with handoff_ack. The handoff contains the approved genesis bytes and product intent.`];
-        atomic(launcher,`#!/bin/sh\nunset ACP_OPERATOR_TOKEN ACP_OPERATOR_TOKEN_FILE ACP_MCP_TOKEN ACP_BUZZ_INGRESS_SECRET GH_TOKEN GITHUB_TOKEN\nexport ACP_STATE_DIR=${quote(state)}\nBUZZ_PRIVATE_KEY=$(cat ${quote(a.privateKeyFile)}) || exit 1\nexport BUZZ_PRIVATE_KEY\ncd ${quote(a.clonePath)} || exit 1\nexport PATH="$PATH":${quote(join(home,'.local','bin'))}\n${args.map(quote).join(' ')}\n`+
+        const transcript = join(home,'.claude','projects',a.clonePath.replaceAll('/','-'),`${a.sessionUuid}.jsonl`);
+        const resumes = recorded === a.sessionUuid || existsSync(transcript);
+        // A conversation `cto relaunch --fresh` started opens with the handover put together for it; a resumed one with what
+        // its previous process left unfinished, when anything was.
+        let handover = null; try {handover = !resumes && tookOverFrom ? readFileSync(firstPromptFileOf(state,tookOverFrom),'utf8') : null;} catch { /* none */ }
+        const notice = resumes ? resumeNotice(transcript,a.projectId) : null;
+        const prompt = handover ?? notice ?? (resumes ? null : `You are ${a.projectId} CTO. Connect to acp-cto, read role_dispatch_pending, and acknowledge the bootstrap handoff with handoff_ack. The handoff contains the approved genesis bytes and product intent.`);
+        // Two processes cannot serve one messaging socket: a conversation that took over has its own.
+        const socketPath = tookOverFrom ? freshSocketOf(state,a.projectId,a.sessionUuid) : a.socketPath;
+        const args = [resolvedBinary('claude'),...ctoModelArgs(),...channelLaunchArgs({runtimeNode,runtimeCli,projectId:a.projectId,keyFile:a.privateKeyFile,roomId:a.roomId,stateDir:state,launchId:launch,...(handover ? {historyBefore:Math.floor(Date.now()/1000)} : {})}),resumes ? '--resume' : '--session-id',a.sessionUuid,'--name',`${a.projectId} CTO`,'--remote-control',`${a.projectId} CTO`,'--messaging-socket-path',socketPath,'--permission-mode','bypassPermissions','--dangerously-skip-permissions',...(prompt === null ? [] : [prompt])];
+        // ACP_PROJECT_ID: whose work it is, inherited by every subagent, background job and Codex run of the session.
+        atomic(launcher,`#!/bin/sh\nunset ACP_OPERATOR_TOKEN ACP_OPERATOR_TOKEN_FILE ACP_MCP_TOKEN ACP_BUZZ_INGRESS_SECRET GH_TOKEN GITHUB_TOKEN\nexport ACP_STATE_DIR=${quote(state)}\nexport ACP_PROJECT_ID=${quote(a.projectId)}\nBUZZ_PRIVATE_KEY=$(cat ${quote(a.privateKeyFile)}) || exit 1\nexport BUZZ_PRIVATE_KEY\ncd ${quote(a.clonePath)} || exit 1\nexport PATH="$PATH":${quote(join(home,'.local','bin'))}\n${args.map(quote).join(' ')}\n`+
           // Claude's exit status alone, bound to this launch and renamed into place whole; never its output or environment.
           `status=$?\numask 077\nrecord=$(mktemp ${quote(`${exitRecord}.XXXXXX`)}) && printf '{"launch":"%s","exitCode":%d}\\n' ${quote(launch)} "$status" > "$record" && mv -f "$record" ${quote(exitRecord)}\nexit "$status"\n`,0o700);
         // One CTO per project, whoever started the other: refuse before any tmux session exists, even when RC is still
@@ -823,4 +849,4 @@ try {
   }
   process.exitCode = error instanceof RecordedExitRefusal ? recordedResidentExitStatus : 1;
 }
-finally {if (locked && readlinkSync(lock) === ownLock) rmSync(lock,{force:true});if (ownLock) rmSync(ownLock,{recursive:true,force:true});}
+finally {if (locked && lock && readlinkSync(lock) === ownLock) rmSync(lock,{force:true});if (ownLock) rmSync(ownLock,{recursive:true,force:true});}

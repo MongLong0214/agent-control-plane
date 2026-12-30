@@ -56,6 +56,7 @@ import type { BuzzMessageIngress} from "../ingress/buzz-message.ts";
 import { deliverBuzzMessage, type BuzzMessageIngressInput, type BuzzMessageTurnPort } from "../ingress/buzz-message.ts";
 import { Role, SessionLifecycle, roleKeyFor, type RoleBinding } from "../domain/types.ts";
 import type { SessionLaunchCredential, SessionLaunchPin } from "../cto/cto-lifecycle.ts";
+import { type CtoWorkMethods, ctoWorkMethods, startHandoverFollower } from "../cto/handover-daemon.ts";
 import type { SessionRegistry } from "../session/session-registry.ts";
 import type { AuditLog } from "../db/audit.ts";
 import { createRequire } from "node:module";
@@ -1799,7 +1800,7 @@ export const startWorkSocket = async (
   cp: Pick<ControlPlane, "workService" | "stepDelivery" | "bindings">,
   stateDir: string,
   daemon: { lock: { held(): boolean } },
-  options: { requestTimeoutMs?: number } = {},
+  options: { requestTimeoutMs?: number; cto?: CtoWorkMethods } = {},
 ): Promise<LocalWorkListener> => {
   const socketPath = join(stateDir, "agentcpd.work.sock");
   const timeoutMs = options.requestTimeoutMs ?? DEFAULT_MCP_HANDSHAKE_TIMEOUT_MS;
@@ -1829,6 +1830,12 @@ export const startWorkSocket = async (
         if (!daemon.lock.held()) return finish(deny(ReasonCode.DAEMON_LOCK_LOST, "daemon lock is not held for work requests", {}));
         const request = typeof value === "object" && value !== null ? (value as { method?: unknown; params?: unknown }) : {};
         try {
+          // `agentctl cto`'s few daemon requests share this token-free socket (src/cto/handover-daemon.ts).
+          const cto = options.cto?.(request.method, request.params);
+          if (cto) {
+            cto.then(finish, (error: unknown) => finish(deny(ReasonCode.INTERNAL_ERROR, "cto request failed", { error: error instanceof Error ? error.message : String(error) })));
+            return;
+          }
           finish(cp.workService.handle(request.method, request.params));
         } catch (error) {
           finish(deny(ReasonCode.INTERNAL_ERROR, "work request failed", { error: error instanceof Error ? error.message : String(error) }));
@@ -3693,6 +3700,7 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
 
   let operator: LocalOperatorListener | null = null;
   let work: LocalWorkListener | null = null;
+  let handovers: { stop(): void } | null = null;
   let canonicalSelfClaim: CanonicalSelfClaimListener | null = null;
   let adoptedCeoTools: CanonicalSelfClaimListener | null = null;
   let hermesAutoAdoptionTimer: NodeJS.Timeout | null = null;
@@ -3720,6 +3728,7 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
           await buzzActorIngress?.close();
           await operator?.close();
           await work?.close();
+          handovers?.stop();
           await canonicalSelfClaim?.close();
           await adoptedCeoTools?.close();
           await listeners?.close();
@@ -3919,8 +3928,9 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
     }
     listeners = await startDaemonMcpListeners(cp, stateDir, mcpToken, daemon);
     // After the wake port exists, so a step a request queues rings its holder's window at once.
-    work = await startWorkSocket(cp, stateDir, daemon);
+    work = await startWorkSocket(cp, stateDir, daemon, { cto: ctoWorkMethods(cp, daemon, operatorActor) });
     process.stdout.write("work socket started\n");
+    handovers = startHandoverFollower(cp, stateDir);
     // O4b B' — only now, after `daemon.start()` has passed the database admission, does the daemon check
     // in the raw-Mach launch service that hands driven turns their credential. A #738 database refusal
     // exits the process above, before this line, so a daemon that deliberately stopped is never checked

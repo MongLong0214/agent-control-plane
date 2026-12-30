@@ -56,10 +56,10 @@ const USAGE = `agentctl — Agent Control Plane operator CLI
                                            and point the local clones' origin at it. Prints the plan and
                                            changes nothing without --apply; run it again to continue
   agentctl cto list                       every CTO: generation, live session, channel, room, last Buzz
-  agentctl cto add|relaunch|retire <project> ...
+  agentctl cto add|relaunch|retire|finish <project> ...
                                            one command per CTO lifecycle step, composed from the ones
-                                           below; prints its plan and changes nothing without --apply
-                                           (operator only). agentctl cto help for the arguments
+                                           below; prints its plan and changes nothing without --apply;
+                                           no token. agentctl cto help for the arguments
   agentctl adopt hermes                   ask the daemon to bind the live Hermes incumbent;
                                            binding alone does not mean the conversation is ready
   agentctl claim canonical-cto --claimed-session-id <uuid> --project-id <id> [--expected-binding-generation <n>|auto]
@@ -177,6 +177,8 @@ export const main = async (argv: string[]): Promise<number> => {
     return checked.ok ? 0 : 1;
   }
 
+  // A CTO's lifecycle reaches the daemon through the work socket too, with no token (src/cli/cto-command.ts).
+  if (command === "cto") return runCtoCommand(rest, await createCtoPorts({ databasePath: config.databasePath, env: process.env }));
   // The flow engine's commands are every participant's, so they read no token either (PRD §12).
   if (command === "work") return runWorkCommand(rest, { socketPath: join(config.databasePath, "..", "agentcpd.work.sock"), stdout: process.stdout, stderr: process.stderr, readStdin: readAllStdin });
 
@@ -193,12 +195,6 @@ export const main = async (argv: string[]): Promise<number> => {
       process.env["ACP_OPERATOR_SOCKET"] ?? join(config.databasePath, "..", "agentcpd.operator.sock"),
     token: operatorToken.value,
   });
-
-  // The CTO lifecycle group composes the operator methods below with host steps; it reads the token from this
-  // client's environment and refuses --apply without it.
-  if (command === "cto") {
-    return runCtoCommand(args, await createCtoPorts({ databasePath: config.databasePath, operator: client, env: process.env }));
-  }
 
   // `daemon status` keeps its offline reading — it must answer when no daemon is running — but
   // it asks the daemon first. A parked daemon is the one state where the lock file is actively

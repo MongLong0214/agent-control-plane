@@ -290,6 +290,7 @@ export const IN_BAND_KINDS: ReadonlySet<MessageKind> = new Set<MessageKind>([
   MessageKind.RESUME_REVIEW,
   MessageKind.DRAIN_REQUEST,
   MessageKind.WORK_STEP,
+  MessageKind.CTO_NOTICE,
 ]);
 
 /** The literal list for `IN_BAND_KINDS`, built the way `HOLDER_CLAIMED_KIND_SQL` is. */
@@ -659,6 +660,8 @@ const instructionHandoverOf = (
     if (!workStepOpen(db, row.payload_json)) return { kind: "SUPERSEDE", reason: "WORK_STEP_CLOSED", runState: null };
     return to === null ? live : { kind: "SUPERSEDE", reason: "WORK_STEP_REISSUED", runState: null };
   }
+  // A notice names no run; it follows the role until a holder is shown it.
+  if (row.kind === MessageKind.CTO_NOTICE) return live;
   if (row.kind === MessageKind.DRAIN_REQUEST) {
     // A drain request asks one conversation to make way for a replacement: the same conversation on
     // another runtime still owes it, a different one is the replacement it asked for.
