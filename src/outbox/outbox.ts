@@ -286,6 +286,7 @@ export const IN_BAND_KINDS: ReadonlySet<MessageKind> = new Set<MessageKind>([
   MessageKind.RESUME_REVIEW,
   MessageKind.DRAIN_REQUEST,
   MessageKind.WORK_STEP,
+  MessageKind.CTO_NOTICE,
 ]);
 
 /** The literal list for `IN_BAND_KINDS`, built the way `HOLDER_CLAIMED_KIND_SQL` is. */
@@ -646,6 +647,8 @@ const instructionHandoverOf = (
     if (!workStepOpen(db, row.payload_json)) return { kind: "SUPERSEDE", reason: "WORK_STEP_CLOSED", runState: null };
     return to === null ? live : { kind: "SUPERSEDE", reason: "WORK_STEP_REISSUED", runState: null };
   }
+  // A notice names no run; it follows the role until a holder is shown it.
+  if (row.kind === MessageKind.CTO_NOTICE) return live;
   if (row.kind === MessageKind.DRAIN_REQUEST) {
     // A drain request asks one conversation to make way for a replacement: the same conversation on
     // another runtime still owes it, a different one is the replacement it asked for.
@@ -691,6 +694,17 @@ const workStepOf = (payloadJson: string): string | null => {
 const workStepOpen = (db: Pick<Db, "get">, payloadJson: string): boolean => {
   const step = workStepOf(payloadJson);
   return step !== null && db.get(`SELECT 1 FROM work_steps WHERE id = ? AND ended_at IS NULL`, [step]) !== undefined;
+};
+
+/**
+ * Whether a `CTO_NOTICE` about pull requests (`$.pulls`, `{ repository, number }`) still has one to tell of: a pull request
+ * that has no item yet. A notice about none is always needed.
+ */
+const noticeStillNeeded = (db: Pick<Db, "get">, payloadJson: string): boolean => {
+  const pulls = (readPayload(payloadJson) as { pulls?: unknown } | null)?.pulls;
+  if (!Array.isArray(pulls) || pulls.length === 0) return true;
+  return pulls.some((pull: { repository?: unknown; number?: unknown }) =>
+    db.get("SELECT 1 FROM work_items WHERE repository_id = ? AND pr_number = ?", [pull.repository, pull.number]) === undefined);
 };
 
 /**
@@ -2669,8 +2683,9 @@ export class Outbox {
   /**
    * A step that closed before its row was shown is not shown: every work-step row still queued for a step that has closed
    * is superseded (WORK_STEP_CLOSED), a `WORK_STEP` queued or claimed for a send, and a CEO notification of one that is
-   * still queued. A notification already being sent is left to its send. Once the withdrawal commits, a send of the row
-   * under way is aborted (`onWithdrawn`). Idempotent; the flow engine runs it on every delivery pass.
+   * still queued. A notification already being sent is left to its send. So is a `CTO_NOTICE` about pull requests that all got
+   * their items (NOTICE_WRITTEN_DOWN). Once the withdrawal commits, a send of the row under way is aborted (`onWithdrawn`).
+   * Idempotent; the flow engine runs it on every delivery pass.
    */
   withdrawClosedWorkSteps(): string[] {
     return this.db.tx(() => {
@@ -2683,6 +2698,15 @@ export class Outbox {
       ).filter((row) => !workStepOpen(this.db, row.payload_json) &&
         supersedeInstruction(this.db, this.audit, row, { reason: "WORK_STEP_CLOSED", runState: null }, null, "STEP_CLOSED"))
         .map((row) => row.message_id);
+      // A notice about pull requests that all got their items before it was shown is not shown either.
+      withdrawn.push(...this.db.all<RawOutbox>(
+        `SELECT o.* FROM outbox o
+          WHERE o.status IN ('PENDING','IN_FLIGHT') AND o.kind = '${MessageKind.CTO_NOTICE}'
+            AND (CASE WHEN json_valid(o.payload_json) THEN json_type(o.payload_json, '$.pulls') END) = 'array'
+          ORDER BY o.created_at, o.rowid`,
+      ).filter((row) => !noticeStillNeeded(this.db, row.payload_json) &&
+        supersedeInstruction(this.db, this.audit, row, { reason: "NOTICE_WRITTEN_DOWN", runState: null }, null, "STEP_CLOSED"))
+        .map((row) => row.message_id));
       if (withdrawn.length > 0) {
         this.db.afterCommit(() => {
           for (const messageId of withdrawn) for (const listener of this.#withdrawalListeners) listener(messageId);
@@ -3360,7 +3384,7 @@ export class Outbox {
 type InstructionHandoverPath = "RUNTIME_MOVE" | "TAKEOVER" | "REVOKE" | "ADOPTION" | "SESSION_STOPPED" | "FENCE" | "RECEIPT" | "RUN_ENDED" | "STEP_CLOSED";
 
 /** Why a handover superseded an in-band instruction rather than carrying it (ACP-R1-01). */
-type InstructionSupersession = "RUN_TERMINAL" | "RUN_MISSING" | "RUN_OWNED_ELSEWHERE" | "ESCALATION_SUPERSEDED" | "ROLE_REPLACED" | "BOOTSTRAP_PLAN_CHANGED" | "WORK_STEP_CLOSED" | "WORK_STEP_REISSUED";
+type InstructionSupersession = "RUN_TERMINAL" | "RUN_MISSING" | "RUN_OWNED_ELSEWHERE" | "ESCALATION_SUPERSEDED" | "ROLE_REPLACED" | "BOOTSTRAP_PLAN_CHANGED" | "WORK_STEP_CLOSED" | "WORK_STEP_REISSUED" | "NOTICE_WRITTEN_DOWN";
 
 /** `Outbox.#instructionHandover`'s answer for one row. */
 type InstructionHandover =

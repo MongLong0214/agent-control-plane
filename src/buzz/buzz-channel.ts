@@ -405,6 +405,13 @@ const workStepOf = (payload: unknown): { id: string; text: string } | null => {
   return typeof workStep === "string" && typeof text === "string" ? { id: workStep, text } : null;
 };
 
+/** A `CTO_NOTICE` row's id and text, shown as a step's text is. */
+const noticeOf = (payload: unknown): { id: string; text: string } | null => {
+  if (typeof payload !== "object" || payload === null) return null;
+  const { notice, text } = payload as { notice?: unknown; text?: unknown };
+  return typeof notice === "string" && typeof text === "string" ? { id: notice, text } : null;
+};
+
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
@@ -910,7 +917,7 @@ export class BuzzChannelRelay {
     // At or before: Buzz signs whole seconds and the cutoff is the launch's floored second, so a message signed in that second is history too.
     const history = event !== undefined && this.#o.historyBefore !== undefined && event.created_at <= this.#o.historyBefore;
     // A flow step carries the text written for its holder (`renderStepBrief`); other control-plane work is shown as its payload.
-    const step = row.kind === MessageKind.WORK_STEP ? workStepOf(row.payload) : null;
+    const step = row.kind === MessageKind.WORK_STEP ? workStepOf(row.payload) : row.kind === MessageKind.CTO_NOTICE ? noticeOf(row.payload) : null;
     const text = neutralizeChannelText(event === undefined ? step?.text ?? JSON.stringify(row.payload ?? null) : event.content);
     const again = row.redelivered;
     // With a transcript the conversation may already hold the text and have acted on it: a notice is shown, never the text.
@@ -930,7 +937,7 @@ export class BuzzChannelRelay {
         message_id: row.messageId,
         project: this.#o.projectId,
         ...(event === undefined
-          ? { kind: row.kind, ...(row.runId === null ? {} : { run_id: row.runId }), ...(step === null ? {} : { step: step.id }) }
+          ? { kind: row.kind, ...(row.runId === null ? {} : { run_id: row.runId }), ...(step === null || row.kind !== MessageKind.WORK_STEP ? {} : { step: step.id }) }
           : { room: roomOf(event), event_id: event.id, reply_to_event_id: replyToOf(event) }),
         ...(history ? { history: "pre-switch" } : {}),
         ...(again === undefined ? {} : { redelivered: "true", first_shown_at: again.firstShownAt }),
