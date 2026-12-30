@@ -4,7 +4,6 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
-import { systemClock } from "../../src/core/clock.ts";
 import { Db } from "../../src/db/database.ts";
 import { runLoadCommand } from "../../src/cli/load-command.ts";
 import { startWorkSocket, type LocalWorkListener } from "../../src/daemon/agentcpd.ts";
@@ -50,7 +49,7 @@ const until = async (what: () => boolean, ms = 10_000): Promise<void> => {
   }
 };
 
-const running = (): { job: string }[] => (svc.status() as { running: { job: string }[] }).running;
+const running = (): { job: string; footprint: number }[] => (svc.status() as { running: { job: string; footprint: number }[] }).running;
 
 beforeAll(async () => {
   db = new Db(":memory:");
@@ -63,12 +62,14 @@ beforeAll(async () => {
     [checkout, NOW],
   );
   let ticks = 0;
-  // A quiet machine, so admission depends only on the settings a test changes.
+  let ahead = 0;
+  // A quiet machine, and a daemon past its first ten seconds, so admission depends only on the settings a test changes.
   svc = new LoadService({
     db,
-    clock: systemClock,
+    clock: { now: () => new Date(Date.now() + ahead), nowIso: () => new Date(Date.now() + ahead).toISOString() },
     machine: { read: () => Promise.resolve({ free: 40 * GB, pressure: "normal", swap: 0, cpu: { idle: 95 * (ticks += 1), total: 100 * ticks } }) },
   });
+  ahead = 20_000;
   await svc.sample();
   await svc.sample();
   svc.start();
@@ -97,7 +98,8 @@ describe("heavy", () => {
 
   it("passes a signal on to the job and exits as the job did", async () => {
     const run = heavy(["sleep", "30"]);
-    await until(() => running().length === 1);
+    // The first beat comes once the job runs and its signals are passed on.
+    await until(() => (running()[0]?.footprint ?? 0) > 0);
     run.child.kill("SIGTERM");
     expect((await run.done).code).toBe(128 + 15);
     await until(() => running().length === 0);
@@ -116,7 +118,7 @@ describe("heavy", () => {
   it("kills the whole process tree over HEAVY_MAX_GB", async () => {
     const { done } = heavy([PYTHON, "-c", "import time; b = b'x' * (200 * 1024 * 1024); time.sleep(30)"], { HEAVY_MAX_GB: "0.05" });
     const result = await done;
-    expect(result.code).toBe(137);
+    expect(result.code, result.stderr).toBe(137);
     expect(result.stderr).toMatch(/heavy: KILLED: process tree memory .* > limit 0.05 GB/u);
   }, 20_000);
 

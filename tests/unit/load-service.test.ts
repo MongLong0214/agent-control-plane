@@ -249,7 +249,7 @@ describe("load service", () => {
     h.clock.advance(MINUTE);
     await svc.sample();
     svc.minute();
-    expect(items()).toEqual([expect.objectContaining({ flow: "chore", node: "ceo", state: "open" })]);
+    expect(items()).toEqual([expect.objectContaining({ flow: "decide", node: "decide", state: "open" })]);
     const item = h.ledger.get(items()[0]!.id)!;
     expect(item.open?.roleKey).toBe("CEO");
     expect(item.request).toMatch(/The last hour:/u);
@@ -258,7 +258,7 @@ describe("load service", () => {
     await svc.sample();
     svc.minute();
     expect(items()).toHaveLength(1);
-    value(h.ledger.drop(item.id, "set at_once=6"));
+    value(h.ledger.done(item.open!.id, "done", { set: { answer: "set at_once=6" } }));
     h.clock.advance(MINUTE);
     svc.minute();
     expect(items()).toHaveLength(2);
@@ -309,7 +309,7 @@ describe("load service", () => {
     svc.minute();
     const request = h.ledger.get(item)!.request;
     expect(request).toMatch(/at_once=6 at .*15 minutes before \/ after: waits over a minute 1 \/ 0 \(300 s \/ 0 s\), minutes under pressure 1 \/ 0, failures 1 \/ 0/u);
-    expect(h.ledger.get(item)!.open?.node).toBe("ceo");
+    expect(h.ledger.get(item)!.open?.node).toBe("decide");
     h.clock.advance(MINUTE);
     svc.minute();
     expect(h.ledger.get(item)!.request).toBe(request);

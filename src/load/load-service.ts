@@ -450,9 +450,9 @@ export class LoadService {
       this.#hourNumbers(now),
       ...(pending.length > 0 ? ["", "After earlier changes:", ...pending.map((row) => `- ${row.line}`)] : []),
       "",
-      "Change what needs changing with agentctl load (set at_once=N, project <p> priority=N cap=N, move <job> first, hold/release [<p>], stop <job>), then close this item with agentctl work drop w<id> --why \"<what you changed>\".",
+      "Change what needs changing with agentctl load (set at_once=N, project <p> priority=N cap=N, move <job> first, hold/release [<p>], stop <job>), and answer with what you changed, or that nothing needs changing.",
     ].join("\n");
-    const added = this.#ledger.add({ projectId: project, title: `Load: ${why}`.slice(0, 120), request, flow: "chore", at: "ceo", origin: `${ORIGIN}${iso(now)}` });
+    const added = this.#ledger.add({ projectId: project, title: `Load: ${why}`.slice(0, 120), request, flow: "decide", origin: `${ORIGIN}${iso(now)}` });
     if (!added.allowed) {
       process.stderr.write(`load: the item for the CEO was not added: ${added.message}\n`);
       return;
