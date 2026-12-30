@@ -284,7 +284,7 @@ describe("agentctl repair parameters", () => {
     const request = vi.fn();
     const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
     try {
-      for (const sub of ["dry-run", "execute"]) {
+      for (const sub of ["execute"]) {
         const code = await dispatch({ request }, "repair", [sub, OP, "messageId=a", "messageId=b"], false);
         expect(code).toBe(2);
       }

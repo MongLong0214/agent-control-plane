@@ -19,7 +19,7 @@ import type { ManagedManifestWrite, ProjectRegistry } from "../registry/project-
 import { isAdoptedCanonicalRuntime } from "../registry/canonical-self-claim.ts";
 import { type ProjectCi, projectCi } from "../registry/project-ci.ts";
 import type { RepositoryRegistry } from "../registry/repository-registry.ts";
-import { METHOD_REVIEW_STALE, reviewedUnderCurrentMethod } from "../review/frontier-simplify-policy.ts";
+import { METHOD_REVIEW_STALE, reviewedUnderCurrentMethod } from "../mcp/frontier-simplify.ts";
 import type { RunEngine } from "../run/run-engine.ts";
 import type { BindingRegistry } from "../session/binding-registry.ts";
 import type { SessionRegistry } from "../session/session-registry.ts";

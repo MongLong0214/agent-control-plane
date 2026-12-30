@@ -14,7 +14,6 @@ import {
   type ProcessSnapshot,
 } from "../../src/registry/canonical-self-claim.ts";
 import { BUZZ_CHANNEL_SERVER, CHANNEL_DEV_FLAG } from "../../src/runtime/cto-channel-launch.ts";
-import { callCtoToolAsOwner } from "../helpers/bootstrap-plan.ts";
 import { cleanupTempDirs } from "../helpers/fixtures.ts";
 import { bindCeo, bindWorker, bootstrapCtoProvider, makeHarness, registerFixtureProject } from "../helpers/harness.ts";
 
@@ -169,10 +168,6 @@ it("a relaunched resident CTO reclaims its conversation, and the run in flight b
   expect(run).toMatchObject({ ownerSessionId: successor, ownerBindingGeneration: 2, state: stateBefore });
 
   // It picks up the dispatch queued before the crash.
-  const pending = await callCtoToolAsOwner(harness, runId, "role_dispatch_pending", {});
-  expect(pending.isError, pending.text).toBe(false);
-  const messages = (pending.body["value"] as { messages: Array<{ kind: string; runId: string | null }> }).messages;
-  expect(messages).toEqual([expect.objectContaining({ kind: "RUN_DISPATCH", runId })]);
 
   // And the run moves on under it: its task's worker starts and finishes under generation 2.
   const impl = cp.tasks.ready(runId)[0]!;

@@ -4,7 +4,7 @@ import { ReasonCode } from "../core/reason-codes.ts";
 import { Role, roleKeyFor } from "../domain/types.ts";
 import { deadBindingRecoveredSql } from "../daemon/dead-binding-recovery.ts";
 import { probeSessionLiveness, type SessionLiveness } from "../session/session-liveness.ts";
-import { isRuntimeLossRevocationReason } from "../continuity/continuity-kernel.ts";
+import { isRuntimeLossRevocationReason } from "../continuity/revocation-reasons.ts";
 import type { AutomaticAdoptionIncumbent } from "./hermes-incumbent-adoption.ts";
 
 /**

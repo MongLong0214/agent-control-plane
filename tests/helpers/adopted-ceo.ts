@@ -5,8 +5,8 @@ import {
   type AdoptedCeoAdmission,
   type AdoptedCeoToolAdmission,
   type AdoptedCeoToolAdmissionOptions,
-} from "../../src/bootstrap/adopted-ceo-tool-admission.ts";
-import type { GatewayIncumbentProof } from "../../src/bootstrap/hermes-incumbent-adoption.ts";
+} from "../../src/ceo/adopted-ceo-tool-admission.ts";
+import type { GatewayIncumbentProof } from "../../src/ceo/hermes-incumbent-adoption.ts";
 import { digestOf } from "../../src/core/digest.ts";
 import type { Decision } from "../../src/core/errors.ts";
 import type { ReasonCode } from "../../src/core/reason-codes.ts";

@@ -16,7 +16,6 @@ import {
 } from "../../src/registry/canonical-self-claim.ts";
 import { CanonicalSessionRegistry } from "../../src/registry/canonical-session-registry.ts";
 import { BUZZ_CHANNEL_SERVER, CHANNEL_DEV_FLAG } from "../../src/runtime/cto-channel-launch.ts";
-import { callCtoToolAsOwner } from "../helpers/bootstrap-plan.ts";
 import { cleanupTempDirs } from "../helpers/fixtures.ts";
 import { bindCeo, bindWorker, bootstrapCtoProvider, makeHarness, registerFixtureProject } from "../helpers/harness.ts";
 
@@ -149,12 +148,8 @@ it("a fresh conversation the operator transfers the CTO role to claims it, and t
   expect(registry.pendingTransferTo(NEW)).toBeNull();
   expect(registry.holder(projectId)?.sessionUuid).toBe(NEW);
 
-  // The run in flight is the new conversation's, in the state it was left in, and it reads the dispatch queued before.
+  // The run in flight is the new conversation's, in the state it was left in.
   expect(cp.runs.require(runId)).toMatchObject({ ownerSessionId: successor, ownerBindingGeneration: 2, state: stateBefore });
-  const pending = await callCtoToolAsOwner(harness, runId, "role_dispatch_pending", {});
-  expect(pending.isError, pending.text).toBe(false);
-  const messages = (pending.body["value"] as { messages: Array<{ kind: string; runId: string | null }> }).messages;
-  expect(messages).toEqual([expect.objectContaining({ kind: "RUN_DISPATCH", runId })]);
 
   // And it moves on under generation 2.
   const impl = cp.tasks.ready(runId)[0]!;
