@@ -26,8 +26,6 @@ afterAll(() => {
 
 /** The daemon's composition, as `tests/helpers/run-agentcpd-main.ts` builds it, kept running until it is stopped. */
 const RUNNER = `
-import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
-import { generateKeyPairSync } from "node:crypto";
 import { join } from "node:path";
 import { main } from ${JSON.stringify(join(ROOT, "src/daemon/agentcpd.ts"))};
 import { ControlPlane, defaultConfig } from ${JSON.stringify(join(ROOT, "src/app/control-plane.ts"))};
@@ -39,25 +37,14 @@ import { FlowSource } from ${JSON.stringify(join(ROOT, "src/flow/flow-source.ts"
 import { WorkLedger } from ${JSON.stringify(join(ROOT, "src/flow/ledger.ts"))};
 import { StepDelivery } from ${JSON.stringify(join(ROOT, "src/flow/step-delivery.ts"))};
 import { Outbox } from ${JSON.stringify(join(ROOT, "src/outbox/outbox.ts"))};
-import { ScriptedAdapter } from ${JSON.stringify(join(ROOT, "tests/helpers/scripted-adapter.ts"))};
-import { HeadlessRuntimeDouble } from ${JSON.stringify(join(ROOT, "tests/helpers/headless-runtime.ts"))};
 
-class StartupAdapter extends ScriptedAdapter { isProduction = true; }
 const [mode, root, at] = process.argv.slice(2);
 const stateRoot = join(root, ".agent-control-plane");
 const config = {
   ...defaultConfig(stateRoot),
-  adapters: [new HeadlessRuntimeDouble(systemClock, "claude"), new StartupAdapter(systemClock, "gpt")],
-  ctoPreference: { provider: "claude", model: "scripted-cto", effort: null },
 };
 
 if (mode === "seed") {
-  const credentials = join(stateRoot, "credentials");
-  mkdirSync(credentials, { recursive: true, mode: 0o700 });
-  chmodSync(credentials, 0o700);
-  const key = join(credentials, "github-app.private-key.pem");
-  writeFileSync(key, generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs1", format: "pem" }), { mode: 0o600 });
-  writeFileSync(join(credentials, "github-app.env"), ["GITHUB_APP_ID=4586878", "GITHUB_APP_INSTALLATION_ID=153553922", "GITHUB_APP_PRIVATE_KEY_PATH=" + key].join("\\n"), { mode: 0o600 });
   const cp = new ControlPlane(config);
   const project = cp.projects.register({ name: "work-test", projectId: "p1" });
   if (!project.allowed) throw new Error(project.message);
@@ -80,7 +67,7 @@ if (mode === "seed") {
   const audit = new AuditLog(db, systemClock);
   const flows = new FlowSource({ db, onProblem: () => {} });
   const ledger = new WorkLedger({ db, clock: systemClock, audit, flows });
-  const delivery = new StepDelivery({ db, clock: systemClock, outbox: new Outbox(db, systemClock, audit, () => false), ledger, flows });
+  const delivery = new StepDelivery({ db, clock: systemClock, outbox: new Outbox(db, systemClock, audit), ledger, flows });
   while (Date.now() < Number(at)) {}
   let enqueued = 0;
   for (let i = 0; i < 3; i += 1) enqueued += delivery.deliverOpenSteps().enqueued.length;

@@ -358,8 +358,6 @@ export class Daemon {
   constructor(
     private readonly cp: ControlPlane,
     private readonly options: DaemonOptions,
-    // Step 4 stub: the control plane still passes the finalizer's authorities, which nothing reads any more.
-    _authorities?: unknown,
   ) {
     mkdirSync(options.stateDir, { recursive: true });
     chmodSync(options.stateDir, 0o700);

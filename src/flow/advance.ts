@@ -26,6 +26,8 @@ export interface ItemState {
   head: string | null;
   /** The PR was there when the open step opened, and its head has not been looked at since. */
   unseen: boolean;
+  /** The ci wait the item last passed: where a pull request closed at a merge or review goes is that wait's `closed`. */
+  passedCi?: string | null;
   /** How many steps the item has had. */
   steps: number;
   /** `id` is `w<item>.<n>`. */
@@ -170,6 +172,8 @@ class Transition {
     this.close(input.outcome, input.note ?? null);
     for (const [key, value] of Object.entries(set)) {
       if (key === "pr") this.item.pr = value as number;
+      // A high risk never sinks, whoever sets it: a review it asked for is not taken back.
+      else if (key === "risk" && this.item.vars["risk"] === "high") continue;
       else this.item.vars[key] = structuredClone(value);
     }
     if (node.in.includes("request")) this.item.edited = false;
@@ -199,12 +203,8 @@ class Transition {
     return this.done();
   }
 
-  /** Why `set` may not be written by this result: it names what only an ask sets, when the owner says good (§6.3). */
   private approvalIn(set: Record<string, unknown>): string | null {
-    const asks = approvals(this.flow);
-    const name = Object.keys(set).find((key) => asks.has(key));
-    return name === undefined ? null
-      : `${name} is set only by the ask ${asks.get(name)}, to the copy the owner said good to; nothing else may set it`;
+    return approvalIn(this.flow, set);
   }
 
   /** What the engine read of a step it carried out. `merged` is read from the pull request, as an observation. */
@@ -277,11 +277,18 @@ class Transition {
           if (input.log === undefined) delete item.vars["ci_log"];
           else item.vars["ci_log"] = input.log;
         }
+        if (outcome === "pass" && node.for === "github.checks") item.passedCi = item.open!.node;
         // The failed checks' names outlive the next ci_log: the rounds after it are told what failed in this one.
         this.close(outcome, outcome === "fail" && input.failed !== undefined && input.failed.length > 0 ? `failed: ${[...new Set(input.failed)].join(", ")}` : null);
         this.enterOrCeo(node.next[outcome]!, input.head);
         return this.done();
       }
+    } else if (input.verdict === "closed" && (node?.kind === "merge" || node?.kind === "review")) {
+      // Closed while it was to be merged or reviewed: where the ci it passed sends a closed one.
+      item.pr = null;
+      this.close("closed", null);
+      this.enterOrCeo(closedTarget(this.flow, item.passedCi ?? null));
+      return this.done();
     } else if (input.verdict === "closed") {
       item.pr = null;
       item.head = null;
@@ -419,7 +426,13 @@ class Transition {
       case "ask":
         return { ...base, send: node.send, value: structuredClone(item.vars[node.send]), sets: node.sets[0] };
       case "run":
-        return { ...base, with: [...node.with], names: [...node.in], args: node.in.map((value) => (value === "pr" ? item.pr : structuredClone(item.vars[value]))) };
+        {
+          // The values of `in`, then those of `maybe` that have one, in the order declared: `diff`, which is there for a merge or
+          // a review whenever there is a pull request, has no value to hand a command, and is left out.
+          const valued = (value: string): boolean => (value === "pr" ? item.pr !== null : item.vars[value] !== undefined && item.vars[value] !== null);
+          const names = [...node.in, ...(node.maybe ?? []).filter((value) => !node.in.includes(value) && valued(value))];
+          return { ...base, with: [...node.with], names, args: names.map((value) => (value === "pr" ? item.pr : structuredClone(item.vars[value]))) };
+        }
       case "merge":
         return { ...base, pr: item.pr, head: item.head };
       case "review":
@@ -469,6 +482,24 @@ class Transition {
 /** The names the flow's asks set, each with the ask that sets it. */
 const approvals = (flow: Flow): Map<string, string> =>
   new Map(Object.entries(flow.nodes).flatMap(([name, node]) => (node.kind === "ask" ? node.sets.map((value) => [value, name] as const) : [])));
+
+/**
+ * Why `set` may not be written by anything but an ask: it names what an ask sets when the owner says good (§6.3). A result, an
+ * engine result and the values an item is added with are all refused it.
+ */
+export const approvalIn = (flow: Flow, set: Record<string, unknown>): string | null => {
+  const asks = approvals(flow);
+  const name = Object.keys(set).find((key) => asks.has(key));
+  return name === undefined ? null
+    : `${name} is set only by the ask ${asks.get(name)}, to the copy the owner said good to; nothing else may set it`;
+};
+
+/** Where a pull request closed goes: the `closed` outcome of the ci wait it passed, else of the flow's first, else ceo. */
+const closedTarget = (flow: Flow, passed: string | null): string => {
+  const checks = (node: FlowNode | undefined): node is WaitNode => node?.kind === "wait" && node.for === "github.checks";
+  const wait = passed === null ? undefined : nodeOf(flow, passed);
+  return (checks(wait) ? wait : Object.values(flow.nodes).find(checks))?.next["closed"] ?? "ceo";
+};
 
 const isPrNumber = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 

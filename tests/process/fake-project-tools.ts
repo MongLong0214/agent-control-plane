@@ -70,6 +70,7 @@ const never = (what) => refuse(400, "fake gh: must never be sent: " + what);
 const page = (rows) => { const size = Number(params.get("per_page") ?? 30); const at = Number(params.get("page") ?? 1); return rows.slice((at - 1) * size, at * size); };
 const done = (value) => { save(file, gh); wrote(KEY + " " + text); answer(value); };
 const make = (owner) => {
+  if (process.env.FAKE_GH_REFUSE_CREATE === "1") refuse(403, "Forbidden");
   if (gh.repos[key(owner, body.name)]) refuse(422, "name already exists on this account");
   const repo = { owner, name: body.name, private: body.private === true, description: body.description ?? null, default_branch: "main", node_id: "R_" + sha([owner, body.name, Date.now()]).slice(0, 10), created_at: new Date().toISOString(), objects: {}, refs: {}, labels: [], milestones: [], issues: [], protection: {}, rulesets: [] };
   gh.repos[key(owner, body.name)] = repo;
@@ -120,13 +121,19 @@ if ((m = /^git\\/commits\\/([0-9a-f]+)$/.exec(rest)) && method === "GET") {
   if (!found || found.type !== "commit") refuse(404, "Not Found");
   answer({ sha: m[1], tree: { sha: sha(found.tree) }, parents: found.parents.map((p) => ({ sha: p })) });
 }
+if (rest.startsWith("compare/") && process.env.FAKE_GH_COMPARE_404 === "1") refuse(404, "Not Found");
 if ((m = /^compare\\/([^.]+)\\.\\.\\.(.+)$/.exec(rest)) && method === "GET") {
   const base = m[1];
   const head = repo.refs[m[2]] ?? m[2];
   if (!repo.objects[base] || !repo.objects[head]) refuse(404, "Not Found");
   answer({ status: base === head ? "identical" : ancestor(repo, base, head) ? "ahead" : ancestor(repo, head, base) ? "behind" : "diverged" });
 }
-if (rest === "rulesets" && method === "GET") answer(page(repo.rulesets ?? []));
+if (rest === "rulesets" && method === "GET") answer(page((repo.rulesets ?? []).map(({ id, name, enforcement, target }) => ({ id, name, enforcement, target }))));
+if ((m = /^rulesets\\/(\\d+)$/.exec(rest)) && method === "GET") {
+  const found = (repo.rulesets ?? []).find((one) => String(one.id) === m[1]);
+  if (!found) refuse(404, "Not Found");
+  answer(found);
+}
 if (rest === "rulesets" && method === "POST") { repo.rulesets = [...(repo.rulesets ?? []), { id: (repo.rulesets ?? []).length + 1, ...body }]; done({ id: repo.rulesets.length, ...body }); }
 if ((m = /^git\\/ref\\/heads\\/(.+)$/.exec(rest)) && method === "GET") {
   if (!repo.refs[m[1]]) refuse(404, "Not Found");

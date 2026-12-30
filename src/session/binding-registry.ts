@@ -142,9 +142,6 @@ export class BindingRegistry {
     private readonly outbox: Outbox,
   ) {}
 
-  /** Nothing is wired any more; kept until step 4 drops the composition root's call. */
-  attach(_ports: { tasks?: object }): void {}
-
   /** Daemon-local authorities observe committed binds, revocations and same-generation moves. */
   onSwitch(listener: (binding: Readonly<RoleBinding>) => void): void {
     this.#switchListeners.add(listener);
@@ -782,9 +779,6 @@ export class BindingRegistry {
     roleKey: string,
     reason: string,
     options: {
-      /** Read by nothing: runs are no longer read. Step 4 deletes the run code that still passes them. */
-      allowBlockedRuns?: boolean;
-      allowHeldRuns?: boolean;
       /**
        * Leave this generation's queued, never-carried peer messages addressed to the outgoing
        * runtime PENDING instead of rejecting them (`Outbox.retargetOrReject`'s hold). Only the

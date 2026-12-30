@@ -1,12 +1,13 @@
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 import { afterAll, describe, expect, it } from "vitest";
 
 import { type CtoPorts, type CtoRecord, type HandoverStore, openHandoverStore, runCtoCommand } from "../../src/cli/cto-command.ts";
 import { allow, deny } from "../../src/core/errors.ts";
+import { resumeNoticeFileOf } from "../../src/cto/handover-resume.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
 import { Db } from "../../src/db/database.ts";
 import {
@@ -163,6 +164,30 @@ const step = (lines: Record<string, unknown>[], id: string) => lines.filter((lin
 const FRESH = ["relaunch", PROJECT, "--fresh", "--apply"];
 
 describe("relaunch --fresh with the two conversations overlapping", () => {
+  it("takes the record's time before the transcript is read: what the owner writes while the file is put together falls after it", async () => {
+    const h = host();
+    const ports = await h.ready();
+    const transcript = join(h.home, ".claude", "projects", h.cwd.replace(/[^A-Za-z0-9]/g, "-"), `${OLD}.jsonl`);
+    const ledger = ports.state.ledger!;
+    let written: string | null = null;
+    ports.state.ledger = (project) => {
+      // Read after the transcript: the owner types meanwhile.
+      if (written === null) {
+        void ports.sleep(5_000);
+        written = new Date(ports.now()).toISOString();
+        appendFileSync(transcript, transcriptLines([owner(written, "배포는 내일로 미뤄")]));
+        void ports.sleep(5_000);
+      }
+      return ledger(project);
+    };
+    expect(await runCtoCommand(FRESH, ports)).toBe(0);
+    const row = h.handovers().get(OLD)!;
+    expect(written).not.toBeNull();
+    expect(readFileSync(join(h.stateDir, "handover", OLD, "handover.md"), "utf8")).not.toContain("배포는 내일로 미뤄");
+    // The daemon forwards what is later than the record's time; this message is.
+    expect(Date.parse(row.createdAt)).toBeLessThan(Date.parse(written!));
+  });
+
   it("starts the new conversation in its own tmux session and socket beside the old one, stops nothing, and the role moves to it", async () => {
     const h = host();
     expect(await runCtoCommand(FRESH, await h.ready())).toBe(0);
@@ -264,13 +289,22 @@ describe("relaunch --fresh with the two conversations overlapping", () => {
     expect(h.seen.signals).toEqual([]);
   });
 
-  it("a plain relaunch after a crash resumes the conversation with what its previous process left unfinished as its first message", async () => {
+  it("a plain relaunch after a crash resumes the conversation with what its previous process left unfinished as its first message, in a file the command line names", async () => {
     const h = host();
     h.alive.delete(OLD_PID);
     expect(await runCtoCommand(["relaunch", PROJECT, "--apply"], await h.ready())).toBe(0);
     const resume = h.launched();
     expect(resume.slice(0, 2)).toEqual(["--resume", OLD]);
+    const file = resumeNoticeFileOf(h.stateDir, OLD);
     expect(resume.at(-1)).toContain("ACP handover: this conversation was resumed in a new process");
-    expect(resume.at(-1)).toContain("subagent toolu_agent (task a1b2c3d4): Review the parser");
+    expect(resume.at(-1)).toContain(file);
+    // What the subagent was asked and did is private: in the 0600 file, never on a command line any process can read.
+    const launcherText = readFileSync(join(h.stateDir, `cto-launch-${PROJECT}.sh`), "utf8");
+    for (const text of [resume.join(" "), launcherText]) {
+      expect(text).not.toContain("Review the parser");
+      expect(text).not.toContain("review it");
+    }
+    expect(readFileSync(file, "utf8")).toContain("subagent toolu_agent (task a1b2c3d4): Review the parser");
+    expect(statSync(file).mode & 0o777).toBe(0o600);
   });
 });

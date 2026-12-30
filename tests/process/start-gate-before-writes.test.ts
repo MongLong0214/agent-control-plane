@@ -13,7 +13,6 @@ import type { StartGateConfig } from "../../src/daemon/start-gate.ts";
 import { SingleInstanceLock } from "../../src/db/single-instance.ts";
 import { Db } from "../../src/db/database.ts";
 import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
-import { installGitHubAppCredential } from "../helpers/github-app-credential.ts";
 import { makeHarness } from "../helpers/harness.ts";
 
 /**
@@ -189,7 +188,6 @@ describe("a start the doctor will refuse leaves the database as it found it (mig
   it("stop (i): a stop seen at the last check leaves the database unchanged and the lock released", async () => {
     const { home, root, database } = newHome("/tmp");
     currentDatabase(database);
-    installGitHubAppCredential(root);
     const auditBefore = countOf(database, "SELECT COUNT(*) AS n FROM audit_events");
     // Reading it opened it, and a WAL database left its sidecars: they are the test's, not the file's.
     for (const suffix of ["-wal", "-shm"]) rmSync(`${database}${suffix}`, { force: true });
@@ -219,7 +217,6 @@ describe("a start the doctor will refuse leaves the database as it found it (mig
   it("stop (ii): a stop handled after the last check is one normal start and one normal stop, the handle closed and the lock released", async () => {
     const { home, root, database } = newHome("/tmp");
     currentDatabase(database);
-    installGitHubAppCredential(root);
 
     const run = startDaemon(home, { ACP_TEST_RAISE_SIGTERM_AT: "after-check" });
     await run.exited;
@@ -237,7 +234,6 @@ describe("a start the doctor will refuse leaves the database as it found it (mig
   it("stop (ii): SIGTERM and SIGINT together are one shutdown, and the handle is still closed and the lock still released", async () => {
     const { home, root, database } = newHome("/tmp");
     currentDatabase(database);
-    installGitHubAppCredential(root);
 
     const run = startDaemon(home, { ACP_TEST_RAISE_SIGTERM_AT: "after-check" });
     // A second stop, a different signal, once the database is open.
@@ -282,7 +278,6 @@ describe("a start the doctor will refuse leaves the database as it found it (mig
   it("stop (ii): a refused start goes through the one cleanup: the handle is closed first, the lock released after, and the stop is on record", async () => {
     const { home, root, database } = newHome("/tmp");
     currentDatabase(database);
-    installGitHubAppCredential(root);
     refusedByBackoff(root);
     const watcher = watchLockAgainstOpenHandle(root, database);
 
@@ -303,7 +298,6 @@ describe("a start the doctor will refuse leaves the database as it found it (mig
     const { home, root, database } = newHome();
     currentDatabase(database);
     // The gate passes, so what refuses this start is the lock and nothing else.
-    installGitHubAppCredential(root);
     const before = imageOf(database);
     const holder = new SingleInstanceLock(join(root, "agentcpd.lock"));
     expect(holder.acquire(new Date().toISOString()).allowed).toBe(true);
@@ -321,8 +315,7 @@ describe("a start the doctor will refuse leaves the database as it found it (mig
     { supervisor: undefined, status: 0 },
     { supervisor: "launchd", status: 143 },
   ])("a normal start still writes its usual rows, and a stop by signal records itself and exits $status (supervisor: $supervisor)", async ({ supervisor, status }) => {
-    const { home, root, database } = newHome("/tmp");
-    installGitHubAppCredential(root);
+    const { home, database } = newHome("/tmp");
 
     const run = startDaemon(home, supervisor === undefined ? {} : { ACP_DAEMON_SUPERVISOR: supervisor });
     try {
@@ -401,10 +394,9 @@ describe("the gate before the database is opened (judgeStartBeforeOpening)", () 
     }
   });
 
-  it("lets a start with a readable credential and sound paths go on, writing nothing", async () => {
+  it("lets a start with sound paths go on, writing nothing", async () => {
     const { root, database } = newHome();
     currentDatabase(database);
-    installGitHubAppCredential(root);
     const before = imageOf(database);
 
     const { refuseStartBeforeOpening } = await import("../../src/daemon/start-gate.ts");

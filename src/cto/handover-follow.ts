@@ -9,8 +9,10 @@ import type { Outbox } from "../outbox/outbox.ts";
 import { bashJobsUnder } from "../cli/cto-rotation-facts.ts";
 import { freshSocketOf } from "../runtime/cto-channel-launch.ts";
 import { roleConversation } from "./handover-notices.ts";
+import { SWITCH_EXPLAINS_MS } from "./handover-revive.ts";
 import { lastWordsOf, subagentInTurn, tailOf } from "./handover-resume.ts";
-import { type Job, type TaskEnd, type Transcript, betweenTurns, endOf, jobsOf, lastSentTo, readTranscriptFile } from "./handover-transcript.ts";
+import { type Job, type TaskEnd, type Transcript, betweenTurns, endOf, jobsOf, lastSentTo, readTranscriptFile, transcriptFileLines } from "./handover-transcript.ts";
+import { unreadOwnerLine, unreadOwnerMessages } from "./handover-unread.ts";
 
 /**
  * The daemon follows each CTO conversation the role moved away from (`cto_handovers`) by its transcript, never by asking
@@ -149,8 +151,10 @@ export class HandoverFollower {
         ports.db.run("UPDATE cto_handovers SET moved_at = ? WHERE conversation = ? AND moved_at IS NULL", [now, row.conversation]);
         moved = now;
       } else {
-        // The switch is under way, or failed with the old conversation still holding the role.
-        if (!this.#alive(row)) this.#finish(row, "the old process ended before the role moved");
+        // The switch is under way. A dead old process ends nothing here: what was written to it still goes to the new CTO
+        // once the role moves. A start that failed removes this record itself (cto relaunch's undo); one that never finished
+        // and whose transfer is gone is closed after the half hour.
+        if (ports.now() - Date.parse(row.created_at) >= SWITCH_EXPLAINS_MS && !this.#transferPending(row)) this.#finish(row, "the switch did not finish: the role never moved");
         return;
       }
     }
@@ -158,23 +162,33 @@ export class HandoverFollower {
     const open = new Set(list(row.open_json));
     const told = new Set(list(row.told_json));
     const created = Date.parse(row.created_at);
-    // Open at the switch, or set going after it (started, or a subagent resumed): what the follower answers for.
-    const jobs = transcript === null ? [] : jobsOf(transcript, row.transcript)
-      .filter((job) => open.has(job.id) || lastSentTo(transcript, job) >= created);
+    const since = (at: string | undefined): boolean => at !== undefined && at !== "" && Date.parse(at) >= created;
+    const endsOf = (job: Job): TaskEnd[] => [...new Set([...(transcript!.ends.get(job.id) ?? []), ...(job.taskId === null ? [] : transcript!.ends.get(job.taskId) ?? [])])]
+      .sort((a, b) => a.at.localeCompare(b.at));
+    // Open at the switch; set going since the handover was put together (begun, moved to the background, a subagent
+    // resumed); or ended since: what the follower answers for.
+    const jobs = transcript === null ? [] : jobsOf(transcript, row.transcript).filter((job) => open.has(job.id) || lastSentTo(transcript, job) >= created
+      || since(job.startedAt) || since(transcript.resultsAt.get(job.id)) || endsOf(job).some((end) => since(end.at)));
     const alive = this.#alive(row);
     const ends = new Map(jobs.map((job) => [job.id, endOf(transcript!, job, subagentInTurn) ?? null]));
     for (const job of jobs) {
-      const end = ends.get(job.id) ?? null;
-      // Once per end, not per job: a resumed subagent that ends again is told again. An end the switch already saw is not news.
-      if (end !== null && Date.parse(end.at) < created && !open.has(job.id)) continue;
-      if (end === null && alive) continue;
-      const key = end === null ? `${job.id}@gone` : `${job.id}@${end.at}`;
-      if (told.has(key)) continue;
-      if (!this.#tell(row, roleKey, job, end, told, key)) return;
+      const current = ends.get(job.id) ?? null;
+      // Every end since the handover was put together, once each: a subagent resumed and ended twice while the daemon was
+      // down is told twice. An open job's end is told whenever its notice is dated; an end the switch already saw is not news.
+      const news = endsOf(job).filter((end) => since(end.at) || (open.has(job.id) && end.at === current?.at));
+      if (current !== null && !news.some((end) => end.at === current.at) && (since(current.at) || open.has(job.id))) news.push(current);
+      for (const end of news) {
+        const key = `${job.id}@${end.at}`;
+        if (told.has(key)) continue;
+        if (!this.#tell(row, roleKey, job, end, told, key)) return;
+      }
+      // Running when the old process ended: it ended with it.
+      if (current === null && !alive && !told.has(`${job.id}@gone`) && !this.#tell(row, roleKey, job, null, told, `${job.id}@gone`)) return;
     }
     // What the owner or another session wrote to the old conversation after its handover was put together goes to the new CTO.
     if (transcript !== null && !this.#forwardWrittenAfter(row, roleKey, transcript, told)) return;
     if (!alive) {
+      if (transcript !== null && !this.#tellUnread(row, roleKey, told)) return;
       this.#closeTmux(row);
       this.#finish(row, "its process has ended");
       return;
@@ -206,12 +220,13 @@ export class HandoverFollower {
     const built = Date.parse(row.created_at);
     const own = `uds:${freshSocketOf(this.#ports.stateDir, row.project_id, row.next_conversation)}`;
     const written = [
-      ...transcript.owner.map((m) => ({ at: m.at, who: "the owner", text: m.text })),
-      ...transcript.peers.filter((m) => m.direction === "in" && m.address !== own).map((m) => ({ at: m.at, who: `another session (${m.address})`, text: m.text })),
+      ...transcript.owner.map((m) => ({ at: m.at, who: "the owner", text: m.text, id: m.id })),
+      ...transcript.peers.filter((m) => m.direction === "in" && m.address !== own)
+        .map((m) => ({ at: m.at, who: `another session (${m.address})`, text: m.text, id: m.id ?? `${m.at}:${m.address}:${m.text}` })),
     ].filter((m) => Date.parse(m.at) > built).sort((a, b) => a.at.localeCompare(b.at));
-    for (const [n, m] of written.entries()) {
-      // Numbered among those of the same moment only: a message that shows up late must not make the later ones look new.
-      const key = `written@${m.at}@${written.slice(0, n).filter((one) => one.at === m.at).length}`;
+    for (const m of written) {
+      // By the entry itself, not by its place among others: a message that shows up late must not make another look new.
+      const key = `written@${m.id}`;
       if (told.has(key)) continue;
       // Until the role moved the old conversation still acted for the project; from then on it does nothing with what it gets.
       const before = row.moved_at === null || Date.parse(m.at) <= Date.parse(row.moved_at);
@@ -219,6 +234,19 @@ export class HandoverFollower {
         `${before ? "while the role was moving to you, so it is not in your handover. It may have been answered there" : "after the role moved to you. Nothing is done about it there"}. ` +
         `Word for word:\n${m.text}`;
       if (!this.#notify(row, roleKey, told, key, text)) return false;
+    }
+    return true;
+  }
+
+  /**
+   * What the owner typed after the handover was written that no turn of the old conversation took in before its process
+   * ended: only its time is on disk, so that is told. What waited before is in the handover's first file.
+   */
+  #tellUnread(row: HandoverRow, roleKey: string, told: Set<string>): boolean {
+    for (const message of unreadOwnerMessages(transcriptFileLines(row.transcript!), row.project_id)) {
+      const key = `unread@${message.at}`;
+      if (told.has(key) || Date.parse(message.at) <= Date.parse(row.created_at)) continue;
+      if (!this.#notify(row, roleKey, told, key, `ACP handover: in the previous conversation ${row.conversation}, ${unreadOwnerLine(message, true).slice(2)}`)) return false;
     }
     return true;
   }
@@ -257,6 +285,14 @@ export class HandoverFollower {
     // A session ACP renamed or made for this conversation is closed whole; a pane of a shared session only by itself.
     if (/^%\d+$/.test(row.tmux)) this.#ports.tmux(["kill-pane", "-t", row.tmux]);
     else this.#ports.tmux(["kill-session", "-t", `=${row.tmux}`]);
+  }
+
+  /** Whether the transfer this switch made is still pending; a read that fails says it is. */
+  #transferPending(row: HandoverRow): boolean {
+    try {
+      return this.#ports.db.get(`SELECT 1 AS pending FROM canonical_entitlement_transfers WHERE project_id = ? AND lower(from_session_uuid) = lower(?)
+          AND lower(to_session_uuid) = lower(?) AND claimed_at IS NULL AND revoked_at IS NULL`, [row.project_id, row.conversation, row.next_conversation]) !== undefined;
+    } catch { return true; }
   }
 
   #finish(row: HandoverRow, why: string): void {

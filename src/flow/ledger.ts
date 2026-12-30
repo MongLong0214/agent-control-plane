@@ -8,7 +8,7 @@ import type { Db } from "../db/database.ts";
 import { Role, roleKeyFor } from "../domain/types.ts";
 import { registerProjectWithoutRepository } from "../project/project-id.ts";
 import { CanonicalSessionRegistry } from "../registry/canonical-session-registry.ts";
-import { advance, type Advance, type Input, type ItemState, type Verdict } from "./advance.ts";
+import { advance, approvalIn, type Advance, type Input, type ItemState, type Verdict } from "./advance.ts";
 import { nodeOf } from "./flow-file.ts";
 import { ENGINE_VARS_KEY, type FlowLookup } from "./flow-source.ts";
 import { fold, holderKorean, nodeKorean } from "./board.ts";
@@ -144,6 +144,8 @@ export interface EngineEffect extends WorkEffect {
 export type EffectSettlement =
   | { result: { outcome: string; set?: Record<string, unknown>; note?: string; head?: string; output?: Record<string, unknown> }; kept?: Record<string, unknown> }
   | { observation: PrObservation; kept?: Record<string, unknown> }
+  /** A head ci never saw: the item goes back to the ci wait, saying why. */
+  | { back: string; kept?: Record<string, unknown> }
   | { kept: Record<string, unknown> };
 
 export interface PrObservation {
@@ -199,6 +201,7 @@ interface EngineVars {
   owed: boolean;
   head: string | null;
   unseen: boolean;
+  passedCi?: string | null;
 }
 
 type Denial = Extract<Decision<unknown>, { allowed: false }>;
@@ -248,6 +251,7 @@ const varsJson = (item: ItemState, kept: Record<string, unknown> = {}): string =
     owed: item.owed,
     head: item.head,
     unseen: item.unseen,
+    passedCi: item.passedCi ?? null,
   };
   return JSON.stringify({ ...declared, [ENGINE_VARS_KEY]: engine });
 };
@@ -317,6 +321,9 @@ export class WorkLedger {
         refuse(ReasonCode.NOT_FOUND, `there is no repository ${input.repositoryId}`);
       }
       const lookup = this.flowFor(projectId, flowName, repositoryId);
+      // Only an ask sets what the owner approved: an item is not added with it.
+      const approval = approvalIn(lookup.flow, declared);
+      if (approval !== null) refuse(ReasonCode.CONFLICT, approval);
       // A pull request already made is written down where the engine follows it: at ci, when the flow has one.
       const at = input.at ?? (pr !== undefined && input.set !== undefined && nodeOf(lookup.flow, "ci") ? "ci" : lookup.flow.start);
       if (!nodeOf(lookup.flow, at)) refuse(ReasonCode.INVALID_ARGUMENT, `${at} is not a node of flow ${flowName}`);
@@ -441,9 +448,11 @@ export class WorkLedger {
         });
         return deny(ReasonCode.CONFLICT, reason, { item: `w${id}`, step });
       }
-      // What the owner said good to is the copy that was shown, whatever else the caller sets.
-      const asked = outcome === "good" ? this.askOf(step) : null;
-      if (asked !== null && input.type === "result") input.set = { ...input.set, [asked.sets]: asked.copy };
+      // What the owner said good to is the copy that was shown, whatever else the caller sets; nothing answers a question
+      // hermes has not said it sent.
+      const asked = this.askOf(step);
+      if (asked !== null && asked.sentAt === undefined) refuse(ReasonCode.CONFLICT, `${step} was not sent yet: nothing answers a question that is not sent`);
+      if (asked !== null && outcome === "good" && input.type === "result") input.set = { ...input.set, [asked.sets]: asked.copy };
       this.apply(id, input);
       return allow(ReasonCode.OK, this.view(id));
     });
@@ -797,7 +806,13 @@ export class WorkLedger {
           ...(settlement.result.note === undefined ? {} : { note: settlement.result.note }),
           ...(settlement.result.head === undefined ? {} : { head: settlement.result.head }),
         }
-        : "observation" in settlement ? { type: "pr", ...settlement.observation } : null;
+        : "observation" in settlement ? { type: "pr", ...settlement.observation }
+          : "back" in settlement ? this.backToCi(effect.item_id, effect.step_id, settlement.back) : null;
+      // A step that cannot go back to ci stays where it is with its effect going, tried again, and the quiet rule says why.
+      if ("back" in settlement && effect.ended_at === null) {
+        const refused = input === null ? "the flow has no ci wait to go back to" : this.refusalOf(effect.item_id, input);
+        if (refused !== null) return deny(ReasonCode.CONFLICT, `${effect.step_id} cannot go back to ci: ${refused}`, { effect: id });
+      }
       if (input !== null && this.wouldTake(effect.item_id, input)) {
         this.apply(effect.item_id, input);
         const output = "result" in settlement ? settlement.result.output : undefined;
@@ -901,6 +916,36 @@ export class WorkLedger {
         WHERE s.ended_at IS NULL AND s.role_key = ? ORDER BY s.started_at, s.id`,
       [OWNER_ROLE_KEY],
     ).map((row) => ({ step: row.id, item: row.item_id, title: row.title, sentAt: this.askOf(row.id)?.sentAt ?? null }));
+  }
+
+  /**
+   * The step back to the ci wait the item last passed, for a step that found a head ci never saw; the flow's ci when it passed
+   * none. Null for a flow without one.
+   */
+  private backToCi(itemId: number, step: string, why: string): Input | null {
+    const row = this.row(itemId);
+    if (!row) return null;
+    const lookup = this.#flows.flowFor(row.project_id, row.flow, row.repository_id);
+    if (!lookup.ok) return null;
+    const checks = (node: string): boolean => {
+      const def = nodeOf(lookup.flow, node);
+      return def?.kind === "wait" && def.for === "github.checks";
+    };
+    const passed = this.#db.all<{ node: string }>(
+      "SELECT node FROM work_steps WHERE item_id = ? AND rowid < (SELECT rowid FROM work_steps WHERE id = ?) ORDER BY rowid DESC",
+      [itemId, step],
+    ).find((one) => checks(one.node))?.node ?? Object.keys(lookup.flow.nodes).find(checks);
+    return passed === undefined ? null : { type: "move", step, node: passed, why };
+  }
+
+  /** Why the item would refuse `input` now, or null when it would take it; nothing is written. */
+  private refusalOf(id: number, input: Input): string | null {
+    const row = this.row(id);
+    if (!row) return `there is no item w${id}`;
+    const lookup = this.#flows.flowFor(row.project_id, row.flow, row.repository_id);
+    if (!lookup.ok) return lookup.problem;
+    const result = advance(lookup.flow, this.state(row), input);
+    return result.ok ? null : result.reason;
   }
 
   /** Whether `input` would be taken by the item now, with nothing written. */
@@ -1520,6 +1565,7 @@ export class WorkLedger {
       pr: row.pr_number,
       head: typeof engine.head === "string" ? engine.head : null,
       unseen: engine.unseen === true,
+      passedCi: typeof engine.passedCi === "string" ? engine.passedCi : null,
       steps: this.#db.get<{ n: number }>("SELECT COUNT(*) AS n FROM work_steps WHERE item_id = ?", [row.id])!.n,
       open: open ? { id: open.id, node: open.node } : null,
       evidence: row.evidence,

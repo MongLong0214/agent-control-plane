@@ -265,8 +265,7 @@ export const resolveDoctorHealth = (
   return build(lastSuccess.report.status, checkedAt, ageMs);
 };
 
-// Step 4 stub: "run" stays only while `watchdog.ts` still names it; no door accepts it and it carries no check.
-export type DoctorScope = "system" | "project" | "cto" | "session" | "run";
+export type DoctorScope = "system" | "project" | "cto" | "session";
 
 /**
  * PRD §25.
@@ -601,25 +600,19 @@ export class Doctor {
       // condition makes this branch unreachable. The first draft of this check had exactly that
       // and would have reported nothing — the defect it exists to fix, inside the fix.
       if (!binding && !project.suspended) {
-        // A project with no bound CTO.
+        // A project with no bound CTO: its steps reach nobody. Measured on this deployment 2026-09-20:
+        // `ACTIVE assignments = 0` and `health.json` reading `mode NORMAL` with `blockingFindings []`
+        // for two days. The code keeps its old name, which readers of earlier reports know.
         //
-        // `runs.create()`'s one production caller is the CEO MCP port, so a project with no bound
-        // role cannot acquire an open run — which made the condition above unreachable from
-        // exactly the state that needs reporting. Measured on this deployment 2026-09-20:
-        // `ACTIVE assignments = 0`, `runs = 0`, and `health.json` reading `mode NORMAL` with
-        // `blockingFindings []` for two days. Nothing could be dispatched and nothing said so.
-        //
-        // Non-blocking on purpose, and the distinction is the whole point: blocking here parks
-        // the daemon behind the coordinator that would bind the role (#950, #958), which is how
-        // an honest report turns into a deadlock. A deployment with an unbound role can still do
-        // everything that is not a run.
+        // Non-blocking on purpose: blocking here parks the daemon behind the coordinator that would
+        // bind the role (#950, #958), which is how an honest report turns into a deadlock.
         findings.push({
           code: "CTO_MISSING_WITH_NO_RUNS",
           severity: "ERROR",
           scope: `project:${project.projectId}`,
           blocking: false,
           confidence: "HIGH",
-          observedEvidence: { openRuns: [], suspended: false },
+          observedEvidence: { suspended: false },
           recommendedAction:
             "bind a primary CTO for this project, or suspend it — until then it can accept no work",
         });

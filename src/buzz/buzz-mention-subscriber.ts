@@ -406,17 +406,36 @@ export const parseBuzzSubscriberConfig = (text: string): BuzzSubscriberConfig =>
       if (typeof encoding !== "string" || !KEY_ENCODINGS.includes(encoding)) {
         throw new Error(`${what}.encoding must be one of: ${KEY_ENCODINGS.join(", ")}`);
       }
-      return [{
+      const identity: BuzzSubscriberIdentityConfig = {
         privateKeyFile: requirePrivateKeyFile(entry["privateKeyFile"], what),
         encoding: encoding as BuzzSubscriberKeyEncoding,
         rooms: requireRooms(entry["rooms"], what),
-      }];
+      };
+      declaredAt.set(identity, { index, count: declared.length });
+      return [identity];
     } catch (err) {
       skipIdentity(index, declared.length, err);
       return [];
     }
   });
   return { relayUrl, identities };
+};
+
+/**
+ * Where each parsed identity stands in the file as written, so an entry skipped later is named by that place and not by its
+ * place in the list left once earlier entries were skipped. An identity built elsewhere has none and keeps its list's.
+ */
+const declaredAt = new WeakMap<BuzzSubscriberIdentityConfig, { readonly index: number; readonly count: number }>();
+const placeOf = (
+  identity: BuzzSubscriberIdentityConfig, index: number, list: readonly BuzzSubscriberIdentityConfig[],
+): { index: number; count: number } => {
+  const declared = declaredAt.get(identity);
+  if (declared !== undefined) return declared;
+  // One not from the file (a resident allocation, after the file's own in the list) is numbered after every entry the file
+  // holds, so no two subscriptions name one place.
+  const file = list.map((one) => declaredAt.get(one)).find((place) => place !== undefined);
+  const skipped = file === undefined ? 0 : file.count - list.filter((one) => declaredAt.has(one)).length;
+  return { index: index + skipped, count: list.length + skipped };
 };
 
 /** One identity entry left out, reported once per process; never its key path or bytes. */
@@ -1557,8 +1576,8 @@ interface SubscriptionDeps {
  */
 class BuzzMentionSubscription {
   readonly #deps: SubscriptionDeps;
-  /** `identities[<n>]`: how this identity is named in health and in the log. Never its key path. */
-  readonly #ordinal: string;
+  /** `identities[<n>]`: how this identity is named in health and in the log. Never its key path. Named again on a reload. */
+  #ordinal: string;
   readonly #pubkey: string;
   readonly #secretKey: Uint8Array;
   readonly #rooms: readonly string[];
@@ -1718,6 +1737,8 @@ class BuzzMentionSubscription {
    */
   /** Whether the relay ended the current connection's live subscription with `EOSE`: it is registered, so history asked from now on leaves no gap before it. */
   #liveOpen = false;
+  /** The authors (owners and the CEO) the current connection's live subscription asked for, and the `since` it asked from. */
+  #live: { readonly authors: string; readonly since: number | null } | null = null;
   /** The unfinished recovery: what every page asks from, the next page's `until`, a full second asked alone, and when its first page was due. */
   #recovery: { since: number | null; until: number; second: number | null; readonly startedAt: number } | null = null;
   /**
@@ -1771,6 +1792,10 @@ class BuzzMentionSubscription {
 
   get ordinal(): string {
     return this.#ordinal;
+  }
+
+  set ordinal(ordinal: string) {
+    this.#ordinal = ordinal;
   }
 
   /** The role this identity is pinned to, or `null` if it has never been admitted. */
@@ -2545,6 +2570,7 @@ class BuzzMentionSubscription {
   #filters(
     since: number | null,
     page: { readonly limit: number | null; readonly until: number | null },
+    authors: readonly string[] = this.#authors(),
   ): Record<string, unknown>[] {
     const bounds: Record<string, unknown> = {};
     if (since !== null) bounds["since"] = since;
@@ -2563,7 +2589,6 @@ class BuzzMentionSubscription {
       ...bounds,
     }];
     // The owners' and the CEO's posts in these rooms: an untagged one addresses the room's CTO.
-    const authors = [...new Set([...this.#deps.ownerAuthors, ...this.#deps.ceoAuthors()])];
     if (authors.length > 0) {
       filters.push({
         kinds: [BUZZ_MENTION_KIND],
@@ -2687,8 +2712,38 @@ class BuzzMentionSubscription {
     const from = this.#since ?? this.#recordedStart();
     const since = this.#asked === null ? from : this.#asked.since === null || from === null ? null : Math.min(this.#asked.since, from);
     this.#asked = { since, sentAt: this.#deps.scheduler.nowSeconds() };
-    this.#send(generation, JSON.stringify(["REQ", this.#subscriptionId, ...this.#filters(since, { limit: 0, until: null })]));
+    this.#askLive(generation, since);
     return ACCEPTED;
+  }
+
+  /**
+   * The live subscription, asked for pushes only (`limit: 0`), with the authors of one read: the same ones are asked for and
+   * remembered, and only once the request is written.
+   */
+  #askLive(generation: number, since: number | null, authors: readonly string[] = this.#authors()): void {
+    this.#send(generation, JSON.stringify(["REQ", this.#subscriptionId, ...this.#filters(since, { limit: 0, until: null }, authors)]));
+    this.#live = { authors: [...authors].sort().join(","), since };
+  }
+
+  /** The owners and the CEO, as one read of the CEO finds them. */
+  #authors(): string[] {
+    return [...new Set([...this.#deps.ownerAuthors, ...this.#deps.ceoAuthors()])];
+  }
+
+  /**
+   * The CEO changed, or was bound since the live subscription was asked: it is asked again under the same id, which the
+   * relay takes as a replacement, so the new CEO's untagged posts are pushed live too. Nothing when the authors are the same.
+   * A request that cannot be written leaves nothing remembered and throws nothing: the next pass asks again.
+   */
+  refreshLiveAuthors(): void {
+    const live = this.#live;
+    if (live === null || !this.#subscribed || !this.#isCurrent(this.#generation)) return;
+    try {
+      const authors = this.#authors();
+      if (live.authors !== [...authors].sort().join(",")) this.#askLive(this.#generation, live.since, authors);
+    } catch {
+      /* the next pass asks again */
+    }
   }
 
   /**
@@ -3358,8 +3413,9 @@ export const startBuzzMentionSubscriber = (
   // skipped and reported once; the others subscribe.
   const kept: BuzzSubscriberIdentityConfig[] = [];
   options.config.identities.forEach((identity, index) => {
-    const what = `identities[${index}]`;
-    const skip = (reason: string): void => skipIdentity(index, options.config.identities.length, new Error(reason));
+    const place = placeOf(identity, index, options.config.identities);
+    const what = `identities[${place.index}]`;
+    const skip = (reason: string): void => skipIdentity(place.index, place.count, new Error(reason));
     // The path is compared as configured. Two entries naming one path are one identity written
     // twice, and the duplicate would open a second socket asserting the same role — two claimants
     // for one binding, and a race between them for every message.
@@ -3515,22 +3571,25 @@ export const startBuzzMentionSubscriber = (
       // and reported once. Unchanged subscriptions retain cursors.
       const pubkeys = new Set<string>();
       const loaded = identities.flatMap((identity, index) => {
+        const place = placeOf(identity, index, identities);
         try {
-          const material = loadBuzzSubscriberKey(identity, `identities[${index}]`);
-          if (pubkeys.has(material.pubkey)) throw new Error(`identities[${index}] derives a channel identity another identity already derives`);
+          const material = loadBuzzSubscriberKey(identity, `identities[${place.index}]`);
+          if (pubkeys.has(material.pubkey)) throw new Error(`identities[${place.index}] derives a channel identity another identity already derives`);
           pubkeys.add(material.pubkey);
-          return [{ identity, material }];
+          return [{ identity, material, ordinal: `identities[${place.index}]` }];
         } catch (err) {
-          skipIdentity(index, identities.length, err);
+          skipIdentity(place.index, place.count, err);
           return [];
         }
       });
       const next: BuzzMentionSubscription[] = [];
-      for (const {identity,material} of loaded) {
+      for (const {identity,material,ordinal} of loaded) {
         const oldIndex = configured.findIndex(c => c.privateKeyFile === identity.privateKeyFile && c.encoding === identity.encoding && JSON.stringify(c.rooms) === JSON.stringify(identity.rooms));
         const old = oldIndex < 0 ? undefined : prepared[oldIndex];
         if (old && old.pubkey !== material.pubkey) throw new Error("subscriber key changed at an allocated path");
-        const subscription = old ?? new BuzzMentionSubscription(deps,{ordinal:`identities[${next.length}]`,pubkey:material.pubkey,secretKey:material.secretKey,rooms:identity.rooms});
+        const subscription = old ?? new BuzzMentionSubscription(deps,{ordinal,pubkey:material.pubkey,secretKey:material.secretKey,rooms:identity.rooms});
+        // Every subscription is named by its place in the list read now, a kept one too.
+        subscription.ordinal = ordinal;
         next.push(subscription);
       }
       for (const subscription of prepared) if (!next.includes(subscription)) subscription.close();
@@ -3554,6 +3613,8 @@ export const startBuzzMentionSubscriber = (
         const judgement = fresh[index]!;
         if (judgement.verdict === "ADMITTED") apply(subscription, judgement);
       });
+      // A binding switch is how a change of CEO arrives, and the tick how a CEO's key bound later does.
+      for (const subscription of prepared) subscription.refreshLiveAuthors();
     },
     relayUrl: options.config.relayUrl,
     get roleKeys(): readonly string[] {

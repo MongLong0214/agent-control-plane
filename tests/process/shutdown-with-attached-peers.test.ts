@@ -77,7 +77,7 @@ describe("shutdown with peers still attached", () => {
     roots.push(stateDir);
     const daemon = new Daemon(h.cp, { stateDir });
     valueOf(daemon.lock.acquire(h.clock.nowIso()));
-    const listeners = await startDaemonMcpListeners(h.cp, stateDir, TOKEN, daemon);
+    const listeners = await startDaemonMcpListeners(h.cp, stateDir, TOKEN);
     const tools = await startAdoptedCeoToolSocket(h.cp, daemon, stateDir, fixture.admission());
 
     const initialize = { jsonrpc: "2.0", id: 1, method: "initialize", params: {

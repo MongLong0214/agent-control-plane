@@ -22,9 +22,8 @@ import { spawn } from "node:child_process";
  *    `SIGTERM`, which is why nothing here consults it. An `execFileSync`-shaped comment asserting
  *    that field's behaviour was once the alibi for an always-false branch in this repository.
  *
- * The containment is the same one `src/verify/run-command.ts` uses for the same reason — `detached:
- * true` so the child leads its own group, then `process.kill(-pid, …)` — including its reading of
- * `ESRCH` as success, which means the group was already gone.
+ * The containment is `detached: true`, so the child leads its own group, then `process.kill(-pid, …)`,
+ * reading `ESRCH` as success, which means the group was already gone.
  *
  * A timeout **throws**, and the message names the concrete command. It is never folded into a
  * status a caller could read as a verdict: a timed-out child has `status: null`, so

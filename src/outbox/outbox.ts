@@ -142,6 +142,8 @@ const DEFAULT_TTL_MS = 30 * 60 * 1000;
 
 /** What a withdrawn row of the removed run system carries as its reason (`Outbox.withdrawRunRows`). */
 export const OLD_RUN_ROW_WITHDRAWN = "OLD_RUN_ROW_WITHDRAWN";
+/** The record of the key a CEO notice's send is signed with, written before the send (`recordSendInFlight`). */
+const CEO_NOTIFICATION_SIGNED_BY = "CEO_NOTIFICATION_SIGNED_BY";
 
 /**
  * The instruction kinds of the removed run system. Nothing writes them any more; a row still live is withdrawn
@@ -762,8 +764,6 @@ export class Outbox {
     private readonly db: Db,
     private readonly clock: Clock,
     private readonly audit: AuditLog,
-    /** Asked by nothing since escalation replies went; step 4 drops it from the composition root and the tests. */
-    _renewalPossible?: (roleKey: string, generation: number) => boolean,
   ) {
     this.settlement = new IngressGuard(db, clock, audit, {});
   }
@@ -1033,7 +1033,10 @@ export class Outbox {
             -- A retained kind (an instruction or a CEO notification) is also deliverable again once a
             -- handover or a new CEO target re-armed it (no outstanding failure class): its failures
             -- never end it (markAttemptFailed), so this is how a route change resumes it.
-            AND (o.attempts = 0 OR o.retry_eligible = 1 OR (o.kind IN (${RETAINED_KIND_SQL}) AND o.failure_class IS NULL))
+            -- A CEO notice is held only by a send of unknown outcome: a hold the update or a change of CEO left on it
+            -- (a removed send check's, a refusal kept without a pause) would keep it unsent for ever.
+            AND (o.attempts = 0 OR o.retry_eligible = 1 OR (o.kind IN (${RETAINED_KIND_SQL}) AND o.failure_class IS NULL)
+              OR (o.kind = 'CEO_NOTIFICATION' AND o.failure_class <> 'unknown_observed'))
             AND ${liveDeliveryTarget("o")}
           ORDER BY o.created_at, o.rowid
           LIMIT ?`,
@@ -1237,9 +1240,15 @@ export class Outbox {
    * FCR-14 — records, before the transport is called, that a send of this row to exactly `destination`
    * is in flight. Until it settles, no other attempt sends there (`sentTo` answers IN_FLIGHT), whoever
    * holds the row by then: a handover during the send does not open that destination again.
+   *
+   * `signer` is the key the send is signed with, kept for a CEO notice: a later read of the room for a send of unknown
+   * outcome finds its post by that key, and only a read with that key can show it absent (`unconfirmedCeoNotices`).
    */
-  recordSendInFlight(messageId: string, destination: SentDestination): void {
-    recordSentDestination(this.db, messageId, destination, "PENDING_SEND", this.clock.nowIso());
+  recordSendInFlight(messageId: string, destination: SentDestination, signer?: string | null): void {
+    this.db.tx(() => {
+      recordSentDestination(this.db, messageId, destination, "PENDING_SEND", this.clock.nowIso());
+      if (signer) this.audit.record({ kind: CEO_NOTIFICATION_SIGNED_BY, evidence: { messageId, ...destination, signer } });
+    });
   }
 
   /**
@@ -1327,16 +1336,22 @@ export class Outbox {
 
   /**
    * CEO notices held because a send timed out (PENDING, `unknown_observed`) with exactly one UNKNOWN destination on
-   * record, which a relay read-back may settle (`settleFromRelayReadBack`). Read-only.
+   * record, which a relay read-back may settle (`settleFromRelayReadBack`), with the key that send was signed with
+   * (null for a send from before that was kept). Read-only.
    */
-  unconfirmedCeoNotices(): Array<OutboxMessage & { room: string; recipient: string; sentAt: string }> {
-    return this.db.all<RawOutbox & { sent_room: string; sent_recipient: string; sent_sent_at: string }>(
-      `SELECT o.*, sent.room AS sent_room, sent.recipient AS sent_recipient, sent.sent_at AS sent_sent_at
+  unconfirmedCeoNotices(): Array<OutboxMessage & { room: string; recipient: string; sentAt: string; signer: string | null }> {
+    return this.db.all<RawOutbox & { sent_room: string; sent_recipient: string; sent_sent_at: string; sent_signer: string | null }>(
+      `SELECT o.*, sent.room AS sent_room, sent.recipient AS sent_recipient, sent.sent_at AS sent_sent_at,
+          (SELECT json_extract(e.evidence_json, '$.signer') FROM audit_events e WHERE e.kind = '${CEO_NOTIFICATION_SIGNED_BY}'
+             AND json_extract(e.evidence_json, '$.messageId') = o.message_id AND json_extract(e.evidence_json, '$.room') = sent.room
+             AND json_extract(e.evidence_json, '$.recipient') = sent.recipient
+           ORDER BY e.event_id DESC LIMIT 1) AS sent_signer
          FROM outbox o JOIN outbox_sent_destinations sent ON sent.message_id = o.message_id AND sent.outcome = 'UNKNOWN'
         WHERE o.kind = 'CEO_NOTIFICATION' AND o.status = 'PENDING' AND o.failure_class = 'unknown_observed'
           AND (SELECT COUNT(*) FROM outbox_sent_destinations d WHERE d.message_id = o.message_id) = 1
         ORDER BY o.created_at`,
-    ).map((row) => ({ ...hydrate(row), room: row.sent_room, recipient: row.sent_recipient, sentAt: row.sent_sent_at }));
+    ).map((row) => ({ ...hydrate(row), room: row.sent_room, recipient: row.sent_recipient, sentAt: row.sent_sent_at,
+      signer: row.sent_signer }));
   }
 
   /**
@@ -1883,10 +1898,9 @@ export class Outbox {
    * Run when the wake port is attached at startup. Delivery recovery otherwise follows work,
    * registration and transport-availability events. A row whose target no longer holds its role
    * generation is skipped; a wake to a former holder is the mistake `RoleConversationPort.wake` exists to refuse.
-   * A wake that fails is audited by `#wakeInBand`. Every call respects the re-wake window; the
-   * `_owner` the bootstrap staffing passes (step 4 deletes it) narrows nothing.
+   * A wake that fails is audited by `#wakeInBand`. Every call respects the re-wake window.
    */
-  async wakeInBandPending(_owner?: HolderIdentity & { runId: string }): Promise<void> {
+  async wakeInBandPending(): Promise<void> {
     if (!this.#inBandWake) return;
     const now = this.clock.nowIso();
     const rows = this.db.all<{ message_id: string; role_key: string }>(
@@ -2653,14 +2667,15 @@ export class Outbox {
 
   /**
    * The removed run system's rows still live (PENDING, IN_FLIGHT, or SENT and never answered) are withdrawn: every row
-   * that names a run, CEO notices included, and every row of a run instruction kind. Each becomes REJECTED with
+   * of a run instruction kind, and every CEO notice that names a run. An owner's or the CEO's message that names a run
+   * is kept: what a person wrote is never dropped with the run it mentions. Each becomes REJECTED with
    * `OLD_RUN_ROW_WITHDRAWN`, with one audit record for the pass. The daemon's start runs it (`Daemon.reconcile`) and
    * `claimDeliverable` runs it before it selects, so no such row is ever shown to a CTO or sent; a pass that finds none
    * writes nothing. Nothing else here ends a row by its window any more: every kind the flow engine writes is a CEO
    * notice, a holder's message or an in-band row, and none of those expires.
    */
   withdrawRunRows(): string[] {
-    const where = `(run_id IS NOT NULL OR kind IN (${RUN_INSTRUCTION_KIND_SQL}))`;
+    const where = `(kind IN (${RUN_INSTRUCTION_KIND_SQL}) OR (kind = 'CEO_NOTIFICATION' AND run_id IS NOT NULL))`;
     return this.db.tx(() => {
       const withdrawn = this.db.all<{ message_id: string }>(
         `SELECT message_id FROM outbox WHERE ${where} AND status IN ('PENDING','IN_FLIGHT','SENT') ORDER BY created_at, rowid`,

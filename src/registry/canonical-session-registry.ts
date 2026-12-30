@@ -209,6 +209,30 @@ export class CanonicalSessionRegistry {
  * one with cto_entitlement_transfer, the operator with canonicalCto.transfer (`agentctl cto relaunch --fresh`); either
  * way the old conversation keeps everything until the new one's self-claim takes the role and its runs.
  */
+/** The pending transfer from `fromSessionUuid` to `toSessionUuid` cancelled, in one transaction with its audit row. */
+export const cancelCanonicalEntitlementTransferAudited = (
+  source: { db: Db; audit: Pick<AuditLog, 'record'>; clock: { nowIso(): string } },
+  input: { projectId: string; fromSessionUuid: string; toSessionUuid: string },
+  requestedBy: string,
+): Decision<CanonicalEntitlementTransfer> =>
+  source.db.txDecision(() => {
+    const pending = source.db.get<{ transfer_id: string }>(
+      `SELECT transfer_id FROM canonical_entitlement_transfers WHERE project_id = ? AND from_session_uuid = ? AND to_session_uuid = ? AND claimed_at IS NULL AND revoked_at IS NULL`,
+      [input.projectId, input.fromSessionUuid, input.toSessionUuid]);
+    if (!pending) return deny(ReasonCode.NOT_FOUND, 'no pending transfer between these conversations', input);
+    const cancelled = new CanonicalSessionRegistry(source.db).cancel(input.projectId, pending.transfer_id, source.clock.nowIso());
+    if (!cancelled.allowed) return cancelled;
+    const recorded = source.audit.record({
+      kind: 'CANONICAL_ENTITLEMENT_TRANSFER_CANCELLED',
+      reasonCode: ReasonCode.OK,
+      projectId: input.projectId,
+      roleKey: roleKeyFor(Role.PRIMARY_CTO, { projectId: input.projectId }),
+      actor: requestedBy,
+      evidence: { transferId: pending.transfer_id, fromSessionUuid: input.fromSessionUuid, toSessionUuid: input.toSessionUuid },
+    });
+    return recorded.allowed ? cancelled : recorded as Decision<never>;
+  });
+
 export const transferCanonicalEntitlementAudited = (
   source: { db: Db; audit: Pick<AuditLog, 'record'>; clock: { nowIso(): string } },
   input: CanonicalEntitlementTransferRequest,

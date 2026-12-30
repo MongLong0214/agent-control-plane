@@ -139,18 +139,10 @@ const ledgerTriggerDdl = (): string => {
 };
 
 /**
- * SEC-OD1 — what an owner decision is, defined once. The gate reader (`ProductionGate.boundOwnerDecision`)
- * and the decision's writer (`ArtifactStore.putOwnerDecision`) use these and keep no copy; the schema's
- * guards spell `ownerDecisionShapeSql` over `NEW.`/`OLD.content_json` token for token.
+ * SEC-OD1 — what an owner decision is, defined once; the schema's guards spell `ownerDecisionShapeSql` over
+ * `NEW.`/`OLD.content_json` token for token.
  */
-/** The canonical label. Only `putOwnerDecision`, under the production gate's capability, writes it. */
-export const OWNER_DECISION_LABEL = "production-gate:owner-decision";
 const OWNER_DECISION_KIND = "OWNER_DECISION";
-
-/** The reader's shape test on a parsed record: its own top-level `kind` is OWNER_DECISION. */
-export const isOwnerDecisionContent = (content: unknown): boolean =>
-  typeof content === "object" && content !== null && !Array.isArray(content) &&
-  (content as { kind?: unknown }).kind === OWNER_DECISION_KIND;
 
 /** The guards' shape test over a content column: valid JSON with any top-level member `kind` = OWNER_DECISION. */
 export const ownerDecisionShapeSql = (column: string): string =>

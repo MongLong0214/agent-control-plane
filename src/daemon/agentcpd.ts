@@ -215,8 +215,6 @@ export const startDaemonMcpListeners = async (
   cp: ControlPlane,
   stateDir: string,
   token: string,
-  // Step 4 stub: callers still hand the daemon in; nothing is asked of it any more.
-  _daemon?: unknown,
 ): Promise<LocalMcpListeners> => {
   const listeners = await startLocalMcpListeners(cp, stateDir, token, {});
   // In-band delivery to an adopted canonical CTO: a row withheld from Buzz wakes the role through
@@ -2605,7 +2603,7 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
           canonicalRegistry.grant({ ...entry, buzzAddress: entry.buzzAddress ?? canonicalBuzzChannelId }, null);
           return true;
         } catch {
-          skippedConfig.push({ variable: "ACP_CANONICAL_SESSIONS_JSON", index: usable.sessions.indexOf(entry), count: usable.sessions.length,
+          skippedConfig.push({ variable: "ACP_CANONICAL_SESSIONS_JSON", index: usable.positionOf(entry), count: usable.count,
             reason: "its entitlement could not be granted" });
           return false;
         }
@@ -2907,7 +2905,7 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
       });
       process.stdout.write("canonical self-claim listener started\n");
     }
-    listeners = await startDaemonMcpListeners(cp, stateDir, mcpToken, daemon);
+    listeners = await startDaemonMcpListeners(cp, stateDir, mcpToken);
     // After the wake port exists, so a step a request queues rings its holder's window at once.
     const disk = new DiskClean({
       db: cp.db, ports: diskPorts(stateDir), clean: (repositoryId) => cp.workSettings.cleanPaths(repositoryId),

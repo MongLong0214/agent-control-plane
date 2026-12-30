@@ -122,7 +122,7 @@ const harness = ({ cto = true, tell = true }: { cto?: boolean; tell?: boolean } 
     if (args[0] === "canvas" && args[1] === "set") canvas.content = stdin ?? "";
     return { code: 0, stdout: "{}", stderr: "", failure: null };
   };
-  const outbox = new Outbox(db, clock, new AuditLog(db, clock), () => false);
+  const outbox = new Outbox(db, clock, new AuditLog(db, clock));
   const told = (): ReturnType<Harness["told"]> => db.all<{ message_id: string; status: string; payload_json: string }>(
     "SELECT message_id, status, payload_json FROM outbox WHERE idempotency_key LIKE ? ORDER BY rowid",
     [`${OFF_BOOK_NOTICE}%`],

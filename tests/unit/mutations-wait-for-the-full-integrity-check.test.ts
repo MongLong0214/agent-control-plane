@@ -107,7 +107,7 @@ describe("the reviewer's corruption: one byte of an outbox_idempotency entry", (
       // Through the index, the row is not there: a replay would run again and its duplicate key commit.
       expect(db.get("SELECT message_id FROM outbox WHERE idempotency_key = ?", [key])).toBeUndefined();
       // The outbox's replay lookup reads the table until the full check has passed.
-      const outbox = new Outbox(db, h.clock, new AuditLog(db, h.clock), () => false);
+      const outbox = new Outbox(db, h.clock, new AuditLog(db, h.clock));
       expect(outbox.byIdempotencyKey(key)).toMatchObject({ idempotencyKey: key });
     } finally {
       db.close();
@@ -258,11 +258,15 @@ describe("a daemon whose start opened its database with quick_check", () => {
     let letGo: () => void = () => undefined;
     const goOn = new Promise<void>((resolve) => { letGo = resolve; });
     // The start's first await once it serves holds until the test has stopped the daemon.
-    vi.spyOn(daemon as unknown as { settleCanonicalSwitchovers(): Promise<void> }, "settleCanonicalSwitchovers")
-      .mockImplementation(async () => {
+    type Periodic = { runPeriodic(name: string, action: () => Promise<void>): Promise<void> };
+    const periodic = (daemon as unknown as Periodic).runPeriodic.bind(daemon);
+    vi.spyOn(daemon as unknown as Periodic, "runPeriodic").mockImplementation(async (name, action) => {
+      if (name === "project_retirements") {
         entered();
         await goOn;
-      });
+      }
+      return periodic(name, action);
+    });
     try {
       const starting = daemon.start();
       await inside;

@@ -71,14 +71,37 @@ export const reviewHandler = ({ db, ledger, stateDir, github, reviewer, tellCto 
     const read = await github.pull(repo.owner, repo.name, pr, signal);
     if (!read.ok) return { fail: `PR ${pr} of ${repo.owner}/${repo.name} could not be read: ${read.reason}` };
     const pull = read.value;
-    const provider = db.get<{ provider: string }>(
+    // The head ci passed is the one reviewed, and later merged: a commit pushed since goes through ci first.
+    const passed = typeof effect.input["head"] === "string" ? effect.input["head"] : null;
+    if (passed !== null && pull.headRefOid !== passed) {
+      return { settle: { back: `${pull.headRefOid} was pushed after ${passed} passed ci, so it goes through ci first`, kept: { head: pull.headRefOid } } };
+    }
+    const ctoKey = roleKeyFor(Role.PRIMARY_CTO, { projectId: effect.projectId });
+    // Who wrote it: the CTO who held the role when its last task closed, whoever holds it now.
+    const built = db.get<{ ended_at: string }>(
+      "SELECT ended_at FROM work_steps WHERE item_id = ? AND role_key = ? AND ended_at IS NOT NULL ORDER BY rowid DESC LIMIT 1",
+      [effect.itemId, ctoKey],
+    )?.ended_at ?? null;
+    // The session that ran the role then: its binding's first one, or the last a runtime move under that binding put in.
+    const provider = (built === null ? undefined : db.get<{ provider: string }>(
+      `SELECT s.provider FROM assignments a JOIN sessions s ON s.session_id = COALESCE(
+           (SELECT m.session_id FROM audit_events m
+             WHERE m.kind = 'BINDING_RUNTIME_MOVED' AND m.role_key = a.role_key AND m.session_id IS NOT NULL AND m.at <= ?
+               AND json_extract(m.evidence_json, '$.generation') = a.binding_generation
+             ORDER BY m.event_id DESC LIMIT 1),
+           a.session_id)
+        WHERE a.role_key = ? AND a.created_at <= ? AND (a.revoked_at IS NULL OR a.revoked_at >= ?) ORDER BY a.binding_generation LIMIT 1`,
+      [built, ctoKey, built, built],
+    ))?.provider ?? db.get<{ provider: string }>(
       `SELECT s.provider FROM assignments a LEFT JOIN conversational_actors actor ON actor.actor_id = a.actor_id
          JOIN sessions s ON s.session_id = COALESCE(actor.current_session_id, a.session_id)
         WHERE a.role_key = ? AND a.status = 'ACTIVE' ORDER BY a.binding_generation DESC LIMIT 1`,
-      [roleKeyFor(Role.PRIMARY_CTO, { projectId: effect.projectId })],
+      [ctoKey],
     )?.provider ?? null;
+    // Earlier reviews are the records of the item's review steps, not a value some task named review.
     const previous = db.all<{ output_json: string | null }>(
-      "SELECT output_json FROM work_steps WHERE item_id = ? AND id <> ? AND output_json IS NOT NULL ORDER BY rowid",
+      `SELECT s.output_json FROM work_steps s JOIN work_effects e ON e.step_id = s.id AND e.kind = 'review'
+        WHERE s.item_id = ? AND s.id <> ? AND s.output_json IS NOT NULL ORDER BY s.rowid`,
       [effect.itemId, effect.stepId],
     ).flatMap((row) => {
       const review = (JSON.parse(row.output_json!) as { review?: ReviewRecord }).review;
@@ -96,7 +119,7 @@ export const reviewHandler = ({ db, ledger, stateDir, github, reviewer, tellCto 
       repository: { checkout: repo.checkout, name: `${repo.owner}/${repo.name}` },
       pr,
       base: pull.baseRefName,
-      head: pull.headRefOid,
+      head: passed ?? pull.headRefOid,
       request: String(ledger.get(effect.itemId)?.request ?? effect.input["request"] ?? ""),
       writer: writerOf(provider),
       previous,

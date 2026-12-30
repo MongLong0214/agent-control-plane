@@ -1,12 +1,10 @@
 # Security posture and reporting
 
-Do not rely on this repository as a complete
-security boundary for untrusted repositories or unattended deployment. Packet-only blind
-reviewer egress has a measured, fail-closed provider-proxy boundary; its scope and remaining
-deployment evidence requirement are documented in [reviewer egress](reviewer-egress.md).
-Current security-relevant blockers and residuals are visible in the
-[open P0 tracker](https://github.com/MongLong0214/agent-control-plane/issues?q=is%3Aissue%20state%3Aopen%20label%3AP0)
-and [status page](STATUS.md).
+Do not rely on this repository as a security boundary for untrusted repositories or other
+people's machines: it is built for one owner on one Mac ([flow engine PRD](prd/FLOW_ENGINE_PRD.md)),
+and what it guards against is work that is lost, goes to the wrong place or ends as done when it is
+not. Open security-relevant issues are in the
+[open P0 tracker](https://github.com/MongLong0214/agent-control-plane/issues?q=is%3Aissue%20state%3Aopen%20label%3AP0).
 
 Do not post credentials, private repository material, live exploit instructions, or a
 reproduction that reaches another person's system in a public issue. Use GitHub's private
@@ -15,8 +13,8 @@ channel from [the repository owner](https://github.com/MongLong0214) before disc
 details.
 
 Reports should include the affected revision, the local or external boundary involved, a
-minimal safe reproduction, impact, and whether the finding can cause an unsafe PASS or
-authoritative write. Do not claim a fix is complete without a regression test and an
+minimal safe reproduction, impact, and whether the finding can cause a wrong merge, a lost
+message or an authoritative write. Do not claim a fix is complete without a regression test and an
 independent review appropriate to the boundary.
 
 ## Stated residuals

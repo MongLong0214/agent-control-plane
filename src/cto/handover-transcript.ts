@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { closeSync, openSync, readSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 
@@ -15,14 +16,17 @@ export interface TranscriptUse { id: string; name: string; at: string; input: Re
 /** How a background task ended, from its task notification. */
 export interface TaskEnd { status: string; at: string; summary: string; result: string; outputFile: string | null; exitCode: number | null }
 export interface ChannelMessage { at: string; principal: string; messageId: string; room: string; eventId: string; text: string }
-export interface PeerMessage { at: string; direction: "in" | "out"; address: string; text: string }
+export interface PeerMessage { at: string; direction: "in" | "out"; address: string; text: string; id?: string }
 export interface Transcript {
   uses: TranscriptUse[];
   /** Tool results, by tool use id, for the calls whose result names a task: Agent, Task, Monitor, CronCreate, SendMessage, a background or moved Bash. */
   results: Map<string, string>;
+  /** When each of those results came: for a command moved to the background, when it went there. */
+  resultsAt: Map<string, string>;
   /** Terminal task notifications, by tool use id and by task id, oldest first: a resumed subagent ends more than once. */
   ends: Map<string, TaskEnd[]>;
-  owner: Array<{ at: string; text: string }>;
+  /** Every message the owner typed, as written; `id` is its transcript entry's own (its uuid), or its time and words. */
+  owner: Array<{ at: string; text: string; id: string }>;
   channel: ChannelMessage[];
   /** Buzz event ids the conversation replied to, named in also_answers, or acknowledged. */
   answered: Set<string>;
@@ -91,26 +95,33 @@ export function* transcriptFileLines(path: string): Generator<string> {
 export const readTranscriptFile = (path: string, projectId: string): Transcript => parseTranscriptLines(transcriptFileLines(path), projectId);
 
 export const parseTranscriptLines = (lines: Iterable<string>, projectId: string): Transcript => {
-  const read: Transcript = { uses: [], results: new Map(), ends: new Map(), owner: [], channel: [], answered: new Set(), peers: [], said: [], prUrls: [], last: null, compactions: 0, resumedAt: null, first: null };
+  const read: Transcript = { uses: [], results: new Map(), resultsAt: new Map(), ends: new Map(), owner: [], channel: [], answered: new Set(), peers: [], said: [], prUrls: [], last: null, compactions: 0, resumedAt: null, first: null };
   const taskUses = new Set<string>();
+  /** The event ids each reply or acknowledgement names, by its tool use id, until its result says whether it went out. */
+  const replies = new Map<string, string[]>();
   const useNames = new Map<string, string>();
   const ghUses = new Set<string>();
   const channelSeen = new Set<string>();
   const ownerSource = new Map<{ at: string; text: string }, "queued" | "typed">();
-  const ownerSaid = (at: string, said: string, source: "queued" | "typed"): void => {
+  /** Owner messages already paired with their copy of the other source: a pair is used up. */
+  const paired = new Set<{ at: string; text: string }>();
+  const ownerSaid = (at: string, said: string, source: "queued" | "typed", id: string): void => {
     const one = said.trim();
     // Only the wrappers Claude Code and ACP put around what is not the owner's words, by name: a message that merely begins
     // with a bracket ("[중요] ...") or a paste is the owner's.
     if (!one || NOT_OWNER_WRAPPERS.some((wrapper) => one.startsWith(wrapper)) || one.includes("<task-notification>") || one.includes("--- handoff ---")
       || one.startsWith(`You are ${projectId} CTO.`) || one.startsWith(`You are ${projectId}'s CTO`) || one.startsWith("This session is being continued from a previous conversation")
       || one.startsWith("Another Claude session sent a message") || one.startsWith("ACP handover:")) return;
-    // Two rows are one message only when one is the queued copy of the other; the same words typed twice are two answers.
+    // Two rows are one message only when one is the queued copy of the other, and each pairs once; the same words typed twice
+    // are two answers.
     const when = Date.parse(at);
-    if (read.owner.some((m) => m.text === one && ownerSource.get(m) !== source && Math.abs(Date.parse(m.at) - when) <= SAME_MESSAGE_MS)) return;
-    const message = { at, text: one };
+    const copy = read.owner.find((m) => !paired.has(m) && m.text.trim() === one && ownerSource.get(m) !== source && Math.abs(Date.parse(m.at) - when) <= SAME_MESSAGE_MS);
+    if (copy) { paired.add(copy); return; }
+    // Kept as written, blanks at the ends of lines included.
+    const message = { at, text: said, id };
     ownerSource.set(message, source);
     read.owner.push(message);
-    read.said.push({ at, who: "owner", text: one });
+    read.said.push({ at, who: "owner", text: said });
   };
   const notifications = (at: string, said: string): void => {
     for (const note of said.match(/<task-notification>[\s\S]*?<\/task-notification>/g) ?? []) {
@@ -142,9 +153,15 @@ export const parseTranscriptLines = (lines: Iterable<string>, projectId: string)
       if (principal === "owner" || principal === "ceo") read.said.push({ at, who: principal === "owner" ? "owner" : "ceo", text: match[2]!.trim() });
     }
   };
-  const peerIn = (at: string, said: string): void => {
-    for (const match of said.matchAll(/<cross-session-message from="([^"]*)"[^>]*>\n?([\s\S]*?)\n?<\/cross-session-message>/g)) {
-      read.peers.push({ at, direction: "in", address: match[1]!, text: match[2]!.trim() });
+  // Only what Claude Code itself delivered from another session (its entry's origin says peer), never words that merely look
+  // like one (a pasted example), and as it was written: the origin's own body when it carries one.
+  const peerIn = (at: string, said: string, origin: { from?: unknown; body?: unknown }, id: string): void => {
+    if (typeof origin.from === "string" && typeof origin.body === "string") {
+      read.peers.push({ at, direction: "in", address: origin.from, text: origin.body, id });
+      return;
+    }
+    for (const [n, match] of [...said.matchAll(/<cross-session-message from="([^"]*)"[^>]*>\n?([\s\S]*?)\n?<\/cross-session-message>/g)].entries()) {
+      read.peers.push({ at, direction: "in", address: match[1]!, text: match[2]!, id: n === 0 ? id : `${id}#${n}` });
     }
   };
   for (const line of lines) {
@@ -156,12 +173,16 @@ export const parseTranscriptLines = (lines: Iterable<string>, projectId: string)
     const user = line.includes('"type":"user"');
     if (!assistant && !queued && !user) continue;
     let entry: {
-      type?: unknown; timestamp?: unknown; isMeta?: unknown; isCompactSummary?: unknown; isSidechain?: unknown; cwd?: unknown; origin?: { kind?: unknown };
-      message?: { content?: unknown; stop_reason?: unknown }; attachment?: { type?: unknown; prompt?: unknown; origin?: { kind?: unknown } }; content?: unknown; operation?: unknown;
+      type?: unknown; timestamp?: unknown; uuid?: unknown; isMeta?: unknown; isCompactSummary?: unknown; isSidechain?: unknown; cwd?: unknown;
+      origin?: { kind?: unknown; from?: unknown; body?: unknown };
+      message?: { content?: unknown; stop_reason?: unknown }; attachment?: { type?: unknown; prompt?: unknown; origin?: { kind?: unknown; from?: unknown; body?: unknown } };
+      content?: unknown; operation?: unknown;
     };
     try { entry = JSON.parse(line) as typeof entry; } catch { continue; }
     if (entry === null || typeof entry !== "object") continue;
     const at = typeof entry.timestamp === "string" ? entry.timestamp : "";
+    // The entry's own id: its uuid, else its time and its whole line, so the same entry is the same however the file grows.
+    const entryId = typeof entry.uuid === "string" ? entry.uuid : `${at}#${createHash("sha256").update(line).digest("hex").slice(0, 16)}`;
     const content = entry.message?.content;
     if ((entry.type === "assistant" || entry.type === "user") && entry.isSidechain !== true) {
       read.last = { type: entry.type, stopReason: typeof entry.message?.stop_reason === "string" ? entry.message.stop_reason : null, at };
@@ -178,9 +199,9 @@ export const parseTranscriptLines = (lines: Iterable<string>, projectId: string)
         if (TASK_RESULT_TOOLS.has(block.name) || block.name === "Bash") { taskUses.add(block.id); useNames.set(block.id, block.name); }
         // A gh command's output names real pull requests: kept, short.
         if (block.name === "Bash" && typeof input["command"] === "string" && /\bgh\s/.test(input["command"])) ghUses.add(block.id);
+        // A reply or acknowledgement answers its messages only once its tool result comes back without an error.
         if (block.name === "mcp__acp-buzz-channel__reply" || block.name === "mcp__acp-buzz-channel__acknowledge") {
-          if (typeof input["event_id"] === "string") read.answered.add(input["event_id"]);
-          for (const also of Array.isArray(input["also_answers"]) ? input["also_answers"] : []) if (typeof also === "string") read.answered.add(also);
+          replies.set(block.id, [input["event_id"], ...(Array.isArray(input["also_answers"]) ? input["also_answers"] : [])].filter((id): id is string => typeof id === "string"));
         }
         if (block.name === "SendMessage" && typeof input["to"] === "string") {
           read.peers.push({ at, direction: "out", address: input["to"], text: String(input["message"] ?? input["summary"] ?? "") });
@@ -197,18 +218,22 @@ export const parseTranscriptLines = (lines: Iterable<string>, projectId: string)
       const said = textOf(entry.attachment.prompt);
       notifications(at, said);
       channelMessages(at, said);
-      peerIn(at, said);
-      if (entry.attachment.origin?.kind === "human") ownerSaid(at, said, "queued");
+      if (entry.attachment.origin?.kind === "peer") peerIn(at, said, entry.attachment.origin, entryId);
+      if (entry.attachment.origin?.kind === "human") ownerSaid(at, said, "queued", entryId);
       continue;
     }
     if (entry.type !== "user") continue;
     if (Array.isArray(content)) {
-      for (const block of content as Array<{ type?: unknown; tool_use_id?: unknown; content?: unknown }>) {
+      for (const block of content as Array<{ type?: unknown; tool_use_id?: unknown; content?: unknown; is_error?: unknown }>) {
+        if (block?.type === "tool_result" && typeof block.tool_use_id === "string" && block.is_error !== true) for (const id of replies.get(block.tool_use_id) ?? []) read.answered.add(id);
         if (block?.type !== "tool_result" || typeof block.tool_use_id !== "string" || !taskUses.has(block.tool_use_id)) continue;
         const result = textOf(block.content);
         // A Bash result is kept only when it names a background job: most are long output nobody needs here.
         const bash = useNames.get(block.tool_use_id) === "Bash";
-        if (!bash || result.includes("running in background with ID:") || MOVED_TO_BACKGROUND.test(result)) read.results.set(block.tool_use_id, result);
+        if (!bash || result.includes("running in background with ID:") || MOVED_TO_BACKGROUND.test(result)) {
+          read.results.set(block.tool_use_id, result);
+          read.resultsAt.set(block.tool_use_id, at);
+        }
         else if (ghUses.has(block.tool_use_id)) read.results.set(block.tool_use_id, result.slice(0, 4_096));
         // Only the pull request links of other output are kept: the output itself can be megabytes.
         if (bash) for (const match of result.matchAll(/github\.com\/([A-Za-z0-9-]+\/[A-Za-z0-9._-]+)\/pull\/(\d+)/g)) read.prUrls.push({ useId: block.tool_use_id, repo: match[1]!, number: Number(match[2]) });
@@ -217,14 +242,14 @@ export const parseTranscriptLines = (lines: Iterable<string>, projectId: string)
     const said = textOf(content);
     notifications(at, said);
     channelMessages(at, said);
-    peerIn(at, said);
+    if (entry.origin?.kind === "peer") peerIn(at, said, entry.origin, entryId);
     // What the owner types arrives as a string or, as often, as an array of text blocks; an array that carries a
     // tool_result is the tool's answer, not the owner. A compaction summary and a relayed peer message are not the owner.
     const typed = typeof content === "string" ? content
       : Array.isArray(content) && !(content as Array<{ type?: unknown }>).some((block) => block?.type === "tool_result") ? textOf(content) : "";
     if (typed.startsWith("ACP handover: this conversation was resumed")) read.resumedAt = at;
     const kind = entry.origin?.kind;
-    if (entry.isMeta !== true && entry.isCompactSummary !== true && (kind === undefined || kind === "human")) ownerSaid(at, typed, "typed");
+    if (entry.isMeta !== true && entry.isCompactSummary !== true && (kind === undefined || kind === "human")) ownerSaid(at, typed, "typed", entryId);
   }
   read.owner.sort((a, b) => a.at.localeCompare(b.at));
   read.said.sort((a, b) => a.at.localeCompare(b.at));

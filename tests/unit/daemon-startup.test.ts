@@ -104,8 +104,6 @@ const runMain = async (input: {
   registerProjects?: readonly string[];
   /** Projects whose primary CTO is bound to a dead session before `main` runs. */
   deadCto?: readonly string[];
-  /** Every provider reports no routable quota. */
-  noCapacity?: boolean;
   /** Has the runner print which of the claim and MCP sockets are bound, while the daemon is up. */
   reportSockets?: boolean;
 }): Promise<MainResult> => {
@@ -136,7 +134,6 @@ const runMain = async (input: {
     ACP_STARTUP_TEST_ROOT: root,
     ACP_STARTUP_TEST_REGISTER_PROJECTS: (input.registerProjects ?? []).join(","),
     ACP_STARTUP_TEST_DEAD_CTO: (input.deadCto ?? []).join(","),
-    ...(input.noCapacity ? { ACP_STARTUP_TEST_NO_CAPACITY: "1" } : {}),
     ...(input.reportSockets ? { ACP_STARTUP_TEST_REPORT_SOCKETS: "1" } : {}),
     ...(input.seedState ? { ACP_STARTUP_TEST_SEED: "1" } : {}),
     ...(input.expectBuzzMessage ? { ACP_STARTUP_TEST_EXPECT_BUZZ_MESSAGE: "1" } : {}),
@@ -276,19 +273,17 @@ describe("canonical self-claim activation is an atomic pre-effect daemon contrac
 
   /**
    * Availability is not a precondition for connecting. Another project's CTO bound to a dead
-   * session, and no provider with a readable quota, used to put blocking findings in the startup
-   * report: `start()` parked or returned a denial, and `main` opens the claim socket and
+   * session used to put blocking findings in the startup report: `start()` parked or returned a denial, and `main` opens the claim socket and
    * cto.mcp.sock only after `start()` returns, so neither was ever bound. The sockets are read
    * from the filesystem while the daemon is up, and the start report must still read DEGRADED:
    * the findings are reported, not turned into HEALTHY.
    */
-  it("binds the claim socket and cto.mcp.sock while another project's CTO is dead and no quota is readable", async () => {
+  it("binds the claim socket and cto.mcp.sock while another project's CTO is dead", async () => {
     const result = await runMain({
       seedState: true,
       canonical: COMPLETE_CANONICAL_ENV,
       registerProjects: [CANONICAL_PROJECT_ID],
       deadCto: ["startup-test-other-project"],
-      noCapacity: true,
       reportSockets: true,
     });
 

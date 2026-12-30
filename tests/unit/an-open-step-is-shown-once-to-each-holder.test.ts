@@ -40,7 +40,7 @@ const restarted = (f: CanonicalCtoFixture): StepDelivery => {
   const { db, clock, audit } = f.h.cp;
   const flows = new FlowSource({ db, onProblem: () => undefined });
   const ledger = new WorkLedger({ db, clock, audit, flows });
-  return new StepDelivery({ db, clock, outbox: new Outbox(db, clock, audit, () => false), ledger, flows });
+  return new StepDelivery({ db, clock, outbox: new Outbox(db, clock, audit), ledger, flows });
 };
 
 const passes = (delivery: StepDelivery, n = 3): void => {

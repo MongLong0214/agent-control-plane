@@ -15,6 +15,8 @@ import { liveDeliveryTarget, type Outbox } from "../outbox/outbox.ts";
 import type { BindingRegistry } from "../session/binding-registry.ts";
 import { ceoNotificationBuzzDestination } from "../session/ceo-buzz-identity.ts";
 import type { SessionRegistry } from "../session/session-registry.ts";
+import { renderEnvelope } from "./buzz-envelope.ts";
+import { reaskCtoQuestionsBeforeSend } from "./cto-question-reminders.ts";
 
 const exec = promisify(execFile);
 
@@ -430,6 +432,8 @@ export class InMemoryBuzzTransport implements BuzzTransport {
       mentionPubkeys: named.filter((pubkey) => !this.#unresolvable.has(pubkey)),
     };
     const unresolved = named.filter((pubkey) => !receipt.mentionPubkeys.includes(pubkey));
+    // As the relay does, the post is stored whether or not its mention resolved.
+    this.sent.push({ channel, content, recipients: named });
     if (unresolved.length > 0) {
       throw acpError(
         ReasonCode.BUZZ_MENTION_NOT_RESOLVED,
@@ -437,7 +441,6 @@ export class InMemoryBuzzTransport implements BuzzTransport {
         { channel, unresolved, resolved: receipt.mentionPubkeys, eventId: receipt.eventId },
       );
     }
-    this.sent.push({ channel, content, recipients: named });
     return receipt;
   }
 }
@@ -603,10 +606,11 @@ export class BuzzAdapter {
 
   /**
    * A CEO notice whose send timed out may be at the relay already. Read the recorded room back (at most once a minute per
-   * row) around the send: ACP's own post of exactly this message (the daemon's signer, the recorded room, a p-tag of the
-   * recorded recipient, an envelope carrying this messageId and payloadDigest) settles it as delivered. A clean read that
-   * shows it absent sends it again: the relay answered the whole window (fewer posts than asked for) and the window has
-   * closed. A failed or malformed read leaves it held for a later pass.
+   * row) around the send: ACP's own post of exactly this message (signed with the key the send was signed with, or the
+   * present one, in the recorded room, a p-tag of the recorded recipient, an envelope carrying this messageId and
+   * payloadDigest) settles it as delivered. Only a read that proves it absent sends it again: made with the key that sent
+   * it, every entry a post, the whole window answered (fewer posts than asked for), and the window closed. Any other read
+   * proves nothing and leaves it held for a later pass.
    */
   async #settleUnconfirmedCeoNotices(): Promise<void> {
     if (!this.transport.readBack) return;
@@ -626,12 +630,13 @@ export class BuzzAdapter {
       } catch { return; } // The relay is not answering: the other rows wait for a later pass.
       if (!Array.isArray(posts)) continue;
       const destination = { room: held.room, recipient: held.recipient };
-      const match = posts.find((post) => isOwnPost(post, signer!, held));
+      const signers = [signer, ...(held.signer === null ? [] : [held.signer])];
+      const match = posts.find((post) => signers.some((key) => isOwnPost(post, key, held)));
       if (match) {
         if (this.outbox.settleFromRelayReadBack(held.messageId, destination, match.id).allowed) this.#lastReadBack.delete(held.messageId);
         continue;
       }
-      if (posts.length < READBACK_LIMIT && now >= (sentAt + READBACK_SLACK_SECONDS) * 1000) {
+      if (held.signer === signer && posts.every(isPost) && posts.length < READBACK_LIMIT && now >= (sentAt + READBACK_SLACK_SECONDS) * 1000) {
         if (this.outbox.resendAbsentCeoNotice(held.messageId, destination).allowed) this.#lastReadBack.delete(held.messageId);
       }
     }
@@ -694,8 +699,11 @@ export class BuzzAdapter {
       this.outbox.markAlreadySent(message.messageId, message.claimToken, already, destination);
       return "HELD";
     }
-    const content = render(message, this.#noticeLine(message));
-    this.outbox.recordSendInFlight(message.messageId, destination);
+    // A reminder of a CTO's questions is asked again right before its send: an answered question is not sent.
+    if (!reaskCtoQuestionsBeforeSend({ db: this.db, outbox: this.outbox, audit: this.audit, clock: this.clock }, message)) return "HELD";
+    const content = renderEnvelope(message, this.#noticeLine(message));
+    const ceoNotice = message.kind === MessageKind.CEO_NOTIFICATION;
+    this.outbox.recordSendInFlight(message.messageId, destination, ceoNotice ? (this.transport.signer?.() ?? null) : null);
     // A holder or room change since the claim must not authorize a post to the old binding.
     const now = this.#destination(message);
     const current = now.channel === channel && now.recipient === recipient && !!this.db.get(`SELECT 1 FROM outbox o
@@ -721,8 +729,22 @@ export class BuzzAdapter {
       // A compare-and-set on the claim: a row reclaimed or retargeted meanwhile stays eligible rather than marked sent.
       return this.outbox.markSent(message.messageId, message.claimToken).allowed ? "DELIVERED" : "FAILED";
     } catch (err) {
+      // The relay stored a CEO notice and did not resolve its recipient: the CEO reads the room, so it counts as sent, and
+      // what is wrong with the recipient is said once, with it. Any other kind goes to a CTO who is told only by the mention:
+      // it keeps its failure below and stays pending.
+      if (message.kind === MessageKind.CEO_NOTIFICATION && isAcpError(err) && err.reasonCode === ReasonCode.BUZZ_MENTION_NOT_RESOLVED &&
+        typeof err.evidence["eventId"] === "string") {
+        const stored = err.evidence["eventId"];
+        return this.db.tx(() => {
+          this.outbox.recordAcceptedSend(message.messageId, destination);
+          const sent = this.outbox.markSent(message.messageId, message.claimToken).allowed;
+          this.audit.record({ kind: "BUZZ_MENTION_NOT_RESOLVED", reasonCode: ReasonCode.BUZZ_MENTION_NOT_RESOLVED,
+            roleKey: message.roleKey, sessionId: message.targetSessionId, runId: message.runId,
+            evidence: { messageId: message.messageId, ...destination, eventId: stored, unresolved: err.evidence["unresolved"] ?? [] } });
+          return sent ? "DELIVERED" as const : "FAILED" as const;
+        });
+      }
       const said = err instanceof Error ? err.message : String(err);
-      const ceoNotice = message.kind === MessageKind.CEO_NOTIFICATION;
       this.outbox.markAttemptFailed(message.messageId, message.claimToken, {
         ...classifyTransportFailure(err), destination,
         ...(ceoNotice ? { ceoRefusal: {
@@ -746,36 +768,26 @@ const SIGNER_ENSURE_INTERVAL_MS = 60_000;
 const READBACK_SLACK_SECONDS = 120;
 const READBACK_LIMIT = 50;
 
+/** A whole post as `messages get` reports one: a read holding anything else is not a whole read. */
+const isPost = (post: unknown): post is BuzzCliMessage => {
+  if (typeof post !== "object" || post === null) return false;
+  const p = post as Partial<BuzzCliMessage>;
+  return typeof p.id === "string" && p.id.length > 0 && typeof p.pubkey === "string" && typeof p.content === "string" &&
+    typeof p.created_at === "number" && Array.isArray(p.tags) && p.tags.every((tag) => Array.isArray(tag));
+};
+
 /** ACP's own post of exactly this message in exactly this room, addressed to exactly this recipient. */
 const isOwnPost = (post: unknown, signer: string,
   held: { room: string; recipient: string; messageId: string; payloadDigest: string }): post is BuzzCliMessage => {
-  if (typeof post !== "object" || post === null) return false;
-  const p = post as Partial<BuzzCliMessage>;
-  if (typeof p.id !== "string" || !p.id || p.pubkey !== signer || typeof p.content !== "string" || !Array.isArray(p.tags)) return false;
-  const tags = p.tags.filter((t): t is string[] => Array.isArray(t));
+  if (!isPost(post) || post.pubkey !== signer) return false;
+  const tags = post.tags;
   // A room's posts carry its channel as an `h` tag (`tests/fixtures/buzz-cli/messages-get.json`).
   if (!tags.some((t) => t[0] === "h" && t[1] === held.room) || tags.some((t) => t[0] === "h" && t[1] !== held.room)) return false;
   if (!tags.some((t) => t[0] === "p" && t[1] === held.recipient)) return false;
-  const envelope = /<acp-envelope [^>]*>/.exec(p.content)?.[0];
+  const envelope = /<acp-envelope [^>]*>/.exec(post.content)?.[0];
   return !!envelope && envelope.includes(` messageId="${held.messageId}"`) &&
     envelope.includes(` payloadDigest="${held.payloadDigest}"`);
 };
-
-/**
- * The wire form carries the fence explicitly, so a receiving session can reject a
- * message that does not match the generation it believes it holds.
- */
-const render = (message: OutboxMessage, line: string | null = null): string =>
-  [
-    ...(line === null ? [] : [`${line}\n`]),
-    `<acp-envelope roleKey="${message.roleKey}" bindingGeneration="${message.bindingGeneration}"`,
-    ` targetSessionId="${message.targetSessionId}" runId="${message.runId ?? ""}"`,
-    ` messageId="${message.messageId}"`,
-    ` payloadDigest="${message.payloadDigest}" expiresAt="${message.expiresAt}">`,
-    `\n${message.kind}\n`,
-    JSON.stringify(message.payload, null, 2),
-    "\n</acp-envelope>",
-  ].join("");
 
 const classifyTransportFailure = (error: unknown): {
   failureClass: "transient" | "contract" | "security" | "unknown_observed";

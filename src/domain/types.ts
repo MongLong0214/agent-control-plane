@@ -47,23 +47,6 @@ export const Role = {
 } as const;
 export type Role = (typeof Role)[keyof typeof Role];
 
-/**
- * CP-HI-04 classification. Exhaustive by construction: adding a role to `Role` fails to
- * compile until it is classified, so a new role cannot quietly default to "not a producer".
- *
- * `QUALITY` is the blind reviewer itself. `AUTHORITY` is the CEO endpoint. Everything that
- * contributes to the candidate — including a *non-blind* adversarial reviewer, which §4
- * lists in the producer set — is `PRODUCER`.
- */
-export const ROLE_CLASS: Readonly<Record<Role, "PRODUCER" | "QUALITY" | "AUTHORITY">> = {
-  [Role.PRIMARY_CTO]: "PRODUCER",
-  [Role.BOOTSTRAP_CTO]: "PRODUCER",
-  [Role.WORKER]: "PRODUCER",
-  [Role.OPTIONAL_ADVERSARIAL_REVIEWER]: "PRODUCER",
-  [Role.BLIND_REVIEWER]: "QUALITY",
-  [Role.CEO]: "AUTHORITY",
-};
-
 /** Scope each role requires. A role bound without its scope is not addressable. */
 export const ROLE_SCOPE: Readonly<Record<Role, "none" | "project" | "run" | "task">> = {
   [Role.CEO]: "none",

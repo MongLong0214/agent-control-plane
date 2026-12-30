@@ -47,7 +47,9 @@ const enqueueOne = (core: ReturnType<typeof makeCore>, seeded: { runId: string; 
     roleKey: seeded.roleKey,
     bindingGeneration: 1,
     targetSessionId: seeded.sessionId,
-    runId: seeded.runId,
+    // No run: a CEO notice that names one (the read-back cases turn this row into one) is the removed run system's and
+    // is withdrawn unsent.
+    runId: null,
     kind: MessageKind.CTO_NOTICE,
     payload: { hello: "world" },
   });

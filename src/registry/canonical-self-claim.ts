@@ -636,8 +636,7 @@ export const launchedWithBuzzChannel = (argv: readonly string[]): boolean =>
   argvCarriesChannel(argvBeforeOptionsBoundary(argv));
 
 /**
- * The flag this codebase's own adapters already use to name an external Claude session
- * (`src/runtime/cli-adapters.ts` passes `--session-id <externalSessionId>`); `--resume` is
+ * The flag that names an external Claude session (`--session-id <externalSessionId>`); `--resume` is
  * accepted too since interactive resumption commonly spells it that way.
  *
  * Operates on real argv elements, never rendered text: an argv element counts as a selector only

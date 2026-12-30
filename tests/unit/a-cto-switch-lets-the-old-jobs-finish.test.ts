@@ -186,7 +186,7 @@ describe("the old conversation finishes beside the new one", () => {
       ...backgroundBash(at(BASE, 0), "toolu_watch", "bwatch", "while true; do sleep 1; done", w.tasks, "Watch CI"),
       said(at(BASE, 1), "watching"),
       // The new CTO's check arrived and the old one answered it.
-      { type: "user", timestamp: at(BASE, 3), message: { role: "user", content: `Another Claude session sent a message:\n<cross-session-message from="uds:${freshSocketOf(w.stateDir, w.projectId, NEW)}">goal: ship</cross-session-message>` } },
+      { type: "user", timestamp: at(BASE, 3), isMeta: true, origin: { kind: "peer" }, message: { role: "user", content: `Another Claude session sent a message:\n<cross-session-message from="uds:${freshSocketOf(w.stateDir, w.projectId, NEW)}">goal: ship</cross-session-message>` } },
       { type: "assistant", timestamp: at(BASE, 4), message: { role: "assistant", content: [{ type: "tool_use", id: "toolu_sm", name: "SendMessage", input: { to: `uds:${freshSocketOf(w.stateDir, w.projectId, NEW)}`, message: "missing: the deploy is at 9" } }], stop_reason: "tool_use" } },
       said(at(BASE, 5), "answered"),
     ]));

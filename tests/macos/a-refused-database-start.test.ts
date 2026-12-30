@@ -11,7 +11,6 @@ import { acpError } from "../../src/core/errors.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
 import { dispositionForStartupError } from "../../src/daemon/agentcpd.ts";
 import { openDb } from "../../src/db/database.ts";
-import { installGitHubAppCredential } from "../helpers/github-app-credential.ts";
 
 /**
  * A daemon start on a database this build refuses as it stands — one older than the oldest schema version
@@ -40,9 +39,6 @@ const stateBelowV61 = (): { home: string; path: string } => {
   const root = join(home, ".agent-control-plane");
   mkdirSync(root, { recursive: true, mode: 0o700 });
   chmodSync(root, 0o700);
-  // This start is about the refusal the database open makes; one without the trusted gate's credential
-  // is refused earlier, before the database is opened (migrate-before-start).
-  installGitHubAppCredential(root);
   const path = join(root, "state.sqlite");
   openDb(path).close();
   const raw = new Database(path);

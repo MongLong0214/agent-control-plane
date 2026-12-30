@@ -18,9 +18,6 @@ export const newProjectId = (): ProjectId => mint("prj") as ProjectId;
 export const newRepositoryId = (): RepositoryId => mint("repo") as RepositoryId;
 export const newSessionId = (): SessionId => mint("ses") as SessionId;
 export const newRunId = (): RunId => mint("run") as RunId;
-export const newTaskId = (): TaskId => mint("task") as TaskId;
-export const newArtifactId = (): ArtifactId => mint("art") as ArtifactId;
-export const newClaimId = (): ClaimId => mint("clm") as ClaimId;
 export const newMessageId = (): MessageId => mint("msg") as MessageId;
 export const newAssignmentId = (): AssignmentId => mint("asg") as AssignmentId;
 

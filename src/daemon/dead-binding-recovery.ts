@@ -281,10 +281,6 @@ export const recoverDeadCanonicalBinding = (
       }
     }
 
-    // No `allowBlockedRuns`. `revokePausedBinding` may pass it because it has already paused the
-    // work; nothing here has, so a role that still owns live runs is refused and the daemon goes
-    // on blocking. Sweeping that state out of sight is the outcome this whole door exists to
-    // avoid.
     const revoked = deps.bindings.revoke(
       roleKey,
       `${DEAD_CANONICAL_BINDING_RECOVERY_REASON_PREFIX}session ${request.sessionId} process ${session.osPid ?? "unknown"} is gone`,

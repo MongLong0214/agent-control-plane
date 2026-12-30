@@ -24,5 +24,3 @@ export const configuredHermesGatewayPort = (
   return port <= 65535 ? port : null;
 };
 
-/** The endpoint as the variable spells it, for the Hermes runtime's environment. */
-export const hermesGatewayEndpoint = (port: number): string => `${HERMES_GATEWAY_HOST}:${port}`;

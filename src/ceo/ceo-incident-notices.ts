@@ -12,31 +12,17 @@ import type { Outbox, OutboxMessage } from "../outbox/outbox.ts";
 import type { BindingRegistry } from "../session/binding-registry.ts";
 
 /**
- * #1189 — the one owner of how an incident reaches the CEO: the notification kinds, the incident classes,
- * one correlation per (subject, class), dedup, the recovery of a notice the outbox refused or whose enqueue
- * had an unknown outcome, and re-delivery to a CEO that replaced the one it was sent to. Every detector —
- * the post-merge, bootstrap and contract-change stalls, the held retirement, the watchdog, the continuation
- * wake, an agent-owned wait's CEO escalation, a CTO escalation — states its incident here, and none of them
- * enqueues the notice itself.
+ * #1189 — how an incident reaches the CEO: one correlation per (subject, class), at most one notice per episode and CEO
+ * generation, the recovery of a notice the outbox refused or whose enqueue had an unknown outcome, and re-delivery to a
+ * CEO that replaced the one it was sent to. The daemon's start and serving stalls (`daemon/start-stall.ts`) state their
+ * incidents here. A stall that cleared is no longer stated; an ACK is receipt, never resolution. A notice of a resolved
+ * incident is withdrawn rather than carried to a CEO it was not addressed to (`withdrawResolvedNotices`).
  *
- * An incident is open while its detector still finds it and `resolutionOf` finds no evidence that closed it: its
- * run gone, its run ended, or a CEO decision recorded on its run, each after it opened, or its run's progress past
- * its episode once every incident its episode's notice stands for is closed under its own class's rule, whichever
- * detector delivered that notice: a stall its detector settles on progress (`Incident.settlesOnProgress`) by that
- * progress, an agent-owned wait's escalation by its wait's end. A stall that cleared is no longer stated, so
- * nothing more is delivered for it; an ACK is receipt, never resolution. A notice of a resolved incident is
- * withdrawn rather than carried to a CEO it was not addressed to (`withdrawResolvedNotices`).
- *
- * Every CEO notice that goes into the outbox is enqueued here, by `enqueueCeoNotice`. Two keep their own keys and
- * dedup: a candidate's
- * READY_FOR_CEO_REVIEW (`ProductionGate.buildPacket`, and its re-delivery after a CEO recovery, deduplicated by the
- * decision and the candidate, in `AgentOwnedWaits.redeliverPendingReviews`), and an agent-owned wait's RENOTIFY
- * and REASSIGN steps, which re-send that wait's own notice on its deadline ladder by design.
+ * Every CEO notice that goes into the outbox is enqueued by `enqueueCeoNotice`.
  */
 
-/** PRD §19.3 — the only three automatic Hermes notifications. */
+/** PRD §19.3 — the automatic Hermes notifications still sent. */
 export const NotificationKind = {
-  READY_FOR_CEO_REVIEW: "READY_FOR_CEO_REVIEW",
   TRUE_ESCALATION: "TRUE_ESCALATION",
   CRITICAL_SYSTEM_FAILURE: "CRITICAL_SYSTEM_FAILURE",
 } as const;
@@ -58,44 +44,17 @@ export const enqueueCeoNotice = (
     payload: notice.payload,
   });
 
-/** The record a stall's delivery writes; its value is the one the watchdog wrote before step 4 removed it. */
+/** The record a stall's delivery writes, under the name earlier records carry. */
 const OWNERLESS_STALL_ROUTED = "OWNERLESS_STALL_ROUTED";
 
 /**
  * The incident classes, one correlation per (subject, class): `ceo-incident:<class>:<subject>`.
  *
- * - RUN_STALLED (CRITICAL_SYSTEM_FAILURE; subject: the run). A run nothing will move on its own: blocked
- *   after its merge (BLOCKED_POST_MERGE), a STRANDED bootstrap application, a CONTRACT_CHANGE the
- *   activation path cannot finish, a watchdog stall of the run or of its task execution, claim or
- *   candidate pipeline attempt, a READY task its CTO left after its one continuation wake, and an
- *   agent-owned wait's CEO_ESCALATION step. Its episode is the run's latest progress (`runProgressAt`): two
- *   detectors that see the same unchanged run send one notice, and real progress starts the next episode. A
- *   watchdog run stall counted from the end of a wait the CEO stated (`statedWaitUntil`) is that end's episode, so
- *   the CEO decision that stated the wait does not resolve it.
- *   Whether that progress also closes the episode already open is the detector's, stated per incident
- *   (`Incident.settlesOnProgress`): a watchdog stall, which the watchdog states in its run's current episode
- *   only, or, for a reclaimed attempt it sees once, in the one it was first routed in until its run moves on,
- *   is closed by it; an agent-owned wait's escalation, pinned to the episode it opened in, is not, because a
- *   worker heartbeat does not end a wait. One notice stands for every incident stated in its episode, so
- *   progress closes the episode only when each of them settles on it (H5-1) or has ended: a wait's escalation
- *   ends with its wait (H6-1), whether its notice delivered the episode or covered it (H7-1).
- * - RETIREMENT_HELD (CRITICAL_SYSTEM_FAILURE; subject: the run that holds it). An owner retirement that
- *   waits on a run terminal in BLOCKED_POST_MERGE. Episode: that run's latest progress.
- * - DELIVERY_STALLED (CRITICAL_SYSTEM_FAILURE; subject: the role its messages are addressed to). Messages
- *   PENDING past the delivery deadline. Episode: when the oldest of them was queued.
- * - RESOURCE_STALLED (CRITICAL_SYSTEM_FAILURE; subject: the resource). A stall that belongs to no run, such
- *   as a session left STARTING. Episode: when it started.
- * - CTO_ESCALATION (TRUE_ESCALATION; subject: the run). A CTO escalation. Episode: its CTO_ESCALATION event.
- *
- * Each class names the record its delivery writes. A stall's is OWNERLESS_STALL_ROUTED, which is not
- * progress of the run it names; a CTO escalation's is CEO_NOTIFICATION, as before.
+ * - RESOURCE_STALLED (CRITICAL_SYSTEM_FAILURE; subject: the resource). A stall of the daemon's start or of a serving
+ *   daemon. Episode: when it started. Its delivery writes OWNERLESS_STALL_ROUTED.
  */
 export const IncidentClass = {
-  RUN_STALLED: "RUN_STALLED",
-  RETIREMENT_HELD: "RETIREMENT_HELD",
-  DELIVERY_STALLED: "DELIVERY_STALLED",
   RESOURCE_STALLED: "RESOURCE_STALLED",
-  CTO_ESCALATION: "CTO_ESCALATION",
 } as const;
 export type IncidentClass = (typeof IncidentClass)[keyof typeof IncidentClass];
 
@@ -105,50 +64,25 @@ interface ClassRule {
   /**
    * CEO ruling (#1189 round 2, item 1): an ACK is not a resolution. A notice of this class that is ACKed
    * or refused while its incident stays open is delivered once more to each CEO generation that has not
-   * been sent it. A CTO escalation's re-notification belongs to its agent-owned wait's deadline ladder.
+   * been sent it.
    */
   redeliverToNewCeo: boolean;
 }
 
 const CLASS_RULES: Readonly<Record<IncidentClass, ClassRule>> = {
-  RUN_STALLED: { notification: NotificationKind.CRITICAL_SYSTEM_FAILURE, record: OWNERLESS_STALL_ROUTED, redeliverToNewCeo: true },
-  RETIREMENT_HELD: { notification: NotificationKind.CRITICAL_SYSTEM_FAILURE, record: OWNERLESS_STALL_ROUTED, redeliverToNewCeo: true },
-  DELIVERY_STALLED: { notification: NotificationKind.CRITICAL_SYSTEM_FAILURE, record: OWNERLESS_STALL_ROUTED, redeliverToNewCeo: true },
   RESOURCE_STALLED: { notification: NotificationKind.CRITICAL_SYSTEM_FAILURE, record: OWNERLESS_STALL_ROUTED, redeliverToNewCeo: true },
-  CTO_ESCALATION: { notification: NotificationKind.TRUE_ESCALATION, record: "CEO_NOTIFICATION", redeliverToNewCeo: false },
 };
-
-/** A notice the outbox refused while the fact it reports was kept: the record a later pass delivers it from. */
-export const CEO_NOTIFICATION_DEFERRED = "CEO_NOTIFICATION_DEFERRED";
 
 export type NoticePorts = { db: Db; audit: AuditLog; outbox: Outbox; bindings: BindingRegistry };
 
 export interface Incident {
   cls: IncidentClass;
-  /** The run, or for a stall that belongs to no run the role or resource it is about. */
+  /** The resource it is about. */
   subject: string;
   /** The run the notice names and its outbox row is filed under, when there is one. */
   runId: string | null;
   /** One occurrence of the class on the subject. A notice is delivered per episode, never per pass. */
   episode: string;
-  /** The audit event the incident opened with; a CEO_DECISION on the run after it resolves the incident. */
-  openedEventId?: number | null;
-  /**
-   * The detector settles this incident of a run when the run progresses past its episode (a watchdog stall:
-   * `AgentOwnedWaits.routeWatchdogStalls`), so that progress resolves it (`resolutionOf`, RUN_PROGRESSED) once
-   * every incident stated in its episode is closed too. Absent, progress alone does not: an agent-owned wait's
-   * escalation stays open through its run's worker heartbeats until its wait ends (`waitEpisode`). Its notice and
-   * delivery record carry it, so the outbox reads the same answer back; a covered statement without it is recorded
-   * (CEO_NOTIFICATION_COVERED).
-   */
-  settlesOnProgress?: boolean;
-  /**
-   * H6-1 — for an agent-owned wait's escalation, the wait it is stated for: the RUN_TRANSITION that entered it
-   * (`AgentWait.episode`). Its notice, delivery record and CEO_NOTIFICATION_COVERED record carry it, so the
-   * statement holds its episode open against progress only while that wait lasts (`runStateEntry`), and the outbox
-   * reads the same answer back (H7-1).
-   */
-  waitEpisode?: number;
   payload: Record<string, unknown>;
   /**
    * Facts that cost something to read (a process-table scan), read only when a notice is enqueued and never
@@ -192,12 +126,9 @@ export interface NoticeStatus {
   resolvedBy: Resolution | null;
 }
 
-/**
- * The evidence that closed an incident, and the audit event that is it: none for a run that is gone, nor for
- * progress, which is a row of the run as often as an event.
- */
+/** The evidence that closed an incident, and the audit event that is it. */
 export interface Resolution {
-  kind: "RUN_GONE" | "RUN_ENDED" | "CEO_DECISION" | "RUN_PROGRESSED" | "DAEMON_STARTED" | "FAILURE_CLEARED";
+  kind: "DAEMON_STARTED" | "FAILURE_CLEARED";
   eventId: number | null;
 }
 
@@ -206,13 +137,13 @@ export const DAEMON_START_SUBJECT = "daemon-start";
 
 /**
  * #1189 I3-2 — the daemon-start incident is resolved by a successful start (DAEMON_STARTED) recorded after it
- * opened (`openedEventId`, else its first delivery record): ACP's action path is running again, so its notice
+ * opened (its first delivery record): ACP's action path is running again, so its notice
  * ("the start is refused and ACP's action path is not running") is stale for every holder, the current one
  * included (`withdrawResolvedNotices`). A later stall is a new episode (its id is bounded by that start).
  */
-/** When an incident not about a run opened: `openedEventId`, else its first delivery record. */
+/** When an incident opened: its first delivery record. */
 const daemonIncidentOpened = (db: Pick<Db, "get">, incident: Incident): number | null =>
-  incident.openedEventId ?? db.get<{ event_id: number | null }>(
+  db.get<{ event_id: number | null }>(
     `SELECT MIN(event_id) AS event_id FROM audit_events WHERE run_id IS NULL AND kind = ?
        AND json_extract(evidence_json, '$.correlation') = ? AND json_extract(evidence_json, '$.episode') = ?`,
     [CLASS_RULES[incident.cls].record, correlationOf(incident.cls, incident.subject), incident.episode],
@@ -271,17 +202,6 @@ const servingResolution = (db: Pick<Db, "get">, incident: Incident): Resolution 
   return cleared ? { kind: "FAILURE_CLEARED", eventId: cleared.event_id } : null;
 };
 
-/**
- * What is owed for something is accounted for by another record. Two statements carry it:
- * - H5-1 — an incident its detector does not settle on progress, stated in an episode whose notice an incident
- *   that does settle on it delivered (`deliverIncident` covering it): while that incident is open, progress alone
- *   resolves neither of them. It names the incident (`correlation`, `episode`) and the notice (`messageId`).
- * - A notice whose exact request an official record concluded (`settleConcludedNotices`): it names the notice
- *   (`messageId`), its request under `request` and the concluding record under `concludedBy`, never a top-level
- *   `correlation`, so it is not read as the first.
- */
-export const CEO_NOTIFICATION_COVERED = "CEO_NOTIFICATION_COVERED";
-
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
@@ -317,23 +237,10 @@ const deliveriesOf = (db: Pick<Db, "all">, incident: Incident): NoticeStatus["de
 
 /**
  * The one definition of an incident's resolution, asked by every path that would hand its notice to a CEO:
- * `deliverIncident` before it delivers, `retryDeferredNotices` before it retries, and the outbox
- * (`withdrawResolvedNotices`) before it carries a notice to a CEO it was not addressed to. An incident about
- * a run is resolved by evidence on that run:
- * - RUN_GONE: the run no longer exists;
- * - CEO_DECISION: a CEO decision was recorded on the run after the incident opened (`openedEventId`, else
- *   its first delivery record);
- * - RUN_ENDED: the run is terminal and a RUN_TRANSITION followed the opening, so it ended since (cancelled,
- *   failed, completed). A run already terminal when its incident opened, as BLOCKED_POST_MERGE is, is not.
- * - RUN_PROGRESSED: the run progressed past its episode (`runProgressedPast`), and neither the incident asked
- *   nor any incident stated in that episode (`episodeHeldOpenOnProgress`) is still open under its class's rule
- *   (`openOnProgress`: a stall that settles on progress is closed by it, an agent-owned wait's escalation is open
- *   while its wait is the run's current state entry, `runStateEntry`, and any other incident stays open): the
- *   episode's notice stands for all of them, whichever delivered it (H7-1).
- * An incident never delivered has not opened, so only RUN_GONE resolves it. An incident not about a run (a
- * role's stalled messages, a session) has no such evidence; its detector stops stating it when it clears.
- * The daemon-start incident is the exception: DAEMON_STARTED, a successful start after it opened. So is a serving
- * daemon's failure: FAILURE_CLEARED, a later check that reached it and did not find it (`servingResolution`).
+ * `deliverIncident` before it delivers, and the outbox (`withdrawResolvedNotices`) before it carries a notice to a
+ * CEO it was not addressed to. The daemon-start incident is resolved by DAEMON_STARTED, a successful start after it
+ * opened; a serving daemon's failure by FAILURE_CLEARED, a later check that reached it and did not find it
+ * (`servingResolution`). Nothing else resolves an incident: its detector stops stating it when it clears.
  */
 export const resolutionOf = (db: Pick<Db, "get" | "all">, incident: Incident): Resolution | null => {
   if (isDaemonStartIncident(incident)) return daemonStartResolution(db, incident);
@@ -379,8 +286,6 @@ export const incidentOfNotice = (runId: string | null, payloadJson: string): Inc
     runId,
     episode,
     payload: {},
-    ...(payload["settlesOnProgress"] === true ? { settlesOnProgress: true } : {}),
-    ...(typeof payload["waitEpisode"] === "number" ? { waitEpisode: payload["waitEpisode"] } : {}),
   };
 };
 
@@ -453,36 +358,14 @@ export const withdrawResolvedNotices = (
   return withdrawn;
 };
 
-/**
- * The official record that concluded a notice's exact request (`conclusionOf`), and the row it is when it is not
- * an audit event (a claim's, a message's).
- */
-export interface NoticeConclusion {
-  kind: "MESSAGE_ACKED";
-  eventId: number | null;
-  ackedMessageId?: string;
-  ackedAt?: string;
-}
-
 const withoutWhy = (payload: Record<string, unknown>): Record<string, unknown> => {
   const { whyItMatters: _whyItMatters, ...rest } = payload;
   return rest;
 };
 
-/**
- * The episode's notice already covers the incident. H5-1 — it stands for this incident too: one progress does not
- * settle is recorded (CEO_NOTIFICATION_COVERED), with the wait it is stated for if any (H6-1), unless a statement
- * of the episode already holds it open as long (one naming no wait, or the same wait), so the notice stays owed
- * after its run moves on while this incident is open.
- */
-const covered = (
-  ports: Pick<NoticePorts, "db" | "audit">,
-  incident: Incident,
-  state: NoticeState,
-  messageId: string | null,
-): Decision<NoticeDelivery> => {
-  return allow(ReasonCode.OUTBOX_DUPLICATE_SUPPRESSED, { state, messageId, created: false, redelivery: false });
-};
+/** The episode's notice already covers the incident: nothing more is delivered. */
+const covered = (state: NoticeState, messageId: string | null): Decision<NoticeDelivery> =>
+  allow(ReasonCode.OUTBOX_DUPLICATE_SUPPRESSED, { state, messageId, created: false, redelivery: false });
 
 /**
  * Delivers an open incident's notice, at most once per episode and CEO generation, and is asked on every
@@ -512,7 +395,7 @@ export const deliverIncident = (ports: NoticePorts, incident: Incident): Decisio
       : deliveries.some((delivery) => UNSETTLED.has(delivery.status)) ? "ENQUEUED"
         : deliveries.some((delivery) => delivery.status === "ACKED") ? "ACKED" : "REJECTED";
     const live = deliveries.find((delivery) => UNSETTLED.has(delivery.status));
-    if (live) return covered(ports, incident, "ENQUEUED", live.messageId);
+    if (live) return covered("ENQUEUED", live.messageId);
     const ceo = ports.bindings.active(roleKeyFor(Role.CEO));
     if (!ceo) {
       return deny(ReasonCode.GATE_AUTHORITY_DENIED, "no CEO binding can receive the notice", {
@@ -525,7 +408,7 @@ export const deliverIncident = (ports: NoticePorts, incident: Incident): Decisio
     if (redelivery) {
       const toCurrent = deliveries.find((delivery) => delivery.generation === ceo.bindingGeneration);
       if (toCurrent || !rule.redeliverToNewCeo) {
-        return covered(ports, incident, state, (toCurrent ?? deliveries.at(-1))?.messageId ?? null);
+        return covered(state, (toCurrent ?? deliveries.at(-1))?.messageId ?? null);
       }
     }
     // Beside a backlog notice to this generation, under its own key: replaying that key would name the backlog again.
@@ -544,8 +427,6 @@ export const deliverIncident = (ports: NoticePorts, incident: Incident): Decisio
           incidentClass: incident.cls,
           correlation: status.correlation,
           episode: incident.episode,
-          ...(incident.settlesOnProgress === true ? { settlesOnProgress: true } : {}),
-          ...(incident.waitEpisode !== undefined ? { waitEpisode: incident.waitEpisode } : {}),
           ...(redelivery ? { redelivery: true } : {}),
         },
       });
@@ -572,10 +453,6 @@ export const deliverIncident = (ports: NoticePorts, incident: Incident): Decisio
       messageId: row.messageId,
       generation: ceo.bindingGeneration,
       redelivery,
-      // H5-1 — the delivering incident's own statement of its episode, as `episodeHeldOpenOnProgress` reads it.
-      ...(incident.settlesOnProgress === true ? { settlesOnProgress: true } : {}),
-      // H6-1 — and the wait it is stated for, whose end ends that statement.
-      ...(incident.waitEpisode !== undefined ? { waitEpisode: incident.waitEpisode } : {}),
     };
     const delivery = { kind: rule.record, runId: incident.runId, roleKey: ceo.roleKey, sessionId: ceo.sessionId };
     const recorded = ports.audit.record({ ...delivery, evidence: { ...identity, ...(incident.record ?? withoutWhy(payload)) } });
@@ -586,45 +463,8 @@ export const deliverIncident = (ports: NoticePorts, incident: Incident): Decisio
     return allow(ReasonCode.OK, { state: "ENQUEUED", messageId: row.messageId, created: true, redelivery });
   });
 
-/** Every deferred notice whose incident is still open (`resolutionOf`), delivered once. */
-export const retryDeferredNotices = (ports: NoticePorts): Array<{ correlation: string; episode: string; delivery: Decision<NoticeDelivery> }> => {
-  const results: Array<{ correlation: string; episode: string; delivery: Decision<NoticeDelivery> }> = [];
-  for (const row of ports.db.all<{ run_id: string | null; evidence_json: string }>(
-    `SELECT run_id, evidence_json FROM audit_events WHERE kind = ? ORDER BY event_id`,
-    [CEO_NOTIFICATION_DEFERRED],
-  )) {
-    let deferred: unknown;
-    try {
-      deferred = JSON.parse(row.evidence_json);
-    } catch {
-      continue;
-    }
-    if (!isRecord(deferred)) continue;
-    const cls = deferred["incidentClass"];
-    const subject = deferred["subject"];
-    const episode = deferred["episode"];
-    if (typeof cls !== "string" || !(cls in CLASS_RULES) || typeof subject !== "string" || typeof episode !== "string") continue;
-    const opened = deferred["openedEventId"];
-    const incident: Incident = {
-      cls: cls as IncidentClass,
-      subject,
-      runId: row.run_id,
-      episode,
-      openedEventId: typeof opened === "number" ? opened : null,
-      payload: {
-        ...(isRecord(deferred["evidence"]) ? deferred["evidence"] : {}),
-        ...(typeof deferred["detail"] === "string" ? { whyItMatters: deferred["detail"] } : {}),
-      },
-    };
-    const status = noticeStatus(ports, incident);
-    if (status.state !== "NOT_ENQUEUED") continue;
-    results.push({ correlation: status.correlation, episode, delivery: deliverIncident(ports, incident) });
-  }
-  return results;
-};
-
 /**
- * A notification no incident states (a direct `ProductionGate.notify`): keyed by its payload, as before.
+ * A notification no incident states (a stall of the Buzz mention path, for one): keyed by its payload.
  * A refused enqueue is reported, never dropped: the caller is told and nothing claims a notice was sent.
  */
 export const enqueueAdHocNotice = (

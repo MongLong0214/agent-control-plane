@@ -27,33 +27,21 @@ afterAll(() => {
 });
 
 const RUNNER = `
-import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
-import { generateKeyPairSync } from "node:crypto";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { main } from ${JSON.stringify(join(ROOT, "src/daemon/agentcpd.ts"))};
 import { ControlPlane, defaultConfig } from ${JSON.stringify(join(ROOT, "src/app/control-plane.ts"))};
-import { systemClock } from ${JSON.stringify(join(ROOT, "src/core/clock.ts"))};
 import { Role, SessionLifecycle } from ${JSON.stringify(join(ROOT, "src/domain/types.ts"))};
-import { ScriptedAdapter } from ${JSON.stringify(join(ROOT, "tests/helpers/scripted-adapter.ts"))};
-import { HeadlessRuntimeDouble } from ${JSON.stringify(join(ROOT, "tests/helpers/headless-runtime.ts"))};
 
-class StartupAdapter extends ScriptedAdapter { isProduction = true; }
 const [mode, root] = process.argv.slice(2);
 const stateRoot = join(root, ".agent-control-plane");
 const config = {
   ...defaultConfig(stateRoot),
-  adapters: [new HeadlessRuntimeDouble(systemClock, "claude"), new StartupAdapter(systemClock, "gpt")],
-  ctoPreference: { provider: "claude", model: "scripted-cto", effort: null },
 };
 
 if (mode === "seed") {
-  const credentials = join(stateRoot, "credentials");
-  mkdirSync(credentials, { recursive: true, mode: 0o700 });
-  chmodSync(credentials, 0o700);
-  const key = join(credentials, "github-app.private-key.pem");
-  writeFileSync(key, generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs1", format: "pem" }), { mode: 0o600 });
-  writeFileSync(join(credentials, "github-app.env"), ["GITHUB_APP_ID=4586878", "GITHUB_APP_INSTALLATION_ID=153553922", "GITHUB_APP_PRIVATE_KEY_PATH=" + key].join("\\n"), { mode: 0o600 });
   // The one hermes setting, for notices and questions alike: the fake one.
+  mkdirSync(stateRoot, { recursive: true, mode: 0o700 });
   writeFileSync(join(stateRoot, "settings.json"), JSON.stringify({ hermes: process.env.FAKE_HERMES }));
   const cp = new ControlPlane(config);
   const project = cp.projects.register({ name: "work-test", projectId: "p1" });
@@ -249,7 +237,7 @@ describe("a question to the owner and its answer (PRD §13.3)", () => {
     expect(good.stdout, good.stderr).toContain("w1 open at publish, open step w1.5");
     const repeated = await work(["answer", "good", "--written", written]);
     expect(repeated.stdout).toContain("w1.4 was already closed with good");
-    const copy = join(root, ".agent-control-plane", "asks", "w1.4", "cover.txt");
+    const copy = join(root, ".agent-control-plane", "asks", "w1.4", "files", "cover.txt");
     const approved = (JSON.parse((await work(["show", "w1", "--json", "--full"])).stdout) as { vars: Record<string, unknown> }).vars["approved_file"];
     expect(approved).toBe(copy);
     expect(readFileSync(copy, "utf8")).toBe("version 2");

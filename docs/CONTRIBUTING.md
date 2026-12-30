@@ -3,10 +3,8 @@
 This repository has no published license grant. Ask
 the repository owner before relying on contribution or reuse terms.
 
-Before proposing a change, read the normative [PRDs](prd/), the
-[closeout review](review/AGENT_CONTROL_PLANE_v1.0_FINAL_IMPLEMENTATION_CLOSEOUT_REVIEW.md),
-and [current status](STATUS.md). Keep a change tied to a tracked finding or documented
-requirement, and state what live evidence it does not create.
+Before proposing a change, read the [flow engine PRD](prd/FLOW_ENGINE_PRD.md). Keep a change tied
+to a tracked finding or documented requirement, and state what live evidence it does not create.
 
 Run what CI runs:
 
@@ -19,9 +17,8 @@ changing number must derive it from a command, query, or generated artifact. A t
 passes after its enforcement is removed is not adequate regression evidence; say which
 assertion fails when you check that negative control.
 
-Do not represent a local test, fixture, modelled adapter, or template as live GitHub, Buzz,
-Telegram, launchd, provider, or owner evidence. Those claims require the live evidence and
-owner-controlled configuration described in [STATUS.md](STATUS.md).
+Do not represent a local test, fixture or template as live GitHub, Buzz, Telegram, launchd,
+provider, or owner evidence. Those claims require the live evidence itself.
 
 ## A test is worth what it refuses, not what it asserts
 
@@ -45,11 +42,9 @@ Where a property is protected by more than one mechanism — a primary and a bac
 must bind to each **separately**. For every layer there must be at least one test that fails when
 **only that layer** is removed.
 
-Otherwise redundancy hides its own failure. #494 is the worked example: candidate containment has
-a primary fence in the trusted wrapper and a secondary reap in TypeScript, and the containment
-tests are satisfied by either. Removing the primary alone leaves every test green. The system
-would quietly fall back to a single mechanism, and nobody would learn that until the day the
-backstop failed too — which is the outcome CP-HI-08 exists to prevent.
+Otherwise redundancy hides its own failure: when tests are satisfied by either layer, removing one
+alone leaves every test green, the system quietly falls back to a single mechanism, and nobody
+learns that until the day the backstop fails too.
 
 The acceptance criterion is a table, because it is checkable:
 
@@ -59,37 +54,6 @@ The acceptance criterion is a table, because it is checkable:
 | remove layer B only | some named test fails |
 
 A defence whose layers cannot be told apart is one defence wearing two names.
-
-#### Known exception: candidate containment
-
-The primary fence in the trusted wrapper (`fence_descendants`) is **unproved**, and stays that
-way deliberately. Removing its kill leaves every test green; the TypeScript identity reap is a
-secondary backstop that satisfies each end-to-end assertion on its own.
-
-Three end-to-end designs and three function-level designs were measured before this was written:
-
-- **end-to-end cannot separate them.** A descendant cannot be forked (`RLIMIT_NPROC` refuses it
-  by design), and the TypeScript kill always lands inside the wrapper's one-second wait loop, so
-  the fence's failure never becomes observable. The third design passed even with *both* layers
-  deleted — it was watching the process exit on its own, and would have shipped as false coverage.
-- **function-level cannot separate them either.** The fence can be called directly, but its
-  process discovery assumes the wrapper's own fork topology and does not find processes created
-  outside it. With its kill removed it still reported success, because it had discovered nothing
-  to reap.
-- **a seam was rejected, not overlooked.** Isolating the primary would need a way to disable the
-  secondary. A switch that turns containment off exists in the production path too, and
-  containment that can be disabled is eventually run disabled. The cost of satisfying the rule
-  would create the failure the rule is written against.
-
-So this pair is exempt, and the exemption is a decision rather than an omission.
-
-**This exception expires.** It holds only while the fence's process discovery is bound to the
-wrapper's own fork topology. That is a design fact, not a law: if discovery is ever changed to
-accept an arbitrary set of pids, the function-level test becomes possible and this exemption is
-void. Whoever makes that change can lift this, and should.
-
-What restores the rule here is therefore a change to how the fence discovers processes — not
-another test.
 
 #### Known gap: peer identity is registry-level, not kernel-level
 
@@ -106,8 +70,7 @@ this machine. `src/core/peercred.ts` and `native/peercred/` now exist and build 
 not the same event as the gap below closing — see the next paragraph.
 
 This pointed at #450 until that issue was closed on 2026-08-15 with the work unfinished. An expiry
-condition hanging off a closed ticket expires by accident — the same defect #538 fixed one layer
-down, where `STATUS.md` listed six closed issues as live work still owed.
+condition hanging off a closed ticket expires by accident.
 
 The weaker property covers what the absorption was for — rebinding after a daemon restart, and
 actors the daemon did not spawn are both registry questions. It would not stop an adversary, and
@@ -129,33 +92,6 @@ The start-time pairing is not thrown away when that day comes — kernel proof s
 rather than replacing it, because the two answer different questions. #450's closure is not being
 reversed here: that decision was the owner's. What does not follow from it is that the property now
 holds, so the remaining work is tracked in #539 and this paragraph points there.
-
-#### Known gap: the bootstrap activation half of `repositoryRole` is unproven
-
-`ciWorkflows` entries carry a `repositoryRole` (#512), and three sites consume it. Two are proven by
-mutation: `declaredPostMergeChecks` and `assertTrustedWorkflowCheck` each go red in
-`tests/scenarios/finalizer.test.ts` when the role is dropped from them.
-
-The third, `validateFactoryProvenance`'s `missingCi` in `src/bootstrap/activation.ts`, is not. The
-input that separates the two behaviours needs a **two-repository bootstrap activation**: a manifest
-declaring a check for one role only, and a factory result covering both repositories. Nothing
-smaller reaches it — a role the manifest does not declare is refused by manifest validation, and a
-role the factory result does not cover is refused earlier with `COVERAGE_INCOMPLETE`. Building it
-means a bootstrap plan whose `githubOperations` cover both repositories, receipts matching that plan
-exactly, local bindings for both, and a candidate snapshot for both. That fixture does not exist,
-and no test exercises multi-repository bootstrap at all.
-
-So this one rests on a correctness argument rather than a verified one: the change makes activation
-resolve a workflow through its own role, the same way required verification commands are resolved
-eight lines above it, and the cross product it replaces cannot be satisfied by any two repositories
-whose CI differs. That reasoning is exactly what this document says not to trust on its own, which
-is why it is recorded here instead of left implicit.
-
-**This gap expires** when a two-repository bootstrap fixture exists — whoever builds one for any
-reason should point this mutation at it. Until then the activation site is unverified, and green
-there proves the single-repository path only.
-
-
 
 ### What went wrong while building these checks
 
@@ -189,16 +125,10 @@ The common thread is that all four report success for something they did not exa
 is a claim about what it looked at, and the dangerous failure is not a wrong answer but a
 confident answer about nothing.
 
-**A passing suite is not evidence about infrastructure the suite does not use.** While localising a
-live `ISOLATION_LOST`, the owner-provisioned reviewer egress at `~/.agent-control-plane/egress/` was
-ruled out twice on bad grounds: first because the files exist, then because
-`tests/unit/reviewer-egress.test.ts` passes. The second is the worse error and was made while
-correcting the first. That suite calls `makeFixture()`, which builds **its own** proxy in a temporary
-directory — it never touches the owner's. Ten green tests said the mechanism works and said nothing
-about the deployment.
-
-Settling it took one probe that acquired a lease against the real profile and measured the round
-trip: allowlisted `200`, non-allowlisted `403`. That is what ruling something out costs.
+**A passing suite is not evidence about infrastructure the suite does not use.** An owner-provisioned
+proxy was once ruled out twice on bad grounds: first because its files existed, then because its tests
+passed. Those tests built **their own** proxy in a temporary directory and never touched the owner's.
+Settling it took one probe against the real one. That is what ruling something out costs.
 
 Exclusions deserve more suspicion than confirmations, and for a structural reason: a wrong
 confirmation gets caught at the next step that depends on it, while a wrong exclusion removes a

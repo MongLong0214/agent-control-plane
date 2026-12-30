@@ -214,17 +214,6 @@ class RunStateTransitionAuthorityToken {
 
 export type RunStateTransitionAuthority = RunStateTransitionAuthorityToken;
 
-export interface EvidenceArtifactInsert {
-  artifactId: string;
-  runId: string;
-  kind: string;
-  digest: string;
-  candidateSnapshotDigest: string | null;
-  contentJson: string;
-  producedBy: string;
-  createdAt: string;
-}
-
 /** The first two admissions must succeed before the marker can cover the state update. */
 export interface RunStateTransitionWork<T> {
   /** The only row and target state for which this operation may raise the marker. */

@@ -1,31 +1,4 @@
-import { Role, type RoleBinding } from "./types.ts";
-
-/** A provider and model a role runs on, fixed rather than chosen by coverage or an adapter's default. */
-export interface FixedRoleRuntime {
-  readonly provider: string;
-  readonly model: string;
-}
-
-/**
- * Roles whose runtime is fixed. A run's BOOTSTRAP_CTO (#246, RF PRD:156) runs on Claude Opus.
- * A task's WORKER (#512) runs on Claude Opus, or on GPT 6.2 Sol (CEO decision 129edfa1; owner
- * instruction of 2026-10-19). The caller names the provider. Nothing is substituted or defaulted.
- * Claude's own default worker model (Sonnet) is not Opus, and GPT's default worker model (Luna)
- * is not 6.2 Sol.
- *
- * Every writer that constitutes a session for one of these roles reads this table — staffing at
- * provisioning, continuity at a WORKER's failover and restoration — and none substitutes a
- * provider or model from outside it. A provider the table does not list for the role is uncovered,
- * not moved onto one it does, and one listed provider is not swapped for the other. Continuity
- * constitutes no session for a BOOTSTRAP_CTO at all: it is recovered on its own session (#246 C1b).
- */
-export const FIXED_ROLE_RUNTIME: Readonly<Partial<Record<Role, readonly FixedRoleRuntime[]>>> = Object.freeze({
-  [Role.BOOTSTRAP_CTO]: Object.freeze([Object.freeze({ provider: "claude", model: "opus" })]),
-  [Role.WORKER]: Object.freeze([
-    Object.freeze({ provider: "claude", model: "opus" }),
-    Object.freeze({ provider: "gpt", model: "gpt-6.3-astra" }),
-  ]),
-});
+import type { RoleBinding } from "./types.ts";
 
 /**
  * A model the owner retired: since 2026-12-12 every GPT model but `gpt-6.3-astra` (earlier: `gpt-6.1-*`, 2026-11-21).

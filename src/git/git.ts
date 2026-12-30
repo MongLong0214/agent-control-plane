@@ -280,9 +280,6 @@ export const tryRevParse = async (
 export const toplevel = async (cwd: string): Promise<string> =>
   (await git(cwd, ["rev-parse", "--show-toplevel"])).stdout.trim();
 
-export const currentBranch = async (cwd: string): Promise<string> =>
-  (await git(cwd, ["rev-parse", "--abbrev-ref", "HEAD"])).stdout.trim();
-
 export const remoteUrl = async (cwd: string, remote = "origin"): Promise<string | null> => {
   const out = await git(cwd, ["remote", "get-url", remote], { allowFailure: true });
   return out.exitCode === 0 ? out.stdout.trim() : null;

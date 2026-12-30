@@ -129,15 +129,6 @@ export interface McpMutationRequest {
   answersInFlight?: boolean;
 }
 
-/** What the request a progress notice answers carried, and the way back to its caller. */
-export interface ProgressCarrier {
-  _meta?: { progressToken?: string | number };
-  sendNotification: (notification: {
-    method: "notifications/progress";
-    params: { progressToken: string | number; progress: number; message: string };
-  }) => Promise<void>;
-}
-
 /**
  * MCP request identity preserves string bytes, including CR/LF. Artifact canonicalJson
  * intentionally normalizes newlines and must not be used for mutation request identity.

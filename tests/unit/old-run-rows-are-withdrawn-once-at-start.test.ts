@@ -31,9 +31,15 @@ it("withdraws the old run rows once at start, and leaves the rows that name no r
   h.cp.db.run(`UPDATE outbox SET status = 'SENT', sent_at = ? WHERE message_id = ?`, [h.clock.nowIso(), sent]);
   const notice = enqueueAdHocNotice(h.cp, NotificationKind.CRITICAL_SYSTEM_FAILURE, null, { whyItMatters: "names no run" });
   if (!notice.allowed) throw new Error(notice.message);
+  // A CEO notice about one of the old runs goes with them; an owner's message that names one stays.
+  const runNotice = enqueueAdHocNotice(h.cp, NotificationKind.CRITICAL_SYSTEM_FAILURE, run.runId, { whyItMatters: "names a run" });
+  if (!runNotice.allowed) throw new Error(runNotice.message);
+  const owner = h.cp.outbox.enqueue({ idempotencyKey: "owner-names-run", roleKey: run.roleKey, bindingGeneration: run.generation,
+    targetSessionId: run.sessionId, runId: run.runId, kind: MessageKind.OWNER_MESSAGE, payload: { text: "about that run" } });
+  if (!owner.allowed) throw new Error(owner.message);
   const statusOf = (id: string) => h.cp.db.get<{ status: string; reason_code: string | null }>(
     `SELECT status, reason_code FROM outbox WHERE message_id = ?`, [id]);
-  const kept = h.cp.db.get<{ message_id: string }>(`SELECT message_id FROM outbox WHERE run_id IS NULL`)!.message_id;
+  const kept = h.cp.db.get<{ message_id: string }>(`SELECT message_id FROM outbox WHERE run_id IS NULL AND kind = 'CEO_NOTIFICATION'`)!.message_id;
 
   const first = new Daemon(h.cp, { stateDir: tempDir("acp-old-run-rows-") });
   try {
@@ -41,8 +47,9 @@ it("withdraws the old run rows once at start, and leaves the rows that name no r
     expect(statusOf(pending)).toEqual({ status: "REJECTED", reason_code: OLD_RUN_ROW_WITHDRAWN });
     expect(statusOf(sent)).toEqual({ status: "REJECTED", reason_code: OLD_RUN_ROW_WITHDRAWN });
     expect(statusOf(kept)?.status).toBe("PENDING");
+    expect(statusOf(owner.value.messageId)?.status).toBe("PENDING");
     expect(h.cp.db.get<{ n: number }>(
-      `SELECT COUNT(*) AS n FROM outbox WHERE run_id IS NOT NULL AND status IN ('PENDING', 'IN_FLIGHT', 'SENT')`,
+      `SELECT COUNT(*) AS n FROM outbox WHERE run_id IS NOT NULL AND kind <> 'OWNER_MESSAGE' AND status IN ('PENDING', 'IN_FLIGHT', 'SENT')`,
     )?.n).toBe(0);
     expect(h.cp.audit.byKind(OLD_RUN_ROW_WITHDRAWN)).toHaveLength(1);
   } finally {
