@@ -249,7 +249,7 @@ describe("a question to the owner and its answer (PRD §13.3)", () => {
     expect(good.stdout, good.stderr).toContain("w1 open at publish, open step w1.5");
     const repeated = await work(["answer", "good", "--written", written]);
     expect(repeated.stdout).toContain("w1.4 was already closed with good");
-    const copy = join(root, ".agent-control-plane", "asks", "w1.4", "cover.txt");
+    const copy = join(root, ".agent-control-plane", "asks", "w1.4", "files", "cover.txt");
     const approved = (JSON.parse((await work(["show", "w1", "--json", "--full"])).stdout) as { vars: Record<string, unknown> }).vars["approved_file"];
     expect(approved).toBe(copy);
     expect(readFileSync(copy, "utf8")).toBe("version 2");

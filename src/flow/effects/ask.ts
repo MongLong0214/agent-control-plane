@@ -73,11 +73,14 @@ const regularFile = (value: unknown): string | null => {
   }
 };
 
-/** The helper: its pid and start time first, then `hermes send`, then the exit code and that time, each by rename. */
+/**
+ * The helper: its pid and start time first, then `hermes send`, then the exit code and the time hermes said it was sent, each
+ * by rename. That time is the question's: an answer written before it, while the send ran included, is not its answer.
+ */
 const HELPER = [
   `printf '%s %s\\n' "$$" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > pid.tmp && mv pid.tmp pid`,
   `"$1" send --to telegram --quiet < message.txt > out.log 2>&1`,
-  `printf '%s %s\\n' "$?" "$(cut -d' ' -f2 pid)" > sent.tmp && mv sent.tmp sent`,
+  `code=$?; printf '%s %s\\n' "$code" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > sent.tmp && mv sent.tmp sent`,
 ].join("\n");
 
 export const askHandler = ({ stateDir, hermes, ledger }: {
@@ -141,7 +144,9 @@ const prepare = (dir: string, effect: EngineEffect, title: string): Prepared => 
   let attach: string | null = null;
   let what: string;
   if (file !== null) {
-    const copied = join(dir, basename(file));
+    // A folder of its own: a file named like one of the ask's own (message.txt, sent) is not overwritten by them.
+    mkdirSync(join(dir, "files"), { recursive: true });
+    const copied = join(dir, "files", basename(file));
     copyFileSync(file, copied);
     copy = copied;
     if (statSync(copied).size > MAX_ATTACHMENT_BYTES) what = `${basename(file)}: 50MB를 넘어 첨부하지 못했습니다. 파일: ${copied}`;
@@ -153,7 +158,8 @@ const prepare = (dir: string, effect: EngineEffect, title: string): Prepared => 
     const text = typeof value === "string" ? value : JSON.stringify(value, null, 2);
     copy = text;
     if (text.length > LONGEST_TEXT) {
-      attach = join(dir, `${name}.txt`);
+      mkdirSync(join(dir, "files"), { recursive: true });
+      attach = join(dir, "files", `${name}.txt`);
       writeFileSync(attach, text);
       what = `${name}.txt (첨부, ${text.length}자)`;
     } else {
