@@ -64,7 +64,7 @@ describe("flows and settings from the default branch", () => {
     const built = value(w.step("no CI", "onward"));
     w.pull(7, { headRefName: `feat/w${built.id}`, checks: null });
     await w.pass();
-    expect(w.item(built.id).node).toBe("landing");
+    expect(w.item(built.id).node).toBe("merge");
   });
 
   it("keeps the copy while GitHub cannot be read, and with none yet uses the shipped flow, the first step saying so once", async () => {
@@ -121,7 +121,7 @@ describe("flows and settings from the default branch", () => {
     const built = value(w.step("ci none stays", "straight"));
     w.pull(7, { headRefName: `feat/w${built.id}`, checks: null });
     await w.pass();
-    expect(w.item(built.id).node).toBe("landing");
+    expect(w.item(built.id).node).toBe("merge");
     // Fixed on the branch: used again, nothing more said.
     w.files["flows/code.yaml"] = codeWith("onward");
     await w.pass();

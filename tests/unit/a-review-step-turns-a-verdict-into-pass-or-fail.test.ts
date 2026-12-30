@@ -43,7 +43,7 @@ const setup = (reviewer: Reviewer) => {
   const github = new GhEngineGitHub(fakeMergeExec(gh, calls));
   const runner = () => world.runner({
     review: reviewHandler({ db: world.db, ledger: world.ledger, stateDir: world.stateDir, github, reviewer, tellCto: (step, project, text) => world.ledger.tellCto(step, project, text) }),
-    merge: mergeHandler({ db: world.db, ledger: world.ledger, settings: (checkout) => world.settings.forCheckout(checkout), github }),
+    merge: mergeHandler({ db: world.db, ledger: world.ledger, settings: (id) => world.settings.forRepository(id), github }),
   });
   return { world, gh, calls, runner };
 };

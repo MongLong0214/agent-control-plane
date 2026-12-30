@@ -44,7 +44,7 @@ export const engineWorld = ({ clock = systemClock as Clock | ManualClock } = {})
   const open = () => {
     const db = new Db(path);
     const flows = new FlowSource({ db, onProblem: (problem) => problems.push(problem) });
-    return { db, ledger: new WorkLedger({ db, clock, audit: new AuditLog(db, clock), flows }), settings: new ProjectSettings({ db }) };
+    return { db, ledger: new WorkLedger({ db, clock, audit: new AuditLog(db, clock), flows }), settings: new ProjectSettings({ db, configDir: null }) };
   };
   let current = open();
   const now = clock.nowIso();

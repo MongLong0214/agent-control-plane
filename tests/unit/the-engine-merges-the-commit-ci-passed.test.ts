@@ -42,7 +42,7 @@ const setup = (pull: Partial<MergePull> = {}, more: Partial<MergeGitHub> = {}) =
     before?.(args);
     return mergeAnswer(gh, args);
   };
-  const runner = () => world.runner({ merge: mergeHandler({ db: world.db, ledger: world.ledger, settings: (checkout) => world.settings.forCheckout(checkout), github: new GhEngineGitHub(exec) }) });
+  const runner = () => world.runner({ merge: mergeHandler({ db: world.db, ledger: world.ledger, settings: (id) => world.settings.forRepository(id), github: new GhEngineGitHub(exec) }) });
   return {
     world, gh, calls, runner,
     pull: () => gh.repositories["acme/widget"]![0]!,
