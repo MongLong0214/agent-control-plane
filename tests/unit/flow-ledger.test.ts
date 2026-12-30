@@ -294,10 +294,10 @@ describe("a code item through the ledger", () => {
     const item = atBuild(h);
     const before = snapshot(h.db, WORK_TABLES);
     const late = h.ledger.done(`w${item.id}.1`, "many");
-    expect(late).toMatchObject({ allowed: false, reasonCode: "CONFLICT", message: "w1.1 is not open; the open step is w1.2" });
+    expect(late).toMatchObject({ allowed: false, reasonCode: "CONFLICT", message: "w1.1 is not open; it ended with one at 2026-12-30T00:00:00.000Z; the open step is w1.2" });
     expect(snapshot(h.db, WORK_TABLES)).toBe(before);
     expect(h.db.all<{ evidence_json: string }>("SELECT evidence_json FROM audit_events WHERE kind = 'WORK_LATE_RESULT'").map((row) => JSON.parse(row.evidence_json))).toEqual([
-      { item: "w1", step: "w1.1", outcome: "many", reason: "w1.1 is not open; the open step is w1.2" },
+      { item: "w1", step: "w1.1", outcome: "many", reason: "w1.1 is not open; it ended with one at 2026-12-30T00:00:00.000Z; the open step is w1.2" },
     ]);
   });
 
@@ -587,7 +587,7 @@ describe("flow files", () => {
     expect(!refused.allowed && refused.message).toContain("flow code is unavailable");
     expect(snapshot(h.db)).toBe(before);
     writeFileSync(join(override(h), "code.yaml"), `${CODE_FLOW}\n`);
-    expect(value(restarted.observePr(item.id, { pr: 7, head: "h1", draft: false, verdict: "pass" })).node).toBe("landing");
+    expect(value(restarted.observePr(item.id, { pr: 7, head: "h1", draft: false, verdict: "pass" })).node).toBe("merge");
   });
 });
 

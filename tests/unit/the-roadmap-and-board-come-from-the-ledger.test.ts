@@ -444,7 +444,7 @@ describe("the board (PRD §13.18)", () => {
         } else if (node === "ci") {
           kind = "ci";
           value(h.ledger.observePr(one.id, { pr: one.pr!, head: `h${op}`, draft: false, verdict: pick(["pass", "fail", "conflict"]) }));
-        } else if (node === "landing") {
+        } else if (node === "merge") {
           kind = "merged";
           value(h.ledger.observePr(one.id, { pr: one.pr!, head: `h${op}`, draft: false, verdict: "merged" }));
         } else {
