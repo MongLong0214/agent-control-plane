@@ -79,6 +79,17 @@ const CODEX_SANDBOX = [
   "-c", 'approval_policy="never"',
 ];
 
+/**
+ * The engine's own run of a reproduction, in the same codex sandbox: writes only in the worktree and in /tmp, where ACP's
+ * own tests make their private HOME; network on, since a daemon's unix socket needs it. ACP's state and the temporary
+ * directory point into the worktree, so nothing reaches the live ACP.
+ */
+export const REPRO_SANDBOX = [
+  "-c", 'sandbox_mode="workspace-write"',
+  "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
+  "-c", "sandbox_workspace_write.network_access=true",
+];
+
 /** Claude Code's own sandbox for its shell, edits only inside the working directory, nothing that would ask. */
 const CLAUDE_SETTINGS = JSON.stringify({
   sandbox: { enabled: true, failIfUnavailable: true, autoAllowBashIfSandboxed: true, allowUnsandboxedCommands: false },

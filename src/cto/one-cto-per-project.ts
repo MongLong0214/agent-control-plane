@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { realpathSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { promisify } from "node:util";
 
 import { readProcessArgv, readProcessStartToken } from "../core/process-argv.ts";
@@ -13,14 +13,16 @@ import { readProcessArgv, readProcessStartToken } from "../core/process-argv.ts"
  *
  * A live process belongs to a project's CTO role when any of these holds, however it was started:
  *   - it is a claude process whose argv resumes or names one of the role's conversation ids;
- *   - it is an interactive claude process whose working directory is one of the project's checkouts;
  *   - it is the bound session's OS process (`sessions.os_pid` with its recorded start).
+ * An interactive session that only shares the project's folder is not a second CTO: the owner and other tools work
+ * there too. A conversation the role moved away from, still finishing its jobs (`cto_handovers`), is not counted either.
  *
  * What a process is, and what it was asked to do, is read from its real argv, one element at a time
  * (`CtoProcessReader.argv`, the kernel's own copy), rather than from `ps`'s whitespace-joined text: prompt text
  * such as "Explain how -p works" or one that quotes `--resume <uuid>` is a single element and is never a
  * flag. `ps` supplies only the table and the start times. A claude-looking process whose argv cannot be
- * read is not guessed at: the snapshot is UNREADABLE.
+ * read is skipped: it names no conversation of ours that can be told, and refusing every launch on this host for a
+ * process nobody can read stopped work for nothing.
  *
  * Runs from source under Node's type stripping (the host scripts import it), so it holds only erasable
  * syntax and node builtins. A read that fails is never an empty table: `snapshotCtoProcesses` says
@@ -48,6 +50,8 @@ export interface CtoRoleScope {
   checkouts: readonly string[];
   /** The bound session's process, as recorded: its pid and the start it was recorded with (lstart text or native token). */
   bound: ReadonlyArray<{ pid: number; startedAt: string | null }>;
+  /** Processes of conversations the role moved away from that are still finishing (`cto_handovers`): never counted. */
+  finishing?: readonly ExpectedProcess[];
 }
 
 /** A process a door expects and so does not count: this pid, and only while it still has this start (lstart text or native token). */
@@ -93,7 +97,7 @@ export interface CtoProcessSnapshot {
   rows: readonly CtoProcess[];
   /** The claude processes among them, by pid, from their real argv. */
   claude: ReadonlyMap<number, ClaudeProcess>;
-  /** Working directory of each interactive claude process this uid owns. */
+  /** Working directory of each interactive claude process this uid owns, where it could be read: evidence only. */
   cwd: ReadonlyMap<number, string>;
   tmux: ReadonlyMap<number, string>;
   startToken: (pid: number) => string | null;
@@ -225,12 +229,6 @@ export const parseClaudeArgv = (argv: readonly string[]): ClaudeProcess | null =
   return { argv: claude, interactive: !(headless || subcommand), conversationIds: [...new Set(conversationIds)] };
 };
 
-const sameDirectory = (observed: string, checkout: string): boolean => {
-  const strip = (path: string): string => (path.length > 1 ? path.replace(/\/+$/, "") : path);
-  if (strip(observed) === strip(checkout)) return true;
-  try { return realpathSync(checkout) === strip(observed); } catch { return false; }
-};
-
 /**
  * The role's live processes, from one snapshot. `expected` names the processes a door expects and does not
  * count (the claimant re-attaching, the old CTO a rotation is replacing). A process is excluded only while
@@ -245,15 +243,14 @@ export const ctoProcessesFor = (
   const wanted = new Set(scope.conversationIds.map((id) => id.toLowerCase()));
   const byPid = new Map(snapshot.rows.map((row) => [row.pid, row]));
   const matches: CtoMatch[] = [];
+  const excused = [...expected, ...(scope.finishing ?? [])];
   for (const row of snapshot.rows) {
     if (row.pid === process.pid) continue;
-    if (expected.some((one) => one.pid === row.pid && (one.startedAt === row.startedAt || one.startedAt === snapshot.startToken(row.pid)))) continue;
+    if (excused.some((one) => one.pid === row.pid && (one.startedAt === row.startedAt || one.startedAt === snapshot.startToken(row.pid)))) continue;
     const claude = snapshot.claude.get(row.pid);
     const named = claude?.conversationIds ?? [];
     const matchedBy: CtoMatch["matchedBy"] = [];
     if (named.some((id) => wanted.has(id))) matchedBy.push("conversation");
-    const cwd = claude?.interactive === true ? snapshot.cwd.get(row.pid) : undefined;
-    if (cwd !== undefined && scope.checkouts.some((checkout) => sameDirectory(cwd, checkout))) matchedBy.push("cwd");
     const bound = scope.bound.find((one) => one.pid === row.pid);
     if (bound !== undefined && (bound.startedAt === null || bound.startedAt === row.startedAt || bound.startedAt === snapshot.startToken(row.pid))) {
       matchedBy.push("bound-pid");
@@ -276,9 +273,9 @@ export const ctoProcessesFor = (
 };
 
 /**
- * Reads the host's processes once. A failure to read the table, a table that does not contain this
- * very process, a process that looks like claude whose argv cannot be read, or a working-directory read
- * that leaves a live interactive claude without an answer is UNREADABLE, never an empty or partial table.
+ * Reads the host's processes once. A failure to read the table, or a table that does not contain this very process, is
+ * UNREADABLE, never an empty table. A claude-looking process whose argv cannot be read is skipped, and working
+ * directories are read only as evidence: neither decides whether a process is the role's.
  */
 export const snapshotCtoProcesses = async (reader: CtoProcessReader): Promise<CtoSnapshotResult> => {
   let rows: CtoProcess[];
@@ -291,23 +288,14 @@ export const snapshotCtoProcesses = async (reader: CtoProcessReader): Promise<Ct
   for (const row of rows) {
     if (row.pid === process.pid || (own !== undefined && row.uid !== own) || !/claude/i.test(row.command)) continue;
     const argv = await reader.argv(row.pid);
-    if (argv === null) {
-      if (await reader.alive(row.pid)) return { ok: false, detail: `argv of pid ${row.pid} was not readable` };
-      continue;
-    }
+    if (argv === null) continue;
     const parsed = parseClaudeArgv(argv);
     if (parsed !== null) claude.set(row.pid, parsed);
   }
   const interactive = [...claude].filter(([, one]) => one.interactive).map(([pid]) => pid);
-  const cwd = new Map<number, string>();
+  let cwd = new Map<number, string>();
   if (interactive.length > 0) {
-    let read: Map<number, string>;
-    try { read = await reader.cwds(interactive); } catch (error) { return { ok: false, detail: `working directories: ${describe(error)}` }; }
-    for (const pid of interactive) {
-      const observed = read.get(pid);
-      if (observed !== undefined) cwd.set(pid, observed);
-      else if (await reader.alive(pid)) return { ok: false, detail: `working directory of claude pid ${pid} was not answered` };
-    }
+    try { cwd = await reader.cwds(interactive); } catch { /* evidence only */ }
   }
   return { ok: true, snapshot: { rows, claude, cwd, tmux: await reader.tmuxPanes(), startToken: (pid) => reader.startToken(pid) } };
 };
@@ -413,6 +401,38 @@ export const processExistsWith = async (
     return true;
   }
 };
+/**
+ * A process's start as a token, on any host: the native token where the addon reads it (macOS), else the kernel's own
+ * start time from `/proc/<pid>/stat` (Linux, in clock ticks since boot), else null. Two calls for one process agree.
+ */
+export const processStartToken = (pid: number): string | null => {
+  const native = readProcessStartToken(pid);
+  if (native !== null || process.platform !== "linux") return native;
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    // The command name may hold spaces and parentheses: the fields after it start at the last ")".
+    const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+    const ticks = fields[19];
+    return ticks !== undefined && /^\d+$/.test(ticks) ? `linux-ticks:${ticks}` : null;
+  } catch {
+    return null;
+  }
+};
+
+/** A process's argv on any host: the kernel's copy through the addon (macOS), else `/proc/<pid>/cmdline` (Linux). */
+export const processArgv = (pid: number): readonly string[] | null => {
+  const native = readProcessArgv(pid);
+  if (native !== null || process.platform !== "linux") return native;
+  try {
+    const raw = readFileSync(`/proc/${pid}/cmdline`, "utf8");
+    const argv = raw.split("\0");
+    if (argv.at(-1) === "") argv.pop();
+    return argv.length > 0 ? argv : null;
+  } catch {
+    return null;
+  }
+};
+
 const processExists = (pid: number): Promise<boolean> => processExistsWith(pid, (one) => { process.kill(one, 0); },
   (one) => run("ps", "/bin/ps", ["-o", "stat=", "-p", String(one)], PS_BUDGET_MS, 64 * 1024));
 
@@ -453,7 +473,7 @@ export const systemCtoProcessReader = (): CtoProcessReader => ({
     // has only just been exec'd, or is being reaped, there is nothing settled to read yet. A read is tried again, a moment apart,
     // before a process is called unreadable; a process that has exited ends the tries.
     for (let attempt = 0; attempt < ARGV_TRIES; attempt += 1) {
-      const argv = readProcessArgv(pid);
+      const argv = processArgv(pid);
       if (argv !== null) return argv;
       if (!(await processExists(pid))) return null;
       await new Promise<void>((resolve) => { setTimeout(resolve, ARGV_RETRY_MS); });
@@ -461,7 +481,7 @@ export const systemCtoProcessReader = (): CtoProcessReader => ({
     return null;
   },
   alive: processExists,
-  startToken: readProcessStartToken,
+  startToken: processStartToken,
 });
 
 // ---------------------------------------------------------------------------
@@ -529,5 +549,8 @@ export const ctoRoleScope = (
       WHERE a.role = 'PRIMARY_CTO' AND a.project_id = ? AND a.status = 'ACTIVE'`,
   ).filter((row) => row.os_pid !== null && Number.isSafeInteger(row.os_pid) && row.os_pid > 1)
     .map((row) => ({ pid: row.os_pid as number, startedAt: row.os_process_started_at }));
-  return { projectId, conversationIds: [...conversationIds], checkouts: [...checkouts], bound };
+  const finishing = rows<{ pid: number | null; start_token: string | null }>(
+    `SELECT pid, start_token FROM cto_handovers WHERE project_id = ? AND finished_at IS NULL`,
+  ).flatMap((row) => (row.pid !== null && row.start_token !== null ? [{ pid: row.pid, startedAt: row.start_token }] : []));
+  return { projectId, conversationIds: [...conversationIds], checkouts: [...checkouts], bound, finishing };
 };

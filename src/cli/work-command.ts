@@ -14,6 +14,7 @@ import { briefText, changesText, type BriefChange, type BriefProject } from "../
 
 export const WORK_USAGE = `agentctl work add "<title>" --project <id|name> [--repo <owner/name>] [--flow code] [--due <time>] [--request -|<text>]
     [--goal "<name>"] [--goal-due <time>] [--issue 12] [--set pr=12]...
+  with --flow project the title is the new project's name and --project may be left out
 agentctl work plan "<title>" --project <id|name> [--goal "<name>"] [--goal-due <time>] [--before w12] [--after w3]... [--issue 12]
     [--flow f] [--repo <owner/name>] [--due <time>] [--request -|<text>]
 agentctl work plan w12 [--before w9]          move a planned item; to the end without --before
@@ -23,7 +24,8 @@ agentctl work list [--project <id|name>] [--waiting owner|ceo|cto] [--all]
 agentctl work show w12 [--full]
 agentctl work edit w12 --request -|<text>
 agentctl work drop w12 [--why "<one line>"]
-agentctl work done w12.3 <outcome> [--set key=value]... [--note "<one line>"]
+agentctl work done w12.3 <outcome> [--set key=value]... [--note "<one line>"] [--written <time the owner wrote it>]
+agentctl work answer good|change --written <time the owner wrote it> [--note "<the owner's words>"]
 agentctl work wait w12.3 --until <time> [--note "<what it waits for>"]
 agentctl work move w12.3 <node> [--why "<one line>"]
 agentctl work problem w12.3 "<what does not work>"
@@ -141,7 +143,7 @@ const str = (value: unknown): string => (value === null || value === undefined ?
 const listTable = (items: Row[]): string =>
   items.length === 0 ? "no items" : pad([
     ["item", "project", "node", "step", "waiting", "pr", "title"],
-    ...items.map((item) => [str(item["item"]), str(item["project"]), str(item["node"]), str(item["step"]), str(item["waiting"]), str(item["pr"]), short(str(item["title"]), 60)]),
+    ...items.map((item) => [str(item["item"]), str(item["project"]), str(item["node"]), str(item["step"]), str(item["waiting"]), str(item["pr"]), short(`${item["repository"] ? `[${str(item["repository"])}] ` : ""}${str(item["title"])}`, 60)]),
   ]);
 
 const showTable = (item: Row): string => {
@@ -150,6 +152,7 @@ const showTable = (item: Row): string => {
   return [
     `${str(item["item"])} ${str(item["title"])}`,
     `project ${str(item["project"])} · flow ${str(item["flow"])} · ${str(item["state"])} at ${str(item["node"])} · waiting ${str(item["waiting"])} · pr ${str(item["pr"])} · due ${str(item["due"])}`,
+    ...(item["repository"] ? [`repository ${str(item["repository"])} · checkout ${str(item["checkout"])}`] : []),
     ...(item["evidence"] ? [`evidence ${str(item["evidence"])}`] : []),
     ...((item["waitsFor"] as string[] | undefined)?.length ? [`waits for ${(item["waitsFor"] as string[]).join(", ")}`] : []),
     "",
@@ -201,16 +204,16 @@ const build = async (args: readonly string[], io: WorkCommandIo): Promise<{ meth
     const p = parse(rest, ["--project", "--repo", "--flow", "--due", "--request", "--goal", "--goal-due", "--issue", "--set"], ["--json"]);
     if (p.positional.length !== 1) throw new Usage("work add takes one title");
     const project = p.one("--project");
-    if (project === undefined) throw new Usage("work add needs --project");
-    const repo = p.one("--repo");
     const flow = p.one("--flow");
+    if (project === undefined && flow !== "project") throw new Usage("work add needs --project");
+    const repo = p.one("--repo");
     const due = p.one("--due");
     const text = await request(p.one("--request"));
     const set = Object.fromEntries(p.all("--set").map(setValue));
     return {
       method: "work.add",
       params: {
-        title: p.positional[0], project, ...(repo ? { repo } : {}), ...(flow ? { flow } : {}), ...(due ? { due } : {}), ...(text ? { request: text } : {}),
+        title: p.positional[0], ...(project ? { project } : {}), ...(repo ? { repo } : {}), ...(flow ? { flow } : {}), ...(due ? { due } : {}), ...(text ? { request: text } : {}),
         ...roadmapParams(p), ...(Object.keys(set).length > 0 ? { set } : {}),
       },
       json: p.flag("--json"),
@@ -279,11 +282,20 @@ const build = async (args: readonly string[], io: WorkCommandIo): Promise<{ meth
     return { method: "work.drop", params: { item: p.positional[0], ...(why ? { why } : {}) }, json: p.flag("--json"), view: "write" };
   }
   if (sub === "done") {
-    const p = parse(rest, ["--set", "--note"], ["--json"]);
+    const p = parse(rest, ["--set", "--note", "--written"], ["--json"]);
     if (p.positional.length !== 2) throw new Usage("work done takes a step and an outcome, like w12.3 ok");
     const set = Object.fromEntries(p.all("--set").map(setValue));
     const note = p.one("--note");
-    return { method: "work.done", params: { step: p.positional[0], outcome: p.positional[1], ...(Object.keys(set).length > 0 ? { set } : {}), ...(note ? { note } : {}) }, json: p.flag("--json"), view: "write" };
+    const written = p.one("--written");
+    return { method: "work.done", params: { step: p.positional[0], outcome: p.positional[1], ...(Object.keys(set).length > 0 ? { set } : {}), ...(note ? { note } : {}), ...(written ? { written } : {}) }, json: p.flag("--json"), view: "write" };
+  }
+  if (sub === "answer") {
+    const p = parse(rest, ["--note", "--written"], ["--json"]);
+    if (p.positional.length !== 1) throw new Usage("work answer takes good or change");
+    const written = p.one("--written");
+    if (!written) throw new Usage("work answer needs --written <time the owner wrote it>");
+    const note = p.one("--note");
+    return { method: "work.answer", params: { outcome: p.positional[0], written, ...(note ? { note } : {}) }, json: p.flag("--json"), view: "write" };
   }
   if (sub === "wait") {
     const p = parse(rest, ["--until", "--note"], ["--json"]);

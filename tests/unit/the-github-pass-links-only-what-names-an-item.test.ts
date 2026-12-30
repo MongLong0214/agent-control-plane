@@ -87,7 +87,7 @@ describe("G3: every repository an open item names is read", () => {
     const item = w.atBuild("login");
     w.pull(7, { headRefName: `feat/w${item.id}`, checks: GREEN });
     await w.pass();
-    expect(w.item(item.id).node).toBe("landing");
+    expect(w.item(item.id).node).toBe("merge");
     value(w.core.bindings.revoke(roleKeyFor(Role.PRIMARY_CTO, { projectId: "p1" }), "test: the CTO is gone"));
     expect(w.reader.repositories().find((repo) => repo.repositoryId === "r1")).toMatchObject({ follow: true });
 
@@ -110,7 +110,7 @@ describe("G3: every repository an open item names is read", () => {
     expect(w.reader.repositories().find((repo) => repo.repositoryId === "r9")).toMatchObject({ projectId: "p1", follow: true });
     w.pull(3, { headRefName: `fix/w${item.id}`, checks: GREEN }, "acme/lib");
     await w.reader.readNow("acme/lib");
-    expect(w.item(item.id)).toMatchObject({ pr: 3, node: "landing" });
+    expect(w.item(item.id)).toMatchObject({ pr: 3, node: "merge" });
   });
 });
 
@@ -127,7 +127,7 @@ describe("G4: mergeable UNKNOWN is read again", () => {
       return undefined;
     });
     await w.pass();
-    expect(w.item(item.id).node).toBe("landing");
+    expect(w.item(item.id).node).toBe("merge");
     expect(reads).toBe(2);
   });
 
@@ -159,7 +159,7 @@ describe("the default branch turns red", () => {
     const reds = () => w.ledger.list({ projectId: "p1" }).filter((one) => one.origin?.startsWith("red:"));
     expect(reds()).toHaveLength(1);
     const first = reds()[0]!;
-    expect(first).toMatchObject({ origin: "red:acme/widget:m1", flow: "code", node: "triage", repositoryId: "r1", state: "open" });
+    expect(first).toMatchObject({ origin: "red:acme/widget:m1", flow: "chore", node: "task", repositoryId: "r1", state: "open" });
     expect(first.request).toContain("expected 1, got 2");
     expect(first.request).toContain("- test: https://github.com/acme/widget/actions/runs/5/job/1");
     const rows = w.db.all<{ kind: string; role_key: string }>("SELECT kind, role_key FROM outbox ORDER BY rowid");

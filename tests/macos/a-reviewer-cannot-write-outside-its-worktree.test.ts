@@ -8,7 +8,8 @@ import { review } from "../../src/flow/review/index.ts";
 import { reviewFixture, type ReviewFixture } from "../process/review-fixture.ts";
 
 /**
- * The reviewer may write in its worktree and nowhere else, by codex's own sandbox. The fake codex makes its writes through
+ * The reviewer may write in its worktree and nowhere else, by codex's own sandbox, and so may the engine's run of a
+ * reproduction. The fake codex makes its writes through
  * the real `codex sandbox` with exactly the sandbox settings the review started it with, so what is measured is that
  * those settings, as codex applies them on this Mac, keep the reviewer in its worktree.
  */
@@ -42,5 +43,19 @@ describe("a reviewer", () => {
     const [call] = f.calls();
     expect(call!.writes).toEqual({ "inside.txt": true, [outside]: false, [temporary]: false, [slashTmp]: false, [join(f.checkout, "value.txt")]: false });
     expect([outside, temporary, slashTmp].filter((path) => existsSync(path))).toEqual([]);
+  });
+
+  it.skipIf(realCodex === null)("and the engine runs its reproduction in the same sandbox: in its worktree, not outside it", async () => {
+    mkdirSync(join(process.env["HOME"]!, ".codex"), { recursive: true });
+    f.commit({ "value.txt": "2\n" }, "value 2");
+    const head = f.pushPr();
+    const outside = join(f.root, "outside-of-a-reproduction.txt");
+    const command = `echo in > inside.txt && test -f inside.txt && echo out > '${outside}'`;
+    f.writePlan({ sandboxWith: realCodex!, codex: [{ reply: { findings: [{ title: "writes", detail: "writes", files: [], command }] } }] });
+    const outcome = await review(f.request(head));
+    expect(outcome).toMatchObject({ done: true, record: { findings: [{ failed: true }] } });
+    if (!outcome.done) return;
+    expect(outcome.record.findings[0]!.tail).toContain("Operation not permitted");
+    expect(existsSync(outside)).toBe(false);
   });
 });

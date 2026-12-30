@@ -4,19 +4,24 @@ import { join } from "node:path";
 import { parse } from "yaml";
 import { z } from "zod";
 
+import { parseGitHubIdentity } from "../core/ids.ts";
 import type { Db } from "../db/database.ts";
+import { copyPath, defaultConfigDir } from "./repo-config.ts";
 
 /**
- * A project's work settings: `<primary checkout>/.agent-control-plane/work.yaml`, optional (docs/prd/FLOW_ENGINE_PRD.md §8).
+ * A repository's work settings: `.agent-control-plane/work.yaml`, optional (docs/prd/FLOW_ENGINE_PRD.md §8). For a GitHub
+ * repository it is read from the copy of its default branch the pull request reader keeps (`repo-config.ts`), none until
+ * it has one; for any other, from its checkout. Each repository's settings are its own.
  *
- *   ci: none          the project has no CI; a pull request with no checks passes
+ *   ci: none          the repository has no CI; a pull request with no checks passes
  *   cto: <project id> another project's CTO does this repository's work
  *   setup: <command>  a shell line a review runs first in each fresh worktree, for example an install
  *   review_minutes: N how long one review reproduction may run; 10 when absent
  *   clean: [<path>]   ignored paths, relative to the repository, the disk clean-up removes whatever their age
+ *   high: [globs]     a pull request that changes a path matching one is reviewed before it merges (`DEFAULT_HIGH` without it)
  *
- * Read like a flow file: again when its mtime or size changes; one that does not read or parse keeps the last good one in
- * use and is reported once per change. No file is no setting.
+ * Read like a flow file: again when its mtime, size or inode changes; one that does not read or parse keeps the last good
+ * one in use and is reported once per change. No file is no setting.
  */
 
 export interface WorkSettings {
@@ -25,9 +30,14 @@ export interface WorkSettings {
   setup?: string | null;
   reviewMinutes?: number | null;
   clean: readonly string[];
+  /** The paths whose change makes a pull request `high` risk; null for `DEFAULT_HIGH`. */
+  high: readonly string[] | null;
 }
 
-export const NO_SETTINGS: WorkSettings = Object.freeze({ ci: null, cto: null, clean: Object.freeze([]) });
+/** Database structure, data deletion and deployment code (the owner, 2026-12-30). */
+export const DEFAULT_HIGH: readonly string[] = Object.freeze(["**/migrations/**", "**/migrations.*", "**/schema.sql", "deploy/**"]);
+
+export const NO_SETTINGS: WorkSettings = Object.freeze({ ci: null, cto: null, clean: Object.freeze([]), high: null });
 
 const schema = z.object({
   ci: z.literal("none").optional(),
@@ -35,78 +45,127 @@ const schema = z.object({
   setup: z.string().trim().min(1).optional(),
   review_minutes: z.number().positive().optional(),
   clean: z.array(z.string().trim().min(1)).optional(),
+  high: z.array(z.string().trim().min(1)).optional(),
 }).strict();
 
-interface Cached {
-  mtimeMs: number;
-  size: number;
-  good: WorkSettings | null;
-}
+type Parsed = { ok: true; settings: WorkSettings } | { ok: false; problem: string };
 
-export class ProjectSettings {
-  readonly #db: Pick<Db, "get">;
-  readonly #onProblem: (problem: string) => void;
-  readonly #cache = new Map<string, Cached>();
-
-  constructor({ db, onProblem = (problem) => process.stderr.write(`work: ${problem}\n`) }: {
-    db: Pick<Db, "get">;
-    onProblem?: (problem: string) => void;
-  }) {
-    this.#db = db;
-    this.#onProblem = onProblem;
+/** The settings a `work.yaml` text holds, or why it does not read. */
+export const parseSettings = (text: string): Parsed => {
+  let raw: unknown;
+  try {
+    raw = parse(text);
+  } catch (error) {
+    return { ok: false, problem: error instanceof Error ? error.message.split("\n")[0]! : String(error) };
   }
-
-  /** The settings in the project's registered primary checkout; none for a project without one. */
-  forProject(projectId: string): WorkSettings {
-    const row = this.#db.get<{ checkout_path: string }>(
-      `SELECT checkout_path FROM repositories
-        WHERE project_id = ? AND repository_role = 'primary' AND retired_at IS NULL AND registration = 'REGISTERED'
-        ORDER BY created_at, repository_id LIMIT 1`,
-      [projectId],
-    );
-    return row ? this.forCheckout(row.checkout_path) : NO_SETTINGS;
+  const parsed = schema.safeParse(raw ?? {});
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0]!;
+    return { ok: false, problem: `${issue.path.join(".") || "settings"}: ${issue.message}` };
   }
-
-  forCheckout(checkout: string): WorkSettings {
-    const path = join(checkout, ".agent-control-plane", "work.yaml");
-    let stat: { mtimeMs: number; size: number };
-    try {
-      const { mtimeMs, size } = statSync(path);
-      stat = { mtimeMs, size };
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-        this.#cache.delete(path);
-        return NO_SETTINGS;
-      }
-      return this.#problem(path, { mtimeMs: -1, size: -1 }, `${path} cannot be read: ${(error as NodeJS.ErrnoException).code ?? "error"}`);
-    }
-    const before = this.#cache.get(path);
-    if (before && before.mtimeMs === stat.mtimeMs && before.size === stat.size) return before.good ?? NO_SETTINGS;
-    let raw: unknown;
-    try {
-      raw = parse(readFileSync(path, "utf8"));
-    } catch (error) {
-      return this.#problem(path, stat, `${path}: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`);
-    }
-    const parsed = schema.safeParse(raw ?? {});
-    if (!parsed.success) {
-      const issue = parsed.error.issues[0]!;
-      return this.#problem(path, stat, `${path}: ${issue.path.join(".") || "settings"}: ${issue.message}`);
-    }
-    const good: WorkSettings = Object.freeze({
+  return {
+    ok: true,
+    settings: Object.freeze({
       ci: parsed.data.ci ?? null,
       cto: parsed.data.cto ?? null,
       setup: parsed.data.setup ?? null,
       reviewMinutes: parsed.data.review_minutes ?? null,
       clean: Object.freeze(parsed.data.clean ?? []),
-    });
-    this.#cache.set(path, { ...stat, good });
-    return good;
+      high: parsed.data.high === undefined ? null : Object.freeze([...parsed.data.high]),
+    }),
+  };
+};
+
+/** Why a `work.yaml` text does not read, or null: also checked before a copy from GitHub keeps it. */
+export const settingsProblem = (text: string): string | null => {
+  const parsed = parseSettings(text);
+  return parsed.ok ? null : parsed.problem;
+};
+
+interface Stat {
+  mtimeMs: number;
+  size: number;
+  ino: number;
+}
+
+interface Cached extends Stat {
+  good: WorkSettings | null;
+}
+
+const same = (a: Stat, b: Stat): boolean => a.mtimeMs === b.mtimeMs && a.size === b.size && a.ino === b.ino;
+
+export class ProjectSettings {
+  readonly #db: Pick<Db, "get">;
+  readonly #configDir: string | null;
+  readonly #onProblem: (problem: string) => void;
+  readonly #cache = new Map<string, Cached>();
+
+  constructor({ db, configDir = defaultConfigDir(db), onProblem = (problem) => process.stderr.write(`work: ${problem}\n`) }: {
+    db: Pick<Db, "get"> & { readonly file?: string };
+    /** Where the copies of GitHub repositories are kept; null reads every repository from its checkout. */
+    configDir?: string | null;
+    onProblem?: (problem: string) => void;
+  }) {
+    this.#db = db;
+    this.#configDir = configDir;
+    this.#onProblem = onProblem;
   }
 
-  #problem(path: string, stat: { mtimeMs: number; size: number }, problem: string): WorkSettings {
+  /** The settings of the project's first registered primary repository; none for a project without one. */
+  forProject(projectId: string): WorkSettings {
+    const row = this.#db.get<{ repository_id: string }>(
+      `SELECT repository_id FROM repositories
+        WHERE project_id = ? AND repository_role = 'primary' AND retired_at IS NULL AND registration = 'REGISTERED'
+        ORDER BY created_at, repository_id LIMIT 1`,
+      [projectId],
+    );
+    return row ? this.forRepository(row.repository_id) : NO_SETTINGS;
+  }
+
+  /** One repository's own settings; none for a repository that is unknown or retired. */
+  forRepository(repositoryId: string): WorkSettings {
+    const row = this.#db.get<{ identity: string; checkout_path: string }>(
+      "SELECT identity, checkout_path FROM repositories WHERE repository_id = ? AND retired_at IS NULL",
+      [repositoryId],
+    );
+    if (!row) return NO_SETTINGS;
+    if (this.#configDir !== null && parseGitHubIdentity(row.identity) !== null) return this.#read(join(copyPath(this.#configDir, repositoryId), "work.yaml"));
+    return this.forCheckout(row.checkout_path);
+  }
+
+  forCheckout(checkout: string): WorkSettings {
+    return this.#read(join(checkout, ".agent-control-plane", "work.yaml"));
+  }
+
+  #read(path: string): WorkSettings {
+    let stat: Stat;
+    try {
+      const { mtimeMs, size, ino } = statSync(path);
+      stat = { mtimeMs, size, ino };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        this.#cache.delete(path);
+        return NO_SETTINGS;
+      }
+      return this.#problem(path, { mtimeMs: -1, size: -1, ino: -1 }, `${path} cannot be read: ${(error as NodeJS.ErrnoException).code ?? "error"}`);
+    }
     const before = this.#cache.get(path);
-    if (before && before.mtimeMs === stat.mtimeMs && before.size === stat.size) return before.good ?? NO_SETTINGS;
+    if (before && same(before, stat)) return before.good ?? NO_SETTINGS;
+    let text: string;
+    try {
+      text = readFileSync(path, "utf8");
+    } catch (error) {
+      return this.#problem(path, stat, `${path}: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`);
+    }
+    const parsed = parseSettings(text);
+    if (!parsed.ok) return this.#problem(path, stat, `${path}: ${parsed.problem}`);
+    this.#cache.set(path, { ...stat, good: parsed.settings });
+    return parsed.settings;
+  }
+
+  #problem(path: string, stat: Stat, problem: string): WorkSettings {
+    const before = this.#cache.get(path);
+    if (before && same(before, stat)) return before.good ?? NO_SETTINGS;
     const good = before?.good ?? null;
     this.#cache.set(path, { ...stat, good });
     this.#onProblem(good ? `${problem} (the last good settings stay in use)` : `${problem} (no settings apply until it parses)`);

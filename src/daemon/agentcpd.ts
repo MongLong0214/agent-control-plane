@@ -58,6 +58,7 @@ import type { BuzzMessageIngress} from "../ingress/buzz-message.ts";
 import { deliverBuzzMessage, type BuzzMessageIngressInput, type BuzzMessageTurnPort } from "../ingress/buzz-message.ts";
 import { Role, SessionLifecycle, roleKeyFor, type RoleBinding } from "../domain/types.ts";
 import type { SessionLaunchCredential, SessionLaunchPin } from "../cto/cto-lifecycle.ts";
+import { type CtoWorkMethods, ctoWorkMethods, startHandoverFollower } from "../cto/handover-daemon.ts";
 import type { SessionRegistry } from "../session/session-registry.ts";
 import type { AuditLog } from "../db/audit.ts";
 import { createRequire } from "node:module";
@@ -101,6 +102,7 @@ import {
   wakeRoleHolder,
 } from "../buzz/buzz-daemon.ts";
 import { channelQueueDepsFor } from "../ingress/owner-message-ledger.ts";
+import { isLoadMethod } from "../load/load-service.ts";
 import { DiskClean, diskPorts, startDiskClean } from "../disk/disk-clean.ts";
 
 /** The exit status of a stop that could not confirm every worker git process group finished. */
@@ -1799,10 +1801,10 @@ export interface LocalWorkListener {
  * the same commands. It also delivers the open steps again after every committed switch of a role's holder.
  */
 export const startWorkSocket = async (
-  cp: Pick<ControlPlane, "workService" | "stepDelivery" | "bindings">,
+  cp: Pick<ControlPlane, "workService" | "stepDelivery" | "bindings"> & Partial<Pick<ControlPlane, "loadService">>,
   stateDir: string,
   daemon: { lock: { held(): boolean } },
-  options: { requestTimeoutMs?: number; disk?: Pick<DiskClean, "handle"> } = {},
+  options: { requestTimeoutMs?: number; disk?: Pick<DiskClean, "handle">; cto?: CtoWorkMethods } = {},
 ): Promise<LocalWorkListener> => {
   const socketPath = join(stateDir, "agentcpd.work.sock");
   const timeoutMs = options.requestTimeoutMs ?? DEFAULT_MCP_HANDSHAKE_TIMEOUT_MS;
@@ -1838,7 +1840,13 @@ export const startWorkSocket = async (
             finish(deny(ReasonCode.INTERNAL_ERROR, "disk request failed", { error: error instanceof Error ? error.message : String(error) })));
         }
         try {
-          finish(cp.workService.handle(request.method, request.params));
+          // `agentctl cto`'s few daemon requests share this token-free socket (src/cto/handover-daemon.ts).
+          const cto = options.cto?.(request.method, request.params);
+          if (cto) {
+            cto.then(finish, (error: unknown) => finish(deny(ReasonCode.INTERNAL_ERROR, "cto request failed", { error: error instanceof Error ? error.message : String(error) })));
+            return;
+          }
+          finish(cp.loadService && isLoadMethod(request.method) ? cp.loadService.handle(request.method, request.params) : cp.workService.handle(request.method, request.params));
         } catch (error) {
           finish(deny(ReasonCode.INTERNAL_ERROR, "work request failed", { error: error instanceof Error ? error.message : String(error) }));
         }
@@ -3704,6 +3712,7 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
 
   let operator: LocalOperatorListener | null = null;
   let work: LocalWorkListener | null = null;
+  let handovers: { stop(): void } | null = null;
   let diskClean: { stop(): void } | null = null;
   let canonicalSelfClaim: CanonicalSelfClaimListener | null = null;
   let adoptedCeoTools: CanonicalSelfClaimListener | null = null;
@@ -3733,6 +3742,7 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
           await buzzActorIngress?.close();
           await operator?.close();
           await work?.close();
+          handovers?.stop();
           await canonicalSelfClaim?.close();
           await adoptedCeoTools?.close();
           await listeners?.close();
@@ -3936,9 +3946,10 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
       db: cp.db, ports: diskPorts(stateDir), clean: (checkout) => cp.workSettings.forCheckout(checkout).clean,
       gh: cp.config.ghProgram ?? null, ledger: cp.work,
     });
-    work = await startWorkSocket(cp, stateDir, daemon, { disk });
+    work = await startWorkSocket(cp, stateDir, daemon, { disk, cto: ctoWorkMethods(cp, daemon, operatorActor) });
     process.stdout.write("work socket started\n");
     diskClean = startDiskClean(disk);
+    handovers = startHandoverFollower(cp, stateDir);
     // O4b B' — only now, after `daemon.start()` has passed the database admission, does the daemon check
     // in the raw-Mach launch service that hands driven turns their credential. A #738 database refusal
     // exits the process above, before this line, so a daemon that deliberately stopped is never checked

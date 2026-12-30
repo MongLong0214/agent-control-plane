@@ -1,5 +1,5 @@
-# Step 1 of docs/prd/FLOW_ENGINE_PRD.md §14: no risk, review or merge node yet. The project merges as it does
-# today and landing waits for that merge.
+# docs/prd/FLOW_ENGINE_PRD.md §6.2. The engine merges a pull request whose CI passed; a high-risk one is reviewed first.
+# A repository where a bot merges puts `wait: github.merged` in place of risk, review and merge in its own flow.
 flow: code
 start: triage
 
@@ -9,7 +9,7 @@ nodes:
     to: cto
     brief: briefs/triage.md
     in: [request]
-    sets: [answer]
+    sets: [risk, answer]
     next: { one: build, many: plan, answered: answered }
 
   plan:
@@ -17,7 +17,7 @@ nodes:
     to: cto
     brief: briefs/plan.md
     in: [request]
-    maybe: [tried, ci_log]
+    maybe: [tried, findings, ci_log]
     sets: [parts]
     next: { one: build, many: parts }
     max: 2
@@ -34,7 +34,7 @@ nodes:
     to: cto
     brief: briefs/build.md
     in: [request]
-    maybe: [paths, ci_log]
+    maybe: [paths, findings, ci_log]
     sets: [pr]
     next: { ok: ci, rethink: plan }
     max: 3
@@ -44,13 +44,7 @@ nodes:
     kind: wait
     for: github.checks
     in: [pr]
-    next: { pass: landing, fail: build, conflict: sync, closed: triage }
-
-  landing:
-    kind: wait
-    for: github.merged
-    in: [pr]
-    next: { merged: end, closed: triage, conflict: sync, fail: build }
+    next: { pass: risk, fail: build, conflict: sync, closed: triage }
 
   sync:
     kind: task
@@ -58,6 +52,24 @@ nodes:
     brief: briefs/sync.md
     in: [pr]
     next: { ok: ci, rethink: plan }
+    max: 3
+    over: ceo
+
+  risk:
+    kind: switch
+    by: risk
+    next: { low: merge, high: review }
+
+  review:
+    kind: review
+    in: [request, diff]
+    maybe: [findings]
+    next: { pass: merge, fail: build }
+
+  merge:
+    kind: merge
+    in: [pr]
+    next: { merged: end, moved: ci, conflict: sync }
     max: 3
     over: ceo
 

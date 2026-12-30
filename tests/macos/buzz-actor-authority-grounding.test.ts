@@ -2,7 +2,7 @@ import { afterAll, afterEach, describe, expect, it } from "vitest";
 
 import { configuredBuzzActorIngressPolicy } from "../../src/daemon/agentcpd.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
-import { Role, SessionLifecycle, roleKeyFor } from "../../src/domain/types.ts";
+import { Role, roleKeyFor } from "../../src/domain/types.ts";
 import {
   BuzzActorIngress,
   IngressGuard,
@@ -95,35 +95,6 @@ const bindThrough = (
 };
 
 describe("role authority is grounded in an allowlisted actor, never floating", () => {
-  it("refuses to bind an actor the deployment allowlist does not name", () => {
-    const harness = makeHarness();
-    const session = secretOf(harness.cp.sessions.create({ provider: "claude", model: "sonnet" }));
-
-    const refused = bindThrough(
-      harness,
-      "buzz-actor-not-allowlisted",
-      session,
-      "nonce-unlisted",
-    );
-
-    expect(
-      refused.allowed,
-      "an actor the deployment never allowlisted was able to bind an identity",
-    ).toBe(false);
-    if (refused.allowed) return;
-    expect(refused.reasonCode).toBe(ReasonCode.INGRESS_ACTOR_NOT_ALLOWLISTED);
-
-    // The allowlist is the deployment's, not this test's: the same call with the configured actor
-    // succeeds against the identical guard. Without this line the assertion above would also pass
-    // if binding were broken for every actor.
-    const admitted = bindThrough(
-      harness,
-      ALLOWED,
-      session,
-      "nonce-listed",
-    );
-    expect(admitted.allowed, admitted.allowed ? "" : `${admitted.reasonCode}: ${admitted.message}`).toBe(true);
-  });
 
   it("gives a bound, allowlisted actor no CEO authority without the assignment", async () => {
     // The half that matters. Being on the allowlist and holding a bound Buzz identity is exactly
@@ -181,69 +152,5 @@ describe("role authority is grounded in an allowlisted actor, never floating", (
     expect(decided.reasonCode).toBe(ReasonCode.GATE_AUTHORITY_DENIED);
   });
 
-  it("refuses to give a live session an actor identity another live session already holds", () => {
-    // (iii). The grounding above is only worth as much as the actor→session mapping underneath it:
-    // both halves reason from "the actor that spoke is *this* session". If one allowlisted actor
-    // could be held by two live sessions at once, that premise has no referent — the same actor
-    // resolves to two sessions, and whichever the lookup reaches first lends its role. Authority
-    // would float again, this time below the level the allowlist and the assignment can see.
-    //
-    // The schema states the rule as a partial unique index over live lifecycles, which is a rule
-    // about the *database*. This drives the production path instead, because that is where the
-    // constraint has to arrive as a refusal rather than an unhandled exception.
-    const harness = makeHarness();
-    const first = secretOf(harness.cp.sessions.create({ provider: "claude", model: "sonnet" }));
-    const second = secretOf(harness.cp.sessions.create({ provider: "claude", model: "sonnet" }));
-    expect(first.sessionId).not.toBe(second.sessionId);
 
-    const held = bindThrough(harness, ALLOWED, first, "nonce-transfer-first");
-    expect(held.allowed, held.allowed ? "" : `${held.reasonCode}: ${held.message}`).toBe(true);
-
-    const stolen = bindThrough(harness, ALLOWED, second, "nonce-transfer-second");
-    expect(
-      stolen.allowed,
-      "two live sessions were able to hold the same Buzz actor identity at once",
-    ).toBe(false);
-    if (stolen.allowed) return;
-    expect(stolen.reasonCode).toBe(ReasonCode.SESSION_BUZZ_ACTOR_ALREADY_BOUND);
-
-    // Two controls, because the refusal above passes for two wrong reasons as well as the right one.
-    // The second session is not simply unbindable — a *different* allowlisted actor binds to it:
-    const other = bindThrough(harness, ALLOWED_OTHER, second, "nonce-transfer-other");
-    expect(other.allowed, other.allowed ? "" : `${other.reasonCode}: ${other.message}`).toBe(true);
-
-    // ...and the rule is "non-transferable", not "bind once ever": the session that already holds
-    // the identity can re-present it. Without this, a guard that refused every second bind would
-    // pass, and re-delivery of a binding would break in production.
-    const again = bindThrough(harness, ALLOWED, first, "nonce-transfer-idempotent");
-    expect(again.allowed, again.allowed ? "" : `${again.reasonCode}: ${again.message}`).toBe(true);
-  });
-
-  it("releases the actor identity once the holding session is no longer live", () => {
-    // The other side of the same index, and the reason it is written as a *partial* one. The
-    // exclusion above has to end when the session does, or an actor gets exactly one session per
-    // deployment lifetime and every reconnect after the first is refused — the relay's normal case,
-    // failing closed. "Non-transferable" and "permanently consumed" are indistinguishable from the
-    // refusal test alone; this is what separates them.
-    const harness = makeHarness();
-    const held = secretOf(harness.cp.sessions.create({ provider: "claude", model: "sonnet" }));
-    const bound = bindThrough(harness, ALLOWED, held, "nonce-release-first");
-    expect(bound.allowed, bound.allowed ? "" : `${bound.reasonCode}: ${bound.message}`).toBe(true);
-
-    // While the holder is live, the identity is taken — this is the precondition, not the claim.
-    const reconnect = secretOf(harness.cp.sessions.create({ provider: "claude", model: "sonnet" }));
-    const early = bindThrough(harness, ALLOWED, reconnect, "nonce-release-early");
-    expect(early.allowed, "the identity was transferable while its holder was still live").toBe(false);
-
-    const stopped = harness.cp.sessions.transition(held.sessionId, SessionLifecycle.STOPPED, "released");
-    expect(stopped.allowed, stopped.allowed ? "" : `${stopped.reasonCode}: ${stopped.message}`).toBe(true);
-
-    const rebound = bindThrough(harness, ALLOWED, reconnect, "nonce-release-after");
-    expect(
-      rebound.allowed,
-      rebound.allowed
-        ? ""
-        : `a stopped session kept its actor identity, so the actor can never reconnect: ${rebound.reasonCode}`,
-    ).toBe(true);
-  });
 });

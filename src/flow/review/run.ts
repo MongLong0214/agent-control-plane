@@ -1,19 +1,21 @@
+import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { constants } from "node:os";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { posix } from "node:path";
 
-import type { Db } from "../../db/database.ts";
-import { ProjectSettings } from "../project-settings.ts";
+import { parseSettings } from "../project-settings.ts";
 import {
-  changedPaths, cleanEnv, diff, ensureHead, finishWork, freshWorktree, git, GitError, hasCommit, mergeBase, patchId, removeWorktree,
+  changedPaths, cleanEnv, diff, ensureHead, fileAt, finishWork, freshWorktree, git, GitError, hasCommit, mergeBase, patchId, removeWorktree,
   resolveBase, sweep, worktreeOf,
 } from "./git.ts";
 import type { Finding, ReviewOutcome, ReviewRecord, ReviewRequest } from "./index.ts";
 import { clearJob, jobState, startJob, tailOf, trimFile, waitJob, writeAtomically, type JobEnd, type JobSpec } from "./jobs.ts";
 import { AGAIN_PROMPT, parseReply, reviewBrief, reviewPrompt, type EarlierReview, type Reply } from "./prompt.ts";
-import { againArgs, firstArgs, readRun, REPLY_SCHEMA, reviewerMinutes, reviewerSettings, reviewersFor, type Provider, type Usage } from "./reviewer.ts";
+import {
+  againArgs, firstArgs, readRun, REPLY_SCHEMA, REPRO_SANDBOX, reviewerMinutes, reviewerSettings, reviewersFor, type Provider, type Usage,
+} from "./reviewer.ts";
 
 /**
  * What a review does, inside its own detached job (`main.ts`), never on the daemon's event loop: the earlier
@@ -97,8 +99,6 @@ interface Answer {
   endedAt: number;
 }
 
-const NO_DB: Pick<Db, "get"> = { get: () => undefined };
-
 const short = (sha: string): string => sha.slice(0, 12);
 
 /** The files of a reproduction directory, by their path in the repository, in a stable order. */
@@ -149,6 +149,15 @@ const applyFiles = (filesDir: string, worktree: string): string | null => {
   return null;
 };
 
+/** ACP's state and the temporary files of what runs in a worktree, inside that worktree: never the live ones. */
+const isolated = (worktree: string): Record<string, string> => {
+  const state = join(worktree, ".acp-review", "state");
+  const temporary = join(worktree, ".acp-review", "tmp");
+  mkdirSync(state, { recursive: true });
+  mkdirSync(temporary, { recursive: true });
+  return { ACP_STATE_DIR: state, TMPDIR: temporary };
+};
+
 /** How a command that ran in the project's way ended, as a reason; null when it ended well. */
 const trouble = (end: JobEnd, minutes: number): string | null => {
   if (end.error !== null) return end.error;
@@ -173,8 +182,8 @@ class Review {
   }
 
   async run(): Promise<ReviewRecord> {
-    this.readSettings();
     this.#prepared = this.prepare();
+    this.readSettings();
     const { head, mergeBase: base, patchId: patch } = this.#prepared;
     const previous = this.#request.previous;
     const record = { step: this.#request.step, head, base, patchId: patch };
@@ -184,31 +193,38 @@ class Review {
       return { ...record, ranReviewer: false, findings: [], verdict: "pass" };
     }
 
-    // The earlier failed reproductions first, at this head, one after the other.
-    const earlier = new Map<string, Finding & { repro: { dir: string; command: string } }>();
+    // The earlier failed reproductions first, at this head, one after the other. `since` is the head they were first found at.
+    const earlier = new Map<string, Finding & { repro: { dir: string; command: string }; since: string }>();
     for (const one of previous) {
       for (const finding of one.findings) {
-        if (finding.failed && finding.repro) earlier.set(reproKey(finding.repro), { ...finding, repro: finding.repro });
+        if (!finding.failed || !finding.repro) continue;
+        const key = reproKey(finding.repro);
+        earlier.set(key, { ...finding, repro: finding.repro, since: earlier.get(key)?.since ?? one.head });
       }
     }
     const became = new Map<string, Reproduced | null>();
     const stillFailing: Finding[] = [];
+    // An earlier failure that proves nothing now is not a fix: the CTO is told so.
+    const unproven: Finding[] = [];
     let index = 0;
     for (const [key, finding] of earlier) {
       index += 1;
       const workDir = join(this.#work, `rerun-${index}`);
-      const filesDir = this.copyFiles(finding.repro.dir, join(workDir, "files"));
+      const filesDir = this.rerunFiles(finding.repro.dir, join(workDir, "files"), finding.since);
+      const earlierNote = `${finding.detail.trim()}\n\n이전 리뷰에서 실패한 재현이다.`;
       if (filesDir === null) {
         became.set(key, null);
+        unproven.push({ ...finding, detail: `${earlierNote} 재현 파일이 남아 있지 않아 head ${short(head)}에서 다시 실행하지 못했다.`, failed: false, tail: null });
         continue;
       }
       const result = await this.reproduce(workDir, filesDir, finding.repro.command);
       became.set(key, result);
       if (result.outcome === "failed") stillFailing.push(this.finding(finding, result, filesDir, finding.repro.command));
+      if (result.outcome === "nothing") unproven.push(this.finding({ title: finding.title, detail: earlierNote }, result, filesDir, finding.repro.command));
     }
-    if (stillFailing.length > 0) return { ...record, ranReviewer: false, findings: stillFailing, verdict: "fail" };
+    if (stillFailing.length > 0) return { ...record, ranReviewer: false, findings: [...stillFailing, ...unproven], verdict: "fail" };
     if (previous.filter((one) => one.ranReviewer).length >= REVIEWER_RUNS) {
-      return { ...record, ranReviewer: false, findings: [], verdict: "pass" };
+      return { ...record, ranReviewer: false, findings: unproven, verdict: "pass" };
     }
 
     const { answer, dir } = await this.reviewer(became);
@@ -229,17 +245,24 @@ class Review {
       }
       findings.push(this.finding(found, await this.reproduce(workDir, written, found.command), written, found.command));
     }
+    findings.push(...unproven);
     return {
       ...record, ranReviewer: true, findings, verdict: findings.some((finding) => finding.failed) ? "fail" : "pass", reviewer: answer.who,
     };
   }
 
+  /** `setup` and `review_minutes` as the change itself has them: the checkout may be old or stand on another branch. */
   private readSettings(): void {
-    const problems: string[] = [];
-    const settings = new ProjectSettings({ db: NO_DB, onProblem: (problem) => problems.push(problem) }).forCheckout(this.#checkout);
-    if (problems.length > 0) throw new NoVerdict(problems[0]!);
-    this.#setup = settings.setup ?? null;
-    this.#reproMinutes = settings.reviewMinutes ?? REPRO_MINUTES;
+    const path = ".agent-control-plane/work.yaml";
+    const { head } = this.#prepared;
+    let text: string;
+    if (git(this.#checkout, ["ls-tree", "--name-only", head, "--", path]).trim() !== "") text = git(this.#checkout, ["show", `${head}:${path}`]);
+    else if (existsSync(join(this.#checkout, path))) text = readFileSync(join(this.#checkout, path), "utf8");
+    else return;
+    const parsed = parseSettings(text);
+    if (!parsed.ok) throw new NoVerdict(`${path}: ${parsed.problem}`);
+    this.#setup = parsed.settings.setup ?? null;
+    this.#reproMinutes = parsed.settings.reviewMinutes ?? REPRO_MINUTES;
   }
 
   private prepare(): Prepared {
@@ -291,14 +314,21 @@ class Review {
     return dir;
   }
 
-  /** A copy of an earlier reproduction's files in this review's own directory; null when they are gone. */
-  private copyFiles(source: string, dir: string): string | null {
+  /**
+   * An earlier reproduction's files in this review's own directory; null when they are gone. A file the pull request
+   * changed since the reproduction was found is its own, adapted version, and that one runs.
+   */
+  private rerunFiles(source: string, dir: string, since: string): string | null {
     if (existsSync(dir)) return dir;
     if (!existsSync(source)) return null;
     const temporary = `${dir}.${process.pid}.tmp`;
     rmSync(temporary, { recursive: true, force: true });
     mkdirSync(dirname(dir), { recursive: true });
     cpSync(source, temporary, { recursive: true });
+    for (const file of filesOf(temporary)) {
+      const own = fileAt(this.#checkout, this.#prepared.head, file.path);
+      if (own !== null && own !== fileAt(this.#checkout, since, file.path)) writeFileSync(join(temporary, file.path), own);
+    }
     renameSync(temporary, dir);
     return dir;
   }
@@ -310,8 +340,25 @@ class Review {
     return { ...atHead, onBase };
   }
 
-  private shell(worktree: string, command: string, minutes: number): JobSpec {
-    return { argv: ["/bin/sh", "-c", command], cwd: worktree, env: cleanEnv(), limitMs: minutes * 60_000 };
+  /** The project's setup, or a reproduction in the reviewer's sandbox when codex has one here; either inside its worktree. */
+  private shell(worktree: string, command: string, minutes: number, reproduction = false): JobSpec {
+    const sandbox = reproduction ? this.sandbox() : null;
+    const argv = sandbox === null ? ["/bin/sh", "-c", command] : [sandbox, "sandbox", ...REPRO_SANDBOX, "--", "/bin/sh", "-c", command];
+    return { argv, cwd: worktree, env: cleanEnv(isolated(worktree)), limitMs: minutes * 60_000 };
+  }
+
+  /** The codex that sandboxes reproductions, when `codex sandbox` runs a command here; decided once per review. */
+  private sandbox(): string | null {
+    const path = join(this.#work, "sandbox.json");
+    const known = readJson<{ codex: string | null }>(path);
+    if (known) return known.codex;
+    const codex = reviewerSettings("codex").command;
+    const probe = spawnSync(codex, ["sandbox", ...REPRO_SANDBOX, "--", "/bin/sh", "-c", "exit 0"], {
+      cwd: this.#work, env: cleanEnv(), stdio: "ignore", timeout: 60_000,
+    });
+    const usable = probe.error === undefined && probe.status === 0 ? codex : null;
+    writeAtomically(path, JSON.stringify({ codex: usable }));
+    return usable;
   }
 
   /**
@@ -365,7 +412,7 @@ class Review {
         }
         const refused = applyFiles(filesDir, worktree);
         if (refused !== null) return done({ outcome: "nothing", code: null, why: `its files do not apply: ${refused}`, tail: "" });
-        startJob(runJobDir, this.shell(worktree, command, this.#reproMinutes));
+        startJob(runJobDir, this.shell(worktree, command, this.#reproMinutes, true));
       }
       const end = await waitJob(runJobDir);
       if (end === "lost") {
@@ -448,7 +495,7 @@ class Review {
       const spec = (jobDir: string, args: (files: { worktree: string; schema: string; last: string }) => string[], stdin: string): JobSpec => ({
         argv: [settings.command, ...args({ worktree, schema: schemaPath, last: join(jobDir, "last.txt") })],
         cwd: worktree,
-        env: cleanEnv({ TMPDIR: join(worktree, ".acp-tmp") }),
+        env: cleanEnv(isolated(worktree)),
         limitMs: this.#cliMinutes * 60_000,
         stdin,
         separateErr: true,
@@ -456,7 +503,6 @@ class Review {
       const start = (jobDir: string, args: (files: { worktree: string; schema: string; last: string }) => string[], stdin: string): void => {
         if (jobState(jobDir).kind !== "new") return;
         ensureWorktree();
-        mkdirSync(join(worktree, ".acp-tmp"), { recursive: true });
         startJob(jobDir, spec(jobDir, args, stdin));
       };
       const firstDir = join(providerDir, "run-1");
@@ -532,7 +578,7 @@ class Review {
             ? "재현 파일이 남아 있지 않아 다시 실행하지 못했다."
             : result.outcome === "passed"
               ? `head ${short(head)}에서 통과한다: 고쳐졌다.`
-              : `head ${short(head)}에서 아무것도 증명하지 못한다: ${result.why}.`;
+              : `head ${short(head)}에서 아무것도 증명하지 못한다: ${result.why}. 고쳐졌는지 알 수 없으니, 결함이 남아 있으면 이 head에서 실패하는 재현을 다시 낸다.`;
         }
         return {
           title: finding.title, detail: finding.detail, command: finding.repro?.command ?? null,
@@ -541,7 +587,7 @@ class Review {
       }),
     }));
     return reviewPrompt({
-      brief: reviewBrief(checkout), repository: this.#request.repository.name, pr: this.#request.pr, head, mergeBase: base,
+      brief: reviewBrief(fileAt(checkout, head, ".agent-control-plane/flows/briefs/review.md")), repository: this.#request.repository.name, pr: this.#request.pr, head, mergeBase: base,
       request: this.#request.request, minutes: this.#reproMinutes, change, earlier,
     });
   }

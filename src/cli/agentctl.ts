@@ -8,8 +8,11 @@ import { fileURLToPath } from "node:url";
 import { defaultConfig } from "../app/control-plane.ts";
 import { AUTO_GENERATION, runAdoptedCeoAttachRelay, runAttachRelayCommand, type AttachRelayClaim } from "./attach-relay.ts";
 import { createCtoPorts, runCtoCommand } from "./cto-command.ts";
+import { runRecallCommand } from "./recall-command.ts";
 import { readOperatorToken } from "./operator-token.ts";
 import { readAllStdin, runWorkCommand } from "./work-command.ts";
+import { runLoadCommand } from "./load-command.ts";
+import { runCtoCreate, runProjectCreate } from "./project-command.ts";
 import { runDiskCommand } from "./disk-command.ts";
 import { runBoardCommand } from "./board-command.ts";
 import { digestOf } from "../core/digest.ts";
@@ -37,10 +40,13 @@ const USAGE = `agentctl — Agent Control Plane operator CLI
   agentctl project retire <id> <reason>    retire a project, preserving history
   agentctl project list                   list projects with derived activity and CI observations
   agentctl cto list                       every CTO: generation, live session, channel, room, last Buzz
-  agentctl cto add|relaunch|retire <project> ...
+  agentctl cto add|relaunch|retire|finish <project> ...
                                            one command per CTO lifecycle step, composed from the ones
-                                           below; prints its plan and changes nothing without --apply
-                                           (operator only). agentctl cto help for the arguments
+                                           below; prints its plan and changes nothing without --apply;
+                                           no token. agentctl cto help for the arguments
+  agentctl cto recall <words> | --read <conversation>:<row>
+                                           search the CTO's transcripts, predecessors and subagents
+                                           included; no daemon, no token. agentctl cto recall --help
   agentctl adopt hermes                   ask the daemon to bind the live Hermes incumbent;
                                            binding alone does not mean the conversation is ready
   agentctl claim canonical-cto --claimed-session-id <uuid> --project-id <id> [--expected-binding-generation <n>|auto]
@@ -67,6 +73,12 @@ const USAGE = `agentctl — Agent Control Plane operator CLI
   agentctl work add|list|show|edit|drop|done|wait|move|problem ...
                                            the flow engine's items and steps, through agentcpd.work.sock;
                                            no token; agentctl work help for the arguments
+  agentctl load [set|project|move|hold|release|stop] ...
+                                           heavy jobs: what runs and waits and why, and the CEO's
+                                           settings, through agentcpd.work.sock; agentctl load help
+  agentctl project create <file>          a project file's repository on GitHub, made once; no token
+  agentctl cto create <file>              that repository's CTO: checkout, Buzz identity and room,
+                                           conversation with its channel, made once; no token
   agentctl disk [clean] [--json]          free space and what the disk clean-up would remove or skip;
                                            clean runs it now; through agentcpd.work.sock, no token
   agentctl board [<project>] [--json]     the board drawn from the ledger; one line per project without one
@@ -141,8 +153,14 @@ export const main = async (argv: string[]): Promise<number> => {
     return checked.ok ? 0 : 1;
   }
 
+  // A CTO's lifecycle reaches the daemon through the work socket too, with no token (src/cli/cto-command.ts).
+  if (command === "cto" && rest[0] === "recall") return runRecallCommand(rest.slice(1), { env: process.env, cwd: process.cwd(), databasePath: config.databasePath, write: (text) => process.stdout.write(text) });
+  if (command === "cto" && rest[0] === "create") return runCtoCreate(rest.slice(1), { databasePath: config.databasePath, stdout: process.stdout, stderr: process.stderr });
+  if (command === "cto") return runCtoCommand(rest, await createCtoPorts({ databasePath: config.databasePath, env: process.env }));
   // The flow engine's commands are every participant's, so they read no token either (PRD §12).
   if (command === "work") return runWorkCommand(rest, { socketPath: join(config.databasePath, "..", "agentcpd.work.sock"), stdout: process.stdout, stderr: process.stderr, readStdin: readAllStdin });
+  if (command === "load") return runLoadCommand(rest, { socketPath: join(config.databasePath, "..", "agentcpd.work.sock"), stdout: process.stdout, stderr: process.stderr });
+  if (command === "project" && rest[0] === "create") return runProjectCreate(rest.slice(1), { databasePath: config.databasePath, stdout: process.stdout, stderr: process.stderr });
   if (command === "disk") return runDiskCommand(rest, { socketPath: join(config.databasePath, "..", "agentcpd.work.sock"), stdout: process.stdout, stderr: process.stderr });
   if (command === "board") return runBoardCommand(rest, { socketPath: join(config.databasePath, "..", "agentcpd.work.sock"), stdout: process.stdout, stderr: process.stderr });
 
@@ -159,12 +177,6 @@ export const main = async (argv: string[]): Promise<number> => {
       process.env["ACP_OPERATOR_SOCKET"] ?? join(config.databasePath, "..", "agentcpd.operator.sock"),
     token: operatorToken.value,
   });
-
-  // The CTO lifecycle group composes the operator methods below with host steps; it reads the token from this
-  // client's environment and refuses --apply without it.
-  if (command === "cto") {
-    return runCtoCommand(args, await createCtoPorts({ databasePath: config.databasePath, operator: client, env: process.env }));
-  }
 
   // `daemon status` keeps its offline reading — it must answer when no daemon is running — but
   // it asks the daemon first. A parked daemon is the one state where the lock file is actively
