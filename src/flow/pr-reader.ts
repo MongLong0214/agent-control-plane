@@ -670,7 +670,10 @@ export class PrReader {
           const node = this.#openNode(item);
           if (node?.kind === "task" && reading.verdict !== "merged" && reading.verdict !== "closed" && !this.#judgeHead(pass, item, pull)) break;
           // The log is fetched only when a wait closes on the failure: that is where it is kept.
-          if (reading.verdict === "fail" && node?.kind === "wait" && this.#ledger.wouldMove(id, observation)) observation.log = await this.#log(pass, reading.failed);
+          if (reading.verdict === "fail" && node?.kind === "wait" && this.#ledger.wouldMove(id, observation)) {
+            observation.log = await this.#log(pass, reading.failed);
+            observation.failed = reading.failed.map((check) => check.name);
+          }
           if (this.#stopped) return true;
         } else if (miss?.item === id && miss.count >= 2) {
           // Two reads in a row could not find it, since it became this item's.
