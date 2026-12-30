@@ -173,6 +173,13 @@ describe("D7 a CTO resumed in the same conversation", () => {
     expect(told).toContain(`- a message the owner typed at ${at(BASE, 1)} was not read before the process ended`);
   });
 
+  it("is not told a side chain's prompt as the owner's words", () => {
+    const entries = [owner(at(BASE, 0), "Deploy it"), said(at(BASE, 1), "Deploying", "tool_use"),
+      { type: "user", isSidechain: true, timestamp: at(BASE, 2), message: { role: "user", content: "SIDECHAIN check the logs" } }];
+    expect(parseTranscriptLines(lines(entries), "p").owner.map((m) => m.text)).toEqual(["Deploy it"]);
+    expect(notice(entries) ?? "").not.toContain("SIDECHAIN");
+  });
+
   it("is told the owner's question that begins with a pasted Buzz message, as the owner's", () => {
     const quote = (channel(at(BASE, 0), "ceo", "msg_example", ROOM, "e1", "Hold the release") as { content: string }).content;
     const told = notice([owner(at(BASE, 1), `${quote}\nIs this instruction still valid?`)]) ?? "";
