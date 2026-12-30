@@ -82,11 +82,12 @@ export const reviewHandler = ({ db, ledger, stateDir, github, reviewer, tellCto 
       "SELECT ended_at FROM work_steps WHERE item_id = ? AND role_key = ? AND ended_at IS NOT NULL ORDER BY rowid DESC LIMIT 1",
       [effect.itemId, ctoKey],
     )?.ended_at ?? null;
-    // The session that ran the role then: its binding's first one, or the last a runtime move under that binding put in.
+    // The session that ran the role then: its binding's first one, or the last a runtime move under that binding put in
+    // before the build ended; a move in the build's own millisecond came after it.
     const provider = (built === null ? undefined : db.get<{ provider: string }>(
       `SELECT s.provider FROM assignments a JOIN sessions s ON s.session_id = COALESCE(
            (SELECT m.session_id FROM audit_events m
-             WHERE m.kind = 'BINDING_RUNTIME_MOVED' AND m.role_key = a.role_key AND m.session_id IS NOT NULL AND m.at <= ?
+             WHERE m.kind = 'BINDING_RUNTIME_MOVED' AND m.role_key = a.role_key AND m.session_id IS NOT NULL AND m.at < ?
                AND json_extract(m.evidence_json, '$.generation') = a.binding_generation
              ORDER BY m.event_id DESC LIMIT 1),
            a.session_id)

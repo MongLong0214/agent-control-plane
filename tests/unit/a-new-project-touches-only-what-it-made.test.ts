@@ -103,10 +103,47 @@ describe("agentctl project create", () => {
     await expect(createProject(file, io(lacking).io)).rejects.toThrow(/it is evaluate, it does not cover refs\/heads\/dev, it does not forbid force pushes; it was left as it is/u);
     expect(lacking.writes).toEqual([]);
   });
+
+  it("takes a ruleset for both branches by what its range covers: ~ALL, refs/heads/* and ~DEFAULT_BRANCH", async () => {
+    const ranged = (include: string[], exclude: string[] = []) => ours((method, path) => (path.endsWith("/rulesets/1") ? reply({
+      enforcement: "active", conditions: { ref_name: { include, exclude } }, rules: [{ type: "deletion" }, { type: "non_fast_forward" }],
+    }) : null));
+    for (const include of [["~ALL"], ["refs/heads/*"], ["refs/heads/main", "~DEFAULT_BRANCH"]]) {
+      const world = ranged(include);
+      await createProject(file, io(world).io);
+      expect(world.writes).toEqual([]);
+    }
+    await expect(createProject(file, io(ranged(["~ALL"], ["~DEFAULT_BRANCH"])).io)).rejects.toThrow(/it does not cover refs\/heads\/dev;/u);
+    await expect(createProject(file, io(ranged(["refs/heads/m*"])).io)).rejects.toThrow(/it does not cover refs\/heads\/dev;/u);
+    // **/ is zero folders or more; a bracket, brace or backslash is read as excluding and as not covering, never as protection.
+    for (const exclude of ["refs/heads/**/dev", "refs/heads/d[a-z]v", "refs/heads/{dev,x}", "refs/heads/d\\ev"]) {
+      await expect(createProject(file, io(ranged(["~ALL"], [exclude])).io)).rejects.toThrow(/it does not cover refs\/heads\/dev;/u);
+    }
+    await expect(createProject(file, io(ranged(["refs/heads/[dm]*"])).io)).rejects.toThrow(/it does not cover refs\/heads\/main, it does not cover refs\/heads\/dev;/u);
+  });
+
+  it("keeps the token of a create whose answer was lost through a read that still misses it and a second create refused", async () => {
+    const dir = tempDir("acp-project-retry-");
+    writeFakeTools(dir);
+    const state = join(dir, "gh.json");
+    const gh: Exec = (_bin, args, options) => exec(join(dir, "gh"), args, { input: options?.input, env: { FAKE_GH_STATE: state } });
+    const create = (run: Exec = gh) => createProject(projectFileSchema.parse({ name: "widget", visibility: "private", description: "Widget" }),
+      { run, stateDir: dir, say: () => undefined, webhookAddress: () => false, webhook: async () => ({ ok: true, detail: "" }) });
+    await expect(create((bin, args, options) => {
+      const answer = gh(bin, args, options);
+      return args[2] === "POST" && args[3] === "user/repos" && answer.status === 0 ? { status: 1, stdout: "", stderr: "connection lost", failure: null } : answer;
+    })).rejects.toThrow(/connection lost/u);
+    const repo = () => (JSON.parse(readFileSync(state, "utf8")) as { repos: Record<string, { node_id: string; default_branch: string }> }).repos["owner/widget"]!;
+    const made = repo().node_id;
+    await expect(create((bin, args, options) => (args[2] === "GET" && args[3] === "repos/owner/widget"
+      ? { status: 1, stdout: "{}", stderr: "gh: Not Found (HTTP 404)", failure: null } : gh(bin, args, options)))).rejects.toThrow(/already exists/u);
+    await create();
+    expect([repo().node_id, repo().default_branch]).toEqual([made, "dev"]);
+  });
 });
 
 /** `cto create` up to the launch, with the fake Buzz and Claude; tmux refuses, so the run stops there. */
-const ctoWorld = (ceo: string | null = "b".repeat(64)) => {
+const ctoWorld = (ceo: string | null = "b".repeat(64), onClone: () => void = () => undefined) => {
   const home = tempDir("acp-cto-review-");
   const databasePath = join(home, "state.sqlite");
   const seeded = new Db(databasePath);
@@ -128,6 +165,7 @@ const ctoWorld = (ceo: string | null = "b".repeat(64)) => {
     if (bin === "git") return { status: 0, stdout: "https://github.com/acme/widget.git\n", stderr: "", failure: null };
     if (bin === "gh") {
       mkdirSync(args[3]!, { recursive: true });
+      onClone();
       return reply("");
     }
     if (bin === "ps") return { status: 0, stdout: "", stderr: "", failure: null };
@@ -157,6 +195,24 @@ describe("agentctl cto create", () => {
     writeFileSync(join(w.home, "buzz.json"), JSON.stringify(buzz));
     await expect(w.create()).rejects.toThrow(/stop before launch/u);
     expect((w.json(join(w.home, "buzz.json")) as typeof buzz).channels[0]!.members.find((m) => m.role === "admin")?.pubkey).toBe(ceo);
+  });
+
+  it("invites and writes down the CEO the ledger names after the clone, not one dismissed while it ran", async () => {
+    const [old, next] = ["b".repeat(64), "d".repeat(64)];
+    const w = ctoWorld(old, () => {
+      const db = new Db(w.databasePath);
+      db.run("UPDATE assignments SET status = 'REVOKED', revoked_at = 'u', revoked_reason = 'operator release' WHERE role_key = 'CEO'");
+      db.run("INSERT INTO sessions (session_id, incarnation, provider, model, lifecycle, buzz_actor_id, created_at, updated_at) VALUES ('s2', 'i2', 'gpt', 'm', 'READY', ?, 'u', 'u')", [next]);
+      db.run("INSERT INTO conversational_actors (actor_id, kind, current_session_id, current_session_incarnation, created_at) VALUES ('a2', 'CEO', 's2', 'i2', 'u')");
+      db.run(`INSERT INTO assignments (assignment_id, role_key, role, actor_id, session_id, session_incarnation, binding_generation, mode, status, created_at)
+              VALUES ('b2', 'CEO', 'CEO', 'a2', 's2', 'i2', 2, 'PREFERRED', 'ACTIVE', 'u')`);
+      db.close();
+    });
+    await expect(w.create()).rejects.toThrow(/stop before launch/u);
+    const room = (w.json(join(w.home, "buzz.json")) as { channels: Array<{ channel_id: string; members: Array<{ pubkey: string; role: string }> }> }).channels[0]!;
+    const roster = w.json(join(w.home, ".hermes", "bridge", "required-mentions.json")) as { channels: Record<string, { ceo: { pubkey: string } }> };
+    expect(room.members.some((m) => m.pubkey === old)).toBe(false);
+    expect([room.members.find((m) => m.role === "admin")?.pubkey, roster.channels[room.channel_id]!.ceo.pubkey]).toEqual([next, next]);
   });
 
   it("makes the subscriber's file for the first CTO, and the public key of a key pair half written", async () => {

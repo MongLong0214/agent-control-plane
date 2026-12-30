@@ -754,7 +754,11 @@ const canonicalResumeSteps = (ports: CtoPorts, projectId: string, restart: boole
       if (freshTarget) kept = [...withoutOption(kept, "--messaging-socket-path"), "--messaging-socket-path", freshSocketOf(ports.stateDir, projectId, at.uuid)];
       const perm = kept.includes("--permission-mode") ? [] : ["--permission-mode", "bypassPermissions"];
       const mode = modeOf(at);
-      const prompt = mode === "--session-id" ? freshTarget?.prompt() ?? null : resumePrompt(ports, projectId, at);
+      // A resume's notice is put in place by the launch, never here: a run that stops nothing must not replace the running one's.
+      // Written now under its own name, a notice that cannot be written stops this run before anything is stopped.
+      const unwritable = mode === "--resume" ? stageResumeNotice(ports, projectId, at) : null;
+      if (unwritable !== null) return refused(unwritable);
+      const prompt = mode === "--session-id" ? freshTarget?.prompt() ?? null : null;
       if (mode === "--session-id" && prompt === null) return refused("the new conversation's first prompt cannot be read; nothing was written");
       const resume = [mode, at.uuid, ...kept, ...perm, ...(prompt === null ? [] : [prompt])];
       const tmux = freshTarget ? freshTmuxOf(projectId, at.uuid) : target?.tmux ?? earlier?.tmux ?? legacy?.tmux ?? `cto-${projectId}`;
@@ -802,10 +806,10 @@ const canonicalResumeSteps = (ports: CtoPorts, projectId: string, restart: boole
       // This launch's own id, in the script tmux is about to start and so in its channel server's every receipt.
       const launchId = ports.newUuid();
       const historyBefore = planned.resume[0] === "--session-id" ? Math.floor(ports.now() / 1000) : undefined;
-      // A plain resume's first message is read again after the stop: what its process left unfinished is known only now.
+      // A resume's first message is written only now, with no process left on the conversation and this one about to start.
       const kept = planned.resume.filter((arg, at) => at < 2 || !isResumeNotice(arg));
-      const notice = !freshTarget && planned.resume[0] === "--resume" ? resumePrompt(ports, projectId, { cwd: planned.cwd, uuid: planned.resume[1] ?? "" }) : null;
-      const argv = writeCanonicalLauncher(ports, projectId, { ...planned, resume: freshTarget ? planned.resume : notice === null ? kept : [...kept, notice] }, launchId, historyBefore);
+      const notice = planned.resume[0] === "--resume" ? resumePrompt(ports, projectId, { cwd: planned.cwd, uuid: planned.resume[1] ?? "" }) : null;
+      const argv = writeCanonicalLauncher(ports, projectId, { ...planned, resume: notice === null ? kept : [...kept, notice] }, launchId, historyBefore);
       const tmuxRun = (args: string[]): CtoExecResult => ports.run("tmux", args, { timeoutMs: 10_000 });
       const inSession = !freshTarget && tmuxExists(ports, planned.tmux);
       const started = inSession
@@ -1032,16 +1036,31 @@ const optionOf = (argv: readonly string[] | null | undefined, name: string): str
 };
 const RESUME_NOTICE = "ACP handover: this conversation was resumed";
 const isResumeNotice = (arg: string): boolean => arg.startsWith(RESUME_NOTICE);
+/** Where a start's notice is written before it is put in place, so the running process's own stays as it is until then. */
+const stagedNoticeOf = (stateDir: string, uuid: string): string => `${resumeNoticeFileOf(stateDir, uuid)}.next`;
+/** Before the stop: the notice written under its own name; why it cannot be, or null. */
+const stageResumeNotice = (ports: CtoPorts, projectId: string, at: { cwd: string; uuid: string }): string | null => {
+  if (!UUID.test(at.uuid)) return null;
+  const staged = stagedNoticeOf(ports.stateDir, at.uuid);
+  try {
+    ports.files.replace(staged, resumeNotice(transcriptOf(ports, at.cwd, at.uuid), projectId) ?? "", 0o600);
+    return null;
+  } catch (error) {
+    return `the resume notice cannot be written at ${staged} (${error instanceof Error ? error.message : String(error)}); nothing was stopped`;
+  }
+};
 /**
  * A resume's first message: what the previous process of the conversation left unfinished, written to a 0600 file the
- * message names (the command line never carries it); null when nothing.
+ * message names (the command line never carries it), under its own name first and then moved into place; null when nothing.
  */
 const resumePrompt = (ports: CtoPorts, projectId: string, at: { cwd: string; uuid: string }): string | null => {
   if (!UUID.test(at.uuid)) return null;
   const notice = resumeNotice(transcriptOf(ports, at.cwd, at.uuid), projectId);
   if (notice === null) return null;
   const file = resumeNoticeFileOf(ports.stateDir, at.uuid);
-  ports.files.replace(file, notice, 0o600);
+  const staged = stagedNoticeOf(ports.stateDir, at.uuid);
+  ports.files.replace(staged, notice, 0o600);
+  ports.files.move(staged, file);
   return resumeNoticePrompt(file);
 };
 /** Claude Code's tmp folder for a conversation: `<tmp>/claude-<uid>/<folder with dashes>/<conversation>`. */

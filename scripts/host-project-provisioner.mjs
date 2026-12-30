@@ -752,7 +752,6 @@ try {
         let handover = null; try {handover = !resumes && tookOverFrom ? readFileSync(firstPromptFileOf(state,tookOverFrom),'utf8') : null;} catch { /* none */ }
         // What its previous process left unfinished goes to a 0600 file the first message names: argv is readable by any process.
         const noticeText = resumes ? resumeNotice(transcript,a.projectId) : null;
-        if (noticeText !== null) atomic(resumeNoticeFileOf(state,a.sessionUuid),noticeText,0o600);
         const notice = noticeText === null ? null : resumeNoticePrompt(resumeNoticeFileOf(state,a.sessionUuid));
         const prompt = handover ?? notice ?? (resumes ? null : `You are ${a.projectId} CTO. Connect to acp-cto, read role_dispatch_pending, and acknowledge the bootstrap handoff with handoff_ack. The handoff contains the approved genesis bytes and product intent.`);
         // Two processes cannot serve one messaging socket: a conversation that took over has its own.
@@ -784,6 +783,8 @@ try {
         const completedExit = recordedLaunchExit();
         if (completedExit && completedExit.marker.exitReported !== true)
           throw new RecordedExitRefusal(formatHostProvisionerReason(completedExit.reason));
+        // Written only now, with no process on the conversation and this one about to start: a refused start keeps the running one's.
+        if (noticeText !== null) atomic(resumeNoticeFileOf(state,a.sessionUuid),noticeText,0o600);
         atomic(launchMarker,JSON.stringify({sessionUuid:a.sessionUuid,launch})); run('tmux',['new-session','-d','-s',a.tmuxName,launcher]);
         // The launch carries the Buzz channel, so Claude Code stops at its development-channels warning. The one screen
         // this confirms is that warning for exactly server:acp-buzz-channel; any other screen is left alone and reported.
