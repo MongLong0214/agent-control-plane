@@ -982,7 +982,7 @@ export class ControlPlane {
         audit: this.audit,
         ledger: this.work,
         flows: this.flows,
-        settings: (projectId) => this.workSettings.forProject(projectId),
+        settings: (repositoryId) => this.workSettings.forRepository(repositoryId),
         delivery: afterWrite,
         github: config.ghProgram === undefined ? null : new GhGitHub(execGh(config.ghProgram)),
         tips: config.ghProgram === undefined ? null : ghTipReader(execGh(config.ghProgram)),
