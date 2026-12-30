@@ -86,6 +86,7 @@ import { PrReader } from "../flow/pr-reader.ts";
 import { ProjectSettings } from "../flow/project-settings.ts";
 import { StepDelivery, currentHolder } from "../flow/step-delivery.ts";
 import { WorkService } from "../flow/work-service.ts";
+import { LoadService } from "../load/load-service.ts";
 import { EngineSettings } from "../flow/engine-settings.ts";
 import { OwnerNotices } from "../flow/owner-notices.ts";
 import { ghTipReader } from "../flow/pr-reader.ts";
@@ -379,6 +380,8 @@ export class ControlPlane {
   /** Moves items on what GitHub shows; reads only once the daemon starts it. */
   readonly prReader: PrReader;
   readonly workService: WorkService;
+  /** `heavy` jobs: which start now (PRD §9.3); samples the machine only once the daemon starts it. */
+  readonly loadService: LoadService;
   /** This machine's settings (`settings.json`), the `work run`s, quiet steps, owner notices and the webhook (FLOW_ENGINE_PRD §9). */
   readonly engineSettings: EngineSettings;
   readonly workRuns: WorkRuns;
@@ -1021,6 +1024,7 @@ export class ControlPlane {
         tell: tellCtoByOutbox(this.db, this.outbox, this.clock),
       });
       this.issueCloser = new IssueCloser({ ledger: this.work, gh: config.ghProgram === undefined ? null : execGh(config.ghProgram) });
+      this.loadService = new LoadService({ db: this.db, clock: this.clock, ledger: this.work, delivery: this.stepDelivery });
       this.workEffects = createEngineEffects({
         db: this.db, ledger: this.work, settings: (repositoryId) => this.workSettings.forRepository(repositoryId), stateDir,
         ghProgram: config.ghProgram, hermesProgram: () => this.engineSettings.current().hermes, reviewer: config.reviewModule, outbox: this.outbox,

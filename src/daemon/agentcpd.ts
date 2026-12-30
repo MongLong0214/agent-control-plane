@@ -101,6 +101,7 @@ import {
   wakeRoleHolder,
 } from "../buzz/buzz-daemon.ts";
 import { channelQueueDepsFor } from "../ingress/owner-message-ledger.ts";
+import { isLoadMethod } from "../load/load-service.ts";
 import { DiskClean, diskPorts, startDiskClean } from "../disk/disk-clean.ts";
 
 /** The exit status of a stop that could not confirm every worker git process group finished. */
@@ -1799,7 +1800,7 @@ export interface LocalWorkListener {
  * the same commands. It also delivers the open steps again after every committed switch of a role's holder.
  */
 export const startWorkSocket = async (
-  cp: Pick<ControlPlane, "workService" | "stepDelivery" | "bindings">,
+  cp: Pick<ControlPlane, "workService" | "stepDelivery" | "bindings"> & Partial<Pick<ControlPlane, "loadService">>,
   stateDir: string,
   daemon: { lock: { held(): boolean } },
   options: { requestTimeoutMs?: number; disk?: Pick<DiskClean, "handle"> } = {},
@@ -1838,7 +1839,7 @@ export const startWorkSocket = async (
             finish(deny(ReasonCode.INTERNAL_ERROR, "disk request failed", { error: error instanceof Error ? error.message : String(error) })));
         }
         try {
-          finish(cp.workService.handle(request.method, request.params));
+          finish(cp.loadService && isLoadMethod(request.method) ? cp.loadService.handle(request.method, request.params) : cp.workService.handle(request.method, request.params));
         } catch (error) {
           finish(deny(ReasonCode.INTERNAL_ERROR, "work request failed", { error: error instanceof Error ? error.message : String(error) }));
         }
