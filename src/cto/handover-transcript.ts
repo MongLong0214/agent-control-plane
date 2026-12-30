@@ -42,6 +42,8 @@ export interface Transcript {
   first: string | null;
   /** When the conversation was last told, on a resume, what its previous process left unfinished. */
   resumedAt: string | null;
+  /** The TaskStop, KillShell and KillBash calls whose result came back without an error: a refused stop ended nothing. */
+  stopped: Set<string>;
 }
 
 const textOf = (content: unknown): string => (typeof content === "string" ? content
@@ -97,12 +99,13 @@ export function* transcriptFileLines(path: string): Generator<string> {
 export const readTranscriptFile = (path: string, projectId: string): Transcript => parseTranscriptLines(transcriptFileLines(path), projectId);
 
 export const parseTranscriptLines = (lines: Iterable<string>, projectId: string): Transcript => {
-  const read: Transcript = { uses: [], results: new Map(), resultsAt: new Map(), ends: new Map(), owner: [], channel: [], answered: new Set(), peers: [], said: [], prUrls: [], last: null, compactions: 0, resumedAt: null, first: null };
+  const read: Transcript = { uses: [], results: new Map(), resultsAt: new Map(), ends: new Map(), owner: [], channel: [], answered: new Set(), peers: [], said: [], prUrls: [], last: null, compactions: 0, resumedAt: null, first: null, stopped: new Set() };
   const taskUses = new Set<string>();
   /** The event ids each reply or acknowledgement names, by its tool use id, until its result says whether it went out. */
   const replies = new Map<string, string[]>();
   const useNames = new Map<string, string>();
   const ghUses = new Set<string>();
+  const stops = new Set<string>();
   const channelSeen = new Set<string>();
   const ownerSource = new Map<{ at: string; text: string }, "queued" | "typed">();
   /** Owner messages already paired with their copy of the other source: a pair is used up. */
@@ -201,6 +204,7 @@ export const parseTranscriptLines = (lines: Iterable<string>, projectId: string)
         if (TASK_RESULT_TOOLS.has(block.name) || block.name === "Bash") { taskUses.add(block.id); useNames.set(block.id, block.name); }
         // A gh command's output names real pull requests: kept, short.
         if (block.name === "Bash" && typeof input["command"] === "string" && /\bgh\s/.test(input["command"])) ghUses.add(block.id);
+        if (block.name === "TaskStop" || block.name === "KillShell" || block.name === "KillBash") stops.add(block.id);
         // A reply or acknowledgement answers its messages only once its tool result comes back without an error.
         if (block.name === "mcp__acp-buzz-channel__reply" || block.name === "mcp__acp-buzz-channel__acknowledge") {
           replies.set(block.id, [input["event_id"], ...(Array.isArray(input["also_answers"]) ? input["also_answers"] : [])].filter((id): id is string => typeof id === "string"));
@@ -228,6 +232,7 @@ export const parseTranscriptLines = (lines: Iterable<string>, projectId: string)
     if (Array.isArray(content)) {
       for (const block of content as Array<{ type?: unknown; tool_use_id?: unknown; content?: unknown; is_error?: unknown }>) {
         if (block?.type === "tool_result" && typeof block.tool_use_id === "string" && block.is_error !== true) for (const id of replies.get(block.tool_use_id) ?? []) read.answered.add(id);
+        if (block?.type === "tool_result" && typeof block.tool_use_id === "string" && block.is_error !== true && stops.has(block.tool_use_id)) read.stopped.add(block.tool_use_id);
         if (block?.type !== "tool_result" || typeof block.tool_use_id !== "string" || !taskUses.has(block.tool_use_id)) continue;
         const result = textOf(block.content);
         // A Bash result is kept only when it names a background job: most are long output nobody needs here.
@@ -342,7 +347,7 @@ export const lastSentTo = (read: Transcript, job: Job): number => {
 /**
  * How a job ended, or undefined while it runs: the last end of its tool call or task that is later than the last time it
  * was set going (`lastSentTo`). A subagent whose own transcript stands inside a turn runs, though the parent was told it
- * completed (`inTurn`). A stopped task ends it too, and a watch ends by itself at its expiry.
+ * completed (`inTurn`). A stop that came back without an error ends it too, and a watch ends by itself at its expiry.
  */
 export const endOf = (read: Transcript, job: Job, inTurn?: (job: Job) => boolean): TaskEnd | undefined => {
   const sent = lastSentTo(read, job);
@@ -354,7 +359,7 @@ export const endOf = (read: Transcript, job: Job, inTurn?: (job: Job) => boolean
   // stopped or failed has ended, as has one a stop went through, though its transcript may end in a tool call for ever.
   if (end && !(end.status === "completed" && job.kind === "subagent" && inTurn?.(job))) return end;
   if (job.taskId !== null) {
-    const stop = read.uses.find((use) => (use.name === "TaskStop" || use.name === "KillShell" || use.name === "KillBash")
+    const stop = read.uses.find((use) => read.stopped.has(use.id)
       && (use.input["task_id"] === job.taskId || use.input["shell_id"] === job.taskId) && Date.parse(use.at) >= sent);
     if (stop) return { status: "killed", at: stop.at, summary: "stopped with TaskStop", result: "", outputFile: job.outputFile, exitCode: null };
   }
