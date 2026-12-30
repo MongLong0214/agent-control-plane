@@ -9,6 +9,7 @@ import { SELF_CLAIM_EXECUTOR_KIND, canonicalBuzzChannelFor, unsubscribedRoomRefu
 import { BuzzBindChallenges, buzzBindContentOf } from "./buzz-bind-challenge.ts";
 import { watchChannelReceipts, type ChannelQueueDeps } from "./buzz-channel-queue.ts";
 import { REPLY_KIND_TAG, replyParentOf } from "./buzz-channel.ts";
+import { closeAnsweredCtoQuestions, recordCtoQuestion } from "./cto-question-reminders.ts";
 import { appendChannelInbox } from "./buzz-channel-files.ts";
 import { BUZZ_MENTION_ADDRESSED_TO, nativeStallReporter, startBuzzMentionSubscriberFromStateDir, type BuzzMentionAdmission, type BuzzMentionAdmissionReporter, type BuzzMentionAdmissionRequest, type BuzzMentionDeliveryBinding, type BuzzMentionEvent, type BuzzMentionIdentityJudgement, type BuzzMentionRegistry, type BuzzMentionSink, type BuzzMentionProbeRefusalReporter, type BuzzMentionRecoveryScope, type BuzzMentionStallReport, type BuzzMentionStallReporter, type BuzzMentionStallRouter, type BuzzMentionSubscriberHandle, type BuzzMentionVerdict, type BuzzRelaySocketFactory, type BuzzSubscriberIdentityRooms, type BuzzSubscriberScheduler } from "./buzz-mention-subscriber.ts";
 import { NotificationKind } from "../ceo/production-gate.ts";
@@ -1263,7 +1264,14 @@ export const startDaemonBuzzMentionSubscriber = (
       channelQueue.request();
       return verdict;
     },
+    roomPost: (event) => closeAnsweredCtoQuestions(cp, event, buzzPeerRegistry(cp).currentCeo()?.channelIdentity ?? null),
     ownPost: ({ roleKey, event }) => {
+      // A question to the CEO is remembered, so it comes back to the CEO while it stays unanswered.
+      try {
+        recordCtoQuestion(cp, roleKey, event, buzzPeerRegistry(cp).currentCeo()?.channelIdentity ?? null);
+      } catch {
+        /* the subscriber's history window offers the post again */
+      }
       if (settleDirectReply(cp, roleKey, event) !== "WAITING") return;
       const target = replyParentOf(event)!;
       awaitingDelivery.delete(target);
@@ -1273,6 +1281,10 @@ export const startDaemonBuzzMentionSubscriber = (
   };
   const handle = startBuzzMentionSubscriberFromStateDir(stateDir, {
     ownerAuthors: messageIngress.seam.ingress.ownerActors,
+    ceoAuthors: () => {
+      const ceo = buzzPeerRegistry(cp).currentCeo();
+      return ceo?.channelIdentity && ceo.standing !== "decision" ? [ceo.channelIdentity] : [];
+    },
     reportEventRefusal: ({ author, eventId, reasonCode }) => auditBuzzPeerRefusal(
       cp,
       author,

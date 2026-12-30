@@ -1,11 +1,8 @@
 import { execFile, spawn } from "node:child_process";
-import { readFileSync, realpathSync } from "node:fs";
-import { isAbsolute } from "node:path";
 import { promisify } from "node:util";
 
-import { canonicalJson, digestOf, sha256Hex } from "../core/digest.ts";
-import { HostProvisionerError, hostObservationSchema, type HostProjectProvisioner } from "../runtime/host-project-provisioner.ts";
-import { buzzPolicyHoldReason, currentCanonicalCeoBuzzRoute, daemonBuzzSigner, isBuzzRecipientRefusal, isBuzzSignerRefusal, type BuzzPolicyBinding, type BuzzPolicyIdentity, type BuzzPolicyReadiness, policyPathDigest, type CanonicalCeoBuzzRoute } from "../outbox/ceo-buzz-signer.ts";
+import { HostProvisionerError, type HostProjectProvisioner } from "../runtime/host-project-provisioner.ts";
+import { currentCanonicalCeoBuzzRoute, daemonBuzzSigner, isBuzzRecipientRefusal, isBuzzSignerRefusal } from "../outbox/ceo-buzz-signer.ts";
 import { MessageKind } from "../outbox/envelope.ts";
 
 import type { Clock } from "../core/clock.ts";
@@ -14,15 +11,12 @@ import { ReasonCode } from "../core/reason-codes.ts";
 import type { AuditLog } from "../db/audit.ts";
 import type { Db } from "../db/database.ts";
 import type { OutboxMessage } from "../outbox/outbox.ts";
-import { hermesCanonicalRuntimeSql, liveDeliveryTarget, type Outbox } from "../outbox/outbox.ts";
+import { liveDeliveryTarget, type Outbox } from "../outbox/outbox.ts";
 import type { BindingRegistry } from "../session/binding-registry.ts";
 import { ceoNotificationBuzzDestination } from "../session/ceo-buzz-identity.ts";
 import type { SessionRegistry } from "../session/session-registry.ts";
 
 const exec = promisify(execFile);
-// Only concurrent in-process effects wait for their receipt. Durable intents suppress joins
-// across restarts, while an independent later roster observation may settle a lost receipt.
-const activeCeoMembershipEnsures = new WeakMap<Db, Set<string>>();
 
 /**
  * What the relay says it did with one send (#760).
@@ -35,11 +29,6 @@ const activeCeoMembershipEnsures = new WeakMap<Db, Set<string>>();
 export interface BuzzSendReceipt {
   eventId: string;
   mentionPubkeys: readonly string[];
-}
-
-export interface BuzzSignerReadiness {
-  signer: string;
-  registered: boolean;
 }
 
 /** Transport seam so delivery can be exercised without a live relay. */
@@ -67,12 +56,6 @@ export interface BuzzTransport {
    * answering the easier one is how #423 shipped.
    */
   available(purpose?: string): Promise<boolean>;
-  /** Observe this transport's actual sending key in the exact room; null means unverified. */
-  signerReadiness?(channel: string): Promise<BuzzSignerReadiness | null>;
-  /** Fingerprint only. The wrapper remains the sole send-policy authority. */
-  localSendPolicyDigest?(): string | null;
-  /** Invoke the wrapper's shared evaluator without dispatching a message. */
-  policyReadiness?(channel: string, content: string, recipient: string, signer: string): Promise<BuzzPolicyReadiness>;
   /** Read a room's posts (`messages get`), the newest `limit` of them, inside `window` (unix seconds) when given. Never posts. */
   readBack?(channel: string, limit: number, window?: { since: number; before: number }): Promise<BuzzCliMessage[]>;
   /** The pubkey this transport signs with, or null when it has none. */
@@ -177,85 +160,10 @@ export class BuzzCliTransport implements BuzzTransport {
     return daemonBuzzSigner(this.signingKey);
   }
 
-  async signerReadiness(channel: string): Promise<BuzzSignerReadiness | null> {
-    const signer = daemonBuzzSigner(this.signingKey);
-    if (!signer) return null;
-    try {
-      await this.#requireChannel(channel);
-      // Same roster read used by host-project-provisioner; no membership mutation or probe post.
-      const { stdout } = await exec(this.binary, BUZZ_CLI_INVOCATIONS.channelsMembers(channel), {
-        encoding: "utf8", timeout: 30_000, env: this.#environment(),
-      });
-      const members = parseJson(stdout, "channels members");
-      if (!Array.isArray(members) || members.some(m => !m || typeof m.pubkey !== "string" || !/^[a-f0-9]{64}$/.test(m.pubkey) ||
-        !["owner", "admin", "member"].includes(m.role))) return null;
-      return { signer, registered: members.some(m => m.pubkey === signer) };
-    } catch { return null; }
-  }
-
   constructor(
     private readonly binary = "buzz",
     private readonly defaultChannel: string | null = null,
-    private readonly sendPolicyFile = process.env["ACP_BUZZ_SEND_POLICY_FILE"],
   ) {}
-
-  localSendPolicyDigest(): string | null {
-    if (!this.sendPolicyFile || !isAbsolute(this.sendPolicyFile)) return null;
-    try { return sha256Hex(readFileSync(this.sendPolicyFile)); }
-    catch { return null; }
-  }
-
-  async policyReadiness(channel: string, content: string, recipient: string, signer: string): Promise<BuzzPolicyReadiness> {
-    const policyIdentity: BuzzPolicyIdentity = { configured: { pathDigest: null, digest: null }, reported: { pathDigest: null, digest: null } };
-    const unknown: BuzzPolicyReadiness = { verdict: "undeterminable", policyDigest: null, signer: null, recipient: null, policyIdentity };
-    const sendPolicyFile = this.sendPolicyFile;
-    if (!sendPolicyFile || !isAbsolute(sendPolicyFile)) return unknown;
-    try {
-      // Ask the same executable used by send, never a wrapper selected by a policy copy.
-      const policyFile = realpathSync(sendPolicyFile);
-      policyIdentity.configured = { pathDigest: policyPathDigest(policyFile), digest: this.localSendPolicyDigest() };
-      const result = await new Promise<{ code: number | null; stdout: string }>((resolve) => {
-        const child = execFile(this.binary, ["__acp_policy_check_v1__", "--channel", channel, "--content", "-", "--mention", recipient],
-        { encoding: "utf8", timeout: 60_000, maxBuffer: 16_000, env: this.#environment() }, (error, stdout) => {
-          resolve({ code: error ? (typeof error.code === "number" ? error.code : null) : 0, stdout });
-        });
-        child.stdin?.on("error", () => { /* A failed check is undeterminable, never a grant. */ });
-        child.stdin?.end(content, "utf8");
-      });
-      const value = JSON.parse(result.stdout) as Record<string, unknown>;
-      const reportedFile = typeof value.policy_file === "string" ? value.policy_file : null;
-      policyIdentity.reported = {
-        pathDigest: reportedFile === null ? null : policyPathDigest(reportedFile),
-        digest: typeof value.policy_digest === "string" && /^[a-f0-9]{64}$/.test(value.policy_digest) ? value.policy_digest : null,
-      };
-      // Compare the evaluated identity with the configured file, including edits during the read.
-      // The paths are compared themselves; the identity records only their digests.
-      const configuredFile = realpathSync(sendPolicyFile);
-      policyIdentity.configured = { pathDigest: policyPathDigest(configuredFile), digest: this.localSendPolicyDigest() };
-      if (!policyIdentity.configured.digest || configuredFile !== policyFile || reportedFile !== configuredFile ||
-        policyIdentity.reported.digest !== policyIdentity.configured.digest) return unknown;
-      if (result.stdout.trim().split("\n").length !== 1 || value.protocol !== "acp.buzz-policy-check/v1" ||
-        value.policy_file !== policyFile || value.channel !== channel ||
-        !["allowed", "refused", "undeterminable"].includes(String(value.verdict))) return unknown;
-      const expectedCode = value.verdict === "allowed" ? 0 : value.verdict === "refused" ? 1 : 2;
-      if (result.code !== expectedCode || (value.policy_digest !== null &&
-        (typeof value.policy_digest !== "string" || !/^[a-f0-9]{64}$/.test(value.policy_digest)))) return unknown;
-      if (value.verdict === "allowed" && (value.signer !== signer || value.recipient !== recipient ||
-        typeof value.policy_digest !== "string")) return unknown;
-      if (value.verdict !== "allowed" && (value.error !== "mention_policy" || value.retryable !== false ||
-        typeof value.message !== "string" || value.message.length > 200)) return unknown;
-      let cause: BuzzPolicyReadiness["cause"];
-      if (value.verdict !== "allowed") {
-        cause = typeof value.cause === "string" && ["POLICY", "ROSTER_STATE", "CREDENTIAL", "AUTHORITY", "UNKNOWN"].includes(value.cause)
-          ? value.cause as BuzzPolicyReadiness["cause"] : "UNKNOWN";
-        if (cause === "ROSTER_STATE" && (value.signer !== signer || value.recipient !== recipient)) cause = "UNKNOWN";
-      }
-      return { verdict: value.verdict as BuzzPolicyReadiness["verdict"], cause, policyDigest: value.policy_digest as string | null, policyIdentity,
-        signer: typeof value.signer === "string" ? value.signer : null,
-        recipient: typeof value.recipient === "string" ? value.recipient : null,
-        ...(typeof value.message === "string" ? { message: value.message } : {}) };
-    } catch { return unknown; }
-  }
 
   /**
    * Proves this transport can open the channel it is about to use — not that the binary is
@@ -499,15 +407,6 @@ export class InMemoryBuzzTransport implements BuzzTransport {
     return `channel:${purpose}`;
   }
 
-  async signerReadiness(_channel: string): Promise<BuzzSignerReadiness> {
-    return { signer: "in-memory-signer", registered: true };
-  }
-
-  async policyReadiness(_channel: string, _content: string, recipient: string, signer: string): Promise<BuzzPolicyReadiness> {
-    const digest = (this as { localSendPolicyDigest?: () => string | null }).localSendPolicyDigest?.();
-    return { verdict: "allowed", policyDigest: digest ?? sha256Hex("in-memory-policy"), signer, recipient };
-  }
-
   async send(
     channel: string,
     content: string,
@@ -592,6 +491,8 @@ export class BuzzAdapter {
   readonly #inFlightSends = new Map<string, Set<AbortController>>();
   /** When each held CEO notice's room was last read back, so a row is read at most once a minute. */
   readonly #lastReadBack = new Map<string, number>();
+  /** When the host was last asked to add the daemon's signer to the CEO's room. */
+  #lastSignerEnsure = Number.NEGATIVE_INFINITY;
 
   constructor(
     private readonly db: Db,
@@ -608,128 +509,28 @@ export class BuzzAdapter {
     });
   }
 
-  async #signerReadiness(channel: string): Promise<BuzzSignerReadiness | null> {
-    try { return await this.transport.signerReadiness?.(channel) ?? null; }
-    catch { return null; }
-  }
-
-  async #policyReadiness(message: OutboxMessage, room: string, recipient: string, signer: string): Promise<BuzzPolicyReadiness> {
-    let verdict: BuzzPolicyReadiness = { verdict: "undeterminable", policyDigest: null, signer: null, recipient: null };
-    try { verdict = await this.transport.policyReadiness?.(room, render(message, this.#noticeLine(message, room)), recipient, signer) ?? verdict; }
-    catch { /* Unavailable authority cannot grant permission. */ }
-    if (verdict.verdict === "allowed" && (verdict.signer !== signer || verdict.recipient !== recipient || !verdict.policyDigest)) {
-      return { ...verdict, verdict: "undeterminable" };
-    }
-    return verdict;
-  }
-
-  #policyBinding(message: OutboxMessage, room: string, recipient: string, signer: string | null): BuzzPolicyBinding {
-    let policyDigest: string | null = null;
-    try { policyDigest = this.transport.localSendPolicyDigest?.() ?? null; } catch { /* Unreadable never releases a hold. */ }
-    return { routeDigest: digestOf({ targetSessionId: message.targetSessionId, bindingGeneration: message.bindingGeneration,
-      room, recipient, canonical: this.#currentCeoRoute(message, room, recipient) }), signer, policyDigest };
-  }
-
-  #currentCeoRoute(message: OutboxMessage, room: string, recipient: string): CanonicalCeoBuzzRoute | null {
+  /**
+   * The relay refused a CEO notice because the daemon's signer is not a member of the CEO's room: ask the host to add it,
+   * at most once a minute. Nothing waits on this: the refused notice is tried again on its own pause, the others go on.
+   */
+  async #ensureCeoSigner(): Promise<void> {
+    if (this.host === null) return;
+    const now = Date.parse(this.clock.nowIso());
+    if (now - this.#lastSignerEnsure < SIGNER_ENSURE_INTERVAL_MS) return;
+    this.#lastSignerEnsure = now;
     const route = currentCanonicalCeoBuzzRoute(this.db);
-    return route && route.sessionId === message.targetSessionId && route.bindingGeneration === message.bindingGeneration &&
-      route.roomId === room && route.recipient === recipient ? route : null;
-  }
-
-  #membershipAudit(kind: string, evidence: Record<string, unknown>, ready: boolean): void {
-    const recorded = this.audit.record({ kind,
-      reasonCode: ready ? ReasonCode.OK : ReasonCode.BUZZ_SIGNER_MEMBERSHIP_UNVERIFIED, evidence });
-    if (!recorded.allowed) throw new Error("CEO signer membership evidence was not recorded");
-  }
-
-  #readbackAudit(route: CanonicalCeoBuzzRoute, ready: BuzzSignerReadiness | null, phase: string): void {
-    const evidence = { route, room: route.roomId, signer: ready?.signer ?? null,
-      registered: ready?.registered ?? null, phase };
-    const observationDigest = digestOf(evidence);
-    if (this.db.get(`SELECT 1 FROM audit_events WHERE kind = 'CEO_BUZZ_SIGNER_READBACK'
-      AND json_extract(evidence_json, '$.observationDigest') = ?`, [observationDigest])) return;
-    this.#membershipAudit("CEO_BUZZ_SIGNER_READBACK", { ...evidence, observationDigest }, ready?.registered === true);
-  }
-
-  #hostGatesCeo(message: OutboxMessage): boolean {
-    return this.host !== null && !!this.db.get(`SELECT 1 WHERE ${hermesCanonicalRuntimeSql("?")}`, [message.targetSessionId]);
-  }
-
-  #validatedReceipt(receipt: unknown, route: CanonicalCeoBuzzRoute, signer: string): boolean {
-    const parsed = hostObservationSchema.safeParse({ ceoBuzzSigner: receipt });
-    return parsed.success && !!parsed.data.ceoBuzzSigner && parsed.data.ceoBuzzSigner.signer === signer &&
-      canonicalJson(parsed.data.ceoBuzzSigner.route) === canonicalJson(route);
-  }
-
-  #invalidEnsure(route: CanonicalCeoBuzzRoute | null, signer: string | null): boolean {
-    // There is one systemic CEO route. Neither a new signer nor a new binding can hide its refusal.
-    const history = this.db.all<{ evidence_json: string }>(`SELECT evidence_json FROM audit_events
-      WHERE kind = 'CEO_BUZZ_SIGNER_ENSURE' ORDER BY rowid`);
-    let invalid = false;
-    for (const event of history) {
-      const evidence = JSON.parse(event.evidence_json);
-      if (['INVALID','REFUSED','FAILED'].includes(evidence.state)) invalid = true;
-      if (evidence.state === 'SUCCEEDED') {
-        if (route && signer && this.#validatedReceipt(evidence.receipt, route, signer)) invalid = false;
-        else if (!this.#validatedReceipt(evidence.receipt, evidence.route, evidence.signer)) invalid = true;
-      }
-    }
-    return invalid;
-  }
-
-  /** Read-only target lookup is separate from ensure-buzz's sole provisioning effect. */
-  async #ceoSignerReadiness(message: OutboxMessage, room: string, recipient: string): Promise<BuzzSignerReadiness | null> {
-    if (!this.#hostGatesCeo(message)) {
-      const ready = await this.#signerReadiness(room);
-      return this.#invalidEnsure(this.#currentCeoRoute(message, room, recipient), ready?.signer ?? null) ? null : ready;
-    }
-    const route = this.#currentCeoRoute(message, room, recipient);
-    if (!route) return null;
-    const stillCurrent = () => canonicalJson(this.#currentCeoRoute(message, room, recipient)) === canonicalJson(route);
-    const before = await this.#signerReadiness(route.roomId);
-    this.#readbackAudit(route, before, "BEFORE_ENSURE");
-    if (!stillCurrent() || !before) return null;
-    const ensureDigest = digestOf({ route, signer: before.signer });
-    const active = activeCeoMembershipEnsures.get(this.db) ?? new Set<string>();
-    activeCeoMembershipEnsures.set(this.db, active);
-    if (this.#invalidEnsure(route, before.signer) || active.size > 0) return null;
-    if (before.registered) return before;
-    // Durable intent precedes the call. A failed/lost response never schedules another join,
-    // including across overlapping sweeps, other notifications and daemon restarts.
-    const ensure = this.db.tx(() => {
-      if (!stillCurrent() || this.db.get(`SELECT 1 FROM audit_events WHERE kind = 'CEO_BUZZ_SIGNER_ENSURE'
-        AND json_extract(evidence_json, '$.ensureDigest') = ? AND json_extract(evidence_json, '$.state') = 'INTENT'`, [ensureDigest])) return false;
-      this.#membershipAudit("CEO_BUZZ_SIGNER_ENSURE", { ensureDigest, route, signer: before.signer, state: "INTENT" }, false);
-      if (!this.db.get(`SELECT 1 FROM audit_events WHERE kind = 'CEO_BUZZ_SIGNER_ENSURE'
-        AND json_extract(evidence_json, '$.ensureDigest') = ? AND json_extract(evidence_json, '$.state') = 'INTENT'`, [ensureDigest])) {
-        throw new Error("CEO membership intent did not survive audit serialization");
-      }
-      return true;
-    });
-    if (!ensure) return before;
-    active.add(ensureDigest);
+    const signer = this.transport.signer?.() ?? null;
+    if (!route || !signer) return;
+    let state = "SUCCEEDED";
+    let refusal: { code: string; message: string } | undefined;
     try {
-      let state: "SUCCEEDED" | "INVALID" | "REFUSED" | "LOST" = "INVALID";
-      let receipt: unknown;
-      let refusal: { code: string; message: string } | undefined;
-      try {
-        // No await between the final target validation and invoking the host boundary.
-        if (stillCurrent()) {
-          const observed = await this.host!.invoke("ensure-buzz", { mode: "ceo-route-signer", route, signer: before.signer });
-          receipt = observed.ceoBuzzSigner;
-          state = this.#validatedReceipt(receipt, route, before.signer) && stillCurrent() ? "SUCCEEDED" : "INVALID";
-        }
-      } catch (error) {
-        if (error instanceof HostProvisionerError) { state = error.outcome; refusal = error.refusal; }
-      }
-      const after = await this.#signerReadiness(route.roomId);
-      this.#readbackAudit(route, after, "AFTER_ENSURE");
-      if (state === "SUCCEEDED" && (!stillCurrent() || (after && (!after.registered || after.signer !== before.signer)))) state = "INVALID";
-      this.#membershipAudit("CEO_BUZZ_SIGNER_ENSURE", { ensureDigest, route, signer: before.signer,
-        state, ...(receipt ? { receipt } : {}), ...(refusal ? { refusal } : {}) }, state === "SUCCEEDED");
-      if (state !== "SUCCEEDED" || !stillCurrent() || after?.signer !== before.signer) return null;
-      return after;
-    } finally { active.delete(ensureDigest); }
+      await this.host.invoke("ensure-buzz", { mode: "ceo-route-signer", route, signer });
+    } catch (error) {
+      state = error instanceof HostProvisionerError ? error.outcome : "FAILED";
+      refusal = error instanceof HostProvisionerError ? error.refusal : undefined;
+    }
+    this.audit.record({ kind: "CEO_BUZZ_SIGNER_ENSURE", reasonCode: state === "SUCCEEDED" ? ReasonCode.OK : ReasonCode.BUZZ_SIGNER_NOT_REGISTERED,
+      evidence: { route, signer, state, ...(refusal ? { refusal } : {}) } });
   }
 
   async connect(sessionId: string, purpose: string): Promise<Decision<string>> {
@@ -816,12 +617,11 @@ export class BuzzAdapter {
   }
 
   /**
-   * A CEO notice whose send timed out may be at the relay already, and nothing else settles it: it never expires and
-   * the CEO has no ack for it. Read the recorded room back (at most once a minute per row, bounded like every other
-   * read) and settle the row only on ACP's own post of exactly this message: the daemon's signer, the recorded room,
-   * a p-tag of the recorded recipient, and an envelope carrying this messageId and payloadDigest. Anything else,
-   * including a failed or malformed read, leaves it held. Never sends. The relay answers with the newest posts, so the
-   * read is bounded on both sides: a notice held for a day is still found behind everything said since.
+   * A CEO notice whose send timed out may be at the relay already. Read the recorded room back (at most once a minute per
+   * row) around the send: ACP's own post of exactly this message (the daemon's signer, the recorded room, a p-tag of the
+   * recorded recipient, an envelope carrying this messageId and payloadDigest) settles it as delivered. A clean read that
+   * shows it absent sends it again: the relay answered the whole window (fewer posts than asked for) and the window has
+   * closed. A failed or malformed read leaves it held for a later pass.
    */
   async #settleUnconfirmedCeoNotices(): Promise<void> {
     if (!this.transport.readBack) return;
@@ -832,212 +632,45 @@ export class BuzzAdapter {
       this.#lastReadBack.set(held.messageId, now);
       let signer: string | null = null;
       let posts: unknown;
+      const sentAt = Math.floor(Date.parse(held.sentAt) / 1000);
       try {
         signer = this.transport.signer?.() ?? null;
         if (!signer) continue;
-        const sentAt = Math.floor(Date.parse(held.sentAt) / 1000);
         posts = await this.transport.readBack(held.room, READBACK_LIMIT,
           { since: sentAt - READBACK_SLACK_SECONDS, before: sentAt + READBACK_SLACK_SECONDS });
       } catch { return; } // The relay is not answering: the other rows wait for a later pass.
       if (!Array.isArray(posts)) continue;
+      const destination = { room: held.room, recipient: held.recipient };
       const match = posts.find((post) => isOwnPost(post, signer!, held));
-      if (!match) continue;
-      const settled = this.outbox.settleFromRelayReadBack(held.messageId, { room: held.room, recipient: held.recipient }, match.id);
-      if (settled.allowed) this.#lastReadBack.delete(held.messageId);
+      if (match) {
+        if (this.outbox.settleFromRelayReadBack(held.messageId, destination, match.id).allowed) this.#lastReadBack.delete(held.messageId);
+        continue;
+      }
+      if (posts.length < READBACK_LIMIT && now >= (sentAt + READBACK_SLACK_SECONDS) * 1000) {
+        if (this.outbox.resendAbsentCeoNotice(held.messageId, destination).allowed) this.#lastReadBack.delete(held.messageId);
+      }
     }
   }
 
   /**
-   * Deliver everything currently deliverable. `claimDeliverable` already filters to the
-   * generation that is active, so a message addressed to a revoked binding is never
-   * transmitted (§27.5).
+   * Deliver everything currently deliverable. `claimDeliverable` already filters to the generation that is active, so a
+   * message addressed to a revoked binding is never transmitted (§27.5). Each message is judged by the relay's answer to
+   * its own send; a refusal pauses that message alone, and one that throws holds back none of the others.
    */
   async deliverPending(limit = 25): Promise<{ delivered: string[]; failed: string[] }> {
     const delivered: string[] = [];
     const failed: string[] = [];
-    const revalidated = new Map<string, BuzzPolicyBinding>();
-
-    // Existing sweep/delivery triggers observe readiness; no post retry timer is scheduled.
-    // Unknown/failed readback cannot re-arm a refused row. Claims still serialize overlapping calls.
-    for (const message of this.outbox.pendingCeoBuzzSignerRoutes()) {
-      const { channel, recipient } = this.#destination(message);
-      if (!channel || !recipient) continue;
-      // A local-policy hold does not provision membership merely because a later roster differs.
-      const policyHeld = this.db.get(`SELECT 1 FROM outbox WHERE message_id = ? AND reason_code = 'BUZZ_LOCAL_SEND_POLICY_REFUSED'`,
-        [message.messageId]);
-      if (policyHeld) {
-        const observed = await this.#signerReadiness(channel);
-        if (!observed || !this.outbox.resumeCeoBuzzSigner(message,
-          { room: channel, recipient }, false,
-          this.#policyBinding(message, channel, recipient, observed.signer))) continue;
-        if (!observed.registered && !this.#hostGatesCeo(message)) continue;
-      }
-      // Normalize only a proven old pre-post refusal before attempting membership repair.
-      this.outbox.resumeCeoBuzzSigner(message, { room: channel, recipient }, false);
-      const ready = await this.#ceoSignerReadiness(message, channel, recipient);
-      if (!ready) continue;
-      const before = this.#policyBinding(message, channel, recipient, ready.signer);
-      // This call also migrates a precise historical refusal before considering permission.
-      if (!this.outbox.resumeCeoBuzzSigner(message,
-        { room: channel, recipient }, false, before)) continue;
-      if (!ready.registered) continue;
-      const verdict = await this.#policyReadiness(message, channel, recipient, ready.signer);
-      if (before.routeDigest !== this.#policyBinding(message, channel, recipient, ready.signer).routeDigest) continue;
-      if (this.outbox.resumeCeoBuzzSigner(message, { room: channel, recipient }, true,
-        { ...before, policyDigest: verdict.policyDigest, policyIdentity: verdict.policyIdentity, policyCause: verdict.cause }, verdict) && verdict.verdict === "allowed") {
-        revalidated.set(message.messageId, before);
-      }
-    }
-
     for (const message of this.outbox.claimDeliverable(limit)) {
-      const { channel, recipient } = this.#destination(message);
-      if (!channel) {
-        this.outbox.markAttemptFailed(
-          message.messageId,
-          message.claimToken,
-          {
-            failureClass: "contract",
-            retryable: false,
-            error: "target session has no buzz address",
-            // Nothing was sent: the route is absent, known here rather than inferred afterwards.
-            routeAbsent: true,
-          },
-        );
-        failed.push(message.messageId);
-        continue;
-      }
-      // #760 — the recipient is not new information. `sessions.buzz_actor_id` is the column the
-      // mention ingress reads inbound, written only by an authenticated
-      // `bindBuzzActor`; the channel says which room, and this says who in it. A target with
-      // no bound identity cannot be addressed, and the answer to that is to refuse the
-      // delivery rather than to send an unaddressed message into the room and call it sent.
-      if (!recipient) {
-        this.outbox.markAttemptFailed(
-          message.messageId,
-          message.claimToken,
-          {
-            failureClass: "contract",
-            retryable: false,
-            error: "target session has no bound buzz channel identity to address",
-            // Nothing was sent: the route is absent, known here rather than inferred afterwards.
-            routeAbsent: true,
-          },
-        );
-        failed.push(message.messageId);
-        continue;
-      }
-      // FCR-08: the exact destination of this attempt. A row that may already be there (the relay
-      // accepted it there, or a send there had an unknown outcome) is not sent there again: Buzz has
-      // no same-id dedupe or receipt lookup. It is SENT again, awaiting that receiver's ACK.
-      const destination = { room: channel, recipient };
-      const already = this.outbox.sentTo(message.messageId, destination);
-      // FCR-14: a send there still in flight (a handover took the row while it was pending) is waited
-      // for, never doubled: the claim is given back and the row is judged again once that send settles.
-      if (already === "IN_FLIGHT") {
-        this.outbox.awaitSendInFlight(message.messageId, message.claimToken);
-        continue;
-      }
-      if (already !== null) {
-        this.outbox.markAlreadySent(message.messageId, message.claimToken, already, destination);
-        continue;
-      }
-      // Fence this destination across the asynchronous roster read, too.
-      this.outbox.recordSendInFlight(message.messageId, destination);
-      const readiness = message.kind === MessageKind.CEO_NOTIFICATION ? await this.#ceoSignerReadiness(message, channel, recipient) : null;
-      if ((readiness && !readiness.registered) || (message.kind === MessageKind.CEO_NOTIFICATION &&
-        ((!readiness) ||
-          this.#invalidEnsure(this.#currentCeoRoute(message, channel, recipient), readiness?.signer ?? null)))) {
-        this.outbox.markAttemptFailed(message.messageId, message.claimToken, {
-          failureClass: "repairable", retryable: false,
-          error: readiness ? "Buzz roster does not include the daemon signer in the target room" : "CEO signer provisioning/readback is unverified",
-          signerNotRegistered: { signer: readiness?.signer ?? null, source: "READBACK",
-            reasonCode: readiness ? ReasonCode.BUZZ_SIGNER_NOT_REGISTERED : ReasonCode.BUZZ_SIGNER_MEMBERSHIP_UNVERIFIED }, destination,
-        });
-        failed.push(message.messageId);
-        continue;
-      }
-      // A holder/room change during readback must not authorize a post to the old binding.
-      const currentHolder = () => {
-        const now = this.#destination(message);
-        return now.channel === channel && now.recipient === recipient && !!this.db.get(`SELECT 1 FROM outbox o
-          WHERE o.message_id = ? AND o.status = 'IN_FLIGHT' AND o.claim_token = ?
-            AND o.target_session_id = ? AND o.binding_generation = ? AND ${liveDeliveryTarget("o")}`,
-        [message.messageId, message.claimToken, message.targetSessionId, message.bindingGeneration]);
-      };
-      if (!currentHolder()) {
-        this.outbox.markAttemptFailed(message.messageId, message.claimToken,
-          { failureClass: "contract", retryable: false, error: "target changed before Buzz post", destination, routeAbsent: true });
-        continue;
-      }
-      if (message.kind === MessageKind.CEO_NOTIFICATION && readiness) {
-        const before = this.#policyBinding(message, channel, recipient, readiness.signer);
-        const prior = revalidated.get(message.messageId);
-        const verdict: Pick<BuzzPolicyReadiness, "verdict" | "policyDigest" | "policyIdentity" | "cause"> = prior?.routeDigest === before.routeDigest && prior.signer === readiness.signer
-          ? { verdict: "allowed" as const, policyDigest: before.policyDigest }
-          : await this.#policyReadiness(message, channel, recipient, readiness.signer);
-        // A fresh allowance from this same sweep needs no duplicate check. Send still evaluates
-        // its current policy. Re-check the route after any await; allowance cannot revive a revoke.
-        if (before.routeDigest !== this.#policyBinding(message, channel, recipient, readiness.signer).routeDigest || verdict.verdict !== "allowed") {
-          const reasonCode = verdict.verdict === "allowed" ? ReasonCode.BUZZ_SEND_POLICY_BINDING_UNVERIFIED : buzzPolicyHoldReason(verdict);
-          this.outbox.markAttemptFailed(message.messageId, message.claimToken, {
-            failureClass: "repairable", retryable: false, destination,
-            error: reasonCode,
-            signerNotRegistered: { signer: readiness.signer, source: "READBACK", reasonCode,
-              policyBinding: { ...before, policyDigest: verdict.policyDigest, policyIdentity: verdict.policyIdentity, policyCause: verdict.cause } },
-          });
-          failed.push(message.messageId);
-          continue;
-        }
-      }
-      // Retain this attempt's policy identity; later bytes belong to resume, not its refusal.
-      const policyBinding = message.kind === MessageKind.CEO_NOTIFICATION
-        ? this.#policyBinding(message, channel, recipient, readiness?.signer ?? null) : undefined;
-      const content = render(message, this.#noticeLine(message, channel));
-      // Policy readback is asynchronous too: digest equality cannot fence an ordinary CEO.
-      // Revalidate the full claim, active binding, lifecycle and exact destination before send.
-      // BuzzCliTransport.send spawns messages send synchronously before its first await.
-      if (!currentHolder()) {
-        this.outbox.markAttemptFailed(message.messageId, message.claimToken,
-          { failureClass: "contract", retryable: false, error: "target changed before Buzz post", destination, routeAbsent: true });
-        continue;
-      }
-      // From here a withdrawal of this row aborts the send (`Outbox.onWithdrawn`). Only a revision request is ever
-      // withdrawn (its run ended), so only its send carries the signal; every other send is made exactly as before.
-      const withdrawal = message.kind === MessageKind.REVISION_REQUEST ? new AbortController() : null;
-      const sends = this.#inFlightSends.get(message.messageId) ?? new Set<AbortController>();
-      if (withdrawal) this.#inFlightSends.set(message.messageId, sends.add(withdrawal));
       try {
-        await (withdrawal
-          ? this.transport.send(channel, content, [recipient], { signal: withdrawal.signal })
-          : this.transport.send(channel, content, [recipient]));
-        // Where it landed is recorded first, whatever happens to the claim next.
-        this.outbox.recordAcceptedSend(message.messageId, destination);
-        // Completing the delivery is a compare-and-set on the claim: if the claim was
-        // reclaimed or the message retargeted while we were sending, this fails and the
-        // message stays eligible rather than being marked sent to a revoked session.
-        const completed = this.outbox.markSent(message.messageId, message.claimToken);
-        if (completed.allowed) delivered.push(message.messageId);
-        else failed.push(message.messageId);
-      } catch (err) {
-        this.outbox.markAttemptFailed(
-          message.messageId,
-          message.claimToken,
-          { ...classifyTransportFailure(err), destination,
-            ...(message.kind === MessageKind.CEO_NOTIFICATION ? { ceoRefusal: {
-              scope: isBuzzRecipientRefusal(err instanceof Error ? err.message : String(err)) ? "DESTINATION" as const : "SENDER" as const,
-              targetSessionId: message.targetSessionId, bindingGeneration: message.bindingGeneration, attemptNumber: message.attempts + 1,
-            } } : {}),
-            ...(message.kind === MessageKind.CEO_NOTIFICATION && readiness?.registered ? { buzzSignerReady: true as const } : {}),
-            ...(message.kind === MessageKind.CEO_NOTIFICATION &&
-              isBuzzSignerRefusal(err instanceof Error ? err.message : String(err))
-              ? { signerNotRegistered: { signer: readiness?.signer ?? null, source: "SEND_REFUSAL" as const, policyBinding, reasonCode: ReasonCode.BUZZ_LOCAL_SEND_POLICY_REFUSED } } : {}) },
-        );
+        const outcome = await this.#deliverOne(message);
+        if (outcome === "DELIVERED") delivered.push(message.messageId);
+        else if (outcome === "FAILED") failed.push(message.messageId);
+      } catch (error) {
+        try {
+          this.outbox.markAttemptFailed(message.messageId, message.claimToken, { failureClass: "transient", retryable: true,
+            error: `delivery failed before the relay answered: ${error instanceof Error ? error.message : String(error)}` });
+        } catch { /* the claim lease returns it to the queue */ }
         failed.push(message.messageId);
-      } finally {
-        if (withdrawal) {
-          sends.delete(withdrawal);
-          if (sends.size === 0 && this.#inFlightSends.get(message.messageId) === sends) this.#inFlightSends.delete(message.messageId);
-        }
       }
     }
 
@@ -1052,9 +685,79 @@ export class BuzzAdapter {
     }
     return { delivered, failed };
   }
+
+  async #deliverOne(message: OutboxMessage & { claimToken: string }): Promise<"DELIVERED" | "FAILED" | "HELD"> {
+    const { channel, recipient } = this.#destination(message);
+    // #760 — a target with no room, or no bound channel identity to address in it, is refused rather than sent an
+    // unaddressed message. Nothing was sent: the route is absent, and its return re-arms the row.
+    if (!channel || !recipient) {
+      this.outbox.markAttemptFailed(message.messageId, message.claimToken, {
+        failureClass: "contract", retryable: false, routeAbsent: true,
+        error: !channel ? "target session has no buzz address" : "target session has no bound buzz channel identity to address",
+      });
+      return "FAILED";
+    }
+    // FCR-08: a row that may already be at this destination (accepted there, or a send of unknown outcome) is not sent there
+    // again; FCR-14: a send there still in flight is waited for, never doubled.
+    const destination = { room: channel, recipient };
+    const already = this.outbox.sentTo(message.messageId, destination);
+    if (already === "IN_FLIGHT") {
+      this.outbox.awaitSendInFlight(message.messageId, message.claimToken);
+      return "HELD";
+    }
+    if (already !== null) {
+      this.outbox.markAlreadySent(message.messageId, message.claimToken, already, destination);
+      return "HELD";
+    }
+    const content = render(message, this.#noticeLine(message, channel));
+    this.outbox.recordSendInFlight(message.messageId, destination);
+    // A holder or room change since the claim must not authorize a post to the old binding.
+    const now = this.#destination(message);
+    const current = now.channel === channel && now.recipient === recipient && !!this.db.get(`SELECT 1 FROM outbox o
+      WHERE o.message_id = ? AND o.status = 'IN_FLIGHT' AND o.claim_token = ?
+        AND o.target_session_id = ? AND o.binding_generation = ? AND ${liveDeliveryTarget("o")}`,
+    [message.messageId, message.claimToken, message.targetSessionId, message.bindingGeneration]);
+    if (!current) {
+      this.outbox.markAttemptFailed(message.messageId, message.claimToken,
+        { failureClass: "contract", retryable: false, error: "target changed before Buzz post", destination, routeAbsent: true });
+      return "HELD";
+    }
+    // From here a withdrawal of this row aborts the send (`Outbox.onWithdrawn`). Only a revision request is ever
+    // withdrawn (its run ended), so only its send carries the signal.
+    const withdrawal = message.kind === MessageKind.REVISION_REQUEST ? new AbortController() : null;
+    const sends = this.#inFlightSends.get(message.messageId) ?? new Set<AbortController>();
+    if (withdrawal) this.#inFlightSends.set(message.messageId, sends.add(withdrawal));
+    try {
+      await (withdrawal
+        ? this.transport.send(channel, content, [recipient], { signal: withdrawal.signal })
+        : this.transport.send(channel, content, [recipient]));
+      // Where it landed is recorded first, whatever happens to the claim next.
+      this.outbox.recordAcceptedSend(message.messageId, destination);
+      // A compare-and-set on the claim: a row reclaimed or retargeted meanwhile stays eligible rather than marked sent.
+      return this.outbox.markSent(message.messageId, message.claimToken).allowed ? "DELIVERED" : "FAILED";
+    } catch (err) {
+      const said = err instanceof Error ? err.message : String(err);
+      const ceoNotice = message.kind === MessageKind.CEO_NOTIFICATION;
+      this.outbox.markAttemptFailed(message.messageId, message.claimToken, {
+        ...classifyTransportFailure(err), destination,
+        ...(ceoNotice ? { ceoRefusal: {
+          scope: isBuzzRecipientRefusal(said) ? "DESTINATION" as const : "SENDER" as const,
+          targetSessionId: message.targetSessionId, bindingGeneration: message.bindingGeneration, attemptNumber: message.attempts + 1,
+        } } : {}),
+      });
+      if (ceoNotice && isBuzzSignerRefusal(said)) await this.#ensureCeoSigner();
+      return "FAILED";
+    } finally {
+      if (withdrawal) {
+        sends.delete(withdrawal);
+        if (sends.size === 0 && this.#inFlightSends.get(message.messageId) === sends) this.#inFlightSends.delete(message.messageId);
+      }
+    }
+  }
 }
 
 const READBACK_INTERVAL_MS = 60_000;
+const SIGNER_ENSURE_INTERVAL_MS = 60_000;
 const READBACK_SLACK_SECONDS = 120;
 const READBACK_LIMIT = 50;
 

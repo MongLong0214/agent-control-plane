@@ -161,7 +161,6 @@ wake를 받아야 하는 클라이언트는 `--messaging-socket-path`를 상태 
 | `ACP_OPERATOR_TOKEN` | `agentctl`용 자격 증명. `agentcpd`에 필수이며 `ACP_MCP_TOKEN`과 달라야 함 |
 | `ACP_OPERATOR_ACTOR` | 호스트의 `USER`가 `owner-identities`에 선언된 액터와 다를 때 쓰는 운영자 신원 |
 | `ACP_STATE_DIR` | 상태 루트 재지정. `agentctl`이 읽음 |
-| `ACP_BUZZ_SEND_POLICY_FILE` | Buzz 전송 정책 파일의 절대 경로. launchd install과 upgrade에 필요 |
 
 데몬은 오너, 프로바이더, Buzz, ingress 설정을 추측하지 않습니다. 선택적 연동은 [`deploy/README.md`](deploy/README.md)에 나열된 launchd Keychain 계정으로 설정합니다.
 
@@ -173,7 +172,6 @@ wake를 받아야 하는 클라이언트는 `--messaging-socket-path`를 상태 
 pnpm build
 security add-generic-password -U -s com.agentcontrolplane.agentcpd -a ACP_MCP_TOKEN -w
 security add-generic-password -U -s com.agentcontrolplane.agentcpd -a ACP_OPERATOR_TOKEN -w
-export ACP_BUZZ_SEND_POLICY_FILE=/absolute/path/to/buzz-send-policy.json
 deploy/install-launchd.sh install --app-root "$(pwd)" --node "$(command -v node)"
 ```
 
@@ -220,11 +218,12 @@ pnpm gates           # typecheck, lint, build, test — CI가 실행하는 것
 
 | 스크립트 | 용도 |
 |---|---|
-| `pnpm test` | 전체 vitest 실행 (`test:unit`, `test:scenarios`는 일부만 실행) |
+| `pnpm test` | `tests/macos`를 뺀 전체 vitest 실행 (`test:unit`은 단위 테스트만) |
+| `pnpm test:macos` | `tests/macos`: launchd, seatbelt, 네이티브 애드온. 이것을 건드리는 배포 전에 Mac에서 직접 실행 |
 | `pnpm typecheck` | `tsc --noEmit` |
 | `pnpm lint` | `eslint .` |
 
-CI는 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)입니다. 한 job이 typecheck, lint, build를 실행하고, 네 샤드가 테스트를 실행하며, 마지막 `verify` job이 이 모두의 성공을 요구합니다.
+CI는 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)입니다. 한 job이 typecheck, lint, build를 실행하고, 리눅스 샤드 두 개가 테스트를 실행하며, 마지막 `verify` job이 이 모두의 성공을 요구합니다.
 
 변경하기 전에 [CONTRIBUTING](docs/CONTRIBUTING.md)을 읽으세요. 강제 로직을 바꾸는 변경에는 그 강제를 제거하면 테스트가 실패한다는 증명을 붙이고, 픽스처나 로컬 테스트를 실제 GitHub, Buzz, Telegram, launchd, 프로바이더 증거로 제시하지 마세요. Pull request는 `pnpm merge <number> --subject <text> --body-file <path>`로 머지합니다.
 

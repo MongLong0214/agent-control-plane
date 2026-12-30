@@ -86,7 +86,7 @@ const world = async () => {
   const make = (ledgerFor?: (ledger: WorkLedger) => WorkLedger) => {
     const flows = new FlowSource({ db, onProblem: () => undefined });
     const settings = new ProjectSettings({ db, onProblem: (problem) => problems.push(problem) });
-    const plain = new WorkLedger({ db, clock, audit, flows, settings: (id) => settings.forProject(id) });
+    const plain = new WorkLedger({ db, clock, audit, flows });
     const ledger = ledgerFor ? ledgerFor(plain) : plain;
     const delivery = new StepDelivery({ db, clock, outbox: core.outbox, ledger: plain, flows });
     const reader = new PrReader({
@@ -129,7 +129,7 @@ const world = async () => {
 };
 
 describe("linking a pull request to the item it names", () => {
-  it("links by branch and by body, and not to another repository's item, a finished item or one that has a PR", async () => {
+  it("links by branch and by a body line of its own, and not to another repository's item, a finished item or one that has a PR", async () => {
     const w = await world();
     const byBranch = w.atBuild("one");
     const byBody = w.atBuild("two");
@@ -141,14 +141,14 @@ describe("linking a pull request to the item it names", () => {
     value(w.ledger.observePr(hasOne.id, { pr: 20, head: "h20", draft: false, verdict: "pending" }));
 
     w.pull(10, { headRefName: `feat/w${byBranch.id}-login`, body: `unlike w${byBody.id}` });
-    w.pull(11, { headRefName: "fix-thing", body: `Closes w${byBody.id}.` });
+    w.pull(11, { headRefName: "fix-thing", body: `Fixes the thing.\n\nWork: w${byBody.id}` });
     w.pull(12, { headRefName: `w${elsewhere.id}-other` });
     w.pull(13, { body: `w${finished.id}` });
     w.pull(14, { headRefName: `feat/w${hasOne.id}-again` });
     w.pull(15, { headRefName: "feat/w999-nothing" });
     w.pull(16, { headRefName: `feat/w${byBranch.id}x`, body: "no whole word" });
     const waiting = w.atBuild("four");
-    w.pull(17, { body: `after w${byBody.id} and before w${waiting.id}` });
+    w.pull(17, { body: `w${byBody.id}\nw${waiting.id}` });
     await w.pass();
 
     expect(w.item(byBranch.id)).toMatchObject({ pr: 10, node: "ci" });
@@ -158,11 +158,13 @@ describe("linking a pull request to the item it names", () => {
     expect(w.item(hasOne.id).pr).toBe(20);
     // A body that names two items is of neither.
     expect(w.item(waiting.id).pr).toBeNull();
-    // A PR that names no item it can be linked to is followed all the same, as an item of its own.
+    // A PR that names no item it can be linked to is followed all the same, as an item of its own; not one that names an
+    // open item, which is linked once that item's own PR closes.
     const items = w.ledger.list();
-    for (const number of [12, 13, 14, 15, 16, 17]) {
+    for (const number of [12, 13, 15, 16, 17]) {
       expect(items.find((item) => item.pr === number), `PR ${number}`).toMatchObject({ origin: `pr:acme/widget#${number}`, node: "ci" });
     }
+    expect(items.find((item) => item.pr === 14)).toBeUndefined();
   });
 });
 
@@ -554,8 +556,9 @@ describe("a project's work settings", () => {
     expect(value(w.service.handle("work.done", { step: own.open!.id, outcome: "straight" }))).toMatchObject({ node: "build" });
     const elsewhere = value(w.service.handle("work.add", { title: "by the default flow", project: "p1" })) as WorkItem;
     expect(w.service.handle("work.done", { step: elsewhere.open!.id, outcome: "straight" })).toMatchObject({ allowed: false });
-    const refused = w.service.handle("work.add", { title: "not its CTO", project: "p2", repo: "acme/third" });
-    expect(refused).toMatchObject({ allowed: false, reasonCode: "NOT_FOUND" });
+    // Any project adds work to any registered repository, named in its settings or not.
+    expect(value(w.service.handle("work.add", { title: "in another project's", project: "p1", repo: "acme/widget" }))).toMatchObject({ projectId: "p1", repositoryId: "r1" });
+    expect(value(w.service.handle("work.add", { title: "not its CTO", project: "p2", repo: "acme/widget" }))).toMatchObject({ projectId: "p2", repositoryId: "r1" });
     expect(w.service.handle("work.add", { title: "no such", project: "p1", repo: "acme/none" })).toMatchObject({ allowed: false, message: "there is no registered repository acme/none" });
   });
 });

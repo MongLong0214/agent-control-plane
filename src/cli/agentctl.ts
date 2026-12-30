@@ -11,6 +11,7 @@ import { createCtoPorts, runCtoCommand } from "./cto-command.ts";
 import { readOperatorToken } from "./operator-token.ts";
 import { readAllStdin, runWorkCommand } from "./work-command.ts";
 import { runLoadCommand } from "./load-command.ts";
+import { runBoardCommand } from "./board-command.ts";
 import { digestOf } from "../core/digest.ts";
 import { type Decision, deny, isAcpError } from "../core/errors.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
@@ -96,6 +97,7 @@ const USAGE = `agentctl — Agent Control Plane operator CLI
   agentctl load [set|project|move|hold|release|stop] ...
                                            heavy jobs: what runs and waits and why, and the CEO's
                                            settings, through agentcpd.work.sock; agentctl load help
+  agentctl board [<project>] [--json]     the board drawn from the ledger; one line per project without one
 `;
 
 export interface OperatorClientOptions {
@@ -184,6 +186,7 @@ export const main = async (argv: string[]): Promise<number> => {
   // The flow engine's commands are every participant's, so they read no token either (PRD §12).
   if (command === "work") return runWorkCommand(rest, { socketPath: join(config.databasePath, "..", "agentcpd.work.sock"), stdout: process.stdout, stderr: process.stderr, readStdin: readAllStdin });
   if (command === "load") return runLoadCommand(rest, { socketPath: join(config.databasePath, "..", "agentcpd.work.sock"), stdout: process.stdout, stderr: process.stderr });
+  if (command === "board") return runBoardCommand(rest, { socketPath: join(config.databasePath, "..", "agentcpd.work.sock"), stdout: process.stdout, stderr: process.stderr });
 
   const owner = rest.includes("--owner");
   const args = command === "adopt" ? rest : rest.filter((arg) => arg !== "--owner");

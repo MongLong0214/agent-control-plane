@@ -159,7 +159,6 @@ Environment variables you will meet first:
 | `ACP_OPERATOR_TOKEN` | Credential for `agentctl`. Required by `agentcpd`; must differ from `ACP_MCP_TOKEN` |
 | `ACP_OPERATOR_ACTOR` | Operator identity, when the host `USER` is not the actor in `owner-identities` |
 | `ACP_STATE_DIR` | State root override, read by `agentctl` |
-| `ACP_BUZZ_SEND_POLICY_FILE` | Absolute path of the Buzz send policy; required by launchd install and upgrade |
 
 The daemon does not guess its owner, provider, Buzz or ingress configuration. Optional integrations are configured through the launchd Keychain accounts listed in [`deploy/README.md`](deploy/README.md).
 
@@ -171,7 +170,6 @@ Run it as a per-user launchd job:
 pnpm build
 security add-generic-password -U -s com.agentcontrolplane.agentcpd -a ACP_MCP_TOKEN -w
 security add-generic-password -U -s com.agentcontrolplane.agentcpd -a ACP_OPERATOR_TOKEN -w
-export ACP_BUZZ_SEND_POLICY_FILE=/absolute/path/to/buzz-send-policy.json
 deploy/install-launchd.sh install --app-root "$(pwd)" --node "$(command -v node)"
 ```
 
@@ -218,11 +216,12 @@ Individual checks:
 
 | Script | Purpose |
 |---|---|
-| `pnpm test` | Full vitest run (`test:unit` and `test:scenarios` run the parts) |
+| `pnpm test` | Full vitest run except `tests/macos` (`test:unit` runs the unit part) |
+| `pnpm test:macos` | `tests/macos`: launchd, seatbelt and the native addon. By hand on a Mac, before a deployment that touches them |
 | `pnpm typecheck` | `tsc --noEmit` |
 | `pnpm lint` | `eslint .` |
 
-CI is [`.github/workflows/ci.yml`](.github/workflows/ci.yml): one job runs typecheck, lint and build, four shards run the suite, and a final `verify` job requires all of them.
+CI is [`.github/workflows/ci.yml`](.github/workflows/ci.yml): one job runs typecheck, lint and build, two Linux shards run the suite, and a final `verify` job requires all of them.
 
 Before a change, read [CONTRIBUTING](docs/CONTRIBUTING.md). Give an enforcement change a proof that its test fails when the enforcement is removed, and never present a fixture or local test as live GitHub, Buzz, Telegram, launchd or provider evidence. Pull requests are merged with `pnpm merge <number> --subject <text> --body-file <path>`.
 
