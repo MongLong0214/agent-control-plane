@@ -71,7 +71,7 @@ const worktree = (w: World, name: string, { detach = false, at = join(dirname(w.
 };
 
 const cleaner = (w: World, ports: Partial<DiskPorts> = {}, more: Partial<ConstructorParameters<typeof DiskClean>[0]> = {}): DiskClean =>
-  new DiskClean({ db: w.db, ports: { ...diskPorts(w.stateDir), now: later, ...ports }, onProblem: () => undefined, ...more });
+  new DiskClean({ db: w.db, ports: { ...diskPorts(w.stateDir), now: later, ...ports }, onProblem: () => undefined, enabled: true, ...more });
 
 const why = (outcome: DiskOutcome, path: string): string | undefined => outcome.skips.find((skip) => skip.path === path)?.reason;
 

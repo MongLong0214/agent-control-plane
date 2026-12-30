@@ -185,6 +185,11 @@ describe("agentctl work against a real daemon (PRD §12)", () => {
     const listed = await work(["list"]);
     expect(listed.code, listed.stderr).toBe(0);
     expect(listed.stdout).toMatch(/w1\s+p1\s+triage\s+w1\.1\s+cto/);
+
+    // The disk clean-up is off in the daemon as it is made: whoever starts it, nothing is removed.
+    const clean = await run([join(ROOT, "src/cli/agentctl.ts"), "disk", "clean"], cliEnv);
+    expect(clean.code, clean.stdout).not.toBe(0);
+    expect(clean.stdout + clean.stderr).toContain("the disk clean-up is off: nothing was removed");
     const json = JSON.parse((await work(["list", "--json"])).stdout) as Array<{ item: string; step: string; waiting: string }>;
     expect(json).toEqual([expect.objectContaining({ item: "w1", step: "w1.1", waiting: "cto" })]);
 

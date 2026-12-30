@@ -99,7 +99,11 @@ export const createProject = async (file: ProjectFile, io: ProjectCreateIo): Pro
   let repo: Repo;
   let own: Mark;
   if (found.status === 404) {
-    const intent = save({ project, token: `acp-create-${randomBytes(8).toString("hex")}`, nodeId: null, first: null });
+    // A create of this project whose answer never came keeps its token: a read that still misses the repository it made
+    // must not take away what proves that repository ours.
+    const unsettled = mark as Mark | null;
+    const intent = unsettled !== null && unsettled.project === project && unsettled.nodeId === null && unsettled.token !== undefined
+      ? unsettled : save({ project, token: `acp-create-${randomBytes(8).toString("hex")}`, nodeId: null, first: null });
     const viewer = file.owner === undefined ? owner : String((ghOk(run, "GET", "user") as { login: string }).login);
     const where = viewer.toLowerCase() === owner.toLowerCase() ? "user/repos" : `orgs/${owner}/repos`;
     repo = ghOk(run, "POST", where, { name: file.name, description: `${file.description} (${intent.token})`, private: wantPrivate }) as Repo;
@@ -266,9 +270,22 @@ export const createProject = async (file: ProjectFile, io: ProjectCreateIo): Pro
     const include = Array.isArray(rules?.conditions?.ref_name?.include) ? rules.conditions.ref_name.include as unknown[] : [];
     const exclude = Array.isArray(rules?.conditions?.ref_name?.exclude) ? rules.conditions.ref_name.exclude as unknown[] : [];
     const types = new Set((rules?.rules ?? []).map((rule) => rule.type));
+    // What a pattern covers as GitHub reads it: ~ALL every branch, ~DEFAULT_BRANCH the default one GitHub has now, and
+    // fnmatch, where * and ? stop at a slash, ** does not, and **/ is zero or more folders. Null for a form this does not
+    // read exactly (bracket, brace, backslash): it never counts as protection, so it covers nothing and excludes everything.
+    const defaultRef = `refs/heads/${change.default_branch ?? now.default_branch ?? ""}`;
+    const covers = (pattern: unknown, ref: string): boolean | null => {
+      if (pattern === "~ALL") return true;
+      if (pattern === "~DEFAULT_BRANCH") return ref === defaultRef;
+      if (typeof pattern !== "string" || /[[\]{}\\]/u.test(pattern)) return null;
+      const source = pattern.split(/(\*\*\/|\*\*|\*|\?)/u).map((part) => (part === "**/" ? "(?:.*/)?" : part === "**" ? ".*" : part === "*" ? "[^/]*"
+        : part === "?" ? "[^/]" : part.replace(/[.+^$()|]/gu, "\\$&"))).join("");
+      return new RegExp(`^${source}$`, "u").test(ref);
+    };
     const lacks = read.status !== 200 ? [`it could not be read (${said(read)})`] : [
       ...(rules?.enforcement === "active" ? [] : [`it is ${String(rules?.enforcement ?? "not active")}`]),
-      ...["refs/heads/main", "refs/heads/dev"].filter((ref) => !include.includes(ref) || exclude.includes(ref)).map((ref) => `it does not cover ${ref}`),
+      ...["refs/heads/main", "refs/heads/dev"].filter((ref) => !include.some((one) => covers(one, ref) === true) || exclude.some((one) => covers(one, ref) !== false))
+        .map((ref) => `it does not cover ${ref}`),
       ...(types.has("deletion") ? [] : ["it does not forbid deletion"]),
       ...(types.has("non_fast_forward") ? [] : ["it does not forbid force pushes"]),
     ];
