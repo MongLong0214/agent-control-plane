@@ -89,11 +89,15 @@ const crossProblems = (raw: unknown): string[] => {
 
 /** Every string of the file that may reach GitHub, with where it stands: all of it but `private` and `project`. */
 const publicStrings = (raw: unknown): Array<[string, string]> => {
-  const walk = (value: unknown, path: string): Array<[string, string]> =>
-    typeof value === "string" ? [[path, value]]
-      : Array.isArray(value) ? value.flatMap((one, at) => walk(one, `${path}[${at}]`))
-        : value !== null && typeof value === "object" ? Object.entries(value).flatMap(([key, one]) => walk(one, `${path}.${key}`))
-          : [];
+  // A YAML alias can name the list it stands in: each object is walked once.
+  const seen = new Set<object>();
+  const walk = (value: unknown, path: string): Array<[string, string]> => {
+    if (typeof value === "string") return [[path, value]];
+    if (value === null || typeof value !== "object" || seen.has(value)) return [];
+    seen.add(value);
+    return Array.isArray(value) ? value.flatMap((one, at) => walk(one, `${path}[${at}]`))
+      : Object.entries(value).flatMap(([key, one]) => walk(one, `${path}.${key}`));
+  };
   return Object.entries(record(raw)).filter(([key]) => key !== "private" && key !== "project").flatMap(([key, value]) => walk(value, key));
 };
 

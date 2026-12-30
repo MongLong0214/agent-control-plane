@@ -312,6 +312,26 @@ describe("agentctl project create", () => {
     expect(gh(w)).toEqual(state);
   }, 120_000);
 
+  it("writes the first documents once: a main that is the first commit is there, and an unanswered comparison stops", async () => {
+    const w = world();
+    expect((await agentctl(w, ["project", "create", w.file])).code).toBe(0);
+    writeFileSync(w.file, `${PROJECT}readme: A changed draft.\n`);
+    const before = gh(w);
+    const same = await agentctl(w, ["project", "create", w.file], { FAKE_GH_COMPARE_404: "1" });
+    expect(same.code, same.stderr).toBe(0);
+    expect(gh(w).repos["acme/widget"]!.refs["main"]).toBe(before.repos["acme/widget"]!.refs["main"]);
+    // A commit on main since: the comparison is needed, and GitHub does not answer it.
+    const state = gh(w);
+    const repo = state.repos["acme/widget"]!;
+    repo.objects["d".repeat(40)] = { type: "commit", message: "Later", tree: repo.objects[repo.refs["main"]!]!.tree, parents: [repo.refs["main"]!] };
+    repo.refs["main"] = "d".repeat(40);
+    writeFileSync(join(w.root, "gh.json"), JSON.stringify(state));
+    const unsure = await agentctl(w, ["project", "create", w.file], { FAKE_GH_COMPARE_404: "1" });
+    expect(unsure.code).toBe(1);
+    expect(unsure.stderr).toContain("could not be told");
+    expect(gh(w)).toEqual(state);
+  }, 120_000);
+
   it("leaves a long main as it is and only moves branches forward", async () => {
     const w = world();
     expect((await agentctl(w, ["project", "create", w.file])).code).toBe(0);
