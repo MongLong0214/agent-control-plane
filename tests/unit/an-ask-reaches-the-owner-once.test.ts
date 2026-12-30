@@ -74,7 +74,7 @@ describe("an ask", () => {
     const runner = world.runner({ ask_owner: askHandler({ stateDir: world.stateDir, hermes: hermes.program, ledger: world.ledger }) });
     await sent(world, runner);
     await runner.pass();
-    const copy = join(world.stateDir, "asks", "w1.2", "cover.png");
+    const copy = join(world.stateDir, "asks", "w1.2", "files", "cover.png");
     expect(hermes.sends()).toEqual([
       `send --to telegram --quiet\nw1.2 확인 요청: The cover (draft_file)\ncover.png (첨부)\n좋으면 "좋아", 고칠 점이 있으면 그 내용을 답해 주세요. (w1.2)\nMEDIA:${copy}\n`,
     ]);

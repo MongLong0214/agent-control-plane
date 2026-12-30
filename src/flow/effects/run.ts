@@ -1,12 +1,11 @@
-import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import type { Db } from "../../db/database.ts";
 import { probeSessionLiveness, type SessionLiveness } from "../../session/session-liveness.ts";
 import type { EngineEffect } from "../ledger.ts";
-import { startWorkRun, workRunsDir, type RunRecord } from "../work-runs.ts";
+import { startWorkRun, workRunId, workRunsDir, type RunRecord } from "../work-runs.ts";
 import { projectEnv } from "../project-path.ts";
-import { repositoryOf } from "./github.ts";
 import type { EffectHandler, EffectOutcome } from "./runner.ts";
 
 /**
@@ -72,10 +71,12 @@ export const runHandler = ({ db, stateDir, liveness = probeSessionLiveness, star
    * restart never starts a second one beside it.
    */
   const markerOf = (step: string): string => join(stateDir, "runs", step, "started");
-  const asked = (step: string): { at: number; starts: number; why: string | null } | null => {
+  const asked = (step: string): { at: number; starts: number; why: string | null; id: string | null } | null => {
     try {
-      const marker = JSON.parse(readFileSync(markerOf(step), "utf8")) as { at?: unknown; starts?: unknown; why?: unknown };
-      return typeof marker.at === "number" ? { at: marker.at, starts: Number(marker.starts) || 1, why: typeof marker.why === "string" ? marker.why : null } : null;
+      const marker = JSON.parse(readFileSync(markerOf(step), "utf8")) as { at?: unknown; starts?: unknown; why?: unknown; id?: unknown };
+      return typeof marker.at === "number"
+        ? { at: marker.at, starts: Number(marker.starts) || 1, why: typeof marker.why === "string" ? marker.why : null, id: typeof marker.id === "string" ? marker.id : null }
+        : null;
     } catch {
       return null;
     }
@@ -86,10 +87,12 @@ export const runHandler = ({ db, stateDir, liveness = probeSessionLiveness, star
   return {
     async run(effect: EngineEffect): Promise<EffectOutcome> {
       const dir = workRunsDir(stateDir);
-      const last = records(dir, effect.stepId).at(-1);
       const marker = asked(effect.stepId);
-      // A run asked for after the last record was written has not written its own yet.
-      const unrecorded = marker !== null && (last === undefined || Date.parse(last.startedAt) < marker.at);
+      // Only the run the engine started counts, by the id it gave it: not one somebody ran by hand on the same step.
+      if (marker === null) return startRun(effect, null);
+      const last = marker.id !== null ? records(dir, effect.stepId).find((record) => record.id === marker.id)
+        : records(dir, effect.stepId).filter((record) => Date.parse(record.startedAt) >= marker.at).at(-1);
+      const unrecorded = last === undefined;
       if (unrecorded && Date.now() - marker.at < START_GRACE_MS) return going(marker);
       // Its supervisor never wrote its record (a full disk, a crash at start): it is started again, and from the second time on said.
       if (unrecorded) return startRun(effect, `its supervisor wrote no record within ${START_GRACE_MS / 1000}s`);
@@ -130,13 +133,19 @@ export const runHandler = ({ db, stateDir, liveness = probeSessionLiveness, star
     const values = Array.isArray(effect.input["args"]) ? (effect.input["args"] as unknown[]) : [];
     const names = Array.isArray(effect.input["names"]) ? (effect.input["names"] as unknown[]).map(String) : [];
     const argv = [...command, ...argumentsOf(join(stateDir, "runs", effect.stepId), names, values)];
-    const cwd = repositoryOf(db, effect.repositoryId)?.checkout ?? stateDir;
+    // In the item's repository checkout, on GitHub or not; only an item with no repository yet (a project being made) runs in
+    // the state folder.
+    const checkout = effect.repositoryId === null ? null
+      : db.get<{ checkout_path: string }>("SELECT checkout_path FROM repositories WHERE repository_id = ?", [effect.repositoryId])?.checkout_path ?? "";
+    if (checkout !== null && (checkout === "" || !existsSync(checkout))) return { fail: `w${effect.itemId}'s repository has no checkout to run ${command[0]} in` };
+    const cwd = checkout ?? stateDir;
     mkdirSync(join(stateDir, "runs", effect.stepId), { recursive: true });
-    const marker = { at: Date.now(), starts: again === null ? 1 : (asked(effect.stepId)?.starts ?? 1) + 1, why: again };
+    const id = workRunId(effect.stepId);
+    const marker = { at: Date.now(), starts: again === null ? 1 : (asked(effect.stepId)?.starts ?? 1) + 1, why: again, id };
     writeFileSync(markerOf(effect.stepId), JSON.stringify(marker));
     try {
       // Its own PATH, where agentctl, pnpm and the owner's other tools are: not the daemon's short one.
-      await start({ stateDir, socketPath: join(stateDir, "agentcpd.work.sock"), step: effect.stepId, argv, cwd, env: projectEnv() });
+      await start({ stateDir, socketPath: join(stateDir, "agentcpd.work.sock"), step: effect.stepId, argv, cwd, env: projectEnv(), id });
     } catch (error) {
       rmSync(markerOf(effect.stepId), { force: true });
       return { fail: `${argv[0]} could not be started: ${error instanceof Error ? error.message : String(error)}` };
