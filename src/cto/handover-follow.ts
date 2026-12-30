@@ -24,7 +24,9 @@ import { unreadOwnerLine, unreadOwnerMessages } from "./handover-unread.ts";
  *     keyed by the job, so a daemon killed anywhere tells it once after its restart;
  *   - once nothing of it runs (the transcript and the process tree agree that nothing does), no turn is running, and the
  *     new CTO has had its one check or an hour has passed since the switch, its exact process (pid with the recorded start)
- *     gets SIGTERM and its tmux session is closed. Time alone never ends a process that still runs something.
+ *     gets SIGTERM and its tmux session is closed. Time alone never ends a process that still runs something;
+ *   - a process `agentctl cto finish` ended is finished here too, after what was written to it and what it never read are
+ *     told, with the reason the command recorded.
  */
 
 export interface HandoverRow {
@@ -40,6 +42,8 @@ export interface HandoverRow {
   told_json: string;
   created_at: string;
   moved_at: string | null;
+  /** Set alone, before `finished_at`, by `agentctl cto finish` once it ended the process: the follower tells what is left and finishes it. */
+  finish_reason?: string | null;
 }
 
 export interface FollowerPorts {
@@ -174,6 +178,7 @@ export class HandoverFollower {
     const jobs = transcript === null ? [] : jobsOf(transcript, row.transcript).filter((job) => open.has(job.id) || lastSentTo(transcript, job) >= created
       || since(job.startedAt) || since(transcript.resultsAt.get(job.id)) || endsOf(job).some((end) => since(end.at)));
     const alive = this.#alive(row);
+    const asked = row.finish_reason != null;
     const ends = new Map(jobs.map((job) => [job.id, endOf(transcript!, job, subagentInTurn) ?? null]));
     for (const job of jobs) {
       const current = ends.get(job.id) ?? null;
@@ -190,15 +195,15 @@ export class HandoverFollower {
         if (told.has(key)) continue;
         if (!this.#tell(row, roleKey, job, end, told, key, earlier(end))) return;
       }
-      // Running when the old process ended: it ended with it.
-      if (current === null && !alive && !told.has(`${job.id}@gone`) && !this.#tell(row, roleKey, job, null, told, `${job.id}@gone`)) return;
+      // Running when the old process ended: it ended with it. Not when `agentctl cto finish` ended it: the new CTO asked for that.
+      if (current === null && !alive && !asked && !told.has(`${job.id}@gone`) && !this.#tell(row, roleKey, job, null, told, `${job.id}@gone`)) return;
     }
     // What the owner or another session wrote to the old conversation after its handover was put together goes to the new CTO.
     if (transcript !== null && !this.#forwardWrittenAfter(row, roleKey, transcript, told)) return;
     if (!alive) {
       if (transcript !== null && !this.#tellUnread(row, roleKey, told)) return;
       this.#closeTmux(row);
-      this.#finish(row, "its process has ended");
+      this.#finish(row, row.finish_reason ?? "its process has ended");
       return;
     }
     // What runs, from the transcript and the process tree together: when they disagree, it still runs.
@@ -251,8 +256,12 @@ export class HandoverFollower {
    * ended: only its time is on disk, so that is told. What waited before is in the handover's first file.
    */
   #tellUnread(row: HandoverRow, roleKey: string, told: Set<string>): boolean {
+    const same = new Map<string, number>();
     for (const message of unreadOwnerMessages(transcriptFileLines(row.transcript!), row.project_id)) {
-      const key = `unread@${message.at}`;
+      // Two of the same millisecond are two messages.
+      const n = same.get(message.at) ?? 0;
+      same.set(message.at, n + 1);
+      const key = n === 0 ? `unread@${message.at}` : `unread@${message.at}#${n}`;
       if (told.has(key) || Date.parse(message.at) <= Date.parse(row.created_at)) continue;
       if (!this.#notify(row, roleKey, told, key, `ACP handover: in the previous conversation ${row.conversation}, ${unreadOwnerLine(message, true).slice(2)}`)) return false;
     }

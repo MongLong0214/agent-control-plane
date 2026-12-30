@@ -2,7 +2,7 @@ import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, wri
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 
 import { answeredAt, describeJob, lastOf, subagentInTurn, tailOf } from "./handover-resume.ts";
-import { type Job, type Transcript, openJobs, timersOf, transcriptFileLines } from "./handover-transcript.ts";
+import { type Job, type Transcript, openJobs, parseTranscriptLines, timersOf, transcriptFileLines } from "./handover-transcript.ts";
 import { readTranscriptWithUnread, unreadOwnerLine } from "./handover-unread.ts";
 
 /**
@@ -365,12 +365,8 @@ export const subagentFolders = (transcript: string, _projectId: string, home: st
   return folders;
 };
 
-/** A worktree beside names this many of its files, then counts the rest. */
-const BESIDE_NAMED = 500;
-const besideFiles = (one: Beside): string[] => [
-  ...one.dirty.slice(0, BESIDE_NAMED).map((file) => `    ${file}`),
-  ...(one.dirty.length > BESIDE_NAMED ? [`    and ${one.dirty.length - BESIDE_NAMED} more, not named here`] : []),
-];
+/** Every changed file of a worktree beside, for the git side file, which holds it whole. */
+const besideFiles = (one: Beside): string[] => one.dirty.map((file) => `    ${file}`);
 const besideLine = (one: Beside): string =>
   `- ${one.root}: on ${one.branch ?? "a detached HEAD"}; ${one.dirty.length} uncommitted or untracked file(s), ${one.commits} commit(s) on no remote (a worktree of the same repository that the old conversation did not name itself: ${one.bySubagent ? "a subagent of it worked in it" : "a subagent's, or another session's"})`;
 const branchLine = (one: Branch): string =>
@@ -559,17 +555,18 @@ export const buildHandover = async (input: HandoverInput, home: string): Promise
   let read: Transcript | null = null;
   // What the owner typed while a turn ran and the old conversation had not taken in (only its time is on disk), from the same
   // read as its messages; one an earlier resume asked the owner about is not asked again, once that resume was answered (a
-  // process that died before any answer to it never asked).
+  // process that died before any answer to it never asked): the last resume an answer came after, though a later one died first.
   let lost: Array<{ at: string }> = [];
   try {
-    let answered = "";
+    let restart = null as string | null;
+    let told = null as string | null;
     const both = readTranscriptWithUnread(input.transcript, input.projectId, (line) => {
-      const at = line.includes('"type":"assistant"') ? answeredAt(line) : null;
-      if (at !== null) answered = at;
+      if (line.includes("ACP handover: this conversation was resumed") && line.includes('"type":"user"')) restart = parseTranscriptLines([line], input.projectId).resumedAt ?? restart;
+      if (restart !== null && line.includes('"type":"assistant"') && answeredAt(line) !== null) told = restart;
     });
     read = both.read;
-    const told = both.read.resumedAt !== null && answered >= both.read.resumedAt ? Date.parse(both.read.resumedAt) : null;
-    lost = both.unread.filter((one) => told === null || Date.parse(one.at) > told);
+    const since = told === null ? null : Date.parse(told);
+    lost = both.unread.filter((one) => since === null || Date.parse(one.at) > since);
   } catch (error) {
     unread.push(`the old transcript ${input.transcript} could not be read (${(error as Error).message}): owner and Buzz messages, jobs, timers and what it touched are missing below`);
   }

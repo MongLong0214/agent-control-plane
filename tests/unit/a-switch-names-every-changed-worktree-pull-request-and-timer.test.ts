@@ -76,10 +76,12 @@ describe("6. worktrees changed by a file tool's absolute path", () => {
     expect(files).toContain("?? notes.md");
     expect(files).toContain(`- ${late}: on late; 1 uncommitted or untracked file(s)`);
     expect(files).toContain("?? late.txt");
-    // Inside a new folder each file is named, the first 500 of very many, and the rest counted.
+    // Inside a new folder each file is named, all of very many: the git side file holds them whole.
     expect(files).toContain(`- ${byBash}: on second; 650 uncommitted or untracked file(s)`);
     expect(files).toContain("?? src/draft0.ts");
-    expect(files).toContain("    and 150 more, not named here");
+    expect(files).toContain("?? src/draft99.ts");
+    expect(files.match(/\?\? src\/draft\d+\.ts/g)).toHaveLength(650);
+    expect(files).not.toContain("not named here");
   });
 });
 

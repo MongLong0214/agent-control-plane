@@ -3,7 +3,7 @@ import { join } from "node:path";
 
 import { afterAll, describe, expect, it } from "vitest";
 
-import { resumeNotice, subagentInTurn } from "../../src/cto/handover-resume.ts";
+import { resumeNotice, resumeNoticePrompt, subagentInTurn } from "../../src/cto/handover-resume.ts";
 import { endOf, jobsOf, openJobs, parseTranscript } from "../../src/cto/handover-transcript.ts";
 import { at, backgroundAgent, notification, notified, result, said, tool, transcriptLines, type Entry } from "../helpers/claude-transcript.ts";
 import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
@@ -89,6 +89,21 @@ describe("a subagent sent on again", () => {
       peerQuote, said(at(BASE, 3), "Yes; the real one still runs.")], tool(at(BASE, 4), "toolu_x", "Read", { file_path: "README.md" }));
     expect(endOf(w.read, w.job(), subagentInTurn)).toBeUndefined();
     expect(resumeNotice(w.path, "p")).toContain("review it");
+  });
+
+  it("sent on by a message whose result never came (the process died first) runs when its own transcript goes on after it; a refused one set nothing going", () => {
+    const start = [...backgroundAgent(at(BASE, 0), "toolu_agent", AGENT, "Review", "review it"), ended(5),
+      { type: "user", timestamp: at(BASE, 7), origin: { kind: "human" }, message: { role: "user", content: resumeNoticePrompt("/x/resume.md") } },
+      tool(at(BASE, 10), "toolu_sm", "SendMessage", { to: AGENT, message: "Check the new diff" })];
+    const goesOn = world(start, tool(at(BASE, 10.5), "toolu_read", "Read", { file_path: "parser.ts" }));
+    expect(endOf(goesOn.read, goesOn.job())).toBeUndefined();
+    expect(resumeNotice(goesOn.path, "p")).toContain(`subagent toolu_agent (task ${AGENT}): Review`);
+    // Its own transcript stands still since before the message: it never took it.
+    const still = world(start, said(at(BASE, 5), "done"));
+    expect(endOf(still.read, still.job())?.at).toBe(at(BASE, 5));
+    const refused = world([...start, { type: "user", timestamp: at(BASE, 10), message: { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_sm", is_error: true, content: "permission denied" }] } }],
+      tool(at(BASE, 10.5), "toolu_read", "Read", { file_path: "parser.ts" }));
+    expect(endOf(refused.read, refused.job())?.at).toBe(at(BASE, 5));
   });
 
   it("a resumed subagent the previous process left running is in the resume notice", () => {

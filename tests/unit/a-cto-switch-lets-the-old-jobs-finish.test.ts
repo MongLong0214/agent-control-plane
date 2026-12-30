@@ -195,6 +195,12 @@ describe("the old conversation finishes beside the new one", () => {
     await w.follower().pass();
     expect(claude.exitCode).toBeNull();
     expect(w.handover().finished_at).toBeNull();
+    // Written to it after that pass: a line the owner typed, and one it never read.
+    appendFileSync(w.transcript, transcriptLines([
+      { type: "user", timestamp: at(BASE, 6), origin: { kind: "human" }, message: { role: "user", content: "FINISH-LATE 롤백 확인" } },
+      said(at(BASE, 6), "확인 중"),
+      { type: "queue-operation", operation: "enqueue", timestamp: at(BASE, 7), sessionId: OLD },
+    ]));
 
     // cto finish, as the new CTO runs it: the old conversation with all that is left.
     const handovers = await openHandoverStore(w.h.cp.config.databasePath);
@@ -218,10 +224,18 @@ describe("the old conversation finishes beside the new one", () => {
     expect(await runCtoCommand(["finish", w.projectId, "--apply"], ports)).toBe(0);
     await waitFor(() => claude.exitCode !== null || claude.signalCode !== null, "the old claude to exit");
     expect(lines.filter((line) => line["step"] === "finish").at(-1)).toMatchObject({ result: "done", detail: { ended: [OLD] } });
-    expect(w.handover()).toMatchObject({ finish_reason: "agentctl cto finish" });
-    // The follower, after it, has nothing left to follow.
-    await w.follower().pass();
+    // No daemon runs now: the record waits for the next one, which tells what was written to it and what it never read, once,
+    // and finishes it with the reason the command gave. The watch the new CTO ended is not told as lost.
+    expect(w.handover()).toMatchObject({ finish_reason: "agentctl cto finish", finished_at: null });
     expect(w.notices()).toEqual([]);
+    await w.follower().pass();
+    await w.follower().pass();
+    const texts = w.notices().map((n) => (JSON.parse(n.payload_json) as { text: string }).text);
+    expect(texts.filter((text) => text.includes("FINISH-LATE 롤백 확인"))).toHaveLength(1);
+    expect(texts.filter((text) => text.includes(`a message the owner typed at ${at(BASE, 7)} was not read before the process ended`))).toHaveLength(1);
+    expect(texts).toHaveLength(2);
+    expect(w.handover()).toMatchObject({ finish_reason: "agentctl cto finish" });
+    expect(w.handover().finished_at).not.toBeNull();
   }, 60_000);
 
   it.each([["the daemon finishes the record", false], ["the daemon is killed between the stop and the record", true]])(

@@ -7,7 +7,7 @@ import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { type CtoPorts, runCtoCommand } from "../../src/cli/cto-command.ts";
 import { bashJobsUnder } from "../../src/cli/cto-rotation-facts.ts";
 import { processStartToken } from "../../src/cto/one-cto-per-project.ts";
-import { backgroundBash, notification, notified, transcriptLines } from "../helpers/claude-transcript.ts";
+import { backgroundBash, notification, notified, tool, transcriptLines } from "../helpers/claude-transcript.ts";
 import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
 
 afterAll(cleanupTempDirs);
@@ -64,6 +64,56 @@ describe("finish --job, from the process table alone", () => {
       ...backgroundBash(new Date(Date.now() - 60_000).toISOString(), "use1", "job1", "pnpm test", "/t")]);
     const ps = shellLine(102, "01:00", "pnpm test");
     expect(await runCtoCommand(["finish", "p", "--job", "use0", "--apply"], fakePorts({ transcript, ps, signals, out: [] }))).toBe(0);
+    expect(signals).toEqual([]);
+  });
+});
+
+describe("finish --job for a job whose output file cannot be read", () => {
+  const ago = (seconds: number): string => new Date(Date.now() - seconds * 1000).toISOString();
+  const ports = (transcript: string, ps: string[], lsof: (args: readonly string[]) => { status: number; stdout: string; stderr: string }, signals: number[], out: unknown[] = []): CtoPorts => ({
+    state: { project: () => ({ projectId: "p" }) },
+    handovers: { unfinished: () => [{ conversation: "old", pid: 100, startToken: "old", transcript: "t", movedAt: ago(5), tmux: null }] },
+    files: { read: () => transcript }, startToken: () => "old", now: () => Date.now(), write: (value: unknown) => { out.push(value); },
+    run: (bin: string, args: readonly string[]) => (bin.endsWith("lsof") ? lsof(args) : { status: 0, stdout: ps.join("\n"), stderr: "" }),
+    signal: (pid: number) => { signals.push(pid); },
+  } as unknown as CtoPorts);
+  const make = (pid: number, etime: string): string => `${pid} 100 ${etime} /bin/sh -c source shell-snapshots/x && eval 'make'`;
+
+  it("signals no shell when the conversation ran the same command at the same time again, though that one writes another job's log, and names them", async () => {
+    const transcript = transcriptLines([...backgroundBash(ago(65), "first", "b1", "make", "/logs"), ...backgroundBash(ago(60), "second", "b2", "make", "/logs"),
+      tool(ago(55), "foreground", "Bash", { command: "make" })]);
+    const signals: number[] = [];
+    const out: unknown[] = [];
+    const lsof = (args: readonly string[]) => (args.includes("/logs/b1.output") ? { status: 1, stdout: "", stderr: "lsof: /logs/b1.output: No such file or directory" }
+      : { status: 0, stdout: args.includes("/logs/b2.output") ? "p102\nf1\naw\n" : "", stderr: "" });
+    expect(await runCtoCommand(["finish", "p", "--job", "first", "--apply"], ports(transcript, [make(102, "01:00"), make(103, "00:55")], lsof, signals, out))).not.toBe(0);
+    expect(signals).toEqual([]);
+    expect(JSON.stringify(out)).toContain("second");
+  });
+
+  // From the review of #1693: the first of two makes ended before its notice; its log is read by others or its stop refused.
+  it.each(["refused stop", "two log readers"])("leaves the other make after the first exits with %s", async (scenario) => {
+    const dir = tempDir("acp-finish-twin-");
+    const readers = scenario === "two log readers";
+    const transcript = transcriptLines([
+      ...backgroundBash(ago(65), "first", "b1", "make", dir),
+      ...backgroundBash(ago(60), "second", "b2", "make", dir),
+      ...(readers ? [
+        ...backgroundBash(ago(50), "reader", "b3", `tail -f ${dir}/b1.output`, dir),
+        ...backgroundBash(ago(40), "watch", "b4", `less +F ${dir}/b1.output`, dir),
+      ] : [
+        tool(ago(1), "stop", "TaskStop", { task_id: "b1" }),
+        { type: "user", timestamp: ago(0), message: { role: "user", content: [{ type: "tool_result", tool_use_id: "stop", is_error: true, content: "Task b1 is not running" }] } },
+      ]),
+    ]);
+    const lsof = (args: readonly string[]) => {
+      const pids = args.includes(`${dir}/b1.output`) ? (readers ? [103, 104] : []) : args.includes(`${dir}/b2.output`) ? [102] : [];
+      return { status: pids.length ? 0 : 1, stdout: pids.map((pid) => `p${pid}${pid === 102 ? "\nf1\naw" : "\nf3\nar"}\n`).join(""), stderr: "" };
+    };
+    const ps = [make(102, "01:00"), ...(readers ? [`103 100 00:50 /bin/sh -c source shell-snapshots/x && eval 'tail -f ${dir}/b1.output'`,
+      `104 100 00:40 /bin/sh -c source shell-snapshots/x && eval 'less +F ${dir}/b1.output'`] : [])];
+    const signals: number[] = [];
+    await runCtoCommand(["finish", "p", "--job", "first", "--apply"], ports(transcript, ps, lsof, signals));
     expect(signals).toEqual([]);
   });
 });

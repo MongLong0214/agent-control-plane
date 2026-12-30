@@ -299,6 +299,26 @@ describe("V4-5. the same words twice", () => {
   });
 });
 
+describe("V4-6. two of one millisecond", () => {
+  it("identical lines without a uuid are two answers, told once each", async () => {
+    const w = followed(new Date(Date.UTC(2026, 11, 30, 0, 1)).toISOString());
+    writeFileSync(w.transcript, transcriptLines([owner(w.minute(2), "yes"), owner(w.minute(2), "yes")]));
+    await w.pass();
+    await w.pass();
+    expect(w.texts().filter((text) => text.endsWith("Word for word:\nyes"))).toHaveLength(2);
+  });
+
+  it("unread inputs are two notices, told once each", async () => {
+    const w = followed(new Date(Date.UTC(2026, 11, 30, 0, 1)).toISOString());
+    const input = { type: "queue-operation", operation: "enqueue", timestamp: w.minute(3) };
+    writeFileSync(w.transcript, transcriptLines([input, input]));
+    w.setAlive(false);
+    await w.pass();
+    await w.pass();
+    expect(w.texts().filter((text) => text.includes(`a message the owner typed at ${w.minute(3)} was not read`))).toHaveLength(2);
+  });
+});
+
 describe("V4-3. a switch that failed to start", () => {
   it("puts the old launcher back, so the old CTO's own clean end is not taken for a crash", async () => {
     const { h: { cp } } = canonicalCtoFixture();
