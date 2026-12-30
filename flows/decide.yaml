@@ -1,0 +1,14 @@
+# One decision for the CEO, on something the engine itself found (load).
+flow: decide
+start: decide
+
+nodes:
+  decide:
+    kind: task
+    to: ceo
+    brief: briefs/decide.md
+    in: [request]
+    sets: [answer]
+    next: { done: done }
+
+  done: { kind: end, evidence: answer }

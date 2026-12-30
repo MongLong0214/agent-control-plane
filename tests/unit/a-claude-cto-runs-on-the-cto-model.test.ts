@@ -9,8 +9,7 @@ import { ManualClock } from "../../src/core/clock.ts";
 import { allow } from "../../src/core/errors.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
 import { ClaudeCliAdapter, __testing } from "../../src/runtime/cli-adapters.ts";
-import { BUZZ_CHANNEL_SERVER, CHANNEL_DEV_FLAG, CTO_CLAUDE_EFFORT, CTO_CLAUDE_MODEL, ctoModelArgs } from "../../src/runtime/cto-channel-launch.ts";
-import { withBootstrapRuntime } from "../helpers/bootstrap-cto-fixture.ts";
+import { BUZZ_CHANNEL_SERVER, CHANNEL_DEV_FLAG, CTO_CLAUDE_EFFORT, CTO_CLAUDE_MODEL, ctoCommandLine, ctoModelArgs } from "../../src/runtime/cto-channel-launch.ts";
 import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
 
 afterAll(cleanupTempDirs);
@@ -95,11 +94,11 @@ const host = (input: { argv: string[] | null; launcher?: (cwd: string) => Record
     scripts: { provisioner: null },
     detach: () => { throw new Error("the run goes on inline here"); },
   };
-  /** What the launcher records and what its exec line starts, each element unquoted. */
+  /** What the launcher records and what the line after its `cd` starts, each element unquoted. */
   const launched = (): { resume: string[]; argv: string[] } => {
     const body = readFileSync(launcher, "utf8").split("\n");
     const recorded = JSON.parse(body.find((l) => l.startsWith("# cto-launch: "))!.slice("# cto-launch: ".length)) as { resume: string[] };
-    const exec = body.find((l) => l.startsWith("exec "))!.slice("exec ".length);
+    const exec = body[body.findIndex((l) => l.startsWith("cd ")) + 1]!;
     const argv = [...exec.matchAll(/'((?:[^']|'\\'')*)'/g)].map((m) => m[1]!.replaceAll("'\\''", "'"));
     return { resume: recorded.resume, argv };
   };
@@ -186,9 +185,12 @@ describe("the other CTO launches", () => {
   it("a resident's launch argv starts with the CTO model and effort and names no other", () => {
     // ensure-resident needs a whole provisioned host to reach its launch; its argv is read where it is built.
     const source = readFileSync(resolve(import.meta.dirname, "../../scripts/host-project-provisioner.mjs"), "utf8");
-    const launch = source.split("\n").filter((line) => line.includes("const args = [resolvedBinary('claude'),"));
+    // The one CTO command line every launch uses (ctoCommandLine): the model and effort, once, right after the session id.
+    const launch = source.split("\n").filter((line) => line.includes("const args = ctoCommandLine(resolvedBinary('claude'),"));
     expect(launch).toHaveLength(1);
-    expect(launch[0]).toContain("const args = [resolvedBinary('claude'),...ctoModelArgs(),...channelLaunchArgs(");
+    const line = ctoCommandLine("/c/claude", { runtimeNode: "/n", runtimeCli: "/c.js", projectId: "p", keyFile: "/k", roomId: "r", stateDir: "/s" }, ["--resume", "x", "--model", "old", "--name", "p CTO"]);
+    expect(line.slice(line.indexOf("--resume"))).toEqual(["--resume", "x", "--model", "claude-opus-5-6", "--effort", "xhigh", "--name", "p CTO"]);
+    expect(line).toContain("--append-system-prompt");
     expect(source).not.toMatch(/'--model'|'--effort'/);
     expect(ctoModelArgs()).toEqual(["--model", "claude-opus-5-6", "--effort", "xhigh"]);
   });
@@ -210,15 +212,5 @@ describe("the other CTO launches", () => {
     await turn("sonnet", null);
     expect(seen.includes("--effort")).toBe(false);
     expect(seen[seen.indexOf("--model") + 1]).toBe("sonnet");
-  });
-
-  it("a driven bootstrap CTO's turn runs the CTO model and effort while its row keeps what it was constituted with", async () => {
-    await withBootstrapRuntime(async (f) => {
-      const { ownerSessionId } = await f.dispatchBootstrap();
-      await f.awaitFinishedTurns(ownerSessionId, 1);
-      const turn = f.claude.turns.find((one) => one.handle.externalSessionId === f.harness.cp.sessions.require(ownerSessionId).incarnation.split("#")[0]);
-      expect(turn?.handle).toMatchObject({ model: CTO_CLAUDE_MODEL, effort: CTO_CLAUDE_EFFORT });
-      expect(f.harness.cp.sessions.require(ownerSessionId)).toMatchObject({ provider: "claude", model: "opus", effort: null });
-    });
   });
 });

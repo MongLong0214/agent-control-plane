@@ -47,7 +47,7 @@ import { isTerminal } from "../domain/run-state.ts";
 import { MessageKind } from "../outbox/envelope.ts";
 import type { Outbox } from "../outbox/outbox.ts";
 import type { ReviewPacket } from "../review/blind-review.ts";
-import { METHOD_REVIEW_STALE, reviewedUnderCurrentMethod } from "../review/frontier-simplify-policy.ts";
+import { METHOD_REVIEW_STALE, reviewedUnderCurrentMethod } from "../mcp/frontier-simplify.ts";
 import type { RunEngine, CompletionAuthoritySet } from "../run/run-engine.ts";
 import type { TaskGraph } from "../run/task-graph.ts";
 import type { BindingRegistry } from "../session/binding-registry.ts";

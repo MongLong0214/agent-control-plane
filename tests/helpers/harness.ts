@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { type Clock, ManualClock } from "../../src/core/clock.ts";
 import { ControlPlane, type ControlPlaneConfig } from "../../src/app/control-plane.ts";
 import { PROJECT_MANIFEST_SCHEMA_ID, manifestDigest, type ProjectManifest } from "../../src/contracts/manifest.ts";
-import { ExecutionMode, Role, RunKind, RunState, SessionLifecycle, roleKeyFor } from "../../src/domain/types.ts";
+import { ExecutionMode, Role, RunState, SessionLifecycle, roleKeyFor } from "../../src/domain/types.ts";
 import { Daemon, type AuthenticatedOperatorPeer } from "../../src/daemon/daemon.ts";
 import { startOperatorSocket } from "../../src/daemon/agentcpd.ts";
 import type { ScriptedAdapter } from "./scripted-adapter.ts";
@@ -22,11 +22,6 @@ import { IngressGuard, ownerApprovalPayload } from "../../src/ingress/ingress-gu
 import { digestOf } from "../../src/core/digest.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
 import { createCtoMcpPort } from "../../src/mcp/cto-server.ts";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { createHermesMcpPort, createHermesServer } from "../../src/mcp/hermes-server.ts";
-import { type Decision, allow } from "../../src/core/errors.ts";
-import type { CeoDecision } from "../../src/domain/types.ts";
 import { commitAll, gitSync, makeRepo, tempDir, writeFiles } from "./fixtures.ts";
 
 /** The single allowlisted owner identity of the fixture deployment. */
@@ -901,136 +896,6 @@ export const carryContractChange = (
     text: reviewerPass([`${run.projectId}:#manifest/${manifestDigest(carried)}`]),
   });
   return carried;
-};
-
-/**
- * #246 B2-b — a CEO decision the way an MCP door submits it: a Hermes server over an in-memory
- * transport whose peer is `sessionId` (by default the session the call names, else the live CEO), the
- * call running under its own idempotency reservation. A CONTRACT_CHANGE CONFIRM issues a grant only
- * through such an entry; an in-process `submitCeoDecision` issues none.
- */
-let hermesDecisionKeys = 0;
-export const decideThroughHermes = async (
-  harness: Harness,
-  input: {
-    runId: string;
-    decision?: CeoDecision;
-    candidateSnapshotDigest: string;
-    ceoSessionId?: string;
-    rationale?: string;
-  },
-  options: {
-    /** The session the door authenticates; defaults to the one the call names. */
-    peerSessionId?: string;
-    idempotencyKey?: string;
-    onCeoApproved?: (runId: string) => void | Promise<unknown>;
-  } = {},
-): Promise<Decision<{ state: RunState }>> => {
-  const ceoSessionId = input.ceoSessionId ?? harness.cp.bindings.active(roleKeyFor(Role.CEO))!.sessionId;
-  const peerSessionId = options.peerSessionId ?? ceoSessionId;
-  const peer = {
-    actor: peerSessionId,
-    sessionId: peerSessionId,
-    sessionIncarnation: harness.cp.sessions.require(peerSessionId).incarnation,
-  };
-  const server = createHermesServer(
-    createHermesMcpPort(harness.cp, options.onCeoApproved ? { onCeoApproved: options.onCeoApproved } : {}),
-    () => allow(ReasonCode.OK, peer),
-  );
-  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-  await server.connect(serverTransport);
-  const client = new Client({ name: "test-ceo-door", version: "1" });
-  await client.connect(clientTransport);
-  try {
-    hermesDecisionKeys += 1;
-    const result = await client.callTool({
-      name: "ceo_decision_submit",
-      arguments: {
-        idempotencyKey: options.idempotencyKey ?? `test-ceo-decision-${hermesDecisionKeys}`,
-        runId: input.runId,
-        decision: input.decision ?? "CONFIRM",
-        candidateSnapshotDigest: input.candidateSnapshotDigest,
-        ceoSessionId,
-        rationale: input.rationale ?? "test decision through the Hermes door",
-      },
-    });
-    const body = result.structuredContent as {
-      ok: boolean;
-      reasonCode: ReasonCode;
-      message?: string;
-      evidence?: Record<string, unknown>;
-      value?: { state: RunState };
-    };
-    return body.ok
-      ? { allowed: true, reasonCode: body.reasonCode, evidence: body.evidence ?? {}, value: body.value! }
-      : { allowed: false, reasonCode: body.reasonCode, evidence: body.evidence ?? {}, message: body.message ?? "" };
-  } finally {
-    await client.close();
-  }
-};
-
-/**
- * Drives an empty participation set through the production candidate packet, CEO confirmation,
- * and lock-held daemon finalizer. The registry tests use this instead of manually advancing
- * the state machine with a completion capability. Since #246 B2-a the run's PLAN carries the
- * manifest it proposes (`options.manifest`, by default a stricter one) and its review covers it.
- */
-export const finalizeNoRepositoryRun = async (
-  harness: Harness,
-  projectId: string,
-  contract: TaskContract,
-  options: { manifest?: ProjectManifest } = {},
-): Promise<{ runId: string; candidateSnapshotDigest: string }> => {
-  bindCeo(harness);
-  harness.cp.credentials.install({ token: "test-token", creatorIdentity: "acp-trusted-app" });
-  const created = harness.cp.runs.create({
-    projectId,
-    kind: RunKind.CONTRACT_CHANGE,
-    // These registry fixtures declare no human-gate item. Keep that contract honest while
-    // exercising the real packet/CEO/daemon path; guarded runs still fail closed when they
-    // omit their required owner item.
-    executionMode: ExecutionMode.STANDARD,
-    contract,
-  });
-  if (!created.allowed) throw new Error(created.message);
-  const dispatched = await harness.cp.runs.dispatch(created.value.runId);
-  if (!dispatched.allowed) throw new Error(dispatched.message);
-  carryContractChange(harness, created.value.runId, options.manifest);
-  await harness.cp.continuity.evaluate("empty run candidate packet");
-  const submitted = await harness.cp.pipeline.submitResult({
-    runId: created.value.runId,
-    ownerSessionId: dispatched.value.ownerSessionId!,
-    ownerBindingGeneration: dispatched.value.ownerBindingGeneration!,
-    resultSummary: "no participating repositories",
-    recommendation: "complete administrative contract change",
-    residualRisk: [],
-  });
-  if (!submitted.allowed) throw new Error(`${submitted.reasonCode}: ${submitted.message}`);
-  const candidateSnapshotDigest = harness.cp.runs.currentCandidate(created.value.runId);
-  if (!candidateSnapshotDigest) throw new Error("empty run did not produce a candidate snapshot");
-  await harness.cp.continuity.evaluate("empty run finalization");
-  const ceo = harness.cp.bindings.active(roleKeyFor(Role.CEO));
-  if (!ceo) throw new Error("fixture CEO binding missing");
-  // #246 B2-b — through the Hermes door: a CONTRACT_CHANGE CONFIRM issues its grant only there.
-  const confirmed = await decideThroughHermes(harness, {
-    runId: created.value.runId,
-    decision: "CONFIRM",
-    candidateSnapshotDigest,
-    ceoSessionId: ceo.sessionId,
-    rationale: "nothing participates in this administrative finalization",
-  });
-  if (!confirmed.allowed) throw new Error(`${confirmed.reasonCode}: ${confirmed.message}`);
-
-  const daemon = new Daemon(harness.cp, { stateDir: tempDir("acp-empty-finalization-") });
-  const started = await daemon.start();
-  if (!started.allowed) throw new Error(`${started.reasonCode}: ${started.message}`);
-  // The start finalizes approved runs once its deferred checks have released the work.
-  await daemon.startupChecksSettled();
-  await daemon.stop();
-  if (harness.cp.runs.require(created.value.runId).state !== "COMPLETED") {
-    throw new Error("empty finalization did not complete through the daemon");
-  }
-  return { runId: created.value.runId, candidateSnapshotDigest };
 };
 
 /**

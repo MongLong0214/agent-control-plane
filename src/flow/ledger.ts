@@ -6,10 +6,12 @@ import { ReasonCode } from "../core/reason-codes.ts";
 import type { AuditLog } from "../db/audit.ts";
 import type { Db } from "../db/database.ts";
 import { Role, roleKeyFor } from "../domain/types.ts";
+import { registerProjectWithoutRepository } from "../project/project-id.ts";
+import { CanonicalSessionRegistry } from "../registry/canonical-session-registry.ts";
 import { advance, type Advance, type Input, type ItemState, type Verdict } from "./advance.ts";
 import { nodeOf } from "./flow-file.ts";
 import { ENGINE_VARS_KEY, type FlowLookup } from "./flow-source.ts";
-import { holderKorean, nodeKorean } from "./board.ts";
+import { fold, holderKorean, nodeKorean } from "./board.ts";
 import { closeIssueInput, rankBetween, RANK_GAP } from "./roadmap.ts";
 
 /** What the ledger needs of `FlowSource`. */
@@ -78,6 +80,7 @@ export interface WorkEffect {
 }
 
 export interface AddInput {
+  /** For the `project` flow, a project of this name is registered without a repository when there is none. */
   projectId: string;
   title: string;
   request: string;
@@ -116,12 +119,40 @@ export interface PlanInput {
   after?: ItemRef[];
 }
 
+/** The role key of a step the owner finishes: the answer to an `ask`. No session holds it, so nothing is delivered for it. */
+export const OWNER_ROLE_KEY = "OWNER";
+
+/** The effects the engine carries out itself (`effects/runner.ts`), each the work of its step; the owner's notices are carried out elsewhere. */
+export const ENGINE_EFFECT_KINDS = ["ask_owner", "run", "merge", "review"] as const;
+const ENGINE_EFFECT_SQL = ENGINE_EFFECT_KINDS.map((kind) => `'${kind}'`).join(", ");
+/** What the engine also tells of a step after it closed: the opinions of a passed review (`tell_cto`). */
+export const ENGINE_NOTICE_KINDS = ["tell_cto"] as const;
+
+/** An engine effect still to finish, with what its runner needs to know of its step and item. */
+export interface EngineEffect extends WorkEffect {
+  node: string;
+  stepOpen: boolean;
+  projectId: string;
+  repositoryId: string | null;
+  itemState: WorkItem["state"];
+}
+
+/**
+ * How an engine effect ended: a result for its step, an observation of the item's pull request (a merge is read from it), or
+ * only what it did, kept on the effect (an ask that was sent). `output` is kept on the step the result closes.
+ */
+export type EffectSettlement =
+  | { result: { outcome: string; set?: Record<string, unknown>; note?: string; head?: string; output?: Record<string, unknown> }; kept?: Record<string, unknown> }
+  | { observation: PrObservation; kept?: Record<string, unknown> }
+  | { kept: Record<string, unknown> };
+
 export interface PrObservation {
   pr: number;
   head: string;
   draft: boolean;
   verdict: Verdict;
   log?: string;
+  failed?: readonly string[];
 }
 
 interface ItemRow {
@@ -195,14 +226,22 @@ const stepItemOf = (step: string): number | null => {
   return Number.isSafeInteger(id) && id > 0 ? id : null;
 };
 
-const parseVars = (json: string): { declared: Record<string, unknown>; engine: Partial<EngineVars> } => {
+const parseVars = (json: string): { declared: Record<string, unknown>; engine: Partial<EngineVars> & Record<string, unknown> } => {
   const { [ENGINE_VARS_KEY]: engine, ...declared } = JSON.parse(json) as Record<string, unknown>;
-  return { declared, engine: (engine ?? {}) as Partial<EngineVars> };
+  return { declared, engine: (engine ?? {}) as Partial<EngineVars> & Record<string, unknown> };
 };
 
-const varsJson = (item: ItemState): string => {
+/** The head of an item's pull request the reader last saw open, and when it first saw it: news of the step (§9). */
+interface SeenHead {
+  head: string;
+  at: string;
+}
+
+/** `kept` is the engine part the row had: what a transition does not know of (the head seen and when) stays. */
+const varsJson = (item: ItemState, kept: Record<string, unknown> = {}): string => {
   const { request: _request, ...declared } = item.vars;
-  const engine: EngineVars = {
+  const engine: EngineVars & Record<string, unknown> = {
+    ...kept,
     began: item.began,
     visits: item.visits,
     edited: item.edited,
@@ -260,9 +299,8 @@ export class WorkLedger {
       }
       if (input.title.trim() === "") refuse(ReasonCode.INVALID_ARGUMENT, "an item needs a title");
       if (input.request.trim() === "") refuse(ReasonCode.INVALID_ARGUMENT, "an item needs a request");
-      if (!this.#db.get("SELECT 1 FROM projects WHERE project_id = ?", [input.projectId])) {
-        refuse(ReasonCode.NOT_FOUND, `there is no project ${input.projectId}`);
-      }
+      const flowName = input.flow ?? "code";
+      const projectId = this.projectOf(input.projectId, flowName);
       if (input.dueAt !== undefined && Number.isNaN(Date.parse(input.dueAt))) {
         refuse(ReasonCode.INVALID_ARGUMENT, `due ${input.dueAt} is not a time; give an ISO 8601 time`);
       }
@@ -274,17 +312,16 @@ export class WorkLedger {
       if (pr !== undefined && !(Number.isSafeInteger(pr) && pr > 0)) {
         refuse(ReasonCode.INVALID_ARGUMENT, "pr must be a positive integer");
       }
-      const repositoryId = input.repositoryId ?? this.primaryRepository(input.projectId);
+      const repositoryId = input.repositoryId ?? this.primaryRepository(projectId);
       if (input.repositoryId !== undefined && !this.#db.get("SELECT 1 FROM repositories WHERE repository_id = ?", [input.repositoryId])) {
         refuse(ReasonCode.NOT_FOUND, `there is no repository ${input.repositoryId}`);
       }
-      const flowName = input.flow ?? "code";
-      const lookup = this.flowFor(input.projectId, flowName, repositoryId);
+      const lookup = this.flowFor(projectId, flowName, repositoryId);
       // A pull request already made is written down where the engine follows it: at ci, when the flow has one.
       const at = input.at ?? (pr !== undefined && input.set !== undefined && nodeOf(lookup.flow, "ci") ? "ci" : lookup.flow.start);
       if (!nodeOf(lookup.flow, at)) refuse(ReasonCode.INVALID_ARGUMENT, `${at} is not a node of flow ${flowName}`);
       const id = this.insertItem({
-        projectId: input.projectId,
+        projectId,
         splitStep: null,
         flow: flowName,
         at,
@@ -295,7 +332,7 @@ export class WorkLedger {
         declared,
         origin: input.origin ?? null,
         dueAt: input.dueAt === undefined ? null : new Date(input.dueAt).toISOString(),
-        ...this.roadmapFields(input.projectId, input),
+        ...this.roadmapFields(projectId, input),
       });
       this.apply(id, { type: "open" });
       return allow(ReasonCode.OK, this.view(id));
@@ -392,10 +429,11 @@ export class WorkLedger {
         ...(more.note === undefined ? {} : { note: more.note }),
       };
       const row = this.row(id)!;
-      const ended = this.#db.get<{ ended_at: string | null }>("SELECT ended_at FROM work_steps WHERE id = ?", [step]);
+      const ended = this.#db.get<{ ended_at: string | null; outcome: string | null }>("SELECT ended_at, outcome FROM work_steps WHERE id = ?", [step]);
       if (ended?.ended_at) {
         const open = this.openStepRow(id);
-        const reason = open ? `${step} is not open; the open step is ${open.id}` : `${step} is not open; w${id} is ${row.state}`;
+        const reason = `${step} is not open; it ended with ${ended.outcome ?? "nothing"} at ${ended.ended_at}; ` +
+          (open ? `the open step is ${open.id}` : `w${id} is ${row.state}`);
         this.#audit.record({
           kind: "WORK_LATE_RESULT",
           projectId: row.project_id,
@@ -403,6 +441,9 @@ export class WorkLedger {
         });
         return deny(ReasonCode.CONFLICT, reason, { item: `w${id}`, step });
       }
+      // What the owner said good to is the copy that was shown, whatever else the caller sets.
+      const asked = outcome === "good" ? this.askOf(step) : null;
+      if (asked !== null && input.type === "result") input.set = { ...input.set, [asked.sets]: asked.copy };
       this.apply(id, input);
       return allow(ReasonCode.OK, this.view(id));
     });
@@ -520,6 +561,162 @@ export class WorkLedger {
     });
   }
 
+  /** Keeps the head the reader sees on an item's open pull request, with the time it first saw it. No transition. */
+  noteHead(item: ItemRef, head: string): void {
+    const id = itemIdOf(item);
+    if (id === null || head === "") return;
+    this.#db.tx(() => {
+      const row = this.row(id);
+      if (!row) return;
+      const vars = JSON.parse(row.vars_json) as Record<string, unknown>;
+      const engine = (vars[ENGINE_VARS_KEY] ?? {}) as Record<string, unknown>;
+      if ((engine["seen"] as Partial<SeenHead> | undefined)?.head === head) return;
+      const seen: SeenHead = { head, at: this.#clock.nowIso() };
+      this.#db.run("UPDATE work_items SET vars_json = ? WHERE id = ?", [JSON.stringify({ ...vars, [ENGINE_VARS_KEY]: { ...engine, seen } }), id]);
+    });
+  }
+
+  /**
+   * Where an open step that leads to ci starts from, as the reader judged it from commit times (§6.6): `head`, so only
+   * another one ends it, or none, so the next one seen does. No transition; nothing when `step` is not open.
+   */
+  startHead(step: string, head: string | null): void {
+    const id = stepItemOf(step);
+    if (id === null) return;
+    this.#db.tx(() => {
+      const row = this.row(id);
+      if (!row || this.openStepRow(id)?.id !== step) return;
+      const vars = JSON.parse(row.vars_json) as Record<string, unknown>;
+      const engine = (vars[ENGINE_VARS_KEY] ?? {}) as Record<string, unknown>;
+      this.#db.run("UPDATE work_items SET vars_json = ? WHERE id = ?", [JSON.stringify({ ...vars, [ENGINE_VARS_KEY]: { ...engine, head, unseen: false } }), id]);
+    });
+  }
+
+  /** When the reader first saw the head an item's pull request has now; null when it has seen none. */
+  headSeenAt(item: ItemRef): string | null {
+    const id = itemIdOf(item);
+    const row = id === null ? undefined : this.row(id);
+    if (!row) return null;
+    const at = (parseVars(row.vars_json).engine["seen"] as Partial<SeenHead> | undefined)?.at;
+    return typeof at === "string" ? at : null;
+  }
+
+  /**
+   * A stuck step the owner hears of: a `tell_stuck` effect on that open step, once for each news it was quiet since
+   * (`input.news`). A step keeps one such effect: newer news opens it again with the new input. Answers whether this call
+   * recorded it.
+   */
+  tellStuck(step: string, input: Record<string, unknown> & { news: string }): boolean {
+    return this.#db.tx(() => {
+      if (!this.#db.get("SELECT 1 FROM work_steps WHERE id = ? AND ended_at IS NULL", [step])) return false;
+      const now = this.#clock.nowIso();
+      const row = this.#db.get<{ id: number; input_json: string }>("SELECT id, input_json FROM work_effects WHERE step_id = ? AND kind = 'tell_stuck'", [step]);
+      if (!row) {
+        this.#db.run("INSERT INTO work_effects (step_id, kind, input_json, at) VALUES (?, 'tell_stuck', ?, ?)", [step, JSON.stringify(input), now]);
+        return true;
+      }
+      if ((JSON.parse(row.input_json) as { news?: unknown }).news === input.news) return false;
+      this.#db.run("UPDATE work_effects SET state = 'pending', input_json = ?, at = ? WHERE id = ?", [JSON.stringify(input), now, row.id]);
+      return true;
+    });
+  }
+
+  /**
+   * A pull request whose `w<number>` names an open item that has another one: kept on the item, so the pass reads it again
+   * once the item has none, merged meanwhile or not.
+   */
+  noteNamedPr(item: ItemRef, pr: number): void {
+    const id = itemIdOf(item);
+    if (id === null) return;
+    this.#db.tx(() => {
+      const row = this.row(id);
+      if (!row) return;
+      const vars = JSON.parse(row.vars_json) as Record<string, unknown>;
+      const engine = (vars[ENGINE_VARS_KEY] ?? {}) as Record<string, unknown>;
+      const named = Array.isArray(engine["named"]) ? (engine["named"] as number[]) : [];
+      if (named.includes(pr)) return;
+      this.#db.run("UPDATE work_items SET vars_json = ? WHERE id = ?", [JSON.stringify({ ...vars, [ENGINE_VARS_KEY]: { ...engine, named: [...named, pr] } }), id]);
+    });
+  }
+
+  /** The pull requests open items of a repository with no pull request were named by (`noteNamedPr`). */
+  namedPrs(repositoryId: string): number[] {
+    return this.#db.all<{ pr: number }>(
+      `SELECT DISTINCT CAST(j.value AS INTEGER) AS pr FROM work_items i, json_each(i.vars_json, '$."$".named') j
+        WHERE i.repository_id = ? AND i.state = 'open' AND i.pr_number IS NULL ORDER BY pr`,
+      [repositoryId],
+    ).map((row) => row.pr);
+  }
+
+  /**
+   * A problem written on an open step that nobody but the owner can be told of: a `tell_problem` effect on the step, its
+   * `problems` the ones not sent yet. A step has one such effect; a later problem goes into it again, or opens it again
+   * once it was sent. Answers whether this problem was recorded now; a problem already in it is not recorded twice.
+   */
+  tellProblem(step: string, problem: { event: number; text: string }, input: Record<string, unknown>): boolean {
+    return this.#db.tx(() => {
+      const now = this.#clock.nowIso();
+      if (!this.#db.get("SELECT 1 FROM work_steps WHERE id = ? AND ended_at IS NULL", [step])) return false;
+      const row = this.#db.get<{ id: number; state: string; input_json: string }>(
+        "SELECT id, state, input_json FROM work_effects WHERE step_id = ? AND kind = 'tell_problem'",
+        [step],
+      );
+      if (!row) {
+        this.#db.run("INSERT INTO work_effects (step_id, kind, input_json, at) VALUES (?, 'tell_problem', ?, ?)", [
+          step, JSON.stringify({ ...input, problems: [problem], events: [problem.event] }), now,
+        ]);
+        return true;
+      }
+      // `events` is every problem this effect ever carried, so one sent long ago is not told again.
+      const before = JSON.parse(row.input_json) as { problems?: { event: number }[]; events?: number[] };
+      if (before.events?.includes(problem.event)) return false;
+      // Sent already, it is opened again for this problem alone; not sent yet, this one goes with the others.
+      const unsent = row.state === "pending" || row.state === "started" ? before.problems ?? [] : [];
+      this.#db.run("UPDATE work_effects SET state = 'pending', input_json = ?, at = ? WHERE id = ?", [
+        JSON.stringify({ ...input, problems: [...unsent, problem], events: [...(before.events ?? []), problem.event] }), now, row.id,
+      ]);
+      return true;
+    });
+  }
+
+  /**
+   * One `tell_late` for each open item whose due time has passed and that has none, on its latest step. An item that still
+   * waits for the items it comes after has no step of its own: its notice, `tell_late:w<id>`, is kept on the latest step of
+   * the nearest item it waits for, and names it in `item`. The ids told.
+   */
+  recordLate(): number[] {
+    return this.#db.tx(() => {
+      const now = this.#clock.nowIso();
+      const late = this.#db.all<{ id: number; due_at: string; step: string | null }>(
+        `SELECT i.id, i.due_at, (SELECT s.id FROM work_steps s WHERE s.item_id = i.id ORDER BY s.rowid DESC LIMIT 1) AS step
+           FROM work_items i
+          WHERE i.state = 'open' AND i.due_at IS NOT NULL AND i.due_at <= ?
+            AND NOT EXISTS (SELECT 1 FROM work_effects e JOIN work_steps s ON s.id = e.step_id WHERE s.item_id = i.id AND e.kind = 'tell_late')
+            AND NOT EXISTS (SELECT 1 FROM work_effects e WHERE e.kind = 'tell_late:w' || i.id)
+          ORDER BY i.id`,
+        [now],
+      );
+      return late.filter((row) => {
+        const input = JSON.stringify({ item: `w${row.id}`, due: row.due_at });
+        if (row.step !== null) {
+          return this.#db.run("INSERT OR IGNORE INTO work_effects (step_id, kind, input_json, at) VALUES (?, 'tell_late', ?, ?)", [row.step, input, now]).changes === 1;
+        }
+        const host = this.#db.get<{ id: string }>(
+          `WITH RECURSIVE up(id, depth) AS (
+             SELECT needs_id, 1 FROM work_after WHERE item_id = ?
+             UNION SELECT a.needs_id, up.depth + 1 FROM work_after a JOIN up ON a.item_id = up.id WHERE up.depth < 64
+           )
+           SELECT s.id FROM up JOIN work_steps s ON s.item_id = up.id ORDER BY up.depth, s.rowid DESC LIMIT 1`,
+          [row.id],
+        );
+        // Nothing it waits for has a step yet: told once one has.
+        return host !== undefined && this.#db.run("INSERT OR IGNORE INTO work_effects (step_id, kind, input_json, at) VALUES (?, ?, ?, ?)", [
+          host.id, `tell_late:w${row.id}`, input, now,
+        ]).changes === 1;
+      }).map((row) => row.id);
+    });
+  }
+
   // ---- effects ----------------------------------------------------------------------------------------------------
 
   /** Effects not finished yet, oldest first: `pending` ones, and `started` ones a stop interrupted. */
@@ -545,6 +742,184 @@ export class WorkLedger {
 
   finishEffect(id: number): Decision<number> {
     return this.moveEffect(id, "started", "done");
+  }
+
+  // ---- engine effects ---------------------------------------------------------------------------------------------
+
+  /** The engine's own effects not finished yet, oldest first. */
+  engineEffects(): EngineEffect[] {
+    return this.#db.all<{
+      id: number; step_id: string; item_id: number; kind: string; input_json: string; state: WorkEffect["state"]; at: string;
+      node: string; ended_at: string | null; project_id: string; repository_id: string | null; item_state: WorkItem["state"];
+    }>(
+      `SELECT e.id, e.step_id, s.item_id, e.kind, e.input_json, e.state, e.at, s.node, s.ended_at, i.project_id, i.repository_id,
+              i.state AS item_state
+         FROM work_effects e JOIN work_steps s ON s.id = e.step_id JOIN work_items i ON i.id = s.item_id
+        WHERE e.state IN ('pending','started') AND e.kind IN (${ENGINE_EFFECT_SQL}, ${ENGINE_NOTICE_KINDS.map((kind) => `'${kind}'`).join(", ")})
+        ORDER BY e.id`,
+    ).map((row) => ({
+      id: row.id,
+      stepId: row.step_id,
+      itemId: row.item_id,
+      kind: row.kind,
+      input: JSON.parse(row.input_json) as Record<string, unknown>,
+      state: row.state,
+      at: row.at,
+      node: row.node,
+      stepOpen: row.ended_at === null,
+      projectId: row.project_id,
+      repositoryId: row.repository_id,
+      itemState: row.item_state,
+    }));
+  }
+
+  /**
+   * Ends a started engine effect with what really happened, in one transaction with the transition it makes. A result for a
+   * step that closed meanwhile, or an observation the item no longer takes, changes nothing but the effect. A second call
+   * for the same effect changes nothing.
+   */
+  settleEffect(id: number, settlement: EffectSettlement): Decision<{ settled: boolean; item: WorkItem | null }> {
+    return this.write(() => {
+      const effect = this.#db.get<{ step_id: string; state: string; item_id: number; ended_at: string | null; project_id: string }>(
+        `SELECT e.step_id, e.state, s.item_id, s.ended_at, i.project_id FROM work_effects e
+           JOIN work_steps s ON s.id = e.step_id JOIN work_items i ON i.id = s.item_id WHERE e.id = ?`,
+        [id],
+      );
+      if (!effect) return deny(ReasonCode.NOT_FOUND, `there is no effect ${id}`, { effect: id });
+      if (effect.state !== "started") return allow(ReasonCode.OK, { settled: false, item: this.view(effect.item_id) }, { idempotent: true });
+      const input: Input | null = "result" in settlement
+        ? {
+          type: "result",
+          step: effect.step_id,
+          outcome: settlement.result.outcome,
+          engine: true,
+          ...(settlement.result.set === undefined ? {} : { set: settlement.result.set }),
+          ...(settlement.result.note === undefined ? {} : { note: settlement.result.note }),
+          ...(settlement.result.head === undefined ? {} : { head: settlement.result.head }),
+        }
+        : "observation" in settlement ? { type: "pr", ...settlement.observation } : null;
+      if (input !== null && this.wouldTake(effect.item_id, input)) {
+        this.apply(effect.item_id, input);
+        const output = "result" in settlement ? settlement.result.output : undefined;
+        if (output !== undefined) this.#db.run("UPDATE work_steps SET output_json = ? WHERE id = ?", [JSON.stringify(output), effect.step_id]);
+      } else if (input !== null) {
+        this.#audit.record({
+          kind: "WORK_LATE_RESULT",
+          projectId: effect.project_id,
+          evidence: { item: `w${effect.item_id}`, step: effect.step_id, outcome: "result" in settlement ? settlement.result.outcome : input.type, reason: "the step or item had moved on" },
+        });
+      }
+      this.#db.run(
+        "UPDATE work_effects SET state = 'done', input_json = json_set(input_json, '$.result', json(?)) WHERE id = ? AND state = 'started'",
+        [JSON.stringify(settlement.kept ?? {}), id],
+      );
+      return allow(ReasonCode.OK, { settled: true, item: this.view(effect.item_id) });
+    });
+  }
+
+  /**
+   * Why an engine effect keeps failing, kept on it while it does (`$.failing`), and cleared with null once it goes on: a quiet
+   * step of the engine is one whose effect fails (`stall.ts`).
+   */
+  noteEffectFailing(id: number, reason: string | null): void {
+    this.#db.run(
+      reason === null
+        ? "UPDATE work_effects SET input_json = json_remove(input_json, '$.failing') WHERE id = ? AND json_extract(input_json, '$.failing') IS NOT NULL"
+        : "UPDATE work_effects SET input_json = json_set(input_json, '$.failing', ?) WHERE id = ?",
+      reason === null ? [id] : [reason, id],
+    );
+  }
+
+  /** A pending engine effect whose step closed before it started is not carried out. */
+  cancelEngineEffect(id: number): boolean {
+    return this.#db.run(`UPDATE work_effects SET state = 'cancelled' WHERE id = ? AND state = 'pending' AND kind IN (${ENGINE_EFFECT_SQL})`, [id]).changes === 1;
+  }
+
+  /**
+   * A problem of a step the engine carries out, recorded as `WORK_PROBLEM` the way a holder's is; once per distinct text, across
+   * restarts too. Answers whether it was recorded now.
+   */
+  recordProblem(step: string, problem: string): boolean {
+    return this.#db.tx(() => {
+      const row = this.#db.get<{ item_id: number; node: string; project_id: string }>(
+        "SELECT s.item_id, s.node, i.project_id FROM work_steps s JOIN work_items i ON i.id = s.item_id WHERE s.id = ?",
+        [step],
+      );
+      if (!row) return false;
+      const last = this.#db.get<{ problem: string | null }>(
+        `SELECT json_extract(evidence_json, '$.problem') AS problem FROM audit_events
+          WHERE kind = 'WORK_PROBLEM' AND json_extract(evidence_json, '$.step') = ? ORDER BY event_id DESC LIMIT 1`,
+        [step],
+      );
+      if (last?.problem === problem) return false;
+      this.#audit.record({ kind: "WORK_PROBLEM", projectId: row.project_id, evidence: { item: `w${row.item_id}`, step, node: row.node, problem } });
+      this.change(row.item_id, row.project_id, `${step} 문제: ${problem}`);
+      return true;
+    });
+  }
+
+  /**
+   * The opinions of a passed review for the project's CTO, as a `tell_cto` effect on the review step: once per step, whoever
+   * calls again. Answers whether this call recorded it.
+   */
+  tellCto(step: string, projectId: string, text: string): boolean {
+    return this.#db.run(
+      "INSERT OR IGNORE INTO work_effects (step_id, kind, input_json, at) VALUES (?, 'tell_cto', ?, ?)",
+      [step, JSON.stringify({ step, project: projectId, text }), this.#clock.nowIso()],
+    ).changes === 1;
+  }
+
+  /** The `ask` of a step: the name its approval sets and, once sent, the copy that was shown and when. Null for another step. */
+  askOf(step: string): { sets: string; state: WorkEffect["state"]; copy?: unknown; sentAt?: string; again?: boolean } | null {
+    const row = this.#db.get<{ input_json: string; state: WorkEffect["state"] }>(
+      "SELECT input_json, state FROM work_effects WHERE step_id = ? AND kind = 'ask_owner'",
+      [step],
+    );
+    if (!row) return null;
+    const input = JSON.parse(row.input_json) as { sets?: unknown; result?: { copy?: unknown; sentAt?: unknown; again?: unknown } };
+    const sent = row.state === "done" && typeof input.result?.sentAt === "string";
+    return {
+      sets: String(input.sets ?? ""),
+      state: row.state,
+      ...(sent ? { copy: input.result!.copy, sentAt: input.result!.sentAt as string, again: input.result!.again === true } : {}),
+    };
+  }
+
+  /** A numberless answer applied to `step`, by when it was written, its outcome and its words' digest: the same call again finds it. */
+  answered(step: string, key: { at: string; outcome: string; digest: string }): void {
+    const row = this.#db.get<{ item_id: number; project_id: string }>(
+      "SELECT s.item_id, i.project_id FROM work_steps s JOIN work_items i ON i.id = s.item_id WHERE s.id = ?",
+      [step],
+    );
+    if (row) this.#audit.record({ kind: "WORK_ANSWERED", projectId: row.project_id, evidence: { item: `w${row.item_id}`, step, ...key } });
+  }
+
+  /** Every open question to the owner: its step, item, title and when it was sent (null while it is not). */
+  openQuestions(): { step: string; item: number; title: string; sentAt: string | null }[] {
+    return this.#db.all<{ id: string; item_id: number; title: string }>(
+      `SELECT s.id, s.item_id, i.title FROM work_steps s JOIN work_items i ON i.id = s.item_id
+        WHERE s.ended_at IS NULL AND s.role_key = ? ORDER BY s.started_at, s.id`,
+      [OWNER_ROLE_KEY],
+    ).map((row) => ({ step: row.id, item: row.item_id, title: row.title, sentAt: this.askOf(row.id)?.sentAt ?? null }));
+  }
+
+  /** Whether `input` would be taken by the item now, with nothing written. */
+  private wouldTake(id: number, input: Input): boolean {
+    const row = this.row(id);
+    if (!row) return false;
+    const lookup = this.#flows.flowFor(row.project_id, row.flow, row.repository_id);
+    if (!lookup.ok) return false;
+    const result = advance(lookup.flow, this.state(row), input);
+    return result.ok && result.advance !== null;
+  }
+
+  /** A pending effect that no longer says anything true (the step or item it was about ended first) is not carried out. */
+  cancelEffect(id: number): Decision<number> {
+    return this.write(() => {
+      // A started one too: a send that failed is not repeated once what it says is no longer true.
+      const written = this.#db.run("UPDATE work_effects SET state = 'cancelled' WHERE id = ? AND state IN ('pending','started')", [id]);
+      return written.changes === 1 ? allow(ReasonCode.OK, id) : deny(ReasonCode.CONFLICT, `effect ${id} is not pending or started`, { effect: id });
+    });
   }
 
   // ---- reading ----------------------------------------------------------------------------------------------------
@@ -630,9 +1005,10 @@ export class WorkLedger {
     if (input.type === "move") this.change(id, row.project_id, `w${id} 옮김: ${row.node} → ${input.node}${input.why ? ` (${input.why})` : ""}`);
 
     if (input.type === "move" || input.type === "edit" || input.type === "drop") {
+      // A late item stays late when it moves: its notice is the runner's to drop if the item ended first.
       this.#db.run(
         `UPDATE work_effects SET state = 'cancelled'
-          WHERE state = 'pending' AND step_id IN (SELECT id FROM work_steps WHERE item_id = ?)
+          WHERE state = 'pending' AND step_id IN (SELECT id FROM work_steps WHERE item_id = ?) AND kind NOT LIKE 'tell_late%'
             AND NOT (kind IN ('tell_done','tell_dropped','close_issue') AND ? <> 'open')`,
         [id, item.state],
       );
@@ -641,7 +1017,7 @@ export class WorkLedger {
     this.#db.run(
       `UPDATE work_items SET node = ?, state = ?, evidence = ?, pr_number = ?, request = ?, vars_json = ?, updated_at = ?
         WHERE id = ?`,
-      [item.node, item.state, item.evidence, item.pr, String(item.vars["request"] ?? row.request), varsJson(item), now, id],
+      [item.node, item.state, item.evidence, item.pr, String(item.vars["request"] ?? row.request), varsJson(item, parseVars(row.vars_json).engine), now, id],
     );
 
     if (moved.closed) {
@@ -651,13 +1027,15 @@ export class WorkLedger {
         [now, moved.closed.outcome, moved.closed.note, output, moved.closed.id],
       );
       if (closed.changes !== 1) throw new Error(`step ${moved.closed.id} was not open when w${id} closed it`);
+      // What the engine was to do for a step that closed is not done: a started one is left to finish and be read.
+      this.#db.run(`UPDATE work_effects SET state = 'cancelled' WHERE step_id = ? AND state = 'pending' AND kind IN (${ENGINE_EFFECT_SQL})`, [moved.closed.id]);
       const note = moved.closed.note ? ` (${moved.closed.note})` : "";
       this.change(id, row.project_id, `${moved.closed.id} 닫힘: ${before.open?.node ?? row.node} ${moved.closed.outcome}${note}`);
     }
 
     if (moved.opened) {
       const roleKey = moved.opened.to === "cto" ? roleKeyFor(Role.PRIMARY_CTO, { projectId: row.project_id })
-        : moved.opened.to === "ceo" ? roleKeyFor(Role.CEO) : null;
+        : moved.opened.to === "ceo" ? roleKeyFor(Role.CEO) : moved.opened.to === "owner" ? OWNER_ROLE_KEY : null;
       const brief = lookup.brief(moved.opened.node);
       // The session that will do the step is part of its harness (PRD §11): its model and effort, null with no holder.
       const holder = roleKey === null ? null : this.#holder(roleKey);
@@ -674,12 +1052,14 @@ export class WorkLedger {
     }
 
     for (const effect of moved.effects) {
-      if (!moved.closed) throw new Error(`w${id} has an effect ${effect.kind} and no step it came from`);
+      const stepId = effect.step ?? moved.closed?.id;
+      if (stepId === undefined) throw new Error(`w${id} has an effect ${effect.kind} and no step it came from`);
       // What the item's children merged goes with the news of its end, done or dropped.
-      const merged = this.childrenMerged(id);
-      const effectInput = merged.length > 0 ? { ...effect.input, merged } : effect.input;
+      const merged = effect.step === undefined ? this.childrenMerged(id) : [];
+      const told = effect.kind === "tell_dropped" && row.flow === "project" ? this.projectLeft(row.project_id, item.vars, effect.input) : effect.input;
+      const effectInput = merged.length > 0 ? { ...told, merged } : told;
       this.#db.run("INSERT INTO work_effects (step_id, kind, input_json, at) VALUES (?, ?, ?, ?)", [
-        moved.closed.id,
+        stepId,
         effect.kind,
         JSON.stringify(effectInput),
         now,
@@ -828,7 +1208,8 @@ export class WorkLedger {
   /** One line of `work brief --since`, written in the transaction of the change it tells. */
   private change(itemId: number, projectId: string, line: string): void {
     const name = this.#db.get<{ name: string }>("SELECT name FROM projects WHERE project_id = ?", [projectId])?.name ?? projectId;
-    this.#db.run("INSERT INTO work_changes (item_id, project_id, at, line) VALUES (?, ?, ?, ?)", [itemId, projectId, this.#clock.nowIso(), `${name} ${line}`]);
+    // One line: a title, note or reason with a line break in it is folded.
+    this.#db.run("INSERT INTO work_changes (item_id, project_id, at, line) VALUES (?, ?, ?, ?)", [itemId, projectId, this.#clock.nowIso(), fold(`${name} ${line}`)]);
   }
 
   // ---- the roadmap ------------------------------------------------------------------------------------------------
@@ -956,18 +1337,48 @@ export class WorkLedger {
     ]);
   }
 
-  /** One pull request belongs to one item. A dropped item gives its own up to the item that goes on with it. */
+  /**
+   * One pull request belongs to one item. A dropped item gives its own up to the item that goes on with it. An open item the
+   * engine made from the pull request by itself (`pr:` origin) gives it up to an item that names it as its result: that item
+   * is dropped, and the owner is not told of a drop nobody asked for.
+   */
   private claimPr(pr: number, repositoryId: string | null, projectId: string, by: number | null): void {
-    const other = this.#db.get<{ id: number; state: string }>(
-      `SELECT id, state FROM work_items WHERE pr_number = ? AND id IS NOT ?
+    const other = this.#db.get<{ id: number; state: string; origin: string | null }>(
+      `SELECT id, state, origin FROM work_items WHERE pr_number = ? AND id IS NOT ?
           AND (repository_id = ? OR (? IS NULL AND repository_id IS NULL AND project_id = ?))`,
       [pr, by, repositoryId, repositoryId, projectId],
     );
     if (!other) return;
-    if (other.state !== "dropped") {
+    if (other.state === "open" && by !== null && other.origin?.startsWith("pr:")) {
+      if (this.touched(other.id)) {
+        // Somebody worked on it: it keeps its request, parts and followers and goes on without the PR; its CTO is told.
+        this.#audit.record({ kind: "WORK_PR_TAKEN", projectId, evidence: { item: `w${other.id}`, by: `w${by}`, pr } });
+        this.change(other.id, projectId, `w${other.id}의 PR #${pr}을 w${by}가 가져갔습니다`);
+      } else {
+        this.apply(other.id, { type: "drop", why: `w${by} took over its PR ${pr}` });
+        this.#db.run(
+          `UPDATE work_effects SET state = 'cancelled'
+            WHERE kind = 'tell_dropped' AND state = 'pending' AND step_id IN (SELECT id FROM work_steps WHERE item_id = ?)`,
+          [other.id],
+        );
+      }
+    } else if (other.state !== "dropped") {
       refuse(ReasonCode.CONFLICT, `PR ${pr} is already w${other.id}'s; one PR belongs to one item`, { item: `w${other.id}` });
     }
     this.#db.run("UPDATE work_items SET pr_number = NULL WHERE id = ?", [other.id]);
+  }
+
+  /**
+   * Whether anybody worked on an item: a result, a move or an edit closed one of its steps, it was split into parts, or another
+   * item comes after it.
+   */
+  private touched(id: number): boolean {
+    return this.#db.get(
+      `SELECT 1 WHERE EXISTS (SELECT 1 FROM work_steps WHERE item_id = ? AND ended_at IS NOT NULL AND (role_key IS NOT NULL OR outcome IN ('edited','moved')))
+          OR EXISTS (SELECT 1 FROM work_after WHERE needs_id = ?)
+          OR EXISTS (SELECT 1 FROM work_items c JOIN work_steps s ON s.id = c.split_step WHERE s.item_id = ?)`,
+      [id, id, id],
+    ) !== undefined;
   }
 
   private moveEffect(id: number, from: WorkEffect["state"], to: WorkEffect["state"]): Decision<number> {
@@ -1041,6 +1452,45 @@ export class WorkLedger {
        SELECT pr_number FROM work_items WHERE id IN (SELECT id FROM below) AND state = 'done' AND evidence = 'pr:' || pr_number ORDER BY id`,
       [id],
     ).map((row) => row.pr_number);
+  }
+
+  /** A dropped project item takes nothing down: the owner is told, with the reason, what stays as it was. */
+  private projectLeft(projectId: string, vars: Record<string, unknown>, input: Record<string, unknown>): Record<string, unknown> {
+    const repositories = this.#db.all<{ identity: string; checkout_path: string }>(
+      "SELECT identity, checkout_path FROM repositories WHERE project_id = ? AND retired_at IS NULL ORDER BY created_at", [projectId]);
+    // The CTO as the rest of ACP finds it: its entitlement, or the conversation a handover moved it to.
+    let cto: { session_uuid: string; buzz_address: string } | undefined;
+    try {
+      const entry = new CanonicalSessionRegistry(this.#db).effective().find((one) => one.projectId === projectId);
+      cto = entry ? { session_uuid: entry.sessionUuid, buzz_address: entry.buzzAddress ?? "?" } : undefined;
+    } catch {
+      cto = undefined;
+    }
+    const left = [
+      ...repositories.map((one) => `저장소 ${one.identity.replace(/^github:/u, "")} (${one.checkout_path})`),
+      ...(cto ? [`CTO 대화 ${cto.session_uuid}, Buzz 방 ${cto.buzz_address}`] : []),
+    ];
+    const said = typeof input["why"] === "string" && input["why"].trim() !== "" ? [input["why"]] : [];
+    // Before cto create the ledger knows of no repository; one project create made is on GitHub under the file's name.
+    const file = typeof vars["project_file"] === "string" ? ` 프로젝트 파일 ${vars["project_file"]}의 저장소가 GitHub에 있다면 그것도 남아 있습니다.` : "";
+    const what = left.length > 0 ? `남겨 둔 것: ${left.join(", ")}.` : `등록된 저장소와 CTO는 없습니다.${file}`;
+    return { ...input, why: [...said, what].join(" · ") };
+  }
+
+  /**
+   * The item's project. A `project` item comes before its project has a repository, usually before the project: one named
+   * by `ref` that is not there is registered here without a repository, and `cto create` registers the repository later.
+   */
+  private projectOf(ref: string, flow: string): string {
+    // A retired project is not the one a new project item is for, even when its id is the name.
+    if (this.#db.get(`SELECT 1 FROM projects WHERE project_id = ? AND (? <> 'project' OR retired_at IS NULL)`, [ref, flow])) return ref;
+    if (flow !== "project") return refuse(ReasonCode.NOT_FOUND, `there is no project ${ref}`);
+    const named = this.#db.all<{ project_id: string }>("SELECT project_id FROM projects WHERE name = ? AND retired_at IS NULL", [ref]);
+    if (named.length > 1) refuse(ReasonCode.INVALID_ARGUMENT, `${named.length} projects are named ${ref}; give its id`);
+    if (named.length === 1) return named[0]!.project_id;
+    const projectId = registerProjectWithoutRepository(this.#db, ref, this.#clock.nowIso());
+    this.#audit.record({ kind: "PROJECT_REGISTERED", projectId, evidence: { name: ref, repository: null } });
+    return projectId;
   }
 
   private primaryRepository(projectId: string): string | null {

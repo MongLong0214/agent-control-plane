@@ -1,21 +1,29 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
 import { join } from "node:path";
 
 import { generateSecretKey, getPublicKey } from "nostr-tools/pure";
 import { afterAll, describe, expect, it } from "vitest";
 
+import { transcriptFolderOf } from "../../src/buzz/session-transcript.ts";
 import { ManualClock } from "../../src/core/clock.ts";
+import { processStartedAt } from "../../src/core/process-identity.ts";
+import { Role, roleKeyFor } from "../../src/domain/types.ts";
 import type { Decision } from "../../src/core/errors.ts";
 import { AuditLog } from "../../src/db/audit.ts";
 import { Db } from "../../src/db/database.ts";
-import { boardCanvas, boardText, briefText, OFF_BOOK, type Board } from "../../src/flow/board.ts";
-import { BoardRunner, BoardSource, type BuzzExec, type TellCto } from "../../src/flow/board-canvas.ts";
+import { boardCanvas, boardText, briefOf, briefText, changesText, OFF_BOOK, type Board } from "../../src/flow/board.ts";
+import { BoardRunner, BoardSource, OFF_BOOK_NOTICE, tellCtoByOutbox, type BuzzExec } from "../../src/flow/board-canvas.ts";
 import { FlowSource } from "../../src/flow/flow-source.ts";
 import type { GhExec } from "../../src/flow/github-state.ts";
 import { WorkLedger, type WorkItem } from "../../src/flow/ledger.ts";
 import { IssueCloser } from "../../src/flow/roadmap.ts";
+import { ctoActivity } from "../../src/flow/session-activity.ts";
 import { WorkService } from "../../src/flow/work-service.ts";
+import { MessageKind } from "../../src/outbox/envelope.ts";
+import { IN_BAND_KINDS, Outbox } from "../../src/outbox/outbox.ts";
 import { cleanupTempDirs, seedActor, tempDir } from "../helpers/fixtures.ts";
+import { HOUR, MINUTE, NOW as WORLD_NOW, flowWorld } from "../helpers/flow-world.ts";
 
 afterAll(cleanupTempDirs);
 
@@ -45,7 +53,9 @@ interface Harness {
   canvas: { content: string | null };
   /** A relay that is down answers every call with a failure. */
   relayDown(down: boolean): void;
-  told: { projectId: string; text: string }[];
+  /** The CTO's notices of work off the book, as the outbox holds them. */
+  told(): { message_id: string; status: string; text: string; pulls: { repository: string; number: number }[]; stretch: string | null }[];
+  outbox: Outbox;
   failAt(n: number | null): void;
   writes(): number;
 }
@@ -112,17 +122,17 @@ const harness = ({ cto = true, tell = true }: { cto?: boolean; tell?: boolean } 
     if (args[0] === "canvas" && args[1] === "set") canvas.content = stdin ?? "";
     return { code: 0, stdout: "{}", stderr: "", failure: null };
   };
-  const told: Harness["told"] = [];
-  const tellCto: TellCto = (projectId, text) => {
-    told.push({ projectId, text });
-    return true;
-  };
+  const outbox = new Outbox(db, clock, new AuditLog(db, clock), () => false);
+  const told = (): ReturnType<Harness["told"]> => db.all<{ message_id: string; status: string; payload_json: string }>(
+    "SELECT message_id, status, payload_json FROM outbox WHERE idempotency_key LIKE ? ORDER BY rowid",
+    [`${OFF_BOOK_NOTICE}%`],
+  ).map((row) => ({ message_id: row.message_id, status: row.status, ...(JSON.parse(row.payload_json) as { text: string; pulls: { repository: string; number: number }[]; stretch: string | null }) }));
   const runner = new BoardRunner({
-    db, clock, source, takeNext: () => ledger.takeNext(), deliver: () => undefined, buzz: { exec, home }, tell: tell ? tellCto : null, onProblem: () => undefined,
+    db, clock, source, takeNext: () => ledger.takeNext(), deliver: () => undefined, buzz: { exec, home }, tell: tell ? tellCtoByOutbox(db, outbox, clock) : null, onProblem: () => undefined,
   });
   const service = new WorkService({ db, ledger, delivery: { deliverOpenSteps: () => ({ enqueued: [], withdrawn: [] }) }, board: source });
   return {
-    db, clock, ledger, source, runner, service, activity, buzz: calls, canvas, told,
+    db, clock, ledger, source, runner, service, activity, buzz: calls, canvas, told, outbox,
     relayDown: (value) => { down = value; },
     failAt: (n) => { fail = n; count = 0; },
     writes: () => count,
@@ -308,7 +318,7 @@ describe("the roadmap (PRD §9.1)", () => {
     expect(board.columns.map((column) => column.items.map((one) => one.ref))).toEqual([["w2"], [], ["w1"], [], [], []]);
     expect((value(h.service.handle("work.board", {})) as Board[]).map((one) => one.project.id)).toEqual(["p1", "p2"]);
     const brief = value(h.service.handle("work.brief", {})) as { text: string; last: number };
-    expect(brief.text).toContain("진행: w1 roadmap one");
+    expect(brief.text).toContain("진행\n- w1 roadmap one");
     const changes = value(h.service.handle("work.brief", { since: 0, limit: 2 })) as { changes: { id: number }[]; omitted: number; last: number };
     expect(changes.changes.map((one) => one.id)).toEqual([1, 2]);
     expect(changes.last).toBe(2);
@@ -434,7 +444,7 @@ describe("the board (PRD §13.18)", () => {
         } else if (node === "ci") {
           kind = "ci";
           value(h.ledger.observePr(one.id, { pr: one.pr!, head: `h${op}`, draft: false, verdict: pick(["pass", "fail", "conflict"]) }));
-        } else if (node === "landing") {
+        } else if (node === "merge") {
           kind = "merged";
           value(h.ledger.observePr(one.id, { pr: one.pr!, head: `h${op}`, draft: false, verdict: "merged" }));
         } else {
@@ -486,6 +496,20 @@ describe("the board (PRD §13.18)", () => {
     expect(briefText(brief.projects).text).toBe(brief.text);
   });
 
+  it("writes the title and the project of a line to paste in single quotes, so a shell runs nothing in them", async () => {
+    const h = harness();
+    const title = "it's `touch pwned` and $(touch pwned) and $HOME";
+    unlinked(h, [{ number: 43, title, draft: false }]);
+    await h.runner.pass();
+    const line = h.told()[0]!.text.split("\n").find((one) => one.includes("agentctl work add"))!;
+    const dir = tempDir("acp-board-paste-");
+    // The pasted line, with agentctl replaced by one that prints its arguments, one a line.
+    const printed = execFileSync("/bin/sh", ["-c", line.slice(line.indexOf("agentctl work add ")).replace("agentctl work add ", "printf '%s\\n' ")], { cwd: dir, encoding: "utf8" });
+    expect(printed.split("\n").slice(0, 3)).toEqual([title, "--project", "p1"]);
+    expect(readdirSync(dir)).toEqual([]);
+    expect(h.source.brief().text).toContain("(agentctl board 'p1')");
+  });
+
   it("shows an unlinked pull request and a working session without a step off the book until they are written down, and tells the CTO once", async () => {
     const h = harness();
     unlinked(h, [{ number: 41, title: "an old draft", draft: true }, { number: 42, title: "a fix", draft: false }]);
@@ -494,21 +518,29 @@ describe("the board (PRD §13.18)", () => {
     let board = h.source.board("p1");
     expect(board.offBook.pulls.map((pull) => pull.number)).toEqual([41, 42]);
     expect(board.offBook.session).toEqual({ since: NOW });
-    expect(h.told.map((one) => one.text)).toEqual([expect.stringContaining("--set pr=41")]);
-    expect(h.told[0]!.text).toContain("--set pr=42");
-    expect(h.told[0]!.text).not.toContain("열린 step 없이");
+    // One CTO notice per pull request, in the same pass: an in-band row the CTO's channel shows, withdrawn alone.
+    expect(h.told().map((one) => one.text)).toEqual([expect.stringContaining("--set pr=41"), expect.stringContaining("--set pr=42")]);
+    expect(h.told().map((one) => one.pulls)).toEqual([[{ repository: "r1", number: 41 }], [{ repository: "r1", number: 42 }]]);
+    expect(h.told()[0]).toMatchObject({ status: "PENDING", stretch: null });
+    expect(h.db.get<{ kind: string }>("SELECT kind FROM outbox WHERE message_id = ?", [h.told()[0]!.message_id])!.kind).toBe("CTO_NOTICE");
+    expect(IN_BAND_KINDS.has(MessageKind.CTO_NOTICE)).toBe(true);
+    expect(h.told()[0]!.text).not.toContain("--set pr=42");
+    expect(h.told().some((one) => one.text.includes("열린 step 없이"))).toBe(false);
     // Past 30 minutes, the stretch is told, but within the hour no second message goes.
     h.clock.advance(31 * 60_000);
     await h.runner.pass();
-    expect(h.told).toHaveLength(1);
+    expect(h.told()).toHaveLength(2);
     h.clock.advance(30 * 60_000);
     await h.runner.pass();
-    expect(h.told).toHaveLength(2);
-    expect(h.told[1]!.text).toContain("열린 step 없이");
-    expect(h.told[1]!.text).not.toContain("pr=41");
+    expect(h.told()).toHaveLength(3);
+    expect(h.told()[2]!.text).toContain("열린 step 없이");
+    expect(h.told()[2]!.text).not.toContain("pr=41");
     h.clock.advance(2 * 3_600_000);
     await h.runner.pass();
-    expect(h.told).toHaveLength(2);
+    expect(h.told()).toHaveLength(3);
+    // A notice about a stretch of work names no pull request, and nothing withdraws it.
+    expect(h.outbox.withdrawClosedWorkSteps()).toEqual([]);
+    expect(h.told().map((one) => one.status)).toEqual(["PENDING", "PENDING", "PENDING"]);
 
     // Written down: the PR is an item's, at ci where the engine follows it; then the CTO's own work, which it holds a step of.
     add(h, "a fix", { set: { pr: 42 } });
@@ -574,5 +606,159 @@ describe("the board (PRD §13.18)", () => {
     h.clock.advance(61_000);
     await h.runner.pass();
     expect(statuses().at(-1)).toEqual(["users", "set-status", "--text", `w2 burst 0`]);
+  });
+});
+
+describe("the board after the final review", () => {
+  it("withdraws a notice whose pull requests all got their items before it was shown, and tells again what never reached the CTO", async () => {
+    const h = harness();
+    unlinked(h, [{ number: 51, title: "one", draft: false }]);
+    await h.runner.pass();
+    const [first] = h.told();
+    expect(first).toMatchObject({ status: "PENDING", pulls: [{ repository: "r1", number: 51 }] });
+    add(h, "one", { set: { pr: 51 } });
+    expect(h.outbox.withdrawClosedWorkSteps()).toEqual([first!.message_id]);
+    expect(h.told()[0]!.status).toBe("REJECTED");
+    // Withdrawn or superseded before it was shown (a holder change): as if never sent, so told again without waiting the hour.
+    unlinked(h, [{ number: 52, title: "two", draft: false }]);
+    h.clock.advance(MINUTE);
+    await h.runner.pass();
+    expect(h.told()).toHaveLength(2);
+    h.db.run("UPDATE outbox SET status = 'REJECTED' WHERE message_id = ?", [h.told()[1]!.message_id]);
+    h.clock.advance(MINUTE);
+    await h.runner.pass();
+    expect(h.told().map((one) => one.status)).toEqual(["REJECTED", "REJECTED", "PENDING"]);
+    expect(h.told()[2]!.pulls).toEqual([{ repository: "r1", number: 52 }]);
+    // Shown counts as told, whatever became of the row after.
+    h.db.run("UPDATE outbox SET status = 'REJECTED', sent_at = ? WHERE message_id = ?", [h.clock.nowIso(), h.told()[2]!.message_id]);
+    h.clock.advance(2 * HOUR);
+    await h.runner.pass();
+    expect(h.told()).toHaveLength(3);
+  });
+
+  it("calls stuck only what the stall rule finds, not a long task with a turn running or a long CI wait, one line per item", async () => {
+    const w = await flowWorld();
+    const at = (ms: number): void => w.clock.advance(ms - (w.clock.now().getTime() - Date.parse(WORLD_NOW)));
+    const cto1 = roleKeyFor(Role.PRIMARY_CTO, { projectId: "p1" });
+    w.activity.set(cto1, "running");
+    const render = w.add("render", "p1");
+    const ci = w.atBuild("ci wait");
+    w.pull(7, { headRefName: `feat/w${ci.id}` });
+    await w.pass();
+    expect(w.item(ci.id).node).toBe("ci");
+    const asked = w.add("asked", "p2");
+    at(10 * MINUTE);
+    const unseen = w.add("unseen", "p2");
+    at(60 * MINUTE);
+    w.stall.pass();
+    const [question] = w.rows("work-ask:");
+    expect(question!.payload.steps).toEqual([`w${asked.id}.1`]);
+    w.show(question!.message_id);
+    at(70 * MINUTE);
+    w.stall.pass();
+    expect(w.rows("work-ask:").map((row) => row.payload.steps)).toEqual([[`w${asked.id}.1`], [`w${unseen.id}.1`]]);
+    value(w.ledger.problem(w.item(render.id).open!.id, "the render\nis slow"));
+
+    const source = new BoardSource({ db: w.db, clock: w.clock, flows: w.flows, stuck: () => w.stall.stuck() });
+    at(130 * MINUTE);
+    expect(w.stall.stuck().map((one) => [one.item, one.why])).toEqual([[asked.id, "quiet"]]);
+    let brief = briefText(briefOf(source.boards())).text;
+    const lines = brief.split("\n");
+    // Each item once, under its most urgent heading; the problem at the end of its line.
+    for (const id of [render.id, ci.id, asked.id, unseen.id]) expect(lines.filter((line) => line.startsWith(`- w${id} `))).toHaveLength(1);
+    expect(lines.slice(lines.indexOf("## p2"), lines.indexOf("## p2") + 5)).toEqual([
+      "## p2", "멈춤", expect.stringMatching(new RegExp(`^- w${asked.id} asked .*멈춤: 물어본 뒤에도 답 없음`)), "진행", expect.stringMatching(new RegExp(`^- w${unseen.id} unseen `)),
+    ]);
+    // An item whose holder wrote a problem stands with what is stuck, its line saying the problem.
+    const p1 = lines.slice(lines.indexOf("## p1"));
+    expect(p1[p1.indexOf("멈춤") + 1]).toMatch(new RegExp(`^- w${render.id} render .*· 문제: the render is slow$`));
+    expect(p1.indexOf("진행")).toBeGreaterThan(p1.indexOf("멈춤"));
+    expect(p1.slice(p1.indexOf("진행")).some((line) => line.startsWith(`- w${render.id} `))).toBe(false);
+
+    at(250 * MINUTE);
+    expect(w.stall.stuck().map((one) => [one.item, one.why])).toEqual([[asked.id, "quiet"], [unseen.id, "unseen"]]);
+    value(w.core.bindings.revoke(roleKeyFor(Role.PRIMARY_CTO, { projectId: "p2" }), "test: the session is gone"));
+    // For the first ten minutes the role is only changing hands.
+    expect(w.stall.stuck()).toEqual([]);
+    at(261 * MINUTE);
+    expect(w.stall.stuck().map((one) => [one.item, one.why])).toEqual([[asked.id, "gone"], [unseen.id, "gone"]]);
+    brief = source.brief().text;
+    expect(brief).toContain("맡은 세션 없음");
+  });
+
+  it("keeps the brief of every project together within 6,000 characters, the least urgent left out and counted", () => {
+    const h = harness();
+    for (let n = 0; n < 60; n += 1) add(h, `a running item with a long title number ${n} ${"x".repeat(60)}`);
+    for (let n = 0; n < 60; n += 1) value(h.ledger.add({ projectId: "p2", title: `the other project's item ${n} ${"y".repeat(60)}`, request: "r" }));
+    const brief = h.source.brief();
+    expect(brief.text.length).toBeLessThanOrEqual(6_000);
+    expect(brief.omitted).toBeGreaterThan(0);
+    expect(brief.text).toContain(`외 ${brief.omitted}개`);
+    const shown = brief.text.split("\n").filter((line) => /^- w\d+ /.test(line)).length;
+    expect(shown + brief.omitted).toBe(120);
+    // A problem written down is among the last lines cut, not the first.
+    const last = value(h.ledger.add({ projectId: "p2", title: `the troubled item ${"z".repeat(60)}`, request: "r" }));
+    value(h.ledger.problem(last.open!.id, "the build machine is gone"));
+    expect(h.source.brief().text).toContain("문제: the build machine is gone");
+  });
+
+  it("folds line breaks in titles, notes, problems and goal names wherever they are drawn", async () => {
+    const h = harness();
+    const one = add(h, "first line\n## not a heading");
+    plan(h, "planned\n## also not", { goal: "goal\n## name" });
+    value(h.ledger.problem(one.open!.id, "it\n## fails"));
+    value(h.ledger.wait(one.open!.id, new Date(h.clock.now().getTime() + HOUR).toISOString(), "a note\n## here"));
+    unlinked(h, [{ number: 61, title: "pull\n## title", draft: false }]);
+    await h.runner.pass();
+    const board = h.source.board("p1");
+    const heading = /^(# name-p1 보드|## (예정|대기|진행|확인|결정 필요|완료|장부 밖) \(\d+\)|## name-p\d)$/u;
+    const texts = [boardText(board), boardCanvas(board), h.source.brief().text, changesText(h.source.changes(0).changes, 0, 0), h.told()[0]!.text, h.canvas.content ?? ""];
+    for (const text of texts) {
+      // A change line starts with its number, #12; nothing else may start a line with #.
+      for (const line of text.split("\n").filter((one) => one.startsWith("#") && !/^#\d+ /u.test(one))) expect(line).toMatch(heading);
+    }
+    expect(boardText(board)).toContain("w1 first line ## not a heading");
+    expect(boardText(board)).toContain("문제: it ## fails");
+    expect(boardText(board)).toContain("(a note ## here)");
+    expect(boardText(board)).toContain("목표: goal ## name");
+    expect(h.buzz.find((call) => call.args[1] === "set-status")!.args).toEqual(["users", "set-status", "--text", "w1 first line ## not a heading"]);
+  });
+
+  it("shows a CTO session that works without a step, read from its transcript, and hides it once the CTO holds a step", async () => {
+    const h = harness({ cto: false });
+    const claudeDir = tempDir("acp-board-claude-");
+    const workdir = tempDir("acp-board-workdir-");
+    const conversation = "0b0c7d6e-1f2a-4b3c-8d4e-5f6a7b8c9d0e";
+    const folder = transcriptFolderOf(claudeDir, workdir);
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(join(folder, `${conversation}.jsonl`), `${JSON.stringify({ type: "user", message: { role: "user", content: "keep going" } })}\n`);
+    const sleeper = spawn("sleep", ["30"], { stdio: "ignore" });
+    try {
+      await new Promise((resolve) => sleeper.once("spawn", resolve));
+      h.db.run(
+        `INSERT INTO sessions (session_id, incarnation, provider, model, lifecycle, workdir, os_pid, os_process_started_at, created_at, updated_at)
+         VALUES ('sess-t', 'inc-1', 'claude', 'claude-cli', 'READY', ?, ?, ?, ?, ?)`,
+        [workdir, sleeper.pid!, processStartedAt(sleeper.pid!), NOW, NOW],
+      );
+      const actor = seedActor(h.db, "PRIMARY_CTO", "sess-t");
+      h.db.run(
+        `INSERT INTO assignments (assignment_id, role_key, role, project_id, actor_id, session_id, session_incarnation, binding_generation, mode, status, created_at)
+         VALUES ('asg-t', 'PRIMARY_CTO:p1', 'PRIMARY_CTO', 'p1', ?, 'sess-t', 'inc-1', 1, 'PREFERRED', 'ACTIVE', ?)`,
+        [actor, NOW],
+      );
+      h.db.run(
+        `INSERT INTO actor_target_bindings (target_binding_id, target_actor_id, executor_kind, target_locator, target_locator_digest, bound_at)
+         VALUES ('tb-t', ?, 'claude-cli', ?, 'sha256:test', ?)`,
+        [actor, conversation, NOW],
+      );
+      const source = new BoardSource({ db: h.db, clock: h.clock, flows: new FlowSource({ db: h.db }), activity: (projectId) => ctoActivity(h.db, projectId, { claudeDir }) });
+      expect(source.board("p1").offBook.session).toEqual({ since: NOW });
+      expect(boardText(source.board("p1"))).toContain("- CTO 세션이 열린 step 없이 일하는 중");
+      expect(source.brief().text).toContain("열린 step 없이 일하는 CTO 세션");
+      add(h, "what it works on");
+      expect(source.board("p1").offBook.session).toBeNull();
+    } finally {
+      sleeper.kill("SIGKILL");
+    }
   });
 });

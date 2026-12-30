@@ -1,10 +1,11 @@
 import { createRequire } from "node:module";
 import { join } from "node:path";
 
+import { channelStanding, movedAwayId, movedAwayText } from "../cto/handover-notices.ts";
 import { Role, roleKeyFor } from "../domain/types.ts";
 import { buzzMessageEventId, ownerMessagePointerOf } from "../ingress/buzz-message.ts";
 import { MessageKind } from "../outbox/envelope.ts";
-import { HOLDER_CLAIMED_KIND_SQL, endedRunInstruction, inBandRow } from "../outbox/outbox.ts";
+import { HOLDER_CLAIMED_KIND_SQL, endedRunInstruction, inBandRow, noticeStillNeeded } from "../outbox/outbox.ts";
 import type { ChannelPrincipal, SignedEvent, WindowRow } from "./buzz-channel.ts";
 
 /**
@@ -68,9 +69,12 @@ export const readDaemonDb = <T>(stateDir: string, read: (db: DaemonReads) => T, 
   }
 };
 
-/** The rows routed to this project's CTO window, read with the database opened for that one read; none when it cannot be opened. */
-export const windowReader = (stateDir: string, projectId: string, open?: DaemonDbOpener): (() => WindowRow[]) =>
-  () => readDaemonDb(stateDir, (db) => windowBacklog(db, projectId), open) ?? [];
+/**
+ * The rows routed to this project's CTO window, read with the database opened for that one read; none when it cannot be
+ * opened. `conversation` is the conversation this channel serves (Claude Code's session id), when known.
+ */
+export const windowReader = (stateDir: string, projectId: string, open?: DaemonDbOpener, conversation: string | null = null): (() => WindowRow[]) =>
+  () => readDaemonDb(stateDir, (db) => windowBacklog(db, projectId, conversation), open) ?? [];
 
 /** Who a row is from, by its kind alone: the owner's message, the CEO's, or the control plane's own work. */
 export const windowPrincipalOf = (kind: string): ChannelPrincipal =>
@@ -91,13 +95,22 @@ export const windowPrincipalOf = (kind: string): ChannelPrincipal =>
  * (its receipt says so), the channel shows it again, as the same row, nonce and turn, nothing re-admitted or reset. That is
  * how a message an earlier incarnation was shown reaches the one a transfer or restart carried it to.
  */
-export const windowBacklog = (db: DaemonReads, projectId: string): WindowRow[] => {
+export const windowBacklog = (db: DaemonReads, projectId: string, conversation: string | null = null): WindowRow[] => {
   const roleKey = roleKeyFor(Role.PRIMARY_CTO, { projectId });
   const binding = db.get<{ binding_generation: number; created_at: string }>(
     "SELECT binding_generation, created_at FROM assignments WHERE role_key = ? AND status = 'ACTIVE' ORDER BY binding_generation DESC LIMIT 1",
     [roleKey],
   );
   if (!binding) return [];
+  // The channel checks the binding it serves, not only its start arguments: a conversation the role moved away from is
+  // shown nothing from then on but one notice of the move (docs/prd/FLOW_ENGINE_PRD.md §9.2).
+  // A new conversation is shown nothing before its claim takes the role.
+  const standing = conversation === null ? "holder" : channelStanding(db, roleKey, projectId, conversation);
+  if (standing === "waiting") return [];
+  if (standing !== "holder") {
+    const notice = movedAwayId(conversation!, standing.movedTo);
+    return [{ messageId: notice, kind: MessageKind.CTO_NOTICE, principal: "acp", runId: null, payload: { notice, text: movedAwayText(projectId, standing.movedTo) } }];
+  }
   type Row = { message_id: string; kind: string; run_id: string | null; payload_json: string; created_at: string; seq: number; target_session_id: string };
   // Read on every ring: role, generation and status by equality and no ORDER BY, through `outbox_role` and never through
   // `outbox_pending` and every project's pending rows. The few rows found are put in order here.
@@ -205,6 +218,14 @@ export const stillRedelivered = (db: DaemonReads, messageId: string): boolean =>
     }
     return work.status === "PENDING" && workStepOpen(db, payload);
   }
+  // A notice is shown only while it is still queued and still has a pull request to tell of; one the outbox withdrew is not.
+  const notice = db.get<{ status: string; payload_json: string }>(
+    `SELECT status, payload_json FROM outbox WHERE message_id = ? AND kind = '${MessageKind.CTO_NOTICE}'`,
+    [messageId],
+  );
+  if (notice) return notice.status === "PENDING" && noticeStillNeeded(db, notice.payload_json);
+  // A notice the read made itself (the role moved away, `movedAwayId`) is no row of the outbox: it holds while the read makes it.
+  if (messageId.startsWith("handover-moved:")) return true;
   const row = db.get<{ payload_json: string }>("SELECT payload_json FROM outbox WHERE message_id = ? AND status = 'SENT'", [messageId]);
   if (!row) return false;
   let pointer: ReturnType<typeof ownerMessagePointerOf>;

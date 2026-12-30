@@ -29,6 +29,8 @@ export interface StepBriefInput {
   step: { id: string; node: string };
   item: { id: number; title: string; projectId: string; flow: string; vars: Record<string, unknown>; pr: number | null; createdAt: string };
   projectName: string;
+  /** Lines under the step's name: the repository and its checkout when not the project's own, a flow that stands in. */
+  where?: readonly string[];
   /** The node's declared values, `in` first; empty for a node the flow no longer has. */
   declared: { in: readonly string[]; maybe: readonly string[] };
   /** The node's outcomes, for the command lines when the brief names none. */
@@ -99,6 +101,34 @@ const spent = (from: string, now: string): string => {
   return days > 0 ? `${days}d ${hours}h` : hours > 0 ? `${hours}h ${rest}m` : `${rest}m`;
 };
 
+const headOf = ({ step, item, projectName, where = [] }: StepBriefInput): string => [
+  `[work step ${step.id}] ${item.title}`,
+  `project ${projectName} (${item.projectId}) · flow ${item.flow} · node ${step.node}`,
+  ...where,
+].join("\n");
+
+/** The brief's finishing lines, or the command lines for the node's outcomes when it has none. */
+const finishOf = (input: StepBriefInput, sections: ReturnType<typeof sectionsOf> | null): string =>
+  sections !== null && sections.finish !== ""
+    ? `${sections.headings.finish}\n${sections.finish}`
+    : ["commands", ...input.outcomes.map((outcome) => `- agentctl work done ${input.step.id} ${outcome}`),
+      `- agentctl work wait ${input.step.id} --until <time> [--note "<what it waits for>"]`,
+      `- agentctl work problem ${input.step.id} "<what does not work>"`].join("\n");
+
+/**
+ * The least of a step that still lets its holder act on it: its title, its request cut to `requestLimit`, and its finishing
+ * lines. What a question about several quiet steps falls back to when their whole texts do not fit together.
+ */
+export const renderStepEssentials = (input: StepBriefInput, requestLimit: number): string => {
+  const sections = input.brief === null ? null : sectionsOf(fill(input.brief, input.step.id, input.item.id));
+  const request = input.item.vars["request"];
+  return [
+    headOf(input),
+    request === undefined || request === null ? null : `request: ${cut(showValue(request), requestLimit, input.item.id)}`,
+    finishOf(input, sections),
+  ].filter((block): block is string => block !== null).join("\n\n");
+};
+
 export const renderStepBrief = (input: StepBriefInput): string => {
   const { step, item } = input;
   const sections = input.brief === null ? null : sectionsOf(fill(input.brief, step.id, item.id));
@@ -106,10 +136,7 @@ export const renderStepBrief = (input: StepBriefInput): string => {
   const valueOf = (name: string): unknown => (name === "pr" ? item.pr : item.vars[name]);
   const present = (name: string): boolean => valueOf(name) !== undefined && valueOf(name) !== null;
 
-  const head = [
-    `[work step ${step.id}] ${item.title}`,
-    `project ${input.projectName} (${item.projectId}) · flow ${item.flow} · node ${step.node}`,
-  ].join("\n");
+  const head = headOf(input);
 
   const problem = input.problem === null ? null : [
     `This step cannot go on as it is: ${input.problem.text}`,
@@ -125,11 +152,7 @@ export const renderStepBrief = (input: StepBriefInput): string => {
         : []),
   ];
 
-  const finish = sections !== null && sections.finish !== ""
-    ? `${sections.headings.finish}\n${sections.finish}`
-    : ["commands", ...input.outcomes.map((outcome) => `- agentctl work done ${step.id} ${outcome}`),
-      `- agentctl work wait ${step.id} --until <time> [--note "<what it waits for>"]`,
-      `- agentctl work problem ${step.id} "<what does not work>"`].join("\n");
+  const finish = finishOf(input, sections);
 
   const render = ({ value: limit, tried: triedLines, request: requestLimit, section: sectionLimit }: (typeof CUTS)[number]): string => {
     const values = declared.filter((name) => name !== "request" && name !== "tried" && present(name))

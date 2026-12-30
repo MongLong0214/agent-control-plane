@@ -84,6 +84,8 @@ const runNode = async (
     ACP_OPERATOR_ACTOR: "startup-owner",
   };
   delete env["ACP_DAEMON_SUPERVISOR"];
+  // A CTO's own session names the live state folder; this one is under `home`.
+  delete env["ACP_STATE_DIR"];
   if (supervisor === "launchd") env["ACP_DAEMON_SUPERVISOR"] = "launchd";
   const child = spawn(process.execPath, ["--import", "tsx", script, ...args], {
     cwd: repositoryRoot,

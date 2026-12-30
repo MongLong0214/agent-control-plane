@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
@@ -26,6 +27,12 @@ export interface FakePull {
   checks: unknown[] | null;
   /** The last commit GitHub answers with, when it is not the head yet. */
   commitOid?: string;
+  /** The head commit's committer date; absent, GitHub says nothing of it. */
+  committedDate?: string;
+  /** When it merged; absent, GitHub answers null. */
+  mergedAt?: string;
+  /** When it last changed; `mergedAt` or `createdAt` when absent. */
+  updatedAt?: string;
 }
 
 export interface FakeRun {
@@ -43,7 +50,30 @@ export interface FakeGitHub {
   runs: Record<string, FakeRun>;
   /** Checks per page; 100 when absent. */
   pageSize?: number;
+  /** Merged pull requests per page; 100 when absent. */
+  mergedPageSize?: number;
+  /** The files under `.agent-control-plane/` on each repository's default branch, by `owner/name`, then by path below it. */
+  files?: Record<string, Record<string, string>>;
 }
+
+/** A blob's id as git makes it. */
+export const blobId = (text: string): string => createHash("sha1").update(`blob ${Buffer.byteLength(text)}\0${text}`).digest("hex");
+
+/** `.agent-control-plane/` as GitHub's GraphQL answers the tree three levels down; null with no files. */
+const configTreeOf = (files: Record<string, string> | undefined): unknown => {
+  const paths = Object.keys(files ?? {});
+  if (paths.length === 0) return null;
+  const level = (prefix: string, depth: number): unknown[] => {
+    const names = [...new Set(paths.filter((path) => path.startsWith(prefix)).map((path) => path.slice(prefix.length).split("/")[0]!))].sort();
+    return names.map((name) => {
+      const path = `${prefix}${name}`;
+      const blob = files![path];
+      if (blob !== undefined) return { name, type: "blob", oid: blobId(blob), object: {} };
+      return { name, type: "tree", oid: blobId(path), ...(depth < 3 ? { object: { entries: level(`${path}/`, depth + 1) } } : {}) };
+    });
+  };
+  return { entries: level("", 1) };
+};
 
 const ok = (value: unknown): GhResult => ({ code: 0, stdout: JSON.stringify(value), stderr: "", failure: null });
 const fail = (code: number, stderr: string, stdout = ""): GhResult => ({ code, stdout, stderr, failure: null });
@@ -75,16 +105,28 @@ const pullNode = (gh: FakeGitHub, pull: FakePull) => ({
   title: pull.title,
   body: pull.body,
   createdAt: pull.createdAt,
+  mergedAt: pull.mergedAt ?? null,
+  updatedAt: pull.updatedAt ?? pull.mergedAt ?? pull.createdAt,
   author: pull.author === null ? null : { login: pull.author },
   commits: {
     nodes: [{
       commit: {
         oid: pull.commitOid ?? pull.headRefOid,
+        committedDate: pull.committedDate ?? null,
         statusCheckRollup: pull.checks === null ? null : { contexts: contextsOf(gh, pull, undefined) },
       },
     }],
   },
 });
+
+/** One page of the merged pull requests, newest update first. */
+const mergedOf = (gh: FakeGitHub, pulls: FakePull[], after: string | undefined) => {
+  const size = gh.mergedPageSize ?? 100;
+  const all = pulls.filter((pull) => pull.state === "MERGED").map((pull) => pullNode(gh, pull)).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  const from = after === undefined ? 0 : Number(after.replace(/^m/u, ""));
+  const more = from + size < all.length;
+  return { pageInfo: { hasNextPage: more, endCursor: more ? `m${from + size}` : null }, nodes: all.slice(from, from + size) };
+};
 
 /** What `gh <args>` answers. A rerun changes `gh`: the run's attempt goes up and it is queued. */
 export const answer = (gh: FakeGitHub, args: readonly string[]): GhResult => {
@@ -96,6 +138,18 @@ export const answer = (gh: FakeGitHub, args: readonly string[]): GhResult => {
       return fail(1, "gh: Could not resolve to a Repository", JSON.stringify({ data: { repository: null }, errors: [{ type: "NOT_FOUND", path: ["repository"], message: "Could not resolve to a Repository" }] }));
     }
     const after = option(args, "after");
+    const files = gh.files?.[`${option(args, "owner")}/${option(args, "name")}`];
+    if (query.includes("object(oid:")) {
+      const texts = new Map(Object.values(files ?? {}).map((text) => [blobId(text), text]));
+      const repository: Record<string, unknown> = {};
+      for (const match of query.matchAll(/(b\d+): object\(oid: "([0-9a-f]+)"\)/gu)) {
+        const text = texts.get(match[2]!);
+        repository[match[1]!] = text === undefined ? null : { text, isBinary: false, isTruncated: false };
+      }
+      return ok({ data: { repository } });
+    }
+    if (!query.includes("viewer") && query.includes("config: object")) return ok({ data: { repository: { config: configTreeOf(files) } } });
+    if (after !== undefined && query.includes("merged: pullRequests")) return ok({ data: { repository: { merged: mergedOf(gh, pulls, after) } } });
     if (after !== undefined) {
       const number = Number(/pullRequest\(number: (\d+)\)/u.exec(query)?.[1]);
       const pull = pulls.find((one) => one.number === number);
@@ -104,6 +158,8 @@ export const answer = (gh: FakeGitHub, args: readonly string[]): GhResult => {
     }
     const repository: Record<string, unknown> = {
       open: { nodes: pulls.filter((pull) => pull.state === "OPEN").map((pull) => pullNode(gh, pull)) },
+      ...(query.includes("merged: pullRequests") ? { merged: mergedOf(gh, pulls, undefined) } : {}),
+      ...(query.includes("config: object") ? { config: configTreeOf(files) } : {}),
     };
     const errors: unknown[] = [];
     for (const match of query.matchAll(/(pr\d+): pullRequest\(number: (\d+)\)/gu)) {

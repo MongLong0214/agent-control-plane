@@ -5,16 +5,10 @@ import { join } from "node:path";
 
 import type { ControlPlane } from "../app/control-plane.ts";
 import { routePostMergeStall } from "../ceo/ownerless-stalls.ts";
-import { outboxDeliveryReadback } from "../outbox/outbox.ts";
-import { AGENTCTL_CAPACITY_OBSERVATION_SOURCE, RefreshTrigger } from "../capacity/capacity-monitor.ts";
+import { RefreshTrigger } from "../capacity/capacity-monitor.ts";
 import { COLLECTOR_TIMEOUT_MS } from "../capacity/usage-collectors.ts";
 import { digestOf } from "../core/digest.ts";
-import { acpError, type Decision, allow, deny, isAcpError } from "../core/errors.ts";
-import { normalizeRemoteIdentity } from "../core/ids.ts";
-import { parseGitHubIdentity } from "../bootstrap/github-write-port.ts";
-import { git, readBlob, remoteUrl, toplevel } from "../git/git.ts";
-import { canonical } from "../guard/workspace-probe.ts";
-import type { ProjectRecord } from "../registry/project-registry.ts";
+import { acpError, type Decision, allow, deny } from "../core/errors.ts";
 import type { RepositoryRecord } from "../registry/repository-registry.ts";
 import type { NodeIdUnrecorded } from "../registry/repository-rename.ts";
 import { ReasonCode, type ReasonCode as ReasonCodeValue } from "../core/reason-codes.ts";
@@ -79,6 +73,7 @@ import {
 } from "../session/session-liveness.ts";
 import { SingleInstanceLock } from "../db/single-instance.ts";
 import { readProcessGroup } from "../bootstrap/attempt-writer-group.ts";
+import { remindUnansweredCtoQuestions } from "../buzz/cto-question-reminders.ts";
 
 /**
  * How often the sensor tick refreshes capacity and re-evaluates continuity.
@@ -136,23 +131,23 @@ export const sweepBudgetMs = (providerCount: number): number =>
 
 const DEFAULT_CAPACITY_REFRESH_MS = 4 * 60_000;
 
+/** How often the system doctor is evaluated outside startup: a timer of its own, so nothing else's cadence decides it. */
+const DOCTOR_REFRESH_MS = 4 * 60_000;
+
 /**
  * #734 — how old a system doctor evaluation may be before a reader is told `STALE` instead of
- * its last value. Bound against the capacity-sensor cadence rather than picked independently:
- * that tick is what re-evaluates the doctor outside startup (both periodically and reactively
- * on a provider failure, via `reconcileContinuity`), so a window shorter than its interval
- * would report every report as expired the instant it landed. `assertDoctorFreshnessOrdering`
- * refuses that configuration at start, the same way `assertContinuityFreshnessOrdering` already
- * refuses one for the continuity verdict it bounds.
+ * its last value. Bound against the doctor's own refresh timer, so a window shorter than its
+ * interval would report every report as expired the instant it landed. `assertDoctorFreshnessOrdering`
+ * refuses that configuration at start.
  */
-const DEFAULT_DOCTOR_FRESHNESS_MS = 3 * DEFAULT_CAPACITY_REFRESH_MS;
+const DEFAULT_DOCTOR_FRESHNESS_MS = 3 * DOCTOR_REFRESH_MS;
 
-const assertDoctorFreshnessOrdering = (capacityRefreshMs: number, doctorFreshnessMs: number): void => {
-  if (capacityRefreshMs >= doctorFreshnessMs) {
+const assertDoctorFreshnessOrdering = (doctorRefreshMs: number, doctorFreshnessMs: number): void => {
+  if (doctorRefreshMs >= doctorFreshnessMs) {
     throw acpError(
       ReasonCode.INVALID_ARGUMENT,
-      "the doctor freshness window must be longer than the capacity refresh interval that renews it",
-      { capacityRefreshMs, doctorFreshnessMs },
+      "the doctor freshness window must be longer than the doctor refresh interval that renews it",
+      { doctorRefreshMs, doctorFreshnessMs },
     );
   }
 };
@@ -384,28 +379,12 @@ const transientStreakOf = (db: Db, limit: number): number => {
 /** Methods exposed by the authenticated local operator socket. */
 export const OPERATOR_METHOD = {
   DOCTOR_RUN: "doctor.run",
-  RUN_SHOW: "run.show",
-  RUN_LIST: "run.list",
-  RUN_CANCEL: "run.cancel",
-  CONTINUITY_STATUS: "continuity.status",
   OUTBOX_RETRY: "outbox.retry",
-  OWNER_APPROVE: "owner.approve",
   REPAIR_LIST: "repair.list",
-  REPAIR_DRY_RUN: "repair.dry-run",
   REPAIR_EXECUTE: "repair.execute",
-  CAPACITY_SHOW: "capacity.show",
-  CAPACITY_OBSERVE: "capacity.observe",
   PROJECT_LIST: "project.list",
   PROJECT_RETIRE: "project.retire",
   PROJECT_REGISTER: "project.register",
-  /** Binds the primary repository of a project registered with `withoutRepository: true`; see `bindProjectRepository`. */
-  PROJECT_BIND_REPOSITORY: "project.bindRepository",
-  /**
-   * Adopts GitHub's new name for the same repository (`RepositoryRenames`). Deliberately not in
-   * OPERATOR_MUTATION_METHODS: running the same command again must read the world again and continue
-   * where it stopped, so its answer is never replayed from the idempotency cache.
-   */
-  PROJECT_RENAME_REPOSITORY: "project.renameRepository",
   DAEMON_STATUS: "daemon.status",
 } as const;
 
@@ -413,14 +392,9 @@ export type OperatorMethod = (typeof OPERATOR_METHOD)[keyof typeof OPERATOR_METH
 
 /** Read requests are never cached: an operator must see fresh daemon state. */
 export const OPERATOR_MUTATION_METHODS: ReadonlySet<OperatorMethod> = new Set([
-  OPERATOR_METHOD.RUN_CANCEL,
   OPERATOR_METHOD.OUTBOX_RETRY,
-  OPERATOR_METHOD.OWNER_APPROVE,
-  OPERATOR_METHOD.REPAIR_DRY_RUN,
   OPERATOR_METHOD.REPAIR_EXECUTE,
-  OPERATOR_METHOD.CAPACITY_OBSERVE,
   OPERATOR_METHOD.PROJECT_REGISTER,
-  OPERATOR_METHOD.PROJECT_BIND_REPOSITORY,
   OPERATOR_METHOD.PROJECT_RETIRE,
 ]);
 
@@ -693,53 +667,6 @@ export class Daemon {
           return allow(ReasonCode.OK, await this.cp.doctor.run(scope, target as string | undefined, stalls));
         }
 
-        case OPERATOR_METHOD.RUN_SHOW: {
-          const runId = requiredOperatorString(request.params, "runId");
-          if (!runId.allowed) return runId;
-          const run = this.cp.runs.get(runId.value);
-          if (!run) return deny(ReasonCode.NOT_FOUND, `unknown run ${runId.value}`, { runId: runId.value });
-          return allow(ReasonCode.OK, {
-            run,
-            tasks: this.cp.tasks.list(runId.value),
-            executions: this.cp.tasks.executions(runId.value),
-            evidence: this.cp.ceo.evidence(runId.value),
-            claims: this.cp.claims.heldByRun(runId.value),
-            humanGate: this.cp.ceo.humanGateStatus(runId.value),
-            outbox: this.cp.outbox.listByRun(runId.value).map((message) => ({
-              kind: message.kind,
-              ...outboxDeliveryReadback(message),
-              bindingGeneration: message.bindingGeneration,
-            })),
-            revisions: this.cp.pipeline.revisions(runId.value),
-          });
-        }
-
-        case OPERATOR_METHOD.RUN_LIST: {
-          const state = request.params["state"];
-          if (state !== undefined && state !== null && !isRunState(state)) {
-            return invalidOperatorParam("state", state);
-          }
-          return allow(
-            ReasonCode.OK,
-            this.cp.runs.list(state ? { state } : {}),
-          );
-        }
-
-        case OPERATOR_METHOD.RUN_CANCEL: {
-          const runId = requiredOperatorString(request.params, "runId");
-          if (!runId.allowed) return runId;
-          const reason = request.params["reason"] ?? "operator cancel";
-          if (typeof reason !== "string") return invalidOperatorParam("reason", reason);
-          return this.cp.runs.cancel(runId.value, reason);
-        }
-
-        case OPERATOR_METHOD.CONTINUITY_STATUS:
-          return allow(ReasonCode.OK, {
-            mode: this.cp.continuity.mode(),
-            plan: this.cp.continuity.computeCoveragePlan(),
-            capacity: this.cp.capacity.all(),
-          });
-
         case OPERATOR_METHOD.OUTBOX_RETRY:
           return this.cp.repair.execute({
             operationId: "retry_outbox",
@@ -748,23 +675,11 @@ export class Daemon {
             dryRun: false,
           });
 
-        case OPERATOR_METHOD.OWNER_APPROVE:
-          return this.executeOwnerApproval(request, peer);
-
         case OPERATOR_METHOD.REPAIR_LIST:
           return allow(ReasonCode.OK, this.cp.repair.catalog());
 
-        case OPERATOR_METHOD.REPAIR_DRY_RUN:
-          return this.executeRepair(request, peer, true);
-
         case OPERATOR_METHOD.REPAIR_EXECUTE:
-          return this.executeRepair(request, peer, false);
-
-        case OPERATOR_METHOD.CAPACITY_SHOW:
-          return allow(ReasonCode.OK, { providers: this.cp.capacity.all() });
-
-        case OPERATOR_METHOD.CAPACITY_OBSERVE:
-          return this.observeCapacity(request.params, peer);
+          return this.executeRepair(request, peer);
 
         case OPERATOR_METHOD.PROJECT_RETIRE: {
           const projectId = requiredOperatorString(request.params,"projectId");if (!projectId.allowed) return projectId;
@@ -782,21 +697,6 @@ export class Daemon {
 
         case OPERATOR_METHOD.PROJECT_REGISTER:
           return this.registerProject(request.params);
-
-        case OPERATOR_METHOD.PROJECT_BIND_REPOSITORY:
-          return this.bindProjectRepository(request.params);
-
-        case OPERATOR_METHOD.PROJECT_RENAME_REPOSITORY: {
-          const projectId = requiredOperatorString(request.params, "projectId");
-          if (!projectId.allowed) return projectId;
-          const to = requiredOperatorString(request.params, "to");
-          if (!to.allowed) return to;
-          const role = request.params["role"];
-          if (role !== undefined && (typeof role !== "string" || role.length === 0)) return invalidOperatorParam("role", role);
-          const apply = request.params["apply"];
-          if (typeof apply !== "boolean") return invalidOperatorParam("apply", apply);
-          return this.cp.repositoryRenames.rename({ projectId: projectId.value, to: to.value, ...(role === undefined ? {} : { role }), apply });
-        }
 
         case OPERATOR_METHOD.DAEMON_STATUS:
           return allow(ReasonCode.OK, this.daemonHealthSnapshot());
@@ -829,53 +729,9 @@ export class Daemon {
     };
   }
 
-  private executeOwnerApproval(
-    request: OperatorRequest,
-    peer: AuthenticatedOperatorPeer,
-  ): Decision<unknown> {
-    const runId = requiredOperatorString(request.params, "runId");
-    if (!runId.allowed) return runId;
-    const item = requiredOperatorString(request.params, "item");
-    if (!item.allowed) return item;
-    const note = request.params["note"] ?? "";
-    if (typeof note !== "string") return invalidOperatorParam("note", note);
-    const approved = request.params["approved"] ?? true;
-    if (typeof approved !== "boolean") return invalidOperatorParam("approved", approved);
-    // Mint the receipt against the candidate the operator is actually answering for. The
-    // receipt is then stale if the run moves before the CEO presents it.
-    const candidateSnapshotDigest = this.cp.runs.currentCandidate(runId.value);
-    const approval = {
-      runId: runId.value,
-      candidateSnapshotDigest,
-      operation: "owner_decision_submit",
-      parameters: { item: item.value, approved, note },
-      idempotencyKey:
-        request.idempotencyKey ??
-        `owner-decision:${digestOf({
-          runId: runId.value,
-          item: item.value,
-          approved,
-          note,
-          peerId: peer.peerId,
-          incarnation: peer.incarnation,
-        })}`,
-      approved,
-    };
-    const admitted = this.admitCliOwnerApproval(peer.actor, approval, `owner-decision:${digestOf(approval)}`);
-    if (!admitted.allowed) return admitted;
-    return this.cp.ceo.recordOwnerDecision({
-      runId: runId.value,
-      item: item.value,
-      approved,
-      note,
-      receipt: admitted.value,
-    });
-  }
-
   private executeRepair(
     request: OperatorRequest,
     peer: AuthenticatedOperatorPeer,
-    dryRun: boolean,
   ): Decision<unknown> | Promise<Decision<unknown>> {
     const operationId = requiredOperatorString(request.params, "operationId");
     if (!operationId.allowed) return operationId;
@@ -894,7 +750,7 @@ export class Daemon {
         operationId: operationId.value,
         parameters: parameters.value,
         authorizedBy,
-        dryRun,
+        dryRun: false,
         runId: (runId as string | null | undefined) ?? null,
       });
     }
@@ -908,14 +764,14 @@ export class Daemon {
       parameters: {
         operationId: operationId.value,
         parameters: parameters.value,
-        dryRun,
+        dryRun: false,
       },
       idempotencyKey:
         request.idempotencyKey ??
         `repair:${digestOf({
           operationId: operationId.value,
           parameters: parameters.value,
-          dryRun,
+          dryRun: false,
           runId: repairRunId,
           peerId: peer.peerId,
           incarnation: peer.incarnation,
@@ -929,7 +785,7 @@ export class Daemon {
       parameters: parameters.value,
       authorizedBy,
       ownerApproval: admitted.value,
-      dryRun,
+      dryRun: false,
       runId: repairRunId,
     });
   }
@@ -969,52 +825,6 @@ export class Daemon {
     );
   }
 
-  private async observeCapacity(
-    params: Record<string, unknown>,
-    peer: AuthenticatedOperatorPeer,
-  ): Promise<Decision<unknown>> {
-    const provider = requiredOperatorString(params, "provider");
-    if (!provider.allowed) return provider;
-    const payload = params["payload"];
-    if (!isPlainRecord(payload)) return invalidOperatorParam("payload", payload);
-    if (!this.cp.providers.has(provider.value)) {
-      return deny(ReasonCode.CAPACITY_UNKNOWN_NOT_ROUTABLE, "capacity observation provider is not registered", {
-        provider: provider.value,
-      });
-    }
-    // The operator reports quota, not executable liveness. Preserve that distinction by
-    // obtaining runtime health from the registered adapter before the observation enters
-    // capacity admission; a failed liveness probe makes the persisted reading non-routable.
-    //
-    // `representative`, not `require`. Liveness is a fact about the provider's executable, not
-    // about which role is acting, and `require` refuses a role-less caller — so this used to throw
-    // for any role-scoped provider and the bare `catch` below recorded it as `UNAVAILABLE`. That
-    // made "you asked without a role" indistinguishable from "the binary does not run", silently
-    // and forever. The catch stays, because a real probe failure still has to land here; what
-    // changed is that the role refusal no longer reaches it.
-    let runtimeHealth: "HEALTHY" | "DEGRADED" | "UNAVAILABLE";
-    const adapter = this.cp.providers.representative(provider.value);
-    if (!adapter) {
-      runtimeHealth = "UNAVAILABLE";
-    } else {
-      try {
-        runtimeHealth = await adapter.probeRuntime();
-      } catch {
-        runtimeHealth = "UNAVAILABLE";
-      }
-    }
-    return this.cp.capacity.observe({
-      provider: provider.value,
-      observedAt: payload["observedAt"],
-      buckets: payload["buckets"],
-      runtimeHealth,
-      actor: peer.actor,
-      // This is derived from the authenticated daemon entry point, never accepted from
-      // the request payload where a caller could claim a different provenance surface.
-      source: AGENTCTL_CAPACITY_OBSERVATION_SOURCE,
-    });
-  }
-
   private async registerProject(params: Record<string, unknown>): Promise<Decision<unknown>> {
     const name = requiredOperatorString(params, "name");
     if (!name.allowed) return name;
@@ -1042,20 +852,12 @@ export class Daemon {
     return allow(ReasonCode.OK, { project: project.value, ...registered.value });
   }
 
-  /** The primary repository registration `project.register` ends with and `project.bindRepository` makes. */
+  /** The primary repository registration `project.register` ends with. */
   private async registerPrimaryRepository(
     projectId: string,
     checkoutPath: string,
-    bind?: { identity: string; guard: () => Decision<void> },
   ): Promise<Decision<{ repository: RepositoryRecord; repositoryNodeId: string | null; repositoryNodeIdUnrecorded?: NodeIdUnrecorded }>> {
-    const repository = await this.cp.repositories.register({
-      checkoutPath,
-      projectId,
-      repositoryRole: "primary",
-      // The identity the caller read from the checkout (`register` refuses a checkout whose origin now says
-      // otherwise), and its preconditions, asked again in the transaction that inserts the row.
-      ...(bind === undefined ? {} : { identity: bind.identity, guard: bind.guard }),
-    });
+    const repository = await this.cp.repositories.register({ checkoutPath, projectId, repositoryRole: "primary" });
     if (!repository.allowed) return repository;
     // GitHub's node id for the repository at its registered name, which a later rename checks a new name
     // against. The registration stands without it. Asked here rather than in `repositories.register`, which
@@ -1066,93 +868,6 @@ export class Daemon {
       repositoryNodeId: nodeId.repositoryNodeId,
       ...(nodeId.unrecorded === undefined ? {} : { repositoryNodeIdUnrecorded: nodeId.unrecorded }),
     });
-  }
-
-  /**
-   * `agentctl project bind-repository <projectId> <checkoutPath>` — the primary repository of a project
-   * registered with `withoutRepository: true` and given none since, so that its CONTRACT_CHANGE first
-   * activation can meet E4 (the manifest's repositories are the project's REGISTERED ones). Registered as
-   * `project.register` registers one, and only for the project's own GitHub repository: the checkout's origin
-   * is `github:<owner>/<name>`, and the `.agent-control-plane/project.json` committed at its HEAD names this
-   * project and that remote for role primary. The project must still be as `--no-repository` left it: live,
-   * no active manifest, no repository, no bootstrap application, and one PROJECT_REGISTERED row recording a
-   * null manifest (E3's facts). The same repository again answers the binding and writes nothing; every
-   * refusal changes nothing.
-   */
-  private async bindProjectRepository(params: Record<string, unknown>): Promise<Decision<unknown>> {
-    const projectId = requiredOperatorString(params, "projectId");
-    if (!projectId.allowed) return projectId;
-    const checkoutPath = requiredOperatorString(params, "checkoutPath");
-    if (!checkoutPath.allowed) return checkoutPath;
-    const refuse = (reasonCode: ReasonCodeValue, refusal: string, message: string, evidence: Record<string, unknown> = {}) =>
-      deny<never>(reasonCode, message, { refusal, projectId: projectId.value, ...evidence });
-
-    const checkout = await checkoutDeclaringProject(checkoutPath.value, projectId.value);
-    if (!checkout.allowed) return checkout;
-    const { root, identity } = checkout.value;
-
-    // The project as `--no-repository` left it, read now and again in the transaction that inserts the row:
-    // the registration's own awaits come between, and another bind can insert meanwhile.
-    const unbound = (): Decision<{ project: ProjectRecord; repositories: RepositoryRecord[] }> => {
-      const project = this.cp.projects.get(projectId.value);
-      if (project === null) {
-        return refuse(ReasonCode.NOT_FOUND, ProjectBindRepositoryRefusal.PROJECT_NOT_FOUND, "no project has this id");
-      }
-      if (project.retiredAt !== null) {
-        return refuse(ReasonCode.NOT_FOUND, ProjectBindRepositoryRefusal.PROJECT_RETIRED, "the project is retired");
-      }
-      if (project.activeManifestDigest !== null) {
-        return refuse(ReasonCode.CONFLICT, ProjectBindRepositoryRefusal.PROJECT_HAS_MANIFEST, "the project has an active manifest; only a project with none is bound", {
-          activeManifestDigest: project.activeManifestDigest,
-        });
-      }
-      const bootstrapApplications = this.cp.db.get<{ n: number }>(
-        `SELECT COUNT(*) AS n FROM bootstrap_applications WHERE project_id = ?`, [projectId.value])?.n ?? 0;
-      if (bootstrapApplications > 0) {
-        return refuse(ReasonCode.CONFLICT, ProjectBindRepositoryRefusal.PROJECT_HAS_BOOTSTRAP_APPLICATION, "a bootstrap application names the project; its bootstrap binds its repository", {
-          bootstrapApplications,
-        });
-      }
-      // E3's read (`firstActivationFactsOf`): exactly one PROJECT_REGISTERED row, and it recorded a JSON-null manifest.
-      const registrations = this.cp.db.all<{ manifest_type: string | null }>(
-        `SELECT CASE WHEN json_valid(evidence_json) THEN json_type(evidence_json, '$.activeManifestDigest') END AS manifest_type
-           FROM audit_events
-          WHERE kind = 'PROJECT_REGISTERED' AND project_id = ?
-          ORDER BY event_id`,
-        [projectId.value],
-      );
-      if (registrations.length !== 1 || registrations[0]!.manifest_type !== "null") {
-        return refuse(ReasonCode.CONFLICT, ProjectBindRepositoryRefusal.PROJECT_NOT_OPERATOR_REGISTERED, "the project does not have exactly one registration record, without a manifest", {
-          registrations: registrations.length,
-        });
-      }
-      return allow(ReasonCode.OK, { project, repositories: this.cp.repositories.byProject(projectId.value) });
-    };
-    const hasRepository = (repositories: readonly RepositoryRecord[]) =>
-      refuse(ReasonCode.CONFLICT, ProjectBindRepositoryRefusal.PROJECT_HAS_REPOSITORY, "the project already has a repository", {
-        requested: { identity, checkoutPath: root },
-        repositories: repositories.map((repository) => ({ identity: repository.identity, checkoutPath: repository.checkoutPath, role: repository.repositoryRole })),
-      });
-
-    const state = unbound();
-    if (!state.allowed) return state;
-    const { project, repositories } = state.value;
-    const only = repositories.length === 1 ? repositories[0]! : null;
-    if (only !== null && only.identity === identity && only.checkoutPath === root && only.repositoryRole === "primary" && only.registration === "REGISTERED") {
-      return allow(ReasonCode.OK, { project, repository: only, alreadyBound: true });
-    }
-    if (repositories.length > 0) return hasRepository(repositories);
-
-    const registered = await this.registerPrimaryRepository(projectId.value, root, {
-      identity,
-      guard: () => {
-        const now = unbound();
-        if (!now.allowed) return now;
-        return now.value.repositories.length > 0 ? hasRepository(now.value.repositories) : allow(ReasonCode.OK, undefined);
-      },
-    });
-    if (!registered.allowed) return registered;
-    return allow(ReasonCode.OK, { project, ...registered.value });
   }
 
   async start(): Promise<Decision<ReconcileReport>> {
@@ -1274,6 +989,11 @@ export class Daemon {
       this.startTimers();
       // The flow engine reads every repository once at start, off the start's path: a wait sees what GitHub shows now.
       void this.cp.prReader.start();
+      this.cp.loadService.start();
+      // And its tick, off the start's path too: runs that ended while no daemon ran are told, notices left started go out.
+      void this.runPeriodic("work_tick", () => this.cp.workTick());
+      // The engine's own steps (ask, merge, review, run): one found started is settled by what really happened.
+      this.cp.workEffects.start();
       this.clearCrashLoop();
 
       this.cp.audit.record({
@@ -1823,16 +1543,7 @@ export class Daemon {
     if (this.#continuityReconciling) return null;
     this.#continuityReconciling = true;
     try {
-      const report = await runContinuityReconciliation(this.cp, reason);
-
-      // #734 criterion 2 — capacity and continuity state changing is exactly what this method
-      // is called to react to (both the periodic capacity-sensor tick and the reactive
-      // provider-failure callback route through here), so it is the natural place to keep the
-      // persisted doctor snapshot current between restarts. `runPeriodic` already catches and
-      // backs off, so this can be awaited without changing what this method returns or throws.
-      await this.runPeriodic("doctor_refresh", () => this.runSystemDoctorCheck().then(() => undefined));
-
-      return report;
+      return await runContinuityReconciliation(this.cp, reason);
     } finally {
       this.#continuityReconciling = false;
     }
@@ -2001,7 +1712,7 @@ export class Daemon {
       this.options.capacityRefreshBudgetMs ?? sweepBudgetMs(providerCount),
       providerCount,
     );
-    assertDoctorFreshnessOrdering(capacityRefreshMs, this.options.doctorFreshnessMs ?? DEFAULT_DOCTOR_FRESHNESS_MS);
+    assertDoctorFreshnessOrdering(DOCTOR_REFRESH_MS, this.options.doctorFreshnessMs ?? DEFAULT_DOCTOR_FRESHNESS_MS);
 
     let watchdogRunning = false;
     const watchdog = setInterval(() => {
@@ -2046,6 +1757,9 @@ export class Daemon {
       void this.runPeriodic("ownerless_stall_routing", async () => { routeCeoIncidents(this.cp); });
       // Open flow steps against their holders: whatever no trigger caught is queued here.
       void this.runPeriodic("work_step_delivery", async () => { this.cp.stepDelivery.deliverOpenSteps(); });
+      void this.runPeriodic("work_tick", () => this.cp.workTick());
+      // A CTO's question to the CEO that stays unanswered comes back to the CEO by itself.
+      void this.runPeriodic("cto_question_reminders", async () => { remindUnansweredCtoQuestions(this.cp); });
     }, watchdogMs);
     watchdog.unref();
     this.#timers.push(watchdog);
@@ -2063,6 +1777,25 @@ export class Daemon {
     capacitySensor.unref();
     this.#timers.push(capacitySensor);
 
+    // #734 — the persisted doctor snapshot is kept current between restarts by a plain timer; `runPeriodic` catches and
+    // backs off.
+    const doctorRefresh = setInterval(() => {
+      void this.runPeriodic("doctor_refresh", () => this.runSystemDoctorCheck().then(() => undefined));
+    }, DOCTOR_REFRESH_MS);
+    doctorRefresh.unref();
+    this.#timers.push(doctorRefresh);
+
+    // Outbox upkeep on a timer of its own: a CEO notice whose exact request an official record concluded is settled
+    // COVERED, then what is overdue expires. Neither waits on any other tick.
+    const outboxUpkeep = setInterval(() => {
+      void this.runPeriodic("outbox_upkeep", async () => {
+        this.cp.outbox.settleConcludedCeoNotices();
+        this.cp.outbox.expireOverdue();
+      });
+    }, watchdogMs);
+    outboxUpkeep.unref();
+    this.#timers.push(outboxUpkeep);
+
     // The flow engine's read of GitHub; a webhook or a write reads a repository at once between these.
     const prRead = setInterval(() => void this.runPeriodic("work_pr_read", () => this.cp.prReader.readAll()), this.options.prReadIntervalMs ?? 5 * 60_000);
     prRead.unref();
@@ -2078,12 +1811,8 @@ export class Daemon {
 
     if (this.options.buzz) {
       const delivery = setInterval(() => {
-        void this.runPeriodic("buzz_delivery", async () => {
-          const result = await this.options.buzz!.deliverPending();
-          if (result.failed.length > 0) {
-            throw new Error(`delivery failed for ${result.failed.length} outbox message(s)`);
-          }
-        });
+        // A failed message pauses on its own retry time; only a pass that cannot run backs the timer off.
+        void this.runPeriodic("buzz_delivery", async () => { await this.options.buzz!.deliverPending(); });
       }, deliveryMs);
       delivery.unref();
       this.#timers.push(delivery);
@@ -2550,7 +2279,10 @@ export class Daemon {
     this.#timers = [];
     // A read of GitHub in flight is stopped, its `gh` killed, and writes nothing after this.
     await this.cp.prReader.stop();
-    await Promise.all([this.cp.boardRunner.stop(), this.cp.issueCloser.stop()]);
+    this.cp.loadService.stop();
+    await this.cp.webhook.stop();
+    await this.cp.ownerNotices.stop();
+    await Promise.all([this.cp.boardRunner.stop(), this.cp.issueCloser.stop(), this.cp.workEffects.stop()]);
     // No daemon serves this control plane once it stops, and what its start set off in the background ends: its full
     // integrity check's worker is terminated at once, which ends that thread's connection; the deferred checks and the
     // held-work passes see `#serving` gone and end at their next step; and this stop waits for all of it, at most
@@ -2675,98 +2407,10 @@ const isOperatorMethod = (value: string): value is OperatorMethod =>
 const isDoctorScope = (value: unknown): value is DoctorScope =>
   ["system", "project", "cto", "run", "session", "capacity", "github", "worktree"].includes(value as string);
 
-const isRunState = (value: unknown): value is (typeof RunState)[keyof typeof RunState] =>
-  Object.values(RunState).includes(value as (typeof RunState)[keyof typeof RunState]);
-
 const isPlainRecord = (value: unknown): value is Record<string, unknown> => {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
   const prototype = Object.getPrototypeOf(value);
   return prototype === Object.prototype || prototype === null;
-};
-
-/** Why `project.bindRepository` refused, in `evidence.refusal`. A refusal changes nothing. */
-export const ProjectBindRepositoryRefusal = {
-  PROJECT_NOT_FOUND: "PROJECT_BIND_PROJECT_NOT_FOUND",
-  PROJECT_RETIRED: "PROJECT_BIND_PROJECT_RETIRED",
-  PROJECT_HAS_MANIFEST: "PROJECT_BIND_PROJECT_HAS_MANIFEST",
-  PROJECT_HAS_BOOTSTRAP_APPLICATION: "PROJECT_BIND_PROJECT_HAS_BOOTSTRAP_APPLICATION",
-  /** Not exactly one PROJECT_REGISTERED row, or it recorded a manifest (E3's facts). */
-  PROJECT_NOT_OPERATOR_REGISTERED: "PROJECT_BIND_PROJECT_NOT_OPERATOR_REGISTERED",
-  /** The project has a repository, and it is not this checkout's bound as primary. */
-  PROJECT_HAS_REPOSITORY: "PROJECT_BIND_PROJECT_HAS_REPOSITORY",
-  /** git did not name the work tree the path is in: not a work tree, or the probe did not finish. */
-  CHECKOUT_UNREADABLE: "PROJECT_BIND_CHECKOUT_UNREADABLE",
-  /** The checkout's origin is missing or does not normalize to `github:<owner>/<name>`. */
-  CHECKOUT_NOT_GITHUB: "PROJECT_BIND_CHECKOUT_NOT_GITHUB",
-  /** HEAD commits no `.agent-control-plane/project.json`. */
-  MANIFEST_MISSING: "PROJECT_BIND_MANIFEST_MISSING",
-  /** The committed manifest is not a JSON object. */
-  MANIFEST_UNREADABLE: "PROJECT_BIND_MANIFEST_UNREADABLE",
-  /** The committed manifest's projectId is not the requested project. */
-  MANIFEST_PROJECT_MISMATCH: "PROJECT_BIND_MANIFEST_PROJECT_MISMATCH",
-  /** The committed manifest does not name the origin's identity, exactly, as its one primary remote. */
-  MANIFEST_REMOTE_MISMATCH: "PROJECT_BIND_MANIFEST_REMOTE_MISMATCH",
-} as const;
-
-const PROJECT_MANIFEST_PATH = ".agent-control-plane/project.json";
-
-/**
- * The checkout's work tree root and GitHub identity, when the checkout is `projectId`'s own repository: its
- * origin normalizes to `github:<owner>/<name>`, and the manifest committed at its HEAD declares `projectId`
- * and that identity, exactly, as its one primary remote. The work tree's copy of the manifest is not read.
- */
-const checkoutDeclaringProject = async (path: string, projectId: string): Promise<Decision<{ root: string; identity: string }>> => {
-  const refuse = (reasonCode: ReasonCodeValue, refusal: string, message: string, evidence: Record<string, unknown> = {}) =>
-    deny<never>(reasonCode, message, { refusal, projectId, checkoutPath: path, ...evidence });
-  let root: string;
-  let identity: string | null;
-  let manifest: Buffer | null;
-  try {
-    const top = await toplevel(canonical(path));
-    if (top.length === 0) return refuse(ReasonCode.NOT_FOUND, ProjectBindRepositoryRefusal.CHECKOUT_UNREADABLE, "git named no work tree for this path");
-    root = canonical(top);
-    const origin = await remoteUrl(root);
-    identity = origin === null ? null : normalizeRemoteIdentity(origin);
-    const blob = await git(root, ["--no-replace-objects", "rev-parse", "--verify", "--quiet", `HEAD:${PROJECT_MANIFEST_PATH}`], { allowFailure: true });
-    manifest = blob.exitCode === 0 ? await readBlob(root, blob.stdout.trim()) : null;
-  } catch (error) {
-    // `git()`'s own verdict, named rather than read as "not a work tree": a probe that did not finish says nothing.
-    if (!isAcpError(error)) throw error;
-    return refuse(error.reasonCode, ProjectBindRepositoryRefusal.CHECKOUT_UNREADABLE, "git did not name the work tree this path is in");
-  }
-  const github = identity === null ? null : parseGitHubIdentity(identity);
-  if (identity === null || github === null || github.ref !== null) {
-    return refuse(ReasonCode.REPOSITORY_IDENTITY_MISMATCH, ProjectBindRepositoryRefusal.CHECKOUT_NOT_GITHUB, "the checkout's origin is not a GitHub repository", {
-      observedIdentity: identity,
-    });
-  }
-  if (manifest === null) {
-    return refuse(ReasonCode.NOT_FOUND, ProjectBindRepositoryRefusal.MANIFEST_MISSING, `the checkout's HEAD commits no ${PROJECT_MANIFEST_PATH}`, { identity });
-  }
-  let declared: unknown;
-  try {
-    declared = JSON.parse(manifest.toString("utf8"));
-  } catch {
-    declared = null;
-  }
-  if (!isPlainRecord(declared)) {
-    return refuse(ReasonCode.INVALID_ARGUMENT, ProjectBindRepositoryRefusal.MANIFEST_UNREADABLE, `the checkout's ${PROJECT_MANIFEST_PATH} is not a JSON object`, { identity });
-  }
-  if (declared["projectId"] !== projectId) {
-    return refuse(ReasonCode.REPOSITORY_IDENTITY_MISMATCH, ProjectBindRepositoryRefusal.MANIFEST_PROJECT_MISMATCH, "the checkout's manifest declares another project", {
-      identity,
-      declaredProjectId: typeof declared["projectId"] === "string" ? declared["projectId"] : null,
-    });
-  }
-  const repositories = declared["repositories"];
-  const primaries = Array.isArray(repositories) ? repositories.filter((entry) => isPlainRecord(entry) && entry["role"] === "primary") as Record<string, unknown>[] : [];
-  if (primaries.length !== 1 || primaries[0]!["remote"] !== identity) {
-    return refuse(ReasonCode.REPOSITORY_IDENTITY_MISMATCH, ProjectBindRepositoryRefusal.MANIFEST_REMOTE_MISMATCH, "the checkout's manifest does not name its origin as the one primary remote", {
-      identity,
-      declaredPrimaryRemotes: primaries.map((entry) => (typeof entry["remote"] === "string" ? entry["remote"] : null)),
-    });
-  }
-  return allow(ReasonCode.OK, { root, identity });
 };
 
 const requiredOperatorString = (

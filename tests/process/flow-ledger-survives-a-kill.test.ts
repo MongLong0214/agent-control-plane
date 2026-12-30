@@ -74,7 +74,7 @@ for (let turn = 0; ; turn += 1) {
       : ledger.observePr(item.id, { pr: item.id, head, draft: false, verdict: "pending" });
   } else if (item.open.node === "ci") {
     answer = ledger.observePr(item.id, { pr: item.pr, head, draft: false, verdict: pick(["pass", "pass", "fail", "conflict"]), log: "log" });
-  } else if (item.open.node === "landing") {
+  } else if (item.open.node === "merge") {
     answer = ledger.observePr(item.id, { pr: item.pr, head, draft: false, verdict: "merged" });
   } else if (item.open.node === "sync") {
     answer = ledger.done(step, "ok");
