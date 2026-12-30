@@ -1,0 +1,98 @@
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+import { generateSecretKey } from "nostr-tools/pure";
+import { afterAll, describe, expect, it } from "vitest";
+
+import { usableCanonicalSessions } from "../../src/buzz/canonical-session-entries.ts";
+import { parseBuzzSubscriberConfig, startBuzzMentionSubscriber } from "../../src/buzz/buzz-mention-subscriber.ts";
+import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
+
+afterAll(cleanupTempDirs);
+
+/**
+ * The live subscription listens to the CEO of now, not the one it started with, and a configuration entry that is skipped
+ * is named by its own place in the list the operator wrote.
+ */
+
+const keyFile = (): string => {
+  const path = join(tempDir(), "cto.key");
+  writeFileSync(path, Buffer.from(generateSecretKey()).toString("hex"), { mode: 0o600 });
+  return path;
+};
+
+describe("the live subscription after a change of CEO", () => {
+  it("asks for the new CEO's posts, also when it started with none", async () => {
+    let ceo: string[] = [];
+    const live: string[][] = [];
+    const handle = startBuzzMentionSubscriber({
+      config: { relayUrl: "wss://relay.test", identities: [{ privateKeyFile: keyFile(), encoding: "hex", rooms: ["room"] }] },
+      registry: { primaryCtoBindingFor: (buzzActorId) => ({ buzzActorId, roleKey: "PRIMARY_CTO:demo", room: "room" }) },
+      sink: { admit: async () => "DURABLE" },
+      ceoAuthors: () => ceo,
+      openSocket: (_url, socket) => {
+        queueMicrotask(() => socket.onFrame(JSON.stringify(["AUTH", "challenge"])));
+        return {
+          close: () => undefined,
+          send: (raw) => {
+            const [op, data, ...filters] = JSON.parse(raw) as [string, { id: string }, ...Array<{ limit?: number; authors?: string[] }>];
+            if (op === "AUTH") socket.onFrame(JSON.stringify(["OK", data.id, true, ""]));
+            if (op === "REQ" && filters[0]?.limit === 0) live.push(filters.flatMap((filter) => filter.authors ?? []));
+          },
+        };
+      },
+    });
+    const settle = async () => {
+      for (let n = 0; n < 4; n += 1) {
+        await new Promise((resolve) => setImmediate(resolve));
+        await handle.settled();
+      }
+    };
+    try {
+      await settle();
+      expect(live).toHaveLength(1);
+      ceo = ["a".repeat(64)];
+      handle.rejudge();
+      await settle();
+      expect(live.at(-1)).toContain("a".repeat(64));
+      ceo = ["b".repeat(64)];
+      handle.rejudge();
+      await settle();
+      expect(live.at(-1)).toContain("b".repeat(64));
+      expect(live.at(-1)).not.toContain("a".repeat(64));
+      const asked = live.length;
+      handle.rejudge();
+      await settle();
+      expect(live).toHaveLength(asked);
+    } finally { handle.close(); }
+  });
+});
+
+describe("a skipped configuration entry", () => {
+  it("is named by its place in the subscriber file, whichever entries before it were skipped", () => {
+    const lines: string[] = [];
+    const write = process.stderr.write.bind(process.stderr);
+    process.stderr.write = ((chunk: string | Uint8Array) => {
+      lines.push(String(chunk));
+      return true;
+    }) as typeof process.stderr.write;
+    try {
+      const config = parseBuzzSubscriberConfig(JSON.stringify({ relayUrl: "wss://relay.test", identities: [
+        null, { privateKeyFile: join(tempDir(), "missing.key"), encoding: "hex", rooms: ["room"] },
+      ] }));
+      startBuzzMentionSubscriber({ config, registry: { primaryCtoBindingFor: () => null }, sink: { admit: async () => "REFUSED" } }).close();
+    } finally {
+      process.stderr.write = write;
+    }
+    expect(lines.join("")).toMatch(/entry 0 of 2 skipped: .*must be a JSON object/);
+    expect(lines.join("")).toMatch(/entry 1 of 2 skipped: .*key file could not be opened/);
+  });
+
+  it("in the canonical sessions, by its place in the variable", () => {
+    const entry = (n: number) => ({ sessionUuid: `00000000-0000-4000-8000-00000000000${n}`, projectId: `prj_${n}`, buzzActorId: String(n).repeat(64) });
+    const usable = usableCanonicalSessions(JSON.stringify([{ wrong: true }, entry(1), entry(2)]), { registered: () => true, conflicts: () => false });
+    expect(usable.sessions).toHaveLength(2);
+    expect(usable.count).toBe(3);
+    expect(usable.positionOf(usable.sessions[1]!)).toBe(2);
+  });
+});

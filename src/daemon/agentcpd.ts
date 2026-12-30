@@ -3628,7 +3628,7 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
           canonicalRegistry.grant({ ...entry, buzzAddress: entry.buzzAddress ?? canonicalBuzzChannelId }, null);
           return true;
         } catch {
-          skippedConfig.push({ variable: "ACP_CANONICAL_SESSIONS_JSON", index: usable.sessions.indexOf(entry), count: usable.sessions.length,
+          skippedConfig.push({ variable: "ACP_CANONICAL_SESSIONS_JSON", index: usable.positionOf(entry), count: usable.count,
             reason: "its entitlement could not be granted" });
           return false;
         }

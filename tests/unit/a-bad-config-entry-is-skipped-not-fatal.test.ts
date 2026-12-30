@@ -39,5 +39,7 @@ it("reads a value that is not a JSON array as no entries, and says so", () => {
   expect(usableCanonicalSessions("{not json", { registered: () => true, conflicts: () => false })).toEqual({
     sessions: [],
     skipped: [{ variable: "ACP_CANONICAL_SESSIONS_JSON", index: 0, count: 1, reason: "the value is not a JSON array" }],
+    count: 1,
+    positionOf: expect.any(Function),
   });
 });
