@@ -1,11 +1,11 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 
 import { stringify } from "yaml";
 
 import { isTestPath } from "./copy.ts";
-import { cleanEnv, ExamError, git, tryGit } from "./proc.ts";
+import { cleanEnv, ExamError, git, READ_ONLY_GIT, tryGit } from "./proc.ts";
 
 /**
  * `agentctl exam add <pr>`: a build case from a merged pull request of a repository on this Mac. It starts at the merge's
@@ -62,7 +62,8 @@ export const addCase = (input: {
 }): string => {
   const { checkout, pull } = input;
   const answer = pull.mergeCommit;
-  if (tryGit(checkout, ["cat-file", "-e", `${answer}^{commit}`]) === null) tryGit(checkout, ["fetch", "--quiet", "origin", answer]);
+  // The checkout is only read: a merge it does not have yet is fetched by its owner, not here.
+  if (tryGit(checkout, ["cat-file", "-e", `${answer}^{commit}`]) === null) throw new ExamError(`${checkout} does not have the merge ${answer.slice(0, 12)} yet`);
   const start = git(checkout, ["rev-parse", `${answer}^1`]).trim();
   const id = input.id ?? `${basename(pull.repository)}-${pull.number}`;
   const dir = join(input.casesDir, id);
@@ -71,29 +72,39 @@ export const addCase = (input: {
   const changed = git(checkout, ["diff", "--name-only", "--no-renames", "--diff-filter=AM", start, answer]).split("\n").filter(Boolean);
   const tests = changed.filter((path) => isTestPath(path, []));
   if (tests.length === 0) throw new ExamError(`pull request ${pull.number} adds or changes no test: nothing to grade with`);
-  for (const path of tests) {
-    const target = join(dir, "files", path);
-    mkdirSync(dirname(target), { recursive: true });
-    const blob = spawnSync("git", ["show", `${answer}:${path}`], { cwd: checkout, env: cleanEnv() });
-    if (blob.status !== 0) throw new ExamError(`git show ${answer.slice(0, 12)}:${path} failed`);
-    writeFileSync(target, blob.stdout);
+  // Made in a folder of its own and put in place whole, so that an add that fails or is stopped leaves no case behind
+  // that the next try would take for one someone wrote.
+  const partial = join(input.casesDir, `.${id}.partial`);
+  rmSync(partial, { recursive: true, force: true });
+  try {
+    for (const path of tests) {
+      const target = join(partial, "files", path);
+      mkdirSync(dirname(target), { recursive: true });
+      const blob = spawnSync("git", ["show", `${answer}:${path}`], { cwd: checkout, env: cleanEnv(READ_ONLY_GIT) });
+      if (blob.status !== 0) throw new ExamError(`git show ${answer.slice(0, 12)}:${path} failed: ${blob.stderr.toString().trim().slice(-300)}`);
+      writeFileSync(target, blob.stdout);
+    }
+    const request = input.itemRequest ?? `${pull.title}\n\n${pull.body}`.trim();
+    const doc = {
+      repository: pull.repository,
+      grade: "build",
+      // Half the cases each way, by the pull request's number, so that nobody picks which ones are kept back.
+      split: pull.number % 2 === 0 ? "practice" : "held_out",
+      title: pull.title.replace(/\s*\(#\d+\)\s*$/, ""),
+      request,
+      setup: setupFor(checkout, start),
+      merged: pull.mergedAt.slice(0, 10),
+      pr: pull.number,
+      start,
+      answer,
+      grader: { files: tests, command: commandFor(checkout, answer, tests), minutes: 10 },
+    };
+    writeFileSync(join(partial, "case.yaml"), `# Read the request over: it must not name the pull request, its files or the exam.\n${stringify(doc, { lineWidth: 0 })}`);
+    renameSync(partial, dir);
+  } catch (error) {
+    rmSync(partial, { recursive: true, force: true });
+    throw error;
   }
-  const request = input.itemRequest ?? `${pull.title}\n\n${pull.body}`.trim();
-  const doc = {
-    repository: pull.repository,
-    grade: "build",
-    // Half the cases each way, by the pull request's number, so that nobody picks which ones are kept back.
-    split: pull.number % 2 === 0 ? "practice" : "held_out",
-    title: pull.title.replace(/\s*\(#\d+\)\s*$/, ""),
-    request,
-    setup: setupFor(checkout, start),
-    merged: pull.mergedAt.slice(0, 10),
-    pr: pull.number,
-    start,
-    answer,
-    grader: { files: tests, command: commandFor(checkout, answer, tests), minutes: 10 },
-  };
-  writeFileSync(join(dir, "case.yaml"), `# Read the request over: it must not name the pull request, its files or the exam.\n${stringify(doc, { lineWidth: 0 })}`);
   input.out(`wrote ${join(dir, "case.yaml")} with ${tests.length} grader files; read it over, then: agentctl exam check ${id}`);
   return id;
 };

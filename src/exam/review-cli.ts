@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import { dirname, isAbsolute, join } from "node:path";
 
 import { CLAUDE_TOOLS, claudeSettings, codexProfile, modelEnv, prepareSurroundings } from "./model.ts";
+import { isolation } from "./review.ts";
 
 /**
  * The stand-in the engine's reviewer starts in place of `codex` or `claude` during an exam (`review.ts`): the same
@@ -27,7 +28,10 @@ if (provider === "codex") {
     }
     rewritten.push(args[at]!);
   }
-  rewritten.splice(rewritten[1] === "resume" ? 2 : 1, 0, ...codexProfile(cwd, reads));
+  // `codex sandbox` runs the engine's reproductions: in the exam's profile too, so that they read nothing of this Mac's
+  // home and its live ACP state, with the network the engine gives them (a daemon's unix socket needs it).
+  const network = rewritten[0] === "sandbox" ? ["-c", "permissions.box.network.enabled=true"] : [];
+  rewritten.splice(rewritten[1] === "resume" ? 2 : 1, 0, ...codexProfile(cwd, reads), ...network);
 } else {
   // Restricted, as an exam's own model: no messaging socket, no settings files; the tools named, the rest left out.
   rewritten.push("--restricted", "--tools", CLAUDE_TOOLS.join(","));
@@ -45,6 +49,8 @@ if (provider === "codex") {
 }
 
 prepareSurroundings(join(cwd, ".acp-tmp"));
-const env = { ...modelEnv(join(cwd, ".acp-tmp")), TMPDIR: process.env["TMPDIR"] ?? join(cwd, ".acp-tmp") };
+// ACP's state and TMPDIR inside the worktree, built here from it whoever starts the call: the engine at the change, the
+// exam at the fix (review.ts). Without them an agentctl in a reproduction would look for the live state.
+const env = { ...modelEnv(join(cwd, ".acp-tmp")), ...isolation(cwd) };
 const result = spawnSync(real!, rewritten, { stdio: "inherit", env, cwd });
 process.exit(result.status ?? 1);

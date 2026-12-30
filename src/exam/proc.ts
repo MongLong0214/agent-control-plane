@@ -22,9 +22,15 @@ export const cleanEnv = (extra: Record<string, string> = {}): Record<string, str
 
 const PLAIN = ["-c", "core.hooksPath=/dev/null", "-c", "core.pager=cat", "-c", "color.ui=false", "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false"];
 
+/**
+ * For every git the exam runs, above all in a checkout ACP registered: a partial clone's missing objects are not fetched
+ * into it, and no index refresh is written there.
+ */
+export const READ_ONLY_GIT = { GIT_NO_LAZY_FETCH: "1", GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" };
+
 export const git = (cwd: string, args: string[], options: { input?: string | Buffer; env?: Record<string, string> } = {}): string => {
   const result = spawnSync("git", [...PLAIN, ...args], {
-    cwd, env: cleanEnv({ GIT_TERMINAL_PROMPT: "0", ...options.env }), input: options.input, encoding: "utf8", maxBuffer: 1024 * 1024 * 1024,
+    cwd, env: cleanEnv({ ...READ_ONLY_GIT, ...options.env }), input: options.input, encoding: "utf8", maxBuffer: 1024 * 1024 * 1024,
   });
   if (result.error) throw new ExamError(`git ${args[0]} could not start: ${result.error.message}`);
   if (result.status !== 0) throw new ExamError(`git ${args.join(" ").slice(0, 200)}: ${(result.stderr || result.stdout).trim().split("\n").slice(-3).join(" ")}`);

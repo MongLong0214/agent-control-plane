@@ -1,4 +1,4 @@
-import { afterAll, it } from "vitest";
+import { afterAll, expect, it } from "vitest";
 import { Role, roleKeyFor } from "../../src/domain/types.ts";
 import { cleanupTempDirs } from "../helpers/fixtures.ts";
 import { HOUR, MINUTE, flowWorld, type FlowWorld } from "../helpers/flow-world.ts";
@@ -15,9 +15,41 @@ const run = (w: FlowWorld, hours: number, on: { show?: (role: "cto" | "ceo") => 
   }
   return log;
 };
-it("Q1 the CTO answers with a problem", async () => { const w = await flowWorld(); const i = w.add(); let done = false; const log = run(w, 5, { tick: (h) => { if (h >= 1.3 && !done) { done = true; console.log("Q1 problem:", w.service.handle("work.problem", { step: `w${i.id}.1`, text: "no access to the server" }).allowed); } } }); console.log("Q1", log.join(" | ")); console.log("Q1 CEO text:", w.rows("work-ask-ceo:")[0]?.payload.text.replace(/\n/g, " / ").slice(0, 420)); });
-it("Q2 the CEO is told and does nothing for three days", async () => { const w = await flowWorld(); w.add(); console.log("Q2", run(w, 72).join(" | "), "| effects", owner(w).join(",")); });
-it("Q3 nobody holds the role for three days", async () => { const w = await flowWorld(); w.add(); w.core.bindings.revoke(CTO, "gone"); console.log("Q3", run(w, 72).join(" | ") || "nobody is told anything", "| effects", owner(w).join(",")); });
-it("Q4 no CEO either", async () => { const w = await flowWorld(); w.add(); w.core.bindings.revoke(roleKeyFor(Role.CEO), "gone"); console.log("Q4", run(w, 72).join(" | "), "| effects", owner(w).join(",")); });
-it("Q5 the CTO keeps answering with wait, for ever", async () => { const w = await flowWorld(); const i = w.add(); console.log("Q5", run(w, 48, { tick: () => { const s = w.item(i.id).open!; if (!s.againAt || Date.parse(s.againAt) <= w.clock.now().getTime()) w.ledger.wait(s.id, new Date(w.clock.now().getTime() + 6 * HOUR).toISOString()); } }).join(" | ") || "nobody is told", "| effects", owner(w).join(",")); });
-it("Q6 the session is dead from the start", async () => { const w = await flowWorld(); w.add(); console.log("Q6", run(w, 12, { show: (r) => r !== "cto" }).join(" | ")); });
+
+// What stands still must reach someone who can move it: the CEO, and the owner when the CEO cannot or does not.
+const first = (log: string[], who: string): number | null => {
+  const line = log.find((one) => one.endsWith(`${who} told`));
+  return line === undefined ? null : Number.parseFloat(line);
+};
+
+it("a problem the CTO writes reaches the CEO at once, not an hour later", async () => {
+  const w = await flowWorld();
+  const item = w.add();
+  let written = false;
+  const log = run(w, 5, { tick: (h) => { if (h >= 1.3 && !written) { written = true; expect(w.service.handle("work.problem", { step: `w${item.id}.1`, text: "no access to the server" }).allowed).toBe(true); } } });
+  expect(first(log, "CEO")).not.toBeNull();
+  expect(first(log, "CEO")!).toBeLessThan(1.5);
+});
+
+it("a CEO told who does nothing for three days leaves the owner to be told", async () => {
+  const w = await flowWorld();
+  w.add();
+  const log = run(w, 72);
+  expect(first(log, "CEO")).not.toBeNull();
+  expect(first(log, "OWNER")).not.toBeNull();
+  expect(owner(w)).toContain("tell_stuck");
+});
+
+it("a step nobody holds for three days is told to someone", async () => {
+  const w = await flowWorld();
+  w.add();
+  w.core.bindings.revoke(CTO, "gone");
+  expect(run(w, 72).filter((line) => / (CEO|OWNER) told$/.test(line))).not.toEqual([]);
+});
+
+it("with no CEO bound the owner is told", async () => {
+  const w = await flowWorld();
+  w.add();
+  w.core.bindings.revoke(roleKeyFor(Role.CEO), "gone");
+  expect(first(run(w, 72), "OWNER")).not.toBeNull();
+});

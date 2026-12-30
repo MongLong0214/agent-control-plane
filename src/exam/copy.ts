@@ -4,7 +4,7 @@ import { copyFileSync, existsSync, mkdirSync, readdirSync, realpathSync, rmSync,
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
-import { cleanEnv, ExamError, git, runJob, tail, tryGit } from "./proc.ts";
+import { cleanEnv, ExamError, git, READ_ONLY_GIT, runJob, tail, tryGit } from "./proc.ts";
 
 /**
  * The closed copies an exam works in (ADR-0014): the tree of one commit without its history, one commit of its own, no
@@ -36,13 +36,21 @@ export const newRoot = (forModel = false): string => {
 
 const extract = (checkout: string, commit: string, dir: string): void => {
   const result = spawnSync("/bin/sh", ["-c", 'git -C "$1" archive --format=tar "$2" | tar -x -C "$3"', "sh", checkout, commit, dir], {
-    env: cleanEnv(), encoding: "utf8", maxBuffer: 64 * 1024 * 1024,
+    env: cleanEnv(READ_ONLY_GIT), encoding: "utf8", maxBuffer: 64 * 1024 * 1024,
   });
   if (result.status !== 0) throw new ExamError(`the tree of ${commit.slice(0, 12)} could not be read from ${checkout}: ${result.stderr.trim().slice(-300)}`);
 };
 
+/** The objects of `commits` (each commit, its tree and files) a checkout lacks, as a partial clone does; none is fetched. */
+export const missingObjects = (checkout: string, commits: readonly string[]): string[] =>
+  git(checkout, ["rev-list", "--objects", "--no-walk", "--missing=print", ...commits]).split("\n").filter((line) => line.startsWith("?")).map((line) => line.slice(1));
+
 const commitAll = (dir: string, message: string, date: string): string => {
-  git(dir, ["add", "-A"]);
+  // An index from the tree before would trust its sizes and times: a file `git archive` wrote with the same size and the
+  // same commit second looks unchanged, and the second commit would repeat the first. Built afresh, every file is read.
+  // Every file here came from the commit's tree, so one its .gitignore matches is added too.
+  rmSync(join(dir, ".git", "index"), { force: true });
+  git(dir, ["add", "-A", "--force"]);
   git(dir, ["commit", "-q", "--allow-empty", "--no-verify", "-m", message], { env: { ...AUTHOR, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date } });
   return git(dir, ["rev-parse", "HEAD"]).trim();
 };
@@ -93,9 +101,9 @@ export const closedCopy = (request: CopyRequest): Copy => {
 };
 
 /** The project's setup in a copy, before anyone works in it; the reason when it fails, else null. */
-export const runSetup = async (copy: Copy, setup: string | null, jobDir: string, minutes = 30): Promise<string | null> => {
+export const runSetup = async (copy: Copy, setup: string | null, jobDir: string, minutes = 30, env = cleanEnv({ CI: "1" })): Promise<string | null> => {
   if (setup === null) return null;
-  const end = await runJob(jobDir, { argv: ["/bin/sh", "-c", setup], cwd: copy.dir, env: cleanEnv({ CI: "1" }), limitMs: minutes * 60_000 });
+  const end = await runJob(jobDir, { argv: ["/bin/sh", "-c", setup], cwd: copy.dir, env, limitMs: minutes * 60_000 });
   if (end === "lost") return `the setup \`${setup}\` stopped without an end`;
   if (end.timedOut) return `the setup \`${setup}\` ran out of time after ${minutes} minutes`;
   if (end.code !== 0) return `the setup \`${setup}\` ended with exit ${end.code}: ${tail(join(jobDir, "err"), 600).trim() || tail(join(jobDir, "out"), 600).trim()}`;
@@ -113,6 +121,10 @@ export const isTestPath = (path: string, graderPaths: readonly string[]): boolea
 
 /** The model's changes in the work copy since its start, without tests, as a binary patch. Nothing changes in `work`'s files. */
 export const changesWithoutTests = (work: Copy, graderPaths: readonly string[]): { patch: string; paths: string[]; dropped: string[] } => {
+  // Read every file again: an edit of the same size in the second the copy was made would pass for unchanged. The index is
+  // the start's tree without its file times, so a tracked file the model's .gitignore now matches stays tracked.
+  rmSync(join(work.dir, ".git", "index"), { force: true });
+  git(work.dir, ["read-tree", work.head]);
   git(work.dir, ["add", "-A"]);
   const all = git(work.dir, ["diff", "--cached", "--name-only", "--no-renames", work.head]).split("\n").filter((path) => path.length > 0);
   const paths = all.filter((path) => !isTestPath(path, graderPaths));
