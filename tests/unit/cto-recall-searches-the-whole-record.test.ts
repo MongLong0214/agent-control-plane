@@ -248,11 +248,20 @@ describe("agentctl cto recall", () => {
       owner(at(BASE, 1), "the router password: hunter2"),
       said(at(BASE, 2), `the token ${token} was in the log`),
       owner(at(BASE, 3), "암호화는 그대로 두고 비밀번호 변경은 하지 마"),
+      owner(at(BASE, 4), 'setup password: "sample word" and 비밀번호는 테스트값, 암호 시험용'),
     ]);
     const passwords = await recall(w, ["비밀번호"]);
     expect(passwords.out).not.toContain("4821");
-    expect(passwords.out).toContain("비밀번호는 [masked]야");
-    expect(passwords.out).toContain("비밀번호 변경은");
+    expect(passwords.out).toContain("비밀번호는 [masked] 알아서");
+    // A word after a password word is masked whatever it is; a word that only starts like one is not.
+    expect(passwords.out).toContain("암호화는 그대로 두고 비밀번호 [masked] 하지 마");
+    // Quoted values and values in Korean, in an answer and in a row read in full.
+    const quoted = await recall(w, ["setup"]);
+    const quotedRead = await recall(w, ["--read", "11111111:5"]);
+    for (const out of [quoted.out, quotedRead.out]) {
+      expect(out).toContain('setup password: "[masked]" and 비밀번호는 [masked], 암호 [masked]');
+      for (const secret of ["sample word", "테스트값", "시험용"]) expect(out).not.toContain(secret);
+    }
     const english = await recall(w, ["password"]);
     expect(english.out).not.toContain("hunter2");
     expect(english.out).toContain("password: [masked]");
@@ -263,6 +272,64 @@ describe("agentctl cto recall", () => {
     expect(read.out).not.toContain("4821");
     expect(read.out).not.toContain("hunter2");
     expect(read.out).not.toContain(token);
+    // What is typed as a search word is not repeated unmasked: not in the first line, the no-hit line or a refusal.
+    const searched = await recall(w, [token]);
+    expect(searched.out).not.toContain(token);
+    expect(searched.out).toContain("[redacted]");
+    const missing = await recall(w, ["ghp_abcdefghijklmnopqrstu", "zzz"]);
+    expect(missing.out).not.toContain("ghp_abcdefghijklmnopqrstu");
+    const refused = await recall(w, ["x", "--before", token]);
+    expect(refused.code).toBe(2);
+    expect(refused.out).not.toContain(token);
+  });
+
+  it("never searches a conversation ACP gives to another project, nor its subagents, though it shares the folder", async () => {
+    const w = world();
+    const theirs = "55555555-5555-4555-8555-555555555555";
+    const mine = write(join(w.folder, `${PRESENT}.jsonl`), [said(at(BASE, 0), "design apricot")]);
+    const other = write(join(w.folder, `${theirs}.jsonl`), [said(at(BASE, 1), "design plum")]);
+    write(join(w.folder, theirs, "subagents", `agent-${AGENT}.jsonl`), [{ ...said(at(BASE, 2), "design cherry"), isSidechain: true }]);
+    write(join(w.folder, `${OLDER}.jsonl`), [said(at(BASE, -5), "design fig, from before any record")]);
+    const db = new Db(w.database);
+    for (const [project, conversation, path] of [[PROJECT, PRESENT, mine], ["q", theirs, other]] as const) {
+      db.run("INSERT INTO cto_handovers (conversation, project_id, next_conversation, transcript, created_at) VALUES (?, ?, ?, ?, ?)",
+        [conversation, project, `aaaaaaaa${conversation.slice(8)}`, path, at(BASE, 10)]);
+    }
+    db.close();
+    for (const args of [["design"], ["design", "--project", PROJECT]]) {
+      const out = (await recall(w, args)).out;
+      expect(rows(out).map((row) => row.text)).toEqual(["design apricot", "design fig, from before any record"]);
+    }
+    // The conversation no record gives to anyone counts for each project whose folder holds it.
+    expect(rows((await recall(w, ["design", "--project", "q"])).out).map((row) => row.text)).toEqual(["design cherry", "design plum", "design fig, from before any record"]);
+  });
+
+  it("keeps an owner's order changed only in its middle, and drops only the same message shown again", async () => {
+    const w = world();
+    const order = (verdict: string): string => `${"context ".repeat(30)}verdict ${verdict}${" more".repeat(50)}`;
+    write(join(w.folder, `${PRESENT}.jsonl`), [
+      owner(at(BASE, 0), order("hold")),
+      owner(at(BASE, 1), order("ship")),
+      owner(at(BASE, 2), order("ship")),
+    ]);
+    const shown = rows((await recall(w, ["verdict", "--who", "owner"])).out);
+    expect(shown.map((row) => row.id)).toEqual(["11111111:2", "11111111:1"]);
+    expect(shown[0]!.text).toContain("verdict ship");
+    expect(shown[1]!.text).toContain("verdict hold");
+  });
+
+  it("makes each message of an entry a row of its own, with its own sender, and keeps text beside a tool result", async () => {
+    const w = world();
+    write(join(w.folder, `${PRESENT}.jsonl`), [
+      meta(at(BASE, 0), "channel", `${channelTag("ceo", "m1", "e1", "check the orchard status")}\n${channelTag("owner", "m2", "e2", "ship orchard")}`),
+      { type: "user", timestamp: at(BASE, 1), message: { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_2", content: "done" }, { type: "text", text: "Please pause the deployment" }] } },
+    ]);
+    const orchard = rows((await recall(w, ["orchard"])).out);
+    expect(orchard.map((row) => [row.id, row.who, row.text])).toEqual([["11111111:1.1", "owner", "[m2] ship orchard"], ["11111111:1.0", "ceo", "[m1] check the orchard status"]]);
+    expect(rows((await recall(w, ["orchard", "--who", "owner"])).out).map((row) => row.text)).toEqual(["[m2] ship orchard"]);
+    const beside = rows((await recall(w, ["deployment"])).out);
+    expect(beside.map((row) => [row.id, row.text])).toEqual([["11111111:2.1", "Please pause the deployment"]]);
+    expect((await recall(w, ["--read", "11111111:1.1"])).out).toMatch(/» 11111111:1\.1 \S+ \S+ owner:\n\[m2\] ship orchard/);
   });
 
   it("works with no database at all, from the present folder, and refuses what it cannot read", async () => {

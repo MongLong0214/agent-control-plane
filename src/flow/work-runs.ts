@@ -53,6 +53,9 @@ const TOLD = "work-run:";
 
 export const workRunsDir = (stateDir: string): string => join(stateDir, "work-runs");
 
+/** A new run's id: its step, the time and a few random letters, so a caller can know it before the run starts. */
+export const workRunId = (step: string): string => `${step}-${Date.now()}-${randomBytes(3).toString("hex")}`;
+
 /** Written whole or not at all: a reader never sees half a record. */
 const writeRecord = (dir: string, record: RunRecord): void => {
   const temporary = join(dir, `.${record.id}.${process.pid}.tmp`);
@@ -116,10 +119,10 @@ const poke = (socketPath: string): Promise<void> =>
  * Starts the supervisor of one run, detached, and answers once it runs: the run's id and its log. The command runs in `cwd`
  * with this process's environment and outlives it.
  */
-export const startWorkRun = async (input: { stateDir: string; socketPath: string; step: string; argv: readonly string[]; cwd: string; env?: NodeJS.ProcessEnv }): Promise<{ id: string; log: string }> => {
+export const startWorkRun = async (input: { stateDir: string; socketPath: string; step: string; argv: readonly string[]; cwd: string; env?: NodeJS.ProcessEnv; id?: string }): Promise<{ id: string; log: string }> => {
   const dir = workRunsDir(input.stateDir);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const id = `${input.step}-${Date.now()}-${randomBytes(3).toString("hex")}`;
+  const id = input.id ?? workRunId(input.step);
   const child = spawn(
     process.execPath,
     [...process.execArgv, fileURLToPath(import.meta.url), "supervise", dir, id, input.step, input.socketPath, "--", ...input.argv],
