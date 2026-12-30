@@ -2,18 +2,15 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, 
 import { randomUUID } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
 
-import { afterAll, afterEach, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it } from "vitest";
 
 import { type CtoPorts, type CtoRecord, runCtoCommand } from "../../src/cli/cto-command.ts";
-import { ManualClock } from "../../src/core/clock.ts";
 import { allow } from "../../src/core/errors.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
-import { ClaudeCliAdapter, __testing } from "../../src/runtime/cli-adapters.ts";
 import { BUZZ_CHANNEL_SERVER, CHANNEL_DEV_FLAG, CTO_CLAUDE_EFFORT, CTO_CLAUDE_MODEL, ctoCommandLine, ctoModelArgs } from "../../src/runtime/cto-channel-launch.ts";
 import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
 
 afterAll(cleanupTempDirs);
-afterEach(() => __testing.setRunCli(null));
 
 /**
  * Every Claude CTO runs on the CTO model at the CTO effort (owner instruction of 2026-12-22). A relaunch used to copy
@@ -58,7 +55,7 @@ const host = (input: { argv: string[] | null; launcher?: (cwd: string) => Record
     env: { ACP_OPERATOR_TOKEN: "operator-token", ACP_CLAUDE_BINARY: "/opt/claude/claude" },
     operator: { request: async () => allow(ReasonCode.OK, {}) },
     state: {
-      projects: () => [record], project: () => record, openRuns: () => [],
+      projects: () => [record], project: () => record,
       roleScope: () => ({ projectId: PROJECT, conversationIds: [CONVERSATION], checkouts: [], bound: [] }),
       pendingTransfer: () => null,
     },
@@ -195,22 +192,4 @@ describe("the other CTO launches", () => {
     expect(ctoModelArgs()).toEqual(["--model", "claude-opus-5-6", "--effort", "xhigh"]);
   });
 
-  it("a Claude session turn passes the effort its handle names, and none when it names none", async () => {
-    const id = "99999999-9999-4999-8999-999999999999";
-    let seen: string[] = [];
-    __testing.setRunCli(async (_file, args) => {
-      seen = [...args];
-      return { stdout: JSON.stringify({ session_id: id, result: "ok" }), stderr: "", exitCode: 0, timedOut: false, isolationEnforced: false };
-    });
-    const adapter = new ClaudeCliAdapter({ clock: new ManualClock(), capacityFile: "/nonexistent/claude.json", binary: process.execPath });
-    const turn = (model: string, effort: string | null) => adapter.runSessionTurn({
-      handle: { externalSessionId: id, provider: "claude", model, effort, pid: null, workdir: tempDir("acp-cto-turn-") },
-      conversation: "resume", prompt: "p", timeoutMs: 1_000, correlationId: "c", relay: null,
-    });
-    await turn(CTO_CLAUDE_MODEL, CTO_CLAUDE_EFFORT);
-    expect(seen.slice(seen.indexOf("--model"), seen.indexOf("--model") + 4)).toEqual(PINNED);
-    await turn("sonnet", null);
-    expect(seen.includes("--effort")).toBe(false);
-    expect(seen[seen.indexOf("--model") + 1]).toBe("sonnet");
-  });
 });

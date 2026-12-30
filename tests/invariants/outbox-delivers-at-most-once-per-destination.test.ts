@@ -76,7 +76,7 @@ const sharedCore = () => {
   enforceLifecycles(join(root, "state.sqlite"), [OUTBOX_LIFECYCLE]);
   const clock = new ManualClock();
   const audit = new AuditLog(db, clock);
-  const outbox = new Outbox(db, clock, audit, () => false);
+  const outbox = new Outbox(db, clock, audit);
   const sessions = new SessionRegistry(db, clock, audit);
   const core = { db, clock, audit, outbox, sessions, bindings: new BindingRegistry(db, clock, audit, sessions, outbox) };
   const seeded = seedRun({ db: core.db, clock: core.clock, repoPath: tempDir("acp-invariant-outbox-"), claim: false });
@@ -110,7 +110,7 @@ const fresh = (): World => {
     bindingGeneration: 1,
     targetSessionId: seeded.sessionId,
     runId: seeded.runId,
-    kind: MessageKind.RUN_DISPATCH,
+    kind: MessageKind.CTO_NOTICE,
     payload: { goal: "at most once" },
   });
   if (!queued.allowed) throw new Error(queued.message);

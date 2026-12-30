@@ -447,3 +447,28 @@ describe("over a real admitted message", () => {
     }
   }, 30_000);
 });
+
+describe("a flow-engine step its CTO never read", () => {
+  it("is named, as a warning, once it has waited ten minutes PENDING with no attempt, and not before", async () => {
+    const h = makeHarness();
+    try {
+      h.cp.projects.register({ projectId: "demo", name: "Demo" });
+      const { sessionId } = h.cp.sessions.create({ provider: "claude", model: "claude-cli" });
+      expect(h.cp.sessions.transition(sessionId, SessionLifecycle.READY).allowed).toBe(true);
+      expect(h.cp.bindings.bind({ role: Role.PRIMARY_CTO, projectId: "demo", sessionId }).allowed).toBe(true);
+      expect(h.cp.work.add({ projectId: "demo", title: "Repair login", request: "Fix login" }).allowed).toBe(true);
+      h.cp.stepDelivery.deliverOpenSteps();
+      const step = h.cp.db.get<{ message_id: string }>("SELECT message_id FROM outbox WHERE kind = 'WORK_STEP' AND status = 'PENDING'")!;
+      const unseen = async () => (await h.cp.doctor.run("system")).findings.find((f) => f.code === "IN_BAND_MESSAGES_UNSEEN");
+
+      h.clock.advance(9 * 60_000);
+      expect(await unseen()).toBeUndefined();
+      h.clock.advance(2 * 60_000);
+      const finding = await unseen();
+      expect(finding).toMatchObject({ severity: "WARN", blocking: false, observedEvidence: { count: 1, roleKeys: [roleKeyFor(Role.PRIMARY_CTO, { projectId: "demo" })] } });
+      expect(JSON.stringify(finding)).toContain(step.message_id);
+    } finally {
+      h.cp.close();
+    }
+  });
+});

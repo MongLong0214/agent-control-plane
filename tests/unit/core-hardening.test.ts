@@ -1,5 +1,4 @@
 import { afterAll, describe, expect, it } from "vitest";
-import Database from "better-sqlite3";
 import { join } from "node:path";
 
 import { canonicalJson, digestOf } from "../../src/core/digest.ts";
@@ -12,17 +11,8 @@ import {
   isAcpError,
 } from "../../src/core/errors.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
-import type { EvidenceWriter } from "../../src/db/artifacts.ts";
 import { Db, SCHEMA_VERSION } from "../../src/db/database.ts";
-import { schemaDdl } from "../../src/db/migrations.ts";
 import { redact } from "../../src/db/audit.ts";
-import { legalTargets } from "../../src/domain/run-state.ts";
-import { ArtifactKind, RunState } from "../../src/domain/types.ts";
-import {
-  CANDIDATE_SNAPSHOT_SCHEMA_ID,
-  candidateSnapshotDigest,
-  type CandidateSnapshot,
-} from "../../src/domain/candidate-snapshot.ts";
 import { cleanupTempDirs, makeCore, tempDir, seedActor } from "../helpers/fixtures.ts";
 
 afterAll(cleanupTempDirs);
@@ -31,132 +21,11 @@ afterAll(cleanupTempDirs);
  * Regressions for the defects an independent GPT-5.6 Sol review found in the trusted
  * core. Each closes a way authoritative evidence could be forged, rebound or erased.
  */
-describe("evidence can only be written by the engine that owns it", () => {
-  const setup = () => {
-    const core = makeCore();
-    const runId = "run_artifact";
-    core.db.run(
-      `INSERT INTO runs (run_id, kind, execution_mode, priority, state, goal, contract_digest, created_at)
-       VALUES (?, 'STANDARD_WORK', 'STANDARD', 'NORMAL', 'ACTIVE', 'fixture goal', 'sha256:contract', ?)`,
-      [runId, core.clock.nowIso()],
-    );
-    const snapshot: CandidateSnapshot = {
-      schema: CANDIDATE_SNAPSHOT_SCHEMA_ID,
-      runId,
-      contractDigest: "sha256:contract",
-      repositories: [{
-        identity: "github:acme/fixture",
-        repositoryRole: "primary",
-        baseBranch: "main",
-        baseHead: "a".repeat(40),
-        candidateHead: "b".repeat(40),
-        treeDigest: "git-tree:fixture",
-        diffDigest: "sha256:fixture",
-        worktreeId: null,
-        manifestDigest: null,
-        touchedPaths: ["src/app.ts"],
-      }],
-      createdAt: core.clock.nowIso(),
-    };
-    const digest = candidateSnapshotDigest(snapshot);
-    core.artifacts.put(runId, ArtifactKind.CANDIDATE_SNAPSHOT, snapshot, digest);
-    const verification = {
-      runId,
-      candidateSnapshotDigest: digest,
-      contractDigest: "sha256:contract",
-      expectedInputs: 1,
-      observedInputs: 1,
-      results: [],
-      status: "PASS" as const,
-      reasonCode: "OK",
-      gaps: [],
-    };
-    return { ...core, runId, digest, verification };
-  };
-
-  it("a general caller cannot mint a verification or review artifact", () => {
-    const { artifacts, runId, digest } = setup();
-    expect(() =>
-      artifacts.put(runId, ArtifactKind.VERIFICATION, { status: "PASS" }, digest),
-    ).toThrowError(/must be written through putEvidence/);
-    expect(() =>
-      artifacts.put(runId, ArtifactKind.BLIND_REVIEW, { verdict: "PASS" }, digest),
-    ).toThrowError(/must be written through putEvidence/);
-  });
-
-  it("putEvidence refuses a capability that does not own the kind", () => {
-    const { artifacts, runId, digest, verification } = setup();
-    const writers = artifacts.issueEvidenceWriters();
-    expect(() =>
-      artifacts.putEvidence(
-        // The BLIND_REVIEW capability is real; the cast is the only way to present it for
-        // another kind, which is what tsc otherwise refuses outright.
-        writers.BLIND_REVIEW as unknown as EvidenceWriter<"VERIFICATION">,
-        runId,
-        ArtifactKind.VERIFICATION,
-        { status: "PASS" },
-        digest,
-      ),
-    ).toThrowError(/may not write VERIFICATION/);
-
-    const written = artifacts.putEvidence(
-      writers.VERIFICATION,
-      runId,
-      ArtifactKind.VERIFICATION,
-      verification,
-      digest,
-    );
-    expect(written.producedBy).toBe("verification-engine");
-  });
-
-  it("evidence cannot be rebound to another candidate, edited or deleted", () => {
-    const { db, artifacts, runId, digest, verification } = setup();
-    artifacts.putEvidence(
-      artifacts.issueEvidenceWriters().VERIFICATION,
-      runId,
-      ArtifactKind.VERIFICATION,
-      verification,
-      digest,
-    );
-
-    expect(() =>
-      db.run(`UPDATE run_artifacts SET candidate_snapshot_digest = 'sha256:candidate-b'`),
-    ).toThrowError(/ARTIFACT_IMMUTABLE/);
-    expect(() => db.run(`UPDATE run_artifacts SET produced_by = 'someone-else'`)).toThrowError(
-      /ARTIFACT_IMMUTABLE/,
-    );
-    expect(() => db.run(`DELETE FROM run_artifacts`)).toThrowError(/ARTIFACT_IMMUTABLE/);
-  });
-});
-
 describe("append-only really means append-only", () => {
   it("audit events cannot be deleted", () => {
     const { db, audit } = makeCore();
     audit.record({ kind: "TEST", evidence: {} });
     expect(() => db.run(`DELETE FROM audit_events`)).toThrowError(/AUDIT_APPEND_ONLY/);
-  });
-});
-
-describe("Telegram owner prompt records are immutable", () => {
-  it("refuses direct UPDATE and DELETE of a persisted prompt", () => {
-    const raw = new Database(":memory:");
-    try {
-      raw.exec(schemaDdl());
-      raw.prepare(
-        `INSERT INTO telegram_owner_prompts
-           (chat_id, message_id, correlation_id, run_id, candidate_snapshot_digest, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-      ).run("owner-chat", 42, "telegram:prompt:42", "run_prompt", "sha256:shown", "2026-08-14T00:00:00.000Z");
-
-      expect(() => raw.prepare(
-        "UPDATE telegram_owner_prompts SET candidate_snapshot_digest = 'sha256:rewritten'",
-      ).run()).toThrowError(/TELEGRAM_PROMPT_IMMUTABLE/);
-      expect(() => raw.prepare("DELETE FROM telegram_owner_prompts").run()).toThrowError(
-        /TELEGRAM_PROMPT_IMMUTABLE/,
-      );
-    } finally {
-      raw.close();
-    }
   });
 });
 
@@ -194,25 +63,21 @@ describe("transactions must be synchronous", () => {
 
   it("a synchronous body still commits and rolls back normally", () => {
     const { db, clock } = makeCore();
-    const runId = "run_transaction";
-    db.run(
-      `INSERT INTO runs (run_id, kind, execution_mode, priority, state, goal, contract_digest, created_at)
-       VALUES (?, 'STANDARD_WORK', 'STANDARD', 'NORMAL', 'ACTIVE', 'initial', 'sha256:contract', ?)`,
-      [runId, clock.nowIso()],
-    );
+    const projectId = "prj_transaction";
+    db.run(`INSERT INTO projects (project_id, name, created_at) VALUES (?, 'initial', ?)`, [projectId, clock.nowIso()]);
 
-    db.tx(() => db.run(`UPDATE runs SET goal = 'committed' WHERE run_id = ?`, [runId]));
-    expect(db.get<{ goal: string }>(`SELECT goal FROM runs WHERE run_id = ?`, [runId])?.goal).toBe(
+    db.tx(() => db.run(`UPDATE projects SET name = 'committed' WHERE project_id = ?`, [projectId]));
+    expect(db.get<{ name: string }>(`SELECT name FROM projects WHERE project_id = ?`, [projectId])?.name).toBe(
       "committed",
     );
 
     expect(() =>
       db.tx(() => {
-        db.run(`UPDATE runs SET goal = 'rolled back' WHERE run_id = ?`, [runId]);
+        db.run(`UPDATE projects SET name = 'rolled back' WHERE project_id = ?`, [projectId]);
         throw new Error("boom");
       }),
     ).toThrowError("boom");
-    expect(db.get<{ goal: string }>(`SELECT goal FROM runs WHERE run_id = ?`, [runId])?.goal).toBe(
+    expect(db.get<{ name: string }>(`SELECT name FROM projects WHERE project_id = ?`, [projectId])?.name).toBe(
       "committed",
     );
   });
@@ -438,14 +303,6 @@ describe("redaction resists value-borne and alternately-named secrets", () => {
       Reasoning: "…",
     }) as Record<string, string>;
     for (const value of Object.values(out)) expect(value).toBe("[not-stored]");
-  });
-});
-
-describe("the state machine cannot be reshaped at runtime", () => {
-  it("legalTargets hands back a copy", () => {
-    const targets = legalTargets(RunState.QUEUED) as RunState[];
-    targets.push(RunState.COMPLETED);
-    expect(legalTargets(RunState.QUEUED)).not.toContain(RunState.COMPLETED);
   });
 });
 

@@ -23,7 +23,6 @@ const missingCheckout = async (suspended: boolean) => {
   const harness = makeHarness();
   const { projectId, identity } = await registerFixtureProject(harness);
   const checkoutPath = harness.cp.repositories.list().find((repository) => repository.identity === identity)!.checkoutPath;
-  harness.cp.credentials.install({ token: "test-token", creatorIdentity: "acme-bot" });
   if (suspended) {
     expect(harness.cp.projects.setSuspended(projectId, true, true).allowed).toBe(true);
   }
@@ -32,16 +31,14 @@ const missingCheckout = async (suspended: boolean) => {
 };
 
 describe("#1032: a registered checkout disappears", () => {
-  it("downgrades both findings for a suspended project and permits daemon startup", async () => {
+  it("downgrades the finding for a suspended project and permits daemon startup", async () => {
     const { harness, identity, checkoutPath } = await missingCheckout(true);
     const report = await harness.cp.doctor.run("system");
     const missing = report.findings.filter((finding) =>
       finding.scope === `repository:${identity}` &&
-      ["REPOSITORY_UNREADABLE", "WORKTREE_PROBE_FAILED"].includes(finding.code)
+      finding.code === "REPOSITORY_UNREADABLE"
     );
-    expect(missing.map((finding) => finding.code).sort()).toEqual([
-      "REPOSITORY_UNREADABLE", "WORKTREE_PROBE_FAILED",
-    ]);
+    expect(missing.map((finding) => finding.code).sort()).toEqual(["REPOSITORY_UNREADABLE"]);
     for (const finding of missing) {
       expect(finding).toMatchObject({
         severity: "WARN",
@@ -58,7 +55,6 @@ describe("#1032: a registered checkout disappears", () => {
     if (started.allowed) {
       expect(started.value.doctorStatus).not.toBe("BLOCKED");
       expect(started.value.blockingFindings.map((finding) => finding.code)).not.toContain("REPOSITORY_UNREADABLE");
-      expect(started.value.blockingFindings.map((finding) => finding.code)).not.toContain("WORKTREE_PROBE_FAILED");
     }
     // The probes the start ran once serving find the checkout gone and, for a suspended project, record no stall.
     await daemon.startupChecksSettled();
@@ -66,16 +62,14 @@ describe("#1032: a registered checkout disappears", () => {
     await daemon.stop();
   });
 
-  it("keeps both findings blocking for an active project, and a start serves and records them as its stall", async () => {
+  it("keeps the finding blocking for an active project, and a start serves and records it as its stall", async () => {
     const { harness, identity } = await missingCheckout(false);
     const report = await harness.cp.doctor.run("system");
     const missing = report.findings.filter((finding) =>
       finding.scope === `repository:${identity}` &&
-      ["REPOSITORY_UNREADABLE", "WORKTREE_PROBE_FAILED"].includes(finding.code)
+      finding.code === "REPOSITORY_UNREADABLE"
     );
-    expect(missing.map((finding) => finding.code).sort()).toEqual([
-      "REPOSITORY_UNREADABLE", "WORKTREE_PROBE_FAILED",
-    ]);
+    expect(missing.map((finding) => finding.code).sort()).toEqual(["REPOSITORY_UNREADABLE"]);
     for (const finding of missing) {
       expect(finding.severity).toBe("ERROR");
       expect(finding.blocking).toBe(true);
@@ -90,7 +84,7 @@ describe("#1032: a registered checkout disappears", () => {
       const stall = startStallOf(stateDir);
       expect(stall).toMatchObject({ phase: "SERVING", cause: "PERMANENT" });
       expect(stall!.findings.filter((finding) => finding.scope === `repository:${identity}`).map((finding) => finding.code).sort())
-        .toEqual(["REPOSITORY_UNREADABLE", "WORKTREE_PROBE_FAILED"]);
+        .toEqual(["REPOSITORY_UNREADABLE"]);
     } finally {
       await daemon.stop();
     }
@@ -108,9 +102,9 @@ describe("#1032: a registered checkout disappears", () => {
     const report = await harness.cp.doctor.run("system");
     const missing = report.findings.filter((finding) =>
       finding.scope === "repository:local:unassigned" &&
-      ["REPOSITORY_UNREADABLE", "WORKTREE_PROBE_FAILED"].includes(finding.code)
+      finding.code === "REPOSITORY_UNREADABLE"
     );
-    expect(missing).toHaveLength(2);
+    expect(missing).toHaveLength(1);
     for (const finding of missing) {
       expect(finding.severity).toBe("ERROR");
       expect(finding.blocking).toBe(true);

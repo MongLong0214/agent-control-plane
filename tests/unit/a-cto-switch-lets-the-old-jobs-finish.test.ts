@@ -123,7 +123,7 @@ const finishPorts = async (w: Awaited<ReturnType<typeof world>>, signal = (targe
   const ports = {
     home: w.dir, stateDir: w.stateDir, databasePath: w.h.cp.config.databasePath, env: {},
     operator: { request: async () => allow(ReasonCode.OK, {}) },
-    state: { projects: () => [record], project: () => record, openRuns: () => [], roleScope: () => ({ projectId: w.projectId, conversationIds: [], checkouts: [], bound: [] }), pendingTransfer: () => null },
+    state: { projects: () => [record], project: () => record, roleScope: () => ({ projectId: w.projectId, conversationIds: [], checkouts: [], bound: [] }), pendingTransfer: () => null },
     run: (bin: string, args: readonly string[]) => (bin === "tmux" ? (w.tmux.push([...args]), tmuxAnswer) : { status: 1, stdout: "", stderr: "" }),
     ctoProcesses: {} as CtoPorts["ctoProcesses"], startToken: processStartToken, kernelGone: () => false, signal,
     files: {} as CtoPorts["files"], publicKeyOf: () => null, now: () => Date.now(), sleep: (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)),

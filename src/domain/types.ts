@@ -47,28 +47,6 @@ export const Role = {
 } as const;
 export type Role = (typeof Role)[keyof typeof Role];
 
-/**
- * CP-HI-04 classification. Exhaustive by construction: adding a role to `Role` fails to
- * compile until it is classified, so a new role cannot quietly default to "not a producer".
- *
- * `QUALITY` is the blind reviewer itself. `AUTHORITY` is the CEO endpoint. Everything that
- * contributes to the candidate — including a *non-blind* adversarial reviewer, which §4
- * lists in the producer set — is `PRODUCER`.
- */
-export const ROLE_CLASS: Readonly<Record<Role, "PRODUCER" | "QUALITY" | "AUTHORITY">> = {
-  [Role.PRIMARY_CTO]: "PRODUCER",
-  [Role.BOOTSTRAP_CTO]: "PRODUCER",
-  [Role.WORKER]: "PRODUCER",
-  [Role.OPTIONAL_ADVERSARIAL_REVIEWER]: "PRODUCER",
-  [Role.BLIND_REVIEWER]: "QUALITY",
-  [Role.CEO]: "AUTHORITY",
-};
-
-/** PRD §4 CP-HI-04 — the producer set a blind reviewer must not belong to. */
-export const PRODUCER_ROLES: readonly Role[] = (Object.keys(ROLE_CLASS) as Role[]).filter(
-  (role) => ROLE_CLASS[role] === "PRODUCER",
-);
-
 /** Scope each role requires. A role bound without its scope is not addressable. */
 export const ROLE_SCOPE: Readonly<Record<Role, "none" | "project" | "run" | "task">> = {
   [Role.CEO]: "none",
@@ -99,16 +77,6 @@ export const RunKind = {
   CONTRACT_CHANGE: "CONTRACT_CHANGE",
 } as const;
 export type RunKind = (typeof RunKind)[keyof typeof RunKind];
-
-export const TaskState = {
-  PENDING: "PENDING",
-  READY: "READY",
-  RUNNING: "RUNNING",
-  SUCCEEDED: "SUCCEEDED",
-  FAILED: "FAILED",
-  CANCELLED: "CANCELLED",
-} as const;
-export type TaskState = (typeof TaskState)[keyof typeof TaskState];
 
 /** PRD §31.2 controlled vocabulary. */
 export const TaskCategory = {
@@ -224,33 +192,6 @@ export interface RoleBinding {
   mode: "PREFERRED" | "FALLBACK";
   status: "ACTIVE" | "REVOKED";
   createdAt: string;
-}
-
-export interface RunRow {
-  runId: string;
-  projectId: string | null;
-  kind: RunKind;
-  executionMode: ExecutionMode;
-  priority: RunPriority;
-  state: RunState;
-  goal: string;
-  contractDigest: string;
-  pinnedManifestDigest: string | null;
-  ownerSessionId: string | null;
-  ownerBindingGeneration: number | null;
-  ownerSessionIncarnation: string | null;
-  ownerRoleKey: string | null;
-  humanGateRequired: boolean;
-  revisionCount: number;
-  createdAt: string;
-  dispatchedAt: string | null;
-  endedAt: string | null;
-  stateReason: string | null;
-  /**
-   * #246 C1b — the role whose loss continuity paused this run for, while that pause holds it
-   * BLOCKED; null otherwise, including a run BLOCKED for a CEO decision (schema v42).
-   */
-  continuityHoldRoleKey?: string | null;
 }
 
 export interface RoleScope {

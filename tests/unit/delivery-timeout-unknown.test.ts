@@ -47,8 +47,10 @@ const enqueueOne = (core: ReturnType<typeof makeCore>, seeded: { runId: string; 
     roleKey: seeded.roleKey,
     bindingGeneration: 1,
     targetSessionId: seeded.sessionId,
-    runId: seeded.runId,
-    kind: MessageKind.RUN_DISPATCH,
+    // No run: a CEO notice that names one (the read-back cases turn this row into one) is the removed run system's and
+    // is withdrawn unsent.
+    runId: null,
+    kind: MessageKind.CTO_NOTICE,
     payload: { hello: "world" },
   });
   expect(queued.allowed).toBe(true);
@@ -204,7 +206,7 @@ describe("a timed-out CEO notice is settled by reading the relay back", () => {
 
   it("does not read back or settle another kind, and reads nothing when no row is held", async () => {
     const other = setup();
-    const digest = holdTimedOut(other.core, other.messageId, "RUN_DISPATCH");
+    const digest = holdTimedOut(other.core, other.messageId, "CTO_NOTICE");
     const first = reader(async () => [post(other.messageId, digest)]);
     await adapterFor(other.core, first.transport).deliverPending();
     expect(first.calls.reads).toHaveLength(0);

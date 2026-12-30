@@ -637,17 +637,13 @@ describe("a rollback preserves every write made since its pair was sealed (SSOT 
     const fixture = makeFixture();
     const insert = new Database(fixture.databasePath);
     insert
-      .prepare(
-        "INSERT INTO capacity_snapshots (snapshot_id, provider, bucket_id, remaining_percent, capabilities_json, " +
-          "sensor_health, runtime_health, allocation_admission, observed_at, source) " +
-          "VALUES ('snapshot-1', 'provider', 'bucket', 80, '{}', 'HEALTHY', 'HEALTHY', 'OPEN', '2026-10-03T00:00:00Z', 'test')",
-      )
+      .prepare("INSERT INTO projects (project_id, name, created_at) VALUES ('project-1', 'before', '2026-10-03T00:00:00Z')")
       .run();
     insert.close();
     const pair = await sealRollbackPair(fixture.pairsRoot, fixture.sources);
 
     const update = new Database(fixture.databasePath);
-    update.prepare("UPDATE capacity_snapshots SET remaining_percent = 12.5 WHERE snapshot_id = 'snapshot-1'").run();
+    update.prepare("UPDATE projects SET name = 'after' WHERE project_id = 'project-1'").run();
     update.close();
 
     const refused = refusal(() => validateRollbackPair(pair.root, expectationFor(fixture, pair)));

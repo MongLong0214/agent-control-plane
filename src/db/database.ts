@@ -24,12 +24,6 @@ import {
   peerMessageNoticeEntryOf,
 } from "../outbox/outbox.ts";
 import {
-  type WorkerProcessAuthority,
-  type WorkerProcessIdentity,
-  workerProcessRecordOf,
-  workerProcessReleaseOf,
-} from "../run/worker-turn.ts";
-import {
   DEFAULT_BACKUP_RETENTION,
   assertIntegrity,
   backupDatabase,
@@ -220,17 +214,6 @@ class RunStateTransitionAuthorityToken {
 
 export type RunStateTransitionAuthority = RunStateTransitionAuthorityToken;
 
-export interface EvidenceArtifactInsert {
-  artifactId: string;
-  runId: string;
-  kind: string;
-  digest: string;
-  candidateSnapshotDigest: string | null;
-  contentJson: string;
-  producedBy: string;
-  createdAt: string;
-}
-
 /** The first two admissions must succeed before the marker can cover the state update. */
 export interface RunStateTransitionWork<T> {
   /** The only row and target state for which this operation may raise the marker. */
@@ -272,10 +255,6 @@ export class Db {
   #peerMessageCarryMarkers: PeerMessageSuccession[] = [];
   /** The one refusal-notice entry the outbox may write, while it writes it (ACP-RESTART-04). */
   #peerMessageNoticeMarkers: PeerMessageNoticeEntry[] = [];
-  /** The one worker process the runner's provider reported at spawn, while it records it (#1070). */
-  #workerProcessRecordMarkers: WorkerProcessIdentity[] = [];
-  /** The one worker process the runner has confirmed gone, while it records the release (#1070). */
-  #workerProcessReleaseMarkers: WorkerProcessIdentity[] = [];
 
   /**
    * The file this connection opened. Capability issuance is keyed by it: two `Db` objects
@@ -454,31 +433,9 @@ export class Db {
         ? 1
         : 0;
     });
-    // #1070 ACP-WORKER-03: a worker process is recorded only for the exact execution, pid and OS start
-    // time the runner's provider reported at spawn, and released only for the exact one the runner has
-    // just confirmed gone.
-    this.#raw.function("acp_worker_process_record_authorized", (
-      executionId: unknown, pid: unknown, startedAt: unknown,
-    ) => {
-      const marker = this.#workerProcessRecordMarkers[this.#workerProcessRecordMarkers.length - 1];
-      return marker &&
-        marker.executionId === executionId &&
-        marker.pid === pid &&
-        marker.startedAt === startedAt
-        ? 1
-        : 0;
-    });
-    this.#raw.function("acp_worker_process_release_authorized", (
-      executionId: unknown, pid: unknown, startedAt: unknown,
-    ) => {
-      const marker = this.#workerProcessReleaseMarkers[this.#workerProcessReleaseMarkers.length - 1];
-      return marker &&
-        marker.executionId === executionId &&
-        marker.pid === pid &&
-        marker.startedAt === startedAt
-        ? 1
-        : 0;
-    });
+    // The worker runner is gone; the task_executions triggers still call these until v64 drops them, and nothing is authorized.
+    this.#raw.function("acp_worker_process_record_authorized", { varargs: true }, () => 0);
+    this.#raw.function("acp_worker_process_release_authorized", { varargs: true }, () => 0);
     // acp-daemon-notice/v1 is removed, and with it every writer of a delivery entry: the insert trigger of
     // `peer_message_notice_deliveries` asks this, and nothing is authorized.
     this.#raw.function("acp_peer_message_notice_delivery_authorized", { varargs: true }, () => 0);
@@ -522,7 +479,7 @@ export class Db {
     const version = Number(this.#raw.pragma("user_version", { simple: true }));
     const alreadyPopulated =
       this.#raw
-        .prepare(`SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name = 'runs'`)
+        .prepare(`SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name = 'projects'`)
         .get() as { n: number };
 
     if (version > SCHEMA_VERSION) {
@@ -1043,41 +1000,6 @@ export class Db {
     try { return write(); } finally { this.#peerMessageNoticeMarkers.pop(); }
   }
 
-  /**
-   * Records a worker process released (#1070 ACP-WORKER-03) under the marker its trigger requires.
-   *
-   * The authority is minted only by the worker runner, at the moment it has confirmed that exact
-   * process gone, and names the execution, pid and OS start time; this checks the brand and takes
-   * all three from the token, never from the caller. A raw statement cannot release a process, and a
-   * holder of one release cannot release another.
-   */
-  withWorkerProcessRelease<T>(authority: WorkerProcessAuthority, write: () => T): T {
-    const release = workerProcessReleaseOf(authority, this);
-    if (release === null) {
-      return fail(ReasonCode.COMPLETION_AUTHORITY_DENIED, "TASK_EXECUTION_WORKER_PROCESS_RELEASE_AUTHORITY_DENIED", {});
-    }
-    this.#workerProcessReleaseMarkers.push(release);
-    try { return write(); } finally { this.#workerProcessReleaseMarkers.pop(); }
-  }
-
-  /**
-   * Records the process a runtime-managed execution launched (#1070 ACP-WORKER-03) under the marker
-   * its trigger requires.
-   *
-   * The authority is minted only by the worker runner, in the spawn report of its own invocation, and
-   * names the execution, pid and OS start time the provider reported; this takes all three from the
-   * token, never from the caller. A raw statement cannot record a process — and so cannot point a
-   * restart's kill at one — and a holder of one record cannot write another.
-   */
-  withWorkerProcessRecord<T>(authority: WorkerProcessAuthority, write: () => T): T {
-    const record = workerProcessRecordOf(authority, this);
-    if (record === null) {
-      return fail(ReasonCode.COMPLETION_AUTHORITY_DENIED, "TASK_EXECUTION_WORKER_PROCESS_RECORD_AUTHORITY_DENIED", {});
-    }
-    this.#workerProcessRecordMarkers.push(record);
-    try { return write(); } finally { this.#workerProcessRecordMarkers.pop(); }
-  }
-
   /** The ingress guard alone may remove expired or superseded replay evidence. */
   withIngressDelete<T>(authority: IngressDeleteAuthority, channel: string, write: () => T): T {
     if (!isIngressDeleteAuthority(authority, this, channel)) {
@@ -1110,93 +1032,6 @@ export class Db {
         this.#runStateTransitionMarkers.pop();
       }
     });
-  }
-
-  /**
-   * Evidence rows may be inserted only while the opaque producer port holds the marker.
-   * `produced_by` remains an auditable label; it is not the thing that authorizes the write.
-   */
-  insertEvidenceArtifact(
-    authority: EvidenceWritePort,
-    artifact: EvidenceArtifactInsert,
-  ): Database.RunResult {
-    if (!EvidenceWritePortToken.belongsTo(authority, this)) {
-      fail(
-        ReasonCode.COMPLETION_AUTHORITY_DENIED,
-        "evidence rows require the writer capability issued to their producer",
-        { runId: artifact.runId, kind: artifact.kind },
-      );
-    }
-    this.#evidenceWriteMarkerDepth += 1;
-    try {
-      return this.run(
-        `INSERT INTO run_artifacts (artifact_id, run_id, kind, digest, candidate_snapshot_digest,
-                                    content_json, produced_by, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          artifact.artifactId,
-          artifact.runId,
-          artifact.kind,
-          artifact.digest,
-          artifact.candidateSnapshotDigest,
-          artifact.contentJson,
-          artifact.producedBy,
-          artifact.createdAt,
-        ],
-      );
-    } finally {
-      this.#evidenceWriteMarkerDepth -= 1;
-    }
-  }
-
-  /**
-   * SEC-OD1 (v48) — the run engine's one-way staleness mark over a run's artifacts.
-   *
-   * `run_artifacts_owner_decision_supersede_guard` refuses that mark on an owner decision unless the
-   * connection-local evidence marker returns exactly 1. The run engine's capability enters the marker for
-   * this one statement and leaves it in `finally`, as `insertEvidenceArtifact` does for one insert, so a
-   * statement or transaction that fails leaves no marker behind and an ordinary `Db.run` never runs under
-   * it. The statement is fixed here rather than supplied: the capability sets the superseded flag and
-   * nothing else, and `run_artifacts_content_immutable` still holds every other column.
-   *
-   * With a `currentCandidate`, what promoting it supersedes: every artifact bound to another candidate,
-   * and every APPROVAL bound to none. With `null`, what invalidating the candidate supersedes: every
-   * candidate-bound artifact.
-   */
-  supersedeRunArtifacts(
-    authority: RunStateTransitionAuthority,
-    runId: string,
-    currentCandidate: string | null,
-  ): Database.RunResult {
-    if (!RunStateTransitionAuthorityToken.belongsTo(authority, this)) {
-      fail(
-        ReasonCode.RUN_STATE_TRANSITION_AUTHORITY_DENIED,
-        "a run's artifacts are marked superseded only with the authority held by the run engine",
-        { runId },
-      );
-    }
-    const [sql, params]: [string, unknown[]] = currentCandidate === null
-      ? [
-        `UPDATE run_artifacts SET superseded = 1
-          WHERE run_id = ? AND candidate_snapshot_digest IS NOT NULL AND superseded = 0`,
-        [runId],
-      ]
-      : [
-        `UPDATE run_artifacts SET superseded = 1
-          WHERE run_id = ?
-            AND (
-              (candidate_snapshot_digest IS NOT NULL AND candidate_snapshot_digest <> ?)
-              OR (kind = 'APPROVAL' AND candidate_snapshot_digest IS NULL)
-            )
-            AND superseded = 0`,
-        [runId, currentCandidate],
-      ];
-    this.#evidenceWriteMarkerDepth += 1;
-    try {
-      return this.run(sql, params);
-    } finally {
-      this.#evidenceWriteMarkerDepth -= 1;
-    }
   }
 
   /**

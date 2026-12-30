@@ -50,8 +50,8 @@ export default defineConfig({
       ...(rpcTrace ? [rpcTrace.reporter] : []),
     ],
     outputFile: {
-      junit: "evidence/junit.xml",
-      json: "evidence/local/ci-vitest-results.json",
+      junit: ".cache/vitest/junit.xml",
+      json: ".cache/vitest/results.json",
     },
   },
 });

@@ -32,18 +32,6 @@ export const CONTINUITY_RUNTIME_UNAVAILABLE_REVOCATION_REASON = `${CONTINUITY_CO
 export const CONTINUITY_CAPACITY_AND_RUNTIME_REVOCATION_REASON =
   `${CONTINUITY_COVERAGE_REVOCATION_REASON}: capacity exhausted and runtime unavailable`;
 
-/**
- * #1106 — which coverage reason the daemon writes for what it measured at the revocation. Capacity
- * counts only as an exhausted window on a reading whose sensor was HEALTHY; a revocation that is
- * neither capacity nor a lost runtime keeps the unclassified literal.
- */
-export const coverageRevocationReason = (measured: { runtimeLost: boolean; quotaExhausted: boolean }): string => {
-  if (measured.runtimeLost && measured.quotaExhausted) return CONTINUITY_CAPACITY_AND_RUNTIME_REVOCATION_REASON;
-  if (measured.runtimeLost) return CONTINUITY_RUNTIME_UNAVAILABLE_REVOCATION_REASON;
-  if (measured.quotaExhausted) return CONTINUITY_CAPACITY_EXHAUSTED_REVOCATION_REASON;
-  return CONTINUITY_COVERAGE_REVOCATION_REASON;
-};
-
 /** A planned failover that returned without leaving the ready binding it promised. */
 export const CONTINUITY_INCOMPLETE_FAILOVER_REVOCATION_REASON =
   "continuity failover did not leave a ready planned binding";

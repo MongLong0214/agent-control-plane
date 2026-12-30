@@ -1,5 +1,6 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { enqueueAdHocNotice, NotificationKind } from "../../src/ceo/ceo-incident-notices.ts";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { allow, deny } from "../../src/core/errors.ts";
 import { digestOf } from "../../src/core/digest.ts";
@@ -40,10 +41,6 @@ function fixture() {
   const peer = { sessionId: run.sessionId, incarnation: "inc-1" };
   return { h, run, ceo, peer };
 }
-function value<T>(d: { allowed: boolean; value?: T; message?: string }): T {
-  if (!d.allowed) throw new Error(d.message);
-  return d.value!;
-}
 
 interface Case {
   name: string; server: "cto" | "hermes";
@@ -54,20 +51,20 @@ const cases: Case[] = [
   { name: "cto_suspend", server: "hermes", setup(f) {
     f.h.cp.projects.register({ projectId: "project-a", name: "a" });
     f.h.cp.projects.register({ projectId: "project-b", name: "b" });
-    return { first: { projectId: "project-a", reason: "first" }, changed: { projectId: "project-b", reason: "second" }, spy: vi.spyOn(f.h.cp.cto, "suspendProject"),
+    return { first: { projectId: "project-a", reason: "first" }, changed: { projectId: "project-b", reason: "second" }, spy: vi.spyOn(f.h.cp.projects, "setSuspended"),
       check: () => expect(f.h.cp.projects.get("project-b")?.suspended).toBe(false) };
   } },
   { name: "cto_resume", server: "hermes", setup(f) {
     f.h.cp.projects.setSuspended(f.run.projectId, true, true);
-    return { first: { projectId: f.run.projectId }, changed: { projectId: "project-b" }, spy: vi.spyOn(f.h.cp.cto, "resumeProject") };
+    return { first: { projectId: f.run.projectId }, changed: { projectId: "project-b" }, spy: vi.spyOn(f.h.cp.projects, "setSuspended") };
   } },
   { name: "repair_execute", server: "hermes", setup(f) {
-    value(f.h.cp.claims.acquire({ runId: f.run.runId, ownerSessionId: f.run.sessionId, ownerBindingGeneration: 1,
-      ownerRoleKey: f.run.roleKey, repositoryIdentity: f.run.identity, declaredPaths: ["first.ts"], ttlMs: 1 }));
-    f.h.clock.advance(2);
-    return { first: { operationId: "expire_stale_claims", authorizedBy: "HERMES", dryRun: true },
-      changed: { operationId: "expire_stale_claims", authorizedBy: "HERMES", dryRun: false }, spy: vi.spyOn(f.h.cp.repair, "execute"),
-      check: () => expect(f.h.cp.db.get<{ status: string }>("SELECT status FROM resource_claims")?.status).toBe("HELD") };
+    const queued = enqueueAdHocNotice(f.h.cp, NotificationKind.CRITICAL_SYSTEM_FAILURE, null, { whyItMatters: "a row to retry" });
+    if (!queued.allowed) throw new Error(queued.message);
+    f.h.cp.db.run(`UPDATE outbox SET attempts = 1 WHERE kind = 'CEO_NOTIFICATION'`);
+    return { first: { operationId: "retry_outbox", authorizedBy: "HERMES", dryRun: true },
+      changed: { operationId: "retry_outbox", authorizedBy: "HERMES", dryRun: false }, spy: vi.spyOn(f.h.cp.repair, "execute"),
+      check: () => expect(f.h.cp.db.get<{ attempts: number }>(`SELECT attempts FROM outbox WHERE kind = 'CEO_NOTIFICATION'`)?.attempts).toBe(1) };
   } },
 ];
 
@@ -256,7 +253,7 @@ it("fingerprinted abandoned reservations refuse unknown outcomes without executi
 it("Hermes provenance separates owner and peer turns sharing a transport principal", async () => {
   const f = fixture();
   f.h.cp.projects.setSuspended(f.run.projectId, true, true);
-  const effect = vi.spyOn(f.h.cp.cto, "resumeProject");
+  const effect = vi.spyOn(f.h.cp.projects, "setSuspended");
   try {
     const args = { idempotencyKey: "provenance", projectId: f.run.projectId };
     const first = await hermes(f.h, f.ceo, "cto_resume", args);

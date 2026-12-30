@@ -5,7 +5,7 @@ import { channelStanding, movedAwayId, movedAwayText, switchUnfinished } from ".
 import { Role, roleKeyFor } from "../domain/types.ts";
 import { buzzMessageEventId, ownerMessagePointerOf } from "../ingress/buzz-message.ts";
 import { MessageKind } from "../outbox/envelope.ts";
-import { HOLDER_CLAIMED_KIND_SQL, endedRunInstruction, inBandRow, noticeStillNeeded } from "../outbox/outbox.ts";
+import { HOLDER_CLAIMED_KIND_SQL, inBandRow, noticeStillNeeded } from "../outbox/outbox.ts";
 import type { ChannelPrincipal, SignedEvent, WindowRow } from "./buzz-channel.ts";
 
 /**
@@ -82,8 +82,7 @@ export const windowPrincipalOf = (kind: string): ChannelPrincipal =>
 
 /**
  * Every row the daemon routes to this project's CTO window and still holds PENDING at the role's current binding, oldest
- * first: an owner or CEO message (`OWNER_MESSAGE`, `PEER_MESSAGE`), or an in-band row (`inBandRow`) of a run that has not
- * ended. Each carries its principal by kind (`windowPrincipalOf`). A Buzz message carries the signed event it was admitted
+ * first: an owner or CEO message (`OWNER_MESSAGE`, `PEER_MESSAGE`), or an in-band row (`inBandRow`). Each carries its principal by kind (`windowPrincipalOf`). A Buzz message carries the signed event it was admitted
  * from (`buzz_events`), and is left out when no signed event is retained for it or when its event was signed before the
  * role's known history in its room (the floor the daemon refuses an older mention by: `role_room_memberships.joined_at`,
  * rounded up to the next whole second because Buzz signs whole seconds, else the binding's own creation). An in-band row
@@ -118,7 +117,7 @@ export const windowBacklog = (db: DaemonReads, projectId: string, conversation: 
   const pending = db.all<Row>(
     `SELECT o.message_id, o.kind, o.run_id, o.payload_json, o.created_at, o.rowid AS seq, o.target_session_id FROM outbox o
       WHERE o.role_key = ? AND o.binding_generation = ? AND o.status = 'PENDING'
-        AND (o.kind IN (${HOLDER_CLAIMED_KIND_SQL}) OR (${inBandRow("o")} AND NOT ${endedRunInstruction("o")}))`,
+        AND (o.kind IN (${HOLDER_CLAIMED_KIND_SQL}) OR ${inBandRow("o")})`,
     [roleKey, binding.binding_generation],
   );
   const sent = db.all<Row & { sent_at: string }>(

@@ -6,6 +6,7 @@ import { getPublicKey } from "nostr-tools";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 
 import { loadBuzzSubscriberKey, readBuzzSubscriberConfig } from "../../src/buzz/buzz-mention-subscriber.ts";
+import { Daemon } from "../../src/daemon/daemon.ts";
 import { CanonicalSessionRegistry } from "../../src/registry/canonical-session-registry.ts";
 import { retireProject } from "../../src/registry/project-retirement.ts";
 import { cleanupTempDirs, gitSync, makeRepo, tempDir } from "../helpers/fixtures.ts";
@@ -140,5 +141,40 @@ describe("#1593: a retirement stopped part-way resumes", () => {
     expect(JSON.parse(readFileSync(p.receipt, "utf8"))).toEqual({ version: 1, projectId, roomId: p.roomId, gone: true });
     expect(existsSync(p.cto.file)).toBe(false);
     expect(p.subscribed()).toEqual([p.other.file]);
+  });
+});
+
+describe("a retirement a stop interrupted", () => {
+  it("is finished after the daemon serves: a host that does not answer delays no start", async () => {
+    let release: () => void = () => undefined;
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    let verifying: () => void = () => undefined;
+    const asked = new Promise<void>((resolve) => { verifying = resolve; });
+    const port = {
+      invoke: async (op: string) => {
+        if (op !== "verify-retire") return { retired: true };
+        verifying();
+        await released;
+        return { retirementVerified: true as const };
+      },
+    };
+    const h = makeHarness({ residentProvisioner: { port, home: tempDir("acp-retire-start-home-") } });
+    const daemon = new Daemon(h.cp, { stateDir: tempDir("acp-retire-start-") });
+    try {
+      h.cp.projects.register({ projectId: "slow", name: "slow" });
+      h.cp.projects.setSuspended("slow", true, true);
+      h.cp.db.run(`INSERT INTO resident_project_provisioning (run_id, project_id, binding_json, allocation_json, confirmation_json, status, updated_at)
+        VALUES ('r', 'slow', '{}', '{"sessionUuid":"s","projectId":"slow"}', '{}', 'RETIRING', ?)`, [h.clock.nowIso()]);
+      h.cp.db.run("INSERT INTO project_retirements (project_id, requested_at, reason) VALUES ('slow', ?, 'retire')", [h.clock.nowIso()]);
+
+      expect((await daemon.start()).allowed).toBe(true);
+      await asked;
+      release();
+      await daemon.startupChecksSettled();
+    } finally {
+      release();
+      await daemon.stop();
+      h.cp.close();
+    }
   });
 });

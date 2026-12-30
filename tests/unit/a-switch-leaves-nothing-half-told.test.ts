@@ -345,7 +345,7 @@ describe("V4-3. a switch that failed to start", () => {
       cwds: async (ids) => new Map(ids.map((id) => [id, cwd])), tmuxPanes: async () => new Map(), alive: (id) => id === pid, startToken: ports.startToken,
     };
     ports.state = {
-      projects: () => [record], project: () => record, openRuns: () => [], pendingTransfer: () => ({ from: CONVERSATION, to: OTHER_CONVERSATION }),
+      projects: () => [record], project: () => record, pendingTransfer: () => ({ from: CONVERSATION, to: OTHER_CONVERSATION }),
       roleScope: () => ({ projectId: PROJECT, conversationIds: [CONVERSATION, OTHER_CONVERSATION], checkouts: [], bound: [],
         finishing: ports.handovers!.get(CONVERSATION) ? [{ pid, startedAt: token }] : [] }),
     };

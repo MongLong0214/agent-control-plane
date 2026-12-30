@@ -128,11 +128,8 @@ export const SelfClaimRefusal = {
   SESSION_SECRET_UNAVAILABLE: "SESSION_SECRET_UNAVAILABLE",
   BUZZ_ACTOR_UNBOUND: "BUZZ_ACTOR_UNBOUND",
   BIND_REFUSED: "BIND_REFUSED",
-  TRANSFER_RUNS_UNMOVED: "TRANSFER_RUNS_UNMOVED",
   TRANSFER_UNCLAIMED: "TRANSFER_UNCLAIMED",
   SWITCHOVER_UNACKNOWLEDGED: "SWITCHOVER_UNACKNOWLEDGED",
-  LIVE_RUNS_NOT_TAKEN_OVER: "LIVE_RUNS_NOT_TAKEN_OVER",
-  LIVE_RUNS_STRANDED: "LIVE_RUNS_STRANDED",
   AUDIT_WRITE_FAILED: "AUDIT_WRITE_FAILED",
   /** The daemon's startup window: its rooms are not checked yet, so no claim is constructed (`agentcpd.ts`). */
   DAEMON_STARTING: "DAEMON_STARTING",
@@ -270,8 +267,7 @@ export const peerMessageCarrySuccessionOf = PeerMessageCarryAuthorityToken.succe
  * UUID; both runtimes speak as this Buzz channel identity; and the release is this exact
  * `DEAD_BINDING_RECOVERED` row for that assignment, recording the predecessor DEAD.
  *
- * Asked by the self-claim, before it mints the carry authority, and again by
- * `BindingRegistry.repointLiveRunsToSameActorSuccessor` before it moves a run. The hand-over does not ask
+ * Asked by the self-claim, before it mints the carry authority. The hand-over does not ask
  * it: what it rests on is the carry record (`selfClaimCarriedTo`), which ordinary SQL cannot write,
  * while every table read here can be. #1302: an adopted bootstrap's owner-pin chain asks it of every
  * restart the pin was carried through; one a later restart superseded has its `to` generation REVOKED
@@ -640,8 +636,7 @@ export const launchedWithBuzzChannel = (argv: readonly string[]): boolean =>
   argvCarriesChannel(argvBeforeOptionsBoundary(argv));
 
 /**
- * The flag this codebase's own adapters already use to name an external Claude session
- * (`src/runtime/cli-adapters.ts` passes `--session-id <externalSessionId>`); `--resume` is
+ * The flag that names an external Claude session (`--session-id <externalSessionId>`); `--resume` is
  * accepted too since interactive resumption commonly spells it that way.
  *
  * Operates on real argv elements, never rendered text: an argv element counts as a selector only
@@ -2223,12 +2218,6 @@ export class CanonicalSelfClaim {
         actorId: string;
         recoveryAuditEventId: number | null;
         alreadyCarried: string[];
-        /** The live runs the release left pinned to the predecessor generation, for the successor. */
-        liveRunIds: string[];
-        /** The release's proof, for the takeover's record: the probe's answer and what it probed. */
-        liveness: string;
-        osPid: number | null;
-        osProcessStartedAt: string | null;
       } | null = null;
       // Liveness of a row is not liveness of a process (#831). This branch's subject is a *live*
       // runtime replacing its own revoked attachment, so a predecessor whose recorded
@@ -2276,7 +2265,6 @@ export class CanonicalSelfClaim {
           // format this claim recorded it and the two reads cannot disagree about one row.
           const startedAt = (pid: number) => this.#processInspector.snapshot(pid)?.startedAt ?? null;
           const hold = { alreadyCarried: [] as string[] };
-          const liveRuns = { runIds: [] as string[] };
           const released = recoverDeadCanonicalBinding(`${SELF_CLAIM_RECOVERY_ACTOR_PREFIX}${incumbent.actor_id}`, {
             projectId,
             role: Role.PRIMARY_CTO,
@@ -2296,13 +2284,6 @@ export class CanonicalSelfClaim {
             // same conversation. So those rows are held, and carried or rejected after `bind`
             // below, inside this transaction. Every other revoke still rejects them.
             holdPeerMessagesForSameActorSuccessor: hold,
-            // Policy change (CEO msg_00ce7760, option A): the revoke used to refuse
-            // REVOCATION_BLOCKED_ACTIVE_RUNS whenever the dead predecessor still owned a live run,
-            // so a resumed resident CTO could keep its conversation or its runs, never both. The
-            // runs are left pinned here and moved to the successor after `bind` below, only once
-            // the succession is proven, inside this transaction; unproven, the claim refuses with
-            // that same code and rolls everything back. Every other revoke still refuses.
-            takeOverLiveRunsForSameActorSuccessor: liveRuns,
           });
           if (!released.allowed) return stoppedAt(SelfClaimRefusal.DEAD_PREDECESSOR_UNRELEASED, released);
           recoveredFrom = {
@@ -2313,10 +2294,6 @@ export class CanonicalSelfClaim {
             actorId: incumbent.actor_id,
             recoveryAuditEventId: released.value.recoveryAuditEventId,
             alreadyCarried: hold.alreadyCarried,
-            liveRunIds: liveRuns.runIds,
-            liveness: released.value.liveness,
-            osPid: predecessor.osPid,
-            osProcessStartedAt: predecessor.osProcessStartedAt,
           };
         }
       } else if (incumbent && predecessor &&
@@ -2336,32 +2313,14 @@ export class CanonicalSelfClaim {
           [roleKey, currentMax, incumbent.actor_id, predecessor.sessionId, predecessor.incarnation,
             incumbent.target_binding_id],
         );
-        const work = this.db.get(
-          `SELECT 1 FROM runs r WHERE r.state NOT IN ('COMPLETED','FAILED','CANCELLED')
-            AND (r.owner_session_id = ? OR EXISTS (
-              SELECT 1 FROM assignments a WHERE a.actor_id = ? AND a.role_key = r.owner_role_key
-                AND a.binding_generation = r.owner_binding_generation
-                AND a.session_id = r.owner_session_id AND a.session_incarnation = r.owner_session_incarnation))`,
-          [predecessor.sessionId, incumbent.actor_id],
-        );
-        // Revocation alone does not stop a worker or release an independently held lease.
-        const outstanding = this.db.get(
-          `WITH runtimes AS (
-             SELECT ? AS session_id UNION SELECT session_id FROM assignments WHERE actor_id = ?
-           )
-           SELECT 1 FROM task_executions WHERE status = 'RUNNING' AND worker_session_id IN (SELECT session_id FROM runtimes)
-           UNION ALL SELECT 1 FROM candidate_pipeline_attempts WHERE state = 'RUNNING' AND owner_session_id IN (SELECT session_id FROM runtimes)
-           UNION ALL SELECT 1 FROM resource_claims WHERE status = 'HELD' AND owner_session_id IN (SELECT session_id FROM runtimes)`,
-          [predecessor.sessionId, incumbent.actor_id],
-        );
         // Two refusals, told apart by whether waiting can change them. The predecessor's row names another process
         // (or a row still moving between states): once that process exits, the next claim takes the dead-predecessor
         // path above, so the relay asks again. This very process holds the row but differs from it in a stored fact —
-        // its Buzz actor or room, its workdir, provider, model or incarnation, a missing revoked attestation, or work it
-        // still owns: none of that changes while it runs, so the relay is told at once. The second is checked first, so
-        // a claimant that is both is told the fact no wait repairs.
+        // its Buzz actor or room, its workdir, provider, model or incarnation, or a missing revoked attestation: none of
+        // that changes while it runs, so the relay is told at once. The second is checked first, so a claimant that is
+        // both is told the fact no wait repairs.
         const sameProcess = predecessor.osPid === identity.pid && predecessor.osProcessStartedAt === identity.startedAt;
-        if (sameProcess && (!revoked || work || outstanding ||
+        if (sameProcess && (!revoked ||
             incumbent.current_session_incarnation !== predecessor.incarnation ||
             predecessor.workdir !== identity.cwd || predecessor.buzzActorId !== entry.buzzActorId ||
             predecessor.buzzAddress !== buzzAddress || predecessor.provider !== "claude" ||
@@ -2402,9 +2361,8 @@ export class CanonicalSelfClaim {
 
       // v57 — this conversation's claim of a PENDING transfer the CEO made to it. Until now the old conversation
       // kept the entitlement, its binding and its inbound path; this claim is the verification. The transfer is
-      // the authority over that conversation, a different actor: its ACTIVE binding of this role is revoked (its
-      // live runs left pinned for the hand-over below), and its live session, which holds the role's Buzz actor,
-      // is stopped, so its relay receives no more work. Nothing else of the old conversation is touched, and its
+      // the authority over that conversation, a different actor: its ACTIVE binding of this role is revoked, and its
+      // live session, which holds the role's Buzz actor, is stopped, so its relay receives no more work. Nothing else of the old conversation is touched, and its
       // history is not rewritten.
       const entitlements = new CanonicalSessionRegistry(this.db);
       const transfer = entitlements.pendingTransferTo(identity.sessionUuid);
@@ -2425,7 +2383,7 @@ export class CanonicalSelfClaim {
         if (held !== null && heldActor === transferredFrom.actor_id) {
           const revoked = this.bindings.revoke(roleKey,
             `canonical entitlement transfer ${transfer.transferId}: the project's canonical CTO moved to another conversation`,
-            { liveRunsForSameActorSuccessor: { runIds: [] }, expectedCurrent: held, evidence: { transferId: transfer.transferId } });
+            { expectedCurrent: held, evidence: { transferId: transfer.transferId } });
           if (!revoked.allowed) return stoppedAt(SelfClaimRefusal.TRANSFER_PREDECESSOR_UNREVOKED, revoked);
           transferRevokedGeneration = held.bindingGeneration;
         }
@@ -2525,20 +2483,8 @@ export class CanonicalSelfClaim {
       });
       if (!bound.allowed) return stoppedAt(SelfClaimRefusal.BIND_REFUSED, bound);
 
-      // v57 — the transfer's run hand-over: every live run pinned to a generation of the transferred-away
-      // conversation in this role moves to this generation with its claims, on the transfer's authority,
-      // or the claim refuses and everything above rolls back. The transfer is then consumed, once.
+      // v57 — the transfer is consumed, once, by this claim, or the claim refuses and everything above rolls back.
       if (transfer !== null) {
-        // This claim's own new generation is never one to move runs from.
-        const generations = (transferredFrom === null ? [] : this.db.all<{ sessionId: string; generation: number }>(
-          `SELECT session_id AS sessionId, binding_generation AS generation FROM assignments
-            WHERE actor_id = ? AND role_key = ? ORDER BY binding_generation`,
-          [transferredFrom.actor_id, roleKey],
-        )).filter((owned) => owned.generation !== bound.value.bindingGeneration);
-        const moved = this.bindings.repointLiveRunsToTransferSuccessor(roleKey, generations, {
-          sessionId: created.sessionId, generation: bound.value.bindingGeneration, incarnation: bound.value.sessionIncarnation,
-        });
-        if (!moved.allowed) return stoppedAt(SelfClaimRefusal.TRANSFER_RUNS_UNMOVED, moved);
         const actor = `${SELF_CLAIM_RECOVERY_ACTOR_PREFIX}entitlement-transfer:${transfer.transferId}`;
         const handedOver = (kind: string, runId: string | null, evidence: Record<string, unknown>): Decision<number> => {
           try {
@@ -2552,20 +2498,11 @@ export class CanonicalSelfClaim {
           transferId: transfer.transferId, fromSessionUuid: transfer.fromSessionUuid, toSessionUuid: transfer.toSessionUuid,
           toSessionId: created.sessionId, toGeneration: bound.value.bindingGeneration,
         };
-        for (const { runId, sessionId: fromSession, generation: fromGeneration } of moved.value.from) {
-          const claims = moved.value.claims.filter((claim) => claim.runId === runId);
-          const recorded = handedOver("CANONICAL_ENTITLEMENT_TRANSFER_RUN_HANDED_OVER", runId, {
-            ...common, fromSession, fromGeneration, claimIds: claims.map((claim) => claim.claimId),
-          });
-          if (!recorded.allowed) {
-            return refuse(SelfClaimRefusal.AUDIT_WRITE_FAILED, ReasonCode.AUDIT_WRITE_FAILED, "the transfer's run hand-over row could not be written, so the claim was rolled back", { roleKey, runId });
-          }
-        }
         // The predecessor's entitlement is revoked, and stays its tombstone, only here: verified by this claim.
         const claimedTransfer = entitlements.claim(transfer.transferId, bound.value.bindingGeneration, this.clock.nowIso());
         if (!claimedTransfer.allowed) return stoppedAt(SelfClaimRefusal.TRANSFER_UNCLAIMED, claimedTransfer);
         const recorded = handedOver("CANONICAL_ENTITLEMENT_TRANSFER_CLAIMED", null, {
-          ...common, revokedGeneration: transferRevokedGeneration, runIds: moved.value.runIds,
+          ...common, revokedGeneration: transferRevokedGeneration,
         });
         if (!recorded.allowed) {
           return refuse(SelfClaimRefusal.AUDIT_WRITE_FAILED, ReasonCode.AUDIT_WRITE_FAILED, "the transfer's claim row could not be written, so the claim was rolled back", { roleKey });
@@ -2609,68 +2546,6 @@ export class CanonicalSelfClaim {
           proven: peerMessageSuccessionIsProven(this.db, facts),
         });
         this.bindings.carryPeerMessagesToSameActorSuccessor(succession, recoveredFrom.alreadyCarried);
-        // The runs the release left pinned to the dead generation move to this one on the same
-        // proof the carry rests on, proven again by the repoint, or the claim refuses and the
-        // release rolls back with it. Only the owner pin moves: a run with a worker execution still
-        // RUNNING, or a candidate pipeline attempt still holding it, refuses the claim
-        // (PREDECESSOR_WORKER_TURN_IN_FLIGHT) rather than lose that work, so nothing is re-run; the
-        // run's HELD claims move with its pin, and the run, its tasks, executions, contract, candidate
-        // and reviews stay as they are.
-        if (recoveredFrom.liveRunIds.length > 0) {
-          const moved = this.bindings.repointLiveRunsToSameActorSuccessor(succession, recoveredFrom.liveRunIds);
-          if (!moved.allowed) return stoppedAt(SelfClaimRefusal.LIVE_RUNS_NOT_TAKEN_OVER, moved);
-          // One row per moved run, on its run_id: the run's own history says its owner moved here.
-          for (const runId of moved.value.runIds) {
-            let recorded: Decision<number>;
-            try {
-              recorded = this.audit.record({
-                kind: "CANONICAL_LIVE_RUNS_TAKEN_OVER",
-                reasonCode: ReasonCode.OK,
-                runId,
-                projectId: entry.projectId,
-                sessionId: created.sessionId,
-                roleKey,
-                actor: `${SELF_CLAIM_RECOVERY_ACTOR_PREFIX}${recoveredFrom.actorId}`,
-                evidence: {
-                  claimIds: moved.value.claims.filter((claim) => claim.runId === runId).map((claim) => claim.claimId),
-                  fromGeneration: recoveredFrom.generation,
-                  toGeneration: bound.value.bindingGeneration,
-                  fromSession: recoveredFrom.sessionId,
-                  toSessionId: created.sessionId,
-                  actorId: recoveredFrom.actorId,
-                  recoveryAuditEventId: recoveredFrom.recoveryAuditEventId,
-                  sessionIncarnation: recoveredFrom.sessionIncarnation,
-                  osPid: recoveredFrom.osPid,
-                  recordedStartedAt: recoveredFrom.osProcessStartedAt,
-                  liveness: recoveredFrom.liveness,
-                },
-              });
-            } catch (error) {
-              recorded = deny(ReasonCode.AUDIT_WRITE_FAILED, error instanceof Error ? error.message : String(error), {});
-            }
-            if (!recorded.allowed) {
-              return refuse(SelfClaimRefusal.AUDIT_WRITE_FAILED,
-                ReasonCode.AUDIT_WRITE_FAILED,
-                "the live-run takeover's audit row could not be written, so the claim was rolled back",
-                { roleKey, runs: moved.value.runIds },
-              );
-            }
-          }
-        }
-        // The release left its live runs pinned on this claim's word; before commit, none may still
-        // be. A generation that still owns one refuses the claim, whatever the steps above said.
-        const stranded = this.bindings.liveRunIdsOwnedBy({
-          roleKey,
-          boundSessionId: recoveredFrom.sessionId,
-          bindingGeneration: recoveredFrom.generation,
-        });
-        if (stranded.length > 0) {
-          return refuse(SelfClaimRefusal.LIVE_RUNS_STRANDED,
-            ReasonCode.REVOCATION_BLOCKED_ACTIVE_RUNS,
-            "the released generation still owns live runs at the claim's commit, so the claim was rolled back",
-            { roleKey, runs: stranded },
-          );
-        }
       }
 
       const admitted = allow(ReasonCode.OK, {

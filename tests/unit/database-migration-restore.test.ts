@@ -40,45 +40,16 @@ const all = <T>(db: SqliteHandle, sql: string, params: unknown[] = []): T[] =>
 const seedHistory = (db: SqliteHandle): void => {
   execute(
     db,
-    `INSERT INTO runs (run_id, kind, execution_mode, priority, state, goal, contract_digest, created_at)
-     VALUES ('run_history', 'STANDARD_WORK', 'STANDARD', 'NORMAL', 'READY_FOR_CEO_REVIEW',
-             'preserve history', 'sha256:contract', ?)`,
+    `INSERT INTO manifests (digest, schema_id, content_json, created_at)
+     VALUES ('sha256:history', 'fixture/v1', '{"preserve":"history"}', ?)`,
     [NOW],
   );
-  execute(
-    db,
-    `INSERT INTO run_artifacts (artifact_id, run_id, kind, digest, candidate_snapshot_digest,
-                                content_json, produced_by, created_at)
-     VALUES ('artifact_history', 'run_history', 'CANDIDATE_SNAPSHOT', 'sha256:artifact',
-             'sha256:candidate', '{"candidateSnapshotDigest":"sha256:candidate"}', 'fixture', ?)`,
-    [NOW],
-  );
-  // A pre-existing PR observation is the one receipt form permitted directly as APPLIED;
-  // it still receives the immutable external-effect receipt guard after migration/restore.
-  execute(
-    db,
-    `INSERT INTO github_receipts
-       (receipt_id, idempotency_key, operation, repository_identity, resource_type,
-        resource_identity, preexisting, request_digest, response_json, created_at)
-     VALUES ('receipt_history', 'receipt-history-key', 'pr_prepare', 'github:acme/fixture',
-             'pull_request', '42', 1, 'sha256:request', '{"number":42}', ?)`,
-    [NOW],
-  );
+  execute(db, `INSERT INTO audit_events (at, kind, evidence_json) VALUES (?, 'FIXTURE_HISTORY', '{"kept":true}')`, [NOW]);
 };
 
 const history = (db: SqliteHandle) => ({
-  runs: all(db, `SELECT run_id, state, goal, contract_digest, created_at FROM runs ORDER BY run_id`),
-  artifacts: all(
-    db,
-    `SELECT artifact_id, run_id, kind, digest, candidate_snapshot_digest, content_json, produced_by, created_at
-       FROM run_artifacts ORDER BY artifact_id`,
-  ),
-  receipts: all(
-    db,
-    `SELECT receipt_id, idempotency_key, operation, repository_identity, resource_identity,
-            preexisting, request_digest, response_json, created_at, status
-       FROM github_receipts ORDER BY receipt_id`,
-  ),
+  manifests: all(db, `SELECT digest, schema_id, content_json, created_at FROM manifests ORDER BY digest`),
+  audit: all(db, `SELECT event_id, at, kind, evidence_json FROM audit_events WHERE kind = 'FIXTURE_HISTORY' ORDER BY event_id`),
 });
 
 
@@ -116,7 +87,7 @@ describe("a database at this build's version", () => {
     created.close();
     const raw = new Database(path);
     try {
-      raw.exec("DROP TRIGGER github_receipts_no_delete");
+      raw.exec("DROP TRIGGER audit_events_no_delete");
     } finally {
       raw.close();
     }
@@ -143,10 +114,10 @@ describe("backup and restore drill", () => {
     const recovered = new Db(path);
     try {
       expect(history(recovered)).toEqual(before);
-      expect(codeOf(() => recovered.run("UPDATE run_artifacts SET content_json = '{}'"))).toBe(
+      expect(codeOf(() => recovered.run("UPDATE manifests SET content_json = '{}'"))).toBe(
         ReasonCode.CONFLICT,
       );
-      expect(codeOf(() => recovered.run("DELETE FROM github_receipts"))).toBe(ReasonCode.CONFLICT);
+      expect(codeOf(() => recovered.run("DELETE FROM audit_events"))).toBe(ReasonCode.CONFLICT);
     } finally {
       recovered.close();
     }
@@ -158,9 +129,8 @@ describe("backup and restore drill", () => {
     seedHistory(source);
     const backup = await source.backup();
     source.run(
-      `INSERT INTO runs (run_id, kind, execution_mode, priority, state, goal, contract_digest, created_at)
-       VALUES ('run_after_backup', 'STANDARD_WORK', 'STANDARD', 'NORMAL', 'QUEUED',
-               'must remain before replacement', 'sha256:after-backup', ?)`,
+      `INSERT INTO manifests (digest, schema_id, content_json, created_at)
+       VALUES ('sha256:after-backup', 'fixture/v1', '{"must":"remain before replacement"}', ?)`,
       [NOW],
     );
     source.close();
@@ -187,7 +157,7 @@ describe("backup and restore drill", () => {
     try {
       expect(survived.pragma("integrity_check", { simple: true })).toBe("ok");
       expect(
-        survived.prepare("SELECT COUNT(*) AS n FROM runs WHERE run_id = 'run_after_backup'").get(),
+        survived.prepare("SELECT COUNT(*) AS n FROM manifests WHERE digest = 'sha256:after-backup'").get(),
       ).toEqual({ n: 1 });
     } finally {
       survived.close();
@@ -212,9 +182,8 @@ describe("backup and restore drill", () => {
         `const { Db } = await import(${JSON.stringify(databaseModule)});
          const source = new Db(${JSON.stringify(path)});
          source.run(
-           \`INSERT INTO runs (run_id, kind, execution_mode, priority, state, goal, contract_digest, created_at)
-             VALUES ('run_in_wal_before_restore', 'STANDARD_WORK', 'STANDARD', 'NORMAL', 'QUEUED',
-                     'must survive in the forensic WAL', 'sha256:forensic-wal', ?)\`,
+           \`INSERT INTO manifests (digest, schema_id, content_json, created_at)
+             VALUES ('sha256:forensic-wal', 'fixture/v1', '{"must":"survive in the forensic WAL"}', ?)\`,
            [${JSON.stringify(NOW)}],
          );
          process.kill(process.pid, "SIGKILL");`,
@@ -262,7 +231,7 @@ describe("backup and restore drill", () => {
     try {
       expect(forensic.pragma("integrity_check", { simple: true })).toBe("ok");
       expect(
-        forensic.prepare("SELECT COUNT(*) AS n FROM runs WHERE run_id = 'run_in_wal_before_restore'").get(),
+        forensic.prepare("SELECT COUNT(*) AS n FROM manifests WHERE digest = 'sha256:forensic-wal'").get(),
       ).toEqual({ n: 1 });
     } finally {
       forensic.close();
@@ -272,7 +241,7 @@ describe("backup and restore drill", () => {
     try {
       expect(survived.pragma("integrity_check", { simple: true })).toBe("ok");
       expect(
-        survived.prepare("SELECT COUNT(*) AS n FROM runs WHERE run_id = 'run_in_wal_before_restore'").get(),
+        survived.prepare("SELECT COUNT(*) AS n FROM manifests WHERE digest = 'sha256:forensic-wal'").get(),
       ).toEqual({ n: 1 });
     } finally {
       survived.close();
@@ -289,7 +258,7 @@ describe("backup and restore drill", () => {
 
     const raw = new Database(backup.path, { readonly: true, fileMustExist: true });
     const pageSize = Number(raw.pragma("page_size", { simple: true }));
-    const rootPage = (raw.prepare("SELECT rootpage FROM sqlite_master WHERE name = ?").get("runs") as { rootpage: number }).rootpage;
+    const rootPage = (raw.prepare("SELECT rootpage FROM sqlite_master WHERE name = ?").get("manifests") as { rootpage: number }).rootpage;
     raw.close();
 
     const bytes = readFileSync(backup.path);
@@ -311,7 +280,7 @@ describe("backup and restore drill", () => {
 
     const raw = new Database(backup.path);
     raw.pragma("journal_mode = DELETE");
-    raw.exec("DROP TRIGGER run_artifacts_content_immutable");
+    raw.exec("DROP TRIGGER manifests_immutable");
     raw.close();
     setManifestChecksum(backup.path, fileSha256(backup.path));
 

@@ -2,7 +2,7 @@ import { dirname, join } from "node:path";
 
 /**
  * The paths a resident project's allocation names, built from the state directory or the resident
- * home and the project's id. The one source for the allocator (bootstrap/resident-project-provisioning.ts)
+ * home and the project's id. The one source for the allocator (registry/resident-project-provisioning.ts)
  * and for the check that a stored allocation's path is the one it computes (core/credential-shapes.ts).
  * Locations only: nothing here reads or writes a file.
  */

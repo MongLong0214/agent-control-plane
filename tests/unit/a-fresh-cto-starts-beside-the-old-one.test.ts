@@ -80,7 +80,7 @@ const host = (input: { handoff?: string | null; fail?: Failure; conversation?: s
       },
     },
     state: {
-      projects: () => [record], project: () => record, openRuns: () => [],
+      projects: () => [record], project: () => record,
       roleScope: () => ({
         projectId: PROJECT, conversationIds: [conversation, ...(pending ? [pending.to] : [])], checkouts: [cwd],
         bound: record.session?.pid ? [{ pid: record.session.pid, startedAt: record.session.startedAt }] : [],

@@ -9,17 +9,12 @@ import { createPrivateDirectory, isWithin, LIVE_STATE_ROOT, resolvesToLiveState 
 /**
  * #1093 — every test file runs with HOME at a private temporary directory, never the operator's.
  *
- * `ACP_SCRATCH_ROOT` (`src/core/scratch-root.ts`) is fixed from `homedir()` when that module first
- * loads, and so is every other HOME-derived path the product computes. A test file that had not
- * moved HOME before its first import allocated under the live daemon's scratch root — about 420
- * test-prefixed leftovers were counted there on 2026-10-16. Moving HOME inside a test body is too
- * late, because the root is already fixed, so this is a setup file: it runs before the test file
- * and anything that file imports. A file that wants its own HOME still sets it in `vi.hoisted`,
- * which runs after this and wins.
- *
- * The directory is deliberately not under `tmpdir()`. The reviewer profile makes the per-user temp
- * directory writable, and `scratch-root.test.ts` (#489) holds the scratch root outside it; a HOME
- * placed there would make the scratch reviewer-writable and turn that check red.
+ * Every HOME-derived path the product computes is fixed from `homedir()` when its module first
+ * loads. A test file that had not moved HOME before its first import wrote under the live daemon's
+ * state — about 420 test-prefixed leftovers were counted there on 2026-10-16. Moving HOME inside a
+ * test body is too late, so this is a setup file: it runs before the test file and anything that
+ * file imports. A file that wants its own HOME still sets it in `vi.hoisted`, which runs after this
+ * and wins.
  *
  * Nothing here needs to read the live state root. Where a sandbox makes it unreadable, the guard
  * compares below it lexically and follows a link to it by reading the link itself; a HOME it cannot
@@ -83,11 +78,6 @@ beforeAll(() => {
   // root. Left alone when the file chose its own.
   if (homedir() === privateHome) createPrivateDirectory(privateHome);
   if (resolvesToLiveState(join(homedir(), ".agent-control-plane", "scratch"))) throw liveRootError(`HOME (${homedir()})`);
-});
-
-afterAll(async () => {
-  const { ACP_SCRATCH_ROOT } = await import("../../src/core/scratch-root.ts");
-  if (resolvesToLiveState(ACP_SCRATCH_ROOT)) throw liveRootError(`ACP_SCRATCH_ROOT (${ACP_SCRATCH_ROOT})`);
 });
 
 /**
