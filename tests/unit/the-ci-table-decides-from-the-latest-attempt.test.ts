@@ -169,7 +169,7 @@ describe("the CI table: what counts", () => {
       startedAt: "2026-12-30T00:29:36Z",
       completedAt: "2026-12-30T00:44:37Z",
       steps: 0,
-      runId: 52646150835, workflowId: null,
+      runId: 52646150835, workflowId: null, appId: null,
       url: "https://github.com/MongLong0214/agent-control-plane/actions/runs/52646150835/job/162919956047",
     });
   });

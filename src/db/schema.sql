@@ -4593,10 +4593,13 @@ CREATE TABLE IF NOT EXISTS work_items (
   vars_json     TEXT NOT NULL DEFAULT '{}',
   origin        TEXT UNIQUE,
   due_at        TEXT,
-  state         TEXT NOT NULL DEFAULT 'open' CHECK (state IN ('open','done','dropped')),
+  state         TEXT NOT NULL DEFAULT 'open' CHECK (state IN ('planned','open','done','dropped')),
   evidence      TEXT,
   created_at    TEXT NOT NULL,
   updated_at    TEXT NOT NULL,
+  goal_id       INTEGER REFERENCES work_goals(id),
+  rank          INTEGER,
+  issue_number  INTEGER,
   CHECK (state <> 'done' OR evidence IS NOT NULL),
   UNIQUE (repository_id, pr_number)
 );
@@ -4631,4 +4634,61 @@ CREATE TABLE IF NOT EXISTS work_effects (
   state      TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending','started','done','cancelled')),
   at         TEXT NOT NULL,
   UNIQUE (step_id, kind)
+);
+
+-- A CTO's question to the CEO, open until a later post in its room answers it (src/buzz/cto-question-reminders.ts).
+CREATE TABLE IF NOT EXISTS cto_questions (
+  event_id    TEXT PRIMARY KEY,
+  role_key    TEXT NOT NULL,
+  room        TEXT NOT NULL,
+  kind        TEXT NOT NULL,
+  guessed     INTEGER NOT NULL CHECK (guessed IN (0,1)),
+  asked_at    INTEGER NOT NULL,
+  text        TEXT NOT NULL,
+  asker       TEXT NOT NULL,
+  reminded_at TEXT,
+  reminders   INTEGER NOT NULL DEFAULT 0,
+  closed_at   TEXT,
+  closed_by   TEXT
+);
+CREATE INDEX IF NOT EXISTS cto_questions_open ON cto_questions(room) WHERE closed_at IS NULL;
+-- ---------------------------------------------------------------------------
+-- work_goals, work_unlinked_prs, work_board_sent, work_changes  (FLOW_ENGINE_PRD §9.1, v63)
+--   The roadmap's goals; the owner's open pull requests no item is linked to, as
+--   the last read of each repository left them; what the board last wrote per
+--   project (canvas, status) and since when its CTO works off the book, so a
+--   restart repeats none of it;
+--   and one line per change of an item, written in the change's own transaction,
+--   so `work brief --since <n>` never skips one that commits later.
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS work_goals (
+  id         INTEGER PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(project_id),
+  name       TEXT NOT NULL,
+  due_at     TEXT,
+  created_at TEXT NOT NULL,
+  UNIQUE (project_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS work_unlinked_prs (
+  repository_id TEXT PRIMARY KEY REFERENCES repositories(repository_id),
+  project_id    TEXT NOT NULL REFERENCES projects(project_id),
+  pulls_json    TEXT NOT NULL,
+  read_at       TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS work_board_sent (
+  project_id TEXT NOT NULL REFERENCES projects(project_id),
+  what       TEXT NOT NULL,
+  value      TEXT,
+  at         TEXT NOT NULL,
+  PRIMARY KEY (project_id, what)
+);
+
+CREATE TABLE IF NOT EXISTS work_changes (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  item_id    INTEGER NOT NULL REFERENCES work_items(id),
+  project_id TEXT NOT NULL REFERENCES projects(project_id),
+  at         TEXT NOT NULL,
+  line       TEXT NOT NULL
 );

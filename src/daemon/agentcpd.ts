@@ -47,6 +47,8 @@ import { processStartedAt } from "../core/process-identity.ts";
 import { BuzzAdapter, BuzzCliTransport } from "../buzz/buzz-adapter.ts";
 import type { BuzzBindChallenges } from "../buzz/buzz-bind-challenge.ts";
 import type { BuzzMentionSubscriberHandle } from "../buzz/buzz-mention-subscriber.ts";
+import { usableCanonicalSessions } from "../buzz/canonical-session-entries.ts";
+import { reportSkippedConfigEntries, type SkippedConfigEntry } from "../buzz/config-entries.ts";
 import type { OwnerIdentity } from "../ceo/owner-authority.ts";
 import { type Decision, allow, deny, isAcpError } from "../core/errors.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
@@ -99,6 +101,7 @@ import {
   wakeRoleHolder,
 } from "../buzz/buzz-daemon.ts";
 import { channelQueueDepsFor } from "../ingress/owner-message-ledger.ts";
+import { DiskClean, diskPorts, startDiskClean } from "../disk/disk-clean.ts";
 
 /** The exit status of a stop that could not confirm every worker git process group finished. */
 const STOP_INCOMPLETE_EXIT_CODE = 75;
@@ -1799,7 +1802,7 @@ export const startWorkSocket = async (
   cp: Pick<ControlPlane, "workService" | "stepDelivery" | "bindings">,
   stateDir: string,
   daemon: { lock: { held(): boolean } },
-  options: { requestTimeoutMs?: number } = {},
+  options: { requestTimeoutMs?: number; disk?: Pick<DiskClean, "handle"> } = {},
 ): Promise<LocalWorkListener> => {
   const socketPath = join(stateDir, "agentcpd.work.sock");
   const timeoutMs = options.requestTimeoutMs ?? DEFAULT_MCP_HANDSHAKE_TIMEOUT_MS;
@@ -1828,6 +1831,12 @@ export const startWorkSocket = async (
       (value) => {
         if (!daemon.lock.held()) return finish(deny(ReasonCode.DAEMON_LOCK_LOST, "daemon lock is not held for work requests", {}));
         const request = typeof value === "object" && value !== null ? (value as { method?: unknown; params?: unknown }) : {};
+        if (options.disk && typeof request.method === "string" && request.method.startsWith("disk.")) {
+          // A clean-up run takes as long as it takes; the request deadline is for the request arriving.
+          clearTimeout(timer);
+          return void options.disk.handle(request.method, request.params).then(finish, (error: unknown) =>
+            finish(deny(ReasonCode.INTERNAL_ERROR, "disk request failed", { error: error instanceof Error ? error.message : String(error) })));
+        }
         try {
           finish(cp.workService.handle(request.method, request.params));
         } catch (error) {
@@ -3397,16 +3406,16 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
   const missingCanonicalActivation = CANONICAL_ACTIVATION_VARS.filter(
     (name) => canonicalActivationValues[name].trim() === "",
   );
-  const canonicalActivationPresentCount = CANONICAL_ACTIVATION_VARS.length - missingCanonicalActivation.length;
-  if (canonicalActivationPresentCount > 0 && missingCanonicalActivation.length > 0) {
-    throw new Error(
-      `canonical self-claim activation is partially configured; missing: ${missingCanonicalActivation.join(", ")}`,
-    );
-  }
+  let canonicalActivationPresentCount = CANONICAL_ACTIVATION_VARS.length - missingCanonicalActivation.length;
+  // A configuration list with a bad entry is used without it, and the entry is reported once: the daemon still starts.
+  const skippedConfig: SkippedConfigEntry[] = [];
   // The existing shared transport channel does not activate canonical self-claim by itself.
   const canonicalBuzzChannelId = process.env["ACP_BUZZ_CHANNEL"]?.trim() ?? "";
-  if (canonicalActivationPresentCount > 0 && !canonicalBuzzChannelId) {
-    throw new Error("ACP_BUZZ_CHANNEL is required once canonical self-claim activation is fully configured");
+  if (canonicalActivationPresentCount > 0 && (missingCanonicalActivation.length > 0 || !canonicalBuzzChannelId)) {
+    const missing = [...missingCanonicalActivation, ...(canonicalBuzzChannelId ? [] : ["ACP_BUZZ_CHANNEL"])];
+    skippedConfig.push({ variable: "canonical self-claim activation", index: 0, count: 1,
+      reason: `partially configured, so canonical self-claim stays off; missing: ${missing.join(", ")}` });
+    canonicalActivationPresentCount = 0;
   }
 
   // One Gateway endpoint for every reader below and for the bootstrap runtime. One set to anything
@@ -3599,22 +3608,23 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
   let canonicalSessions: readonly CanonicalAdoptableSession[] | null = null;
   if (canonicalActivationPresentCount > 0) {
     try {
-      canonicalSessions = canonicalActivationValues["ACP_CANONICAL_SESSIONS_JSON"].trim() === "[]" ? [] : configuredCanonicalSessions(canonicalActivationValues["ACP_CANONICAL_SESSIONS_JSON"]);
       const canonicalRegistry = new CanonicalSessionRegistry(cp.db);
-      canonicalSessions = canonicalRegistry.effective(canonicalSessions);
-      const unregisteredEntryIndex = canonicalSessions.findIndex(
-        (entry) => cp.projects.get(entry.projectId) === null,
-      );
-      if (unregisteredEntryIndex !== -1) {
-        // This path's refusal shape: it names the variable and never its contents. The zero-based
-        // index and the entry count are what let an operator find the offending entry in the value
-        // they set, without this line quoting the project, the session or the actor it holds.
-        throw new Error(
-          `ACP_CANONICAL_SESSIONS_JSON is invalid: entry ${unregisteredEntryIndex} of ` +
-            `${canonicalSessions.length} names a project that is not registered`,
-        );
-      }
-      for (const entry of canonicalSessions) canonicalRegistry.grant({...entry,buzzAddress:entry.buzzAddress ?? canonicalBuzzChannelId},null);
+      // Entry by entry: one unregistered, malformed or conflicting entry is skipped and named, never the whole set.
+      const usable = usableCanonicalSessions(canonicalActivationValues["ACP_CANONICAL_SESSIONS_JSON"], {
+        registered: (projectId) => cp.projects.get(projectId) !== null,
+        conflicts: (entry) => { try { canonicalRegistry.effective([entry]); return false; } catch { return true; } },
+      });
+      skippedConfig.push(...usable.skipped);
+      canonicalSessions = canonicalRegistry.effective(usable.sessions).filter((entry) => {
+        try {
+          canonicalRegistry.grant({ ...entry, buzzAddress: entry.buzzAddress ?? canonicalBuzzChannelId }, null);
+          return true;
+        } catch {
+          skippedConfig.push({ variable: "ACP_CANONICAL_SESSIONS_JSON", index: usable.sessions.indexOf(entry), count: usable.sessions.length,
+            reason: "its entitlement could not be granted" });
+          return false;
+        }
+      });
     } catch (err) {
       // Nothing past this point has started yet: the session-launch channel and the control plane
       // are the two things open, and both are closed before the refusal leaves.
@@ -3626,6 +3636,7 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
       throw err;
     }
   }
+  reportSkippedConfigEntries(skippedConfig, cp.audit);
 
   const buzzTransport = new BuzzCliTransport(
     process.env["ACP_BUZZ_BINARY"] ?? "buzz",
@@ -3693,6 +3704,7 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
 
   let operator: LocalOperatorListener | null = null;
   let work: LocalWorkListener | null = null;
+  let diskClean: { stop(): void } | null = null;
   let canonicalSelfClaim: CanonicalSelfClaimListener | null = null;
   let adoptedCeoTools: CanonicalSelfClaimListener | null = null;
   let hermesAutoAdoptionTimer: NodeJS.Timeout | null = null;
@@ -3715,6 +3727,7 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
       const stopped = await gracefulStop(startTracker, {
         closeListeners: async () => {
           if (hermesAutoAdoptionTimer) clearInterval(hermesAutoAdoptionTimer);
+          diskClean?.stop();
           buzzMentionSubscriber?.close();
           await buzzMessageIngress?.close();
           await buzzActorIngress?.close();
@@ -3919,8 +3932,13 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
     }
     listeners = await startDaemonMcpListeners(cp, stateDir, mcpToken, daemon);
     // After the wake port exists, so a step a request queues rings its holder's window at once.
-    work = await startWorkSocket(cp, stateDir, daemon);
+    const disk = new DiskClean({
+      db: cp.db, ports: diskPorts(stateDir), clean: (checkout) => cp.workSettings.forCheckout(checkout).clean,
+      gh: cp.config.ghProgram ?? null, ledger: cp.work,
+    });
+    work = await startWorkSocket(cp, stateDir, daemon, { disk });
     process.stdout.write("work socket started\n");
+    diskClean = startDiskClean(disk);
     // O4b B' — only now, after `daemon.start()` has passed the database admission, does the daemon check
     // in the raw-Mach launch service that hands driven turns their credential. A #738 database refusal
     // exits the process above, before this line, so a daemon that deliberately stopped is never checked
@@ -4079,9 +4097,15 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
         );
         // And per adopted CTO, against its own identity's rooms rather than the union: an entry may
         // name a room of its own, and the union cannot say which identity hears it.
-        if (canonicalSessions !== null) {
-          assertCanonicalRoomsAreSubscribed(canonicalSessions, canonicalBuzzChannelId, subscribedBuzzRooms);
-        }
+        // One entry whose room no identity hears is reported, not a refused start.
+        (canonicalSessions ?? []).forEach((entry, index, all) => {
+          try {
+            assertCanonicalRoomsAreSubscribed([entry], canonicalBuzzChannelId, subscribedBuzzRooms);
+          } catch (err) {
+            reportSkippedConfigEntries([{ variable: "ACP_CANONICAL_SESSIONS_JSON", index, count: all.length,
+              reason: `kept, but its room is not heard: ${err instanceof Error ? err.message : String(err)}` }], cp.audit);
+          }
+        });
       }
     }
     // #1441, #1442, #1445 — rows the removed routes left behind stay as they are until `agentcpd-state expire-stale`

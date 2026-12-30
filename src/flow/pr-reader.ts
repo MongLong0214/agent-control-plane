@@ -1,19 +1,29 @@
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+
+import { z } from "zod";
+
 import type { Clock } from "../core/clock.ts";
 import { parseGitHubIdentity } from "../core/ids.ts";
 import type { AuditLog } from "../db/audit.ts";
 import type { Db } from "../db/database.ts";
 import { Role, roleKeyFor } from "../domain/types.ts";
-import { ciVerdict, type FailedCheck, type PullRequest } from "./ci-verdict.ts";
-import { nodeOf, type Flow } from "./flow-file.ts";
-import type { GitHub, RepositoryState } from "./github-state.ts";
-import type { Flows, PrObservation, WorkLedger } from "./ledger.ts";
-import type { WorkSettings } from "./project-settings.ts";
+import { ciVerdict, type Check, type FailedCheck, type PullRequest } from "./ci-verdict.ts";
+import { defaultFlowsDir, nodeOf, parseFlow, type Flow } from "./flow-file.ts";
+import { ENGINE_VARS_KEY, flowProblems } from "./flow-source.ts";
+import type { ConfigEntry, GhExec, GitHub, Read, RepositoryState } from "./github-state.ts";
+import type { Flows, PrObservation, WorkItem, WorkLedger } from "./ledger.ts";
+import { settingsProblem, type WorkSettings } from "./project-settings.ts";
+import { defaultConfigDir, syncCopy, type BrokenFile } from "./repo-config.ts";
 
 /**
  * The pass that moves items on what GitHub shows (docs/prd/FLOW_ENGINE_PRD.md §6.6, §8, §9). For one repository it reads
- * the state once and then, from that state alone: links a pull request to the item its `w<number>` names, observes every
- * open item's pull request, starts again a run whose job never got a runner, adopts the owner's pull request that names no
- * item, and tells the owner of a dropped item's pull request merged later.
+ * the state once and then, from that state alone: keeps the copy of `.agent-control-plane/` on the default branch, links a
+ * pull request of the owner's to the item its `w<number>` names (one merged since the last read too), observes every open
+ * item's pull request, starts again a run whose job never got a runner, adopts the owner's pull request that names no item,
+ * tells the owner of a dropped item's pull request merged after the drop, and gives the CTO an item when the default branch
+ * turns red.
  *
  * An answer GitHub did not give moves nothing: a read that fails or is partial changes nothing and is read again at the next
  * pass. One item, pull request or repository that cannot be read or observed does not hold back the others; each problem is
@@ -25,25 +35,146 @@ export interface RepositoryToRead {
   projectId: string;
   owner: string;
   name: string;
+  /** Read only because an open item names it: its items are followed, but nothing new is made from it. */
+  follow: boolean;
+}
+
+/** The tip of a repository's default branch and the checks of that commit; null for a repository with no commit. */
+export interface BranchTip {
+  branch: string;
+  sha: string;
+  /** At most the first 100; a failure among them is a failure. */
+  checks: Check[];
+}
+
+export interface TipReader {
+  defaultBranchTip(owner: string, name: string, signal?: AbortSignal): Promise<Read<BranchTip | null>>;
 }
 
 const DROPPED_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
+/** How far GitHub's clock and this one may be apart, and a read's start from the moment GitHub answered it. */
+const SKEW_MS = 5 * 60 * 1000;
 const LOG_CHARACTERS = 6_000;
 /** GitHub's `run_attempt` up to which a run whose job got no runner is started again: two extra tries (§8). */
 const LAST_RERUN_ATTEMPT = 2;
 /** How many times one pass observes one item: an item that moved into a wait is observed again with the same state. */
 const ROUNDS = 6;
+/** GitHub works `mergeable` out after a read: a pull request where only that stands before `pass` is read again. */
+const MERGEABLE_READS = 3;
+const MERGEABLE_PAUSE_MS = 5_000;
 
 /**
- * The item a pull request names: `w<number>` as a whole word in its branch, else the one number its body has. A body that
- * names several items is about them, not of one of them, and names none.
+ * The item a pull request names: `w<number>` as a whole word in its branch, else the one number its body names on a line
+ * of its own, as `w12` or `Work: w12`. A number used as an example in the text names nothing, and a body that names
+ * several items is about them, not of one of them, and names none.
  */
 export const itemNamed = (pull: Pick<PullRequest, "headRefName" | "body">): number | null => {
   const inBranch = /\bw(\d+)\b/u.exec(pull.headRefName);
   if (inBranch) return Number(inBranch[1]);
-  const inBody = new Set([...pull.body.matchAll(/\bw(\d+)\b/gu)].map((named) => Number(named[1])));
+  const inBody = new Set(pull.body.split(/\r?\n/u).flatMap((line) => {
+    const named = /^\s*(?:work:\s*)?w(\d+)\s*$/iu.exec(line);
+    return named ? [Number(named[1])] : [];
+  }));
   return inBody.size === 1 ? [...inBody][0]! : null;
 };
+
+/**
+ * Why a file of `.agent-control-plane/` does not read, or null: what `FlowSource` and `ProjectSettings` would refuse, so the
+ * copy keeps only what they can use. A flow's briefs must be among `paths` or shipped.
+ */
+export const configProblem = (path: string, text: string | null, paths: ReadonlySet<string>): string | null => {
+  if (text === null) return "it is not text, or too large to be read";
+  if (path === "work.yaml") return settingsProblem(text);
+  if (!path.endsWith(".yaml")) return null;
+  const name = path.slice("flows/".length, -".yaml".length);
+  const parsed = parseFlow(text);
+  if (!parsed.ok) return parsed.problems.join("; ");
+  const problems = [
+    ...flowProblems(parsed.flow, name),
+    ...Object.entries(parsed.flow.nodes).flatMap(([node, def]) =>
+      def.kind === "task" && !paths.has(`flows/${def.brief}`) && !existsSync(join(defaultFlowsDir(), def.brief)) ? [`${node}: brief ${def.brief} does not exist`] : []),
+  ];
+  return problems.length > 0 ? problems.join("; ") : null;
+};
+
+const TIP_QUERY = `query($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) {
+    defaultBranchRef { name target { ... on Commit { oid statusCheckRollup { contexts(first: 100) { nodes {
+      __typename
+      ... on CheckRun { name status conclusion startedAt completedAt detailsUrl steps(first: 1) { totalCount } checkSuite { app { databaseId } workflowRun { databaseId workflow { databaseId } } } }
+      ... on StatusContext { context state createdAt targetUrl }
+    } } } } } }
+  }
+}`;
+
+const tipAnswer = z.object({
+  data: z.object({
+    repository: z.object({
+      defaultBranchRef: z.object({
+        name: z.string(),
+        target: z.object({
+          oid: z.string().min(1),
+          statusCheckRollup: z.object({ contexts: z.object({ nodes: z.array(z.record(z.string(), z.unknown())) }) }).nullable(),
+        }),
+      }).nullable(),
+    }),
+  }),
+});
+
+const text = (value: unknown): string | null => (typeof value === "string" ? value : null);
+const int = (value: unknown): number | null => (typeof value === "number" && Number.isSafeInteger(value) ? value : null);
+
+const tipCheckOf = (node: Record<string, unknown>): Check | null => {
+  if (node["__typename"] === "StatusContext") {
+    const context = text(node["context"]);
+    const state = text(node["state"]);
+    return context === null || state === null ? null : { kind: "status", context, state, createdAt: text(node["createdAt"]), url: text(node["targetUrl"]) };
+  }
+  const name = text(node["name"]);
+  const status = text(node["status"]);
+  if (node["__typename"] !== "CheckRun" || name === null || status === null) return null;
+  const suite = node["checkSuite"] as { app?: { databaseId?: unknown } | null; workflowRun?: { databaseId?: unknown; workflow?: { databaseId?: unknown } | null } | null } | null | undefined;
+  const run = suite?.workflowRun;
+  return {
+    kind: "check",
+    name,
+    status,
+    conclusion: text(node["conclusion"]),
+    startedAt: text(node["startedAt"]),
+    completedAt: text(node["completedAt"]),
+    steps: int((node["steps"] as { totalCount?: unknown } | null | undefined)?.totalCount),
+    runId: int(run?.databaseId),
+    workflowId: int(run?.workflow?.databaseId),
+    appId: int(suite?.app?.databaseId),
+    url: text(node["detailsUrl"]),
+  };
+};
+
+/** The default branch's tip through `gh api graphql`, one call. */
+export const ghTipReader = (exec: GhExec): TipReader => ({
+  async defaultBranchTip(owner, name, signal) {
+    const result = await exec(
+      ["api", "graphql", "-f", `query=${TIP_QUERY}`, "-f", `owner=${owner}`, "-f", `name=${name}`],
+      { timeoutMs: 60_000, maxBytes: 8 * 1024 * 1024, ...(signal === undefined ? {} : { signal }) },
+    );
+    if (result.failure !== null) return { ok: false, reason: result.failure };
+    if (result.code !== 0) return { ok: false, reason: `gh exited ${result.code ?? "by a signal"}: ${(result.stderr || result.stdout).trim().split("\n")[0]?.slice(0, 300) ?? ""}` };
+    let parsed: ReturnType<typeof tipAnswer.safeParse>;
+    try {
+      parsed = tipAnswer.safeParse(JSON.parse(result.stdout));
+    } catch {
+      return { ok: false, reason: "the answer is not JSON" };
+    }
+    if (!parsed.success) return { ok: false, reason: "the answer has no default branch" };
+    const ref = parsed.data.data.repository.defaultBranchRef;
+    if (ref === null) return { ok: true, value: null };
+    const checks = (ref.target.statusCheckRollup?.contexts.nodes ?? []).flatMap((node) => {
+      const check = tipCheckOf(node);
+      return check === null ? [] : [check];
+    });
+    return { ok: true, value: { branch: ref.name, sha: ref.target.oid, checks } };
+  },
+});
 
 const leadsToCi = (flow: Flow, next: Record<string, string>): boolean =>
   Object.values(next).some((target) => {
@@ -53,6 +184,9 @@ const leadsToCi = (flow: Flow, next: Record<string, string>): boolean =>
 
 const messageOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
+/** Whole seconds: GitHub gives commit and merge times to the second. */
+const second = (iso: string): number => Math.floor(Date.parse(iso) / 1000);
+
 interface Pass {
   repo: RepositoryToRead;
   where: string;
@@ -60,6 +194,10 @@ interface Pass {
   settings: WorkSettings;
   moved: boolean;
   observed: Set<number>;
+  /** The open step of each item when the read began: a step opened after that learns nothing of its head from the read. */
+  stepsAtRead: Map<number, string>;
+  /** Every pull request that could be linked was linked without an error: what merged before the read need not be read again. */
+  clean: boolean;
 }
 
 export class PrReader {
@@ -68,31 +206,49 @@ export class PrReader {
   readonly #audit: AuditLog;
   readonly #ledger: WorkLedger;
   readonly #flows: Flows;
-  readonly #settings: (projectId: string) => WorkSettings;
+  readonly #settings: (repositoryId: string) => WorkSettings;
   readonly #delivery: { deliverOpenSteps(): unknown };
   readonly #github: GitHub | null;
+  readonly #tips: TipReader | null;
+  readonly #configDir: string | null;
+  readonly #pause: (ms: number, signal: AbortSignal) => Promise<void>;
   readonly #onProblem: (problem: string) => void;
   #started = false;
   #stopped = false;
   #abort = new AbortController();
   readonly #slots = new Map<string, { again: boolean; done: Promise<void> }>();
-  /** How many reads in a row could not find a pull request an open item has, by `<repository>#<number>`. */
-  readonly #misses = new Map<string, number>();
+  /** Reads in a row that could not find the pull request an item has, by `<repository>#<number>`, counted for that item. */
+  readonly #misses = new Map<string, { item: number; count: number }>();
+  /** The last head of each item's open step seen by a read that began after the step opened. */
+  readonly #seen = new Map<number, { step: string; head: string }>();
   /** What each problem was last reported as, so a problem that stays is not reported again on every pass. */
   readonly #reported = new Map<string, string>();
 
-  constructor({ db, clock, audit, ledger, flows, settings, delivery, github, onProblem = (problem) => process.stderr.write(`work: ${problem}\n`) }: {
+  constructor({
+    db, clock, audit, ledger, flows, settings, delivery, github, tips = null, configDir = defaultConfigDir(db),
+    pause = (ms, signal) => sleep(ms, undefined, { signal }).catch(() => undefined),
+    onProblem = (problem) => process.stderr.write(`work: ${problem}\n`),
+  }: {
     db: Db;
     clock: Clock;
     audit: AuditLog;
     ledger: WorkLedger;
     flows: Flows;
-    settings: (projectId: string) => WorkSettings;
+    /** A repository's own settings, by repository id. */
+    settings: (repositoryId: string) => WorkSettings;
     delivery: { deliverOpenSteps(): unknown };
     /** Null reads nothing: a control plane that is not the daemon's has no `gh` to run. */
     github: GitHub | null;
+    /** Reads the default branch's tip; null watches no default branch. */
+    tips?: TipReader | null;
+    /** Where the copies of `.agent-control-plane/` from each default branch are kept; null keeps none. */
+    configDir?: string | null;
+    /** The wait before a pull request is read again; a stop ends it. */
+    pause?: (ms: number, signal: AbortSignal) => Promise<void>;
     onProblem?: (problem: string) => void;
   }) {
+    this.#tips = tips;
+    this.#pause = pause;
     this.#db = db;
     this.#clock = clock;
     this.#audit = audit;
@@ -101,6 +257,7 @@ export class PrReader {
     this.#settings = settings;
     this.#delivery = delivery;
     this.#github = github;
+    this.#configDir = configDir;
     this.#onProblem = onProblem;
   }
 
@@ -120,11 +277,11 @@ export class PrReader {
     await Promise.allSettled([...this.#slots.values()].map((slot) => slot.done));
   }
 
-  /** A pass for every repository read. */
+  /** A pass for every repository read, and a read of the flows and settings of every other primary one. */
   async readAll(): Promise<void> {
     let repositories: RepositoryToRead[];
     try {
-      repositories = this.repositories();
+      repositories = [...this.repositories(), ...this.#configOnly()];
     } catch (error) {
       this.#report("repositories", `the repositories to read could not be listed: ${messageOf(error)}`);
       return;
@@ -138,7 +295,8 @@ export class PrReader {
     const wanted = repository.toLowerCase();
     let found: RepositoryToRead | undefined;
     try {
-      found = this.repositories().find((repo) => repo.repositoryId === repository || `${repo.owner}/${repo.name}`.toLowerCase() === wanted);
+      found = [...this.repositories(), ...this.#configOnly()]
+        .find((repo) => repo.repositoryId === repository || `${repo.owner}/${repo.name}`.toLowerCase() === wanted);
     } catch (error) {
       this.#report("repositories", `the repositories to read could not be listed: ${messageOf(error)}`);
     }
@@ -200,24 +358,51 @@ export class PrReader {
 
   /**
    * The repositories read: the primary ones, with a GitHub remote, of projects neither retired nor suspended that have an
-   * ACTIVE CTO binding or whose settings name the project whose CTO does their work.
+   * ACTIVE CTO binding or whose settings name the project whose CTO does their work; and every repository an open item
+   * names, whatever its project, role or binding, so a merge is seen while nobody holds the CTO role (`follow`).
    */
   repositories(): RepositoryToRead[] {
-    const rows = this.#db.all<{ repository_id: string; identity: string; project_id: string }>(
+    const watched = this.#primaries().filter((row) => {
+      const cto = this.#db.get("SELECT 1 FROM assignments WHERE role_key = ? AND status = 'ACTIVE'", [
+        roleKeyFor(Role.PRIMARY_CTO, { projectId: row.projectId }),
+      ]) !== undefined;
+      return cto || this.#settings(row.repositoryId).cto !== null;
+    });
+    const named = this.#db.all<{ repository_id: string; identity: string; project_id: string }>(
+      `SELECT r.repository_id, r.identity,
+              COALESCE(r.project_id, (SELECT i.project_id FROM work_items i WHERE i.repository_id = r.repository_id AND i.state = 'open' ORDER BY i.id LIMIT 1)) AS project_id
+         FROM repositories r
+        WHERE EXISTS (SELECT 1 FROM work_items i WHERE i.repository_id = r.repository_id AND i.state = 'open')
+        ORDER BY r.created_at, r.repository_id`,
+    ).flatMap((row) => {
+      const remote = parseGitHubIdentity(row.identity);
+      if (!remote || watched.some((one) => one.repositoryId === row.repository_id)) return [];
+      return [{ repositoryId: row.repository_id, projectId: row.project_id, owner: remote.owner, name: remote.repo, follow: true }];
+    });
+    return [...watched, ...named];
+  }
+
+  /** The registered primary GitHub repositories of projects neither retired nor suspended. */
+  #primaries(): RepositoryToRead[] {
+    return this.#db.all<{ repository_id: string; identity: string; project_id: string }>(
       `SELECT r.repository_id, r.identity, r.project_id FROM repositories r JOIN projects p ON p.project_id = r.project_id
         WHERE r.repository_role = 'primary' AND r.retired_at IS NULL AND r.registration = 'REGISTERED'
           AND p.retired_at IS NULL AND p.suspended = 0
         ORDER BY r.created_at, r.repository_id`,
-    );
-    return rows.flatMap((row) => {
+    ).flatMap((row) => {
       const remote = parseGitHubIdentity(row.identity);
-      if (!remote) return [];
-      const cto = this.#db.get("SELECT 1 FROM assignments WHERE role_key = ? AND status = 'ACTIVE'", [
-        roleKeyFor(Role.PRIMARY_CTO, { projectId: row.project_id }),
-      ]) !== undefined;
-      if (!cto && this.#settings(row.project_id).cto === null) return [];
-      return [{ repositoryId: row.repository_id, projectId: row.project_id, owner: remote.owner, name: remote.repo }];
+      return remote ? [{ repositoryId: row.repository_id, projectId: row.project_id, owner: remote.owner, name: remote.repo, follow: false }] : [];
     });
+  }
+
+  /**
+   * The primary repositories not read for their pull requests: only their flows and settings are, so a `cto:` added on the
+   * default branch is seen. None when no copies are kept.
+   */
+  #configOnly(): RepositoryToRead[] {
+    if (this.#configDir === null) return [];
+    const read = new Set(this.repositories().map((repo) => repo.repositoryId));
+    return this.#primaries().filter((repo) => !read.has(repo.repositoryId));
   }
 
   // ---- one pass -----------------------------------------------------------------------------------------------------
@@ -226,23 +411,40 @@ export class PrReader {
     const github = this.#github!;
     const problem = `read:${repositoryId}`;
     let pass: Omit<Pass, "state">;
-    let numbers: number[];
+    let rows: { id: number; pr_number: number }[];
     let attachedAt: string;
+    let since: string | null;
+    let lastRead: string | null;
+    let readStart: string;
     try {
       const repo = this.repositories().find((one) => one.repositoryId === repositoryId);
-      if (!repo) return;
-      pass = { repo, where: `${repo.owner}/${repo.name}`, settings: this.#settings(repo.projectId), moved: false, observed: new Set() };
+      if (!repo) {
+        const only = this.#configOnly().find((one) => one.repositoryId === repositoryId);
+        if (only) await this.#configPass(only);
+        return;
+      }
+      pass = {
+        repo, where: `${repo.owner}/${repo.name}`, settings: this.#settings(repo.repositoryId), moved: false, observed: new Set(), stepsAtRead: new Map(), clean: true,
+      };
       attachedAt = this.#attachedAt(repo);
-      numbers = this.#db.all<{ pr_number: number }>(
-        `SELECT DISTINCT pr_number FROM work_items WHERE repository_id = ? AND pr_number IS NOT NULL
-            AND (state = 'open' OR (state = 'dropped' AND updated_at >= ?)) ORDER BY pr_number`,
+      rows = this.#db.all<{ id: number; pr_number: number }>(
+        `SELECT id, pr_number FROM work_items WHERE repository_id = ? AND pr_number IS NOT NULL
+            AND (state = 'open' OR (state = 'dropped' AND updated_at >= ?)) ORDER BY pr_number, id`,
         [repositoryId, new Date(this.#clock.now().getTime() - DROPPED_WINDOW_MS).toISOString()],
-      ).map((row) => row.pr_number);
+      );
+      lastRead = this.#db.get<{ read_at: string }>("SELECT read_at FROM work_unlinked_prs WHERE repository_id = ?", [repositoryId])?.read_at ?? null;
+      since = this.#mergedSince(repositoryId, lastRead);
+      for (const step of this.#db.all<{ item_id: number; id: string }>(
+        "SELECT s.item_id, s.id FROM work_steps s JOIN work_items i ON i.id = s.item_id WHERE i.repository_id = ? AND s.ended_at IS NULL",
+        [repositoryId],
+      )) pass.stepsAtRead.set(step.item_id, step.id);
+      readStart = this.#clock.nowIso();
     } catch (error) {
       this.#report(problem, `repository ${repositoryId} could not be prepared for a read, which is tried again at the next pass: ${messageOf(error)}`);
       return;
     }
-    const read = await github.readRepository(pass.repo.owner, pass.repo.name, numbers, this.#abort.signal);
+    const numbers = [...new Set(rows.map((row) => row.pr_number))];
+    const read = await github.readRepository(pass.repo.owner, pass.repo.name, numbers, this.#abort.signal, { mergedSince: since, config: this.#configDir !== null });
     if (this.#stopped) return;
     if (!read.ok) {
       this.#report(problem, `${pass.where} could not be read, so nothing moved; it is read again at the next pass: ${read.reason}`);
@@ -250,15 +452,26 @@ export class PrReader {
     }
     this.#clear(problem);
     const full: Pass = { ...pass, state: read.value };
-    for (const number of numbers) {
-      const key = `${repositoryId}#${number}`;
-      if (read.value.missing.includes(number)) this.#misses.set(key, (this.#misses.get(key) ?? 0) + 1);
-      else this.#misses.delete(key);
+    this.#countMisses(repositoryId, rows, read.value.missing);
+    for (const number of read.value.pulls.keys()) {
+      const why = read.value.unchecked.get(number);
+      if (why === undefined) this.#clear(`unchecked:${repositoryId}#${number}`);
+      else this.#report(`unchecked:${repositoryId}#${number}`, `${why}; PR ${number} of ${full.where} waits at ci until they read`);
+    }
+    const config = read.value.config;
+    if (config !== null) {
+      await this.#syncConfig(full, () => Promise.resolve({ ok: true as const, value: config }));
+      if (this.#stopped) return;
+      full.settings = this.#settings(repositoryId);
     }
     await this.#link(full);
     await this.#observeAll(full);
-    await this.#adopt(full, attachedAt);
+    if (!full.repo.follow) await this.#adopt(full, attachedAt);
     this.#tell(full);
+    if (!full.repo.follow && this.#tips !== null) await this.#watchTip(full);
+    // Merged pull requests are read again from where this read began only when every one this read gave was linked.
+    const readAt = full.clean && read.value.mergedComplete ? readStart : lastRead ?? since ?? readStart;
+    if (!this.#stopped) this.#keepUnlinked(full, readAt);
     if (full.moved && !this.#stopped) {
       try {
         this.#delivery.deliverOpenSteps();
@@ -266,6 +479,35 @@ export class PrReader {
       } catch (error) {
         this.#report("delivery", `the delivery pass after an observation failed and is retried on the next pass: ${messageOf(error)}`);
       }
+    }
+  }
+
+  /**
+   * From when merged pull requests are read: since the last good read began, and not before the oldest open item with no
+   * pull request was made, each less the clocks' skew; null when no open item could be linked to one.
+   */
+  #mergedSince(repositoryId: string, lastRead: string | null): string | null {
+    const oldest = this.#db.get<{ at: string | null }>(
+      "SELECT MIN(created_at) AS at FROM work_items WHERE repository_id = ? AND state = 'open' AND pr_number IS NULL",
+      [repositoryId],
+    )?.at;
+    if (typeof oldest !== "string") return null;
+    const from = Math.max(Date.parse(oldest), lastRead === null ? Number.NEGATIVE_INFINITY : Date.parse(lastRead));
+    return new Date(from - SKEW_MS).toISOString();
+  }
+
+  /** Counts each missing pull request for the item that has it; a count starts anew with another item or after a read finds it. */
+  #countMisses(repositoryId: string, rows: readonly { id: number; pr_number: number }[], missing: readonly number[]): void {
+    const asked = new Set(rows.map((row) => `${repositoryId}#${row.pr_number}`));
+    for (const key of this.#misses.keys()) if (key.startsWith(`${repositoryId}#`) && !asked.has(key)) this.#misses.delete(key);
+    for (const row of rows) {
+      const key = `${repositoryId}#${row.pr_number}`;
+      if (!missing.includes(row.pr_number)) {
+        this.#misses.delete(key);
+        continue;
+      }
+      const before = this.#misses.get(key);
+      this.#misses.set(key, { item: row.id, count: before?.item === row.id ? before.count + 1 : 1 });
     }
   }
 
@@ -286,20 +528,96 @@ export class PrReader {
     return at;
   }
 
-  /** An open pull request linked to no item, whose `w<number>` names an open item of this repository with no PR, is linked to it. */
-  async #link(pass: Pass): Promise<void> {
-    for (const number of pass.state.open) {
+  // ---- flows and settings from the default branch ---------------------------------------------------------------------
+
+  /** A repository read only for its flows and settings; once those name a CTO, its pull requests are read at once. */
+  async #configPass(repo: RepositoryToRead): Promise<void> {
+    const pass: Pass = {
+      repo, where: `${repo.owner}/${repo.name}`, settings: this.#settings(repo.repositoryId), moved: false, observed: new Set(), stepsAtRead: new Map(), clean: true,
+      state: { viewer: "", open: [], merged: [], mergedComplete: true, pulls: new Map(), missing: [], unchecked: new Map(), config: null },
+    };
+    await this.#syncConfig(pass, () => this.#github!.readConfig(repo.owner, repo.name, this.#abort.signal));
+    if (!this.#stopped && this.repositories().some((one) => one.repositoryId === repo.repositoryId)) await this.#pass(repo.repositoryId);
+  }
+
+  /**
+   * Brings the repository's copy of `.agent-control-plane/` to its default branch, fetching only what changed. A file that
+   * does not read keeps its last good version; it is reported once and its CTO gets an item to fix it, once per version.
+   */
+  async #syncConfig(pass: Pass, entries: () => Promise<Read<ConfigEntry[]>>): Promise<void> {
+    const key = `config:${pass.repo.repositoryId}`;
+    const kept = "the last good copy stays in use, or the shipped flows while there is none";
+    try {
+      const listed = await entries();
       if (this.#stopped) return;
+      const synced = !listed.ok ? listed : await syncCopy({
+        configDir: this.#configDir!,
+        repositoryId: pass.repo.repositoryId,
+        entries: listed.value,
+        fetch: (oids) => this.#github!.readBlobs(pass.repo.owner, pass.repo.name, oids, this.#abort.signal),
+        problem: configProblem,
+      });
+      if (this.#stopped) return;
+      if (!synced.ok) {
+        this.#report(key, `the flows and settings of ${pass.where} could not be read from its default branch; ${kept}: ${synced.reason}`);
+        return;
+      }
+      this.#clear(key);
+      for (const broken of synced.value.broken) this.#tellBroken(pass, broken);
+    } catch (error) {
+      this.#report(key, `the flows and settings of ${pass.where} could not be kept from its default branch; ${kept}: ${messageOf(error)}`);
+    }
+  }
+
+  #tellBroken(pass: Pass, broken: BrokenFile): void {
+    const file = `.agent-control-plane/${broken.path}`;
+    const instead = broken.kept ? "its last good version stays in use" : "it is left out, so what ACP ships stands in";
+    this.#report(`config:${pass.repo.repositoryId}:${broken.path}`, `${file} on the default branch of ${pass.where} does not read, and ${instead}: ${broken.problem}`);
+    const key = `config-item:${pass.repo.repositoryId}:${broken.path}`;
+    try {
+      const added = this.#ledger.add({
+        projectId: this.#settings(pass.repo.repositoryId).cto ?? pass.repo.projectId,
+        title: `${file} of ${pass.where} does not read`,
+        request: `${file} on the default branch of ${pass.where} (blob ${broken.oid.slice(0, 12)}) does not read, and ${instead}. Make it read again.\n\n${broken.problem}`,
+        flow: "code",
+        repositoryId: pass.repo.repositoryId,
+        origin: `broken:${pass.where}:${broken.path}:${broken.oid}`,
+      });
+      if (!added.allowed) this.#report(key, `the CTO could not be given an item for ${file} of ${pass.where}: ${added.message}`);
+      else {
+        this.#clear(key);
+        pass.moved = true;
+      }
+    } catch (error) {
+      this.#report(key, `the CTO could not be given an item for ${file} of ${pass.where}: ${messageOf(error)}`);
+    }
+  }
+
+  // ---- pull requests --------------------------------------------------------------------------------------------------
+
+  /**
+   * A pull request of the owner's, open or merged since the last read, linked to no item or to a dropped one, whose
+   * `w<number>` names an open item of this repository with no PR, is linked to it (§3, §8). A merged one only when it merged
+   * after the item was made. A stranger's, or one whose author cannot be read, is left alone.
+   */
+  async #link(pass: Pass): Promise<void> {
+    for (const number of [...pass.state.open, ...pass.state.merged]) {
+      if (this.#stopped) return;
+      const pull = pass.state.pulls.get(number);
+      if (!pull || pull.author === null || pull.author !== pass.state.viewer) continue;
       const key = `link:${pass.repo.repositoryId}#${number}`;
       try {
-        if (this.#ledger.itemForPr(pass.repo.repositoryId, number)) continue;
-        const named = itemNamed(pass.state.pulls.get(number)!);
+        const holder = this.#ledger.itemForPr(pass.repo.repositoryId, number);
+        if (holder && holder.state !== "dropped") continue;
+        const named = itemNamed(pull);
         if (named === null) continue;
         const item = this.#ledger.get(named);
-        if (!item || item.state !== "open" || item.repositoryId !== pass.repo.repositoryId || item.pr !== null) continue;
-        await this.#observe(pass, item.id, number);
-        this.#clear(key);
+        if (!item || item.state !== "open" || item.repositoryId !== pass.repo.repositoryId || item.pr !== null || item.id === holder?.id) continue;
+        if (pull.state === "MERGED" && typeof pull.mergedAt === "string" && Date.parse(pull.mergedAt) < Date.parse(item.createdAt) - SKEW_MS) continue;
+        if (await this.#observe(pass, item.id, number)) this.#clear(key);
+        else pass.clean = false;
       } catch (error) {
+        pass.clean = false;
         this.#report(key, `PR ${number} of ${pass.where} could not be linked, which is tried again at the next pass: ${messageOf(error)}`);
       }
     }
@@ -319,31 +637,43 @@ export class PrReader {
   /**
    * Observes one item's pull request, again while the observation moves it: an item that moved into a wait sees the state
    * just read, so CI that finished during the build does not stop it there (§13.2). `linking` is the number to link it to.
+   * Answers whether it was observed, nothing refused or failed.
    */
-  async #observe(pass: Pass, id: number, linking: number | null): Promise<void> {
+  async #observe(pass: Pass, id: number, linking: number | null): Promise<boolean> {
     pass.observed.add(id);
     const key = `item:${pass.repo.repositoryId}:w${id}`;
     try {
       let restarted = false;
+      let settled = false;
       for (let round = 0; round < ROUNDS && !this.#stopped; round += 1) {
         const item = this.#ledger.get(id);
         if (!item || item.state !== "open") break;
         const number = item.pr ?? (round === 0 ? linking : null);
         if (number === null) break;
-        const pull = pass.state.pulls.get(number);
+        let pull = pass.state.pulls.get(number);
+        if (pull && !settled) {
+          settled = true;
+          pull = await this.#settleMergeable(pass, pull);
+          if (this.#stopped) return true;
+        }
         let observation: PrObservation;
+        const miss = this.#misses.get(`${pass.repo.repositoryId}#${number}`);
         if (pull) {
+          // A new head on an open pull request is news of the step (§9): the time it was first seen is kept.
+          if (pull.state === "OPEN") this.#ledger.noteHead(id, pull.headRefOid);
           const reading = ciVerdict(pull, { ciNone: pass.settings.ci === "none" });
           observation = { pr: number, head: pull.headRefOid, draft: pull.isDraft, verdict: reading.verdict };
           if (reading.verdict === "unstarted" && !restarted) {
             restarted = true;
             await this.#rerun(pass, pull, reading.unstarted);
           }
-          // The log is fetched only when the item moves on it.
-          if (reading.verdict === "fail" && this.#ledger.wouldMove(id, observation)) observation.log = await this.#log(pass, reading.failed);
-          if (this.#stopped) return;
-        } else if ((this.#misses.get(`${pass.repo.repositoryId}#${number}`) ?? 0) >= 2) {
-          // Two reads in a row could not find it.
+          const node = this.#openNode(item);
+          if (node?.kind === "task" && reading.verdict !== "merged" && reading.verdict !== "closed" && !this.#judgeHead(pass, item, pull)) break;
+          // The log is fetched only when a wait closes on the failure: that is where it is kept.
+          if (reading.verdict === "fail" && node?.kind === "wait" && this.#ledger.wouldMove(id, observation)) observation.log = await this.#log(pass, reading.failed);
+          if (this.#stopped) return true;
+        } else if (miss?.item === id && miss.count >= 2) {
+          // Two reads in a row could not find it, since it became this item's.
           observation = { pr: number, head: "", draft: false, verdict: "closed" };
         } else {
           break;
@@ -352,14 +682,124 @@ export class PrReader {
         const observed = this.#ledger.observePr(id, observation);
         if (!observed.allowed) {
           this.#report(key, `w${id} did not take what ${pass.where} shows of PR ${number}, and is observed again at the next pass: ${observed.message}`);
-          return;
+          return false;
         }
         if (`${observed.value.state}:${observed.value.open?.id ?? ""}` === before) break;
         pass.moved = true;
       }
       this.#clear(key);
+      return true;
     } catch (error) {
       this.#report(key, `w${id} could not be observed, and is observed again at the next pass: ${messageOf(error)}`);
+      return false;
+    }
+  }
+
+  /** The flow node of an item's open step; undefined with none, or when its flow does not read. */
+  #openNode(item: WorkItem) {
+    if (item.open === null) return undefined;
+    const lookup = this.#flows.flowFor(item.projectId, item.flow, item.repositoryId);
+    return lookup.ok ? nodeOf(lookup.flow, item.open.node) : undefined;
+  }
+
+  /**
+   * Where a task's PR head stands (§6.6): a commit that was there before the step opened never ends it, one made or pushed
+   * after it does. A read that began before the step opened says nothing of it: false, nothing is observed. Otherwise the
+   * head is a result when its commit was made in the second the step opened or later, or when it differs from a head a read
+   * since the step opened saw; the step's starting head is set so the ledger's own rule ends the step on a result and on
+   * nothing else. A draft, an edited request or a commit with no time is left to that rule.
+   */
+  #judgeHead(pass: Pass, item: WorkItem, pull: PullRequest): boolean {
+    const step = item.open!;
+    const lookup = this.#flows.flowFor(item.projectId, item.flow, item.repositoryId);
+    const node = lookup.ok ? nodeOf(lookup.flow, step.node) : undefined;
+    if (!lookup.ok || node?.kind !== "task" || !leadsToCi(lookup.flow, node.next)) return true;
+    if (pass.stepsAtRead.get(item.id) !== step.id) return false;
+    const seen = this.#seen.get(item.id);
+    const before = seen?.step === step.id ? seen.head : undefined;
+    this.#seen.set(item.id, { step: step.id, head: pull.headRefOid });
+    const engine = this.#engine(item.id);
+    if (pull.isDraft || engine.edited === true || typeof pull.committedAt !== "string") return true;
+    const result = second(pull.committedAt) >= second(step.startedAt) || (before !== undefined && before !== pull.headRefOid);
+    const unseen = engine.unseen === true;
+    if (result ? unseen || engine.head === pull.headRefOid : unseen || engine.head !== pull.headRefOid) {
+      this.#ledger.startHead(step.id, result ? null : pull.headRefOid);
+    }
+    return true;
+  }
+
+  #engine(id: number): { head?: unknown; unseen?: unknown; edited?: unknown } {
+    const row = this.#db.get<{ vars_json: string }>("SELECT vars_json FROM work_items WHERE id = ?", [id]);
+    const engine = row ? (JSON.parse(row.vars_json) as Record<string, unknown>)[ENGINE_VARS_KEY] : undefined;
+    return typeof engine === "object" && engine !== null ? engine : {};
+  }
+
+  /**
+   * A pull request whose only obstacle to `pass` is `mergeable: UNKNOWN`, which GitHub works out only after it is asked, is
+   * read again a few seconds later, a few times; the answer replaces the one this pass read.
+   */
+  async #settleMergeable(pass: Pass, pull: PullRequest): Promise<PullRequest> {
+    let current = pull;
+    const ciNone = pass.settings.ci === "none";
+    for (let read = 0; read < MERGEABLE_READS && !this.#stopped; read += 1) {
+      if (current.mergeable !== "UNKNOWN" || ciVerdict({ ...current, mergeable: "MERGEABLE" }, { ciNone }).verdict !== "pass") break;
+      await this.#pause(MERGEABLE_PAUSE_MS, this.#abort.signal);
+      if (this.#stopped) break;
+      const again = await this.#github!.readRepository(pass.repo.owner, pass.repo.name, [current.number], this.#abort.signal);
+      const fresh = again.ok ? again.value.pulls.get(current.number) : undefined;
+      if (!fresh) break;
+      current = fresh;
+      pass.state.pulls.set(current.number, current);
+    }
+    return current;
+  }
+
+  /**
+   * The default branch's tip failed its checks (the table of §8: not started or cancelled is no failure): the repository's
+   * CTO gets one item with the failing log. While one is open, a later red tip makes no other; a tip that had one never
+   * makes another, its origin says so.
+   */
+  async #watchTip(pass: Pass): Promise<void> {
+    const key = `tip:${pass.repo.repositoryId}`;
+    try {
+      const read = await this.#tips!.defaultBranchTip(pass.repo.owner, pass.repo.name, this.#abort.signal);
+      if (this.#stopped) return;
+      if (!read.ok) {
+        this.#report(key, `the default branch of ${pass.where} could not be read, which is tried again at the next pass: ${read.reason}`);
+        return;
+      }
+      this.#clear(key);
+      const tip = read.value;
+      if (tip === null) return;
+      const reading = ciVerdict({
+        number: 0, state: "OPEN", isDraft: false, mergeable: "MERGEABLE", headRefOid: tip.sha, headRefName: tip.branch, baseRefName: tip.branch,
+        title: "", body: "", createdAt: "", author: null, checks: tip.checks,
+      });
+      if (reading.verdict !== "fail") return;
+      const prefix = `red:${pass.where}:`;
+      const open = this.#db.get("SELECT 1 FROM work_items WHERE state = 'open' AND origin >= ? AND origin < ? LIMIT 1", [prefix, `${prefix.slice(0, -1)};`]);
+      if (open || this.#db.get("SELECT 1 FROM work_items WHERE origin = ?", [`${prefix}${tip.sha}`])) return;
+      const log = await this.#log(pass, reading.failed);
+      if (this.#stopped) return;
+      const projectId = pass.settings.cto ?? pass.repo.projectId;
+      // The one-task flow where the project has it: the item is the CTO's to see to, and a fix is work of its own.
+      const chore = this.#flows.flowFor(projectId, "chore", pass.repo.repositoryId).ok;
+      const added = this.#ledger.add({
+        projectId,
+        title: `${tip.branch} of ${pass.where} is red at ${tip.sha.slice(0, 7)}`,
+        request: `The checks of ${tip.branch} at ${tip.sha} in ${pass.where} fail. Make them pass again.` +
+          `${chore ? " A fix goes through a pull request of its own." : ""}\n\n${log}`,
+        flow: chore ? "chore" : "code",
+        repositoryId: pass.repo.repositoryId,
+        origin: `${prefix}${tip.sha}`,
+      });
+      if (!added.allowed) {
+        this.#report(key, `the red ${tip.branch} of ${pass.where} could not become an item, which is tried again at the next pass: ${added.message}`);
+        return;
+      }
+      pass.moved = true;
+    } catch (error) {
+      this.#report(key, `the default branch of ${pass.where} could not be watched, which is tried again at the next pass: ${messageOf(error)}`);
     }
   }
 
@@ -426,15 +866,16 @@ export class PrReader {
 
   /**
    * A ready pull request by the owner's account, linked to no item, dropped ones included, and opened after the engine first
-   * read the repository, becomes an item at `ci`, once: its origin names it. One that names an item it could not be linked
-   * to, because that is finished, has a pull request already or does not exist, becomes one too, or nobody would follow it.
-   * Not one that names a dropped item: dropped work does not come back by itself.
+   * read the repository, becomes an item at `ci`, once: its origin names it. Closed and opened again, it is followed again
+   * by that item. One that names an item that is finished or does not exist becomes one too, or nobody would follow it. Not
+   * one that names an open item, whether or not that has another pull request: it is linked once the first one closes. Nor
+   * one that names a dropped item: dropped work does not come back by itself.
    */
   async #adopt(pass: Pass, attachedAt: string): Promise<void> {
     for (const number of pass.state.open) {
       if (this.#stopped) return;
-      const pull = pass.state.pulls.get(number)!;
-      if (pull.isDraft || pull.author === null || pull.author !== pass.state.viewer) continue;
+      const pull = pass.state.pulls.get(number);
+      if (!pull || pull.isDraft || pull.author === null || pull.author !== pass.state.viewer) continue;
       if (!(Date.parse(pull.createdAt) >= Date.parse(attachedAt))) continue;
       const key = `adopt:${pass.repo.repositoryId}#${number}`;
       try {
@@ -446,8 +887,8 @@ export class PrReader {
             this.#report(key, `PR ${number} of ${pass.where} names w${item.id}, which was dropped, and is not followed; agentctl work add takes it up again`);
             continue;
           }
-          // Its own item has no pull request yet: the link failed, and is made at the next pass.
-          if (item.state === "open" && item.pr === null) continue;
+          // Its own item is open: linked at a pass where the item has no pull request.
+          if (item.state === "open") continue;
         }
         const added = this.#ledger.add({
           projectId: pass.settings.cto ?? pass.repo.projectId,
@@ -463,9 +904,10 @@ export class PrReader {
           continue;
         }
         this.#clear(key);
-        if (added.value.state === "open" && added.value.pr === number) {
+        // Made now, or the one made before whose PR closed and opened again: it follows the PR (again).
+        if (added.value.state === "open" && (added.value.pr === number || added.value.pr === null)) {
           pass.moved = true;
-          await this.#observe(pass, added.value.id, null);
+          await this.#observe(pass, added.value.id, number);
         }
       } catch (error) {
         this.#report(key, `PR ${number} of ${pass.where} could not become an item, which is tried again at the next pass: ${messageOf(error)}`);
@@ -473,16 +915,18 @@ export class PrReader {
     }
   }
 
-  /** A dropped item's pull request merged after the drop: one notice to the owner. */
+  /** A dropped item's pull request merged after the drop: one notice to the owner. Merged before it, there is nothing to tell. */
   #tell(pass: Pass): void {
-    const dropped = this.#db.all<{ id: number; pr_number: number }>(
-      `SELECT id, pr_number FROM work_items WHERE repository_id = ? AND state = 'dropped' AND pr_number IS NOT NULL AND updated_at >= ?
+    const dropped = this.#db.all<{ id: number; pr_number: number; updated_at: string }>(
+      `SELECT id, pr_number, updated_at FROM work_items WHERE repository_id = ? AND state = 'dropped' AND pr_number IS NOT NULL AND updated_at >= ?
         ORDER BY id`,
       [pass.repo.repositoryId, new Date(this.#clock.now().getTime() - DROPPED_WINDOW_MS).toISOString()],
     );
-    for (const { id, pr_number: number } of dropped) {
+    for (const { id, pr_number: number, updated_at: droppedAt } of dropped) {
       if (this.#stopped) return;
-      if (pass.state.pulls.get(number)?.state !== "MERGED") continue;
+      const pull = pass.state.pulls.get(number);
+      if (pull?.state !== "MERGED") continue;
+      if (typeof pull.mergedAt === "string" && second(pull.mergedAt) < second(droppedAt)) continue;
       const key = `tell:${pass.repo.repositoryId}:w${id}`;
       try {
         const told = this.#ledger.tellMerged(id, number);
@@ -491,6 +935,31 @@ export class PrReader {
       } catch (error) {
         this.#report(key, `the owner could not be told that w${id}'s PR ${number} merged: ${messageOf(error)}`);
       }
+    }
+  }
+
+  /**
+   * The owner's open pull requests no item is linked to, drafts and those from before the engine included, as this read left
+   * them: the board's "off the book" (§9.1), kept so a restart does not show it empty. `readAt` is when the read began from
+   * which merged pull requests need not be read again.
+   */
+  #keepUnlinked(pass: Pass, readAt: string): void {
+    const key = `unlinked:${pass.repo.repositoryId}`;
+    try {
+      const pulls = pass.state.open.flatMap((number) => {
+        const pull = pass.state.pulls.get(number);
+        return pull ? [pull] : [];
+      })
+        .filter((pull) => pull.author !== null && pull.author === pass.state.viewer && !this.#ledger.itemForPr(pass.repo.repositoryId, pull.number))
+        .map((pull) => ({ number: pull.number, title: pull.title, draft: pull.isDraft }));
+      this.#db.run(
+        `INSERT INTO work_unlinked_prs (repository_id, project_id, pulls_json, read_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT (repository_id) DO UPDATE SET project_id = excluded.project_id, pulls_json = excluded.pulls_json, read_at = excluded.read_at`,
+        [pass.repo.repositoryId, pass.settings.cto ?? pass.repo.projectId, JSON.stringify(pulls), readAt],
+      );
+      this.#clear(key);
+    } catch (error) {
+      this.#report(key, `the unlinked PRs of ${pass.where} could not be kept for the board, and are kept at the next pass: ${messageOf(error)}`);
     }
   }
 

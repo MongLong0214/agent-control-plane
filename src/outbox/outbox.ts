@@ -1,6 +1,5 @@
 import { resumeReviewAttachmentMatches } from "../bootstrap/bootstrap-plan-artifact.ts";
 import { settleConcludedNotices, withdrawResolvedNotices } from "../ceo/ceo-incident-notices.ts";
-import { buzzPolicyHoldReason, ceoBuzzHistoryIsPrePost, isBuzzSignerRefusal, type BuzzPolicyBinding, type BuzzPolicyReadiness } from "./ceo-buzz-signer.ts";
 import type { Clock } from "../core/clock.ts";
 import { isoPlus } from "../core/clock.ts";
 import { type Decision, allow, deny, fail, isAcpError } from "../core/errors.ts";
@@ -17,7 +16,7 @@ import { OUTBOX_LIFECYCLE, transition } from "../domain/lifecycles.ts";
 import { TERMINAL_RUN_STATES, isTerminal } from "../domain/run-state.ts";
 import { FailureClass as FailureClassCode, SessionLifecycle, type FailureClass, type RunState } from "../domain/types.ts";
 import { ownerMessagePointerOf } from "../ingress/buzz-message.ts";
-import { ceoNotificationBuzzDestination, inheritedCeoBuzzHolder } from "../session/ceo-buzz-identity.ts";
+import { inheritedCeoBuzzHolder } from "../session/ceo-buzz-identity.ts";
 import { IngressGuard, type TurnSettlement } from "../ingress/ingress-guard.ts";
 import {
   type PeerMessageCarryAuthority,
@@ -91,13 +90,8 @@ export interface DeliveryFailure {
    * turn the relay's refusal into a route-absent one.
    */
   routeAbsent?: true;
-  /** Readiness was verified before this CEO Buzz attempt; delivery still needs its own receipt. */
-  buzzSignerReady?: true;
-  /** Only an explicit recipient refusal may be left behind for a genuinely different receiver. */
+  /** A CEO notice the relay refused: recorded as history (`CEO_NOTIFICATION_BUZZ_REFUSED`). */
   ceoRefusal?: { scope: "DESTINATION" | "SENDER"; targetSessionId: string; bindingGeneration: number; attemptNumber: number };
-  /** Exact daemon-signer membership evidence, distinct from a missing receiving route. */
-  signerNotRegistered?: { signer: string | null; source: "SEND_REFUSAL" | "READBACK"; policyBinding?: BuzzPolicyBinding;
-    reasonCode?: typeof ReasonCode.BUZZ_SIGNER_NOT_REGISTERED | typeof ReasonCode.BUZZ_SIGNER_MEMBERSHIP_UNVERIFIED | typeof ReasonCode.BUZZ_LOCAL_SEND_POLICY_REFUSED | typeof ReasonCode.BUZZ_SEND_POLICY_BINDING_UNVERIFIED };
   /**
    * FCR-08 — the exact room and recipient key the attempt addressed, set by a transport that sent.
    * Recorded only for an outcome that may have landed (`unknown_observed`), in `outbox_sent_destinations`.
@@ -137,7 +131,9 @@ const recordSentDestination = (
 ): void => {
   db.run(
     `INSERT INTO outbox_sent_destinations (message_id, room, recipient, outcome, sent_at) VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT (message_id, room, recipient) DO UPDATE SET outcome = excluded.outcome, sent_at = excluded.sent_at
+      ON CONFLICT (message_id, room, recipient) DO UPDATE SET outcome = excluded.outcome,
+        -- A send that never settled keeps the time it started: a read of the room looks for its post around then.
+        sent_at = CASE WHEN excluded.outcome = 'UNKNOWN' THEN outbox_sent_destinations.sent_at ELSE excluded.sent_at END
         WHERE (excluded.outcome = 'ACCEPTED' AND outbox_sent_destinations.outcome <> 'ACCEPTED')
            OR (excluded.outcome = 'UNKNOWN' AND outbox_sent_destinations.outcome = 'PENDING_SEND')`,
     [messageId, destination.room, destination.recipient, outcome, at],
@@ -290,6 +286,7 @@ export const IN_BAND_KINDS: ReadonlySet<MessageKind> = new Set<MessageKind>([
   MessageKind.RESUME_REVIEW,
   MessageKind.DRAIN_REQUEST,
   MessageKind.WORK_STEP,
+  MessageKind.CTO_NOTICE,
 ]);
 
 /** The literal list for `IN_BAND_KINDS`, built the way `HOLDER_CLAIMED_KIND_SQL` is. */
@@ -318,7 +315,7 @@ const ROUTE_ABSENT_FAILURE_CLASS = "repairable";
  * A SENT row whose receiver does not really change (`sameReceiverSql`) is not handed over at all.
  */
 const HANDED_TO_NEW_RECEIVER_SQL = `status = 'PENDING', claim_token = NULL, claimed_at = NULL,
-  failure_class = CASE WHEN status = 'SENT' OR (kind = 'CEO_NOTIFICATION' AND failure_class = 'unknown_observed') OR (failure_class = '${ROUTE_ABSENT_FAILURE_CLASS}' AND COALESCE(reason_code, '') NOT IN ('BUZZ_SIGNER_NOT_REGISTERED','BUZZ_SIGNER_MEMBERSHIP_UNVERIFIED','BUZZ_LOCAL_SEND_POLICY_REFUSED','BUZZ_SEND_POLICY_BINDING_UNVERIFIED')) THEN NULL ELSE failure_class END`;
+  failure_class = CASE WHEN status = 'SENT' OR (kind = 'CEO_NOTIFICATION' AND failure_class = 'unknown_observed') OR failure_class = '${ROUTE_ABSENT_FAILURE_CLASS}' THEN NULL ELSE failure_class END`;
 
 /**
  * Whether handing a SENT row to `next` would send it to a receiver it was already sent to. Two
@@ -354,13 +351,6 @@ const sameReceiverSql = (alias: string): string =>
  * deferral time and a self-clearing class, so "deliverable again" for a retained kind is: no failure
  * class (`claimDeliverable` takes such a row whatever its attempt count).
  *
- * A signer-membership refusal uses the same policy, but a receiving route change cannot clear it:
- * only a positive readback of the transport's sending signer in that exact room may do so, after
- * verifying the whole row's attempt history is pre-post (`resumeCeoBuzzSigner`). A local send-policy
- * refusal also binds that hold to the route, actual signer and opaque policy-file digest. A fresh
- * non-sending verdict from the wrapper is required to release it; fingerprints and roster membership
- * alone grant nothing.
- *
  * Not re-armed by a route change: an authority refusal or a wrong target (a contract or security
  * refusal from the relay, kept on record and unsent), a deferral already on its own backoff, an
  * outcome-unknown send (flagged; see `markAttemptFailed`), and every terminal row. Only rows
@@ -369,17 +359,15 @@ const sameReceiverSql = (alias: string): string =>
  */
 export const rearmRetainedDeliveries = (
   db: Pick<Db, "run">,
-  scope: { sessionId: string; roleKey?: string; bindingGeneration?: number; signerReadyMessageId?: string },
+  scope: { sessionId: string; roleKey?: string; bindingGeneration?: number },
 ): number =>
   db.run(
     `UPDATE outbox SET failure_class = NULL, reason_code = NULL
       WHERE status = 'PENDING' AND kind IN (${IN_BAND_KIND_SQL}, 'CEO_NOTIFICATION')
         AND failure_class = '${ROUTE_ABSENT_FAILURE_CLASS}' AND retry_eligible = 0
-        AND (COALESCE(reason_code, '') NOT IN ('BUZZ_SIGNER_NOT_REGISTERED','BUZZ_SIGNER_MEMBERSHIP_UNVERIFIED','BUZZ_LOCAL_SEND_POLICY_REFUSED','BUZZ_SEND_POLICY_BINDING_UNVERIFIED') OR message_id = ?)
-        AND (? IS NULL OR message_id = ?)
         AND target_session_id = ?
         AND (? IS NULL OR role_key = ?) AND (? IS NULL OR binding_generation = ?)`,
-    [scope.signerReadyMessageId ?? null, scope.signerReadyMessageId ?? null, scope.signerReadyMessageId ?? null, scope.sessionId, scope.roleKey ?? null, scope.roleKey ?? null, scope.bindingGeneration ?? null, scope.bindingGeneration ?? null],
+    [scope.sessionId, scope.roleKey ?? null, scope.roleKey ?? null, scope.bindingGeneration ?? null, scope.bindingGeneration ?? null],
   ).changes;
 
 /**
@@ -659,6 +647,8 @@ const instructionHandoverOf = (
     if (!workStepOpen(db, row.payload_json)) return { kind: "SUPERSEDE", reason: "WORK_STEP_CLOSED", runState: null };
     return to === null ? live : { kind: "SUPERSEDE", reason: "WORK_STEP_REISSUED", runState: null };
   }
+  // A notice names no run; it follows the role until a holder is shown it.
+  if (row.kind === MessageKind.CTO_NOTICE) return live;
   if (row.kind === MessageKind.DRAIN_REQUEST) {
     // A drain request asks one conversation to make way for a replacement: the same conversation on
     // another runtime still owes it, a different one is the replacement it asked for.
@@ -704,6 +694,17 @@ const workStepOf = (payloadJson: string): string | null => {
 const workStepOpen = (db: Pick<Db, "get">, payloadJson: string): boolean => {
   const step = workStepOf(payloadJson);
   return step !== null && db.get(`SELECT 1 FROM work_steps WHERE id = ? AND ended_at IS NULL`, [step]) !== undefined;
+};
+
+/**
+ * Whether a `CTO_NOTICE` about pull requests (`$.pulls`, `{ repository, number }`) still has one to tell of: a pull request
+ * that has no item yet. A notice about none is always needed.
+ */
+const noticeStillNeeded = (db: Pick<Db, "get">, payloadJson: string): boolean => {
+  const pulls = (readPayload(payloadJson) as { pulls?: unknown } | null)?.pulls;
+  if (!Array.isArray(pulls) || pulls.length === 0) return true;
+  return pulls.some((pull: { repository?: unknown; number?: unknown }) =>
+    db.get("SELECT 1 FROM work_items WHERE repository_id = ? AND pr_number = ?", [pull.repository, pull.number]) === undefined);
 };
 
 /**
@@ -851,8 +852,7 @@ const readdressCeoNotifications = (db: Pick<Db, "run">, generation: number, sess
   // separate safety holds. Move only their holder tuple, preserving every delivery field.
   db.run(`UPDATE outbox SET binding_generation = ?, target_session_id = ? WHERE ${notCurrent}
       AND status IN ('PENDING','SENT') AND (
-        reason_code IN ('BUZZ_SIGNER_NOT_REGISTERED','BUZZ_SIGNER_MEMBERSHIP_UNVERIFIED','BUZZ_LOCAL_SEND_POLICY_REFUSED','BUZZ_SEND_POLICY_BINDING_UNVERIFIED')
-        OR (failure_class IN ('contract','security') AND NOT EXISTS (
+        (failure_class IN ('contract','security') AND NOT EXISTS (
           SELECT 1 FROM audit_events refused WHERE refused.kind = 'CEO_NOTIFICATION_BUZZ_REFUSED'
             AND json_extract(refused.evidence_json, '$.messageId') = outbox.message_id
             AND json_extract(refused.evidence_json, '$.error') = outbox.last_error))
@@ -1575,131 +1575,28 @@ export class Outbox {
     });
   }
 
-  /** Read-only candidates; a roster response must still match the target when it returns. */
-  pendingCeoBuzzSignerRoutes(): OutboxMessage[] {
-    return this.db.all<RawOutbox>(`SELECT o.* FROM outbox o WHERE o.kind = 'CEO_NOTIFICATION'
-      AND o.status = 'PENDING' AND ${liveDeliveryTarget("o")}
-      AND ${ceoBuzzRouteSql("o", inheritedCeoBuzzHolder(this.db)?.sessionId ?? null)}
-      AND (o.reason_code IN ('BUZZ_SIGNER_NOT_REGISTERED','BUZZ_SIGNER_MEMBERSHIP_UNVERIFIED','BUZZ_LOCAL_SEND_POLICY_REFUSED','BUZZ_SEND_POLICY_BINDING_UNVERIFIED') OR o.failure_class = 'contract')
-      ORDER BY o.created_at, o.rowid`).filter(row => (row.reason_code === ReasonCode.BUZZ_SIGNER_NOT_REGISTERED || row.reason_code === ReasonCode.BUZZ_SIGNER_MEMBERSHIP_UNVERIFIED || row.reason_code === ReasonCode.BUZZ_LOCAL_SEND_POLICY_REFUSED || row.reason_code === ReasonCode.BUZZ_SEND_POLICY_BINDING_UNVERIFIED ||
-        isBuzzSignerRefusal(row.last_error ?? "")) && ceoBuzzHistoryIsPrePost(this.db, row)).map(hydrate);
-  }
-
-  /** Existing resume boundary. Without a verdict, true only requests authoritative revalidation.
-   * Re-arming requires current roster qualification AND the wrapper's fresh non-sending allowance.
+  /**
+   * A CEO notice whose timed-out send a clean read of the relay showed absent: it never landed, so its UNKNOWN destination
+   * is cleared and it is queued to be sent again, with the same message id. Nothing is sent here.
    */
-  resumeCeoBuzzSigner(message: OutboxMessage, destination: SentDestination, registered: boolean, policyBinding?: BuzzPolicyBinding, policyCheck?: BuzzPolicyReadiness): boolean {
+  resendAbsentCeoNotice(messageId: string, destination: SentDestination): Decision<void> {
     return this.db.tx(() => {
-      const row = this.db.get<RawOutbox>(`SELECT o.* FROM outbox o
-        WHERE o.message_id = ? AND o.status = 'PENDING' AND o.target_session_id = ? AND o.binding_generation = ?
-          AND o.payload_digest = ? AND ${liveDeliveryTarget("o")}
-          AND (o.reason_code IN ('BUZZ_SIGNER_NOT_REGISTERED','BUZZ_SIGNER_MEMBERSHIP_UNVERIFIED','BUZZ_LOCAL_SEND_POLICY_REFUSED','BUZZ_SEND_POLICY_BINDING_UNVERIFIED') OR o.failure_class = 'contract')`,
-      [message.messageId, message.targetSessionId, message.bindingGeneration, message.payloadDigest]);
-      const current = ceoNotificationBuzzDestination(this.db, message.targetSessionId);
-      if (!row || current?.room !== destination.room || current.recipient !== destination.recipient ||
-        !ceoBuzzHistoryIsPrePost(this.db, row)) return false;
-      if (row.failure_class === "contract") {
-        if (!isBuzzSignerRefusal(row.last_error ?? "")) return false;
-        this.#recordSignerNotReady(hydrate(row), destination, null, "LEGACY_SEND_REFUSAL", row.attempts);
-        this.db.run("UPDATE outbox SET failure_class = 'repairable', reason_code = ? WHERE message_id = ?",
-          [ReasonCode.BUZZ_SIGNER_NOT_REGISTERED, message.messageId]);
-      }
-      // Upgrade either historical representation of the exact local-policy refusal without sending.
-      if (row.reason_code === ReasonCode.BUZZ_SIGNER_NOT_REGISTERED && policyBinding) {
-        const previous = this.db.get<{ evidence_json: string }>(`SELECT evidence_json FROM audit_events
-          WHERE kind = 'CEO_NOTIFICATION_BUZZ_ROUTE_NOT_READY'
-            AND json_extract(evidence_json, '$.messageId') = ? ORDER BY rowid DESC LIMIT 1`, [message.messageId]);
-        if (previous && ["SEND_REFUSAL", "LEGACY_SEND_REFUSAL"].includes(JSON.parse(previous.evidence_json).source)) {
-          // Historical evidence identifies the refusal, not the old policy bytes. A fresh check
-          // may now determine permission; never bind an old refusal to today's policy.
-          this.#recordSignerNotReady(message, destination, policyBinding.signer, "SEND_REFUSAL", row.attempts,
-            ReasonCode.BUZZ_LOCAL_SEND_POLICY_REFUSED, { ...policyBinding, policyDigest: null });
-          this.db.run("UPDATE outbox SET reason_code = ? WHERE message_id = ?", [ReasonCode.BUZZ_LOCAL_SEND_POLICY_REFUSED, message.messageId]);
-          return true;
-        }
-      }
-      if (row.reason_code === ReasonCode.BUZZ_LOCAL_SEND_POLICY_REFUSED) {
-        const held = this.db.get<{ evidence_json: string }>(`SELECT evidence_json FROM audit_events
-          WHERE (kind = 'CEO_NOTIFICATION_BUZZ_ROUTE_NOT_READY' OR (kind = 'CEO_NOTIFICATION_BUZZ_POLICY_CHECK'
-              AND json_extract(evidence_json, '$.verdict') IN ('refused','undeterminable'))) AND reason_code = 'BUZZ_LOCAL_SEND_POLICY_REFUSED'
-            AND json_extract(evidence_json, '$.messageId') = ? ORDER BY rowid DESC LIMIT 1`, [message.messageId]);
-        const previous = held ? JSON.parse(held.evidence_json).policyBinding as BuzzPolicyBinding | undefined : undefined;
-        if (!previous || !policyBinding || !policyBinding.signer) return false;
-        const changed = previous.routeDigest !== policyBinding.routeDigest || previous.signer !== policyBinding.signer ||
-          (typeof policyBinding.policyDigest === "string" && previous.policyDigest !== policyBinding.policyDigest);
-        // Recovery of observation may request a check, but only a fresh allowed verdict can release.
-        if (!changed && !policyCheck) return false;
-      }
-      if (!registered || !policyCheck || !policyBinding) return true;
-      if (policyCheck.verdict === "allowed" && (policyCheck.signer !== policyBinding.signer ||
-        policyCheck.recipient !== destination.recipient || !policyCheck.policyDigest ||
-        policyCheck.policyDigest !== policyBinding.policyDigest)) return false;
-      const holdReason = buzzPolicyHoldReason(policyCheck);
-      // Existing roster revalidation may read again, but an unchanged failed hold is recorded once.
-      if (policyCheck.verdict !== "allowed" && row.reason_code === holdReason) {
-        const previous = this.db.get<{ evidence_json: string }>(`SELECT evidence_json FROM audit_events
-          WHERE kind IN ('CEO_NOTIFICATION_BUZZ_ROUTE_NOT_READY','CEO_NOTIFICATION_BUZZ_POLICY_CHECK')
-            AND json_extract(evidence_json, '$.messageId') = ? ORDER BY rowid DESC LIMIT 1`, [message.messageId]);
-        if (previous && digestOf(JSON.parse(previous.evidence_json).policyBinding ?? null) ===
-          digestOf(policyBinding)) return false;
-      }
-      const checkDigest = digestOf({ messageId: message.messageId, policyBinding, policyCheck });
-      if (!this.db.get(`SELECT 1 FROM audit_events WHERE kind = 'CEO_NOTIFICATION_BUZZ_POLICY_CHECK'
-        AND json_extract(evidence_json, '$.checkDigest') = ?`, [checkDigest])) {
-        const recorded = this.audit.record({ kind: "CEO_NOTIFICATION_BUZZ_POLICY_CHECK",
-          reasonCode: policyCheck.verdict === "allowed" ? ReasonCode.OK : holdReason,
-          roleKey: message.roleKey, sessionId: message.targetSessionId, runId: message.runId,
-          evidence: { messageId: message.messageId, targetSessionId: message.targetSessionId,
-            bindingGeneration: message.bindingGeneration, ...destination, policyBinding,
-            verdict: policyCheck.verdict, ...(policyCheck.cause ? { cause: policyCheck.cause } : {}), ...(policyCheck.message ? { message: policyCheck.message } : {}), checkDigest } });
-        if (!recorded.allowed) throw new Error("Buzz policy check evidence was not recorded");
-      }
-      if (policyCheck.verdict !== "allowed") {
-        this.db.run("UPDATE outbox SET reason_code = ? WHERE message_id = ?",
-          [holdReason, message.messageId]);
-        return false;
-      }
-      rearmRetainedDeliveries(this.db, { sessionId: message.targetSessionId, roleKey: message.roleKey,
-        bindingGeneration: message.bindingGeneration, signerReadyMessageId: message.messageId });
-      return true;
+      const changes = this.db.run(
+        `UPDATE outbox SET failure_class = NULL, last_error = ?, retry_eligible = 0, next_attempt_at = NULL
+          WHERE message_id = ? AND kind = 'CEO_NOTIFICATION' AND status = 'PENDING' AND failure_class = 'unknown_observed'
+            AND EXISTS (SELECT 1 FROM outbox_sent_destinations s WHERE s.message_id = outbox.message_id
+              AND s.room = ? AND s.recipient = ? AND s.outcome = 'UNKNOWN')`,
+        ["a read of the room showed the timed-out send absent; sent again", messageId, destination.room, destination.recipient],
+      ).changes;
+      if (changes !== 1) return this.staleClaim(messageId);
+      this.db.run(`DELETE FROM outbox_sent_destinations WHERE message_id = ? AND room = ? AND recipient = ? AND outcome = 'UNKNOWN'`,
+        [messageId, destination.room, destination.recipient]);
+      const row = this.db.get<{ role_key: string; run_id: string | null; target_session_id: string }>(
+        "SELECT role_key, run_id, target_session_id FROM outbox WHERE message_id = ?", [messageId]);
+      this.audit.record({ kind: "CEO_NOTIFICATION_READBACK_ABSENT", roleKey: row?.role_key ?? null,
+        sessionId: row?.target_session_id ?? null, runId: row?.run_id ?? null, evidence: { messageId, ...destination } });
+      return allow(ReasonCode.OK, undefined);
     });
-  }
-
-  #recordSignerNotReady(message: Pick<OutboxMessage, "messageId" | "targetSessionId" | "bindingGeneration" | "roleKey" | "runId">,
-    destination: SentDestination, signer: string | null, source: string, attemptNumber: number,
-    reasonCode: ReasonCode = ReasonCode.BUZZ_SIGNER_NOT_REGISTERED, policyBinding?: BuzzPolicyBinding): void {
-    const recorded = this.audit.record({ kind: "CEO_NOTIFICATION_BUZZ_ROUTE_NOT_READY",
-      reasonCode, roleKey: message.roleKey,
-      sessionId: message.targetSessionId, runId: message.runId,
-      evidence: { messageId: message.messageId, targetSessionId: message.targetSessionId,
-        bindingGeneration: message.bindingGeneration, ...destination, signer, source, attemptNumber, ...(policyBinding ? { policyBinding } : {}),
-        ...(source === "READBACK" ? { registered: reasonCode === ReasonCode.BUZZ_SIGNER_NOT_REGISTERED ? false : null } :
-          { code: "mention_policy", message: "signer not registered for channel" }) } });
-    if (!recorded.allowed) throw new Error("Buzz signer refusal evidence was not recorded");
-  }
-
-  #markSignerNotReady(messageId: string, claimToken: string, failure: DeliveryFailure): Decision<void> {
-    const result = this.db.tx(() => {
-      // A precise pre-post refusal settles its destination even if a handover took the claim.
-      if (failure.destination) this.db.run(`DELETE FROM outbox_sent_destinations
-        WHERE message_id = ? AND room = ? AND recipient = ? AND outcome = 'PENDING_SEND'`,
-      [messageId, failure.destination.room, failure.destination.recipient]);
-      const row = this.db.get<RawOutbox>(`SELECT * FROM outbox WHERE message_id = ? AND kind = 'CEO_NOTIFICATION'
-        AND status = 'IN_FLIGHT' AND claim_token = ? AND ${liveDeliveryTarget("outbox")}`, [messageId, claimToken]);
-      if (!row || !failure.destination || !failure.signerNotRegistered) return null;
-      transition(this.db, OUTBOX_LIFECYCLE, {
-        from: ["IN_FLIGHT"], to: "PENDING",
-        set: `attempts = attempts + 1, last_error = ?, failure_class = 'repairable', reason_code = ?,
-          retry_eligible = 0, next_attempt_at = NULL, claim_token = NULL, claimed_at = NULL`,
-        setParams: [failure.error.slice(0, 500), failure.signerNotRegistered.reasonCode ?? ReasonCode.BUZZ_SIGNER_NOT_REGISTERED],
-        where: "message_id = ?", params: [messageId],
-      });
-      this.#recordSignerNotReady(hydrate(row), failure.destination, failure.signerNotRegistered.signer,
-        failure.signerNotRegistered.source, row.attempts + 1, failure.signerNotRegistered.reasonCode, failure.signerNotRegistered.policyBinding);
-      return allow(failure.signerNotRegistered.reasonCode ?? ReasonCode.BUZZ_SIGNER_NOT_REGISTERED, undefined,
-        { messageId, failureClass: "repairable", attempts: row.attempts + 1, retained: true });
-    });
-    return result ?? this.staleClaim(messageId);
   }
 
   /**
@@ -1716,10 +1613,6 @@ export class Outbox {
     claimToken: string,
     failure: DeliveryFailure | string,
   ): Decision<void> {
-    if (typeof failure === "object" && failure.signerNotRegistered &&
-      (failure.signerNotRegistered.source === "READBACK" || isBuzzSignerRefusal(failure.error))) {
-      return this.#markSignerNotReady(messageId, claimToken, failure);
-    }
     const classified = normalizeFailure(failure);
     if (typeof failure === "object" && failure.ceoRefusal && failure.destination &&
       !failure.routeAbsent && (classified.failureClass === "contract" || classified.failureClass === "security")) {
@@ -1768,8 +1661,8 @@ export class Outbox {
       // retain SENT. Both are flagged `unknown_observed`, awaiting the holder's ACK. Only a handover
       // to a new receiver delivers it again (`HANDED_TO_NEW_RECEIVER_SQL`).
       if (classified.failureClass === "unknown_observed") {
-        const status = row.kind === MessageKind.CEO_NOTIFICATION && typeof failure === "object" && failure.buzzSignerReady
-          ? "PENDING" : "SENT";
+        // A CEO notice stays PENDING, so a read of the room settles it or sends it again (`resendAbsentCeoNotice`).
+        const status = row.kind === MessageKind.CEO_NOTIFICATION ? "PENDING" : "SENT";
         const sent = transition(this.db, OUTBOX_LIFECYCLE, {
           from: ["IN_FLIGHT"], to: status,
           set: `sent_at = CASE WHEN ? = 'SENT' THEN ? ELSE sent_at END, attempts = ?, last_error = ?, failure_class = ?,
@@ -1791,8 +1684,11 @@ export class Outbox {
       // PENDING with its failure on record, unsent, and no route change reactivates it — whatever
       // the target's route is by the time the refusal is recorded.
       const routeAbsent = typeof failure === "object" && failure.routeAbsent === true;
-      const failureClass = routeAbsent ? ROUTE_ABSENT_FAILURE_CLASS : classified.failureClass;
-      const deferrable = !routeAbsent && RETRYABLE_FAILURE_CLASSES.has(classified.failureClass);
+      // A CEO notice the relay refused is tried again on its own pause, whatever the refusal: one refused notice holds
+      // back no other, and a cause that clears (a membership added, a policy fixed) lets it through.
+      const ceoRetry = !routeAbsent && row.kind === MessageKind.CEO_NOTIFICATION && !RETRYABLE_FAILURE_CLASSES.has(classified.failureClass);
+      const failureClass = routeAbsent ? ROUTE_ABSENT_FAILURE_CLASS : ceoRetry ? "transient" : classified.failureClass;
+      const deferrable = !routeAbsent && (ceoRetry || RETRYABLE_FAILURE_CLASSES.has(classified.failureClass));
       const base = Number.isSafeInteger(row.retry_backoff_ms) && row.retry_backoff_ms > 0 ? row.retry_backoff_ms : 1000;
       const retainedNext = deferrable ? isoPlus(this.clock.nowIso(), retryDelayMs(attempts, base)) : null;
       const kept = transition(this.db, OUTBOX_LIFECYCLE, {
@@ -2340,9 +2236,7 @@ export class Outbox {
       withdrawResolvedNotices(this.db, this.audit, { generation, sessionId });
       readdressCeoNotifications(this.db, generation, sessionId);
     }
-    this.db.run(`UPDATE outbox SET binding_generation = ?, target_session_id = ?,
-      reason_code = CASE WHEN kind = 'CEO_NOTIFICATION' AND reason_code IN
-        ('BUZZ_SIGNER_NOT_REGISTERED','BUZZ_SIGNER_MEMBERSHIP_UNVERIFIED','BUZZ_LOCAL_SEND_POLICY_REFUSED','BUZZ_SEND_POLICY_BINDING_UNVERIFIED') THEN reason_code ELSE ? END
+    this.db.run(`UPDATE outbox SET binding_generation = ?, target_session_id = ?, reason_code = ?
       WHERE role_key = ? AND kind IN (${HOLDER_CLAIMED_KIND_SQL}, 'CEO_NOTIFICATION') AND status IN ('PENDING','SENT')
         AND (? = 0 OR kind <> 'PEER_MESSAGE')`,
       [generation, sessionId, ReasonCode.OUTBOX_RETARGETED, roleKey, deferCanonicalPeers ? 1 : 0]);
@@ -2441,9 +2335,7 @@ export class Outbox {
         // Role mail outlives its holder. SENT without ACK is redelivered with the same durable ID.
         // A revoke has no recipient yet; leave it queued until a later authenticated binding.
         if (toGeneration !== fromGeneration) {
-          this.db.run(`UPDATE outbox SET binding_generation = ?, target_session_id = ?,
-            reason_code = CASE WHEN kind = 'CEO_NOTIFICATION' AND reason_code IN
-              ('BUZZ_SIGNER_NOT_REGISTERED','BUZZ_SIGNER_MEMBERSHIP_UNVERIFIED','BUZZ_LOCAL_SEND_POLICY_REFUSED','BUZZ_SEND_POLICY_BINDING_UNVERIFIED') THEN reason_code ELSE ? END,
+          this.db.run(`UPDATE outbox SET binding_generation = ?, target_session_id = ?, reason_code = ?,
             claim_token = NULL, claimed_at = NULL WHERE message_id = ? AND status IN ('PENDING','SENT')`,
             [toGeneration, toSessionId, ReasonCode.OUTBOX_RETARGETED, row.message_id]);
           retargeted.push(row.message_id);
@@ -2791,8 +2683,9 @@ export class Outbox {
   /**
    * A step that closed before its row was shown is not shown: every work-step row still queued for a step that has closed
    * is superseded (WORK_STEP_CLOSED), a `WORK_STEP` queued or claimed for a send, and a CEO notification of one that is
-   * still queued. A notification already being sent is left to its send. Once the withdrawal commits, a send of the row
-   * under way is aborted (`onWithdrawn`). Idempotent; the flow engine runs it on every delivery pass.
+   * still queued. A notification already being sent is left to its send. So is a `CTO_NOTICE` about pull requests that all got
+   * their items (NOTICE_WRITTEN_DOWN). Once the withdrawal commits, a send of the row under way is aborted (`onWithdrawn`).
+   * Idempotent; the flow engine runs it on every delivery pass.
    */
   withdrawClosedWorkSteps(): string[] {
     return this.db.tx(() => {
@@ -2805,6 +2698,15 @@ export class Outbox {
       ).filter((row) => !workStepOpen(this.db, row.payload_json) &&
         supersedeInstruction(this.db, this.audit, row, { reason: "WORK_STEP_CLOSED", runState: null }, null, "STEP_CLOSED"))
         .map((row) => row.message_id);
+      // A notice about pull requests that all got their items before it was shown is not shown either.
+      withdrawn.push(...this.db.all<RawOutbox>(
+        `SELECT o.* FROM outbox o
+          WHERE o.status IN ('PENDING','IN_FLIGHT') AND o.kind = '${MessageKind.CTO_NOTICE}'
+            AND (CASE WHEN json_valid(o.payload_json) THEN json_type(o.payload_json, '$.pulls') END) = 'array'
+          ORDER BY o.created_at, o.rowid`,
+      ).filter((row) => !noticeStillNeeded(this.db, row.payload_json) &&
+        supersedeInstruction(this.db, this.audit, row, { reason: "NOTICE_WRITTEN_DOWN", runState: null }, null, "STEP_CLOSED"))
+        .map((row) => row.message_id));
       if (withdrawn.length > 0) {
         this.db.afterCommit(() => {
           for (const messageId of withdrawn) for (const listener of this.#withdrawalListeners) listener(messageId);
@@ -3482,7 +3384,7 @@ export class Outbox {
 type InstructionHandoverPath = "RUNTIME_MOVE" | "TAKEOVER" | "REVOKE" | "ADOPTION" | "SESSION_STOPPED" | "FENCE" | "RECEIPT" | "RUN_ENDED" | "STEP_CLOSED";
 
 /** Why a handover superseded an in-band instruction rather than carrying it (ACP-R1-01). */
-type InstructionSupersession = "RUN_TERMINAL" | "RUN_MISSING" | "RUN_OWNED_ELSEWHERE" | "ESCALATION_SUPERSEDED" | "ROLE_REPLACED" | "BOOTSTRAP_PLAN_CHANGED" | "WORK_STEP_CLOSED" | "WORK_STEP_REISSUED";
+type InstructionSupersession = "RUN_TERMINAL" | "RUN_MISSING" | "RUN_OWNED_ELSEWHERE" | "ESCALATION_SUPERSEDED" | "ROLE_REPLACED" | "BOOTSTRAP_PLAN_CHANGED" | "WORK_STEP_CLOSED" | "WORK_STEP_REISSUED" | "NOTICE_WRITTEN_DOWN";
 
 /** `Outbox.#instructionHandover`'s answer for one row. */
 type InstructionHandover =

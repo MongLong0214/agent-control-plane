@@ -90,7 +90,7 @@ const world = async () => {
     const ledger = ledgerFor ? ledgerFor(plain) : plain;
     const delivery = new StepDelivery({ db, clock, outbox: core.outbox, ledger: plain, flows });
     const reader = new PrReader({
-      db, clock, audit, ledger, flows, settings: (id) => settings.forProject(id), delivery, github: new GhGitHub(exec),
+      db, clock, audit, ledger, flows, settings: (id) => settings.forRepository(id), delivery, github: new GhGitHub(exec),
       onProblem: (problem) => problems.push(problem),
     });
     const service = new WorkService({ db, audit, ledger: plain, delivery, reader });
@@ -129,7 +129,7 @@ const world = async () => {
 };
 
 describe("linking a pull request to the item it names", () => {
-  it("links by branch and by body, and not to another repository's item, a finished item or one that has a PR", async () => {
+  it("links by branch and by a body line of its own, and not to another repository's item, a finished item or one that has a PR", async () => {
     const w = await world();
     const byBranch = w.atBuild("one");
     const byBody = w.atBuild("two");
@@ -141,14 +141,14 @@ describe("linking a pull request to the item it names", () => {
     value(w.ledger.observePr(hasOne.id, { pr: 20, head: "h20", draft: false, verdict: "pending" }));
 
     w.pull(10, { headRefName: `feat/w${byBranch.id}-login`, body: `unlike w${byBody.id}` });
-    w.pull(11, { headRefName: "fix-thing", body: `Closes w${byBody.id}.` });
+    w.pull(11, { headRefName: "fix-thing", body: `Fixes the thing.\n\nWork: w${byBody.id}` });
     w.pull(12, { headRefName: `w${elsewhere.id}-other` });
     w.pull(13, { body: `w${finished.id}` });
     w.pull(14, { headRefName: `feat/w${hasOne.id}-again` });
     w.pull(15, { headRefName: "feat/w999-nothing" });
     w.pull(16, { headRefName: `feat/w${byBranch.id}x`, body: "no whole word" });
     const waiting = w.atBuild("four");
-    w.pull(17, { body: `after w${byBody.id} and before w${waiting.id}` });
+    w.pull(17, { body: `w${byBody.id}\nw${waiting.id}` });
     await w.pass();
 
     expect(w.item(byBranch.id)).toMatchObject({ pr: 10, node: "ci" });
@@ -158,11 +158,13 @@ describe("linking a pull request to the item it names", () => {
     expect(w.item(hasOne.id).pr).toBe(20);
     // A body that names two items is of neither.
     expect(w.item(waiting.id).pr).toBeNull();
-    // A PR that names no item it can be linked to is followed all the same, as an item of its own.
+    // A PR that names no item it can be linked to is followed all the same, as an item of its own; not one that names an
+    // open item, which is linked once that item's own PR closes.
     const items = w.ledger.list();
-    for (const number of [12, 13, 14, 15, 16, 17]) {
+    for (const number of [12, 13, 15, 16, 17]) {
       expect(items.find((item) => item.pr === number), `PR ${number}`).toMatchObject({ origin: `pr:acme/widget#${number}`, node: "ci" });
     }
+    expect(items.find((item) => item.pr === 14)).toBeUndefined();
   });
 });
 
