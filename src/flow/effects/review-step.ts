@@ -86,7 +86,12 @@ export const reviewHandler = ({ db, ledger, stateDir, github, reviewer, tellCto 
     });
     const dir = join(stateDir, "reviews", effect.stepId);
     mkdirSync(dir, { recursive: true });
-    const outcome = await reviewer({
+    // The review is a job of its own: a daemon that stops does not wait for it, and the next one finds it by its directory.
+    const stopped = new Promise<"stopped">((resolve) => {
+      if (signal.aborted) resolve("stopped");
+      else signal.addEventListener("abort", () => resolve("stopped"), { once: true });
+    });
+    const outcome = await Promise.race([stopped, reviewer({
       step: effect.stepId,
       repository: { checkout: repo.checkout, name: `${repo.owner}/${repo.name}` },
       pr,
@@ -96,7 +101,8 @@ export const reviewHandler = ({ db, ledger, stateDir, github, reviewer, tellCto 
       writer: writerOf(provider),
       previous,
       dir,
-    });
+    })]);
+    if (outcome === "stopped") return { wait: {} };
     if (!outcome.done) return { fail: `the review ended without a verdict and runs again: ${outcome.why}` };
     const record = outcome.record;
     const opinions = findingsText(record.findings.filter((finding) => !finding.failed));

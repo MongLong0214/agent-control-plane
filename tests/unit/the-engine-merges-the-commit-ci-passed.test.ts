@@ -231,8 +231,10 @@ describe("the merge step", () => {
       await new Promise((resolve) => setTimeout(resolve, 30));
     }
     expect(t.world.item(item.id).state).toBe("done");
-    const recorded = t.world.db.all<{ problem: string }>("SELECT json_extract(evidence_json, '$.problem') AS problem FROM audit_events WHERE kind = 'WORK_PROBLEM'");
-    expect(recorded).toHaveLength(1);
-    expect(recorded[0]!.problem).toContain("merge for w1.4 failed and is tried again: PR 7 of acme/widget could not be read");
+    // A failure the engine tries again is kept on the effect and said in the log, not written on the step for the CEO.
+    expect(t.world.db.all("SELECT 1 FROM audit_events WHERE kind = 'WORK_PROBLEM'")).toEqual([]);
+    const said = t.world.problems.filter((problem) => problem.startsWith("merge for w1.4"));
+    expect(said).toHaveLength(1);
+    expect(said[0]).toContain("merge for w1.4 failed and is tried again: PR 7 of acme/widget could not be read");
   });
 });
