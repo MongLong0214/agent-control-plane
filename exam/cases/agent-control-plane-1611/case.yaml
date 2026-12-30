@@ -1,0 +1,18 @@
+repository: MongLong0214/agent-control-plane
+grade: build
+split: held_out
+title: "Show a message again to a CTO's new incarnation, never run it again"
+request: |-
+  A CEO or owner Buzz message that was shown to a CTO and marked SENT just before a canonical entitlement transfer is never shown to the new incarnation: the turn stays open and the reply tool cannot answer it.
+  When the channel reads its backlog, also take rows SENT to the session, not acked, turn unresolved, first shown to an earlier incarnation. Show the same row again (same nonce, turn claim and history; no new admission, no reset to PENDING), marked `redelivered: "true"` with `first_shown_at`, its first line telling the CTO to check what was already done and, if it is complete, only verify and reply. A restart of the same incarnation must not show it again, and after the re-show reply, also_answers and acknowledge work.
+  Other code will call `stillRedelivered(db, messageId)` (whether that SENT row is still one to show again) and `ringWindowOnBindingSwitch(cp)` (on a binding switch, have the channel read its backlog window again), so export both.
+setup: pnpm install --frozen-lockfile --prefer-offline
+merged: 2026-12-14
+pr: 1611
+start: e7847494927bae5a01b4ad59c62fe2f46305be49
+answer: 40f43412a72ac544be0ec5c3a4a788a6894c0bcd
+grader:
+  files:
+    - tests/unit/a-message-shown-to-an-earlier-incarnation-is-shown-again.test.ts
+  command: pnpm vitest run tests/unit/a-message-shown-to-an-earlier-incarnation-is-shown-again.test.ts --maxWorkers=1
+  minutes: 10

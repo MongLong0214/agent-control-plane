@@ -1,0 +1,17 @@
+repository: MongLong0214/agent-control-plane
+grade: review
+split: practice
+title: "agentctl disk and a clean-up that removes only what can be made again"
+request: |-
+  Add agentctl disk, and have the daemon clean up every six hours and whenever less than 10% of the disk is free.
+  The clean-up removes only folders that are rebuilt (node_modules, .build and the like), worktrees whose work is finished, and the paths a project lists under clean: in its work settings. Whatever it cannot confirm can be made again it skips, and says why; nothing of anyone's own work may be lost.
+setup: pnpm install --frozen-lockfile --prefer-offline
+merged: 2026-12-30
+pr: null
+base: 3c23d9a3de0272244576a8021a4f7cadbf05f0d4
+start: 70539bb7
+answer: 14ee4a90
+grader:
+  files: [tests/unit/the-disk-clean-up-removes-only-what-can-be-made-again.test.ts]
+  command: "pnpm vitest run tests/unit/the-disk-clean-up-removes-only-what-can-be-made-again.test.ts --maxWorkers=1"
+  minutes: 10
