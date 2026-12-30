@@ -18,21 +18,27 @@ describe("exam check", () => {
       { id: "good", file: "a.mjs", split: "held_out" },
       { id: "passes-at-start", file: "b.mjs", split: "held_out", grader: "process.exit(0);\n" },
       { id: "fails-on-answer", file: "c.mjs", split: "practice", wrongAnswer: true },
+      {
+        id: "names-nothing", file: "d.mjs", split: "practice", grader: 'import { newThing } from "../src/d.mjs";\nif (newThing !== 1) process.exit(1);\n',
+        answerText: "export const value = 0;\nexport const newThing = 1;\n",
+      },
     ]);
     const lines: string[] = [];
     const results = await runCheck({ stateDir: world.stateDir, casesDir: world.casesDir, caseId: null, checkout: () => world.repo, out: (line) => lines.push(line) });
 
-    expect(Object.fromEntries(results.map((one) => [one.id, one.ok]))).toEqual({ "fails-on-answer": false, good: true, "passes-at-start": false });
+    expect(Object.fromEntries(results.map((one) => [one.id, one.ok]))).toEqual({ "fails-on-answer": false, good: true, "names-nothing": false, "passes-at-start": false });
     expect(results.find((one) => one.id === "passes-at-start")!.why).toBe("the grader passes at the start state");
     expect(results.find((one) => one.id === "fails-on-answer")!.why).toMatch(/^the grader fails on the known answer/);
-    expect(lines.at(-1)).toBe("1 of 3 cases count");
-    expect(Object.keys(readChecks(world.stateDir)).sort()).toEqual(["fails-on-answer", "good", "passes-at-start"]);
+    // A model cannot guess a name its grader imports: the request has to name it.
+    expect(results.find((one) => one.id === "names-nothing")!.why).toBe("the request does not name what its grader imports: newThing");
+    expect(lines.at(-1)).toBe("1 of 4 cases count");
+    expect(Object.keys(readChecks(world.stateDir)).sort()).toEqual(["fails-on-answer", "good", "names-nothing", "passes-at-start"]);
 
-    world.setScript({ rules: ["a.mjs", "b.mjs", "c.mjs"].map((file) => ({ file, when: [], request: requestOf(file) })) });
+    world.setScript({ rules: ["a.mjs", "b.mjs", "c.mjs", "d.mjs"].map((file) => ({ file, when: [], request: requestOf(file) })) });
     const out: string[] = [];
     const report = await new ExamRun(world.options({ out: (line) => out.push(line) })).run();
     expect(report.results.map((one) => one.case)).toEqual(["good"]);
-    expect(report.skipped.map((line) => line.split(":")[0]).sort()).toEqual(["fails-on-answer", "passes-at-start"]);
+    expect(report.skipped.map((line) => line.split(":")[0]).sort()).toEqual(["fails-on-answer", "names-nothing", "passes-at-start"]);
     expect(world.callsMade()).toHaveLength(1);
   });
 });

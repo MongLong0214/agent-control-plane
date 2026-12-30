@@ -62,7 +62,8 @@ export const addCase = (input: {
 }): string => {
   const { checkout, pull } = input;
   const answer = pull.mergeCommit;
-  if (tryGit(checkout, ["cat-file", "-e", `${answer}^{commit}`]) === null) tryGit(checkout, ["fetch", "--quiet", "origin", answer]);
+  // The checkout is only read: a merge it does not have yet is fetched by its owner, not here.
+  if (tryGit(checkout, ["cat-file", "-e", `${answer}^{commit}`]) === null) throw new ExamError(`${checkout} does not have the merge ${answer.slice(0, 12)} yet`);
   const start = git(checkout, ["rev-parse", `${answer}^1`]).trim();
   const id = input.id ?? `${basename(pull.repository)}-${pull.number}`;
   const dir = join(input.casesDir, id);

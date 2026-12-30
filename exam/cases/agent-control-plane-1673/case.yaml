@@ -1,0 +1,18 @@
+repository: MongLong0214/agent-control-plane
+grade: build
+split: held_out
+title: "Recall shows the rows with most of the words when none has them all"
+request: |-
+  A fresh CTO that searches its record with three or four Korean words often finds nothing, because no single row holds them all.
+  When no row has every word, have `agentctl cto recall` show the rows with the most of them, most words first and then the newest, and say so, for example "no row has all 4 words; these have 3 down to 2". Each row starts with how many words it holds. A row must hold every quoted phrase and at least half of the other words, and two terms at the least; with two words both are needed. When the words do match, the search and its speed stay as they are.
+  Such an answer's header names its order as "most words first, then newest", its line reads "no row has all 4 words; these have 3 down to 2 (<the usual count of rows and transcripts>)", and when not even the least is met, the line that says no row holds all of the words adds ", nor 2 of them".
+setup: pnpm install --frozen-lockfile --prefer-offline
+merged: 2026-12-30
+pr: 1673
+start: 847c7be2fb4d5942d53b0e186d447233025e5f99
+answer: 1a02494d9720ff0f0a403d3451941164ad62ced6
+grader:
+  files:
+    - tests/unit/cto-recall-searches-the-whole-record.test.ts
+  command: pnpm vitest run tests/unit/cto-recall-searches-the-whole-record.test.ts --maxWorkers=1
+  minutes: 10

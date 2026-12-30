@@ -1,0 +1,17 @@
+repository: MongLong0214/agent-control-plane
+grade: review
+split: practice
+title: "A reviewer that backs each defect with a failing command"
+request: |-
+  The reviewer of the flow engine: it backs each defect with a command that fails because of it; the engine runs that command itself, and only a real failure sends the work back. Everything else reaches the CTO as an opinion.
+  Another company's model than the writer's looks at the change in a fresh worktree inside its own sandbox; when it has no quota or does not start, the other one takes over, and the record says so. Each reproduction runs in a worktree of its own, after the project's setup, for at most review_minutes; a command that is missing or runs out of time proves nothing. The second review runs the earlier reproductions first and looks only at what changed. A reviewer runs at most twice per item, and the same change is not reviewed twice. No verdict is neither pass nor fail. The whole review is one detached job, so a daemon that comes back finds the review where it stands.
+setup: pnpm install --frozen-lockfile --prefer-offline
+merged: 2026-12-30
+pr: 1652
+base: 29eec5f7
+start: 104bbf4f
+answer: 10b263c4
+grader:
+  files: [tests/process/an-adapted-reproduction-decides.test.ts]
+  command: "pnpm vitest run tests/process/an-adapted-reproduction-decides.test.ts --maxWorkers=1"
+  minutes: 10

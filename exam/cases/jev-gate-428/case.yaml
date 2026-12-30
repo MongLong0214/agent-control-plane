@@ -1,0 +1,17 @@
+repository: MongLong0214/jev-gate
+grade: build
+split: practice
+title: "Release a background worker stopped on screen by its killed notice"
+request: |-
+  A background `jev-gate:worker` the person stops on screen gets no TaskStop PostToolUse and no SubagentStop, so its reservation (`gen.active`) stays: the job reads as running, later prompts are answered as a conversation beside it, and a new dispatch of the same task is denied `task_active`. The host's killed notice for that launch is already recognised as the host's (it is in `notices_taken`), but nothing releases the reservation.
+  Treat three things as proof of a stop, all through one `stopExecution(task, call | null, basis)`: a native TaskStop (`task_stop`, as today); a killed notice proven the host's under the existing claim rule, for exactly the task and launching call it names (`killed_notice`; a TaskStop's own notice is skipped); and the host's notice row in the transcript, read at the root's UserPromptSubmit, Stop and Agent PreToolUse only, for active launches (`notice_row`). A worker stopped after its verdict keeps the verdict and the stop is recorded once; a notice for a launch already ended by a stop is not a second stop. Find the killed launches in the transcript with `killedTarget` and `killedLaunches` (reading at most the last 8 MiB), record `stop_basis` on `background_terminal` records, and stop telling a `task_active` caller to cancel a worker that is already stopped.
+setup: npm ci --prefer-offline --no-audit && node scripts/plugin-version.mjs
+merged: 2026-12-03
+pr: 428
+start: e590e2698c5d4abb629499eea01fc3e162eb7560
+answer: f32be286900b5d14eb052d1600629d0574224de5
+grader:
+  files:
+    - tests/claude-background.test.ts
+  command: npx vitest run tests/claude-background.test.ts --maxWorkers=1
+  minutes: 10

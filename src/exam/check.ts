@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, rmSync } from "node:fs";
-import { basename, join } from "node:path";
+import { basename, join, posix } from "node:path";
 
 import { graderFiles, loadCases, type ExamCase } from "./case.ts";
 import { applyPatch, closedCopy, isTestPath, placeFiles, removeCopy, runGrader, type Copy } from "./copy.ts";
-import { ExamError, git, readJson, writeAtomically } from "./proc.ts";
+import { ExamError, git, readJson, tryGit, writeAtomically } from "./proc.ts";
 
 /**
  * `agentctl exam check [<case>]`: a case counts only when its grader fails at the start state and passes on the known
@@ -44,10 +44,50 @@ const answerPatch = (checkout: string, from: string, to: string, graderPaths: re
   return paths.length === 0 ? "" : git(checkout, ["diff", "--binary", "--no-renames", from, to, "--", ...paths]);
 };
 
+const exported = (source: string, name: string): boolean =>
+  /^export \* from/m.test(source) ||
+  new RegExp(`export\\s+(?:declare\\s+)?(?:default\\s+)?(?:abstract\\s+)?(?:async\\s+)?(?:const|let|var|function\\*?|class|interface|type|enum)\\s+${name}\\b`).test(source) ||
+  new RegExp(`export\\s*(?:type\\s*)?\\{[^}]*\\b${name}\\b[^}]*\\}`).test(source);
+
+/**
+ * What a build case's grader imports from the project by name that the start state does not have and the request does
+ * not name: a model cannot guess a name, so such a case would grade the guess. A module the start lacks counts by its path.
+ */
+export const unnamedImports = (examCase: ExamCase, checkout: string): string[] => {
+  const provided = new Set(examCase.grader.files);
+  const missing = new Set<string>();
+  const named = (text: string): boolean => examCase.request.includes(text);
+  for (const file of graderFiles(examCase)) {
+    if (!/\.[cm]?[jt]sx?$/.test(file.path)) continue;
+    const text = readFileSync(file.source, "utf8");
+    for (const match of text.matchAll(/import\s+(?:type\s+)?\{([^}]*)\}\s*from\s*["'](\.{1,2}\/[^"']+)["']/g)) {
+      const path = posix.normalize(posix.join(posix.dirname(file.path), match[2]!));
+      if (provided.has(path)) continue;
+      // `./x.js` names `x.ts` in a TypeScript project, as the compiler resolves it.
+      const candidates = [path, path.replace(/\.js$/, ".ts"), path.replace(/\.mjs$/, ".mts"), `${path}.ts`, `${path}/index.ts`];
+      const source = candidates.map((one) => tryGit(checkout, ["show", `${examCase.start}:${one}`])).find((one) => one !== null) ?? null;
+      if (source === null) {
+        const bare = path.replace(/\.[cm]?[jt]sx?$/, "");
+        if (!named(path) && !named(bare)) missing.add(path);
+        continue;
+      }
+      for (const raw of match[1]!.split(",")) {
+        const name = raw.replace(/^\s*type\s+/, "").split(/\s+as\s+/)[0]!.trim();
+        if (name !== "" && !exported(source, name) && !named(name)) missing.add(name);
+      }
+    }
+  }
+  return [...missing].sort();
+};
+
 export const checkCase = async (examCase: ExamCase, checkout: string, workDir: string, now: () => Date = () => new Date()): Promise<CheckResult> => {
   const digest = caseDigest(examCase);
   const result = (ok: boolean, why: string): CheckResult => ({ id: examCase.id, ok, why, digest, at: now().toISOString() });
   if (examCase.answer === null) return result(false, "its fix is not merged yet");
+  if (examCase.grade === "build") {
+    const unnamed = unnamedImports(examCase, checkout);
+    if (unnamed.length > 0) return result(false, `the request does not name what its grader imports: ${unnamed.join(", ")}`);
+  }
   // A check always runs afresh: the job files of an earlier one would otherwise answer for it.
   rmSync(join(workDir, examCase.id), { recursive: true, force: true });
   const name = basename(examCase.repository);

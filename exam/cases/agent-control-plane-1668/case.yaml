@@ -1,0 +1,18 @@
+repository: MongLong0214/agent-control-plane
+grade: build
+split: practice
+title: "A busy machine decides no review"
+request: |-
+  Under load the reviewer once passed a change whose reproduction fails.
+  A review removes temporary worktrees whose work no longer exists, and a reproduction's worktree is noted before its work folder exists, so another review running at the same time can take it away; the command then ends with "proves nothing" and the verdict is pass. Make the work folder come first.
+  The rule: a reproduction that ended for a reason of the machine (it could not start, was killed from outside, or lost its worktree) is run again, up to three times, and then gives no verdict. It never counts as "proves nothing", and never as a failure.
+setup: pnpm install --frozen-lockfile --prefer-offline
+merged: 2026-12-30
+pr: 1668
+start: dc3a8a95902e0b3d68d10b8f795b160dd1a4354c
+answer: c0f2568924489e52fe116557b07b5e88a45cd99d
+grader:
+  files:
+    - tests/process/a-busy-machine-decides-no-review.test.ts
+  command: pnpm vitest run tests/process/a-busy-machine-decides-no-review.test.ts --maxWorkers=1
+  minutes: 10

@@ -30,6 +30,8 @@ export interface Verdict {
   /** null without a candidate, or while it is to be measured again. */
   kept: boolean | null;
   why: string;
+  /** Where a candidate's verdict was reached: on the practice cases when it did no better there. */
+  stage?: "practice" | "held_out";
 }
 
 export const passes = (runs: readonly boolean[]): boolean => runs.filter(Boolean).length * 2 > runs.length;
@@ -69,4 +71,20 @@ export const decide = (input: {
   return shorter
     ? { ...base, again: false, kept: true, why: `the same held_out score and ${input.length.present - input.length.candidate!} characters shorter` }
     : { ...base, again: false, kept: false, why: "the same held_out score and not shorter" };
+};
+
+/**
+ * A candidate runs on the practice cases first and goes on to the held_out ones only when it did better there: more practice
+ * cases passed, or as many and shorter, the same measure the held_out verdict uses.
+ */
+export const practiceGate = (input: { cases: readonly CaseResult[]; length: { present: number; candidate: number } }): { better: boolean; why: string } => {
+  const practice = input.cases.filter((one) => one.split === "practice");
+  const present = scores(practice, "present").practice;
+  const candidate = scores(practice, "candidate").practice;
+  if (candidate > present) return { better: true, why: `the candidate passes ${candidate - present} more practice case${candidate - present === 1 ? "" : "s"}` };
+  if (candidate === present && input.length.candidate < input.length.present) return { better: true, why: "the same practice score and shorter" };
+  return {
+    better: false,
+    why: candidate < present ? `the candidate passes ${present - candidate} fewer practice cases; held_out not run` : "the same practice score and not shorter; held_out not run",
+  };
 };

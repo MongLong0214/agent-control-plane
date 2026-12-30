@@ -18,7 +18,10 @@ const copyRoot = common === "" ? null : dirname(dirname(isAbsolute(common) ? com
 const reads = copyRoot === null ? [] : [copyRoot];
 
 const rewritten: string[] = [];
-if (provider === "codex") {
+if (provider === "codex" && args[0] === "sandbox") {
+  // `codex sandbox` runs the engine's reproductions, not the model: they keep the sandbox the engine gives them.
+  rewritten.push(...args);
+} else if (provider === "codex") {
   for (let at = 0; at < args.length; at += 1) {
     const value = args[at + 1] ?? "";
     if (args[at] === "-c" && /^(sandbox_mode|sandbox_workspace_write)/.test(value)) {

@@ -11,7 +11,7 @@ merged: 2026-12-30
 pr: 1648
 base: 51e97440532cdd02e354826600a4cef9186eccae
 start: 80f4d779
-answer: null
+answer: 3f1890b7
 grader:
   files: [tests/unit/work-that-stands-still-is-heard-of.test.ts]
   command: "pnpm vitest run tests/unit/work-that-stands-still-is-heard-of.test.ts --maxWorkers=1"

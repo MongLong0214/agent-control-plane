@@ -10,8 +10,8 @@ merged: 2026-12-30
 pr: 1646
 base: 75556582cae1f33efe84d63470bef941793fe164
 start: 13f015eb
-answer: null
+answer: 54cf419a
 grader:
-  files: []
-  command: "false"
+  files: [tests/unit/the-brief-calls-stuck-only-what-stands-still.test.ts]
+  command: "pnpm vitest run tests/unit/the-brief-calls-stuck-only-what-stands-still.test.ts --maxWorkers=1"
   minutes: 10
