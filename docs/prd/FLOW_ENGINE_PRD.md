@@ -283,7 +283,7 @@ advance(flow: Flow, item: Item, input: Result | Observation): { item: Item; effe
 
 **병합한 뒤.** 기준 브랜치의 CI가 깨지면 로그와 최근 병합 목록을 담아 그 프로젝트의 CTO에게 item을 하나 만든다. 같은 실패로 두 번 만들지 않는다. 병합 전에 기준 브랜치를 다시 합쳐 검사하지 않는 대신 두는 장치다.
 
-**PR 연결.** 브랜치 이름이나 본문의 `w12`로 item에 연결한다. 번호 없이 소유자 계정이 연 PR은 `ci`에서 시작하는 item으로 만들고, PR의 제목과 본문을 `request`로 쓴다. 초안은 아직 item이 아니다. 소유자가 먼저 보겠다고 한 PR은 초안으로 둔다. PR 하나는 item 하나에만 연결된다.
+**PR 연결.** 브랜치 이름이나 본문의 `w12`로 item에 연결한다. 번호 없이 소유자 계정이 연 PR은 `ci`에서 시작하는 item으로 만들고, PR의 제목과 본문을 `request`로 쓴다. 초안은 아직 item이 아니다. 소유자가 먼저 보겠다고 한 PR은 초안으로 둔다. PR 하나는 item 하나에만 연결된다. 버려진 item의 PR로 다른 item이 일을 이어 가면 연결도 옮겨 간다.
 
 ## 9. 전달과 보고
 
@@ -363,6 +363,7 @@ CREATE TABLE work_steps (
   ended_at    TEXT
 );
 CREATE UNIQUE INDEX work_steps_one_open ON work_steps(item_id) WHERE ended_at IS NULL;
+CREATE INDEX work_steps_item ON work_steps(item_id);
 
 CREATE TABLE work_effects (
   id         INTEGER PRIMARY KEY,

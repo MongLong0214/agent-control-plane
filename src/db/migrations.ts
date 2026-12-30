@@ -8,7 +8,7 @@ import { acpError } from "../core/errors.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
 
 /** The ordered registry is the only authority for changing a deployed schema. */
-export const SCHEMA_VERSION = 62;
+export const SCHEMA_VERSION = 63;
 
 /**
  * The oldest on-disk version this build opens (#1551). The steps v12..v61 and their frozen schema
@@ -194,8 +194,42 @@ const v62: SchemaMigration = {
   checksum: () => sha256(`${V62_ID}\n${v62Sql()}`),
 };
 
+/** A table or index definition, read out of schema.sql by name as `schemaTriggerDdl` reads a trigger. */
+const schemaObjectDdl = (kind: "TABLE" | "INDEX" | "UNIQUE INDEX", name: string, ddl: string): string => {
+  const end = kind === "TABLE" ? "\\n\\);" : ";";
+  const match = new RegExp(`CREATE ${kind} IF NOT EXISTS ${name} [\\s\\S]*?${end}`, "m").exec(ddl);
+  if (!match) {
+    throw acpError(ReasonCode.INTERNAL_ERROR, `${kind.toLowerCase()} ${name} is named here and absent from schema.sql`, {
+      object: name,
+    });
+  }
+  return match[0];
+};
+
+/**
+ * v63 adds the flow engine's ledger (docs/prd/FLOW_ENGINE_PRD.md §11): four tables, the index that keeps one open
+ * step per item and one to find an item's steps, defined in schema.sql and read from it by name. Additive: no trigger, and no existing table or row moves.
+ */
+const V63_ID = "v63-flow-ledger";
+const v63Sql = (): string => {
+  const ddl = schemaDdl();
+  return [
+    ...["work_items", "work_after", "work_steps"].map((table) => schemaObjectDdl("TABLE", table, ddl)),
+    schemaObjectDdl("UNIQUE INDEX", "work_steps_one_open", ddl),
+    schemaObjectDdl("INDEX", "work_steps_item", ddl),
+    schemaObjectDdl("TABLE", "work_effects", ddl),
+  ].join("\n\n");
+};
+const v63: SchemaMigration = {
+  id: V63_ID,
+  fromVersion: 62,
+  toVersion: 63,
+  apply: (raw) => raw.exec(v63Sql()),
+  checksum: () => sha256(`${V63_ID}\n${v63Sql()}`),
+};
+
 /** Steps after v61, in order. */
-export const MIGRATIONS: readonly SchemaMigration[] = Object.freeze([v62]);
+export const MIGRATIONS: readonly SchemaMigration[] = Object.freeze([v62, v63]);
 
 interface RequiredTrigger {
   name: string;
