@@ -307,4 +307,23 @@ describe("relaunch --fresh with the two conversations overlapping", () => {
     expect(readFileSync(file, "utf8")).toContain("subagent toolu_agent (task a1b2c3d4): Review the parser");
     expect(statSync(file).mode & 0o777).toBe(0o600);
   });
+
+  it("a relaunch refused before its stop leaves the running process's notice as it was", async () => {
+    const h = host();
+    h.alive.delete(OLD_PID);
+    const ports = await h.ready();
+    expect(await runCtoCommand(["relaunch", PROJECT, "--apply"], ports)).toBe(0);
+    const file = resumeNoticeFileOf(h.stateDir, OLD);
+    expect(h.launched().at(-1)).toContain(file);
+    // The started process reads its notice and starts a job of its own, which is alive.
+    const base = Date.parse("2026-12-30T00:00:00Z");
+    appendFileSync(join(h.home, ".claude", "projects", h.cwd.replace(/[^A-Za-z0-9]/g, "-"), `${OLD}.jsonl`), transcriptLines([
+      owner(at(base, 3), h.launched().at(-1)!), ...backgroundAgent(at(base, 4), "toolu_live", "e5f6a7b8", "Live job", "still running")]));
+    const run = ports.run;
+    ports.run = (bin, args, options) => (args[0] === "mcp" && args[1] === "add" ? { status: 1, stdout: "", stderr: "mcp add failed" } : run(bin, args, options));
+    expect(await runCtoCommand(["relaunch", PROJECT, "--apply"], ports)).toBe(1);
+    expect(h.seen.signals).toEqual([]);
+    expect(readFileSync(file, "utf8")).toContain("Review the parser");
+    expect(readFileSync(file, "utf8")).not.toContain("Live job");
+  });
 });

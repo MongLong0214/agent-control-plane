@@ -99,7 +99,11 @@ export const createProject = async (file: ProjectFile, io: ProjectCreateIo): Pro
   let repo: Repo;
   let own: Mark;
   if (found.status === 404) {
-    const intent = save({ project, token: `acp-create-${randomBytes(8).toString("hex")}`, nodeId: null, first: null });
+    // A create of this project whose answer never came keeps its token: a read that still misses the repository it made
+    // must not take away what proves that repository ours.
+    const unsettled = mark as Mark | null;
+    const intent = unsettled !== null && unsettled.project === project && unsettled.nodeId === null && unsettled.token !== undefined
+      ? unsettled : save({ project, token: `acp-create-${randomBytes(8).toString("hex")}`, nodeId: null, first: null });
     const viewer = file.owner === undefined ? owner : String((ghOk(run, "GET", "user") as { login: string }).login);
     const where = viewer.toLowerCase() === owner.toLowerCase() ? "user/repos" : `orgs/${owner}/repos`;
     repo = ghOk(run, "POST", where, { name: file.name, description: `${file.description} (${intent.token})`, private: wantPrivate }) as Repo;
@@ -266,9 +270,16 @@ export const createProject = async (file: ProjectFile, io: ProjectCreateIo): Pro
     const include = Array.isArray(rules?.conditions?.ref_name?.include) ? rules.conditions.ref_name.include as unknown[] : [];
     const exclude = Array.isArray(rules?.conditions?.ref_name?.exclude) ? rules.conditions.ref_name.exclude as unknown[] : [];
     const types = new Set((rules?.rules ?? []).map((rule) => rule.type));
+    // What a pattern covers as GitHub reads it: ~ALL every branch, ~DEFAULT_BRANCH the default one GitHub has now, and
+    // fnmatch, where * and ? stop at a slash and ** does not. A pattern read more narrowly than GitHub reads it only refuses.
+    const defaultRef = `refs/heads/${change.default_branch ?? now.default_branch ?? ""}`;
+    const covers = (pattern: unknown, ref: string): boolean => pattern === "~ALL" || (pattern === "~DEFAULT_BRANCH" ? ref === defaultRef
+      : typeof pattern === "string" && new RegExp(`^${pattern.split(/(\*\*|\*|\?)/u).map((part) => (part === "**" ? ".*" : part === "*" ? "[^/]*"
+        : part === "?" ? "[^/]" : part.replace(/[.+^${}()|[\]\\]/gu, "\\$&"))).join("")}$`, "u").test(ref));
     const lacks = read.status !== 200 ? [`it could not be read (${said(read)})`] : [
       ...(rules?.enforcement === "active" ? [] : [`it is ${String(rules?.enforcement ?? "not active")}`]),
-      ...["refs/heads/main", "refs/heads/dev"].filter((ref) => !include.includes(ref) || exclude.includes(ref)).map((ref) => `it does not cover ${ref}`),
+      ...["refs/heads/main", "refs/heads/dev"].filter((ref) => !include.some((one) => covers(one, ref)) || exclude.some((one) => covers(one, ref)))
+        .map((ref) => `it does not cover ${ref}`),
       ...(types.has("deletion") ? [] : ["it does not forbid deletion"]),
       ...(types.has("non_fast_forward") ? [] : ["it does not forbid force pushes"]),
     ];

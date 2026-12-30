@@ -422,21 +422,23 @@ class Transition {
   private effectInput(node: EffectNode): Record<string, unknown> {
     const item = this.item;
     const base = { item: `w${item.id}`, step: item.open!.id };
+    // The item's own values only: an input named like an object member (constructor, __proto__) has none until it is set.
+    const own = (name: string): unknown => (Object.hasOwn(item.vars, name) ? item.vars[name] : undefined);
     switch (node.kind) {
       case "ask":
-        return { ...base, send: node.send, value: structuredClone(item.vars[node.send]), sets: node.sets[0] };
+        return { ...base, send: node.send, value: structuredClone(own(node.send)), sets: node.sets[0] };
       case "run":
         {
           // The values of `in`, then those of `maybe` that have one, in the order declared: `diff`, which is there for a merge or
           // a review whenever there is a pull request, has no value to hand a command, and is left out.
-          const valued = (value: string): boolean => (value === "pr" ? item.pr !== null : item.vars[value] !== undefined && item.vars[value] !== null);
+          const valued = (value: string): boolean => (value === "pr" ? item.pr !== null : own(value) !== undefined && own(value) !== null);
           const names = [...node.in, ...(node.maybe ?? []).filter((value) => !node.in.includes(value) && valued(value))];
-          return { ...base, with: [...node.with], names, args: names.map((value) => (value === "pr" ? item.pr : structuredClone(item.vars[value]))) };
+          return { ...base, with: [...node.with], names, args: names.map((value) => (value === "pr" ? item.pr : structuredClone(own(value)))) };
         }
       case "merge":
         return { ...base, pr: item.pr, head: item.head };
       case "review":
-        return { ...base, pr: item.pr, head: item.head, request: item.vars["request"] };
+        return { ...base, pr: item.pr, head: item.head, request: own("request") };
     }
   }
 

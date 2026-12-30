@@ -754,7 +754,8 @@ const canonicalResumeSteps = (ports: CtoPorts, projectId: string, restart: boole
       if (freshTarget) kept = [...withoutOption(kept, "--messaging-socket-path"), "--messaging-socket-path", freshSocketOf(ports.stateDir, projectId, at.uuid)];
       const perm = kept.includes("--permission-mode") ? [] : ["--permission-mode", "bypassPermissions"];
       const mode = modeOf(at);
-      const prompt = mode === "--session-id" ? freshTarget?.prompt() ?? null : resumePrompt(ports, projectId, at);
+      // A resume's notice is written by the launch, never here: a run that stops nothing must not replace the running one's.
+      const prompt = mode === "--session-id" ? freshTarget?.prompt() ?? null : null;
       if (mode === "--session-id" && prompt === null) return refused("the new conversation's first prompt cannot be read; nothing was written");
       const resume = [mode, at.uuid, ...kept, ...perm, ...(prompt === null ? [] : [prompt])];
       const tmux = freshTarget ? freshTmuxOf(projectId, at.uuid) : target?.tmux ?? earlier?.tmux ?? legacy?.tmux ?? `cto-${projectId}`;
@@ -802,10 +803,10 @@ const canonicalResumeSteps = (ports: CtoPorts, projectId: string, restart: boole
       // This launch's own id, in the script tmux is about to start and so in its channel server's every receipt.
       const launchId = ports.newUuid();
       const historyBefore = planned.resume[0] === "--session-id" ? Math.floor(ports.now() / 1000) : undefined;
-      // A plain resume's first message is read again after the stop: what its process left unfinished is known only now.
+      // A resume's first message is written only now, with no process left on the conversation and this one about to start.
       const kept = planned.resume.filter((arg, at) => at < 2 || !isResumeNotice(arg));
-      const notice = !freshTarget && planned.resume[0] === "--resume" ? resumePrompt(ports, projectId, { cwd: planned.cwd, uuid: planned.resume[1] ?? "" }) : null;
-      const argv = writeCanonicalLauncher(ports, projectId, { ...planned, resume: freshTarget ? planned.resume : notice === null ? kept : [...kept, notice] }, launchId, historyBefore);
+      const notice = planned.resume[0] === "--resume" ? resumePrompt(ports, projectId, { cwd: planned.cwd, uuid: planned.resume[1] ?? "" }) : null;
+      const argv = writeCanonicalLauncher(ports, projectId, { ...planned, resume: notice === null ? kept : [...kept, notice] }, launchId, historyBefore);
       const tmuxRun = (args: string[]): CtoExecResult => ports.run("tmux", args, { timeoutMs: 10_000 });
       const inSession = !freshTarget && tmuxExists(ports, planned.tmux);
       const started = inSession
