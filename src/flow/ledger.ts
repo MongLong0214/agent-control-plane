@@ -201,6 +201,7 @@ interface EngineVars {
   owed: boolean;
   head: string | null;
   unseen: boolean;
+  passedCi?: string | null;
 }
 
 type Denial = Extract<Decision<unknown>, { allowed: false }>;
@@ -250,6 +251,7 @@ const varsJson = (item: ItemState, kept: Record<string, unknown> = {}): string =
     owed: item.owed,
     head: item.head,
     unseen: item.unseen,
+    passedCi: item.passedCi ?? null,
   };
   return JSON.stringify({ ...declared, [ENGINE_VARS_KEY]: engine });
 };
@@ -806,6 +808,11 @@ export class WorkLedger {
         }
         : "observation" in settlement ? { type: "pr", ...settlement.observation }
           : "back" in settlement ? this.backToCi(effect.item_id, effect.step_id, settlement.back) : null;
+      // A step that cannot go back to ci stays where it is with its effect going, tried again, and the quiet rule says why.
+      if ("back" in settlement && effect.ended_at === null) {
+        const refused = input === null ? "the flow has no ci wait to go back to" : this.refusalOf(effect.item_id, input);
+        if (refused !== null) return deny(ReasonCode.CONFLICT, `${effect.step_id} cannot go back to ci: ${refused}`, { effect: id });
+      }
       if (input !== null && this.wouldTake(effect.item_id, input)) {
         this.apply(effect.item_id, input);
         const output = "result" in settlement ? settlement.result.output : undefined;
@@ -929,6 +936,16 @@ export class WorkLedger {
       [itemId, step],
     ).find((one) => checks(one.node))?.node ?? Object.keys(lookup.flow.nodes).find(checks);
     return passed === undefined ? null : { type: "move", step, node: passed, why };
+  }
+
+  /** Why the item would refuse `input` now, or null when it would take it; nothing is written. */
+  private refusalOf(id: number, input: Input): string | null {
+    const row = this.row(id);
+    if (!row) return `there is no item w${id}`;
+    const lookup = this.#flows.flowFor(row.project_id, row.flow, row.repository_id);
+    if (!lookup.ok) return lookup.problem;
+    const result = advance(lookup.flow, this.state(row), input);
+    return result.ok ? null : result.reason;
   }
 
   /** Whether `input` would be taken by the item now, with nothing written. */
@@ -1548,6 +1565,7 @@ export class WorkLedger {
       pr: row.pr_number,
       head: typeof engine.head === "string" ? engine.head : null,
       unseen: engine.unseen === true,
+      passedCi: typeof engine.passedCi === "string" ? engine.passedCi : null,
       steps: this.#db.get<{ n: number }>("SELECT COUNT(*) AS n FROM work_steps WHERE item_id = ?", [row.id])!.n,
       open: open ? { id: open.id, node: open.node } : null,
       evidence: row.evidence,

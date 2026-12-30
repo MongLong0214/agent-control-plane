@@ -109,7 +109,7 @@ export const windowBacklog = (db: DaemonReads, projectId: string, conversation: 
   const standing = conversation === null ? (switchUnfinished(db, projectId) ? "waiting" : "holder") : channelStanding(db, roleKey, projectId, conversation);
   if (standing === "waiting") return [];
   if (standing !== "holder") {
-    const notice = movedAwayId(conversation!, standing.movedTo);
+    const notice = movedAwayId(conversation!);
     return [{ messageId: notice, kind: MessageKind.CTO_NOTICE, principal: "acp", runId: null, payload: { notice, text: movedAwayText(projectId, standing.movedTo) } }];
   }
   type Row = { message_id: string; kind: string; run_id: string | null; payload_json: string; created_at: string; seq: number; target_session_id: string };

@@ -183,6 +183,34 @@ describe("agentctl cto create", () => {
     after.close();
   });
 
+  it("refuses a key that is not the identity the ledger holds before it writes its public half or registers anything", async () => {
+    const w = ctoWorld();
+    const original = getPublicKey(generateSecretKey());
+    const db = new Db(w.databasePath);
+    db.run("INSERT INTO projects (project_id, name, created_at) VALUES ('widget', 'widget', 't')");
+    db.run("INSERT INTO canonical_session_entitlements (session_uuid, project_id, buzz_actor_id, buzz_address) VALUES ('11111111-1111-4111-8111-111111111111', 'widget', ?, 'room')", [original]);
+    db.close();
+    writeFileSync(join(w.keys, "cto-widget.pub"), original);
+    writeFileSync(join(w.keys, "cto-widget.priv"), Buffer.from(generateSecretKey()).toString("hex"), { mode: 0o600 });
+    await expect(w.create()).rejects.toThrow(/but widget's CTO identity is .*nothing was changed/u);
+    expect(readFileSync(join(w.keys, "cto-widget.pub"), "utf8").trim()).toBe(original);
+    const after = new Db(w.databasePath);
+    expect(after.all("SELECT repository_id FROM repositories")).toEqual([]);
+    after.close();
+  });
+
+  it("writes only a subscriber file the daemon takes, and repairs one it would refuse", async () => {
+    const plain = ctoWorld();
+    plain.env["ACP_BUZZ_RELAY_URL"] = "ws://relay.example.invalid/";
+    await expect(plain.create()).rejects.toThrow(/stop before launch/u);
+    expect(existsSync(join(plain.home, "buzz-nostr-subscriber.json"))).toBe(false);
+
+    const broken = ctoWorld();
+    writeFileSync(join(broken.home, "buzz-nostr-subscriber.json"), JSON.stringify({ relayUrl: "ws://relay.example.invalid/", identities: [] }));
+    await expect(broken.create()).rejects.toThrow(/stop before launch/u);
+    expect(readBuzzSubscriberConfig(broken.home)?.relayUrl).toBe("wss://relay.example.invalid/");
+  });
+
   it("refuses a repository registered with another project before it registers anything", async () => {
     const w = ctoWorld();
     const db = new Db(w.databasePath);

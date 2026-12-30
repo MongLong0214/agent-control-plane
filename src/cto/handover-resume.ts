@@ -94,7 +94,8 @@ export const resumeNotice = (transcriptPath: string, projectId: string, since: n
   try { read = readTranscriptFile(transcriptPath, projectId); } catch { return null; }
   // A job an earlier resume already listed is not listed again.
   const told = read.resumedAt === null ? null : Date.parse(read.resumedAt);
-  const open = openJobs(read, transcriptPath, told === null ? since : Math.max(told, since ?? 0));
+  // A subagent whose own transcript stands inside a turn ran when the process ended, whatever its parent was notified before.
+  const open = openJobs(read, transcriptPath, told === null ? since : Math.max(told, since ?? 0), subagentInTurn);
   // The owner's typed messages after the CTO last said anything, and Buzz messages of the owner or the CEO it never answered.
   const lastSaid = read.said.filter((one) => one.who === "cto").at(-1)?.at;
   const typed = read.owner.filter((m) => lastSaid === undefined || Date.parse(m.at) > Date.parse(lastSaid));

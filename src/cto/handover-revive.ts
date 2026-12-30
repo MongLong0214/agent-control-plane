@@ -140,12 +140,10 @@ export class CtoReviver {
   #one(row: Holder): void {
     const ports = this.#ports;
     const path = recordOf(ports.stateDir, row.project_id);
-    if (this.#alive(row.pid, row.started)) {
-      // Healthy again: the next death starts from nothing. A process that lives with its binding released is never started
-      // over either: a relaunch would stop it with the subagents it runs.
-      if (row.status === "ACTIVE" && existsSync(path)) writeRecord(path, { attempts: [] });
-      return;
-    }
+    // A process that lives is never started over, its binding released or not: a relaunch would stop it with the subagents
+    // it runs. Its record is kept: the starts of the last hour count whatever lives came in between, so three short lives
+    // an hour are three starts, not three each.
+    if (this.#alive(row.pid, row.started)) return;
     // A process the daemon never knew (no pid) is never taken as dead.
     if (row.pid === null) return;
     const record = readRecord(path);

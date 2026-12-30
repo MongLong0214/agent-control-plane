@@ -83,7 +83,8 @@ const bigTranscript = (dir: string, work: string): { path: string; owners: strin
     ...backgroundBash(at(base, 550), "toolu_watch", "bwatch1", "while true; do gh pr checks 12; sleep 60; done", join(dir, "tasks"), "Watch CI of #12"),
     ...backgroundAgent(at(base, 560), "toolu_agent", "a1b2c3d4", "Review the parser", "Review src/parser.ts for edge cases and write findings"),
     tool(at(base, 570), "toolu_sm", "SendMessage", { to: "uds:/state/cc-session-other.sock", message: "is the relay up?" }),
-    { type: "user", timestamp: at(base, 571), message: { role: "user", content: "Another Claude session sent a message:\n<cross-session-message from=\"uds:/state/cc-session-other.sock\" from-name=\"other CTO\">yes, up since 08:00</cross-session-message>" } },
+    // As Claude Code delivers another session's message: its origin says peer.
+    { type: "user", timestamp: at(base, 571), isMeta: true, origin: { kind: "peer" }, message: { role: "user", content: "Another Claude session sent a message:\n<cross-session-message from=\"uds:/state/cc-session-other.sock\" from-name=\"other CTO\">yes, up since 08:00</cross-session-message>" } },
     said(at(base, 600), "done for now"),
   );
   const path = join(dir, `${OLD}.jsonl`);

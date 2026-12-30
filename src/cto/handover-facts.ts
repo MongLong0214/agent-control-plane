@@ -180,7 +180,11 @@ export const touchedBy = (read: Transcript, home: string): Touched => {
 const ok = (answer: ExecResult): string | null => (answer.status === 0 ? answer.stdout.trim() : null);
 
 interface Branch { name: string; upstream: string; track: string }
-interface Checkout { root: string; branch: string | null; dirty: string[]; branches: Branch[]; remotes: string[]; folders: string[] }
+interface Checkout {
+  root: string; branch: string | null; dirty: string[]; branches: Branch[]; remotes: string[]; folders: string[];
+  /** On a detached HEAD: its commits on no remote (no branch counts them). */
+  detached: number;
+}
 /** A worktree of a touched repository that the conversation never named, with work in it that is nowhere else. */
 interface Beside { root: string; branch: string | null; dirty: string[]; commits: number; bySubagent: boolean }
 
@@ -265,17 +269,24 @@ export const checkoutsOf = async (
   // One queue for every checkout and worktree, so that one slow status does not hold the others back. No optional locks: a
   // status here must never hold the index lock of a checkout another session is committing in. Every untracked file is
   // named, also inside a new folder: only worktrees the conversation or a subagent worked in are looked at.
+  // A checkout on a detached HEAD is asked what the other worktrees are: its commits on no remote, which no branch counts.
+  const detachedHead = (root: string): boolean => (repositories.get(root)?.worktrees.find((worktree) => worktree.root === root)?.branch ?? null) === null;
   const answers = await eightAtOnce([...sorted.map((root) => ({ root, beside: false })), ...looked.map((one) => ({ root: one.root, beside: true }))],
     async ({ root, beside }) => beside
       ? [await git(["--no-optional-locks", "-C", root, "status", "--porcelain=v1", "--untracked-files=all"], 60_000),
         await git(["-C", root, "rev-list", "--count", "HEAD", "--not", "--remotes"], 30_000)] as const
-      : [await git(["--no-optional-locks", "-C", root, "status", "--porcelain=v1", "--untracked-files=all"], 60_000)] as const);
+      : detachedHead(root)
+        ? [await git(["--no-optional-locks", "-C", root, "status", "--porcelain=v1", "--untracked-files=all"], 60_000),
+          await git(["-C", root, "rev-list", "--count", "HEAD", "--not", "--remotes"], 30_000)] as const
+        : [await git(["--no-optional-locks", "-C", root, "status", "--porcelain=v1", "--untracked-files=all"], 60_000)] as const);
   const checkouts: Checkout[] = [];
   for (const [n, root] of sorted.entries()) {
     const { worktrees, refs, remotes } = repositories.get(root)!;
-    const [status] = answers[n]!;
+    const [status, commits] = answers[n]!;
     if (status.status !== 0 || refs.status !== 0) { unread.push(`git state of ${root}: ${(status.stderr || refs.stderr).trim().split("\n")[0] ?? "git failed"}`); continue; }
+    if (commits !== undefined && commits.status !== 0) unread.push(`commits on the detached HEAD of ${root}: ${commits.stderr.trim().split("\n")[0] || "git failed"}`);
     checkouts.push({
+      detached: commits !== undefined && commits.status === 0 ? Number(commits.stdout) || 0 : 0,
       root, branch: worktrees.find((worktree) => worktree.root === root)?.branch ?? null,
       dirty: status.stdout.split("\n").filter(Boolean),
       branches: refs.stdout.split("\n").filter(Boolean).map((line) => { const [name = "", upstream = "", track = ""] = line.split("\t"); return { name, upstream, track }; }),
@@ -373,6 +384,7 @@ const checkoutBrief = (checkout: Checkout, named: ReadonlySet<string>): string[]
   `- ${checkout.root}: on ${checkout.branch ?? "a detached HEAD"}; ${checkout.dirty.length === 0 ? "no uncommitted changes" : `${checkout.dirty.length} uncommitted or untracked file(s)${checkout.dirty.length > 20 ? ", the first 20:" : ":"}`}`,
   ...checkout.dirty.slice(0, 20).map((one) => `    ${one}`),
   ...ownBranches(checkout, named).filter(unpushed).map((one) => `    ${branchLine(one)}`),
+  ...(checkout.detached > 0 ? [`    ${checkout.detached} commit(s) on the detached HEAD on no remote`] : []),
 ];
 /** A checkout whole, for the git side file: every change, its own branches, and the others counted. */
 const checkoutWhole = (checkout: Checkout, named: ReadonlySet<string>): string[] => {
@@ -382,6 +394,7 @@ const checkoutWhole = (checkout: Checkout, named: ReadonlySet<string>): string[]
     `- ${checkout.root}: on ${checkout.branch ?? "a detached HEAD"}; remotes ${checkout.remotes.join(", ") || "none on GitHub"}; ${checkout.dirty.length} uncommitted or untracked file(s)`,
     ...checkout.dirty.map((one) => `    ${one}`),
     ...own.map((one) => `    ${branchLine(one)}`),
+    ...(checkout.detached > 0 ? [`    ${checkout.detached} commit(s) on the detached HEAD on no remote`] : []),
     ...(others.length > 0 ? [`    and ${others.length} other local branch(es), ${others.filter((one) => !one.upstream).length} of them without an upstream`] : []),
   ];
 };
@@ -510,6 +523,9 @@ export const timerAhead = (timer: { cron: string; recurring: boolean; at: string
 
 /** The first file never grows past this; what does not fit is counted and named in the file that holds it whole. */
 export const FIRST_FILE_CHARS = 40_000;
+/** The limits of the parts at the end of the first file; what does not fit stands whole in its side file. */
+const EARLIER_FIRST_CHARS = 2_000;
+const UNREAD_FIRST_CHARS = 2_000;
 const HANDOFF_FIRST_CHARS = 12_000;
 const LAST_TURNS_CHARS = 8_000;
 /** The standing rule's command, named at the end of the first file. */
@@ -595,6 +611,14 @@ export const buildHandover = async (input: HandoverInput, home: string): Promise
     allTimers.map((timer) => `- ${timer.id ?? "?"} "${timer.cron}"${timer.recurring ? " recurring" : " once"}, set ${timer.at}` +
       `${earlierProcess(timer) ? " (set by an earlier process: ended with it)" : !timerAhead(timer, Date.parse(input.now)) ? " (has run: over)" : ""}:\n${block(timer.prompt)}`));
   aside("handover-scratchpad.md", "The old session's scratchpad files, copied here", copyScratchpad(input.scratchpad, input.folder));
+  // The ledger and the earlier conversations, whole: the first file shows what fits of each.
+  const ledgerLines = typeof ledger === "string" ? [] : [
+    ...ledger.items.map((item) => `- w${item.id} at ${item.node} (${item.flow})${item.pr ? ` PR #${item.pr}` : ""}${item.due ? ` due ${item.due}` : ""}: ${item.title}`),
+    ...ledger.steps.map((step) => `- step ${step.id} ${step.node}, open since ${step.startedAt}${step.againAt ? `, waiting until ${step.againAt}` : ""}${step.note ? `: ${step.note}` : ""}`),
+  ];
+  const ledgerFile = aside("handover-ledger.md", "The project's open items and steps (agentctl work) at the switch, whole", ledgerLines);
+  const earlierLines = (input.earlier ?? []).map((one) => `- ${one.conversation}: ${one.from ?? "?"} to ${one.to ?? "?"}`);
+  const earlierFile = aside("handover-earlier.md", "Every earlier conversation of this role, oldest first", earlierLines);
   const turnsFile = join(input.folder, "handover-turns.md");
   if (read !== null && read.said.length > 0) aside("handover-turns.md", "What the owner, the CEO and the CTO said in the old conversation, without tool output, oldest first",
     read.said.map((one) => `- ${one.at} ${one.who}:\n${block(one.text)}`));
@@ -603,8 +627,11 @@ export const buildHandover = async (input: HandoverInput, home: string): Promise
   const parts: string[] = [];
   const part = (title: string, lines: string[], empty: string): void => { parts.push(`## ${title}\n${lines.length === 0 ? empty : lines.join("\n")}`); };
   const used = (): number => parts.reduce((sum, one) => sum + one.length + 2, 0);
-  // What the end of the file needs: the side files' lines, the earlier conversations, the recall line, what could not be read.
-  const tailRoom = 5_000 + (side.length + 1) * 250 + (input.earlier?.length ?? 0) * 120;
+  // What the end of the file needs, each part within its own limit: the earlier conversations, the side files' lines (one more
+  // for what could not be read), the recall line, and what could not be read.
+  const sideLine = (name: string, about: string): number => join(input.folder, name).length + about.length + 60;
+  const tailRoom = EARLIER_FIRST_CHARS + UNREAD_FIRST_CHARS + RECALL_LINE.length + 1_000
+    + side.reduce((sum, one) => sum + sideLine(one.name, one.about), 0) + sideLine("handover-unread.md", "What could not be read at the switch");
   const room = (): number => Math.max(0, FIRST_FILE_CHARS - tailRoom - used());
 
   part("The old conversation", [
@@ -636,12 +663,9 @@ export const buildHandover = async (input: HandoverInput, home: string): Promise
   if (lostLines.length > 0) part("Open now: what the owner typed that the old conversation had not read", newestThatFit(lostLines, Math.min(2_000, room()), ownerFile), "");
   part("Open now: items and steps of the project (agentctl work)", typeof ledger === "string"
     ? [`The ledger could not be read; run \`agentctl work list --project ${input.projectId}\`.`]
-    : newestThatFit([
-      ...ledger.items.map((item) => `- w${item.id} at ${item.node} (${item.flow})${item.pr ? ` PR #${item.pr}` : ""}${item.due ? ` due ${item.due}` : ""}: ${item.title}`),
-      ...ledger.steps.map((step) => `- step ${step.id} ${step.node}, open since ${step.startedAt}${step.againAt ? `, waiting until ${step.againAt}` : ""}${step.note ? `: ${step.note}` : ""}`),
-    ], Math.min(3_000, room()), "agentctl work list"), "None open.");
+    : newestThatFit(ledgerLines, Math.min(3_000, room()), ledgerFile), "None open.");
   part("Open now: pull requests", newestThatFit(prs.open, Math.min(2_000, room()), prFile), "None open.");
-  const changed = checkouts.filter((one) => one.dirty.length > 0 || ownBranches(one, named).some(unpushed));
+  const changed = checkouts.filter((one) => one.dirty.length > 0 || one.detached > 0 || ownBranches(one, named).some(unpushed));
   const briefs = [...changed.map((one) => checkoutBrief(one, named).join("\n")), ...beside.filter((one) => one.dirty.length > 0 || one.commits > 0).map(besideLine)];
   part("Open now: checkouts with uncommitted or unpushed work", newestThatFit(briefs, Math.min(5_000, room()), gitFile), "None: every checkout it touched is clean and pushed.");
   // Every word the owner typed stands whole and first in what is left; the last turns get what remains after it.
@@ -660,13 +684,12 @@ export const buildHandover = async (input: HandoverInput, home: string): Promise
     }
   }
   const files = side.map((one) => ({ name: one.name, about: one.about, entries: one.entries, chars: one.text.length }));
-  part("Earlier conversations of this role", (input.earlier ?? []).map((one) => `- ${one.conversation}: ${one.from ?? "?"} to ${one.to ?? "?"}`),
-    "None recorded before the old conversation.");
+  part("Earlier conversations of this role", newestThatFit(earlierLines, EARLIER_FIRST_CHARS, earlierFile), "None recorded before the old conversation.");
   part("What else there is, whole, in this folder", [
     ...files.map((one) => `- ${join(input.folder, one.name)}: ${one.about} (${one.entries} entr${one.entries === 1 ? "y" : "ies"}, ${one.chars} characters)`),
     RECALL_LINE,
   ], RECALL_LINE);
-  part("What could not be read", newestThatFit(unread.map((line) => `- ${line}`), 2_000, unreadFile), "Nothing: every source above was read.");
+  part("What could not be read", newestThatFit(unread.map((line) => `- ${line}`), UNREAD_FIRST_CHARS, unreadFile), "Nothing: every source above was read.");
   const document = `# Handover of ${input.projectId}'s CTO role, ${input.now}\n` +
     `From conversation ${input.oldConversation} to ${input.newConversation}. ACP put this together by machine at the switch; nothing is left out: ` +
     `what this file does not show whole is in the files it names.\n\n${parts.join("\n\n")}\n`;
