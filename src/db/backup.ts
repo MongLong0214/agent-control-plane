@@ -150,9 +150,10 @@ const writeManifest = (
   backupPath: string,
   version: number,
   source: TargetIdentity,
+  known?: string,
 ): DatabaseBackup => {
   assertPrivatePath(backupPath, "file");
-  const sha256 = hashFile(backupPath);
+  const sha256 = known ?? hashFile(backupPath);
   const manifestPath = backupManifestPath(backupPath);
   const manifest: BackupManifest = {
     format: "agent-control-plane.sqlite-backup/v1",
@@ -179,7 +180,36 @@ const removePartialBackup = (path: string): void => {
   }
 };
 
-/** A synchronous online snapshot used before a constructor-owned migration begins. */
+/**
+ * The approved-migration image in `directory` with exactly these bytes, of this same database, or
+ * null. Its own bytes are hashed, so it is chosen for what it holds, not for what its manifest says.
+ */
+const approvedImageOf = (
+  directory: string,
+  databaseFile: string,
+  sha256: string,
+  source: TargetIdentity,
+): DatabaseBackup | null => {
+  const approved = new RegExp(`^${escapeRegex(databaseFile)}-approved-migration-\\d+-[a-f0-9-]+\\.sqlite$`, "i");
+  for (const name of readdirSync(directory).filter((entry) => approved.test(entry))) {
+    const path = join(directory, name);
+    try {
+      const manifest = readManifest(path);
+      if (manifest.databaseSha256 === sha256 && manifest.source !== undefined && isSameTarget(manifest.source, source) && hashFile(path) === sha256) {
+        return { path, manifestPath: backupManifestPath(path), sha256, schemaVersion: manifest.schemaVersion };
+      }
+    } catch {
+      /* not an image this can vouch for */
+    }
+  }
+  return null;
+};
+
+/**
+ * A synchronous online snapshot used before a constructor-owned migration begins. When the folder
+ * already holds the approved image of this database with the same bytes (the approval was taken and
+ * nothing wrote since), that image is the snapshot and no second copy is kept.
+ */
 export const backupOpenDatabaseSync = (
   raw: Database.Database,
   sourcePath: string,
@@ -194,9 +224,16 @@ export const backupOpenDatabaseSync = (
     // synchronous so Db's constructor can make a recovery point before changing schema.
     raw.exec(`VACUUM INTO '${staged.replaceAll("'", "''")}'`);
     chmodSync(staged, PRIVATE_FILE_MODE);
+    const source = targetIdentityOf(sourcePath);
+    const sha256 = hashFile(staged);
+    const approved = approvedImageOf(dirname(destination), basename(sourcePath), sha256, source);
+    if (approved !== null) {
+      unlinkSync(staged);
+      return approved;
+    }
     publishStagedBackup(staged, destination);
     published = true;
-    return writeManifest(destination, schemaVersion(raw), targetIdentityOf(sourcePath));
+    return writeManifest(destination, schemaVersion(raw), source, sha256);
   } catch (error) {
     removePartialBackup(staged);
     if (published) removePartialBackup(destination);

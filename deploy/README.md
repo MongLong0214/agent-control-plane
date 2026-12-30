@@ -199,7 +199,8 @@ registered without a running daemon, they exit nonzero; inspect `agentctl daemon
 `upgrade` saves the rendered plist and launcher under
 `~/.agent-control-plane/deploy-backups/`, stops the running job, renders the new release, and
 starts it. On the next open, the database takes a consistent pre-migration backup before any
-ordered schema step runs.
+ordered schema step runs; when it has the same bytes as the approval's image, that image is the
+backup and no second copy is kept.
 
 ```bash
 deploy/install-launchd.sh upgrade --app-root /absolute/release --node /absolute/node

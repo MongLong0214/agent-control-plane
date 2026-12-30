@@ -1,7 +1,7 @@
 import Database from "better-sqlite3";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { chmodSync, mkdirSync, readFileSync, readdirSync, realpathSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 
 import { Db, SCHEMA_VERSION } from "../../src/db/database.ts";
@@ -325,6 +325,19 @@ describe("schema v64", () => {
     new Db(path).close();
     expect(contents(path)).toEqual(once);
     expect(objects(path)).toEqual(shape);
+  });
+
+  it("keeps one image of the v63 database: the approved one, which the migration's receipt names", () => {
+    const path = join(stateDir(), "state.sqlite");
+    buildV63(path);
+    const approval = approveMigration(path, "v64 test");
+    const db = new Db(path);
+    try {
+      expect(readdirSync(join(dirname(path), "backups")).filter((name) => name.endsWith(".sqlite"))).toEqual([basename(approval.backupPath)]);
+      expect(db.get<{ backup_file: string }>("SELECT backup_file FROM schema_migrations WHERE version = 64")?.backup_file).toBe(realpathSync(approval.backupPath));
+    } finally {
+      db.close();
+    }
   });
 
   it("leaves the v63 database as it was when it fails after its last statement", () => {
