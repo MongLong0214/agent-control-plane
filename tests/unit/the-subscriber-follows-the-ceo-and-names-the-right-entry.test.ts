@@ -141,6 +141,24 @@ describe("a skipped configuration entry", () => {
     expect(lines.join("")).toMatch(/entry 1 of 2 skipped: .*key file could not be opened/);
   });
 
+  it("after a reload, each subscription is named by its place in the file read now", () => {
+    const entry = () => ({ privateKeyFile: keyFile(), encoding: "hex", rooms: ["room"] });
+    const config = (...identities: unknown[]) => parseBuzzSubscriberConfig(JSON.stringify({ relayUrl: "wss://relay.test", identities }));
+    const kept = entry();
+    const handle = startBuzzMentionSubscriber({
+      config: config(null, kept),
+      registry: { primaryCtoBindingFor: () => null },
+      sink: { admit: async () => "REFUSED" },
+      reportAdmission: () => undefined,
+      openSocket: () => { throw new Error("no connection is opened for an identity nobody holds"); },
+    });
+    try {
+      expect(handle.admission().identities.map((one) => one.identity)).toEqual(["identities[1]"]);
+      handle.reconcile!(config(kept, entry()).identities);
+      expect(handle.admission().identities.map((one) => one.identity)).toEqual(["identities[0]", "identities[1]"]);
+    } finally { handle.close(); }
+  });
+
   it("in the canonical sessions, by its place in the variable", () => {
     const entry = (n: number) => ({ sessionUuid: `00000000-0000-4000-8000-00000000000${n}`, projectId: `prj_${n}`, buzzActorId: String(n).repeat(64) });
     const usable = usableCanonicalSessions(JSON.stringify([{ wrong: true }, entry(1), entry(2)]), { registered: () => true, conflicts: () => false });

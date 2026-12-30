@@ -160,7 +160,11 @@ export const remindUnansweredCtoQuestions = (cp: ControlPlane): string[] => {
 
 const REMINDER_SOURCE = "UNANSWERED_CTO_QUESTIONS";
 
-const reminderPayload = (projectId: string, name: string, questions: readonly QuestionRow[], of: number) => ({
+/**
+ * One reminder notice. It names no number but its own questions': a total across the notices of a split reminder would be
+ * out of date once one of them is answered, and only a notice's own questions are asked again before its send.
+ */
+const reminderPayload = (projectId: string, name: string, questions: readonly QuestionRow[], split: boolean) => ({
   notification: NotificationKind.TRUE_ESCALATION,
   source: REMINDER_SOURCE,
   projectId,
@@ -169,8 +173,8 @@ const reminderPayload = (projectId: string, name: string, questions: readonly Qu
     eventId: question.event_id, room: question.room, kind: question.kind,
     askedAt: new Date(question.asked_at * 1000).toISOString(), remindedBefore: question.reminders, text: question.text,
   })),
-  whyItMatters: `${questions.length === of ? "" : `${questions.length} of `}${of} question(s) of the ${name} CTO to the CEO are ` +
-    "unanswered. Answer each in its own thread in its room; a reply there (an acknowledgement too) closes it, and until then this " +
+  whyItMatters: `${questions.length} question(s) of the ${name} CTO to the CEO are unanswered${split ? ", and more in another notice" : ""}. ` +
+    "Answer each in its own thread in its room; a reply there (an acknowledgement too) closes it, and until then this " +
     "comes back every three hours.",
 });
 
@@ -189,7 +193,7 @@ const queueReminders = (
   nowIso: string,
 ): string[] | null => {
   const fits = (part: readonly QuestionRow[]): boolean => {
-    const payload = reminderPayload(projectId, name, part, questions.length);
+    const payload = reminderPayload(projectId, name, part, part.length < questions.length);
     return renderEnvelope({ roleKey: ceo.roleKey, bindingGeneration: ceo.bindingGeneration, targetSessionId: ceo.sessionId, runId: null,
       messageId: newMessageId(), payloadDigest: payloadDigestOf(payload), expiresAt: nowIso, kind: MessageKind.CEO_NOTIFICATION, payload,
     }).length <= MAX_REPLY_CHARACTERS;
@@ -203,7 +207,7 @@ const queueReminders = (
   const ids: string[] = [];
   for (const [index, part] of parts.entries()) {
     const enqueued = enqueueCeoNotice(outbox, ceo, { idempotencyKey: index === 0 ? key : `${key}:${index + 1}`, runId: null,
-      payload: reminderPayload(projectId, name, part, questions.length) });
+      payload: reminderPayload(projectId, name, part, parts.length > 1) });
     if (!enqueued.allowed) return null;
     ids.push(enqueued.value.messageId);
   }
@@ -240,7 +244,14 @@ export const reaskCtoQuestionsBeforeSend = (
     const projectId = typeof payload.projectId === "string" ? payload.projectId : "";
     const name = typeof payload.project === "string" ? payload.project : projectId;
     const ceo = { roleKey: message.roleKey, bindingGeneration: message.bindingGeneration, sessionId: message.targetSessionId };
-    if (queueReminders(ports.outbox, ceo, `${message.idempotencyKey}|open:${nowIso}`, projectId, name, open, nowIso) === null) {
+    // The new notice stands for this one, which was never sent: each question was sent before as often as this one says.
+    const sentBefore = new Map((payload.questions as Array<{ eventId?: unknown; remindedBefore?: unknown }>)
+      .map((question) => [question.eventId, question.remindedBefore] as const));
+    const still = open.map((question) => {
+      const before = sentBefore.get(question.event_id);
+      return typeof before === "number" ? { ...question, reminders: before } : question;
+    });
+    if (queueReminders(ports.outbox, ceo, `${message.idempotencyKey}|open:${nowIso}`, projectId, name, still, nowIso) === null) {
       throw new Error("the reminder of the questions still open could not be queued");
     }
   });
