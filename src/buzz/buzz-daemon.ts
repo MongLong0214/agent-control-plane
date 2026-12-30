@@ -11,9 +11,9 @@ import { BuzzBindChallenges, buzzBindContentOf } from "./buzz-bind-challenge.ts"
 import { watchChannelReceipts, type ChannelQueueDeps } from "./buzz-channel-queue.ts";
 import { REPLY_KIND_TAG, replyParentOf } from "./buzz-channel.ts";
 import { closeAnsweredCtoQuestions, recordCtoQuestion } from "./cto-question-reminders.ts";
+import { enqueueAdHocNotice, NotificationKind } from "../ceo/ceo-incident-notices.ts";
 import { appendChannelInbox } from "./buzz-channel-files.ts";
 import { BUZZ_MENTION_ADDRESSED_TO, nativeStallReporter, startBuzzMentionSubscriberFromStateDir, type BuzzMentionAdmission, type BuzzMentionAdmissionReporter, type BuzzMentionAdmissionRequest, type BuzzMentionDeliveryBinding, type BuzzMentionEvent, type BuzzMentionIdentityJudgement, type BuzzMentionRegistry, type BuzzMentionSink, type BuzzMentionProbeRefusalReporter, type BuzzMentionRecoveryScope, type BuzzMentionStallReport, type BuzzMentionStallReporter, type BuzzMentionStallRouter, type BuzzMentionSubscriberHandle, type BuzzMentionVerdict, type BuzzRelaySocketFactory, type BuzzSubscriberIdentityRooms, type BuzzSubscriberScheduler } from "./buzz-mention-subscriber.ts";
-import { NotificationKind } from "../ceo/production-gate.ts";
 import { type Decision, allow, deny } from "../core/errors.ts";
 import { readCeoRecord } from "../session/ceo-buzz-identity.ts";
 import { isReasonCode, ReasonCode } from "../core/reason-codes.ts";
@@ -1075,7 +1075,7 @@ const buzzMentionStallRoute = (cp: ControlPlane): BuzzMentionStallRouter => {
     try {
       const notified = cp.db.tx(() => recorded && owedBuzzMentionStallNotices(cp, notice).length === 0
         ? null
-        : cp.ceo.notify(NotificationKind.CRITICAL_SYSTEM_FAILURE, null, buzzMentionStallNoticePayload(notice)));
+        : enqueueAdHocNotice(cp, NotificationKind.CRITICAL_SYSTEM_FAILURE, null, buzzMentionStallNoticePayload(notice)));
       if (notified !== null && !notified.allowed) refused(notified.reasonCode);
     } catch (error) {
       refused(error instanceof Error ? error.message : String(error));

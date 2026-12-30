@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
-  closeSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, writeFileSync,
+  closeSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync,
 } from "node:fs";
 import { createConnection } from "node:net";
 import { join } from "node:path";
@@ -116,14 +116,14 @@ const poke = (socketPath: string): Promise<void> =>
  * Starts the supervisor of one run, detached, and answers once it runs: the run's id and its log. The command runs in `cwd`
  * with this process's environment and outlives it.
  */
-export const startWorkRun = async (input: { stateDir: string; socketPath: string; step: string; argv: readonly string[]; cwd: string }): Promise<{ id: string; log: string }> => {
+export const startWorkRun = async (input: { stateDir: string; socketPath: string; step: string; argv: readonly string[]; cwd: string; env?: NodeJS.ProcessEnv }): Promise<{ id: string; log: string }> => {
   const dir = workRunsDir(input.stateDir);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const id = `${input.step}-${Date.now()}-${randomBytes(3).toString("hex")}`;
   const child = spawn(
     process.execPath,
     [...process.execArgv, fileURLToPath(import.meta.url), "supervise", dir, id, input.step, input.socketPath, "--", ...input.argv],
-    { cwd: input.cwd, detached: true, stdio: "ignore", env: process.env },
+    { cwd: input.cwd, detached: true, stdio: "ignore", env: input.env ?? process.env },
   );
   await new Promise<void>((resolve, reject) => {
     child.once("spawn", resolve);
@@ -176,6 +176,8 @@ export class WorkRuns {
   readonly #onProblem: (problem: string) => void;
   #running = new Map<string, number>();
   #lastEnd = new Map<string, string>();
+  /** When the log of a run still running last grew, by step: a command that keeps writing is at work. */
+  #output = new Map<string, string>();
   /** Runs whose end was told, or needs telling to nobody: their item ended. */
   readonly #told = new Set<string>();
   readonly #reported = new Map<string, string>();
@@ -206,6 +208,11 @@ export class WorkRuns {
     return this.#lastEnd.get(step) ?? null;
   }
 
+  /** When the log of a run of the step that still runs last grew; null when none runs. */
+  lastOutput(step: string): string | null {
+    return this.#output.get(step) ?? null;
+  }
+
   /** Reads the folder: what runs, what ended (told once), and what is old enough to go. */
   scan(): void {
     let names: string[];
@@ -216,6 +223,7 @@ export class WorkRuns {
     }
     const running = new Map<string, number>();
     const lastEnd = new Map<string, string>();
+    const output = new Map<string, string>();
     for (const name of names) {
       const path = join(this.dir, name);
       let record = readRecord(path);
@@ -225,6 +233,13 @@ export class WorkRuns {
           // Only a process proven gone ends a run: one that cannot be identified is left running.
           if (this.#liveness(record.pid, record.pidStartedAt) !== "DEAD") {
             running.set(record.step, (running.get(record.step) ?? 0) + 1);
+            let grew = record.startedAt;
+            try {
+              grew = new Date(Math.max(Date.parse(record.startedAt), statSync(record.log).mtimeMs)).toISOString();
+            } catch {
+              // No log yet: it started then.
+            }
+            if ((output.get(record.step) ?? "") < grew) output.set(record.step, grew);
             continue;
           }
           // Read again: the supervisor may have written its end since.
@@ -247,9 +262,13 @@ export class WorkRuns {
     }
     this.#running = running;
     this.#lastEnd = lastEnd;
+    this.#output = output;
   }
 
-  /** Tells the end to the holder of the step, or of the item's open step once it closed; nobody once the item ended. */
+  /**
+   * Tells the end to the holder of the step, or of the item's open step once it closed; nobody once the item ended. Told means
+   * shown or still on its way, read from the outbox on every scan: a row withdrawn before it was shown is followed by another.
+   */
   #tell(record: RunRecord): void {
     if (this.#told.has(record.id)) return;
     // A `run` node's run ends its step through the engine (`effects/run.ts`), and the next step says so: told once, there.
@@ -258,20 +277,19 @@ export class WorkRuns {
       return;
     }
     const prefix = `${TOLD}${record.id}:`;
-    if (this.#db.get(
-      `SELECT 1 FROM outbox WHERE idempotency_key >= ? AND idempotency_key < ? AND status NOT IN ('REJECTED','EXPIRED') LIMIT 1`,
+    const rows = this.#db.get<{ all: number; live: number }>(
+      `SELECT COUNT(*) AS "all", COALESCE(SUM(status NOT IN ('REJECTED','EXPIRED')), 0) AS live FROM outbox WHERE idempotency_key >= ? AND idempotency_key < ?`,
       [prefix, `${prefix.slice(0, -1)};`],
-    )) {
-      this.#told.add(record.id);
-      return;
-    }
+    )!;
+    if (rows.live > 0) return;
     const target = this.#db.get<{ id: string; node: string; role_key: string | null; item_id: number; project_id: string }>(
       `SELECT s.id, s.node, s.role_key, s.item_id, i.project_id FROM work_steps s JOIN work_items i ON i.id = s.item_id
         WHERE s.ended_at IS NULL AND s.item_id = (SELECT item_id FROM work_steps WHERE id = ?)`,
       [record.step],
     );
     if (!target) {
-      this.#told.add(record.id);
+      // An item that ended needs it no more; one that waits for others with no step of its own is told once it has one.
+      if (this.#db.get("SELECT 1 FROM work_items WHERE id = (SELECT item_id FROM work_steps WHERE id = ?) AND state <> 'open'", [record.step])) this.#told.add(record.id);
       return;
     }
     const ctoKey = roleKeyFor(Role.PRIMARY_CTO, { projectId: target.project_id });
@@ -291,12 +309,11 @@ export class WorkRuns {
     ].join("\n");
     const payload = { workStep: target.id, runs: [record.id], item: `w${target.item_id}`, project: target.project_id, node: target.node, text };
     // A row withdrawn before it was shown (its step closed, its holder changed) is followed by one with a key of its own.
-    const key = `${prefix}${holder.generation}:${holder.sessionId}:${target.id}`;
+    const key = `${prefix}${holder.generation}:${holder.sessionId}:${target.id}:${rows.all}`;
     const queued = roleKey === roleKeyFor(Role.CEO)
       ? enqueueCeoNotice(this.#outbox, { roleKey, bindingGeneration: holder.generation, sessionId: holder.sessionId }, { idempotencyKey: key, runId: null, payload })
       : this.#outbox.enqueue({ idempotencyKey: key, roleKey, bindingGeneration: holder.generation, targetSessionId: holder.sessionId, runId: null, kind: MessageKind.WORK_STEP, payload });
     if (!queued.allowed) throw new Error(queued.message);
-    this.#told.add(record.id);
   }
 
   /** An ended run's files go 14 days after its item closed. */

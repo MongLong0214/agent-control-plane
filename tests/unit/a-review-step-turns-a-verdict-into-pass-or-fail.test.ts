@@ -125,8 +125,9 @@ describe("the review step", () => {
     await settle(t.world, runner, item.id, "review");
     expect(calls).toBe(3);
     expect(t.world.item(item.id).node).not.toBe("review");
-    const problems = t.world.db.all<{ problem: string }>("SELECT json_extract(evidence_json, '$.problem') AS problem FROM audit_events WHERE kind = 'WORK_PROBLEM'");
-    expect(problems.map((row) => row.problem)).toEqual(["review for w1.4 failed and is tried again: the review ended without a verdict and runs again: the reviewer's session ended"]);
+    // A failure the engine tries again is kept on the effect and said in the log, not written on the step for the CEO.
+    expect(t.world.db.all("SELECT 1 FROM audit_events WHERE kind = 'WORK_PROBLEM'")).toEqual([]);
+    expect(t.world.problems.filter((problem) => problem.startsWith("review for"))).toEqual(["review for w1.4 failed and is tried again: the review ended without a verdict and runs again: the reviewer's session ended"]);
   });
 
   it("does not start a second reviewer while the one a killed daemon started still runs", { timeout: 60_000 }, async () => {

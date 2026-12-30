@@ -1,4 +1,4 @@
-import { frontierReviewPolicy } from "../review/frontier-simplify-policy.ts";
+import { frontierReviewPolicy } from "../mcp/frontier-simplify.ts";
 import { MCP_MUTATION_RECOVERY } from "../core/mcp-recovery.ts";
 import { randomUUID } from "node:crypto";
 

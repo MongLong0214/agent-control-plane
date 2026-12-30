@@ -14,7 +14,6 @@ import {
   createConfiguredHermesIncumbentAdoption,
 } from "../../src/daemon/agentcpd.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
-import { ExecutionMode } from "../../src/domain/types.ts";
 import { allow } from "../../src/core/errors.ts";
 import { cleanupTempDirs, gitSync, tempDir } from "../helpers/fixtures.ts";
 import {
@@ -25,8 +24,6 @@ import {
   TEST_OPERATOR_TOKEN,
   registerFixtureProject,
 } from "../helpers/harness.ts";
-import type { Harness } from "../helpers/harness.ts";
-import type { TaskContract } from "../../src/run/run-engine.ts";
 
 afterAll(cleanupTempDirs);
 
@@ -128,17 +125,6 @@ describe("daemon-owned Hermes incumbent adoption", () => {
   });
 });
 
-const CONTRACT: TaskContract = {
-  goal: "operator socket regression",
-  why: "prove the CLI is not a second runtime authority",
-  scope: [],
-  nonGoals: [],
-  acceptance: ["operator requests are daemon-owned"],
-  priority: "NORMAL",
-  humanGate: [],
-  references: [],
-};
-
 const operatorRequest = (
   socketPath: string,
   token: string,
@@ -165,18 +151,6 @@ const operatorRequest = (
       reject(error);
     });
   });
-
-const createQueuedRun = async (harness: Harness): Promise<string> => {
-  const registered = await registerFixtureProject(harness);
-  const created = harness.cp.runs.create({
-    projectId: registered.projectId,
-    executionMode: ExecutionMode.STANDARD,
-    contract: CONTRACT,
-    repositories: [{ repositoryId: registered.repositoryId, repositoryRole: "primary", baseBranch: "dev" }],
-  });
-  if (!created.allowed) throw new Error(created.message);
-  return created.value.runId;
-};
 
 /**
  * A socket whose only method sleeps. The two budgets are passed explicitly and small so the test
@@ -306,12 +280,11 @@ describe("authenticated operator socket (#393/#405)", () => {
   it("routes a CLI-shaped mutation through the lock-held daemon and opens a 0600 socket", async () => {
     const running = await makeStartedOperator();
     try {
-      const runId = await createQueuedRun(running.harness);
       const client = createOperatorClient({ socketPath: running.socketPath, token: OPERATOR_TOKEN });
-      const code = await dispatch(client, "run", ["cancel", runId, "operator", "test"], false);
+      const code = await dispatch(client, "project", ["register", "operator-fixture", "--no-repository", "operator-fixture"], false);
 
       expect(code).toBe(0);
-      expect(running.harness.cp.runs.get(runId)?.state).toBe("CANCELLED");
+      expect(running.harness.cp.projects.get("operator-fixture")).not.toBeNull();
       expect(statSync(running.socketPath).mode & 0o777).toBe(0o600);
     } finally {
       await running.close();
@@ -322,17 +295,16 @@ describe("authenticated operator socket (#393/#405)", () => {
     const running = await makeStartedOperator();
     const isolatedHome = tempDir("acp-operator-cli-home-");
     try {
-      const runId = await createQueuedRun(running.harness);
       const cli = await execFile(
         process.execPath,
         [
           join(process.cwd(), "node_modules/tsx/dist/cli.mjs"),
           join(process.cwd(), "src/cli/agentctl.ts"),
-          "run",
-          "cancel",
-          runId,
-          "child",
-          "process",
+          "project",
+          "register",
+          "cli-fixture",
+          "--no-repository",
+          "cli-fixture",
         ],
         {
           cwd: process.cwd(),
@@ -348,8 +320,8 @@ describe("authenticated operator socket (#393/#405)", () => {
       );
 
       expect(cli.stderr).toBe("");
-      expect(JSON.parse(cli.stdout) as { state?: unknown }).toMatchObject({ state: "CANCELLED" });
-      expect(running.harness.cp.runs.get(runId)?.state).toBe("CANCELLED");
+      expect(JSON.parse(cli.stdout) as { project?: unknown }).toMatchObject({ project: { projectId: "cli-fixture" } });
+      expect(running.harness.cp.projects.get("cli-fixture")).not.toBeNull();
       expect(existsSync(join(isolatedHome, ".agent-control-plane"))).toBe(false);
     } finally {
       await running.close();
@@ -378,8 +350,8 @@ describe("authenticated operator socket (#393/#405)", () => {
       await running.daemon.stop();
       const result = await running.daemon.handleOperatorRequest({
         requestId: "after-stop",
-        method: "run.cancel",
-        params: { runId: "run_missing", reason: "must fail closed" },
+        method: "outbox.retry",
+        params: {},
         idempotencyKey: "after-stop-once",
       }, running.peer);
       expect(result.allowed).toBe(false);
@@ -392,18 +364,17 @@ describe("authenticated operator socket (#393/#405)", () => {
   it("coalesces concurrent requests and replays the same result idempotently", async () => {
     const running = await makeStartedOperator();
     try {
-      const runId = await createQueuedRun(running.harness);
-      const params = { runId, reason: "same operator request" };
+      const params = { name: "same-request", withoutRepository: true, projectId: "same-request" };
       const [first, second] = await Promise.all([
         createOperatorClient({ socketPath: running.socketPath, token: OPERATOR_TOKEN })
-          .request("run.cancel", params),
+          .request("project.register", params),
         createOperatorClient({ socketPath: running.socketPath, token: OPERATOR_TOKEN })
-          .request("run.cancel", params),
+          .request("project.register", params),
       ]);
 
       expect(first).toMatchObject({ allowed: true, reasonCode: ReasonCode.OK });
       expect(second).toEqual(first);
-      expect(running.harness.cp.audit.byKind("RUN_TRANSITION")).toHaveLength(1);
+      expect(running.harness.cp.audit.byKind("PROJECT_REGISTERED").filter((event) => event.projectId === "same-request")).toHaveLength(1);
     } finally {
       await running.close();
     }

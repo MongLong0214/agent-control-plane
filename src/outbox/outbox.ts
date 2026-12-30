@@ -690,6 +690,12 @@ const workStepOf = (payloadJson: string): string | null => {
   return typeof step === "string" ? step : null;
 };
 
+/** Whether the step a work-step row names waits, by its holder's `work wait`, until after `now`. */
+const workStepWaiting = (db: Pick<Db, "get">, payloadJson: string, now: string): boolean => {
+  const step = workStepOf(payloadJson);
+  return step !== null && db.get(`SELECT 1 FROM work_steps WHERE id = ? AND ended_at IS NULL AND again_at > ?`, [step, now]) !== undefined;
+};
+
 /** Whether the step a work-step row names is still open. A row that names none addresses nothing live. */
 const workStepOpen = (db: Pick<Db, "get">, payloadJson: string): boolean => {
   const step = workStepOf(payloadJson);
@@ -700,7 +706,7 @@ const workStepOpen = (db: Pick<Db, "get">, payloadJson: string): boolean => {
  * Whether a `CTO_NOTICE` about pull requests (`$.pulls`, `{ repository, number }`) still has one to tell of: a pull request
  * that has no item yet. A notice about none is always needed.
  */
-const noticeStillNeeded = (db: Pick<Db, "get">, payloadJson: string): boolean => {
+export const noticeStillNeeded = (db: Pick<Db, "get">, payloadJson: string): boolean => {
   const pulls = (readPayload(payloadJson) as { pulls?: unknown } | null)?.pulls;
   if (!Array.isArray(pulls) || pulls.length === 0) return true;
   return pulls.some((pull: { repository?: unknown; number?: unknown }) =>
@@ -2695,9 +2701,12 @@ export class Outbox {
             AND (o.kind = '${MessageKind.WORK_STEP}' OR (o.kind = '${MessageKind.CEO_NOTIFICATION}' AND o.status = 'PENDING'))
             AND (CASE WHEN json_valid(o.payload_json) THEN json_type(o.payload_json, '$.workStep') END) = 'text'
           ORDER BY o.created_at, o.rowid`,
-      ).filter((row) => !workStepOpen(this.db, row.payload_json) &&
-        supersedeInstruction(this.db, this.audit, row, { reason: "WORK_STEP_CLOSED", runState: null }, null, "STEP_CLOSED"))
-        .map((row) => row.message_id);
+      ).filter((row) => {
+        if (!workStepOpen(this.db, row.payload_json)) return supersedeInstruction(this.db, this.audit, row, { reason: "WORK_STEP_CLOSED", runState: null }, null, "STEP_CLOSED");
+        // A question about a quiet step (`work-ask:`) whose holder has since said when to look again asks nothing any more.
+        return row.idempotency_key.startsWith("work-ask:") && workStepWaiting(this.db, row.payload_json, this.clock.nowIso()) &&
+          supersedeInstruction(this.db, this.audit, row, { reason: "WORK_STEP_WAITING", runState: null }, null, "STEP_CLOSED");
+      }).map((row) => row.message_id);
       // A notice about pull requests that all got their items before it was shown is not shown either.
       withdrawn.push(...this.db.all<RawOutbox>(
         `SELECT o.* FROM outbox o
@@ -3384,7 +3393,7 @@ export class Outbox {
 type InstructionHandoverPath = "RUNTIME_MOVE" | "TAKEOVER" | "REVOKE" | "ADOPTION" | "SESSION_STOPPED" | "FENCE" | "RECEIPT" | "RUN_ENDED" | "STEP_CLOSED";
 
 /** Why a handover superseded an in-band instruction rather than carrying it (ACP-R1-01). */
-type InstructionSupersession = "RUN_TERMINAL" | "RUN_MISSING" | "RUN_OWNED_ELSEWHERE" | "ESCALATION_SUPERSEDED" | "ROLE_REPLACED" | "BOOTSTRAP_PLAN_CHANGED" | "WORK_STEP_CLOSED" | "WORK_STEP_REISSUED" | "NOTICE_WRITTEN_DOWN";
+type InstructionSupersession = "RUN_TERMINAL" | "RUN_MISSING" | "RUN_OWNED_ELSEWHERE" | "ESCALATION_SUPERSEDED" | "ROLE_REPLACED" | "BOOTSTRAP_PLAN_CHANGED" | "WORK_STEP_CLOSED" | "WORK_STEP_REISSUED" | "WORK_STEP_WAITING" | "NOTICE_WRITTEN_DOWN";
 
 /** `Outbox.#instructionHandover`'s answer for one row. */
 type InstructionHandover =

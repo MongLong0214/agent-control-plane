@@ -1,4 +1,4 @@
-import { frontierReviewPolicy } from "../review/frontier-simplify-policy.ts";
+import { frontierReviewPolicy } from "../mcp/frontier-simplify.ts";
 import {
   BEFORE_CHANGE_CONCURRENCY,
   BEFORE_CHANGE_LOOKUP_MS,

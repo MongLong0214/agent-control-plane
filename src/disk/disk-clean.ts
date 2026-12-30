@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { appendFile, lstat, readdir, readFile, realpath, statfs } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, normalize, relative, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { z } from "zod";
 
@@ -11,8 +12,9 @@ import type { WorkLedger } from "../flow/ledger.ts";
 
 /**
  * The daemon's disk clean-up (docs/prd/FLOW_ENGINE_PRD.md §9.4). It removes only what can certainly be made again, inside
- * the registered repositories: rebuilt folders and finished worktrees, and the paths a project names under `clean:` in
+ * the registered repositories: rebuilt folders and finished worktrees, and the paths a repository names under `clean:` in
  * `.agent-control-plane/work.yaml`. Whatever it cannot read or confirm is skipped with the reason and the run goes on.
+ * One look, `#mayGo`, decides for the plan, for `show`, and again right before each removal after its size was read.
  * Every command is a child process, one at a time, at low priority; each removal is a line of `<stateDir>/disk-clean.jsonl`.
  */
 
@@ -39,6 +41,7 @@ export interface Removal {
   path: string;
   kind: "folder" | "clean" | "worktree";
   bytes: number | null;
+  repositoryId: string;
   /** The checkout whose git removes a worktree. */
   checkout: string;
   /** The worktree, or the checkout, the path is in. */
@@ -77,20 +80,36 @@ const ORIGIN = "disk-clean:";
 
 const LOCKS = ["package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb"];
 const PYTHON_LOCKS = ["uv.lock", "poetry.lock", "Pipfile.lock", "requirements.txt"];
-/** What in a `dist` is a product rather than a build: installers, archives and media. */
-const PRODUCTS = [
-  "dmg", "pkg", "ipa", "apk", "aab", "msi", "exe", "appimage", "deb", "rpm",
-  "zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "rar",
-  "mp4", "mov", "m4v", "mkv", "webm", "avi", "wav", "mp3", "m4a", "aac", "flac", "ogg", "aif", "aiff",
+/**
+ * What a web build writes into a `dist`. Any other kind of file there, an installer, an archive, a video or a binary, may be
+ * the product, so that `dist` stays: a list of what may go, since a list of what must stay always misses one.
+ */
+const BUILT = [
+  "js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "map", "css", "html", "htm", "json", "wasm", "txt", "xml", "webmanifest",
+  "svg", "png", "jpg", "jpeg", "gif", "webp", "avif", "ico", "woff", "woff2", "ttf", "otf", "eot",
+];
+/** What git leaves in its folder while an operation waits for the person who started it. */
+const UNDER_WAY: [string, string][] = [
+  ["MERGE_HEAD", "merge"], ["CHERRY_PICK_HEAD", "cherry-pick"], ["REVERT_HEAD", "revert"],
+  ["rebase-merge", "rebase"], ["rebase-apply", "rebase"], ["BISECT_LOG", "bisect"],
 ];
 const UNKNOWN = "not known to be rebuildable";
 const ASK_BYTES = 1024 * 1024 * 1024;
 
-const pulls = z.array(z.object({ number: z.number().int(), state: z.enum(["OPEN", "CLOSED", "MERGED"]), headRefOid: z.string() }));
+const pulls = z.array(z.object({
+  number: z.number().int(),
+  state: z.enum(["OPEN", "CLOSED", "MERGED"]),
+  headRefOid: z.string(),
+  headRefName: z.string().optional(),
+}));
 type Pulls = z.infer<typeof pulls>;
+
+type Read<T> = { ok: true; value: T } | { ok: false; reason: string };
 
 interface Tree {
   path: string;
+  /** Its real path; null when it is gone. */
+  real: string | null;
   branch: string | null;
   locked: boolean;
 }
@@ -110,12 +129,47 @@ interface Repo {
   project_id: string | null;
 }
 
+/** A registered repository as one look found it. */
+interface Place {
+  repositoryId: string;
+  checkout: string;
+  /** The real path of the git folder the checkout and its worktrees share. */
+  common: string;
+  github: string | null;
+}
+
+/** What a remote has now: the commit of its HEAD and the tips of its branches and tags. */
+interface RemoteRefs {
+  head: string | null;
+  tips: string[];
+}
+
+/**
+ * One look at the disk: the plan is one, each removal takes a new one. `memo` holds what this look read, `run` what is read
+ * once per run from a remote or from GitHub.
+ */
+interface Look {
+  memo: Map<string, Promise<unknown>>;
+  run: Map<string, Promise<unknown>>;
+}
+
+const once = <T>(map: Map<string, Promise<unknown>>, key: string, read: () => Promise<T>): Promise<T> => {
+  const found = map.get(key) as Promise<T> | undefined;
+  if (found) return found;
+  const reading = read();
+  map.set(key, reading);
+  return reading;
+};
+
 const firstLine = (result: RunResult): string => (result.stderr.trim() || result.stdout.trim() || `exit ${String(result.code)}`).split("\n")[0]!;
 
 const inside = (path: string, root: string): boolean => path === root || path.startsWith(root.endsWith(sep) ? root : `${root}${sep}`);
 
-const parseWorktrees = (out: string): Tree[] => {
-  const trees: Tree[] = [];
+/** A `clean:` entry relative to `root`, as it is compared and checked. */
+const cleanRel = (root: string, given: string): string => relative(root, normalize(join(root, given)));
+
+const parseWorktrees = (out: string): Omit<Tree, "real">[] => {
+  const trees: Omit<Tree, "real">[] = [];
   for (const line of out.split("\0")) {
     if (line.startsWith("worktree ")) trees.push({ path: line.slice("worktree ".length), branch: null, locked: false });
     const tree = trees.at(-1);
@@ -159,7 +213,7 @@ const size = (bytes: number | null): string => {
 export class DiskClean {
   readonly #db: Pick<Db, "all" | "get">;
   readonly #ports: DiskPorts;
-  readonly #clean: (checkout: string) => readonly string[];
+  readonly #clean: (repositoryId: string) => readonly string[];
   readonly #gh: string | null;
   readonly #ledger: Pick<WorkLedger, "add"> | null;
   readonly #onProblem: (problem: string) => void;
@@ -169,8 +223,8 @@ export class DiskClean {
   constructor({ db, ports, clean = () => [], gh = null, ledger = null, onProblem = (problem) => process.stderr.write(`disk: ${problem}\n`) }: {
     db: Pick<Db, "all" | "get">;
     ports: DiskPorts;
-    /** The `clean:` paths of a checkout's project settings. */
-    clean?: (checkout: string) => readonly string[];
+    /** A repository's `clean:` paths as its settings read now; none while they do not read. */
+    clean?: (repositoryId: string) => readonly string[];
     gh?: string | null;
     ledger?: Pick<WorkLedger, "add"> | null;
     onProblem?: (problem: string) => void;
@@ -196,25 +250,32 @@ export class DiskClean {
 
   /** What a run now would remove, and what it would skip and why. Removes nothing. */
   show(): Promise<DiskPlan> {
-    return this.#serial(async () => this.#checked(await this.#plan()));
+    return this.#serial(async () => this.#checked(await this.#plan(this.#look())));
   }
 
   clean(): Promise<DiskOutcome> {
     return this.#serial(async () => {
-      const plan = await this.#plan();
+      const first = this.#look();
+      const plan = await this.#plan(first);
       const skips = [...plan.skips];
       const removed: Removal[] = [];
       const kept = new Set<string>();
       for (const removal of plan.removals) {
-        // A run is long: the last look at the worktree and the read of open files come right before each removal.
-        const why = this.#stopped ? "the daemon is stopping"
-          : (removal.kind === "worktree" ? await this.#worktreeStays(removal, kept) : null) ?? (await this.#busy(removal.path));
+        // A run is long: the size is read again, then every look of the plan is taken once more, the open files last.
+        let why: string | null;
+        let bytes = 0;
+        if (this.#stopped) why = "the daemon is stopping";
+        else if (removal.kind === "worktree" && [...kept].some((path) => inside(path, removal.path))) why = "something in the worktree was not removed";
+        else {
+          const sized = await this.#du(removal.path);
+          if (sized.ok) bytes = sized.value;
+          why = sized.ok ? await this.#mayGo(removal, { memo: new Map(), run: first.run }, { openNow: true }) : sized.reason;
+        }
         if (why !== null) {
           kept.add(removal.path);
           skips.push({ path: removal.path, reason: why });
           continue;
         }
-        const bytes = removal.kind === "worktree" ? await this.#du(removal.path) : removal.bytes;
         const result = removal.kind === "worktree"
           ? await this.#ports.run("git", ["worktree", "remove", removal.path], removal.checkout)
           : await this.#ports.remove(removal.path);
@@ -227,7 +288,7 @@ export class DiskClean {
         await this.#ports.log(JSON.stringify({ path: removal.path, bytes, at: new Date(this.#ports.now()).toISOString() }));
       }
       const free = await this.free();
-      const asked = free !== null && free.ratio < LOW_FREE ? await this.#askCtos(free, skips) : [];
+      const asked = free !== null && free.ratio < LOW_FREE ? await this.#askCtos(free, skips, first) : [];
       return { free, removals: plan.removals, skips, removed, asked };
     });
   }
@@ -255,111 +316,80 @@ export class DiskClean {
     return next;
   }
 
+  #look(): Look {
+    return { memo: new Map(), run: new Map() };
+  }
+
+  /** A TEMPORARY repository belongs to one run and is nobody's to clean. */
   #repos(): Repo[] {
     return this.#db.all<Repo>(
-      "SELECT repository_id, identity, checkout_path, project_id FROM repositories WHERE retired_at IS NULL ORDER BY created_at, repository_id",
+      "SELECT repository_id, identity, checkout_path, project_id FROM repositories WHERE retired_at IS NULL AND registration = 'REGISTERED' ORDER BY created_at, repository_id",
     );
   }
 
-  async #plan(): Promise<DiskPlan> {
-    const repos = this.#repos();
+  /** A path that is gone is resolved through its nearest parent that is not, so it still compares with real paths. */
+  async #real(path: string): Promise<string> {
+    const rest: string[] = [];
+    for (let at = normalize(path); ; at = dirname(at)) {
+      const found = await this.#ports.realpath(at);
+      if (found !== null) return join(found, ...rest);
+      if (dirname(at) === at) return normalize(path);
+      rest.unshift(basename(at));
+    }
+  }
+
+  async #plan(look: Look): Promise<DiskPlan> {
     const removals: Removal[] = [];
     const skips: Skip[] = [];
-    // A path that is gone is resolved through its nearest parent that is not, so it still compares with real paths.
-    const real = async (path: string): Promise<string> => {
-      const rest: string[] = [];
-      for (let at = normalize(path); ; at = dirname(at)) {
-        const found = await this.#ports.realpath(at);
-        if (found !== null) return join(found, ...rest);
-        if (dirname(at) === at) return normalize(path);
-        rest.unshift(basename(at));
-      }
-    };
-    const checkouts = new Set(await Promise.all(repos.map((repo) => real(repo.checkout_path))));
-    const live = await Promise.all(this.#db.all<{ workdir: string }>(
-      `SELECT workdir FROM sessions WHERE lifecycle IN ${LIVE_SESSIONS} AND workdir IS NOT NULL`,
-    ).map((row) => real(row.workdir)));
-    const open = this.#db.all<{ id: number; repository_id: string | null; pr_number: number | null }>(
-      "SELECT id, repository_id, pr_number FROM work_items WHERE state = 'open'",
-    );
-    const openIds = new Set(open.map((item) => item.id));
+    // Every checkout a registration names, a TEMPORARY one as well, is never a candidate.
+    const checkouts = new Set(await Promise.all(
+      this.#db.all<{ checkout_path: string }>("SELECT checkout_path FROM repositories WHERE retired_at IS NULL").map((row) => this.#real(row.checkout_path)),
+    ));
     const seen = new Set<string>();
-    // The one form both BSD and GNU find read for -newermt.
-    const cutoff = new Date(this.#ports.now() - QUIET_MS).toISOString().replace("T", " ").replace(/\.\d+Z$/u, " +0000");
 
-    for (const repo of repos) {
-      const checkout = await this.#ports.realpath(repo.checkout_path);
-      if (checkout === null) {
-        skips.push({ path: repo.checkout_path, reason: "the checkout cannot be read" });
+    for (const repo of this.#repos()) {
+      const place = await this.#place(repo.repository_id, look);
+      if (typeof place === "string") {
+        skips.push({ path: repo.checkout_path, reason: place });
         continue;
       }
-      const listed = await this.#ports.run("git", ["worktree", "list", "--porcelain", "-z"], checkout);
-      if (listed.code !== 0) {
-        skips.push({ path: checkout, reason: `git worktree list failed: ${firstLine(listed)}` });
+      const trees = await this.#trees(place, look);
+      if (!trees.ok) {
+        skips.push({ path: place.checkout, reason: trees.reason });
         continue;
       }
-      const clean = this.#clean(repo.checkout_path);
-      await this.#planClean(checkout, checkout, clean, removals, skips);
-      const defaultRef = await this.#ports.run("git", ["symbolic-ref", "-q", "refs/remotes/origin/HEAD"], checkout);
-      const github = /^github:([^/\s]+\/[^/\s]+)$/iu.exec(repo.identity)?.[1] ?? null;
-      const openPrs = new Map(open.filter((item) => item.repository_id === repo.repository_id && item.pr_number !== null).map((item) => [item.pr_number!, item.id]));
+      const clean = this.#clean(repo.repository_id);
+      await this.#planClean(place, place.checkout, clean, removals, skips, look);
 
       // The first entry is the repository's main worktree; like every registered checkout it is never a candidate.
-      for (const tree of parseWorktrees(listed.stdout).slice(1)) {
-        const path = await this.#ports.realpath(tree.path);
+      for (const { real: path } of trees.value.slice(1)) {
         if (path === null || checkouts.has(path) || seen.has(path)) continue;
         seen.add(path);
-        if (tree.locked) {
-          skips.push({ path, reason: "the worktree is locked" });
+        const root = await this.#rootWhy(place, path, look);
+        if (root !== null) {
+          skips.push({ path, reason: root });
           continue;
         }
-        if (live.some((workdir) => inside(workdir, path))) {
-          skips.push({ path, reason: "a live session works in it" });
-          continue;
-        }
-        const named = [...`${tree.branch ?? ""} ${basename(path)}`.matchAll(/\bw(\d+)\b/gu)].map((match) => Number(match[1])).find((id) => openIds.has(id));
-        if (named !== undefined) {
-          skips.push({ path, reason: `open item w${named} uses it` });
-          continue;
-        }
-        let prs: { ok: true; value: Pulls } | { ok: false; reason: string } | null = null;
-        const readPrs = async (): Promise<{ ok: true; value: Pulls } | { ok: false; reason: string }> => (prs ??= await this.#pulls(github, tree.branch));
-        if (openPrs.size > 0 && tree.branch !== null) {
-          const read = await readPrs();
-          if (!read.ok) {
-            skips.push({ path, reason: `whether an open item uses it cannot be read: ${read.reason}` });
-            continue;
-          }
-          const used = read.value.find((pull) => openPrs.has(pull.number));
-          if (used) {
-            skips.push({ path, reason: `open item w${openPrs.get(used.number)!} uses it through pull request #${used.number}` });
-            continue;
-          }
-        }
-        await this.#planClean(checkout, path, clean, removals, skips);
-
-        const done = await this.#finished(path, defaultRef.code === 0 ? defaultRef.stdout.trim() : null, tree.branch, readPrs);
+        await this.#planClean(place, path, clean, removals, skips, look);
+        const done = await this.#doneWhy(place, path, look);
         if (done !== null) {
           skips.push({ path, reason: done });
           continue;
         }
-        const written = await this.#ports.run("find", [path, "-newermt", cutoff, "-print", "-quit"]);
-        if (written.code !== 0) {
-          skips.push({ path, reason: `whether anything wrote in it for 12 hours cannot be read: ${firstLine(written)}` });
-          continue;
-        }
-        if (written.stdout.trim() !== "") {
-          skips.push({ path, reason: "something wrote in it within 12 hours" });
-          continue;
-        }
-        const read = await this.#status(path);
+        const read = await this.#statusOf(path, look);
         if (!read.ok) {
           skips.push({ path, reason: read.reason });
           continue;
         }
-        const planned = removals.filter((removal) => removal.root === path).map((removal) => removal.path);
-        const { folders, others } = await this.#classify(path, read.value.ignored, planned);
-        for (const folder of folders) removals.push({ path: folder, kind: "folder", bytes: await this.#du(folder), checkout, root: path });
+        const planned = (): string[] => removals.filter((removal) => removal.root === path).map((removal) => removal.path);
+        const { candidates, others } = this.#classify(path, read.value.ignored, planned());
+        for (const { folder, entries } of candidates) {
+          const removal: Removal = { path: folder, kind: "folder", bytes: null, repositoryId: place.repositoryId, checkout: place.checkout, root: path };
+          const sized = await this.#sized(removal, look);
+          if (sized.ok) removals.push({ ...removal, bytes: sized.value });
+          else if (sized.reason === UNKNOWN) others.push(...entries);
+          else others.unshift(`${relative(path, folder)}/ (${sized.reason})`);
+        }
         const stays = [
           ...(read.value.changed.length > 0 ? [`${read.value.changed.length} changed`] : []),
           ...(read.value.hidden.length > 0 ? [`${read.value.hidden.length} hidden from git status, like ${read.value.hidden[0]}`] : []),
@@ -370,57 +400,238 @@ export class DiskClean {
           skips.push({ path, reason: `the worktree stays: ${stays.join(", ")}` });
           continue;
         }
-        const whole = await this.#du(path);
-        const within = removals.filter((removal) => removal.root === path).reduce((sum, removal) => sum + (removal.bytes ?? 0), 0);
-        removals.push({ path, kind: "worktree", bytes: whole === null ? null : Math.max(0, whole - within), checkout, root: path });
+        const removal: Removal = { path, kind: "worktree", bytes: null, repositoryId: place.repositoryId, checkout: place.checkout, root: path };
+        const sized = await this.#sized(removal, look, planned());
+        if (!sized.ok) {
+          skips.push({ path, reason: sized.reason });
+          continue;
+        }
+        const within = removals.filter((one) => one.root === path).reduce((sum, one) => sum + (one.bytes ?? 0), 0);
+        removals.push({ ...removal, bytes: Math.max(0, sized.value - within) });
       }
     }
     return { free: await this.free(), removals, skips };
   }
 
+  /** The plan's look at a path, then its size: why not, or how large. */
+  async #sized(removal: Removal, look: Look, pending: readonly string[] = []): Promise<Read<number>> {
+    const why = await this.#mayGo(removal, look, { pending });
+    return why === null ? this.#du(removal.path) : { ok: false, reason: why };
+  }
+
   /**
-   * Null when the worktree's work is kept elsewhere: its HEAD is in the remote's default branch, or a pull request for its
-   * branch is merged or closed and its HEAD is on a remote branch or is that pull request's head, or it has no branch and its
-   * HEAD is on a remote branch. Otherwise why not.
+   * Why `removal` may not go now, or null. The plan, `show` and each removal ask this, the removal after it read the size:
+   * the path is still where its repository listed it, no git operation waits there, no live session, open item or open
+   * pull request uses it, a folder or worktree holds only finished work, and nothing in the path is more than can be made
+   * again. `pending` are the paths of the same worktree that go before it; `openNow` reads the open files, last.
    */
-  async #finished(
-    path: string,
-    defaultRef: string | null,
-    branch: string | null,
-    readPrs: () => Promise<{ ok: true; value: Pulls } | { ok: false; reason: string }>,
-  ): Promise<string | null> {
-    if (defaultRef !== null) {
-      const merged = await this.#ports.run("git", ["merge-base", "--is-ancestor", "HEAD", defaultRef], path);
-      if (merged.code === 0) return null;
-      if (merged.code !== 1) return `whether its HEAD is in ${defaultRef} cannot be read: ${firstLine(merged)}`;
+  async #mayGo(removal: Removal, look: Look, { pending = [], openNow = false }: { pending?: readonly string[]; openNow?: boolean } = {}): Promise<string | null> {
+    const place = await this.#place(removal.repositoryId, look);
+    if (typeof place === "string") return place;
+    const root = await this.#rootWhy(place, removal.root, look);
+    if (root !== null) return root;
+    if (removal.root === place.checkout && (await this.#live(look)).some((workdir) => inside(workdir, removal.path))) return "a live session works in it";
+    if (removal.kind !== "clean") {
+      const done = await this.#doneWhy(place, removal.root, look);
+      if (done !== null) return done;
     }
-    const onRemote = async (): Promise<string | null | false> => {
-      const remote = await this.#ports.run("git", ["for-each-ref", "--contains", "HEAD", "--format=%(refname)", "refs/remotes"], path);
-      if (remote.code !== 0) return `whether its HEAD is on a remote branch cannot be read: ${firstLine(remote)}`;
-      return remote.stdout.trim() !== "" ? null : false;
+    const why = removal.kind === "folder" ? await this.#folderWhy(removal, look)
+      : removal.kind === "clean" ? await this.#cleanWhy(removal, look)
+      : await this.#worktreeWhy(removal, look, pending);
+    return why !== null || !openNow ? why : this.#busy(removal.path);
+  }
+
+  #place(repositoryId: string, look: Look): Promise<Place | string> {
+    return once(look.memo, `place\0${repositoryId}`, async () => {
+      const repo = this.#db.get<Repo>(
+        "SELECT repository_id, identity, checkout_path, project_id FROM repositories WHERE repository_id = ? AND retired_at IS NULL",
+        [repositoryId],
+      );
+      if (!repo) return "the repository is no longer registered";
+      const checkout = await this.#ports.realpath(repo.checkout_path);
+      if (checkout === null) return "the checkout cannot be read";
+      const where = await this.#where(checkout);
+      if (!where.ok) return where.reason;
+      return { repositoryId, checkout, common: where.value.common, github: /^github:([^/\s]+\/[^/\s]+)$/iu.exec(repo.identity)?.[1] ?? null };
+    });
+  }
+
+  /** Where git says the checkout at `path` begins, its own git folder, and the one its worktrees share, as real paths. */
+  async #where(path: string): Promise<Read<{ top: string; gitDir: string; common: string }>> {
+    const result = await this.#ports.run("git", ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir", "--git-common-dir"], path);
+    const [top, gitDir, common] = result.stdout.split("\n");
+    if (result.code !== 0 || !top || !gitDir || !common) return { ok: false, reason: `git cannot read it: ${firstLine(result)}` };
+    return { ok: true, value: { top: await this.#real(top), gitDir: await this.#real(gitDir), common: await this.#real(common) } };
+  }
+
+  #trees(place: Place, look: Look): Promise<Read<Tree[]>> {
+    return once(look.memo, `trees\0${place.checkout}`, async () => {
+      const listed = await this.#ports.run("git", ["worktree", "list", "--porcelain", "-z"], place.checkout);
+      if (listed.code !== 0) return { ok: false, reason: `git worktree list failed: ${firstLine(listed)}` };
+      const trees: Tree[] = [];
+      for (const tree of parseWorktrees(listed.stdout)) trees.push({ ...tree, real: await this.#ports.realpath(tree.path) });
+      return { ok: true, value: trees };
+    });
+  }
+
+  /** The working directories of live sessions, as real paths. */
+  #live(look: Look): Promise<string[]> {
+    return once(look.memo, "live", async () => Promise.all(this.#db.all<{ workdir: string }>(
+      `SELECT workdir FROM sessions WHERE lifecycle IN ${LIVE_SESSIONS} AND workdir IS NOT NULL`,
+    ).map((row) => this.#real(row.workdir))));
+  }
+
+  #head(root: string, look: Look): Promise<Read<string>> {
+    return once(look.memo, `head\0${root}`, async () => {
+      const head = await this.#ports.run("git", ["rev-parse", "--verify", "HEAD"], root);
+      return head.code === 0 ? { ok: true, value: head.stdout.trim() } : { ok: false, reason: `its HEAD cannot be read: ${firstLine(head)}` };
+    });
+  }
+
+  #statusOf(root: string, look: Look): Promise<Read<Status>> {
+    return once(look.memo, `status\0${root}`, () => this.#status(root));
+  }
+
+  /**
+   * Why nothing under `root`, the checkout or one of its worktrees, may go now: the git there is not this repository's, or
+   * an operation waits in it; and for a worktree, git no longer lists it, it is locked, or a live session, an open item or
+   * an open pull request uses it.
+   */
+  #rootWhy(place: Place, root: string, look: Look): Promise<string | null> {
+    return once(look.memo, `root\0${root}`, async () => {
+      const where = await this.#where(root);
+      if (!where.ok) return where.reason;
+      if (where.value.top !== root) return `git's checkout here begins at ${where.value.top}`;
+      if (where.value.common !== place.common) return `it is not a worktree of ${place.checkout}: its git is ${where.value.common}`;
+      for (const [name, what] of UNDER_WAY) if ((await this.#ports.stat(join(where.value.gitDir, name))) !== null) return `a ${what} is under way in it`;
+      if (root === place.checkout) return null;
+      const trees = await this.#trees(place, look);
+      if (!trees.ok) return trees.reason;
+      const tree = trees.value.find((one) => one.real === root);
+      if (tree === undefined) return `git does not list it as a worktree of ${place.checkout}`;
+      if (tree.locked) return "the worktree is locked";
+      if ((await this.#live(look)).some((workdir) => inside(workdir, root))) return "a live session works in it";
+      return this.#usedWhy(place, root, tree.branch, look);
+    });
+  }
+
+  /** Which open item or open pull request uses the worktree: by its name, at its commit, or through its branch. */
+  async #usedWhy(place: Place, root: string, branch: string | null, look: Look): Promise<string | null> {
+    const open = this.#db.all<{ id: number; repository_id: string | null; pr_number: number | null; vars_json: string }>(
+      "SELECT id, repository_id, pr_number, vars_json FROM work_items WHERE state = 'open'",
+    );
+    const named = [...`${branch ?? ""} ${basename(root)}`.matchAll(/\bw(\d+)\b/gu)].map((match) => Number(match[1])).find((id) => open.some((item) => item.id === id));
+    if (named !== undefined) return `open item w${named} uses it`;
+    const head = await this.#head(root, look);
+    if (!head.ok) return head.reason;
+    const mine = open.filter((item) => item.repository_id === place.repositoryId && item.pr_number !== null);
+    for (const item of mine) {
+      let engine: { head?: unknown; seen?: { head?: unknown } } = {};
+      try {
+        engine = ((JSON.parse(item.vars_json) as Record<string, unknown>)["$"] ?? {}) as typeof engine;
+      } catch {
+        // Vars that do not read name no head.
+      }
+      if (engine.head === head.value || engine.seen?.head === head.value) return `open item w${item.id} has pull request #${item.pr_number!} at its commit`;
+    }
+    if (place.github === null) return null;
+    if (mine.length > 0 && branch !== null) {
+      const read = await this.#pulls(place.github, branch, look);
+      if (!read.ok) return `whether an open item uses it cannot be read: ${read.reason}`;
+      const used = read.value.find((pull) => mine.some((item) => item.pr_number === pull.number));
+      if (used) return `open item w${mine.find((item) => item.pr_number === used.number)!.id} uses it through pull request #${used.number}`;
+    }
+    const opened = await this.#openPulls(place.github, look);
+    if (!opened.ok) return `whether a pull request is open at its commit cannot be read: ${opened.reason}`;
+    const at = opened.value.find((pull) => pull.headRefOid === head.value || (branch !== null && pull.headRefName === branch));
+    return at ? `pull request #${at.number} is open at its ${at.headRefOid === head.value ? "commit" : "branch"}` : null;
+  }
+
+  /** Why the worktree is not finished and quiet: its commits are not all on the remote, or something wrote in it. */
+  #doneWhy(place: Place, root: string, look: Look): Promise<string | null> {
+    return once(look.memo, `done\0${root}`, async () => {
+      const trees = await this.#trees(place, look);
+      if (!trees.ok) return trees.reason;
+      const head = await this.#head(root, look);
+      if (!head.ok) return head.reason;
+      const done = await this.#finished(place, root, trees.value.find((one) => one.real === root)?.branch ?? null, head.value, look);
+      if (done !== null) return done;
+      // Files only: removing a folder of the worktree touches its parent folder, which is no sign of work.
+      const cutoff = new Date(this.#ports.now() - QUIET_MS).toISOString().replace("T", " ").replace(/\.\d+Z$/u, " +0000");
+      const written = await this.#ports.run("find", [root, "-type", "f", "-newermt", cutoff, "-print", "-quit"]);
+      if (written.code !== 0) return `whether anything wrote in it for 12 hours cannot be read: ${firstLine(written)}`;
+      return written.stdout.trim() === "" ? null : "something wrote in it within 12 hours";
+    });
+  }
+
+  /**
+   * Null when the worktree's work is on the remote now, as `git ls-remote origin` answers this run: its HEAD is in the
+   * default branch; or a pull request for its branch is merged or closed and its HEAD is that pull request's head or on a
+   * remote branch; or it has no branch and its HEAD is on a remote branch. Otherwise why not.
+   */
+  async #finished(place: Place, root: string, branch: string | null, head: string, look: Look): Promise<string | null> {
+    const remote = await this.#remoteRefs(root, "origin", `origin\0${place.checkout}`, look);
+    if (!remote.ok) return `whether its commits are on the remote cannot be read: ${remote.reason}`;
+    if (remote.value.head !== null) {
+      const merged = await this.#reaches(root, head, [remote.value.head]);
+      if (!merged.ok) return `whether its HEAD is in the default branch cannot be read: ${merged.reason}`;
+      if (merged.value) return null;
+    }
+    const onRemote = async (otherwise: string): Promise<string | null> => {
+      const pushed = await this.#reaches(root, head, remote.value.tips);
+      return !pushed.ok ? `whether its HEAD is on a remote branch cannot be read: ${pushed.reason}` : pushed.value ? null : otherwise;
     };
     // A worktree with no branch only looks at a commit, for a review say: nothing goes on in it, and a pushed commit stays.
-    if (branch === null) {
-      const pushed = await onRemote();
-      return pushed === false ? "it has no branch and its HEAD is on no remote branch" : pushed;
-    }
-    const read = await readPrs();
+    if (branch === null) return onRemote("it has no branch and its HEAD is on no remote branch");
+    if (place.github === null) return "its HEAD is not in the default branch and the repository is not on GitHub";
+    const read = await this.#pulls(place.github, branch, look);
     if (!read.ok) return `its HEAD is not in the default branch, and its pull requests cannot be read: ${read.reason}`;
     if (read.value.length === 0) return "its HEAD is not in the default branch and no pull request has its branch";
     const opened = read.value.find((pull) => pull.state === "OPEN");
     if (opened) return `pull request #${opened.number} is open`;
-    const head = await this.#ports.run("git", ["rev-parse", "HEAD"], path);
-    if (head.code !== 0) return `its HEAD cannot be read: ${firstLine(head)}`;
-    if (read.value.some((pull) => pull.headRefOid === head.stdout.trim())) return null;
-    const pushed = await onRemote();
-    return pushed === false ? "its pull request is finished but its HEAD is on no remote branch" : pushed;
+    if (read.value.some((pull) => pull.headRefOid === head)) return null;
+    return onRemote("its pull request is finished but its HEAD is on no remote branch");
   }
 
-  async #pulls(github: string | null, branch: string | null): Promise<{ ok: true; value: Pulls } | { ok: false; reason: string }> {
-    if (branch === null) return { ok: true, value: [] };
-    if (github === null) return { ok: false, reason: "the repository is not on GitHub" };
+  /** What `remote` has now, asked once per run under `key`: a local remote-tracking ref may be stale, so none is used. */
+  #remoteRefs(cwd: string, remote: string, key: string, look: Look): Promise<Read<RemoteRefs>> {
+    return once(look.run, `remote\0${key}`, async () => {
+      const listed = await this.#ports.run("git", ["ls-remote", "--symref", remote], cwd);
+      if (listed.code !== 0) return { ok: false, reason: `git ls-remote ${remote} failed: ${firstLine(listed)}` };
+      const refs: RemoteRefs = { head: null, tips: [] };
+      for (const line of listed.stdout.split("\n")) {
+        const [sha, name] = line.split("\t");
+        if (!sha || !name || sha.startsWith("ref:")) continue;
+        if (name === "HEAD") refs.head = sha;
+        else if (name.startsWith("refs/heads/") || name.startsWith("refs/tags/")) refs.tips.push(sha);
+      }
+      return { ok: true, value: refs };
+    });
+  }
+
+  /** Whether `sha` is one of `tips`, or reached from one of them this repository has. */
+  async #reaches(cwd: string, sha: string, tips: readonly string[]): Promise<Read<boolean>> {
+    if (tips.includes(sha)) return { ok: true, value: true };
+    if (tips.length === 0) return { ok: true, value: false };
+    const left = await this.#ports.run("git", ["rev-list", "-n", "1", "--ignore-missing", sha, "--not", ...tips], cwd);
+    return left.code === 0 ? { ok: true, value: left.stdout.trim() === "" } : { ok: false, reason: `git rev-list failed: ${firstLine(left)}` };
+  }
+
+  #pulls(github: string, branch: string, look: Look): Promise<Read<Pulls>> {
+    return once(look.run, `pulls\0${github}\0${branch}`, () =>
+      this.#readPulls(["pr", "list", "--repo", github, "--head", branch, "--state", "all", "--limit", "100", "--json", "number,state,headRefOid"]));
+  }
+
+  #openPulls(github: string, look: Look): Promise<Read<Pulls>> {
+    return once(look.run, `open\0${github}`, async () => {
+      const read = await this.#readPulls(["pr", "list", "--repo", github, "--state", "open", "--limit", "1000", "--json", "number,state,headRefOid,headRefName"]);
+      return read.ok ? { ok: true, value: read.value.filter((pull) => pull.state === "OPEN") } : read;
+    });
+  }
+
+  async #readPulls(args: string[]): Promise<Read<Pulls>> {
     if (this.#gh === null) return { ok: false, reason: "no gh is configured" };
-    const result = await this.#ports.run(this.#gh, ["pr", "list", "--repo", github, "--head", branch, "--state", "all", "--limit", "100", "--json", "number,state,headRefOid"]);
+    const result = await this.#ports.run(this.#gh, args);
     if (result.code !== 0) return { ok: false, reason: `gh failed: ${firstLine(result)}` };
     try {
       const parsed = pulls.safeParse(JSON.parse(result.stdout));
@@ -430,7 +641,7 @@ export class DiskClean {
     }
   }
 
-  async #status(root: string): Promise<{ ok: true; value: Status } | { ok: false; reason: string }> {
+  async #status(root: string): Promise<Read<Status>> {
     const result = await this.#ports.run("git", ["status", "--porcelain=v1", "-z", "--ignored=matching", "--untracked-files=normal"], root);
     if (result.code !== 0) return { ok: false, reason: `git status failed: ${firstLine(result)}` };
     // git status does not look at a file marked skip-worktree (S) or assume-unchanged (a lower-case tag): an edit there is
@@ -445,58 +656,152 @@ export class DiskClean {
     return { ok: true, value: status };
   }
 
-  /**
-   * Ignored entries that a planned path covers or the table rebuilds, and the others, which keep the worktree. A table
-   * folder kept for what is in it comes first among the others, with why.
-   */
-  async #classify(root: string, ignored: string[], planned: string[]): Promise<{ folders: string[]; others: string[] }> {
-    const folders = new Set<string>();
+  /** The ignored folders, and `__pycache__` folders whose files git ignores one by one, that might go; and the rest. */
+  #classify(root: string, ignored: string[], planned: string[]): { candidates: { folder: string; entries: string[] }[]; others: string[] } {
+    const candidates: { folder: string; entries: string[] }[] = [];
     const others: string[] = [];
-    const pyc = new Map<string, Set<string>>();
-    const sort = async (folder: string, entries: string[], files: Set<string> | null): Promise<void> => {
-      const kept = (await this.#ports.stat(folder)) === "dir" ? await this.#kept(folder, files) : UNKNOWN;
-      if (kept === null) folders.add(folder);
-      else if (kept === UNKNOWN) others.push(...entries);
-      else others.unshift(`${relative(root, folder)}/ (${kept})`);
-    };
+    const pyc = new Map<string, string[]>();
     for (const entry of ignored) {
       const path = join(root, entry);
       if (planned.some((covered) => inside(path, covered))) continue;
-      if (entry.endsWith("/")) await sort(path.replace(/\/+$/u, ""), [entry], null);
-      else if (basename(dirname(path)) === "__pycache__" && path.endsWith(".pyc")) {
-        pyc.set(dirname(path), (pyc.get(dirname(path)) ?? new Set()).add(basename(path)));
-      } else others.push(entry);
+      if (entry.endsWith("/")) candidates.push({ folder: path.replace(/\/+$/u, ""), entries: [entry] });
+      else if (basename(dirname(path)) === "__pycache__" && path.endsWith(".pyc")) pyc.set(dirname(path), [...(pyc.get(dirname(path)) ?? []), entry]);
+      else others.push(entry);
     }
-    // A `*.pyc` pattern lists the files one by one: the folder goes when every file in it is one of them.
-    for (const [folder, files] of pyc) await sort(folder, [...files].map((file) => relative(root, join(folder, file))), files);
-    return { folders: [...folders], others };
+    for (const [folder, entries] of pyc) candidates.push({ folder, entries });
+    return { candidates, others };
+  }
+
+  /** What git sees as the worktree's own under `path`: a change, a file it was told not to look at, a file not ignored. */
+  #own(root: string, status: Status, path: string): string | undefined {
+    return [...status.changed, ...status.hidden, ...status.untracked].find((entry) => inside(join(root, entry).replace(/\/+$/u, ""), path));
+  }
+
+  async #folderWhy(removal: Removal, look: Look): Promise<string | null> {
+    const kind = await this.#ports.stat(removal.path);
+    if (kind !== "dir") return kind === null ? "it is gone" : "it is not a folder";
+    const status = await this.#statusOf(removal.root, look);
+    if (!status.ok) return status.reason;
+    // A file taken out of git with `git rm --cached` and kept on disk is somebody's edit.
+    const own = this.#own(removal.root, status.value, removal.path);
+    if (own !== undefined) return `git sees ${own} in it as changed or not ignored`;
+    // A `__pycache__` git ignores file by file goes only with files it ignores.
+    const files = status.value.ignored.includes(`${relative(removal.root, removal.path)}/`) ? null
+      : new Set(status.value.ignored.filter((entry) => dirname(join(removal.root, entry)) === removal.path).map((entry) => basename(entry)));
+    return this.#kept(removal.path, files, look);
+  }
+
+  /** A `clean:` path is still listed, inside, ignored, nobody's edit, and holds nothing more than a rebuilt folder may. */
+  async #cleanWhy(removal: Removal, look: Look): Promise<string | null> {
+    const rel = relative(removal.root, removal.path);
+    const target = await this.#cleanTarget(removal.root, rel);
+    if (target === null) return "it is gone";
+    if ("why" in target) return target.why;
+    if (!this.#clean(removal.repositoryId).some((given) => cleanRel(removal.root, given) === rel)) return `clean: ${rel} is not in the settings as they read now`;
+    // check-ignore answers 1 for a tracked file.
+    const ignored = await this.#ports.run("git", ["check-ignore", "-q", "--", rel], removal.root);
+    if (ignored.code !== 0) return ignored.code === 1 ? `clean: ${rel} is not ignored by git` : `clean: git check-ignore failed: ${firstLine(ignored)}`;
+    const status = await this.#statusOf(removal.root, look);
+    if (!status.ok) return status.reason;
+    const own = this.#own(removal.root, status.value, removal.path);
+    if (own !== undefined) return `git sees ${own} in it as changed or not ignored`;
+    return this.#contentKept(removal.path, look);
+  }
+
+  async #worktreeWhy(removal: Removal, look: Look, pending: readonly string[]): Promise<string | null> {
+    const read = await this.#statusOf(removal.path, look);
+    if (!read.ok) return read.reason;
+    const left = [
+      ...read.value.changed, ...read.value.hidden, ...read.value.untracked,
+      ...read.value.ignored.filter((entry) => !pending.some((path) => inside(join(removal.path, entry).replace(/\/+$/u, ""), path))),
+    ];
+    return left.length === 0 ? null : `the worktree stays: ${left[0]} is in it`;
+  }
+
+  /** Null when the table below rebuilds the folder and nothing in it is more than that; otherwise why it stays. */
+  async #kept(folder: string, ignoredFiles: Set<string> | null, look: Look): Promise<string | null> {
+    if (!(await this.#rebuilt(folder, ignoredFiles))) return UNKNOWN;
+    return this.#contentKept(folder, look);
   }
 
   /**
-   * Null when the table below rebuilds the folder and nothing in it is more than that: no git repository of its own, and in
-   * a `dist` or a Rust bundle no installer, archive or media, which are a product. Otherwise why it stays.
+   * Why what is in a folder is more than a build makes: a git repository of its own, a bare one too; in a `.build` a clone
+   * SwiftPM made with edits or at a commit its remote lacks; in DerivedData a test result or an archive; in a `dist` a kind
+   * of file a web build does not write; in a Rust `target` a bundle. Null when nothing is.
    */
-  async #kept(folder: string, ignoredFiles: Set<string> | null): Promise<string | null> {
-    if (!(await this.#rebuilt(folder, ignoredFiles))) return UNKNOWN;
-    // SwiftPM clones the dependencies into these two itself; without this no `.build` with a dependency would ever go.
-    const cloned = basename(folder) === ".build" ? ["(", "-path", join(folder, "checkouts"), "-o", "-path", join(folder, "repositories"), ")", "-prune", "-o"] : [];
-    const git = await this.#ports.run("find", [folder, ...cloned, "-name", ".git", "-print", "-quit"]);
-    if (git.code !== 0) return `what is in it cannot be read: ${firstLine(git)}`;
-    if (git.stdout.trim() !== "") return `it holds a git repository, ${relative(folder, dirname(git.stdout.trim())) || "."}`;
-    // Xcode keeps a test run only as an `.xcresult` in DerivedData; Tauri puts its installers into `target/**/bundle`.
-    if (basename(folder) === "DerivedData") {
-      const kept = await this.#ports.run("find", [folder, "-type", "d", "(", "-name", "*.xcresult", "-o", "-name", "*.xcarchive", ")", "-print", "-quit"]);
-      if (kept.code !== 0) return `what is in it cannot be read: ${firstLine(kept)}`;
-      return kept.stdout.trim() === "" ? null : `it holds ${basename(kept.stdout.trim())}, a test result or an archive`;
+  async #contentKept(folder: string, look: Look): Promise<string | null> {
+    const clones = basename(folder) === ".build" ? [join(folder, "checkouts"), join(folder, "repositories")] : [];
+    const prune = clones.length > 0 ? ["(", "-path", clones[0]!, "-o", "-path", clones[1]!, ")", "-prune", "-o"] : [];
+    const found = await this.#ports.run("find", [folder, ...prune, "(", "-name", ".git", "-o", "(", "-type", "f", "-name", "HEAD", ")", ")", "-print"]);
+    if (found.code !== 0) return `what is in it cannot be read: ${firstLine(found)}`;
+    for (const line of found.stdout.split("\n").filter((one) => one !== "")) {
+      if (basename(line) === ".git") return `it holds a git repository, ${relative(folder, dirname(line)) || "."}`;
+      const dir = dirname(line);
+      if ((await this.#ports.stat(join(dir, "objects"))) === "dir" && (await this.#ports.stat(join(dir, "refs"))) === "dir") {
+        return `it holds a bare git repository, ${relative(folder, dir) || "."}`;
+      }
     }
-    const where = basename(folder) === "dist" ? [] : basename(folder) === "target" ? ["-path", "*/bundle/*"] : null;
-    if (where === null) return null;
-    const products = PRODUCTS.flatMap((extension, at) => [...(at === 0 ? [] : ["-o"]), "-iname", `*.${extension}`]);
-    const product = await this.#ports.run("find", [
-      folder, ...where, "(", "(", "-type", "f", "(", ...products, ")", ")", "-o", "(", "-type", "d", "(", "-iname", "*.app", "-o", "-iname", "*.xcarchive", ")", ")", ")", "-print", "-quit",
-    ]);
+    for (const parent of clones) {
+      if ((await this.#ports.stat(parent)) === null) continue;
+      const names = await this.#ports.list(parent);
+      if (names === null) return `what is in ${relative(folder, parent)} cannot be read`;
+      for (const name of names) {
+        const why = await this.#cloneWhy(join(parent, name), folder, look);
+        if (why !== null) return why;
+      }
+    }
+    // Xcode keeps a test run only as an `.xcresult` in DerivedData; Tauri puts its installers into `target/**/bundle`.
+    const kind = basename(folder);
+    const test = kind === "DerivedData" ? ["-type", "d", "(", "-name", "*.xcresult", "-o", "-name", "*.xcarchive", ")"]
+      : kind === "dist" ? ["-type", "f", "!", "(", "-name", ".DS_Store", ...BUILT.flatMap((extension) => ["-o", "-iname", `*.${extension}`]), ")"]
+      : kind === "target" ? ["-type", "f", "-path", "*/bundle/*"]
+      : null;
+    if (test === null) return null;
+    const product = await this.#ports.run("find", [folder, ...test, "-print", "-quit"]);
     if (product.code !== 0) return `what is in it cannot be read: ${firstLine(product)}`;
-    return product.stdout.trim() === "" ? null : `it holds ${basename(product.stdout.trim())}, an installer, archive or media, which may be a product`;
+    const named = basename(product.stdout.trim());
+    if (named === "") return null;
+    return kind === "DerivedData" ? `it holds ${named}, a test result or an archive`
+      : kind === "dist" ? `it holds ${named}, a kind of file a build does not make, which may be a product`
+      : `it holds ${named}, an installer a bundle made`;
+  }
+
+  /**
+   * Why a clone SwiftPM made in `.build/checkouts` or `.build/repositories` keeps the `.build`: it is not a clone of its own,
+   * a checkout has edits, or it stands at a commit its own remote does not have now. A checkout's remote is the mirror beside
+   * it, which goes too, so the mirror's remote is asked.
+   */
+  async #cloneWhy(path: string, build: string, look: Look): Promise<string | null> {
+    const rel = relative(build, path);
+    const bare = basename(dirname(path)) === "repositories";
+    if ((await this.#ports.stat(path)) !== "dir") return `it holds ${rel}, which is not a clone`;
+    const where = await this.#ports.run("git", ["rev-parse", "--path-format=absolute", "--is-bare-repository", bare ? "--git-dir" : "--show-toplevel"], path);
+    const [isBare, at] = where.stdout.split("\n");
+    if (where.code !== 0 || isBare !== String(bare) || !at || (await this.#real(at)) !== path) return `it holds ${rel}, which is not a clone SwiftPM made`;
+    if (!bare) {
+      const edits = await this.#ports.run("git", ["status", "--porcelain=v1", "-z", "--untracked-files=normal"], path);
+      if (edits.code !== 0) return `whether ${rel} has edits cannot be read: ${firstLine(edits)}`;
+      if (edits.stdout !== "") return `${rel} has edits`;
+    }
+    const head = await this.#ports.run("git", ["rev-parse", "--verify", "HEAD"], path);
+    if (head.code !== 0) return `the commit ${rel} stands at cannot be read: ${firstLine(head)}`;
+    const origin = async (from: string): Promise<string | null> => {
+      const url = await this.#ports.run("git", ["config", "--get", "remote.origin.url"], from);
+      return url.code === 0 && url.stdout.trim() !== "" ? url.stdout.trim() : null;
+    };
+    const local = async (url: string): Promise<string | null> =>
+      isAbsolute(url) ? this.#real(url) : url.startsWith("file://") ? this.#real(fileURLToPath(url)) : null;
+    let url = await origin(path);
+    const mirror = url === null ? null : await local(url);
+    if (mirror !== null && inside(mirror, build)) url = await origin(mirror);
+    if (url === null) return `${rel} has no remote`;
+    const near = await local(url);
+    if (near !== null && inside(near, build)) return `${rel}'s remote is in the same folder`;
+    const refs = await this.#remoteRefs(path, url, url, look);
+    if (!refs.ok) return `whether ${rel} stands at a commit its remote has cannot be read: ${refs.reason}`;
+    const reached = await this.#reaches(path, head.stdout.trim(), [...(refs.value.head === null ? [] : [refs.value.head]), ...refs.value.tips]);
+    if (!reached.ok) return `whether ${rel} stands at a commit its remote has cannot be read: ${reached.reason}`;
+    return reached.value ? null : `${rel} stands at a commit its remote does not have`;
   }
 
   /**
@@ -532,43 +837,48 @@ export class DiskClean {
       case ".venv":
         return (await this.#ports.stat(join(folder, "pyvenv.cfg"))) === "file" && any(PYTHON_LOCKS);
       case "__pycache__": {
+        // `name.cpython-312.pyc` is made again from `name.py` beside the folder, and from nothing else.
         const names = await this.#ports.list(folder);
-        return names !== null && names.every((name) => name.endsWith(".pyc") && (ignoredFiles === null || ignoredFiles.has(name)));
+        if (names === null) return false;
+        for (const name of names) {
+          if (!name.endsWith(".pyc") || (ignoredFiles !== null && !ignoredFiles.has(name)) || !(await file(`${name.split(".")[0]!}.py`))) return false;
+        }
+        return true;
       }
       default:
         return false;
     }
   }
 
-  /** `clean:` paths under `root`: relative, inside it, through no symbolic link, ignored by git and holding nothing tracked. */
-  async #planClean(checkout: string, root: string, paths: readonly string[], removals: Removal[], skips: Skip[]): Promise<void> {
+  /** Where a `clean:` entry is under `root`, or why it may not be one; null when nothing is there. */
+  async #cleanTarget(root: string, given: string): Promise<{ path: string } | { why: string } | null> {
+    const rel = cleanRel(root, given);
+    if (isAbsolute(given) || rel === "" || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return { why: `clean: ${given} is not a path inside the repository` };
+    if (rel.split(sep).includes(".git")) return { why: `clean: ${given} is in git's own folder` };
+    let at = root;
+    for (const part of rel.split(sep)) {
+      at = join(at, part);
+      const kind = await this.#ports.stat(at);
+      if (kind === null) return null;
+      if (kind === "link") return { why: `clean: ${given} goes through a symbolic link, ${at}` };
+    }
+    return { path: join(root, rel) };
+  }
+
+  /** The `clean:` paths under `root` that may go, with their sizes; the others are skipped with why. */
+  async #planClean(place: Place, root: string, paths: readonly string[], removals: Removal[], skips: Skip[], look: Look): Promise<void> {
     for (const given of paths) {
-      const rel = relative(root, normalize(join(root, given)));
-      if (isAbsolute(given) || rel === "" || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
-        skips.push({ path: given, reason: `clean: ${given} is not a path inside the repository` });
+      const target = await this.#cleanTarget(root, given);
+      if (target === null) continue;
+      if ("why" in target) {
+        skips.push({ path: given, reason: target.why });
         continue;
       }
-      const path = join(root, rel);
-      let at = root;
-      let kind: Awaited<ReturnType<DiskPorts["stat"]>> = "dir";
-      for (const part of rel.split(sep)) {
-        at = join(at, part);
-        kind = await this.#ports.stat(at);
-        if (kind === null || kind === "link") break;
-      }
-      if (kind === null) continue;
-      if (kind === "link") {
-        skips.push({ path, reason: `clean: ${given} goes through a symbolic link, ${at}` });
-        continue;
-      }
-      if (removals.some((removal) => removal.path === path)) continue;
-      // check-ignore answers 1 for a tracked file and for a folder that holds one.
-      const ignored = await this.#ports.run("git", ["check-ignore", "-q", "--", rel], root);
-      if (ignored.code !== 0) {
-        skips.push({ path, reason: ignored.code === 1 ? `clean: ${given} is not ignored by git` : `clean: git check-ignore failed: ${firstLine(ignored)}` });
-        continue;
-      }
-      removals.push({ path, kind: "clean", bytes: await this.#du(path), checkout, root });
+      if (removals.some((removal) => removal.path === target.path)) continue;
+      const removal: Removal = { path: target.path, kind: "clean", bytes: null, repositoryId: place.repositoryId, checkout: place.checkout, root };
+      const sized = await this.#sized(removal, look);
+      if (sized.ok) removals.push({ ...removal, bytes: sized.value });
+      else skips.push({ path: target.path, reason: sized.reason });
     }
   }
 
@@ -606,33 +916,25 @@ export class DiskClean {
     return { ...plan, removals, skips };
   }
 
-  /** Why a worktree whose folders went must still stay: one of them did not go, or something else is now in it. */
-  async #worktreeStays(removal: Removal, kept: Set<string>): Promise<string | null> {
-    if ([...kept].some((path) => inside(path, removal.path))) return "something in the worktree was not removed";
-    const read = await this.#status(removal.path);
-    if (!read.ok) return read.reason;
-    const left = [...read.value.changed, ...read.value.hidden, ...read.value.untracked, ...read.value.ignored];
-    return left.length === 0 ? null : `the worktree stays: ${left[0]} is in it`;
-  }
-
-  async #du(path: string): Promise<number | null> {
+  /** The size of what is at `path`; one that cannot be read, even in part, keeps it. */
+  async #du(path: string): Promise<Read<number>> {
     const result = await this.#ports.run("du", ["-sk", path]);
     const kilobytes = Number(/^(\d+)/u.exec(result.stdout)?.[1] ?? NaN);
-    return result.code === 0 && Number.isSafeInteger(kilobytes) ? kilobytes * 1024 : null;
+    return result.code === 0 && Number.isSafeInteger(kilobytes) ? { ok: true, value: kilobytes * 1024 } : { ok: false, reason: `its size cannot be read: ${firstLine(result)}` };
   }
 
   /**
    * One item per project for its CTO naming its five largest ignored folders of 1 GB or more that stayed, each with why,
    * unless one it was given is still open. No item when there is no such folder.
    */
-  async #askCtos(free: Free, skips: Skip[]): Promise<string[]> {
+  async #askCtos(free: Free, skips: Skip[], look: Look): Promise<string[]> {
     if (this.#ledger === null) return [];
     const asked: string[] = [];
     const projects = [...new Set(this.#repos().map((repo) => repo.project_id).filter((id): id is string => id !== null))];
     for (const projectId of projects) {
       const prefix = `${ORIGIN}${projectId}:`;
       if (this.#db.get("SELECT 1 FROM work_items WHERE state = 'open' AND substr(origin, 1, length(?)) = ?", [prefix, prefix])) continue;
-      const largest = await this.#largestIgnored(projectId, skips);
+      const largest = await this.#largestIgnored(projectId, skips, look);
       if (largest.length === 0) continue;
       const added = this.#ledger.add({
         projectId,
@@ -653,7 +955,7 @@ export class DiskClean {
   }
 
   /** Why each stayed: in use where the run kept the folder or its worktree, else what the table says of it. */
-  async #largestIgnored(projectId: string, skips: Skip[]): Promise<{ path: string; bytes: number; reason: string }[]> {
+  async #largestIgnored(projectId: string, skips: Skip[], look: Look): Promise<{ path: string; bytes: number; reason: string }[]> {
     const found: { path: string; bytes: number; root: string; main: boolean }[] = [];
     for (const repo of this.#repos().filter((one) => one.project_id === projectId)) {
       const listed = await this.#ports.run("git", ["worktree", "list", "--porcelain", "-z"], repo.checkout_path);
@@ -666,14 +968,14 @@ export class DiskClean {
         for (const entry of read.value.ignored.filter((one) => one.endsWith("/"))) {
           const path = join(root, entry).replace(/\/+$/u, "");
           const bytes = await this.#du(path);
-          if (bytes !== null && bytes >= ASK_BYTES) found.push({ path, bytes, root, main: at === 0 || root === (await this.#ports.realpath(repo.checkout_path)) });
+          if (bytes.ok && bytes.value >= ASK_BYTES) found.push({ path, bytes: bytes.value, root, main: at === 0 || root === (await this.#ports.realpath(repo.checkout_path)) });
         }
       }
     }
     const largest = found.sort((a, b) => b.bytes - a.bytes).slice(0, 5);
     const reasons: { path: string; bytes: number; reason: string }[] = [];
     for (const folder of largest) {
-      const kept = await this.#kept(folder.path, null);
+      const kept = await this.#kept(folder.path, null, look);
       const where = skips.find((skip) => skip.path === folder.path) ?? skips.find((skip) => skip.path === folder.root);
       const reason = kept !== null ? kept : folder.main ? "in use: it is in the checkout" : `in use: ${where?.reason ?? "its worktree stays"}`;
       reasons.push({ path: `${folder.path}/`, bytes: folder.bytes, reason });
@@ -687,6 +989,8 @@ const COMMAND_TIMEOUT_MS = 30 * 60 * 1000;
 
 // On macOS nice lowers only the CPU; taskpolicy -b lowers the disk too, and a wide find has held up renders here before.
 const LOW = process.platform === "darwin" ? ["/usr/sbin/taskpolicy", "-b"] : ["nice", "-n", "19"];
+// Under the C locale lsof writes a Korean path as \xNN bytes, which match no real path.
+const UTF8 = process.platform === "darwin" ? "en_US.UTF-8" : "C.UTF-8";
 
 /** A command at the lowest priority, its output kept; a command that cannot start answers code null. */
 const runLow = (command: string, args: readonly string[], cwd?: string): Promise<RunResult> =>
@@ -694,7 +998,7 @@ const runLow = (command: string, args: readonly string[], cwd?: string): Promise
     const child = spawn(LOW[0]!, [...LOW.slice(1), command, ...args], {
       cwd,
       stdio: ["ignore", "pipe", "pipe"],
-      env: { ...process.env, GIT_OPTIONAL_LOCKS: "0", GH_PROMPT_DISABLED: "1", GH_NO_UPDATE_NOTIFIER: "1", LC_ALL: "C" },
+      env: { ...process.env, GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0", GH_PROMPT_DISABLED: "1", GH_NO_UPDATE_NOTIFIER: "1", LC_ALL: command === "lsof" ? UTF8 : "C" },
     });
     const out: Buffer[] = [];
     const err: Buffer[] = [];

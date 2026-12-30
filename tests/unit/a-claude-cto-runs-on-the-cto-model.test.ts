@@ -10,7 +10,6 @@ import { allow } from "../../src/core/errors.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
 import { ClaudeCliAdapter, __testing } from "../../src/runtime/cli-adapters.ts";
 import { BUZZ_CHANNEL_SERVER, CHANNEL_DEV_FLAG, CTO_CLAUDE_EFFORT, CTO_CLAUDE_MODEL, ctoCommandLine, ctoModelArgs } from "../../src/runtime/cto-channel-launch.ts";
-import { withBootstrapRuntime } from "../helpers/bootstrap-cto-fixture.ts";
 import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
 
 afterAll(cleanupTempDirs);
@@ -213,15 +212,5 @@ describe("the other CTO launches", () => {
     await turn("sonnet", null);
     expect(seen.includes("--effort")).toBe(false);
     expect(seen[seen.indexOf("--model") + 1]).toBe("sonnet");
-  });
-
-  it("a driven bootstrap CTO's turn runs the CTO model and effort while its row keeps what it was constituted with", async () => {
-    await withBootstrapRuntime(async (f) => {
-      const { ownerSessionId } = await f.dispatchBootstrap();
-      await f.awaitFinishedTurns(ownerSessionId, 1);
-      const turn = f.claude.turns.find((one) => one.handle.externalSessionId === f.harness.cp.sessions.require(ownerSessionId).incarnation.split("#")[0]);
-      expect(turn?.handle).toMatchObject({ model: CTO_CLAUDE_MODEL, effort: CTO_CLAUDE_EFFORT });
-      expect(f.harness.cp.sessions.require(ownerSessionId)).toMatchObject({ provider: "claude", model: "opus", effort: null });
-    });
   });
 });

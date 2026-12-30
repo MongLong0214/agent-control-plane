@@ -19,7 +19,7 @@ import type { RepositoryRegistry } from "../registry/repository-registry.ts";
 import type { RunEngine } from "../run/run-engine.ts";
 import type { CiCheck, CiEvidenceSource, VerificationReport } from "../verify/verification-engine.ts";
 import type { ReviewPacket } from "../review/blind-review.ts";
-import { METHOD_REVIEW_STALE, reviewedUnderCurrentMethod } from "../review/frontier-simplify-policy.ts";
+import { METHOD_REVIEW_STALE, reviewedUnderCurrentMethod } from "../mcp/frontier-simplify.ts";
 import type { CandidateSnapshot } from "../domain/candidate-snapshot.ts";
 import { EVIDENCE_PRODUCERS, OWNER_DECIDE_AGAIN_MESSAGE, ownerDecideAgainEvidence } from "../db/artifacts.ts";
 import {

@@ -38,6 +38,8 @@ export interface RepositoryState {
   merged: number[];
   /** Whether `merged` reaches back to the time asked for; a page that did not read leaves it short. */
   mergedComplete: boolean;
+  /** Where to go on reading merged pull requests from when `merged` stopped short; null otherwise. */
+  mergedResume: string | null;
   /** Every pull request read: the open ones, the merged ones and the ones asked for by number that exist. */
   pulls: Map<number, PullRequest>;
   /** Numbers asked for that GitHub says name no pull request. */
@@ -51,6 +53,8 @@ export interface RepositoryState {
 export interface ReadOptions {
   /** Read the pull requests merged since this time too: one opened and merged between two reads is found. */
   mergedSince?: string | null;
+  /** Where an earlier read of the merged ones stopped short: read on from there after the first page. */
+  mergedAfter?: string | null;
   /** Read the ids of the files under `.agent-control-plane/` on the default branch. */
   config?: boolean;
 }
@@ -324,8 +328,9 @@ export class GhGitHub implements GitHub {
     const missing: number[] = [];
     let configRead = options.config === true;
     for (const error of answer.errors ?? []) {
-      const at = error.path?.length === 2 && error.path[0] === "repository" ? String(error.path[1]) : null;
-      const alias = at === null ? null : /^pr(\d+)$/.exec(at);
+      // Anywhere under `config`, however deep, is the config's own problem; a pull request alias is the path's second part.
+      const at = error.path?.[0] === "repository" && error.path.length >= 2 ? String(error.path[1]) : null;
+      const alias = at === null || error.path!.length !== 2 ? null : /^pr(\d+)$/.exec(at);
       const number = alias ? Number(alias[1]) : NaN;
       if (error.type === "NOT_FOUND" && asked.includes(number)) missing.push(number);
       else if (at === "config") configRead = false;
@@ -350,9 +355,11 @@ export class GhGitHub implements GitHub {
     }
     let merged: RawPull[] = [];
     let mergedComplete = true;
+    let mergedResume: string | null = null;
     if (since !== null) {
       if (repository.merged === undefined) return { ok: false, reason: "the answer has no merged pull requests" };
-      ({ pulls: merged, complete: mergedComplete } = await this.#mergedSince(owner, name, repository.merged, since, signal));
+      ({ pulls: merged, complete: mergedComplete, resume: mergedResume } =
+        await this.#mergedSince(owner, name, repository.merged, since, options.mergedAfter ?? null, signal));
     }
     const pulls = new Map<number, PullRequest>();
     const unchecked = new Map<number, string>();
@@ -369,6 +376,7 @@ export class GhGitHub implements GitHub {
         open: repository.open.nodes.map((one) => one.number),
         merged: merged.map((one) => one.number),
         mergedComplete,
+        mergedResume,
         pulls,
         missing,
         unchecked,
@@ -414,20 +422,28 @@ export class GhGitHub implements GitHub {
     );
   }
 
-  /** The merged pull requests updated since `since`, paged while the last one read is still that new; short when a page fails. */
-  async #mergedSince(owner: string, name: string, first: z.infer<typeof mergedPage>, since: string, signal?: AbortSignal): Promise<{ pulls: RawPull[]; complete: boolean }> {
+  /**
+   * The merged pull requests updated since `since`, paged while the last one read is still that new. After the first page it
+   * goes on from `after`, where an earlier read stopped; stopped short itself (a page that fails, the pages one read reads),
+   * it answers where to go on from.
+   */
+  async #mergedSince(owner: string, name: string, first: z.infer<typeof mergedPage>, since: string, after: string | null, signal?: AbortSignal): Promise<{ pulls: RawPull[]; complete: boolean; resume: string | null }> {
     const from = Date.parse(since);
     const recent = (one: RawPull): boolean => !(Date.parse(one.updatedAt ?? one.mergedAt ?? one.createdAt) < from);
     const pulls: RawPull[] = [];
     let page = first;
+    let jump = after;
     for (let pages = 0; ; pages += 1) {
       pulls.push(...page.nodes.filter((one) => typeof one.mergedAt !== "string" || !(Date.parse(one.mergedAt) < from)));
       const last = page.nodes.at(-1);
-      if (!page.pageInfo.hasNextPage || last === undefined || !recent(last)) return { pulls, complete: true };
-      if (page.pageInfo.endCursor === null || pages >= MAX_MERGED_PAGES) return { pulls, complete: false };
-      const answer = answerOf(await this.#graphql(owner, name, mergedPageQuery, ["-f", `after=${page.pageInfo.endCursor}`], signal));
+      if (!page.pageInfo.hasNextPage || last === undefined || !recent(last)) return { pulls, complete: true, resume: null };
+      const cursor = jump ?? page.pageInfo.endCursor;
+      jump = null;
+      if (cursor === null) return { pulls, complete: false, resume: null };
+      if (pages >= MAX_MERGED_PAGES) return { pulls, complete: false, resume: cursor };
+      const answer = answerOf(await this.#graphql(owner, name, mergedPageQuery, ["-f", `after=${cursor}`], signal));
       const parsed = answer.ok && (answer.errors?.length ?? 0) === 0 ? mergedPageAnswer.safeParse(answer.json) : null;
-      if (!parsed?.success) return { pulls, complete: false };
+      if (!parsed?.success) return { pulls, complete: false, resume: cursor };
       page = parsed.data.data.repository.merged;
     }
   }
