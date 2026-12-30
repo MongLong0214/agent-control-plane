@@ -3,7 +3,7 @@ import { join } from "node:path";
 
 import { afterAll, describe, expect, it, vi } from "vitest";
 
-import { NotificationKind } from "../../src/ceo/production-gate.ts";
+import { NotificationKind } from "../../src/ceo/ceo-incident-notices.ts";
 import { isAcpError } from "../../src/core/errors.ts";
 import { Daemon } from "../../src/daemon/daemon.ts";
 import { Db } from "../../src/db/database.ts";

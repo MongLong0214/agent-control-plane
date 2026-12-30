@@ -5,7 +5,7 @@ import { join } from "node:path";
 
 import { afterAll, describe, expect, it, vi } from "vitest";
 
-import { NotificationKind } from "../../src/ceo/production-gate.ts";
+import { NotificationKind } from "../../src/ceo/ceo-incident-notices.ts";
 import { Daemon, OPERATOR_METHOD } from "../../src/daemon/daemon.ts";
 import { DEAD_BINDING_SWEEP_ACTOR, recoverDeadCanonicalBinding } from "../../src/daemon/dead-binding-recovery.ts";
 import type { DoctorReport, Finding } from "../../src/doctor/doctor.ts";

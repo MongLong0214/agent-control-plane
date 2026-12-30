@@ -21,12 +21,12 @@ import {
   createHermesIncumbentAdoption,
   type AutomaticAdoptionIncumbent,
   type GatewayIncumbentProof,
-} from "../bootstrap/hermes-incumbent-adoption.ts";
+} from "../ceo/hermes-incumbent-adoption.ts";
 import {
   createHermesAutoAdoption,
   type HermesAutoAdoption,
   type HermesAutoAdoptionOptions,
-} from "../bootstrap/hermes-auto-adoption.ts";
+} from "../ceo/hermes-auto-adoption.ts";
 import {
   headAdvanceTransaction,
   judgeLiveHead,
@@ -36,7 +36,7 @@ import {
 import {
   createAdoptedCeoToolAdmission,
   type AdoptedCeoToolAdmission,
-} from "../bootstrap/adopted-ceo-tool-admission.ts";
+} from "../ceo/adopted-ceo-tool-admission.ts";
 import { createHermesGatewayIdentityReader } from "../runtime/hermes-gateway-identity.ts";
 import { configuredHermesGatewayPort, HERMES_GATEWAY_ENDPOINT_VAR } from "../runtime/hermes-gateway-endpoint.ts";
 import { createHermesGatewayConversationSender } from "../runtime/hermes-gateway-conversation.ts";

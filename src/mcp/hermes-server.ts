@@ -1,6 +1,6 @@
 import { bootstrapBriefSchema } from "../bootstrap/bootstrap-brief.ts";
 import type { BootstrapBriefRunner, BriefRunInput } from "../bootstrap/bootstrap-brief-run.ts";
-import { frontierReviewPolicy } from "../review/frontier-simplify-policy.ts";
+import { frontierReviewPolicy } from "./frontier-simplify.ts";
 import type { BlindReviewGate } from "../review/blind-review.ts";
 import { reviewEvidenceAttachAuthority } from "../bootstrap/bootstrap-review-evidence.ts";
 import { attachStandardReviewEvidence, standardReviewEvidenceAttachAccess, type StandardReviewEvidenceAttachInput } from "../review/standard-review-evidence.ts";

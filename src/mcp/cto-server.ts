@@ -1,5 +1,5 @@
 import { liveBootstrapRunFor, repositoryInUse } from "../bootstrap/bootstrap-brief-run.ts";
-import { frontierReviewPolicy } from "../review/frontier-simplify-policy.ts";
+import { frontierReviewPolicy } from "./frontier-simplify.ts";
 import { BOOTSTRAP_REVIEW_EVIDENCE_MAX_BYTES } from "../bootstrap/bootstrap-review-evidence.ts";
 import { stageStandardReviewEvidence, type StandardReviewEvidenceStageInput } from "../review/standard-review-evidence.ts";
 import { collectBootstrapCeoDecisions } from "../bootstrap/bootstrap-ceo-decisions.ts";

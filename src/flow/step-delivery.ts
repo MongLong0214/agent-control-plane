@@ -86,7 +86,10 @@ export class StepDelivery {
   deliverOpenSteps(): DeliveryPass {
     const withdrawn = this.#outbox.withdrawClosedWorkSteps();
     const enqueued: string[] = [];
+    // A suspended project's steps wait: nothing new is queued for them until it is resumed.
+    const suspended = new Set(this.#db.all<{ project_id: string }>("SELECT project_id FROM projects WHERE suspended = 1").map((row) => row.project_id));
     for (const step of this.#ledger.openSteps()) {
+      if (suspended.has(step.projectId)) continue;
       // One step that cannot be read or queued must not hold back the steps of every other project.
       try {
         const queued = this.#deliver(step);

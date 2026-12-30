@@ -137,23 +137,23 @@ export const sweepBudgetMs = (providerCount: number): number =>
 
 const DEFAULT_CAPACITY_REFRESH_MS = 4 * 60_000;
 
+/** How often the system doctor is evaluated outside startup: a timer of its own, so nothing else's cadence decides it. */
+const DOCTOR_REFRESH_MS = 4 * 60_000;
+
 /**
  * #734 — how old a system doctor evaluation may be before a reader is told `STALE` instead of
- * its last value. Bound against the capacity-sensor cadence rather than picked independently:
- * that tick is what re-evaluates the doctor outside startup (both periodically and reactively
- * on a provider failure, via `reconcileContinuity`), so a window shorter than its interval
- * would report every report as expired the instant it landed. `assertDoctorFreshnessOrdering`
- * refuses that configuration at start, the same way `assertContinuityFreshnessOrdering` already
- * refuses one for the continuity verdict it bounds.
+ * its last value. Bound against the doctor's own refresh timer, so a window shorter than its
+ * interval would report every report as expired the instant it landed. `assertDoctorFreshnessOrdering`
+ * refuses that configuration at start.
  */
-const DEFAULT_DOCTOR_FRESHNESS_MS = 3 * DEFAULT_CAPACITY_REFRESH_MS;
+const DEFAULT_DOCTOR_FRESHNESS_MS = 3 * DOCTOR_REFRESH_MS;
 
-const assertDoctorFreshnessOrdering = (capacityRefreshMs: number, doctorFreshnessMs: number): void => {
-  if (capacityRefreshMs >= doctorFreshnessMs) {
+const assertDoctorFreshnessOrdering = (doctorRefreshMs: number, doctorFreshnessMs: number): void => {
+  if (doctorRefreshMs >= doctorFreshnessMs) {
     throw acpError(
       ReasonCode.INVALID_ARGUMENT,
-      "the doctor freshness window must be longer than the capacity refresh interval that renews it",
-      { capacityRefreshMs, doctorFreshnessMs },
+      "the doctor freshness window must be longer than the doctor refresh interval that renews it",
+      { doctorRefreshMs, doctorFreshnessMs },
     );
   }
 };
@@ -1826,16 +1826,7 @@ export class Daemon {
     if (this.#continuityReconciling) return null;
     this.#continuityReconciling = true;
     try {
-      const report = await runContinuityReconciliation(this.cp, reason);
-
-      // #734 criterion 2 — capacity and continuity state changing is exactly what this method
-      // is called to react to (both the periodic capacity-sensor tick and the reactive
-      // provider-failure callback route through here), so it is the natural place to keep the
-      // persisted doctor snapshot current between restarts. `runPeriodic` already catches and
-      // backs off, so this can be awaited without changing what this method returns or throws.
-      await this.runPeriodic("doctor_refresh", () => this.runSystemDoctorCheck().then(() => undefined));
-
-      return report;
+      return await runContinuityReconciliation(this.cp, reason);
     } finally {
       this.#continuityReconciling = false;
     }
@@ -2004,7 +1995,7 @@ export class Daemon {
       this.options.capacityRefreshBudgetMs ?? sweepBudgetMs(providerCount),
       providerCount,
     );
-    assertDoctorFreshnessOrdering(capacityRefreshMs, this.options.doctorFreshnessMs ?? DEFAULT_DOCTOR_FRESHNESS_MS);
+    assertDoctorFreshnessOrdering(DOCTOR_REFRESH_MS, this.options.doctorFreshnessMs ?? DEFAULT_DOCTOR_FRESHNESS_MS);
 
     let watchdogRunning = false;
     const watchdog = setInterval(() => {
@@ -2068,6 +2059,25 @@ export class Daemon {
     }, capacityRefreshMs);
     capacitySensor.unref();
     this.#timers.push(capacitySensor);
+
+    // #734 — the persisted doctor snapshot is kept current between restarts by a plain timer; `runPeriodic` catches and
+    // backs off.
+    const doctorRefresh = setInterval(() => {
+      void this.runPeriodic("doctor_refresh", () => this.runSystemDoctorCheck().then(() => undefined));
+    }, DOCTOR_REFRESH_MS);
+    doctorRefresh.unref();
+    this.#timers.push(doctorRefresh);
+
+    // Outbox upkeep on a timer of its own: a CEO notice whose exact request an official record concluded is settled
+    // COVERED, then what is overdue expires. Neither waits on any other tick.
+    const outboxUpkeep = setInterval(() => {
+      void this.runPeriodic("outbox_upkeep", async () => {
+        this.cp.outbox.settleConcludedCeoNotices();
+        this.cp.outbox.expireOverdue();
+      });
+    }, watchdogMs);
+    outboxUpkeep.unref();
+    this.#timers.push(outboxUpkeep);
 
     // The flow engine's read of GitHub; a webhook or a write reads a repository at once between these.
     const prRead = setInterval(() => void this.runPeriodic("work_pr_read", () => this.cp.prReader.readAll()), this.options.prReadIntervalMs ?? 5 * 60_000);
