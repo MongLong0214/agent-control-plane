@@ -259,6 +259,7 @@ export class PrReader {
     await this.#observeAll(full);
     await this.#adopt(full, attachedAt);
     this.#tell(full);
+    if (!this.#stopped) this.#keepUnlinked(full);
     if (full.moved && !this.#stopped) {
       try {
         this.#delivery.deliverOpenSteps();
@@ -491,6 +492,27 @@ export class PrReader {
       } catch (error) {
         this.#report(key, `the owner could not be told that w${id}'s PR ${number} merged: ${messageOf(error)}`);
       }
+    }
+  }
+
+  /**
+   * The owner's open pull requests no item is linked to, drafts and those from before the engine included, as this read left
+   * them: the board's "off the book" (§9.1), kept so a restart does not show it empty.
+   */
+  #keepUnlinked(pass: Pass): void {
+    const key = `unlinked:${pass.repo.repositoryId}`;
+    try {
+      const pulls = pass.state.open.map((number) => pass.state.pulls.get(number)!)
+        .filter((pull) => pull.author !== null && pull.author === pass.state.viewer && !this.#ledger.itemForPr(pass.repo.repositoryId, pull.number))
+        .map((pull) => ({ number: pull.number, title: pull.title, draft: pull.isDraft }));
+      this.#db.run(
+        `INSERT INTO work_unlinked_prs (repository_id, project_id, pulls_json, read_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT (repository_id) DO UPDATE SET project_id = excluded.project_id, pulls_json = excluded.pulls_json, read_at = excluded.read_at`,
+        [pass.repo.repositoryId, pass.settings.cto ?? pass.repo.projectId, JSON.stringify(pulls), this.#clock.nowIso()],
+      );
+      this.#clear(key);
+    } catch (error) {
+      this.#report(key, `the unlinked PRs of ${pass.where} could not be kept for the board, and are kept at the next pass: ${messageOf(error)}`);
     }
   }
 

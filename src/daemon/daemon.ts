@@ -2071,6 +2071,14 @@ export class Daemon {
     prRead.unref();
     this.#timers.push(prRead);
 
+    // The roadmap's next items, the issues of finished ones, and the board on Buzz (§9.1); Buzz is written at most once a minute.
+    const board = setInterval(() => void this.runPeriodic("work_board", async () => {
+      await this.cp.issueCloser.run();
+      await this.cp.boardRunner.pass();
+    }), 20_000);
+    board.unref();
+    this.#timers.push(board);
+
     if (this.options.buzz) {
       const delivery = setInterval(() => {
         // A failed message pauses on its own retry time; only a pass that cannot run backs the timer off.
@@ -2541,6 +2549,7 @@ export class Daemon {
     this.#timers = [];
     // A read of GitHub in flight is stopped, its `gh` killed, and writes nothing after this.
     await this.cp.prReader.stop();
+    await Promise.all([this.cp.boardRunner.stop(), this.cp.issueCloser.stop()]);
     // No daemon serves this control plane once it stops, and what its start set off in the background ends: its full
     // integrity check's worker is terminated at once, which ends that thread's connection; the deferred checks and the
     // held-work passes see `#serving` gone and end at their next step; and this stop waits for all of it, at most

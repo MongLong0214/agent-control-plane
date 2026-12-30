@@ -43,6 +43,7 @@ import type { RunEngine } from "../run/run-engine.ts";
 import type { TaskGraph } from "../run/task-graph.ts";
 import type { BindingRegistry } from "../session/binding-registry.ts";
 import type { ContinuityKernel } from "../continuity/continuity-kernel.ts";
+import { type CeoWorkSource, createCeoWorkPort, registerCeoWorkTools } from "./ceo-work-tools.ts";
 import {
   admitHermesProvenance,
   type HermesAdmittedTurn,
@@ -116,6 +117,8 @@ export interface HermesMcpSource extends McpMutationSource {
   readonly bootstrapProducer: Pick<RepoFactoryBootstrapRunner, "produceAndActivateApproved">;
   /** A new project from the CEO's brief (`run_create` with `brief`, `bootstrap_revise`). */
   readonly bootstrapBrief?: Pick<BootstrapBriefRunner, "create" | "revise">;
+  /** The state directory and `gh` the CEO's own work tools use (`ceo-work-tools.ts`). */
+  readonly config: CeoWorkSource["config"];
 }
 
 /** Only ports constructed below may be attached to an MCP server. */
@@ -440,6 +443,7 @@ export const createHermesMcpPort = (
       ceoSessionId: string,
       mcpFingerprint: string,
     ) => source.ceo.escalationResolutionReplay(idempotencyKey, request, ceoSessionId, mcpFingerprint),
+    ceoWork: createCeoWorkPort(source),
   });
   HERMES_MCP_PORTS.add(port);
   return port;
@@ -981,6 +985,9 @@ const createHermesServerFromPort = (
       }));
     }),
   );
+
+  // agentctl, room_send, github_read and file_read: the CEO's own work in a turn a CTO's or the daemon's message started.
+  registerCeoWorkTools(server, port.ceoWork, { read, turnOf: admittedTurnOf });
 
   return server;
 };
