@@ -7,6 +7,7 @@
 - **배포 형태:** Local · Single Owner · 24/7 Workstation Service
 - **주 인터페이스:** Buzz·Telegram을 통한 Hermes
 - **최종 개정일:** 2026-08-12
+- **개정 2026-12-30:** run·task·capacity·continuity·bootstrap 코드와 그 표가 제거됨 (schema v64). 일의 흐름은 `FLOW_ENGINE_PRD.md`가 대신한다. 아래 run·task·capacity 서술은 이력으로 남긴다; §28.4와 §30.1은 현재 상태다.
 - **개정 2026-11-07:** Grok 지원 제거 (owner 지시). Grok을 지정한 Role·Project는 지원하지 않는 Provider로 거부되며 다른 Provider로 대체되지 않는다. 아래 Grok 서술은 해당 위치의 개정 주석과 함께 이력으로 남긴다.
 - **구현 SSOT 문서 집합:** 이 문서 + `REPO_FACTORY_CONTROL_PLANE_INTEGRATION_PRD_v1.1_FINAL.md` 두 개만 사용
 - **비규범 문서:** 이전 PRD와 Production Review 문서는 결정 이력일 뿐 구현 입력으로 사용하지 않음
@@ -1610,12 +1611,11 @@ issue_project
 
 ```text
 agentctl doctor
-agentctl run show
-agentctl run cancel
-agentctl continuity status
 agentctl outbox retry
-agentctl owner approve
-agentctl repair dry-run|execute
+agentctl repair list|execute
+agentctl project register|retire|list|create
+agentctl cto ...
+agentctl work|load|board|disk|flow ...
 ```
 
 ## 28.5 v1 Interface 범위
@@ -1715,16 +1715,13 @@ projects
 repositories
 sessions
 assignments
-runs
-run_artifacts
-task_executions
-capacity_snapshots
-resource_claims
 outbox
 audit_events
+work_items
+work_steps
 ```
 
-`run_artifacts`는 Typed Immutable Artifact를 저장한다.
+v64 이전에는 `run_artifacts`가 Typed Immutable Artifact를 저장했다 (이력):
 
 ```text
 Task Contract

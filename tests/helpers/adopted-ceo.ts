@@ -42,8 +42,6 @@ const TABLES = [
   "actor_target_attestations",
   "outbox",
   "audit_events",
-  "canonical_turns",
-  "runs",
   "inbound_messages",
 ] as const;
 
