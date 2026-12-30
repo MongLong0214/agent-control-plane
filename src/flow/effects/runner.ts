@@ -4,15 +4,20 @@ import { ENGINE_EFFECT_KINDS, type EffectSettlement, type EngineEffect, type Wor
  * Carries out the effects of the steps the engine runs itself: `ask_owner`, `run`, `merge`, `review` (docs/prd/FLOW_ENGINE_PRD.md
  * §6.6, §8). An effect is written with its step and marked `started` before it is done; one found `started` after a restart is
  * settled by its handler looking at what really happened, never by assuming. Each effect runs on its own, so one slow or broken
- * effect holds back no other. A failure is tried again after a pause that doubles up to 15 minutes, and reported once per
- * distinct reason as a problem of the step. The owner's notices (`tell_*`) are not run here.
+ * effect holds back no other. A failure is tried again after a pause that doubles up to 15 minutes; why it fails is kept on
+ * the effect while it does (`failing`), where the quiet rule finds it and names it (`stall.ts`), and said once per reason in
+ * the daemon's log. Only what the engine cannot settle itself is written on the step as a problem, which goes to the CEO at once.
+ * The owner's notices (`tell_*`) are not run here.
  */
 
 /** What a handler found: the effect ended, it is still going on (look again soon), or it failed (try again later). */
 export type EffectOutcome =
   | { settle: EffectSettlement }
-  /** Still going on; `problem` is said once when there is something a person should know meanwhile. */
-  | { wait: { problem?: string } }
+  /**
+   * Still going on. `problem` is what the engine cannot settle itself, written on the step once; `failing` keeps a reason on
+   * the effect while it goes on without getting anywhere.
+   */
+  | { wait: { problem?: string; failing?: string } }
   | { fail: string };
 
 export interface EffectHandler {
@@ -123,7 +128,9 @@ export class EffectRunner {
     if (this.#stopped && !("settle" in outcome)) return;
     if ("fail" in outcome) return this.#failed(effect, outcome.fail);
     if ("wait" in outcome) {
-      if (effect.input["failing"] !== undefined) this.#ledger.noteEffectFailing(effect.id, null);
+      const failing = outcome.wait.failing;
+      if (failing !== undefined) this.#failing(effect, failing);
+      else if (effect.input["failing"] !== undefined) this.#ledger.noteEffectFailing(effect.id, null);
       if (outcome.wait.problem !== undefined) this.#problem(effect, outcome.wait.problem);
       this.#notBefore.set(effect.id, { at: Date.now() + LOOK_AGAIN_MS, pause: 0 });
       return;
@@ -144,12 +151,17 @@ export class EffectRunner {
     const before = this.#notBefore.get(effect.id)?.pause ?? 0;
     const pause = Math.min(LAST_RETRY_MS, before === 0 ? this.#firstRetryMs : before * 2);
     this.#notBefore.set(effect.id, { at: Date.now() + pause, pause });
+    this.#failing(effect, reason);
+  }
+
+  /** A reason kept on the effect, and said once in the daemon's log: a failure the engine tries again is no one's to answer yet. */
+  #failing(effect: EngineEffect, reason: string): void {
     try {
       if (effect.input["failing"] !== reason) this.#ledger.noteEffectFailing(effect.id, reason);
     } catch {
-      /* what it failed with is said below either way */
+      /* it is said below either way */
     }
-    this.#problem(effect, `${effect.kind} for ${effect.stepId} failed and is tried again: ${reason}`);
+    this.#say(effect.id, `${effect.kind} for ${effect.stepId} failed and is tried again: ${reason}`);
   }
 
   /** Once per distinct reason: on the step, where `work show` and the harness see it, and in the daemon's log. */

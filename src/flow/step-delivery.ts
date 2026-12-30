@@ -5,7 +5,7 @@ import { Role, roleKeyFor } from "../domain/types.ts";
 import { MessageKind } from "../outbox/envelope.ts";
 import type { Outbox } from "../outbox/outbox.ts";
 import { renderStepBrief, type StepBriefInput } from "./brief.ts";
-import { nodeOf, type Flow } from "./flow-file.ts";
+import { maxOf, nodeOf, type Flow } from "./flow-file.ts";
 import { ENGINE_VARS_KEY } from "./flow-source.ts";
 import type { Flows, WorkLedger, WorkStep } from "./ledger.ts";
 
@@ -86,7 +86,10 @@ export class StepDelivery {
   deliverOpenSteps(): DeliveryPass {
     const withdrawn = this.#outbox.withdrawClosedWorkSteps();
     const enqueued: string[] = [];
+    // A suspended project's steps wait: nothing new is queued for them until it is resumed.
+    const suspended = new Set(this.#db.all<{ project_id: string }>("SELECT project_id FROM projects WHERE suspended = 1").map((row) => row.project_id));
     for (const step of this.#ledger.openSteps()) {
+      if (suspended.has(step.projectId)) continue;
       // One step that cannot be read or queued must not hold back the steps of every other project.
       try {
         const queued = this.#deliver(step);
@@ -138,7 +141,7 @@ export class StepDelivery {
         declared: { in: task?.in ?? [], maybe: task?.maybe ?? [] },
         outcomes: task === null ? [] : Object.keys(task.next),
         brief: lookup.ok && problem === null ? lookup.brief(step.node)?.text ?? null : null,
-        tried: this.#tried(item.id),
+        tried: this.#tried(item.id, flow, step.node, engine.visits),
         leadsToCi: task === null || flow === null ? null : leadsToCi(flow, task.next),
         edited: engine.edited === true,
         unseen: engine.unseen === true,
@@ -191,7 +194,7 @@ export class StepDelivery {
     ) !== undefined;
   }
 
-  #engineVars(itemId: number): { edited?: unknown; unseen?: unknown } {
+  #engineVars(itemId: number): { edited?: unknown; unseen?: unknown; visits?: Record<string, number> } {
     const row = this.#db.get<{ vars_json: string }>("SELECT vars_json FROM work_items WHERE id = ?", [itemId]);
     try {
       const engine = row ? (JSON.parse(row.vars_json) as Record<string, unknown>)[ENGINE_VARS_KEY] : undefined;
@@ -201,13 +204,40 @@ export class StepDelivery {
     }
   }
 
-  /** `tried`: the outcome and note of the item's earlier builds, and what became of the parts of its earlier splits. */
-  #tried(itemId: number): string[] {
-    const builds = this.#db.all<{ id: string; outcome: string | null; note: string | null }>(
-      "SELECT id, outcome, note FROM work_steps WHERE item_id = ? AND node = 'build' AND ended_at IS NOT NULL ORDER BY rowid",
+  /**
+   * `tried`: each earlier round of the item (a step of a node that hands its PR to ci) with how it ended, from the steps that
+   * followed it, the same failed checks twice in a row said; what became of the parts of its earlier splits; and which round
+   * the step being shown is. Nothing for a first round: it is as short as before.
+   */
+  #tried(itemId: number, flow: Flow | null, node: string, visits: Record<string, number> = {}): string[] {
+    const steps = this.#db.all<{ id: string; node: string; outcome: string | null; note: string | null }>(
+      "SELECT id, node, outcome, note FROM work_steps WHERE item_id = ? AND ended_at IS NOT NULL ORDER BY rowid",
       [itemId],
-    ).map((build) => `${build.id} build: ${build.outcome ?? "closed"}${build.note ? ` (${build.note})` : ""}`);
-    return [...builds, ...this.#parts(itemId)];
+    );
+    const rounds: { line: string; failed: string | null }[] = [];
+    for (const step of steps) {
+      const def = flow === null ? undefined : nodeOf(flow, step.node);
+      const round = def === undefined ? step.node === "build" || step.node === "sync" : def.kind === "task" && leadsToCi(flow!, def.next) !== null;
+      if (round) {
+        rounds.push({ line: `${step.id} ${step.node}: ${step.outcome ?? "closed"}${step.note ? ` (${step.note})` : ""}`, failed: null });
+        continue;
+      }
+      const last = rounds.at(-1);
+      if (last === undefined) continue;
+      const ended = endedBy(flow, step);
+      last.line += ` → ${ended.text}`;
+      if (ended.failed !== null) last.failed = ended.failed;
+    }
+    const [before, latest] = rounds.slice(-2);
+    if (before !== undefined && latest !== undefined && latest.failed !== null && latest.failed === before.failed) {
+      latest.line += "; the same checks failed as in the round before";
+    }
+    const lines = [...rounds.map((round) => round.line), ...this.#parts(itemId)];
+    if (lines.length === 0) return lines;
+    const def = flow === null ? undefined : nodeOf(flow, node);
+    const counted = def === undefined ? null : maxOf(def);
+    const at = visits[node] ?? 0;
+    return [...lines, counted === null ? `round ${at}` : `round ${at} of ${counted.max}; after it the item goes to ${counted.over}`];
   }
 
   /** What became of the parts of an item's splits, and of theirs. */
@@ -250,6 +280,22 @@ export const otherRepository = (db: Pick<Db, "get">, item: { projectId: string; 
   if (own?.repository_id === item.repositoryId) return null;
   const row = db.get<{ identity: string; checkout_path: string }>("SELECT identity, checkout_path FROM repositories WHERE repository_id = ?", [item.repositoryId]);
   return row ? { name: row.identity.replace(/^github:/u, ""), checkout: row.checkout_path } : null;
+};
+
+/**
+ * How a step after a round says that round ended: a ci wait with the checks that failed (its close note keeps their names), a
+ * review with what it found, and any other step by its outcome. `failed` is the names, to compare one round with the next.
+ */
+const endedBy = (flow: Flow | null, step: { node: string; outcome: string | null; note: string | null }): { text: string; failed: string | null } => {
+  const def = flow === null ? undefined : nodeOf(flow, step.node);
+  const outcome = step.outcome ?? "closed";
+  if (def?.kind === "wait" && def.for === "github.checks") {
+    if (outcome !== "fail") return { text: outcome === "pass" ? "ci passed" : outcome === "conflict" ? "conflict" : `ci ${outcome}`, failed: null };
+    const names = step.note?.startsWith("failed: ") ? step.note.slice("failed: ".length) : null;
+    return { text: names === null ? "ci failed" : `ci failed: ${names}`, failed: names };
+  }
+  if (def?.kind === "review") return { text: outcome === "fail" ? `review: ${step.note ?? "failed"}` : `review ${outcome}`, failed: null };
+  return { text: `${step.node} ${outcome}${step.note ? ` (${step.note.length > 120 ? `${step.note.slice(0, 120)}…` : step.note})` : ""}`, failed: null };
 };
 
 /** The outcome by which a task hands its PR to ci, or null. */

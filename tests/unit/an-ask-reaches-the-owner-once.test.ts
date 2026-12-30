@@ -108,7 +108,7 @@ describe("an ask", () => {
     expect(world.ledger.askOf("w1.2")?.copy).toBe("The headline: 판결 3년");
   });
 
-  it("is tried again when hermes could not deliver, and the step says why once", async () => {
+  it("is tried again when hermes could not deliver, and says why once", async () => {
     const world = engineWorld();
     const hermes = fakeHermes();
     writeFileSync(join(hermes.dir, "exit"), "1");
@@ -121,8 +121,9 @@ describe("an ask", () => {
     writeFileSync(join(hermes.dir, "exit"), "0");
     await sent(world, runner);
     expect(hermes.sends().length).toBeGreaterThanOrEqual(3);
-    const problems = world.db.all<{ problem: string }>("SELECT json_extract(evidence_json, '$.problem') AS problem FROM audit_events WHERE kind = 'WORK_PROBLEM'");
-    expect(problems.map((row) => row.problem)).toEqual(["ask_owner for w1.2 failed and is tried again: hermes send exited 1"]);
+    // A failure the engine tries again is kept on the effect and said in the log, not written on the step for the CEO.
+    expect(world.db.all("SELECT 1 FROM audit_events WHERE kind = 'WORK_PROBLEM'")).toEqual([]);
+    expect(world.problems).toEqual(["ask_owner for w1.2 failed and is tried again: hermes send exited 1"]);
   });
 
   it("waits for a sender a killed daemon left running, and sends nothing more", async () => {

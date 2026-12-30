@@ -21,12 +21,12 @@ import {
   createHermesIncumbentAdoption,
   type AutomaticAdoptionIncumbent,
   type GatewayIncumbentProof,
-} from "../bootstrap/hermes-incumbent-adoption.ts";
+} from "../ceo/hermes-incumbent-adoption.ts";
 import {
   createHermesAutoAdoption,
   type HermesAutoAdoption,
   type HermesAutoAdoptionOptions,
-} from "../bootstrap/hermes-auto-adoption.ts";
+} from "../ceo/hermes-auto-adoption.ts";
 import {
   headAdvanceTransaction,
   judgeLiveHead,
@@ -36,7 +36,7 @@ import {
 import {
   createAdoptedCeoToolAdmission,
   type AdoptedCeoToolAdmission,
-} from "../bootstrap/adopted-ceo-tool-admission.ts";
+} from "../ceo/adopted-ceo-tool-admission.ts";
 import { createHermesGatewayIdentityReader } from "../runtime/hermes-gateway-identity.ts";
 import { configuredHermesGatewayPort, HERMES_GATEWAY_ENDPOINT_VAR } from "../runtime/hermes-gateway-endpoint.ts";
 import { createHermesGatewayConversationSender } from "../runtime/hermes-gateway-conversation.ts";
@@ -3943,7 +3943,7 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
     listeners = await startDaemonMcpListeners(cp, stateDir, mcpToken, daemon);
     // After the wake port exists, so a step a request queues rings its holder's window at once.
     const disk = new DiskClean({
-      db: cp.db, ports: diskPorts(stateDir), clean: (checkout) => cp.workSettings.forCheckout(checkout).clean,
+      db: cp.db, ports: diskPorts(stateDir), clean: (repositoryId) => cp.workSettings.cleanPaths(repositoryId),
       gh: cp.config.ghProgram ?? null, ledger: cp.work,
     });
     work = await startWorkSocket(cp, stateDir, daemon, { disk, cto: ctoWorkMethods(cp, daemon, operatorActor) });

@@ -1,9 +1,11 @@
 import { execFile, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
+
+import { projectPath } from "../project-path.ts";
 
 /**
  * Git for a review: the commits it needs in the repository's checkout, the pull request's diff and patch id, and the
@@ -26,7 +28,7 @@ export const cleanEnv = (extra: Record<string, string> = {}): Record<string, str
     if (value === undefined || name.startsWith("GIT_") || name.startsWith("ACP_")) continue;
     env[name] = value;
   }
-  return { ...env, ...extra };
+  return { ...env, PATH: projectPath(), ...extra };
 };
 
 /** A git that talks to a remote may hang on the network; a local one on a huge repository. Neither holds a review forever. */
@@ -57,6 +59,10 @@ const tryGit = (cwd: string, args: string[]): string | null => {
 };
 
 export const hasCommit = (checkout: string, rev: string): boolean => tryGit(checkout, ["cat-file", "-e", `${rev}^{commit}`]) !== null;
+
+/** A file as the commit `rev` has it; null when it has none there. */
+export const fileAt = (checkout: string, rev: string, path: string): string | null =>
+  tryGit(checkout, ["ls-tree", "--name-only", rev, "--", path])?.trim() ? tryGit(checkout, ["show", `${rev}:${path}`]) : null;
 
 /** The head commit in the checkout, fetched from `origin` (by itself, then as the pull request's head) when it is not there. */
 export const ensureHead = (checkout: string, head: string, pr: number): void => {
@@ -115,7 +121,11 @@ export const freshWorktree = (checkout: string, workDir: string, commit: string)
   const path = worktreeOf(workDir);
   removeWorktree(checkout, path);
   mkdirSync(root(), { recursive: true });
-  writeFileSync(`${path}.owner`, workDir);
+  // The work's directory before its note, and the note whole: another review's sweep then never reads a note that names
+  // no work, or half a note, and takes the worktree away while its work goes on.
+  mkdirSync(workDir, { recursive: true });
+  writeFileSync(`${path}.owner.${process.pid}`, workDir);
+  renameSync(`${path}.owner.${process.pid}`, `${path}.owner`);
   git(checkout, ["worktree", "add", "--detach", "--force", path, commit]);
   return path;
 };

@@ -33,6 +33,8 @@ export interface FakeTurn {
 export interface FakePlan {
   codex?: FakeTurn[];
   claude?: FakeTurn[];
+  /** `codex sandbox …` goes to this real codex; without it the fake runs the command as it is. */
+  sandboxWith?: string;
 }
 
 export interface FakeCall {
@@ -69,6 +71,14 @@ const main = async (): Promise<void> => {
   const argv = process.argv.slice(3);
   const planPath = process.env["FAKE_REVIEWER_PLAN"]!;
   const plan = JSON.parse(readFileSync(planPath, "utf8")) as FakePlan;
+  if (provider === "codex" && argv[0] === "sandbox") {
+    // Not a reviewer call: what the engine runs a reproduction in. Not logged.
+    const command = argv.slice(argv.indexOf("--") + 1);
+    const result = plan.sandboxWith
+      ? spawnSync(plan.sandboxWith, argv, { stdio: "inherit" })
+      : spawnSync(command[0]!, command.slice(1), { stdio: "inherit" });
+    process.exit(result.status ?? 1);
+  }
   const turn = (plan[provider] ?? [])[readCalls(planPath).filter((call) => call.provider === provider).length] ?? {};
   const startedAt = Date.now();
   const prompt = readFileSync(0, "utf8");

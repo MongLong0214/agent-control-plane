@@ -699,8 +699,9 @@ export class BuzzChannelRelay {
       if (!shown && again !== undefined && !this.#stillRedeliverable(row.messageId)) continue;
       if (!shown) {
         if (!(await this.#sessionTakesChannel())) break;
-        // A flow step is asked again right before it is shown: one that closed meanwhile is not shown at all.
-        if (row.kind === MessageKind.WORK_STEP && !this.#stillRedeliverable(row.messageId)) continue;
+        // A flow step, and a notice, is asked again right before it is shown: one that closed or was withdrawn meanwhile is not
+        // shown at all.
+        if ((row.kind === MessageKind.WORK_STEP || row.kind === MessageKind.CTO_NOTICE) && !this.#stillRedeliverable(row.messageId)) continue;
         // Recorded before it is shown, so no process ever shows it a second time, a crash right after included.
         this.#attempts.add(key);
         if (!this.#save()) {
@@ -736,7 +737,8 @@ export class BuzzChannelRelay {
   async #showAsBefore(row: WindowRow): Promise<boolean> {
     const event = row.event;
     const shown = event === undefined ? this.#work.has(row.messageId) : this.#notified.has(row.messageId) || this.#notified.has(event.id);
-    if (!shown && (row.redelivered !== undefined || row.kind === MessageKind.WORK_STEP) && !this.#stillRedeliverable(row.messageId)) return false;
+    if (!shown && (row.redelivered !== undefined || row.kind === MessageKind.WORK_STEP || row.kind === MessageKind.CTO_NOTICE)
+      && !this.#stillRedeliverable(row.messageId)) return false;
     if (!shown) {
       try {
         await this.#o.onNotification(this.#notificationOf(row));

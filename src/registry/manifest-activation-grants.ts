@@ -4,7 +4,7 @@ import { type Decision, allow, deny } from "../core/errors.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
 import type { ProjectManifest } from "../contracts/manifest.ts";
 import { type ArtifactStore, EVIDENCE_PRODUCERS } from "../db/artifacts.ts";
-import { METHOD_REVIEW_STALE, reviewedUnderCurrentMethod } from "../review/frontier-simplify-policy.ts";
+import { METHOD_REVIEW_STALE, reviewedUnderCurrentMethod } from "../mcp/frontier-simplify.ts";
 import type { Db } from "../db/database.ts";
 import { ArtifactKind, Role, RunKind, RunState, type RunRow, roleKeyFor } from "../domain/types.ts";
 import type { CandidateSnapshot } from "../domain/candidate-snapshot.ts";

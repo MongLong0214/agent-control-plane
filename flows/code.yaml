@@ -34,7 +34,7 @@ nodes:
     to: cto
     brief: briefs/build.md
     in: [request]
-    maybe: [paths, findings, ci_log]
+    maybe: [paths, findings, ci_log, tried]
     sets: [pr]
     next: { ok: ci, rethink: plan }
     max: 3
@@ -51,6 +51,7 @@ nodes:
     to: cto
     brief: briefs/sync.md
     in: [pr]
+    maybe: [tried]
     next: { ok: ci, rethink: plan }
     max: 3
     over: ceo

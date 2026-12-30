@@ -77,6 +77,10 @@ export const mergeHandler = ({ db, ledger, settings, github }: {
     if (ran.failure !== null) return { fail: `gh pr merge gave no answer: ${ran.failure}` };
     const said = `${ran.stderr}\n${ran.stdout}`.trim().split("\n").find((line) => line.trim() !== "")?.trim() ?? "";
     if (after.value.mergeable === "CONFLICTING") return result("conflict", `${where} conflicts with ${after.value.baseRefName}`, after.value.headRefOid);
+    // A repository that wants the branch up to date refuses it once the base moved on: bringing the base in is sync's work.
+    const state = await github.mergeState(repo.owner, repo.name, pr, signal);
+    if (!state.ok) return { fail: `whether ${where} is behind its base could not be read: ${state.reason}` };
+    if (state.value === "behind") return result("conflict", `${where} is behind ${after.value.baseRefName}, which this repository wants it up to date with`, after.value.headRefOid);
     return result("moved", `${where} was not merged${said ? `; gh said: ${said.slice(0, 300)}` : ""}`, after.value.headRefOid);
   },
 });

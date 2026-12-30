@@ -137,6 +137,27 @@ export class ProjectSettings {
     return this.#read(join(checkout, ".agent-control-plane", "work.yaml"));
   }
 
+  /**
+   * A repository's `clean:` paths, read now and never from a last good file: a removal needs a permission that holds now.
+   * None while its GitHub copy is missing or names `work.yaml` broken, or while the file does not read or parse.
+   */
+  cleanPaths(repositoryId: string): readonly string[] {
+    const row = this.#db.get<{ identity: string; checkout_path: string }>(
+      "SELECT identity, checkout_path FROM repositories WHERE repository_id = ? AND retired_at IS NULL",
+      [repositoryId],
+    );
+    if (!row) return [];
+    const github = this.#configDir !== null && parseGitHubIdentity(row.identity) !== null;
+    const dir = github ? copyPath(this.#configDir!, repositoryId) : join(row.checkout_path, ".agent-control-plane");
+    try {
+      if (github && (JSON.parse(readFileSync(join(dir, "ids.json"), "utf8")) as { broken?: Record<string, unknown> }).broken?.["work.yaml"] !== undefined) return [];
+      const parsed = parseSettings(readFileSync(join(dir, "work.yaml"), "utf8"));
+      return parsed.ok ? parsed.settings.clean : [];
+    } catch {
+      return [];
+    }
+  }
+
   #read(path: string): WorkSettings {
     let stat: Stat;
     try {

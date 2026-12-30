@@ -5,7 +5,7 @@ import { channelStanding, movedAwayId, movedAwayText } from "../cto/handover-not
 import { Role, roleKeyFor } from "../domain/types.ts";
 import { buzzMessageEventId, ownerMessagePointerOf } from "../ingress/buzz-message.ts";
 import { MessageKind } from "../outbox/envelope.ts";
-import { HOLDER_CLAIMED_KIND_SQL, endedRunInstruction, inBandRow } from "../outbox/outbox.ts";
+import { HOLDER_CLAIMED_KIND_SQL, endedRunInstruction, inBandRow, noticeStillNeeded } from "../outbox/outbox.ts";
 import type { ChannelPrincipal, SignedEvent, WindowRow } from "./buzz-channel.ts";
 
 /**
@@ -218,6 +218,14 @@ export const stillRedelivered = (db: DaemonReads, messageId: string): boolean =>
     }
     return work.status === "PENDING" && workStepOpen(db, payload);
   }
+  // A notice is shown only while it is still queued and still has a pull request to tell of; one the outbox withdrew is not.
+  const notice = db.get<{ status: string; payload_json: string }>(
+    `SELECT status, payload_json FROM outbox WHERE message_id = ? AND kind = '${MessageKind.CTO_NOTICE}'`,
+    [messageId],
+  );
+  if (notice) return notice.status === "PENDING" && noticeStillNeeded(db, notice.payload_json);
+  // A notice the read made itself (the role moved away, `movedAwayId`) is no row of the outbox: it holds while the read makes it.
+  if (messageId.startsWith("handover-moved:")) return true;
   const row = db.get<{ payload_json: string }>("SELECT payload_json FROM outbox WHERE message_id = ? AND status = 'SENT'", [messageId]);
   if (!row) return false;
   let pointer: ReturnType<typeof ownerMessagePointerOf>;
