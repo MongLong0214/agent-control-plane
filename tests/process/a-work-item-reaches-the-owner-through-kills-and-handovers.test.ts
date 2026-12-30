@@ -275,7 +275,7 @@ describe("a work item reaches the owner's notice through kills and handovers (PR
     await replace();
     github(at.state, [pr({ checks: [check("SUCCESS")] })]);
     daemon = await startDaemon(at);
-    await until("w1 reaching landing", () => item(at.root)?.node === "landing", daemon.output);
+    await until("w1 reaching the merge", () => item(at.root)?.node === "merge", daemon.output);
     await daemon.kill();
 
     // The PR merged; the daemon dies right after the item closed, while its notice is being sent.
@@ -295,7 +295,7 @@ describe("a work item reaches the owner's notice through kills and handovers (PR
     expect(stopped.stderr).not.toContain("the stop did not complete");
 
     expect(item(at.root)).toEqual({ node: "end", state: "done", pr: 7, evidence: "pr:7" });
-    expect(effects(at.root)).toEqual([{ kind: "tell_late", state: "done" }, { kind: "tell_done", state: "done" }]);
+    expect(effects(at.root)).toEqual([{ kind: "tell_late", state: "done" }, { kind: "merge", state: "done" }, { kind: "tell_done", state: "done" }]);
     const sent = notices(at.hermesLog);
     expect(sent).toHaveLength(2);
     expect(sent[0]).toMatch(/^send --to telegram --quiet\nw1 login bug — 약속한 시각\(\d\d-\d\d \d\d:\d\d\)을 넘겼습니다\. 지금 CTO의 결과를 기다립니다\.\nw1\.1$/u);
