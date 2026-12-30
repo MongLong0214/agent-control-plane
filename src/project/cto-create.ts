@@ -123,6 +123,13 @@ export const createCto = async (file: ProjectFile, notes: string, io: CtoCreateI
         throw new StepFailed(`${checkout} is there and is not a checkout of ${repository} (${origin.status === 0 ? origin.stdout.trim() : why("git", origin)}); nothing was changed`);
       }
     }
+    // The CEO the ledger has standing now, as the daemon reads it: one the operator dismissed is no CEO, and with none no
+    // room is made, since nobody could administer it.
+    const record = readCeoRecord(db);
+    if (record === null || record.standing === "decision" || record.identity === null) {
+      throw new StepFailed(`no CEO stands in the ledger now${record?.standing === "decision" ? " (the last one was dismissed)" : ""}, so the room would have no admin; bind the CEO, then run this again; nothing was changed`);
+    }
+    const ceo = record.identity;
     const projectId = known ?? raw.transaction(() => registerProjectWithoutRepository(db, ref, now()))();
     say(`project: ${projectId}${known === null ? " registered" : ""}`);
 
@@ -202,7 +209,6 @@ export const createCto = async (file: ProjectFile, notes: string, io: CtoCreateI
       if (!existsSync(path)) throw new StepFailed(`the ${name}'s Buzz key is not at ${path}`);
       return readFileSync(path, "utf8").trim();
     };
-    const ceo = readCeoRecord(db)?.identity ?? keyOf("ceo");
     const members = buzz(["channels", "members", "--channel", roomId]) as Member[];
     for (const [key, role] of [[keyOf("owner"), "owner"], [ceo, "admin"]] as const) {
       if (members.some((member) => member.pubkey === key && member.role === role)) continue;

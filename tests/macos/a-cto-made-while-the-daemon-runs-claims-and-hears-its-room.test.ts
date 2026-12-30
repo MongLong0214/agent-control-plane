@@ -9,6 +9,7 @@ import { afterAll, afterEach, expect, it } from "vitest";
 
 import { BUZZ_SUBSCRIBER_CONFIG_FILENAME } from "../../src/buzz/buzz-mention-subscriber.ts";
 import { signedMention, storingRelay } from "../helpers/buzz-mention-relay.ts";
+import { seedCeo } from "../helpers/ceo-in-ledger.ts";
 import { isWithin, LIVE_STATE_ROOT } from "../helpers/live-state-root.ts";
 import { startWssRelay, type WssRelay } from "../helpers/wss-relay.ts";
 import { writeFakeTools } from "../process/fake-project-tools.ts";
@@ -163,6 +164,10 @@ it("a CTO made while the daemon runs claims its role and hears its room, with no
     "GH_TOKEN", "GITHUB_TOKEN", "ACP_OPERATOR_TOKEN_FILE", "TMUX", "TMUX_PANE", "ACP_GITHUB_APP_ENV_FILE", "ACP_GITHUB_APP_PRIVATE_KEY_PATH"]) delete env[name];
 
   expect((await run([runner, "seed"], env)).code).toBe(0);
+  // The CEO the ledger names, whom cto create makes the room's admin.
+  const seeding = new Database(join(state, "state.sqlite"));
+  seedCeo({ run: (sql, params = []) => seeding.prepare(sql).run(...params) }, readFileSync(join(keys, "ceo.pub"), "utf8").trim());
+  seeding.close();
   const daemon = spawn(process.execPath, ["--import", "tsx", runner, "daemon"], { cwd: ROOT, env, stdio: ["ignore", "pipe", "pipe"] });
   children.push(daemon);
   let said = "";

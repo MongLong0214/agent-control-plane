@@ -406,11 +406,13 @@ export const parseBuzzSubscriberConfig = (text: string): BuzzSubscriberConfig =>
       if (typeof encoding !== "string" || !KEY_ENCODINGS.includes(encoding)) {
         throw new Error(`${what}.encoding must be one of: ${KEY_ENCODINGS.join(", ")}`);
       }
-      return [{
+      const identity: BuzzSubscriberIdentityConfig = {
         privateKeyFile: requirePrivateKeyFile(entry["privateKeyFile"], what),
         encoding: encoding as BuzzSubscriberKeyEncoding,
         rooms: requireRooms(entry["rooms"], what),
-      }];
+      };
+      declaredAt.set(identity, { index, count: declared.length });
+      return [identity];
     } catch (err) {
       skipIdentity(index, declared.length, err);
       return [];
@@ -418,6 +420,14 @@ export const parseBuzzSubscriberConfig = (text: string): BuzzSubscriberConfig =>
   });
   return { relayUrl, identities };
 };
+
+/**
+ * Where each parsed identity stands in the file as written, so an entry skipped later is named by that place and not by its
+ * place in the list left once earlier entries were skipped. An identity built elsewhere has none and keeps its list's.
+ */
+const declaredAt = new WeakMap<BuzzSubscriberIdentityConfig, { readonly index: number; readonly count: number }>();
+const placeOf = (identity: BuzzSubscriberIdentityConfig, index: number, list: readonly unknown[]): { index: number; count: number } =>
+  declaredAt.get(identity) ?? { index, count: list.length };
 
 /** One identity entry left out, reported once per process; never its key path or bytes. */
 const skipIdentity = (index: number, count: number, err: unknown): void =>
@@ -1718,6 +1728,8 @@ class BuzzMentionSubscription {
    */
   /** Whether the relay ended the current connection's live subscription with `EOSE`: it is registered, so history asked from now on leaves no gap before it. */
   #liveOpen = false;
+  /** The authors (owners and the CEO) the current connection's live subscription asked for, and the `since` it asked from. */
+  #live: { readonly authors: string; readonly since: number | null } | null = null;
   /** The unfinished recovery: what every page asks from, the next page's `until`, a full second asked alone, and when its first page was due. */
   #recovery: { since: number | null; until: number; second: number | null; readonly startedAt: number } | null = null;
   /**
@@ -2687,8 +2699,28 @@ class BuzzMentionSubscription {
     const from = this.#since ?? this.#recordedStart();
     const since = this.#asked === null ? from : this.#asked.since === null || from === null ? null : Math.min(this.#asked.since, from);
     this.#asked = { since, sentAt: this.#deps.scheduler.nowSeconds() };
-    this.#send(generation, JSON.stringify(["REQ", this.#subscriptionId, ...this.#filters(since, { limit: 0, until: null })]));
+    this.#askLive(generation, since);
     return ACCEPTED;
+  }
+
+  /** The live subscription, asked for pushes only (`limit: 0`), with the authors of now. */
+  #askLive(generation: number, since: number | null): void {
+    this.#live = { authors: this.#authorsKey(), since };
+    this.#send(generation, JSON.stringify(["REQ", this.#subscriptionId, ...this.#filters(since, { limit: 0, until: null })]));
+  }
+
+  #authorsKey(): string {
+    return [...new Set([...this.#deps.ownerAuthors, ...this.#deps.ceoAuthors()])].sort().join(",");
+  }
+
+  /**
+   * The CEO changed, or was bound since the live subscription was asked: it is asked again under the same id, which the
+   * relay takes as a replacement, so the new CEO's untagged posts are pushed live too. Nothing when the authors are the same.
+   */
+  refreshLiveAuthors(): void {
+    const live = this.#live;
+    if (live === null || !this.#subscribed || !this.#isCurrent(this.#generation) || live.authors === this.#authorsKey()) return;
+    this.#askLive(this.#generation, live.since);
   }
 
   /**
@@ -3358,8 +3390,9 @@ export const startBuzzMentionSubscriber = (
   // skipped and reported once; the others subscribe.
   const kept: BuzzSubscriberIdentityConfig[] = [];
   options.config.identities.forEach((identity, index) => {
-    const what = `identities[${index}]`;
-    const skip = (reason: string): void => skipIdentity(index, options.config.identities.length, new Error(reason));
+    const place = placeOf(identity, index, options.config.identities);
+    const what = `identities[${place.index}]`;
+    const skip = (reason: string): void => skipIdentity(place.index, place.count, new Error(reason));
     // The path is compared as configured. Two entries naming one path are one identity written
     // twice, and the duplicate would open a second socket asserting the same role — two claimants
     // for one binding, and a race between them for every message.
@@ -3515,13 +3548,14 @@ export const startBuzzMentionSubscriber = (
       // and reported once. Unchanged subscriptions retain cursors.
       const pubkeys = new Set<string>();
       const loaded = identities.flatMap((identity, index) => {
+        const place = placeOf(identity, index, identities);
         try {
-          const material = loadBuzzSubscriberKey(identity, `identities[${index}]`);
-          if (pubkeys.has(material.pubkey)) throw new Error(`identities[${index}] derives a channel identity another identity already derives`);
+          const material = loadBuzzSubscriberKey(identity, `identities[${place.index}]`);
+          if (pubkeys.has(material.pubkey)) throw new Error(`identities[${place.index}] derives a channel identity another identity already derives`);
           pubkeys.add(material.pubkey);
           return [{ identity, material }];
         } catch (err) {
-          skipIdentity(index, identities.length, err);
+          skipIdentity(place.index, place.count, err);
           return [];
         }
       });
@@ -3554,6 +3588,8 @@ export const startBuzzMentionSubscriber = (
         const judgement = fresh[index]!;
         if (judgement.verdict === "ADMITTED") apply(subscription, judgement);
       });
+      // A binding switch is how a change of CEO arrives, and the tick how a CEO's key bound later does.
+      for (const subscription of prepared) subscription.refreshLiveAuthors();
     },
     relayUrl: options.config.relayUrl,
     get roleKeys(): readonly string[] {
