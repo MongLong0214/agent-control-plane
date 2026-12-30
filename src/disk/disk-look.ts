@@ -74,7 +74,7 @@ const LARGEST = 5;
 const NOT_NAMED = "not named under clean:";
 const LIVE = "SELECT workdir FROM sessions WHERE lifecycle IN ('STARTING','READY','DRAINING') AND workdir IS NOT NULL";
 /** A name that says the path is kept, looked at or kept for getting something back. */
-const HELD = /hold|held|keep|review|recover|backup|rescue/iu;
+const HELD = /hold|held|keep|review|inspect|recover|backup|rescue|보류|검수|복구|보존/iu;
 
 interface Repo {
   repository_id: string;
@@ -130,21 +130,24 @@ export class DiskLook {
   readonly #clean: (repositoryId: string) => readonly string[];
   readonly #ledger: Pick<WorkLedger, "add"> | null;
   readonly #onProblem: (problem: string) => void;
+  readonly #now: () => number;
   #queue: Promise<unknown> = Promise.resolve();
 
-  constructor({ db, ports, clean = () => [], ledger = null, onProblem = (problem) => process.stderr.write(`disk: ${problem}\n`) }: {
+  constructor({ db, ports, clean = () => [], ledger = null, onProblem = (problem) => process.stderr.write(`disk: ${problem}\n`), now = Date.now }: {
     db: Pick<Db, "all">;
     ports: DiskPorts;
     /** A repository's `clean:` paths as its settings read now; none while they do not read. */
     clean?: (repositoryId: string) => readonly string[];
     ledger?: Pick<WorkLedger, "add"> | null;
     onProblem?: (problem: string) => void;
+    now?: () => number;
   }) {
     this.#db = db;
     this.#ports = ports;
     this.#clean = clean;
     this.#ledger = ledger;
     this.#onProblem = onProblem;
+    this.#now = now;
   }
 
   /** `disk.show` from `agentcpd.work.sock`, the only disk method. */
@@ -163,13 +166,13 @@ export class DiskLook {
   }
 
   /**
-   * A look, and when less than 10 % is free one item for the CTO of the project whose largest folders take the most, with
-   * their paths and sizes; the same folders are the same state and get no second item. The item's `w<id>`, or null.
+   * Only when less than 10 % is free: a look, then one item for the CTO of the project whose largest folders take the most,
+   * with their paths and sizes. None while that project has a disk item open or planned, and at most one a day. Its `w<id>`.
    */
-  warn(): Promise<{ view: DiskView; warned: string | null }> {
+  warn(): Promise<string | null> {
     return this.#serial(async () => {
-      const view = await this.#look();
-      return { view, warned: view.free !== null && view.free.ratio < LOW_FREE ? this.#tell(view, view.free) : null };
+      const free = await this.free();
+      return free === null || free.ratio >= LOW_FREE || this.#ledger === null ? null : this.#tell(await this.#look(), free, this.#ledger);
     });
   }
 
@@ -317,13 +320,14 @@ export class DiskLook {
     return result.code === 0 && Number.isSafeInteger(kilobytes) ? kilobytes * 1024 : `not readable: ${firstLine(result)}`;
   }
 
-  #tell(view: DiskView, free: Free): string | null {
-    if (this.#ledger === null) return null;
+  #tell(view: DiskView, free: Free, ledger: Pick<WorkLedger, "add">): string | null {
     const total = (project: ProjectDisk): number => project.largest.reduce((sum, folder) => sum + (folder.bytes ?? 0), 0);
     const project = view.projects.filter((one) => one.projectId !== null && one.largest.length > 0).sort((a, b) => total(b) - total(a))[0];
     if (project === undefined) return null;
+    const prefix = `disk:${project.projectId!}:`;
+    if (this.#db.all("SELECT 1 FROM work_items WHERE state IN ('planned', 'open') AND substr(origin, 1, length(?)) = ?", [prefix, prefix]).length > 0) return null;
     const share = `${(free.ratio * 100).toFixed(1)}%`;
-    const added = this.#ledger.add({
+    const added = ledger.add({
       projectId: project.projectId!,
       flow: "chore",
       title: `Disk ${share} free: your largest folders`,
@@ -332,8 +336,8 @@ export class DiskLook {
         ...project.largest.map((folder) => `- ${size(folder.bytes)}  ${folder.path}`),
         DELETES_NOTHING,
       ].join("\n"),
-      // The same folders are the same state: the ledger answers this origin with the item already made.
-      origin: `disk:${project.projectId!}:${project.largest.map((folder) => folder.path).join("\n")}`,
+      // One a day: the ledger answers a second add with today's origin with the item already made.
+      origin: `${prefix}${new Date(this.#now()).toISOString().slice(0, 10)}`,
     });
     if (!added.allowed) {
       this.#onProblem(`the item for project ${project.projectId!} could not be added: ${added.message}`);
@@ -414,28 +418,20 @@ export const diskPorts = (): DiskPorts => ({
 });
 
 const HOUR = 60 * 60 * 1000;
-const SIX_HOURS = 6 * HOUR;
 const TEN_MINUTES = 10 * 60 * 1000;
 /** A further fall, as a share of the disk, that looks again while free space stays low. */
 const LOW_STEP = 0.02;
 
 /**
- * Every six hours; and when a check every ten minutes finds less than 10 % free, once, then again only after it was above
- * 12 % in between or fell by another 2 % of the disk, and not more than once an hour. Each turn is `warn`, a look that
- * can only read and write one item. Returns the stop for shutdown.
+ * Free space every ten minutes, which costs nothing. Below 10 % it calls `warn` once, then again only after it was above
+ * 12 % in between or fell by another 2 % of the disk, and not more than once an hour. Returns the stop for shutdown.
  */
 export const startDiskLook = (
   disk: Pick<DiskLook, "warn" | "free">,
-  { everyMs = SIX_HOURS, checkMs = TEN_MINUTES, lowGapMs = HOUR, now = Date.now }: { everyMs?: number; checkMs?: number; lowGapMs?: number; now?: () => number } = {},
+  { checkMs = TEN_MINUTES, lowGapMs = HOUR, now = Date.now }: { checkMs?: number; lowGapMs?: number; now?: () => number } = {},
 ): { stop(): void } => {
   let lowAt = Number.NEGATIVE_INFINITY;
   let warnedAt: number | null = null;
-  const run = (): void => {
-    disk.warn().catch((error: unknown) => {
-      process.stderr.write(`disk: the look failed and runs again on its next turn: ${error instanceof Error ? error.message : String(error)}\n`);
-    });
-  };
-  const every = setInterval(run, everyMs);
   const check = setInterval(() => {
     disk.free().then((free) => {
       if (free === null) return;
@@ -447,15 +443,11 @@ export const startDiskLook = (
       if ((warnedAt !== null && free.ratio > warnedAt - LOW_STEP) || now() - lowAt < lowGapMs) return;
       warnedAt = free.ratio;
       lowAt = now();
-      run();
+      disk.warn().catch((error: unknown) => {
+        process.stderr.write(`disk: the look failed and runs again on the next fall: ${error instanceof Error ? error.message : String(error)}\n`);
+      });
     }).catch(() => undefined);
   }, checkMs);
-  every.unref();
   check.unref();
-  return {
-    stop: () => {
-      clearInterval(every);
-      clearInterval(check);
-    },
-  };
+  return { stop: () => clearInterval(check) };
 };

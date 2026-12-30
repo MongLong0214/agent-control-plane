@@ -99,8 +99,9 @@ describe("ACP's disk module only looks", () => {
     const ledger = new WorkLedger({ db, clock: core.clock, audit: core.audit, flows: new FlowSource({ db, onProblem: () => undefined }) });
     const settings = new ProjectSettings({ db, configDir: null, onProblem: () => undefined });
     // As agentcpd.ts makes it.
-    const made = (ports: Partial<DiskPorts> = {}): DiskLook =>
-      new DiskLook({ db, ports: { ...diskPorts(), ...ports }, clean: (id) => settings.forRepository(id).clean, ledger, onProblem: () => undefined });
+    const made = (ports: Partial<DiskPorts> = {}, now = Date.now): DiskLook =>
+      new DiskLook({ db, ports: { ...diskPorts(), ...ports }, clean: (id) => settings.forRepository(id).clean, ledger, onProblem: () => undefined, now });
+    const low = { free: async () => ({ free: 5, total: 100 }) };
     const before = { files: snapshot(parent), worktrees: gitSync(checkout, ["worktree", "list", "--porcelain"]) };
     expect(Object.keys(before.files).length).toBeGreaterThan(40);
 
@@ -132,20 +133,32 @@ describe("ACP's disk module only looks", () => {
       { path: join(real, "merged/.build"), bytes: expect.any(Number) as unknown, why: "not named under clean:" },
     ]);
 
-    // The timer's six-hourly look, with half the disk free: no item.
-    expect((await firstLook(made({ free: async () => ({ free: 50, total: 100 }) }), { everyMs: 10, checkMs: HOUR })).warned).toBeNull();
+    // With half the disk free, warn reads free space and starts no command.
+    const started: string[] = [];
+    const ports = diskPorts();
+    expect(await made({ free: async () => ({ free: 50, total: 100 }), run: (read, cwd, path) => { started.push(read); return ports.run(read, cwd, path); } }).warn()).toBeNull();
+    expect(started).toEqual([]);
 
-    // A restart: made again and started as the daemon does, with less than 10 % free. One item, and none for the same folders.
-    const restarted = made({ free: async () => ({ free: 5, total: 100 }) });
-    const low = await firstLook(restarted, { everyMs: HOUR, checkMs: 10 });
-    expect(low.warned).toMatch(/^w\d+$/u);
-    expect((await restarted.warn()).warned).toBeNull();
-    const item = ledger.get(low.warned!)!;
+    // A restart: made again and started as the daemon does, with less than 10 % free: one item.
+    const first = await firstLook(made(low), { checkMs: 10 });
+    expect(first).toMatch(/^w\d+$/u);
+    const item = ledger.get(first!)!;
     expect(item.open?.roleKey).toBe("PRIMARY_CTO:p1");
     expect(item.request).toContain(DELETES_NOTHING);
     expect(item.request).toMatch(/- \d+(\.\d)? [KMG]?B {2}\S+merged\/node_modules\n/u);
 
     expect({ files: snapshot(parent), worktrees: gitSync(checkout, ["worktree", "list", "--porcelain"]) }).toEqual(before);
+
+    // One item at a time: a new largest folder, then a restart, while it is open; then a second item only the next day.
+    mkdirSync(join(merged, "renders"));
+    writeFileSync(join(merged, "renders", "take.mov"), "x".repeat(400_000));
+    expect(await made(low).warn()).toBeNull();
+    expect(await firstLook(made(low), { checkMs: 10 })).toBeNull();
+    expect(ledger.drop(first!, "freed").allowed).toBe(true);
+    expect(await made(low).warn()).toBeNull();
+    const next = await made(low, () => Date.now() + 24 * HOUR).warn();
+    expect(next).toMatch(/^w\d+$/u);
+    expect(ledger.get(next!)!.request).toMatch(/merged\/renders\n/u);
   });
 
   it("can start only reading commands and holds no way to delete, move or write", () => {
@@ -192,7 +205,7 @@ describe("the disk look's timer", () => {
           checks += 1;
           return { path: "/", free: ratio * 1000, total: 1000, ratio };
         },
-      }, { everyMs: 24 * HOUR, checkMs: 10 * 60 * 1000, now: () => clock });
+      }, { checkMs: 10 * 60 * 1000, now: () => clock });
       const after = [] as number[];
       for (let at = 0; at < ratios.length; at += 1) {
         clock += 2 * HOUR;
