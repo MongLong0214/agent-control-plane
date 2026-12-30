@@ -246,7 +246,7 @@ advance(flow: Flow, item: Item, input: Result | Observation): { item: Item; effe
 목표        무엇이 참이 되어야 하나, 왜 필요한가
 완료 조건   엔진이나 CI가 확인할 수 있는 사실
 입력        선언한 값만. 긴 것은 경로나 링크로
-남은 여유   이 item에 쓴 시간, 지금 provider의 남은 사용량
+남은 여유   이 item에 쓴 시간
 ```
 
 - **방법은 쓰지 않는다.** 순서가 결과를 바꿀 때만 적는다.

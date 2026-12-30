@@ -75,22 +75,30 @@ const setValue = (raw: string): [string, unknown] => {
   return [key, value];
 };
 
-const exchange = (socketPath: string, request: { method: string; params: Record<string, unknown> }): Promise<Answer | { unreachable: string }> =>
+/** `sent` says whether the request left: with no answer after that, the daemon may still have done it. */
+type Unreachable = { unreachable: string; sent: boolean };
+
+const exchange = (socketPath: string, request: { method: string; params: Record<string, unknown> }): Promise<Answer | Unreachable> =>
   new Promise((resolve) => {
     const socket = createConnection(socketPath);
     let received = "";
     let done = false;
-    const finish = (answer: Answer | { unreachable: string }): void => {
+    let sent = false;
+    const unreachable = (why: string): void => finish({ unreachable: why, sent });
+    const finish = (answer: Answer | Unreachable): void => {
       if (done) return;
       done = true;
       clearTimeout(timer);
       socket.destroy();
       resolve(answer);
     };
-    const timer = setTimeout(() => finish({ unreachable: `no answer within ${WORK_TIMEOUT_MS / 1000}s` }), WORK_TIMEOUT_MS);
+    const timer = setTimeout(() => unreachable(`no answer within ${WORK_TIMEOUT_MS / 1000}s`), WORK_TIMEOUT_MS);
     timer.unref();
     socket.setEncoding("utf8");
-    socket.once("connect", () => socket.write(`${JSON.stringify(request)}\n`));
+    socket.once("connect", () => {
+      sent = true;
+      socket.write(`${JSON.stringify(request)}\n`);
+    });
     socket.on("data", (chunk: string) => {
       received += chunk;
       const boundary = received.indexOf("\n");
@@ -98,11 +106,11 @@ const exchange = (socketPath: string, request: { method: string; params: Record<
       try {
         finish(JSON.parse(received.slice(0, boundary)) as Answer);
       } catch {
-        finish({ unreachable: "the daemon's answer is not JSON" });
+        unreachable("the daemon's answer is not JSON");
       }
     });
-    socket.once("error", (error: NodeJS.ErrnoException) => finish({ unreachable: error.code ?? error.message }));
-    socket.once("close", () => finish({ unreachable: "the socket closed before an answer" }));
+    socket.once("error", (error: NodeJS.ErrnoException) => unreachable(error.code ?? error.message));
+    socket.once("close", () => unreachable("the socket closed before an answer"));
   });
 
 const pad = (rows: string[][]): string => {
@@ -235,6 +243,7 @@ export const runWorkCommand = async (args: readonly string[], io: WorkCommandIo)
   const answer = await exchange(io.socketPath, { method: built.method, params: built.params });
   if ("unreachable" in answer) {
     io.stderr.write(`agentcpd is not running or not answering at ${io.socketPath} (${answer.unreachable}); work commands go through the daemon\n`);
+    if (built.method === "work.add" && answer.sent) io.stderr.write("the item may have been added; look at agentctl work list before adding it again\n");
     return 1;
   }
   if (built.json) {
