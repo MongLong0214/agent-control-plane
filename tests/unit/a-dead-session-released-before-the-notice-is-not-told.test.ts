@@ -25,7 +25,6 @@ afterAll(cleanupTempDirs);
 interface HostProbes {
   checkHostResources(): Promise<Finding[]>;
   checkRepositories(): Promise<Finding[]>;
-  checkWorktrees(): Promise<Finding[]>;
 }
 
 const UNREADABLE: Finding = {
@@ -58,7 +57,6 @@ const serving = async (): Promise<Fixture> => {
   const probes = h.cp.doctor as unknown as HostProbes;
   vi.spyOn(probes, "checkHostResources").mockResolvedValue([]);
   vi.spyOn(probes, "checkRepositories").mockImplementation(async () => duringRepositories.run());
-  vi.spyOn(probes, "checkWorktrees").mockResolvedValue([]);
   vi.spyOn(h.cp.capacity, "refresh").mockResolvedValue([]);
   vi.spyOn(h.cp.continuity, "refreshRoleScopedCapacity").mockResolvedValue([]);
   const stateDir = join(tempDir("acp-stall-recheck-"), "daemon");

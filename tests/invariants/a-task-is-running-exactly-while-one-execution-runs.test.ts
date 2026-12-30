@@ -90,9 +90,6 @@ const apply = async (world: World, op: string): Promise<void> => {
     case "fail":
       if (current) h.cp.tasks.finishExecution(current.executionId, { status: "FAILED", failureClass: "transient" });
       break;
-    case "repair":
-      await h.cp.repair.execute({ operationId: "abandon_dead_executions", parameters: {}, authorizedBy: "HERMES", dryRun: false });
-      break;
     case "takeover":
       h.cp.tasks.abandonStaleExecutions(world.runId, world.ownerGeneration + 1, "a replacement owner took the run");
       break;
@@ -119,10 +116,10 @@ const check = (world: World, trace: readonly string[]): void => {
 };
 
 describe("a task is RUNNING exactly while one of its executions is RUNNING", () => {
-  it("holds over every sequence of start, finish, repair, takeover and cancel up to depth 5", async () => {
+  it("holds over every sequence of start, finish, takeover and cancel up to depth 5", async () => {
     const reached = new Set<string>();
     const explored = await explore<World>({
-      ops: ["start", "succeed", "fail", "repair", "takeover", "cancel"],
+      ops: ["start", "succeed", "fail", "takeover", "cancel"],
       depth: 5,
       fresh,
       apply,
@@ -137,17 +134,5 @@ describe("a task is RUNNING exactly while one of its executions is RUNNING", () 
     expect([...reached].sort()).toEqual([...Object.values(TaskState)].filter((state) => state !== TaskState.PENDING).sort());
     expect(explored.states).toBeGreaterThan(5);
     expect(() => h.cp.db.run(`UPDATE tasks SET state = 'READY' WHERE state = 'SUCCEEDED'`)).toThrow(/INVARIANT_LIFECYCLE_EDGE/);
-  });
-
-  it("leaves a task whose worker process is gone retryable after abandon_dead_executions", async () => {
-    const world = await fresh();
-    await apply(world, "start");
-    const repaired = await h.cp.repair.execute({ operationId: "abandon_dead_executions", parameters: {}, authorizedBy: "HERMES", dryRun: false });
-    expect(repaired.allowed).toBe(true);
-    expect(h.cp.tasks.executions(world.runId).map((execution) => execution.status)).toEqual(["ABANDONED"]);
-    expect(h.cp.tasks.require(world.taskId).state).toBe(TaskState.FAILED);
-    await apply(world, "start");
-    expect(running(world)).toHaveLength(1);
-    expect(h.cp.tasks.require(world.taskId).state).toBe(TaskState.RUNNING);
   });
 });

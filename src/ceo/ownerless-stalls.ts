@@ -1,4 +1,5 @@
 import type { ControlPlane } from "../app/control-plane.ts";
+import type { Db } from "../db/database.ts";
 import { type BootstrapApplication, strandedBootstrapApplications } from "../bootstrap/bootstrap-applications.ts";
 import { deny, type Decision } from "../core/errors.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
@@ -10,8 +11,11 @@ import {
   IncidentClass,
   type NoticeDelivery,
   deliverIncident,
-  runEpisode,
 } from "./ceo-incident-notices.ts";
+import { runProgressAt } from "../doctor/watchdog.ts";
+
+/** The episode of a run-scoped incident: the run's latest progress, read where every detector reads it. */
+export const runEpisode = (db: Pick<Db, "get">, runId: string): string => runProgressAt(db, runId) ?? "no-progress";
 
 /**
  * #1189, CEO ruling 5 — the stalls after a merge, of a bootstrap application and of a CONTRACT_CHANGE that

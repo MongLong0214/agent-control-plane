@@ -58,7 +58,7 @@ const host = (input: { argv: string[] | null; launcher?: (cwd: string) => Record
     env: { ACP_OPERATOR_TOKEN: "operator-token", ACP_CLAUDE_BINARY: "/opt/claude/claude" },
     operator: { request: async () => allow(ReasonCode.OK, {}) },
     state: {
-      projects: () => [record], project: () => record, openRuns: () => [],
+      projects: () => [record], project: () => record,
       roleScope: () => ({ projectId: PROJECT, conversationIds: [CONVERSATION], checkouts: [], bound: [] }),
       pendingTransfer: () => null,
     },

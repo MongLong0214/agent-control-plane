@@ -522,7 +522,7 @@ const createCtoServerFromPort = (
 
   server.registerTool(
     "doctor_run",
-    { description: "Read-only doctor pass.", inputSchema: { scope: z.enum(["system", "project", "cto", "run", "session", "capacity", "github", "worktree"]).default("run"), target: z.string().optional() } },
+    { description: "Read-only doctor pass.", inputSchema: { scope: z.enum(["system", "project", "cto", "session"]).default("project"), target: z.string().optional() } },
     async (args) => read("doctor_run", async () => ok(await port.doctorRun(args.scope, args.target))),
   );
   return server;

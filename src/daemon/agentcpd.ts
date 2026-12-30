@@ -1,9 +1,7 @@
 #!/usr/bin/env node
 import { MAX_MCP_LINE_BYTES } from "../core/mcp-limits.ts";
-import { recordBootstrapServingRuntime } from "../bootstrap/bootstrap-runtime-observation.ts";
 import { CanonicalSessionRegistry, transferCanonicalEntitlementAudited } from '../registry/canonical-session-registry.ts';
 import { liveRunIdsOwnedBySession } from "../session/binding-registry.ts";
-import { ProvisionedSessionRuntime } from "../runtime/provisioned-session-runtime.ts";
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, realpathSync, unlinkSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
@@ -15,7 +13,6 @@ import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 
 import { ControlPlane, defaultConfig, type ControlPlaneConfig } from "../app/control-plane.ts";
-import { COLLECTOR_TIMEOUT_MS } from "../capacity/usage-collectors.ts";
 import { REPOSITORY_SWEEP_BUDGET_MS } from "../doctor/doctor.ts";
 import {
   createHermesIncumbentAdoption,
@@ -40,7 +37,6 @@ import {
 import { createHermesGatewayIdentityReader } from "../runtime/hermes-gateway-identity.ts";
 import { configuredHermesGatewayPort, HERMES_GATEWAY_ENDPOINT_VAR } from "../runtime/hermes-gateway-endpoint.ts";
 import { createHermesGatewayConversationSender } from "../runtime/hermes-gateway-conversation.ts";
-import { staleRowCount } from "../outbox/expire-stale.ts";
 import { SelfClaimRefusal, assertCanonicalSessionsValid, recordSelfClaimRefusal, type CanonicalAdoptableSession, type SubscribedBuzzRooms } from "../registry/canonical-self-claim.ts";
 import { readProcessStartToken } from "../core/process-argv.ts";
 import { processStartedAt } from "../core/process-identity.ts";
@@ -169,32 +165,16 @@ const DEFAULT_MCP_HANDSHAKE_TIMEOUT_MS = 5_000;
 export const DEFAULT_OPERATOR_REQUEST_TIMEOUT_MS = 30_000;
 
 /**
- * How many collectors a doctor pass may wait on, one after another. `CapacityMonitor.refresh`
- * loops the adapters sequentially, so the pass costs the sum and not the maximum.
- */
-const PROVIDER_BUDGET_SLOTS = 3;
-
-/**
  * Per-method budgets, because one number cannot be right for both `daemon.status` (2ms measured)
- * and `doctor.run`.
- *
- * A flat 30s was chosen against a healthy day — measured 7.4s with three healthy providers — and
- * would have refused the very method it was raised for as soon as two providers went slow, which
- * is #609 again in a different dress. So the doctor's budget is derived from the collector budget
- * rather than picked, and grows when that grows.
- *
- * **Derived from every sequential cost in the pass, not only the collectors.** That sentence was
- * once true about collectors and incomplete about the pass: `checkRepositories` probes each
+ * and `doctor.run`. The doctor no longer waits on capacity collectors; what it spends in sequence is the
+ * repository sweep: `checkRepositories` probes each
  * registered repository with two git calls, and until #877 those inherited `git()`'s blanket 120s,
  * so one slow checkout after slow collectors expired this budget and discarded the partial report
  * the doctor had just been taught to preserve. `REPOSITORY_SWEEP_BUDGET_MS` is that sweep's own
  * deadline, and it is a term here so the derivation covers what the pass actually spends.
  */
 export const OPERATOR_METHOD_BUDGET_MS: Readonly<Record<string, number>> = {
-  "doctor.run":
-    PROVIDER_BUDGET_SLOTS * COLLECTOR_TIMEOUT_MS
-    + REPOSITORY_SWEEP_BUDGET_MS
-    + DEFAULT_OPERATOR_REQUEST_TIMEOUT_MS,
+  "doctor.run": REPOSITORY_SWEEP_BUDGET_MS + DEFAULT_OPERATOR_REQUEST_TIMEOUT_MS,
 };
 
 /**
@@ -237,21 +217,17 @@ export interface LocalMcpListeners {
 }
 
 /**
- * Main's live listener composition: CEO CONFIRM is handed to the lock-held daemon, and in-band work
- * for a driven holder starts its turn. Nothing is written to an interactive CTO session; it reads
+ * Main's live listener composition: in-band work for a driven holder starts its turn. Nothing is written to an interactive CTO session; it reads
  * its mail over its own authenticated connection.
  */
 export const startDaemonMcpListeners = async (
   cp: ControlPlane,
   stateDir: string,
   token: string,
-  daemon: {
-    finalizeApprovedRun(runId: string): void | Promise<unknown>;
-  },
+  // Step 4 stub: callers still hand the daemon in; nothing is asked of it any more.
+  _daemon?: unknown,
 ): Promise<LocalMcpListeners> => {
-  const listeners = await startLocalMcpListeners(cp, stateDir, token, {
-    onCeoApproved: (runId) => daemon.finalizeApprovedRun(runId),
-  });
+  const listeners = await startLocalMcpListeners(cp, stateDir, token, {});
   // In-band delivery to an adopted canonical CTO: a row withheld from Buzz wakes the role through
   // the same port a role-addressed Buzz message wakes it through. Then one pass for rows that were
   // queued while no port existed (before a restart, or before these listeners opened); the
@@ -269,8 +245,6 @@ export const startDaemonMcpListeners = async (
 /** Tests shorten the deadline without weakening the daemon's production default. */
 export interface LocalMcpListenerOptions {
   handshakeTimeoutMs?: number;
-  /** Internal daemon notification after a successful ordinary CEO confirmation. */
-  onCeoApproved?: (runId: string) => void | Promise<unknown>;
 }
 
 /**
@@ -886,7 +860,7 @@ export const startLocalMcpListeners = async (
   // Server handlers receive these function-only ports, never the composition root. The
   // transport still needs `cp` to authenticate a socket, but a tool cannot turn that into
   // raw database access or evidence-write authority (#352).
-  const hermesPort = createHermesMcpPort(cp, { onCeoApproved: options.onCeoApproved });
+  const hermesPort = createHermesMcpPort(cp);
   const ctoPort = createCtoMcpPort(cp);
   /*
    * The registry view the CTO port enumerates its slots from.
@@ -943,9 +917,6 @@ export const startLocalMcpListeners = async (
             } })
           : peer;
       },
-      opening.kind === "PENDING_HANDOFF_ACK"
-        ? { pendingHandoffId: opening.handoffId }
-        : undefined,
     );
     // The line the CEO socket has had and this one did not. The binding the connection was
     // admitted under is what the port keys and verifies on: this socket also admits
@@ -1051,7 +1022,7 @@ export const startLocalMcpListeners = async (
       ctoPath,
       token,
       cp,
-      [Role.PRIMARY_CTO, Role.BOOTSTRAP_CTO],
+      [Role.PRIMARY_CTO],
       handshakeTimeoutMs,
       (auth, opening, credential) =>
         ctoServer(
@@ -1067,7 +1038,6 @@ export const startLocalMcpListeners = async (
             ),
           "session-secret",
         ),
-      { pendingHandoffAck: true },
     );
   } catch (err) {
     await closeSocketServer(hermes);
@@ -1636,13 +1606,12 @@ export const startAdoptedCeoToolSocket = (
   stateDir: string,
   admission: AdoptedCeoToolAdmission,
   options: {
-    onCeoApproved?: (runId: string) => void | Promise<unknown>;
     admissionTimeoutMs?: number;
     buzzActorIngress?: BuzzActorIngress;
     buzzBindChallenges?: BuzzBindChallenges;
   } = {},
 ): Promise<CanonicalSelfClaimListener> => {
-  const port = createHermesMcpPort(cp, { onCeoApproved: options.onCeoApproved });
+  const port = createHermesMcpPort(cp);
   return startAdoptedCeoToolListener(
     daemon,
     stateDir,
@@ -1969,7 +1938,6 @@ const startMcpSocket = async (
     opening: BoundSocketPeer,
     credential: PeerCredential,
   ) => ReturnType<typeof createHermesServer>,
-  admission: UnboundPeerAdmission = {},
 ): Promise<Server> => {
   removeStaleSocket(path);
   const server = createServer((socket) => {
@@ -1979,7 +1947,7 @@ const startMcpSocket = async (
       if (!accepted) return;
       // One server per authenticated connection: the peer identity belongs to the
       // transport, so it can never be re-declared by a tool argument (§21, §27.3).
-      const opening = authenticateSocketPeer(cp, accepted.credential, expectedRoles, admission);
+      const opening = authenticateSocketPeer(cp, accepted.credential, expectedRoles);
       if (!opening.allowed) {
         endWithDecision(socket, opening);
         return;
@@ -2465,9 +2433,8 @@ const settleUncertainSend = (
 
 /**
  * #1336 — the strongest block available when an uncertain send's secret could not be shown invalid. The
- * runtime's held credential for the session is dropped: no turn of it runs, no launch is offered for it, and
- * its secret no longer authenticates on a socket (`drivenCredentialNotHeld`), whether or not any database
- * write below succeeds, and after a restart too, since nothing is held until recovery rotates and adopts.
+ * runtime's held credential for the session is dropped: no turn of it runs and no launch is offered for it,
+ * whether or not any database write below succeeds, and after a restart too, since nothing is held until recovery rotates and adopts.
  * The session is also marked ERROR where the registry can write it, after which `verifySecret` refuses the
  * secret and nothing re-credentials the session; `blocked` is true only when the secret was then seen to
  * stop verifying. If the ERROR write failed, the row stays READY and continuity's recovery may later resume
@@ -2747,26 +2714,7 @@ interface ActiveBoundSocketPeer {
   credentialEpoch: number;
 }
 
-/** An unbound peer shape: a recipient of one current normal handoff. */
-interface PendingHandoffSocketPeer {
-  kind: "PENDING_HANDOFF_ACK";
-  handoffId: string;
-  sessionIncarnation: string;
-  fromGeneration: number;
-  credentialEpoch: number;
-}
-
-type BoundSocketPeer = ActiveBoundSocketPeer | PendingHandoffSocketPeer;
-
-/** Which unbound peers a socket admits besides its bound role holders. */
-interface UnboundPeerAdmission {
-  pendingHandoffAck?: boolean;
-}
-
-interface PendingNormalHandoff {
-  handoffId: string;
-  fromGeneration: number;
-}
+type BoundSocketPeer = ActiveBoundSocketPeer;
 
 /**
  * The socket name is an authority boundary, not just an API catalogue. Capturing the
@@ -2776,7 +2724,6 @@ const authenticateSocketPeer = (
   cp: ControlPlane,
   credential: PeerCredential,
   expectedRoles: readonly Role[],
-  admission: UnboundPeerAdmission = {},
 ): Decision<BoundSocketPeer> => {
   const session = cp.sessions.verifySecret(credential.sessionId, credential.sessionSecret);
   if (!session.allowed) return session as Decision<BoundSocketPeer>;
@@ -2800,20 +2747,6 @@ const authenticateSocketPeer = (
       binding.sessionIncarnation === session.value.incarnation,
   );
   if (!candidate) {
-    if (admission.pendingHandoffAck && session.value.lifecycle === SessionLifecycle.READY) {
-      const pending = currentPendingNormalHandoff(cp, credential.sessionId);
-      if (pending.allowed) {
-        const notHeld = drivenCredentialNotHeld(cp, credential.sessionId, null);
-        if (notHeld) return notHeld;
-        return allow(ReasonCode.OK, {
-          kind: "PENDING_HANDOFF_ACK",
-          handoffId: pending.value.handoffId,
-          fromGeneration: pending.value.fromGeneration,
-          sessionIncarnation: session.value.incarnation,
-          credentialEpoch: session.value.credentialEpoch,
-        });
-      }
-    }
     return deny(ReasonCode.BINDING_GENERATION_STALE, "session does not hold this socket's current role", {
       sessionId: credential.sessionId,
       expectedRoles,
@@ -2826,8 +2759,6 @@ const authenticateSocketPeer = (
       role: candidate.role,
     });
   }
-  const notHeld = drivenCredentialNotHeld(cp, credential.sessionId, candidate.role);
-  if (notHeld) return notHeld;
   const authenticated = cp.bindings.authenticateBoundSession({
     roleKey: candidate.roleKey,
     sessionId: credential.sessionId,
@@ -2848,75 +2779,6 @@ const authenticateSocketPeer = (
     binding: authenticated.value,
     sessionIncarnation: session.value.incarnation,
     credentialEpoch: session.value.credentialEpoch,
-  });
-};
-
-/**
- * Normal handoff recipients are intentionally unbound.  This predicate is their entire
- * authority: one PENDING HANDOFF row addressed to them, plus the still-current outgoing
- * PRIMARY_CTO generation that created it.  Bootstrap and recovery handoffs never qualify.
- */
-const currentPendingNormalHandoff = (
-  cp: ControlPlane,
-  sessionId: string,
-): Decision<PendingNormalHandoff> => {
-  const rows = cp.db.all<{
-    handoff_id: string;
-    project_id: string;
-    from_session_id: string | null;
-    from_generation: number | null;
-  }>(
-    `SELECT handoff_id, project_id, from_session_id, from_generation
-       FROM handoffs
-      WHERE to_session_id = ? AND kind = 'HANDOFF' AND status = 'PENDING'
-      ORDER BY created_at, handoff_id`,
-    [sessionId],
-  );
-  if (rows.length !== 1) {
-    return deny(ReasonCode.BINDING_GENERATION_STALE, "session has no unique pending normal handoff", {
-      sessionId,
-      pendingHandoffs: rows.length,
-    });
-  }
-  const handoff = rows[0]!;
-  if (handoff.from_session_id === null || handoff.from_generation === null) {
-    return deny(ReasonCode.BINDING_GENERATION_STALE, "normal handoff has no outgoing binding fence", {
-      handoffId: handoff.handoff_id,
-    });
-  }
-  const outgoing = cp.bindings.active(roleKeyFor(Role.PRIMARY_CTO, { projectId: handoff.project_id }));
-  if (
-    !outgoing ||
-    outgoing.sessionId !== handoff.from_session_id ||
-    outgoing.bindingGeneration !== handoff.from_generation
-  ) {
-    return deny(ReasonCode.BINDING_GENERATION_STALE, "handoff outgoing binding is no longer current", {
-      handoffId: handoff.handoff_id,
-      expectedGeneration: handoff.from_generation,
-      currentGeneration: outgoing?.bindingGeneration ?? null,
-    });
-  }
-  return allow(ReasonCode.OK, {
-    handoffId: handoff.handoff_id,
-    fromGeneration: handoff.from_generation,
-  });
-};
-
-/**
- * #1336 R-1 — a driven session's secret authenticates on a socket only while the daemon's session runtime
- * holds that session's current credential. The runtime adopts it (spawn, or recovery after rotating) before
- * any relayed turn can present it, and drops it when it may have leaked (`blockSessionAfterUncertainSend`)
- * or the runtime is lost, so a secret the registry would still verify — a READY row whose ERROR write
- * failed, or any row after a restart — is refused until recovery rotates and adopts a new one. `role` is
- * the binding the connection is judged under; an unbound connection is not driven. Interactive sessions
- * are not driven and are not affected.
- */
-const drivenCredentialNotHeld = (cp: ControlPlane, sessionId: string, role: Role | null): Decision<never> | null => {
-  const runtime = cp.sessionRuntime;
-  if (role === null || !ProvisionedSessionRuntime.drives(role) || runtime.holds(sessionId)) return null;
-  return deny(ReasonCode.MCP_PEER_UNAUTHENTICATED, "the daemon holds no current credential for this driven session", {
-    sessionId,
-    reason: "DRIVEN_CREDENTIAL_NOT_HELD",
   });
 };
 
@@ -3029,30 +2891,6 @@ const peerAuthenticator =
         currentEpoch: session.value.credentialEpoch,
       });
     }
-    if (opening.kind === "PENDING_HANDOFF_ACK") {
-      if (session.value.lifecycle !== SessionLifecycle.READY) {
-        return deny(ReasonCode.MCP_PEER_UNAUTHENTICATED, "pending handoff recipient is not READY", {
-          sessionId: credential.sessionId,
-          lifecycle: session.value.lifecycle,
-        });
-      }
-      const pending = currentPendingNormalHandoff(cp, credential.sessionId);
-      if (
-        !pending.allowed ||
-        pending.value.handoffId !== opening.handoffId ||
-        pending.value.fromGeneration !== opening.fromGeneration
-      ) {
-        return deny(ReasonCode.BINDING_GENERATION_STALE, "pending handoff is no longer current for this socket", {
-          sessionId: credential.sessionId,
-          handoffId: opening.handoffId,
-          expectedGeneration: opening.fromGeneration,
-        });
-      }
-      const notHeld = drivenCredentialNotHeld(cp, credential.sessionId, null);
-      if (notHeld) return notHeld;
-      return allow(ReasonCode.OK, authenticatedPeer(credential, opening.sessionIncarnation));
-    }
-
     if (!lifecyclePermitsBoundSocket(session.value.lifecycle, opening.binding.role)) {
       return deny(
         ReasonCode.MCP_PEER_UNAUTHENTICATED,
@@ -3060,8 +2898,6 @@ const peerAuthenticator =
         { sessionId: credential.sessionId, lifecycle: session.value.lifecycle, role: opening.binding.role },
       );
     }
-    const notHeld = drivenCredentialNotHeld(cp, credential.sessionId, opening.binding.role);
-    if (notHeld) return notHeld;
     const bound = cp.bindings.authenticateBoundSession({
       roleKey: opening.binding.roleKey,
       sessionId: credential.sessionId,
@@ -3138,8 +2974,6 @@ const conversationPeerAuthenticator =
         { sessionId: credential.sessionId, lifecycle: session.value.lifecycle, role },
       );
     }
-    const notHeld = drivenCredentialNotHeld(cp, credential.sessionId, role);
-    if (notHeld) return notHeld;
     return allow(ReasonCode.OK, authenticatedPeer(credential, sessionIncarnation));
   };
 
@@ -3552,7 +3386,6 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
     // The start opens with the full integrity_check, the default. A quick_check open needed src/db/backup.ts changed,
     // and a code-only deploy holds that file byte-identical to the generation it replaces.
   });
-  cp.review.attach({ servingRuntimeEventId: recordBootstrapServingRuntime(cp.audit, import.meta.url) });
 
   // A migration that ran did so because someone approved it, and the approval names them.
   // `schema_migrations` records what changed; this records who decided it should (#738).
@@ -4015,7 +3848,6 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
       : createDaemonBuzzBindChallenges(cp, buzzActorIngressPolicy);
     if (adoptedCeoAdmission) {
       adoptedCeoTools = await startAdoptedCeoToolSocket(cp, daemon, stateDir, adoptedCeoAdmission, {
-        onCeoApproved: (runId) => daemon.finalizeApprovedRun(runId),
         // The same guard policy the relay's binding socket uses: one allowlist, one signing secret.
         ...(buzzActorIngressPolicy === null ? {} : {
           buzzActorIngress: new BuzzActorIngress(
@@ -4118,12 +3950,6 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
           }
         });
       }
-    }
-    // #1441, #1442, #1445 — rows the removed routes left behind stay as they are until `agentcpd-state expire-stale`
-    // classifies them; nothing here reads or moves them.
-    const stale = staleRowCount(cp.db);
-    if (stale > 0) {
-      process.stdout.write(`${stale} outbox row(s) from removed routes await agentcpd-state expire-stale; left as they are\n`);
     }
     // The last statement of startup, after every step that can still refuse it (PR1060-FU-01): the
     // subscriber is decided, its rooms are checked, and only now may a claim or correction open a room.

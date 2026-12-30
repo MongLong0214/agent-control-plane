@@ -5,17 +5,15 @@ import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { NotificationKind } from "../../src/ceo/production-gate.ts";
+import { enqueueAdHocNotice, NotificationKind } from "../../src/ceo/ceo-incident-notices.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
 import { Daemon, OPERATOR_METHOD } from "../../src/daemon/daemon.ts";
 import { AuditLog } from "../../src/db/audit.ts";
 import { Db } from "../../src/db/database.ts";
 import { type FullIntegrityCheckOptions, type IntegrityVerdict, fullIntegrityCheck } from "../../src/db/full-integrity-check.ts";
 import type * as FullIntegrityCheck from "../../src/db/full-integrity-check.ts";
-import { ExecutionMode } from "../../src/domain/types.ts";
 import { idempotentMcpMutation, ok } from "../../src/mcp/shared.ts";
 import { Outbox } from "../../src/outbox/outbox.ts";
-import type { TaskContract } from "../../src/run/run-engine.ts";
 import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
 import { bindCeo, makeHarness, registerFixtureProject, type Harness } from "../helpers/harness.ts";
 
@@ -56,42 +54,17 @@ const neverAnswers = (marker: string): URL => {
 beforeEach(() => { verdicts.next = null; });
 afterAll(cleanupTempDirs);
 
-const CONTRACT: TaskContract = {
-  goal: "mutations wait for the full integrity check",
-  why: "mutations wait for the full integrity check",
-  scope: [],
-  nonGoals: [],
-  acceptance: ["verify.js exits 0"],
-  priority: "NORMAL",
-  humanGate: [],
-  references: [],
-};
-
-const queuedRun = async (h: Harness): Promise<string> => {
-  const { projectId, repositoryId } = await registerFixtureProject(h);
-  const created = h.cp.runs.create({
-    projectId, executionMode: ExecutionMode.SIMPLE, contract: CONTRACT,
-    repositories: [{ repositoryId, repositoryRole: "primary", baseBranch: "dev" }],
-  });
-  if (!created.allowed) throw new Error(created.message);
-  const cto = await h.cp.cto.ensurePrimaryCto(projectId, "integrity-queued");
-  if (!cto.allowed) throw new Error(cto.message);
-  return created.value.runId;
-};
-
 /**
- * A deployment with a queued run, set up on a fully checked open, then reopened the way a daemon start opens it: with
- * quick_check, so nothing is verified until the start's full check has passed.
+ * A deployment with a registered project, set up on a fully checked open, then reopened the way a daemon start opens it:
+ * with quick_check, so nothing is verified until the start's full check has passed.
  */
-const reopenedWithQuickCheck = async (): Promise<{ h: Harness; runId: string }> => {
+const reopenedWithQuickCheck = async (): Promise<{ h: Harness }> => {
   const first = makeHarness();
-  first.cp.credentials.install({ token: "test-token", creatorIdentity: "acme-bot" });
-  const runId = await queuedRun(first);
+  await registerFixtureProject(first);
   first.cp.close();
   const h = makeHarness({ root: first.root, repoPath: first.repoPath, clock: first.clock, databaseIntegrityCheck: "quick_check" });
-  h.cp.credentials.install({ token: "test-token", creatorIdentity: "acme-bot" });
   bindCeo(h);
-  return { h, runId };
+  return { h };
 };
 
 /** An MCP mutation through the production wrapper: whether its handler ran, and what it answered. */
@@ -111,8 +84,7 @@ describe("the reviewer's corruption: one byte of an outbox_idempotency entry", (
   it("passes quick_check, misses the indexed replay lookup, is found by the outbox's lookup until the full check passes, and fails the full check", async () => {
     const h = makeHarness();
     bindCeo(h);
-    const runId = await queuedRun(h);
-    expect((await h.cp.runs.dispatch(runId)).allowed).toBe(true);
+    expect(enqueueAdHocNotice(h.cp, NotificationKind.CRITICAL_SYSTEM_FAILURE, null, { why: "a row with an indexed key" }).allowed).toBe(true);
     const file = h.cp.db.file;
     h.cp.close();
 
@@ -146,28 +118,25 @@ describe("the reviewer's corruption: one byte of an outbox_idempotency entry", (
 });
 
 describe("a daemon whose start opened its database with quick_check", () => {
-  it("holds every mutation until the full check has passed, then resumes the start's work", async () => {
+  it("holds every mutation until the full check has passed, then lets them run", async () => {
     let answer: (verdict: IntegrityVerdict) => void = () => undefined;
     verdicts.next = () => new Promise<IntegrityVerdict>((resolve) => { answer = resolve; });
-    const { h, runId } = await reopenedWithQuickCheck();
+    const { h } = await reopenedWithQuickCheck();
     const stateDir = tempDir("acp-integrity-pending-");
     const daemon = new Daemon(h.cp, { stateDir });
     try {
       expect(h.cp.db.integrityVerified).toBe(false);
       expect((await daemon.start()).allowed).toBe(true);
-      expect(await h.cp.runs.dispatch(runId)).toMatchObject({
-        allowed: false, reasonCode: ReasonCode.WORK_NOT_READY, evidence: { workHold: "INTEGRITY_UNVERIFIED" },
-      });
       const held = await mcpMutation(h);
       expect(held.ran).toBe(false);
       expect(held.text).toContain(ReasonCode.WORK_NOT_READY);
 
       answer({ ok: true });
-      expect((await daemon.startupChecksSettled()).resumedRuns).toEqual([runId]);
+      await daemon.startupChecksSettled();
       expect(h.cp.db.integrityVerified).toBe(true);
       expect((await mcpMutation(h)).ran).toBe(true);
       const work = (JSON.parse(readFileSync(join(stateDir, "health.json"), "utf8")) as { work: Record<string, unknown> }).work;
-      expect(work).toMatchObject({ integrityVerified: true, checksPending: false, readyAt: expect.any(String) });
+      expect(work).toMatchObject({ integrityVerified: true, readyAt: expect.any(String) });
     } finally {
       answer({ ok: true });
       await daemon.stop();
@@ -309,14 +278,13 @@ describe("a daemon whose start opened its database with quick_check", () => {
 
   it("keeps every mutation held when the full check fails, and tells the CEO", async () => {
     verdicts.next = async () => ({ ok: false, result: "row 3 missing from index outbox_idempotency" });
-    const { h, runId } = await reopenedWithQuickCheck();
+    const { h } = await reopenedWithQuickCheck();
     const stateDir = tempDir("acp-integrity-failed-");
     const daemon = new Daemon(h.cp, { stateDir });
     try {
       expect((await daemon.start()).allowed).toBe(true);
-      expect((await daemon.startupChecksSettled()).resumedRuns).toEqual([]);
+      await daemon.startupChecksSettled();
       expect(h.cp.db.integrityVerified).toBe(false);
-      expect(await h.cp.runs.dispatch(runId)).toMatchObject({ allowed: false, reasonCode: ReasonCode.WORK_NOT_READY });
       expect((await mcpMutation(h)).ran).toBe(false);
       expect(h.cp.audit.byKind("DATABASE_INTEGRITY_FAILED")).toHaveLength(1);
       const notices = h.cp.db.all<{ payload_json: string }>(

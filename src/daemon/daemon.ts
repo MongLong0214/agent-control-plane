@@ -1,38 +1,17 @@
 import { resumeRetirements, retireProject } from '../registry/project-retirement.ts';
-import { projectCi } from '../registry/project-ci.ts';
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import type { ControlPlane } from "../app/control-plane.ts";
-import { routePostMergeStall } from "../ceo/ownerless-stalls.ts";
-import { RefreshTrigger } from "../capacity/capacity-monitor.ts";
-import { COLLECTOR_TIMEOUT_MS } from "../capacity/usage-collectors.ts";
 import { digestOf } from "../core/digest.ts";
 import { acpError, type Decision, allow, deny } from "../core/errors.ts";
 import type { RepositoryRecord } from "../registry/repository-registry.ts";
-import type { NodeIdUnrecorded } from "../registry/repository-rename.ts";
 import { ReasonCode, type ReasonCode as ReasonCodeValue } from "../core/reason-codes.ts";
 import type { BuzzMentionCounters } from "../buzz/buzz-mention-subscriber.ts";
-import {
-  CONTINUITY_MODE_MAX_AGE_MS,
-} from "../run/run-engine.ts";
-import { receiptProcessIsRunning } from "../run/task-graph.ts";
-import { wakeBootstrapPlanRecovery, wakeBootstrapResultRecovery } from "../bootstrap/bootstrap-plan-recovery.ts";
-import { type ContinuityReconcileReport, routeCeoIncidents, runContinuityReconciliation } from "../continuity/continuity-reconcile.ts";
-import {
-  aggregate,
-  resolveDoctorHealth,
-  type DoctorHealthAttempt,
-  type DoctorHealthSnapshot,
-  type DoctorReport,
-  type DoctorScope,
-  type Finding,
-} from "../doctor/doctor.ts";
+import { resolveDoctorHealth, type DoctorHealthAttempt, type DoctorHealthSnapshot, type DoctorReport, type DoctorScope, type Finding } from "../doctor/doctor.ts";
 import { REPAIR_OWNER_APPROVAL_OPERATION } from "../doctor/repair.ts";
-import { type ReleasedPipelineAttempt, watchdogStallFindings } from "../doctor/watchdog.ts";
 import { StopFailure } from "./graceful-stop.ts";
 import { type CrashLoopFile, backoffSecondsFor, clearCrashLoopFile, countStartupFailure, readCrashLoopFile } from "./crash-loop.ts";
-import { reapOrphanedReviewerEgress } from "../runtime/reviewer-egress.ts";
 import {
   TRANSIENT_START_FINDING_CODES, TRANSIENT_START_FINDING_PREFIXES, classifyStartFinding, describeServingStall,
   describeStartStall, type StartStall,
@@ -41,29 +20,10 @@ import type { Db } from "../db/database.ts";
 import { fullIntegrityCheck } from "../db/full-integrity-check.ts";
 import { type BackgroundWorkToken, runAsBackgroundWork } from "../core/background-work.ts";
 import { EVERY_REPOSITORY_REACHED, FAILURE_CLEARED_REPORT, PROBING_DOCTOR_REPORT } from "../doctor/probing-reports.ts";
-import { workHoldEvidence, workHoldReason } from "../core/work-readiness.ts";
-import { routeUnreleasedWorkerOrphans } from "../run/worker-orphan-routing.ts";
-import {
-  Role,
-  RunState,
-  SessionLifecycle,
-  roleKeyFor,
-} from "../domain/types.ts";
+import { Role, SessionLifecycle, roleKeyFor } from "../domain/types.ts";
 import { IngressGuard, ownerApprovalPayload } from "../ingress/ingress-guard.ts";
 import type { OwnerApprovalReceipt } from "../ceo/owner-authority.ts";
-import {
-  AgentOwnedWaits,
-  type AgentWaitDeadlines,
-  type AgentWaitSweepReport,
-  DEFAULT_AGENT_WAIT_DEADLINES,
-} from "../ceo/agent-owned-waits.ts";
 import type { BuzzAdapter } from "../buzz/buzz-adapter.ts";
-import {
-  ApprovedRunFinalizer,
-  type DaemonFinalizationAuthorities,
-  type ReclaimedFinalizationAttempt,
-  type FinalizationResult,
-} from "./finalizer.ts";
 import {
   recoverDeadCanonicalBinding,
   DEAD_BINDING_SWEEP_ACTOR,
@@ -72,31 +32,9 @@ import {
   probeSessionLiveness,
 } from "../session/session-liveness.ts";
 import { SingleInstanceLock } from "../db/single-instance.ts";
-import { readProcessGroup } from "../bootstrap/attempt-writer-group.ts";
 import { remindUnansweredCtoQuestions } from "../buzz/cto-question-reminders.ts";
+import { withdrawOldRunRows } from "./old-run-rows.ts";
 
-/**
- * How often the sensor tick refreshes capacity and re-evaluates continuity.
- *
- * This must stay below CONTINUITY_MODE_MAX_AGE_MS. Dispatch re-evaluates a SURVIVAL verdict
- * older than that window, so a tick slower than the window would let dispatch act on a verdict
- * the tick was supposed to have refreshed — and the two were independent literals in different
- * files, meaning a change to either silently changed what the other meant (#454).
- *
- * `assertContinuityFreshnessOrdering` below fails at startup if the relationship is broken,
- * because a comment saying "keep these in step" is not a thing that keeps them in step.
- */
-/**
- * What a capacity read may take **while the daemon is coming up, or parked**.
- *
- * Sized against the measured cost of one healthy pass — Claude answers in ~2s and the Codex
- * app-server in ~3s — because failing to read a quota must never be the same event as failing
- * to start. Here, abandoning is the right outcome: the daemon comes up and the periodic refresh
- * supplies what the startup sweep did not.
- *
- * It is the wrong budget for that periodic refresh, and it was being used there too. See
- * `sweepBudgetMs`.
- */
 /**
  * How long a mention subscriber may report zero frames before that is worth saying.
  *
@@ -107,29 +45,6 @@ import { remindUnansweredCtoQuestions } from "../buzz/cto-question-reminders.ts"
  */
 const BUZZ_MENTION_SILENCE_GRACE_MS = 600_000;
 
-const STARTUP_CAPACITY_REFRESH_BUDGET_MS = 15_000;
-
-/**
- * What a full sweep may take, derived from the work rather than from a healthy day.
- *
- * `CapacityMonitor.refresh` loops the registered providers **one at a time** and each collector
- * may run to `COLLECTOR_TIMEOUT_MS`. A budget smaller than that product does not bound the
- * sweep — it guarantees the sweep is cut short whenever a single provider is slow, and the
- * providers that never got their turn are left with no fresh observation at all.
- *
- * Measured 2026-08-19 with the startup budget in both places: **24 of the ~30 periodic sweeps in
- * two hours were abandoned**, and each abandonment was followed ~27 seconds later by the CEO
- * role going uncovered for about three and a half minutes. The comment on the old constant said
- * it "bounds the sum, so one unresponsive provider cannot spend the others' time" — with a
- * sequential loop that is not what it did. It spent their time and then cut them off.
- *
- * This is #613 and #614 in a third place: a budget that was right for one phase, applied to
- * another, and measured against the case where nothing is slow.
- */
-export const sweepBudgetMs = (providerCount: number): number =>
-  providerCount * COLLECTOR_TIMEOUT_MS + STARTUP_CAPACITY_REFRESH_BUDGET_MS;
-
-const DEFAULT_CAPACITY_REFRESH_MS = 4 * 60_000;
 
 /** How often the system doctor is evaluated outside startup: a timer of its own, so nothing else's cadence decides it. */
 const DOCTOR_REFRESH_MS = 4 * 60_000;
@@ -152,41 +67,6 @@ const assertDoctorFreshnessOrdering = (doctorRefreshMs: number, doctorFreshnessM
   }
 };
 
-/**
- * Refuses a configuration where the tick cannot keep the verdict fresh.
- *
- * Called at start rather than trusted: the two values live in different files, and the failure
- * it prevents is silent — dispatch acting on a SURVIVAL verdict the tick was supposed to have
- * refreshed, with nothing anywhere reporting a contradiction.
- */
-const assertContinuityFreshnessOrdering = (refreshMs: number): void => {
-  if (refreshMs >= CONTINUITY_MODE_MAX_AGE_MS) {
-    throw acpError(
-      ReasonCode.INVALID_ARGUMENT,
-      "capacity refresh interval must be shorter than the continuity freshness window",
-      { refreshMs, continuityWindowMs: CONTINUITY_MODE_MAX_AGE_MS },
-    );
-  }
-};
-
-/**
- * Refuses a configuration where a sweep cannot finish before the next one starts.
- *
- * `runPeriodic` has a failure backoff and no overlap guard, so a sweep that outlives its
- * interval runs alongside its successor and both compete for the same sequential collectors.
- * Checked at start for the same reason as the ordering above: the two values are derived in
- * different places, and the failure is silent.
- */
-const assertSweepFitsItsInterval = (refreshMs: number, budgetMs: number, providerCount: number): void => {
-  if (budgetMs >= refreshMs) {
-    throw acpError(
-      ReasonCode.INVALID_ARGUMENT,
-      "a capacity sweep may take longer than the interval between sweeps",
-      { budgetMs, refreshMs, providerCount, collectorTimeoutMs: COLLECTOR_TIMEOUT_MS },
-    );
-  }
-};
-
 export interface DaemonOptions {
   stateDir: string;
   /**
@@ -199,8 +79,6 @@ export interface DaemonOptions {
   deliveryIntervalMs?: number;
   /** How often the flow engine reads GitHub for every repository it reads (PRD §9): five minutes when absent. */
   prReadIntervalMs?: number;
-  /** Keeps the daemon-owned structured capacity sensors inside their freshness window. */
-  capacityRefreshIntervalMs?: number;
   buzz?: BuzzAdapter;
   /** Consecutive start failures before the supervisor should back off harder. */
   crashLoopThreshold?: number;
@@ -209,20 +87,12 @@ export interface DaemonOptions {
    * `STOP_SETTLE_MS` when absent.
    */
   stopSettleMs?: number;
-  /** How long the whole capacity refresh may hold startup before it is abandoned. */
-  capacityRefreshBudgetMs?: number;
   /**
    * #734 — how old a persisted system doctor evaluation may be before it is reported `STALE`
-   * rather than reused as current. Must be strictly greater than the effective capacity
-   * refresh interval; see `assertDoctorFreshnessOrdering`.
+   * rather than reused as current. Must be strictly greater than the doctor's refresh interval;
+   * see `assertDoctorFreshnessOrdering`.
    */
   doctorFreshnessMs?: number;
-  /**
-   * #1189 B4/B6/B7/B10 — how long an agent-owned wait (an unresolved escalation, a CEO review, a
-   * FINAL_REVISE not dispatched again, a continuity hold) sits before its next deadline step. Each kind
-   * falls back to `DEFAULT_AGENT_WAIT_DEADLINES`.
-   */
-  agentWaitDeadlines?: Partial<AgentWaitDeadlines>;
 }
 
 /**
@@ -238,15 +108,8 @@ export interface BlockingFinding {
 
 export interface ReconcileReport {
   activeBindings: number;
-  resumedRuns: string[];
-  expiredClaims: number;
   expiredMessages: number;
-  orphanedExecutions: string[];
   sessionsMarkedError: string[];
-  reclaimedFinalizationAttempts: ReclaimedFinalizationAttempt[];
-  /** #1344 — the candidate pipeline attempts an ended daemon left RUNNING, released by this reconcile. */
-  releasedCandidateAttempts: ReleasedPipelineAttempt[];
-  resumedFinalizations: string[];
   doctorStatus: string;
   blockingFindings: BlockingFinding[];
 }
@@ -285,29 +148,6 @@ const settleWithin = async (ms: number, work: ReadonlyArray<readonly [string, Pr
     if (timer) clearTimeout(timer);
   }
   return [...pending];
-};
-
-/** The work a start resumes once its deferred checks release it (`Daemon.startupChecksSettled`). */
-export interface StartupWork {
-  resumedRuns: string[];
-  resumedFinalizations: string[];
-}
-
-/**
- * What `WorkReadiness` holds after a system doctor that probed the repositories: each repository it found a blocking
- * finding on, with those findings' codes, and each its sweep did not reach (REPOSITORY_PROBE_NOT_REACHED, which is not
- * blocking but is no pass either). A repository finding is scoped `repository:<identity>`.
- */
-const repositoryHoldsOf = (findings: readonly Finding[]): { failed: Map<string, string[]>; unprobed: string[] } => {
-  const failed = new Map<string, string[]>();
-  const unprobed: string[] = [];
-  for (const finding of findings) {
-    if (!finding.scope.startsWith("repository:")) continue;
-    const identity = finding.scope.slice("repository:".length);
-    if (finding.code === "REPOSITORY_PROBE_NOT_REACHED") unprobed.push(identity);
-    else if (finding.blocking) failed.set(identity, [...(failed.get(identity) ?? []), finding.code]);
-  }
-  return { failed, unprobed };
 };
 
 /**
@@ -461,11 +301,9 @@ export class Daemon {
   #lockIsTheCallers = false;
   /** #1189 D1 — what this start is stalled on, in `health.json` until a start succeeds. */
   #startStall: StartStall | null = null;
-  /** The checks a start defers until it has returned, and the work they resumed; settled, never rejected. */
+  /** The checks a start defers until it has returned; settled, never rejected. */
   #startupChecks: Promise<void> = Promise.resolve();
-  /** What the start's own resumption, run once its deferred checks released the work, dispatched and finalized. */
-  #startupWork: StartupWork = { resumedRuns: [], resumedFinalizations: [] };
-  /** The stall and resumption passes probing doctors scheduled (`afterProbingDoctor`), in order; never rejected. */
+  /** The stall passes probing doctors scheduled (`afterProbingDoctor`), in order; never rejected. */
   #heldWork: Promise<void> = Promise.resolve();
   /** The full integrity_check a start that opened its database with quick_check runs once its doors are open. */
   #integrityChecked: Promise<void> = Promise.resolve();
@@ -489,11 +327,7 @@ export class Daemon {
    * a live one (#841).
    */
   #buzzMentionReceipt: { startedAtMs: number; configuredIdentities: number; counters(): BuzzMentionCounters } | null = null;
-  #continuityCoordinatorInstalled = false;
-  #continuityReconciling = false;
-  /** One BOOTSTRAP_CTO reclaim pass at a time: `runPeriodic` has no overlap guard of its own. */
-  #reclaimingBootstrapCtos = false;
-  /** One canonical switchover settlement pass at a time, for the same reason. */
+  /** One canonical switchover settlement pass at a time: `runPeriodic` has no overlap guard of its own. */
   #settlingCanonicalSwitchovers = false;
   // #734 — the last system evaluation that actually finished, and the outcome of the most
   // recent *attempt*, kept apart on purpose: a failed attempt must be visible even while the
@@ -522,28 +356,18 @@ export class Daemon {
   #doctorCompletions = 0;
   readonly #operatorInFlight = new Map<string, Promise<Decision<unknown>>>();
   readonly #operatorResults = new Map<string, { fingerprint: string; result: Decision<unknown> }>();
-  readonly #finalizer: ApprovedRunFinalizer;
-  /** #1189 — the agent-owned waits' deadlines, the pending-review re-delivery and the ownerless stall routing. */
-  readonly #agentWaits: AgentOwnedWaits;
 
   constructor(
     private readonly cp: ControlPlane,
     private readonly options: DaemonOptions,
-    authorities?: DaemonFinalizationAuthorities,
+    // Step 4 stub: the control plane still passes the finalizer's authorities, which nothing reads any more.
+    _authorities?: unknown,
   ) {
     mkdirSync(options.stateDir, { recursive: true });
     chmodSync(options.stateDir, 0o700);
     this.lock = options.lock ?? new SingleInstanceLock(join(options.stateDir, "agentcpd.lock"));
     this.#lockHandedOver = options.lock?.held() === true;
     this.#lockIsTheCallers = options.lock !== undefined;
-    this.#finalizer = new ApprovedRunFinalizer(cp, undefined, authorities);
-    this.#agentWaits = new AgentOwnedWaits(
-      {
-        db: cp.db, clock: cp.clock, audit: cp.audit, runs: cp.runs, bindings: cp.bindings,
-        outbox: cp.outbox, artifacts: cp.artifacts, gate: cp.ceo,
-      },
-      { ...DEFAULT_AGENT_WAIT_DEADLINES, ...options.agentWaitDeadlines },
-    );
     // Nothing is registered with `cp.doctor` here. A constructed daemon is not yet the live one: a
     // second `Daemon` over the same control plane that `start()` then refuses the lock would, if it
     // registered here, replace the supplier of the daemon that does hold the lock, and that
@@ -655,16 +479,8 @@ export class Daemon {
           // A caller need not wait for the next tick, or restart the daemon, to force one: this
           // is the on-demand escape hatch. A targeted or non-system call is diagnostic only,
           // exactly as before, and does not touch the persisted snapshot.
-          // The watchdog's stall findings for this scope and target join only what this door answers: they never reach
-          // `runSystemDoctorCheck`, health.json or the start gate, so a stalled message or run never changes the mode.
-          const stalls = watchdogStallFindings(this.cp.db, this.cp.clock.nowIso(), scope, target as string | undefined);
-          if (scope === "system" && target === undefined) {
-            const report = await this.runSystemDoctorCheck();
-            if (stalls.length === 0) return allow(ReasonCode.OK, report);
-            const findings = [...stalls, ...report.findings];
-            return allow(ReasonCode.OK, { ...report, findings, status: aggregate(findings) });
-          }
-          return allow(ReasonCode.OK, await this.cp.doctor.run(scope, target as string | undefined, stalls));
+          if (scope === "system" && target === undefined) return allow(ReasonCode.OK, await this.runSystemDoctorCheck());
+          return allow(ReasonCode.OK, await this.cp.doctor.run(scope, target as string | undefined));
         }
 
         case OPERATOR_METHOD.OUTBOX_RETRY:
@@ -691,7 +507,6 @@ export class Daemon {
             this.cp.projects.list().map((project) => ({
               ...project,
               repositories: this.cp.repositories.byProject(project.projectId).map((repository) => repository.identity),
-              ci: projectCi(this.cp.db, this.cp.projects, project.projectId),
             })),
           );
 
@@ -737,10 +552,6 @@ export class Daemon {
     if (!operationId.allowed) return operationId;
     const parameters = operatorStringRecord(request.params["parameters"] ?? {});
     if (!parameters.allowed) return parameters;
-    const runId = request.params["runId"];
-    if (runId !== undefined && runId !== null && typeof runId !== "string") {
-      return invalidOperatorParam("runId", runId);
-    }
     const owner = request.params["owner"] ?? false;
     if (typeof owner !== "boolean") return invalidOperatorParam("owner", owner);
     const authorizedBy = owner ? "OWNER" : "HERMES";
@@ -751,15 +562,14 @@ export class Daemon {
         parameters: parameters.value,
         authorizedBy,
         dryRun: false,
-        runId: (runId as string | null | undefined) ?? null,
+        runId: null,
       });
     }
 
-    const repairRunId = (runId as string | null | undefined) ?? null;
-    const candidateSnapshotDigest = repairRunId ? this.cp.runs.currentCandidate(repairRunId) : null;
+    // Repairs are not about runs any more: the approval names none.
     const approval = {
-      runId: repairRunId,
-      candidateSnapshotDigest,
+      runId: null,
+      candidateSnapshotDigest: null,
       operation: REPAIR_OWNER_APPROVAL_OPERATION,
       parameters: {
         operationId: operationId.value,
@@ -772,7 +582,7 @@ export class Daemon {
           operationId: operationId.value,
           parameters: parameters.value,
           dryRun: false,
-          runId: repairRunId,
+          runId: null,
           peerId: peer.peerId,
           incarnation: peer.incarnation,
         })}`,
@@ -786,7 +596,7 @@ export class Daemon {
       authorizedBy,
       ownerApproval: admitted.value,
       dryRun: false,
-      runId: repairRunId,
+      runId: null,
     });
   }
 
@@ -856,18 +666,13 @@ export class Daemon {
   private async registerPrimaryRepository(
     projectId: string,
     checkoutPath: string,
-  ): Promise<Decision<{ repository: RepositoryRecord; repositoryNodeId: string | null; repositoryNodeIdUnrecorded?: NodeIdUnrecorded }>> {
+  ): Promise<Decision<{ repository: RepositoryRecord }>> {
     const repository = await this.cp.repositories.register({ checkoutPath, projectId, repositoryRole: "primary" });
     if (!repository.allowed) return repository;
     // GitHub's node id for the repository at its registered name, which a later rename checks a new name
     // against. The registration stands without it. Asked here rather than in `repositories.register`, which
     // every registration (a bootstrap activation's included) goes through.
-    const nodeId = await this.cp.repositoryRenames.recordRegisteredNodeId(repository.value.repositoryId);
-    return allow(ReasonCode.OK, {
-      repository: repository.value,
-      repositoryNodeId: nodeId.repositoryNodeId,
-      ...(nodeId.unrecorded === undefined ? {} : { repositoryNodeIdUnrecorded: nodeId.unrecorded }),
-    });
+    return allow(ReasonCode.OK, { repository: repository.value });
   }
 
   async start(): Promise<Decision<ReconcileReport>> {
@@ -911,25 +716,9 @@ export class Daemon {
     // line. Registering before the lock is what let a daemon that was then refused replace the
     // live daemon's supplier.
     this.cp.doctor.setSupplementalFindings(this.#doctorSupplier);
-    // #246 C3 — the same rule for the bootstrap runner's question "is this process the only
-    // control-plane writer": answered by this daemon's lock, and only once the lock is this daemon's.
-    // Its identity is the lock's own holder record — this process's pid and OS start token — and the
-    // process group its git and gh subprocesses run in (review 1076-R2), which the runner records with
-    // each application attempt so a later one can prove the attempt and its subprocesses ended.
-    const processGroup = readProcessGroup(process.pid);
-    this.cp.bootstrapProducer.attachWriterLock(
-      () => this.lock.held(),
-      () => {
-        if (!this.lock.held()) return null;
-        const holder = this.lock.read();
-        if (holder === null || holder.pid !== process.pid) return null;
-        return { pid: holder.pid, startToken: holder.startToken ?? null, startedAt: holder.startedAt, processGroup };
-      },
-    );
-
     try {
-      this.installContinuityCoordinator();
-      await this.reapReviewerEgress();
+      // What the old run system left queued is withdrawn before anything can show it (`withdrawOldRunRows`).
+      await this.runPeriodic("old_run_rows", async () => { withdrawOldRunRows(this.cp.db, this.cp.audit); });
       // No capacity measurement and no host or git probe here: they run once this start has returned (below), so
       // a provider CLI that hangs or a slow checkout delays no door. The startup doctor reports them as deferred.
       const report = await this.reconcile({ measureCapacity: false, probeHost: false });
@@ -941,7 +730,6 @@ export class Daemon {
         // #1189 D1 — before it refuses, while it still holds the lock: what it waits on.
         const stall = this.recordStartStall(report);
         this.recordStartupFailure(reasonCode, { reconcile: report, stall });
-        this.uninstallContinuityCoordinator();
         this.cp.doctor.clearSupplementalFindings(this.#doctorSupplier);
         this.#giveBackLockUnlessCallerHoldsIt();
         this.#startedAt = null;
@@ -952,36 +740,14 @@ export class Daemon {
       // work waits (`WorkReadiness`) until the deferred doctor below has probed it, and all of it while the database's
       // full integrity check has not passed. Queued runs, finalizations and resident projects are resumed then, by the
       // held-work pass (`afterProbingDoctor`), not here.
-      this.cp.workReadiness.awaitChecks();
-      // The runs this start used to dispatch itself: the ones queued as it opens its doors. A run created after that
-      // is its creator's to dispatch, and joins them only if a hold refuses its dispatch.
-      for (const run of this.cp.runs.list({ state: RunState.QUEUED })) this.cp.workReadiness.deferRun(run.runId);
       // This start's own: a stop that lands in one of the awaits below cancels it, and what it then sets off writes nothing.
       const serving: ServingStart = { report, background: { cancelled: false }, integrity: new AbortController() };
       this.#serving = serving;
       this.#workReadyAt = null;
-      this.#startupWork = { resumedRuns: [], resumedFinalizations: [] };
-      // Issue #246 C1-R1 — before queued runs are resumed: a canonical CTO a pre-fix handoff or
-      // replacement left DRAINING would hold every one of its project's runs back.
+      // Issue #246 C1-R1 — a canonical CTO a pre-fix handoff or replacement left DRAINING is made READY again.
       await this.runPeriodic("cto_canonical_switchover_settle", () => this.settleCanonicalSwitchovers());
-      // #1189 — a stranded bootstrap application or a CONTRACT_CHANGE run that cannot finish is routed to
-      // the CEO once each, and a notice the outbox refused while its fact was kept is delivered; the watchdog
-      // repeats the pass, and an incident already told to the current CEO sends nothing more.
-      await this.runPeriodic("ownerless_stall_routing", async () => { routeCeoIncidents(this.cp); });
-      // Issue #246 — a bootstrap run that ended while no daemon was running left its BOOTSTRAP_CTO
-      // bound or its session running; the watchdog repeats this, through the same backoff.
-      await this.runPeriodic("bootstrap_cto_reclaim", () => this.reclaimBootstrapCtos());
-      // A bootstrap owner that acknowledged its RUN_DISPATCH and submitted no PLAN is woken once, if
-      // this daemon can run its turn now. After a restart it holds no credential, so the pass that
-      // wakes such an owner is a watchdog tick after its recovery; the marker keeps it once either way.
-      // The same pass wakes, once per PLAN, an owner whose accepted PLAN has no result submitted.
-      await this.runPeriodic("bootstrap_plan_recovery", async () => {
-        wakeBootstrapPlanRecovery(this.cp);
-        wakeBootstrapResultRecovery(this.cp);
-      });
-      // #1189 — a CEO recovered while no daemon ran is given the reviews still pending, and a wait whose
-      // deadline passed meanwhile takes its next step.
-      await this.runPeriodic("agent_owned_waits", async () => { await this.sweepAgentOwnedWaits(); });
+      // A retirement a stop interrupted is finished now, and again on its timer.
+      await this.runPeriodic("project_retirements", () => resumeRetirements(this.cp));
       // The flow engine's open steps, derived again: a step a stop left unqueued (committed, then killed) is queued now.
       await this.runPeriodic("work_step_delivery", async () => { this.cp.stepDelivery.deliverOpenSteps(); });
       this.#startStall = null;
@@ -1013,8 +779,6 @@ export class Daemon {
         // Each step is skipped once this start has stopped (`stop`): what it would find holds no work any more.
         await this.observeRepositories();
         if (this.#serving !== serving) return;
-        await this.refreshCapacitySensors();
-        if (this.#serving !== serving) return;
         await this.runSystemDoctorCheck();
       })).catch(() => undefined).then(async () => {
         await this.#integrityChecked;
@@ -1024,7 +788,6 @@ export class Daemon {
     } catch (err) {
       const evidence = { error: safeErrorMessage(err) };
       this.recordStartupFailure(ReasonCode.DAEMON_STARTUP_FAILED, evidence);
-      this.uninstallContinuityCoordinator();
       this.cp.doctor.clearSupplementalFindings(this.#doctorSupplier);
       this.#giveBackLockUnlessCallerHoldsIt();
       this.#startedAt = null;
@@ -1146,8 +909,6 @@ export class Daemon {
    *   the deferred runs on it and the finalization sweep. Neither runs while the database's full check has not passed.
    */
   private afterProbingDoctor(report: DoctorReport): void {
-    const holds = repositoryHoldsOf(report.findings);
-    const released = this.cp.workReadiness.record(holds.failed, holds.unprobed);
     const blocking = blockingFindingsOf(report);
     const transientOnly = blocking.length > 0 &&
       blocking.every((finding) => classifyStartFinding(finding).cause === "TRANSIENT");
@@ -1157,7 +918,6 @@ export class Daemon {
       : null;
     const serving = this.#serving;
     if (!serving) return;
-    const resume = released.first || released.released.length > 0;
     // In order, and never backed off: a failed pass is recorded, and the next one still runs with what it released.
     this.#heldWork = this.#heldWork.then(() => runAsBackgroundWork(serving.background, async () => {
       // A pass for a start this daemon has since stopped (or restarted) does nothing.
@@ -1173,13 +933,7 @@ export class Daemon {
       } else {
         this.#startStall = null;
       }
-      if (resume) {
-        await this.#integrityChecked;
-        if (this.#serving !== serving || !this.cp.db.integrityVerified) return;
-        const resumed = await this.resumeHeldWork({ all: released.first, released: released.released });
-        if (released.first) this.#startupWork = resumed;
-      }
-      if (this.#workReadyAt === null && this.cp.db.integrityVerified && !this.cp.workReadiness.snapshot().checksPending) {
+      if (this.#workReadyAt === null && this.cp.db.integrityVerified) {
         this.#workReadyAt = this.cp.clock.nowIso();
       }
       this.writeHealth(null);
@@ -1208,39 +962,6 @@ export class Daemon {
       crashLoopEpisode,
     });
     this.writeHealth(report);
-  }
-
-  /**
-   * The work `afterProbingDoctor` released: the deferred runs (`WorkReadiness.deferRun`) on a released repository, or
-   * every one once the start's checks have reported, that no other hold keeps, each asked once; then the finalization
-   * sweep, and, after a start, the resident projects. A run still held is not asked, so no deferral is recorded for it
-   * again, and it stays deferred.
-   */
-  private async resumeHeldWork(released: { all: boolean; released: string[] }): Promise<StartupWork> {
-    const resumedRuns: string[] = [];
-    for (const runId of this.cp.workReadiness.deferredRuns()) {
-      // A stop (`stop`) ends the pass between runs: nothing more is dispatched once the daemon is stopping.
-      if (this.#serving === null) break;
-      const run = this.cp.runs.get(runId);
-      // Both states dispatch takes: a queued run, and one returned for revision whose dispatch a hold refused.
-      if (!run || (run.state !== RunState.QUEUED && run.state !== RunState.REVISION_REQUIRED)) {
-        this.cp.workReadiness.forgetRun(runId);
-        continue;
-      }
-      if (!released.all) {
-        const identities = this.cp.runs.repositoriesOf(runId).map((repository) => repository.identity);
-        if (!identities.some((identity) => released.released.includes(identity))) continue;
-      }
-      if (this.cp.runs.workHold(runId)) continue;
-      // Taken up before it is asked: a dispatch a hold refuses again defers it again.
-      this.cp.workReadiness.forgetRun(runId);
-      const dispatched = await this.cp.runs.dispatch(runId);
-      if (dispatched.allowed) resumedRuns.push(runId);
-    }
-    if (this.#serving === null) return { resumedRuns, resumedFinalizations: [] };
-    const resumedFinalizations = await this.resumeApprovedRuns();
-    if (released.all && this.#serving !== null) await this.resumeResidentProjects();
-    return { resumedRuns, resumedFinalizations };
   }
 
   /**
@@ -1421,90 +1142,20 @@ export class Daemon {
     }
   }
 
-  /**
-   * #1344 D — at start, before any review can start: the reviewer egress proxies an earlier instance of this daemon
-   * launched and left running hold the fixed port, so every later review would fail ISOLATION_LOST. Those exact
-   * recorded proxies are stopped (`reapOrphanedReviewerEgress`) and what was found is recorded; a holder of the port
-   * not proven to be one is left running, and a lease whose proxy discovery could not prove gone is kept for the next
-   * start; both are recorded as such. A failure is recorded and does not stop the start.
-   */
-  private async reapReviewerEgress(): Promise<void> {
-    try {
-      const reaped = await reapOrphanedReviewerEgress(this.cp.config.reviewerEgress);
-      if (reaped === null) return;
-      this.cp.audit.record({
-        kind: "REVIEWER_EGRESS_REAPED",
-        // A discovery that could not prove a lease's proxy gone kept that lease for the next start: not a clean reap.
-        reasonCode: reaped.portFree && reaped.discovery === "COMPLETE" ? ReasonCode.OK : ReasonCode.ISOLATION_LOST,
-        evidence: { ...reaped },
-      });
-    } catch (error) {
-      this.cp.audit.record({
-        kind: "REVIEWER_EGRESS_REAPED",
-        reasonCode: ReasonCode.ISOLATION_LOST,
-        evidence: { error: safeErrorMessage(error) },
-      });
-    }
-  }
-
-  /** §34.5 — the documented restart sequence, in order. */
-  /**
-   * Settles once the checks the last start deferred until it had returned have run (`start`), with what the start's
-   * held work dispatched and finalized once they released it: the `resumedRuns` and `resumedFinalizations` a start
-   * reported itself before it deferred them.
-   */
-  async startupChecksSettled(): Promise<StartupWork> {
+  /** Settles once the checks the last start deferred until it had returned have run (`start`). */
+  async startupChecksSettled(): Promise<void> {
     await this.#startupChecks;
-    return this.#startupWork;
   }
 
-  /** Settles once every stall and resumption pass a probing doctor has scheduled so far has run. */
+  /** Settles once every stall pass a probing doctor has scheduled so far has run. */
   heldWorkSettled(): Promise<void> {
     return this.#heldWork;
   }
 
   async reconcile(options: { measureCapacity?: boolean; probeHost?: boolean } = {}): Promise<ReconcileReport> {
-    const expiredClaims = this.cp.claims.expireOverdue();
     const expiredMessages = this.cp.outbox.expireOverdue();
-    const reclaimedFinalizationAttempts = this.#finalizer.reclaimExpiredAttempts();
-    // #1344 — a candidate pipeline attempt runs in its daemon's process, so none survives a restart: one still RUNNING
-    // that this process does not run is released here, before an attempt can start, rather than holding its run until
-    // its deadline. Its evidence is kept, and its run's owner CTO and the CEO are told.
-    const releasedCandidateAttempts = this.cp.watchdog.releaseAttemptsOfEndedDaemons();
-
     const sessionsMarkedError = this.settleDeadSessions();
     if (options.probeHost !== false) await this.observeRepositories();
-
-    // #512 — a worker turn this control plane launched is never re-invoked. Its recorded process is
-    // killed only when pid, OS start time and ownership all match; otherwise nothing is killed and
-    // the task is blocked from another turn. Either way the execution ends ABANDONED.
-    const orphanedExecutions: string[] = (await this.cp.workerTurns.reconcileAfterRestart())
-      .map((orphan) => orphan.executionId);
-
-    // A receipt that says RUNNING across a restart has no live worker behind it, unless the exact
-    // process it named at open still runs: the same pid with the same OS start.
-    for (const row of this.cp.db.all<{ execution_id: string; run_id: string; worker_process_id: number | null }>(
-      `SELECT execution_id, run_id, worker_process_id FROM task_executions WHERE status = 'RUNNING' AND runtime_managed = 0`,
-    )) {
-      if (
-        row.worker_process_id == null ||
-        !receiptProcessIsRunning(this.cp.db, { runId: row.run_id, executionId: row.execution_id, pid: row.worker_process_id })
-      ) {
-        this.cp.tasks.finishExecution(row.execution_id, {
-          status: "ABANDONED",
-          failureClass: "infrastructure",
-        });
-        orphanedExecutions.push(row.execution_id);
-      }
-    }
-    // A receipt's process confirmed gone, however the receipt ended, is recorded released: no runner
-    // exists to do it.
-    this.cp.workerTurns.releaseGoneReceiptProcesses();
-
-    // #512 — a run that ended while no daemon ran, or before retirement existed, left its WORKER
-    // bindings ACTIVE and their sessions live. Retired here, after the receipts above are settled and
-    // before the doctor counts; a session whose process remains is left live and recorded.
-    await this.cp.workerRetirement.reconcile();
 
     const activeBindings = this.cp.db.get<{ n: number }>(
       `SELECT COUNT(*) AS n FROM assignments WHERE status = 'ACTIVE'`,
@@ -1514,145 +1165,13 @@ export class Daemon {
 
     return {
       activeBindings: activeBindings?.n ?? 0,
-      resumedRuns: [],
-      expiredClaims,
       expiredMessages,
-      orphanedExecutions,
       sessionsMarkedError,
-      reclaimedFinalizationAttempts,
-      releasedCandidateAttempts,
-      resumedFinalizations: [],
       doctorStatus: report.status,
       blockingFindings: blockingFindingsOf(report),
     };
   }
 
-  /**
-   * P0-06 / PRD §15.7. The daemon owns the only automatic reconciliation entry point:
-   * after a provider failure has persisted a fresh capacity observation, compare each
-   * required role's active binding with the planned provider and drive the kernel's
-   * existing atomic failover only where the old binding is no longer covered.
-   *
-   * `failover()` itself refreshes the selected provider immediately before it allocates.
-   * That refresh is also provider-failure evidence, so the capacity callback can re-enter
-   * here while the original reconciliation awaits it. Re-entry intentionally returns
-   * without waiting: awaiting the outer reconciliation would deadlock the admission it is
-   * currently performing. The outer pass observes the fresh facts before it completes.
-   */
-  async reconcileContinuity(reason: string): Promise<ContinuityReconcileReport | null> {
-    if (this.#continuityReconciling) return null;
-    this.#continuityReconciling = true;
-    try {
-      return await runContinuityReconciliation(this.cp, reason);
-    } finally {
-      this.#continuityReconciling = false;
-    }
-  }
-
-  /**
-   * The production entry point for the post-CEO sequence. A caller that did not win the
-   * daemon lock cannot use this object as a second finalizer, even in the same process.
-   */
-  async finalizeApprovedRun(runId: string): Promise<Decision<FinalizationResult>> {
-    if (!this.lock.held()) {
-      return deny(ReasonCode.DAEMON_LOCK_LOST, "daemon finalization requires the held single-instance lock", {
-        runId,
-      });
-    }
-    // Asked before the finalizer, so a hold is no attempt: nothing is leased, counted or backed off, and the watchdog's
-    // finalization sweep (or the held-work pass) takes the run up once its repositories may take work.
-    const held = this.cp.runs.workHold(runId);
-    if (held) {
-      return deny(ReasonCode.WORK_NOT_READY, `${workHoldReason(held.hold)}; the finalization waits until it does`, {
-        runId,
-        repositoryIdentity: held.repositoryIdentity,
-        ...workHoldEvidence(held.hold),
-      });
-    }
-    const finalized = await this.#finalizer.finalizeApprovedRun(runId);
-    this.writeHealth(null);
-    return finalized;
-  }
-
-  /** Project portable tickets only through the daemon instance holding the single-writer lock. */
-  async projectTickets(
-    runId: string,
-    repositoryIdentity: string,
-    tickets: ReadonlyArray<{ id: string; title: string; body: string; labels?: string[] }>,
-  ): Promise<Decision<{ created: number; updated: number }>> {
-    if (!this.lock.held()) {
-      return deny(ReasonCode.DAEMON_LOCK_LOST, "issue projection requires the held single-instance lock", {
-        runId,
-        repositoryIdentity,
-      });
-    }
-    return this.#finalizer.projectTickets(runId, repositoryIdentity, tickets);
-  }
-
-  /** Recover CEO-approved work after the durable lease and GitHub receipt reconciliations. */
-  async resumeResidentProjects(): Promise<void> {
-    // #1251 C-P1 — pending retirements and the retirement intents a daemon exit left open.
-    await resumeRetirements(this.cp);
-    for (const confirmation of this.cp.residentProjects.pending()) {
-      const run = this.cp.runs.get(confirmation.runId);
-      if (!run || run.state === RunState.COMPLETED || run.state === RunState.CANCELLED) continue;
-      // #1231 C-2 — only a CONFIRM that passed the pre-write checks, which reserves the run's application, is carried on.
-      // A confirmation an earlier version remembered before such a check refused it is left for a new CONFIRM.
-      if (this.cp.bootstrapApplications.get(confirmation.runId) === null) continue;
-      const produced = await this.cp.bootstrapProducer.produceAndActivateApproved(confirmation);
-      if (!produced.allowed) continue;
-      const decision = this.cp.ceo.submitCeoDecision({...confirmation,decision:"CONFIRM",rationale:confirmation.rationale ?? ""});
-      if (decision.allowed) this.cp.residentProjects.complete(confirmation.runId);
-    }
-    // #1227 — a resident project's worker turns run in their own checkout, never the resident's clone:
-    // a project activated above, or one registered at its clone by an earlier build, is moved here.
-    await this.cp.workerCheckouts.ensureAll();
-  }
-
-  /**
-   * The finalization sweep, once at start and then on every watchdog tick. #1189 B5 (CEO ruling 5) — a run
-   * whose last attempt was refused before anything merged waits out that refusal's backoff, and one that
-   * reached its retry cap is not tried again (`ApprovedRunFinalizer.retryDue`): both are durable, so a
-   * restart neither shortens the wait nor restarts the count. Only an explicit `finalizeApprovedRun` (the one a
-   * CONFIRM triggers) skips the wait; its refusals still count. A cap notice no CEO could take is still owed,
-   * and a pass over a run it does not retry sends it once a CEO is bound; so is a FAILED run's notice, which
-   * every pass sends once a CEO is bound (`ApprovedRunFinalizer.deliverOwedFailedNotices`).
-   */
-  async resumeApprovedRuns(): Promise<string[]> {
-    const resumed: string[] = [];
-    const stalled: string[] = [];
-    const states = [RunState.CEO_APPROVED, RunState.MERGING, RunState.POST_MERGE_VERIFYING, RunState.BLOCKED_POST_MERGE];
-    for (const state of states) {
-      for (const run of this.cp.runs.list({ state })) {
-        if (!this.#finalizer.retryDue(run.runId)) {
-          this.#finalizer.deliverOwedHandOff(run.runId);
-          continue;
-        }
-        const finalized = await this.finalizeApprovedRun(run.runId);
-        if (finalized.allowed) resumed.push(run.runId);
-        // A run blocked earlier in this pass is listed again here, so its first refusal is seen at once.
-        else if (state === RunState.BLOCKED_POST_MERGE && finalized.reasonCode === ReasonCode.FINALIZATION_COMPENSATION_REQUIRED) {
-          stalled.push(run.runId);
-        }
-      }
-    }
-    this.#finalizer.deliverOwedFailedNotices();
-    // #1189 — a block the finalizer will not resume is routed to the CEO, once per finalization attempt;
-    // the run, its merges and its compensation plan stay as recorded.
-    if (stalled.length > 0) {
-      await this.runPeriodic("post_merge_stall_routing", async () => {
-        for (const runId of stalled) routePostMergeStall(this.cp, runId);
-      });
-    }
-    return resumed;
-  }
-
-  /**
-   * Issue #246 — the BOOTSTRAP_CTO reclaim sweep: a bootstrap run that ended (COMPLETED, CANCELLED,
-   * FAILED) has its binding revoked, if the terminal transition did not, and its session stopped
-   * through the provider. A session holding any role is never stopped. A provider that would not
-   * stop a session fails the pass, so the timer's backoff and DAEMON_TIMER_FAILED record it.
-   */
   /**
    * Issue #246 C1-R1 — withdraws the switchover a canonical CTO was left in (a PENDING handoff, a
    * replacement drain), so it is READY again and its replacement stopped; see
@@ -1672,46 +1191,9 @@ export class Daemon {
     }
   }
 
-  private async reclaimBootstrapCtos(): Promise<void> {
-    if (this.#reclaimingBootstrapCtos) return;
-    this.#reclaimingBootstrapCtos = true;
-    try {
-      const reclaimed = await this.cp.bootstrapCtos.reclaim();
-      if (reclaimed.stopFailed.length > 0) {
-        throw new Error(`the provider did not stop ${reclaimed.stopFailed.length} bootstrap CTO session(s)`);
-      }
-    } finally {
-      this.#reclaimingBootstrapCtos = false;
-    }
-  }
-
-  /**
-   * #1189 B4/B6/B7/B10 (CEO ruling 4) — every pending review is delivered to the CEO role's current holder
-   * when it does not have it and no decision exists for it, then every agent-owned wait past its deadline
-   * takes its next step: re-notify, reassign or a recovery attempt, CEO escalation. A continuity hold's
-   * recovery attempt is this daemon's own continuity reconcile. Nothing here moves a run to FAILED.
-   */
-  async sweepAgentOwnedWaits(): Promise<AgentWaitSweepReport & { redelivered: Array<{ runId: string; messageId: string }> }> {
-    const redelivered = this.#agentWaits.redeliverPendingReviews();
-    const swept = await this.#agentWaits.sweep(() => this.reconcileContinuity("agent-owned wait deadline"));
-    return { ...swept, redelivered };
-  }
-
   private startTimers(): void {
     const watchdogMs = this.options.watchdogIntervalMs ?? 60_000;
     const deliveryMs = this.options.deliveryIntervalMs ?? 5_000;
-    // The monitor's default freshness window is five minutes. Polling just inside that
-    // boundary keeps the local sensor current without turning it into a per-minute dashboard.
-    const capacityRefreshMs = this.options.capacityRefreshIntervalMs ?? DEFAULT_CAPACITY_REFRESH_MS;
-    assertContinuityFreshnessOrdering(capacityRefreshMs);
-    // The effective budget, not "was an option set" — an explicit budget larger than the
-    // interval is the same broken configuration arrived at by a different route.
-    const providerCount = this.cp.providers.list().length;
-    assertSweepFitsItsInterval(
-      capacityRefreshMs,
-      this.options.capacityRefreshBudgetMs ?? sweepBudgetMs(providerCount),
-      providerCount,
-    );
     assertDoctorFreshnessOrdering(DOCTOR_REFRESH_MS, this.options.doctorFreshnessMs ?? DEFAULT_DOCTOR_FRESHNESS_MS);
 
     let watchdogRunning = false;
@@ -1721,40 +1203,9 @@ export class Daemon {
         void this.runPeriodic("watchdog", async () => {
           this.settleDeadSessions();
           await this.observeRepositories();
-          const tick = await this.cp.watchdog.tick();
-          // This is a targeted recovery sweep, not a second workflow engine: the durable
-          // finalization lease and GitHub receipts remain the sole source of work. It retries
-          // an interrupted callback without requiring a daemon restart.
-          const finalized = await this.resumeApprovedRuns();
-          await this.resumeResidentProjects();
-          // #1189 C2 — what the watchdog found overdue is routed to the CEO, once per stall; after the
-          // recovery sweeps, so a routing that cannot be written never costs them their tick.
-          this.#agentWaits.routeWatchdogStalls(tick.stalls);
-          if (tick.overdue.length > 0 || finalized.length > 0) this.writeHealth(null);
         }).finally(() => { watchdogRunning = false; });
       }
-      // A failing reclaim backs off on its own and does not cost the watchdog its tick.
-      void this.runPeriodic("bootstrap_cto_reclaim", () => this.reclaimBootstrapCtos());
-      // A bootstrap owner that acknowledged its RUN_DISPATCH and planned nothing, woken once per dispatch;
-      // and one whose accepted PLAN has no result submitted, woken once per PLAN.
-      void this.runPeriodic("bootstrap_plan_recovery", async () => {
-        wakeBootstrapPlanRecovery(this.cp);
-        wakeBootstrapResultRecovery(this.cp);
-      });
-      // #1189 — pending reviews follow a recovered CEO, and agent-owned waits take their deadline steps.
-      void this.runPeriodic("agent_owned_waits", async () => { await this.sweepAgentOwnedWaits(); });
-      // #512 — and a retired worker's session left live while its process ran is settled on a later tick,
-      // after a CTO receipt's process confirmed gone since is recorded released.
-      void this.runPeriodic("worker_retirement", async () => {
-        this.cp.workerTurns.releaseGoneReceiptProcesses();
-        await this.cp.workerRetirement.reconcile();
-      });
       void this.runPeriodic("cto_canonical_switchover_settle", () => this.settleCanonicalSwitchovers());
-      // #1189 A2 — a task an unidentified worker orphan holds is told to the CEO once, with the machine check.
-      void this.runPeriodic("worker_orphan_routing", async () => {
-        routeUnreleasedWorkerOrphans(this.cp);
-      });
-      void this.runPeriodic("ownerless_stall_routing", async () => { routeCeoIncidents(this.cp); });
       // Open flow steps against their holders: whatever no trigger caught is queued here.
       void this.runPeriodic("work_step_delivery", async () => { this.cp.stepDelivery.deliverOpenSteps(); });
       void this.runPeriodic("work_tick", () => this.cp.workTick());
@@ -1764,18 +1215,10 @@ export class Daemon {
     watchdog.unref();
     this.#timers.push(watchdog);
 
-    const capacitySensor = setInterval(() => {
-      void this.runPeriodic("capacity_sensor", async () => {
-        // The sweep's own budget, not the startup one. This is the caller that must be allowed
-        // to finish: what it abandons is what goes stale, and stale capacity reads as uncovered.
-        await this.refreshCapacitySensors(
-          this.options.capacityRefreshBudgetMs ?? sweepBudgetMs(this.cp.providers.list().length),
-        );
-        await this.reconcileContinuity("periodic capacity sensor refresh");
-      });
-    }, capacityRefreshMs);
-    capacitySensor.unref();
-    this.#timers.push(capacitySensor);
+    // #1251 C-P1 — a retirement a stop interrupted is finished, on a timer of its own.
+    const retirements = setInterval(() => void this.runPeriodic("project_retirements", () => resumeRetirements(this.cp)), watchdogMs);
+    retirements.unref();
+    this.#timers.push(retirements);
 
     // #734 — the persisted doctor snapshot is kept current between restarts by a plain timer; `runPeriodic` catches and
     // backs off.
@@ -1817,76 +1260,6 @@ export class Daemon {
       delivery.unref();
       this.#timers.push(delivery);
     }
-  }
-
-  private installContinuityCoordinator(): void {
-    if (this.#continuityCoordinatorInstalled) return;
-    if (this.options.buzz) {
-      this.cp.continuity.attach({
-        buzz: { connect: (sessionId: string, purpose: string) => this.options.buzz!.connect(sessionId, purpose) },
-      });
-    }
-    this.cp.capacity.attach({
-      providerFailureContinuity: {
-        evaluate: (reason) => this.reconcileContinuity(reason),
-      },
-    });
-    this.#continuityCoordinatorInstalled = true;
-  }
-
-  private uninstallContinuityCoordinator(): void {
-    if (!this.#continuityCoordinatorInstalled) return;
-    // Before a daemon has the lock (or after it relinquishes it), capacity failure still
-    // refreshes the durable mode but cannot cause a second authority to switch bindings.
-    this.cp.capacity.attach({
-      providerFailureContinuity: { evaluate: (reason) => this.cp.continuity.evaluate(reason) },
-    });
-    this.#continuityCoordinatorInstalled = false;
-  }
-
-  /**
-   * PRD §14.2's structured local interface is daemon-owned evidence, not a static
-   * deployment artifact. Preserve the adapter's timestamp: manufacturing "now" here
-   * would let an old quota reading remain fresh forever.
-   */
-  /**
-   * The whole refresh is bounded, not just each probe inside it.
-   *
-   * `start()` awaits this, and the collectors spawn real provider CLIs — a `claude -p` that
-   * answers in two seconds here, an app-server handshake that answers in three. Multiply that
-   * by the providers and add a host where one of them is missing from PATH or is waiting on
-   * something, and the daemon produces no output at all while a supervisor decides it never
-   * started. That is a startup held hostage by a third-party binary.
-   *
-   * A budget makes the worst case a known one. Whatever did not answer is simply absent, and
-   * absent capacity is already handled: the doctor blocks on coverage, and the bootstrap park
-   * keeps the daemon alive and reachable while an operator or the periodic refresh supplies it.
-   * Failing to read a quota must never be the same event as failing to start.
-   */
-  private async refreshCapacitySensors(budgetMs?: number): Promise<void> {
-    const spendMs = budgetMs ?? this.options.capacityRefreshBudgetMs
-      ?? STARTUP_CAPACITY_REFRESH_BUDGET_MS;
-    let timer: NodeJS.Timeout | null = null;
-    const budget = new Promise<"BUDGET_SPENT">((resolve) => {
-      timer = setTimeout(() => resolve("BUDGET_SPENT"), spendMs);
-      timer.unref();
-    });
-    try {
-      const outcome = await Promise.race([this.refreshCapacitySensorsUnbounded(), budget]);
-      if (outcome === "BUDGET_SPENT") {
-        this.cp.audit.record({
-          kind: "CAPACITY_REFRESH_ABANDONED",
-          reasonCode: ReasonCode.CAPACITY_SENSOR_FILE_STALE,
-          evidence: { budgetMs: spendMs, pid: process.pid },
-        });
-      }
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
-  }
-
-  private async refreshCapacitySensorsUnbounded(): Promise<void> {
-    await this.cp.capacity.refresh(RefreshTrigger.DOCTOR_CAPACITY_REPORT);
   }
 
   /**
@@ -2099,28 +1472,15 @@ export class Daemon {
       pid: process.pid,
       startedAt: this.#startedAt,
       at: this.cp.clock.nowIso(),
-      continuityMode: this.cp.continuity.mode(),
       mode: "NORMAL",
       blockingFindings: [],
       startStall: this.#startStall,
-      // Whether work may run (`WorkReadiness`): `readyAt` is when the work this start held was first released, its
-      // deferred checks and the database's full integrity check having passed; null until then.
+      // `readyAt` is when this start's deferred checks and the database's full integrity check first passed; null until then.
       work: {
         readyAt: this.#workReadyAt,
         integrityVerified: this.cp.db.integrityVerified,
-        ...this.cp.workReadiness.snapshot(),
       },
       lockHeld: this.lock.held(),
-      runs: {
-        queued: this.cp.runs.list({ state: RunState.QUEUED }).length,
-        active: this.cp.runs.list({ state: RunState.ACTIVE }).length,
-        blocked: this.cp.runs.list({ state: RunState.BLOCKED }).length,
-        readyForCeo: this.cp.runs.list({ state: RunState.READY_FOR_CEO_REVIEW }).length,
-        ceoApproved: this.cp.runs.list({ state: RunState.CEO_APPROVED }).length,
-        merging: this.cp.runs.list({ state: RunState.MERGING }).length,
-        postMergeVerifying: this.cp.runs.list({ state: RunState.POST_MERGE_VERIFYING }).length,
-        blockedPostMerge: this.cp.runs.list({ state: RunState.BLOCKED_POST_MERGE }).length,
-      },
       lastReconcile: reconcile,
       outbox: this.cp.outbox.deliveryReadback(),
       // #734 — freshness-bounded, recomputed against the live clock on every write rather than
@@ -2292,7 +1652,6 @@ export class Daemon {
     // though a connection it still holds would keep the log beside the file.
     const serving = this.#serving;
     this.#serving = null;
-    this.cp.workReadiness.reset();
     serving?.integrity.abort();
     const settleMs = this.options.stopSettleMs ?? STOP_SETTLE_MS;
     const abandoned = await settleWithin(settleMs, [
@@ -2312,7 +1671,6 @@ export class Daemon {
     this.#integrityChecked = Promise.resolve();
     this.#startupChecks = Promise.resolve();
     this.#heldWork = Promise.resolve();
-    this.uninstallContinuityCoordinator();
     // Only its own: a successor that registered after this daemon keeps its supplier.
     this.cp.doctor.clearSupplementalFindings(this.#doctorSupplier);
     // ACP-WORKER-03 — a worker git process group it could not confirm empty (SIGKILL sent, members
@@ -2405,7 +1763,7 @@ const isOperatorMethod = (value: string): value is OperatorMethod =>
   (Object.values(OPERATOR_METHOD) as readonly string[]).includes(value);
 
 const isDoctorScope = (value: unknown): value is DoctorScope =>
-  ["system", "project", "cto", "run", "session", "capacity", "github", "worktree"].includes(value as string);
+  ["system", "project", "cto", "session"].includes(value as string);
 
 const isPlainRecord = (value: unknown): value is Record<string, unknown> => {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false;

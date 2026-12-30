@@ -8,7 +8,6 @@ import {
   deliverIncident,
   enqueueAdHocNotice,
   enqueueCeoNotice,
-  runEndedSince,
 } from "./ceo-incident-notices.ts";
 import { deriveHumanGate } from "../domain/blast-radius.ts";
 import { admitOwnerDecisionReason } from "./owner-decision-reason.ts";
@@ -66,6 +65,20 @@ import {
   type CandidateSnapshot,
   type SnapshotPathHistory,
 } from "../domain/candidate-snapshot.ts";
+
+/**
+ * The ended rule (`resolutionOf`, RUN_ENDED): the run is terminal and a RUN_TRANSITION followed `openedEventId`, so it
+ * ended since (cancelled, failed, completed). A run already terminal at that event, as BLOCKED_POST_MERGE is, did
+ * not. The latest such transition's event, or null. `ProductionGate.openEscalationOf` asks the same rule.
+ */
+export const runEndedSince = (db: Pick<Db, "get">, run: { runId: string; state: RunState }, openedEventId: number): number | null =>
+  isTerminal(run.state)
+    ? db.get<{ event_id: number }>(
+      `SELECT event_id FROM audit_events WHERE run_id = ? AND kind = 'RUN_TRANSITION' AND event_id > ?
+        ORDER BY event_id DESC LIMIT 1`,
+      [run.runId, openedEventId],
+    )?.event_id ?? null
+    : null;
 
 /** PRD §19.1 — what Hermes receives by default. */
 export interface ProductionReadyPacket {

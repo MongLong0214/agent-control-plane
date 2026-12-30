@@ -177,8 +177,6 @@ export interface HandoverStore {
 export interface CtoStateReader {
   projects(): CtoRecord[];
   project(projectId: string): CtoRecord | null;
-  /** The project's runs that are not finished, newest first. */
-  openRuns(projectId: string): Array<{ runId: string; state: string; kind: string }>;
   /** The ids of the CTO's Buzz messages still queued (PENDING, or SENT and never completed), oldest first. */
   queuedMessages?(projectId: string): string[];
   /** The shared one-CTO rule's scope for the role, from the database (`ctoRoleScope`), with what this run adds. */
@@ -1754,9 +1752,6 @@ export const openCtoState = async (databasePath: string): Promise<CtoStateReader
       const row = db.prepare(`SELECT project_id, name, retired_at FROM projects WHERE project_id = ?`).get(projectId) as ProjectRow | undefined;
       return row ? recordOf(db, row) : null;
     }),
-    openRuns: (projectId) => withDb((db) => (db.prepare(
-      `SELECT run_id AS runId, state, kind FROM runs WHERE (project_id = ? OR owner_role_key = ?) AND state NOT IN ('COMPLETED','FAILED','CANCELLED') ORDER BY created_at DESC, run_id LIMIT 10`)
-      .all(projectId, `PRIMARY_CTO:${projectId}`) as Array<{ runId: string; state: string; kind: string }>)),
     queuedMessages: (projectId) => withDb((db) => (db.prepare(
       `SELECT message_id AS id FROM outbox WHERE role_key = ? AND kind IN ('OWNER_MESSAGE','PEER_MESSAGE') AND status IN ('PENDING','SENT') ORDER BY created_at, rowid`)
       .all(`PRIMARY_CTO:${projectId}`) as Array<{ id: string }>).map((row) => row.id)),

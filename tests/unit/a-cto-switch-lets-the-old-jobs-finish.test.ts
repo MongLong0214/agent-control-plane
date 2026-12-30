@@ -205,7 +205,7 @@ describe("the old conversation finishes beside the new one", () => {
     const ports = {
       home: w.dir, stateDir: w.stateDir, databasePath: w.h.cp.config.databasePath, env: {},
       operator: { request: async () => allow(ReasonCode.OK, {}) },
-      state: { projects: () => [record], project: () => record, openRuns: () => [], roleScope: () => ({ projectId: w.projectId, conversationIds: [], checkouts: [], bound: [] }), pendingTransfer: () => null },
+      state: { projects: () => [record], project: () => record, roleScope: () => ({ projectId: w.projectId, conversationIds: [], checkouts: [], bound: [] }), pendingTransfer: () => null },
       run: (bin: string, args: readonly string[]) => (bin === "tmux" ? (w.tmux.push([...args]), { status: 0, stdout: "", stderr: "" }) : { status: 1, stdout: "", stderr: "" }),
       ctoProcesses: {} as CtoPorts["ctoProcesses"], startToken: processStartToken, kernelGone: () => false,
       signal: (target: number, signal: "SIGTERM") => { process.kill(target, signal); },

@@ -28,7 +28,6 @@ const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout
 interface HostProbes {
   checkHostResources(): Promise<Finding[]>;
   checkRepositories(): Promise<Finding[]>;
-  checkWorktrees(): Promise<Finding[]>;
 }
 
 const slowProbes = (h: Harness, repositories: () => Finding[] = () => []): string[] => {
@@ -36,7 +35,6 @@ const slowProbes = (h: Harness, repositories: () => Finding[] = () => []): strin
   const probes = h.cp.doctor as unknown as HostProbes;
   vi.spyOn(probes, "checkHostResources").mockImplementation(async () => { ran.push("host"); await sleep(PROBE_MS); return []; });
   vi.spyOn(probes, "checkRepositories").mockImplementation(async () => { ran.push("repositories"); await sleep(PROBE_MS); return repositories(); });
-  vi.spyOn(probes, "checkWorktrees").mockImplementation(async () => { ran.push("worktrees"); await sleep(PROBE_MS); return []; });
   vi.spyOn(h.cp.capacity, "refresh").mockResolvedValue([]);
   vi.spyOn(h.cp.continuity, "refreshRoleScopedCapacity").mockResolvedValue([]);
   return ran;
@@ -56,7 +54,7 @@ describe("a daemon start opens its doors before its host and git probes", () => 
       expect(tookMs, `start took ${Math.round(tookMs)} ms`).toBeLessThan(PROBE_MS);
       expect(ran).toEqual([]);
       await daemon.startupChecksSettled();
-      expect(ran).toEqual(["host", "repositories", "worktrees"]);
+      expect(ran).toEqual(["host", "repositories"]);
     } finally {
       await daemon.stop();
       h.cp.close();

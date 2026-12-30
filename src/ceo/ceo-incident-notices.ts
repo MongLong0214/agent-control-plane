@@ -4,10 +4,8 @@ import { ReasonCode } from "../core/reason-codes.ts";
 import type { AuditLog } from "../db/audit.ts";
 import type { Db } from "../db/database.ts";
 import { EVERY_REPOSITORY_REACHED, FAILURE_CLEARED_REPORT, PROBING_DOCTOR_REPORT } from "../doctor/probing-reports.ts";
-import { OWNERLESS_STALL_ROUTED, runProgressAt, statedWaitUntil } from "../doctor/watchdog.ts";
 import { OUTBOX_LIFECYCLE, type OutboxStatus, transition } from "../domain/lifecycles.ts";
-import { isTerminal } from "../domain/run-state.ts";
-import { Role, type RoleBinding, RunState, roleKeyFor } from "../domain/types.ts";
+import { Role, type RoleBinding, roleKeyFor } from "../domain/types.ts";
 import { ceoNoticeBacklogSql } from "../outbox/ceo-notification-route.ts";
 import { MessageKind, outboxDeliveryReadback } from "../outbox/envelope.ts";
 import type { Outbox, OutboxMessage } from "../outbox/outbox.ts";
@@ -59,6 +57,9 @@ export const enqueueCeoNotice = (
     kind: MessageKind.CEO_NOTIFICATION,
     payload: notice.payload,
   });
+
+/** The record a stall's delivery writes; its value is the one the watchdog wrote before step 4 removed it. */
+const OWNERLESS_STALL_ROUTED = "OWNERLESS_STALL_ROUTED";
 
 /**
  * The incident classes, one correlation per (subject, class): `ceo-incident:<class>:<subject>`.
@@ -173,9 +174,6 @@ const SENT_AGAIN = "|again";
 const episodePrefix = (incident: Incident): string => `${correlationOf(incident.cls, incident.subject)}|${incident.episode}|`;
 const deliveryKey = (incident: Incident, generation: number): string => `${episodePrefix(incident)}g${generation}`;
 
-/** The episode of a run-scoped incident: the run's latest progress, read where every detector reads it. */
-export const runEpisode = (db: Pick<Db, "get">, runId: string): string => runProgressAt(db, runId) ?? "no-progress";
-
 /**
  * What the CEO has of an incident:
  * - NOT_ENQUEUED: no notice exists; refused, unknown or never tried, and the next pass tries again;
@@ -274,14 +272,6 @@ const servingResolution = (db: Pick<Db, "get">, incident: Incident): Resolution 
 };
 
 /**
- * Whether the run progressed past `episode` (F3-1: its latest progress is no longer the one the episode names; for a
- * run stall counted from the end of a stated wait, whose episode is that end, the wait is no longer its stated one).
- * The one test of it, asked by `resolutionOf` and by the detector that settles a stall on it.
- */
-export const runProgressedPast = (db: Pick<Db, "get">, runId: string, episode: string): boolean =>
-  runEpisode(db, runId) !== episode && statedWaitUntil(db, runId) !== episode;
-
-/**
  * What is owed for something is accounted for by another record. Two statements carry it:
  * - H5-1 — an incident its detector does not settle on progress, stated in an episode whose notice an incident
  *   that does settle on it delivered (`deliverIncident` covering it): while that incident is open, progress alone
@@ -294,62 +284,6 @@ export const CEO_NOTIFICATION_COVERED = "CEO_NOTIFICATION_COVERED";
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
-
-/**
- * The RUN_TRANSITION that entered the run's current state, or null when its latest one did not. An agent-owned
- * wait is such an entry (`AgentWait.episode`, read here by `AgentOwnedWaits`): a run that leaves and comes back is
- * a new wait, so a wait has ended once its entry is no longer its run's current one (H6-1).
- */
-export const runStateEntry = (
-  db: Pick<Db, "get">,
-  run: { runId: string; state: string },
-): { eventId: number; at: string; evidence: Record<string, unknown> } | null => {
-  const entered = db.get<{ event_id: number; at: string; evidence_json: string }>(
-    `SELECT event_id, at, evidence_json FROM audit_events WHERE run_id = ? AND kind = 'RUN_TRANSITION'
-      ORDER BY event_id DESC LIMIT 1`,
-    [run.runId],
-  );
-  if (!entered) return null;
-  let evidence: unknown = null;
-  try {
-    evidence = JSON.parse(entered.evidence_json);
-  } catch {
-    evidence = null;
-  }
-  if (!isRecord(evidence) || evidence["to"] !== run.state) return null;
-  return { eventId: entered.event_id, at: entered.at, evidence };
-};
-
-/** One incident's statement of its episode: as it is asked, or as its delivery or CEO_NOTIFICATION_COVERED record carries it. */
-type Statement = Pick<Incident, "settlesOnProgress" | "waitEpisode">;
-
-/**
- * H7-1 — the one rule of whether a statement is still open once its run progressed past the episode, by the class of
- * the incident it states and not by which detector delivered the episode's notice: a watchdog stall
- * (`settlesOnProgress`) is closed by that progress; an agent-owned wait's escalation is open while its wait
- * (`waitEpisode`) is the run's current state entry, `openWait` (null: none is open, H6-1); a statement that names
- * neither stays open, since nothing here reads its end.
- */
-const openOnProgress = (statement: Statement, openWait: number | null): boolean =>
-  statement.settlesOnProgress !== true && (statement.waitEpisode === undefined || statement.waitEpisode === openWait);
-
-/**
- * Whether a recorded statement of the incident's episode is still open (`openOnProgress`): a delivery record of the
- * episode (one per notice of it) or a CEO_NOTIFICATION_COVERED record. A notice stands for every incident stated in
- * its episode, the one that delivered it and each one it covered since, so progress resolves it only when none of
- * them is open.
- */
-const episodeHeldOpenOnProgress = (db: Pick<Db, "all">, incident: Incident, runId: string, openWait: number | null): boolean =>
-  db.all<{ settles: number; waitEpisode: unknown }>(
-    `SELECT json_extract(evidence_json, '$.settlesOnProgress') IS 1 AS settles,
-            json_extract(evidence_json, '$.waitEpisode') AS waitEpisode
-       FROM audit_events WHERE run_id = ? AND kind IN (?, ?)
-       AND json_extract(evidence_json, '$.correlation') = ? AND json_extract(evidence_json, '$.episode') = ?`,
-    [runId, CLASS_RULES[incident.cls].record, CEO_NOTIFICATION_COVERED, correlationOf(incident.cls, incident.subject), incident.episode],
-  ).some((row) => openOnProgress({
-    ...(row.settles === 1 ? { settlesOnProgress: true } : {}),
-    ...(typeof row.waitEpisode === "number" ? { waitEpisode: row.waitEpisode } : {}),
-  }, openWait));
 
 export interface NoticeDelivery {
   state: NoticeState;
@@ -382,28 +316,6 @@ const deliveriesOf = (db: Pick<Db, "all">, incident: Incident): NoticeStatus["de
 };
 
 /**
- * The ended rule (`resolutionOf`, RUN_ENDED): the run is terminal and a RUN_TRANSITION followed `openedEventId`, so it
- * ended since (cancelled, failed, completed). A run already terminal at that event, as BLOCKED_POST_MERGE is, did
- * not. The latest such transition's event, or null. `ProductionGate.openEscalationOf` asks the same rule.
- */
-export const runEndedSince = (db: Pick<Db, "get">, run: { runId: string; state: RunState }, openedEventId: number): number | null =>
-  isTerminal(run.state)
-    ? db.get<{ event_id: number }>(
-      `SELECT event_id FROM audit_events WHERE run_id = ? AND kind = 'RUN_TRANSITION' AND event_id > ?
-        ORDER BY event_id DESC LIMIT 1`,
-      [run.runId, openedEventId],
-    )?.event_id ?? null
-    : null;
-
-/** The audit event a run's incident opened with: its own (`openedEventId`), else its episode's first delivery record. */
-const incidentOpenedEventId = (db: Pick<Db, "get">, incident: Incident & { runId: string }): number | null =>
-  incident.openedEventId ?? db.get<{ event_id: number | null }>(
-    `SELECT MIN(event_id) AS event_id FROM audit_events WHERE run_id = ? AND kind = ?
-       AND json_extract(evidence_json, '$.correlation') = ? AND json_extract(evidence_json, '$.episode') = ?`,
-    [incident.runId, CLASS_RULES[incident.cls].record, correlationOf(incident.cls, incident.subject), incident.episode],
-  )?.event_id ?? null;
-
-/**
  * The one definition of an incident's resolution, asked by every path that would hand its notice to a CEO:
  * `deliverIncident` before it delivers, `retryDeferredNotices` before it retries, and the outbox
  * (`withdrawResolvedNotices`) before it carries a notice to a CEO it was not addressed to. An incident about
@@ -426,25 +338,6 @@ const incidentOpenedEventId = (db: Pick<Db, "get">, incident: Incident & { runId
 export const resolutionOf = (db: Pick<Db, "get" | "all">, incident: Incident): Resolution | null => {
   if (isDaemonStartIncident(incident)) return daemonStartResolution(db, incident);
   if (isServingIncident(incident)) return servingResolution(db, incident);
-  if (incident.runId === null || incident.subject !== incident.runId) return null;
-  const run = db.get<{ state: RunState }>(`SELECT state FROM runs WHERE run_id = ?`, [incident.runId]);
-  if (!run) return { kind: "RUN_GONE", eventId: null };
-  const opened = incidentOpenedEventId(db, { ...incident, runId: incident.runId });
-  if (opened === null) return null;
-  const decided = db.get<{ event_id: number }>(
-    `SELECT event_id FROM audit_events WHERE run_id = ? AND kind = 'CEO_DECISION' AND event_id > ?
-      ORDER BY event_id LIMIT 1`,
-    [incident.runId, opened],
-  );
-  if (decided) return { kind: "CEO_DECISION", eventId: decided.event_id };
-  const ended = runEndedSince(db, { runId: incident.runId, state: run.state }, opened);
-  if (ended !== null) return { kind: "RUN_ENDED", eventId: ended };
-  if (runProgressedPast(db, incident.runId, incident.episode)) {
-    const openWait = runStateEntry(db, { runId: incident.runId, state: run.state })?.eventId ?? null;
-    if (!openOnProgress(incident, openWait) && !episodeHeldOpenOnProgress(db, incident, incident.runId, openWait)) {
-      return { kind: "RUN_PROGRESSED", eventId: null };
-    }
-  }
   return null;
 };
 
@@ -587,16 +480,11 @@ interface NoticeRequest {
  * an audit event (a claim's, a message's).
  */
 export interface NoticeConclusion {
-  kind: "CEO_DECISION" | "RUN_ENDED" | "CLAIM_EXPIRED" | "MESSAGE_ACKED";
+  kind: "MESSAGE_ACKED";
   eventId: number | null;
-  runState?: string;
-  claimId?: string;
   ackedMessageId?: string;
   ackedAt?: string;
 }
-
-/** The run states that end a run. BLOCKED_POST_MERGE is terminal but waits on recovery, so it ends nothing. */
-export const ENDED_RUN_STATES: ReadonlySet<string> = new Set<string>([RunState.COMPLETED, RunState.FAILED, RunState.CANCELLED]);
 
 interface NoticeRow {
   message_id: string; idempotency_key: string; run_id: string | null; role_key: string; target_session_id: string;
@@ -604,60 +492,6 @@ interface NoticeRow {
   status: OutboxMessage["status"]; reason_code: string | null; attempts: number; failure_class: OutboxMessage["failureClass"];
   payload_json: string;
 }
-
-/**
- * The escalation a TRUE_ESCALATION notice that names none was written for: the shape `ProductionGate.openEscalation`
- * wrote before its notice named its escalation, the CTO_ESCALATION record, then the notice (`enqueueAdHocNotice`, keyed
- * by its payload's digest) and its CEO_NOTIFICATION record, which names neither. A retarget (`Outbox.retargetOrReject`,
- * `adoptHolderMessages`, the CEO readdress) moves that row in place, its id, key and body kept, so it is still the notice
- * written then. The link is restored only through that write: the one such CEO_NOTIFICATION record of its run whose own
- * fields, with the notice's `whyItMatters` (the one field it leaves out), give the key's digest; and the run's audit event
- * immediately before it, past those the enqueue wrote about the notice itself (naming its id), a CTO_ESCALATION, the only
- * one of the run whose fields give that digest too. A link missing, cut by the audit or shared by two of them: null, and
- * nothing here settles the notice.
- */
-const escalationWrittenWith = (
-  db: Pick<Db, "get" | "all">,
-  row: NoticeRow,
-  payload: Record<string, unknown>,
-): { escalationId: number; writtenWith: number } | null => {
-  const keyPrefix = `notify:${NotificationKind.TRUE_ESCALATION}:${row.run_id}:`;
-  if (row.run_id === null || payload["notification"] !== NotificationKind.TRUE_ESCALATION
-      || !row.idempotency_key.startsWith(keyPrefix)) return null;
-  const keyDigest = row.idempotency_key.slice(keyPrefix.length);
-  const keyed = (evidenceJson: string): boolean => {
-    let evidence: unknown;
-    try {
-      evidence = JSON.parse(evidenceJson);
-    } catch {
-      return false;
-    }
-    if (!isRecord(evidence)) return false;
-    const { notification: _notification, ...fields } = evidence;
-    return digestOf({ ...fields, whyItMatters: payload["whyItMatters"] }) === keyDigest;
-  };
-  const only = (rows: Array<{ event_id: number; evidence_json: string }>): number | null => {
-    const matched = rows.filter((candidate) => keyed(candidate.evidence_json));
-    return matched.length === 1 ? matched[0]!.event_id : null;
-  };
-  const record = only(db.all(
-    `SELECT event_id, evidence_json FROM audit_events WHERE run_id = ? AND kind = 'CEO_NOTIFICATION'
-       AND json_extract(evidence_json, '$.messageId') IS NULL AND json_extract(evidence_json, '$.notification') = ?`,
-    [row.run_id, NotificationKind.TRUE_ESCALATION],
-  ));
-  if (record === null) return null;
-  const escalationId = only(db.all(
-    `SELECT event_id, evidence_json FROM audit_events WHERE run_id = ? AND kind = 'CTO_ESCALATION'`,
-    [row.run_id],
-  ));
-  const before = db.get<{ event_id: number }>(
-    `SELECT event_id FROM audit_events WHERE run_id = ? AND event_id < ?
-       AND json_extract(evidence_json, '$.messageId') IS NOT ?
-     ORDER BY event_id DESC LIMIT 1`,
-    [row.run_id, record, row.message_id],
-  );
-  return escalationId !== null && before?.event_id === escalationId ? { escalationId, writtenWith: record } : null;
-};
 
 const requestOf = (db: Pick<Db, "get" | "all">, row: NoticeRow): { request: NoticeRequest; incident: Incident | null } | null => {
   let parsed: unknown;
@@ -675,13 +509,11 @@ const requestOf = (db: Pick<Db, "get" | "all">, row: NoticeRow): { request: Noti
   const incident = incidentOfNotice(row.run_id, row.payload_json);
   const escalationId = typeof payload["escalationId"] === "number" ? payload["escalationId"]
     : incident?.cls === IncidentClass.CTO_ESCALATION && /^\d+$/.test(incident.episode) ? Number(incident.episode) : undefined;
-  const written = escalationId === undefined && incident === null ? escalationWrittenWith(db, row, payload) : null;
   const [candidateSnapshotDigest, stall, resource, since] = [text("candidateSnapshotDigest"), text("stall"), text("resource"), text("since")];
   const request: NoticeRequest = {
     notification: text("notification") ?? null,
     runId: row.run_id,
     ...(escalationId !== undefined ? { escalationId } : {}),
-    ...(written !== null ? { escalationId: written.escalationId, writtenWith: written.writtenWith } : {}),
     ...(candidateSnapshotDigest !== undefined ? { candidateSnapshotDigest } : {}),
     ...(stall !== undefined ? { stall } : {}),
     ...(resource !== undefined ? { resource } : {}),
@@ -691,76 +523,6 @@ const requestOf = (db: Pick<Db, "get" | "all">, row: NoticeRow): { request: Noti
       : {}),
   };
   return { request, incident };
-};
-
-/**
- * The record a notice that is no incident's was written with, in the same transaction, so the request it was written
- * for is the one open then and never one opened after it. Bound by identity, never by descriptive text (the audit cuts
- * long strings): a wait's deadline-step notice's AGENT_WAIT_DEADLINE, which names the wait it is for (`episode`, the
- * RUN_TRANSITION that entered it); a review re-delivery's CEO_REVIEW_REDELIVERED; or a review packet's CEO_NOTIFICATION
- * (`ProductionGate.buildPacket`), the latest naming the notice, since an identical later packet is written as that same
- * notice. A packet record written before it named its notice is matched by the digest the notice's idempotency key is
- * built from, computed over the record's own fields: a field the audit cut never matches. Null when there is none.
- * (The kind names are `AgentOwnedWaits`', whose module reads this one.)
- */
-const noticeWrittenWith = (db: Pick<Db, "get" | "all">, row: NoticeRow, request: NoticeRequest): { eventId: number; waitEpisode: number | null } | null => {
-  const named = db.get<{ event_id: number; kind: string; episode: unknown }>(
-    `SELECT event_id, kind, json_extract(evidence_json, '$.episode') AS episode FROM audit_events
-      WHERE run_id = ? AND kind IN ('AGENT_WAIT_DEADLINE', 'CEO_REVIEW_REDELIVERED', 'CEO_NOTIFICATION')
-        AND json_extract(evidence_json, '$.messageId') = ?
-      ORDER BY event_id DESC LIMIT 1`,
-    [row.run_id, row.message_id],
-  );
-  if (named) {
-    return { eventId: named.event_id, waitEpisode: named.kind === "AGENT_WAIT_DEADLINE" && typeof named.episode === "number" ? named.episode : null };
-  }
-  const packetKey = `notify:${NotificationKind.READY_FOR_CEO_REVIEW}:${row.run_id}:`;
-  if (request.notification !== NotificationKind.READY_FOR_CEO_REVIEW || request.candidateSnapshotDigest === undefined
-      || !row.idempotency_key.startsWith(packetKey)) return null;
-  const keyDigest = row.idempotency_key.slice(packetKey.length);
-  for (const packet of db.all<{ event_id: number; evidence_json: string }>(
-    `SELECT event_id, evidence_json FROM audit_events WHERE run_id = ? AND kind = 'CEO_NOTIFICATION'
-       AND json_extract(evidence_json, '$.messageId') IS NULL AND json_extract(evidence_json, '$.notification') = ?
-       AND json_extract(evidence_json, '$.candidateSnapshotDigest') = ?
-     ORDER BY event_id DESC`,
-    [row.run_id, NotificationKind.READY_FOR_CEO_REVIEW, request.candidateSnapshotDigest],
-  )) {
-    let evidence: unknown;
-    try {
-      evidence = JSON.parse(packet.evidence_json);
-    } catch {
-      continue;
-    }
-    if (!isRecord(evidence)) continue;
-    const { goal, candidateSnapshotDigest, humanGate } = evidence;
-    if (digestOf({ goal, candidateSnapshotDigest, humanGate }) === keyDigest) return { eventId: packet.event_id, waitEpisode: null };
-  }
-  return null;
-};
-
-/**
- * The audit event the notice's exact request opened with, as it stood when the notice was written, so what concluded it
- * is ordered after it by durable event order, never by wall-clock time and never against a request opened after the
- * notice: its escalation (the CTO_ESCALATION event), its incident's opening (`incidentOpenedEventId`), the wait a
- * deadline-step notice names, or the RUN_TRANSITION that put its candidate up for review last before the notice was
- * written (`noticeWrittenWith`; the same candidate up for review again later is a new request). Null for a notice whose
- * request none of them tells: nothing here settles it.
- */
-const requestOpenedEventId = (db: Pick<Db, "get" | "all">, row: NoticeRow, request: NoticeRequest, incident: Incident | null): number | null => {
-  const runId = row.run_id;
-  if (runId === null) return null;
-  if (request.escalationId !== undefined) return request.escalationId;
-  if (incident !== null) return incident.subject === runId ? incidentOpenedEventId(db, { ...incident, runId }) : null;
-  const written = noticeWrittenWith(db, row, request);
-  if (written === null) return null;
-  if (written.waitEpisode !== null) return written.waitEpisode;
-  if (request.notification !== NotificationKind.READY_FOR_CEO_REVIEW || request.candidateSnapshotDigest === undefined) return null;
-  return db.get<{ event_id: number }>(
-    `SELECT event_id FROM audit_events WHERE run_id = ? AND kind = 'RUN_TRANSITION' AND event_id <= ?
-       AND json_extract(evidence_json, '$.to') = ? AND json_extract(evidence_json, '$.candidateSnapshotDigest') = ?
-     ORDER BY event_id DESC LIMIT 1`,
-    [runId, written.eventId, RunState.READY_FOR_CEO_REVIEW, request.candidateSnapshotDigest],
-  )?.event_id ?? null;
 };
 
 /**
@@ -780,32 +542,6 @@ const requestOpenedEventId = (db: Pick<Db, "get" | "all">, row: NoticeRow, reque
  */
 const conclusionOf = (db: Pick<Db, "get" | "all">, row: NoticeRow, request: NoticeRequest, incident: Incident | null): NoticeConclusion | null => {
   const concluded = ((): NoticeConclusion | null => {
-    const runId = row.run_id;
-    const opened = requestOpenedEventId(db, row, request, incident);
-    if (runId !== null && request.escalationId !== undefined) {
-      const decided = db.get<{ event_id: number }>(
-        `SELECT event_id FROM audit_events WHERE run_id = ? AND kind = 'CEO_DECISION'
-           AND json_extract(evidence_json, '$.escalation') = 1 AND json_extract(evidence_json, '$.escalationId') = ?
-         ORDER BY event_id LIMIT 1`,
-        [runId, request.escalationId],
-      );
-      if (decided) return { kind: "CEO_DECISION", eventId: decided.event_id };
-    }
-    if (runId !== null && opened !== null && request.notification === NotificationKind.READY_FOR_CEO_REVIEW
-        && request.candidateSnapshotDigest !== undefined) {
-      const decided = db.get<{ event_id: number }>(
-        `SELECT event_id FROM audit_events WHERE run_id = ? AND kind = 'CEO_DECISION' AND event_id > ?
-           AND json_extract(evidence_json, '$.decision') IS NOT NULL
-           AND json_extract(evidence_json, '$.candidateSnapshotDigest') = ?
-         ORDER BY event_id LIMIT 1`,
-        [runId, opened, request.candidateSnapshotDigest],
-      );
-      if (decided) return { kind: "CEO_DECISION", eventId: decided.event_id };
-    }
-    if (incident?.cls === IncidentClass.RUN_STALLED && request.stall === "claim" && request.resource !== undefined) {
-      const claim = db.get<{ status: string }>(`SELECT status FROM resource_claims WHERE claim_id = ? AND run_id IS ?`, [request.resource, runId]);
-      if (claim?.status === "EXPIRED") return { kind: "CLAIM_EXPIRED", eventId: null, claimId: request.resource };
-    }
     if (incident?.cls === IncidentClass.DELIVERY_STALLED && request.stall === "outbox" && request.resource !== undefined && request.since !== undefined) {
       const acked = db.get<{ role_key: string; acked_at: string }>(
         `SELECT role_key, acked_at FROM outbox WHERE message_id = ? AND status = 'ACKED' AND acked_at IS NOT NULL`,
@@ -817,15 +553,8 @@ const conclusionOf = (db: Pick<Db, "get" | "all">, row: NoticeRow, request: Noti
       );
       if (acked && !waiting) return { kind: "MESSAGE_ACKED", eventId: null, ackedMessageId: request.resource, ackedAt: acked.acked_at };
     }
-    if (runId !== null && opened !== null) {
-      const run = db.get<{ state: RunState }>(`SELECT state FROM runs WHERE run_id = ?`, [runId]);
-      const ended = run && ENDED_RUN_STATES.has(run.state) ? runEndedSince(db, { runId, state: run.state }, opened) : null;
-      if (run && ended !== null) return { kind: "RUN_ENDED", eventId: ended, runState: run.state };
-    }
     return null;
   })();
-  if (concluded === null) return null;
-  if (incident !== null && incident.runId !== null && incident.subject === incident.runId && resolutionOf(db, incident) === null) return null;
   return concluded;
 };
 
@@ -901,23 +630,6 @@ const covered = (
   state: NoticeState,
   messageId: string | null,
 ): Decision<NoticeDelivery> => {
-  if (
-    incident.settlesOnProgress !== true && incident.runId !== null && incident.subject === incident.runId
-    && !episodeHeldOpenOnProgress(ports.db, incident, incident.runId, incident.waitEpisode ?? null)
-  ) {
-    const recorded = ports.audit.record({
-      kind: CEO_NOTIFICATION_COVERED,
-      runId: incident.runId,
-      evidence: {
-        incidentClass: incident.cls,
-        correlation: correlationOf(incident.cls, incident.subject),
-        episode: incident.episode,
-        messageId,
-        ...(incident.waitEpisode !== undefined ? { waitEpisode: incident.waitEpisode } : {}),
-      },
-    });
-    if (!recorded.allowed) return recorded as unknown as Decision<NoticeDelivery>;
-  }
   return allow(ReasonCode.OUTBOX_DUPLICATE_SUPPRESSED, { state, messageId, created: false, redelivery: false });
 };
 

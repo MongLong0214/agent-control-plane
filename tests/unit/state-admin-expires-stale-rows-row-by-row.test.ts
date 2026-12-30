@@ -100,7 +100,7 @@ describe("agentcpd-state expire-stale", () => {
     expect(byId(rows, ids.elsewhere)).toMatchObject({ verdict: "KEEP", reason: "NO_PROOF_OF_RECEIPT" });
   });
 
-  it("expires a CEO notice whose incident is resolved or whose content was delivered later, and keeps the rest", () => {
+  it("expires a CEO notice whose content was delivered later, and keeps the rest", () => {
     const { core, insert } = setup();
     const stale = { notification: "CRITICAL_SYSTEM_FAILURE", code: "BUZZ_MENTION_SUBSCRIBER_STALE", roleKey: "PRIMARY_CTO:a" };
     const delivered = insert({ kind: "CEO_NOTIFICATION", status: "PENDING", createdAt: "2026-11-15T03:02:55.522Z",
@@ -109,17 +109,11 @@ describe("agentcpd-state expire-stale", () => {
       payload: { ...stale, quietSeconds: 120 } });
     const undelivered = insert({ kind: "CEO_NOTIFICATION", status: "PENDING", createdAt: "2026-11-15T03:02:55.600Z",
       roleKey: "CEO", generation: 26, payload: { ...stale, roleKey: "PRIMARY_CTO:b" } });
-    // An incident about a run that no longer exists is resolved (RUN_GONE).
-    const resolved = insert({ kind: "CEO_NOTIFICATION", status: "PENDING", createdAt: "2026-11-17T01:48:40.894Z",
-      roleKey: "CEO", generation: 26, runId: "run_gone",
-      payload: { notification: "CRITICAL_SYSTEM_FAILURE", incidentClass: "RUN_STALLED",
-        correlation: "ceo-incident:RUN_STALLED:run_gone", episode: "2026-11-16T23:47:45.864Z" } });
     const late = insert({ kind: "CEO_NOTIFICATION", status: "PENDING", createdAt: "2026-12-02T00:00:00.000Z",
       roleKey: "CEO", generation: 26, payload: { ...stale, roleKey: "PRIMARY_CTO:c" } });
     const rows = classifyStaleRows(core.db, { events: [], superseded: new Map() });
     expect(byId(rows, delivered)).toMatchObject({ batch: "CEO_NOTICE", verdict: "EXPIRE", reason: "SAME_CONTENT_DELIVERED" });
     expect(byId(rows, undelivered)).toMatchObject({ verdict: "KEEP", reason: "UNDELIVERED" });
-    expect(byId(rows, resolved)).toMatchObject({ verdict: "EXPIRE", reason: "INCIDENT_RESOLVED", proof: { resolvedBy: "RUN_GONE" } });
     expect(byId(rows, late)).toBeUndefined();
   });
 

@@ -307,11 +307,9 @@ describe("canonical self-claim activation is an atomic pre-effect daemon contrac
     );
     expect(result.stdout, diagnostics).toContain('"doctorStatus": "DEGRADED"');
     expect(result.stdout, diagnostics).toContain('"blockingFindings": []');
-    // The premise: both availability findings were in the startup report, neither blocking. The start
-    // measures no capacity before its doors open, so its coverage finding is NOT_MEASURED; the measurement
-    // taken after it may already have reported NO_VALID_COVERAGE by the time this is read. Either is non-blocking.
+    // The premise: the dead CTO's availability finding was in the startup report, not blocking. The doctor reads no
+    // capacity any more, so no coverage finding is expected.
     expect(result.stdout, diagnostics).toContain("CTO_BINDING_POINTS_AT_DEAD_SESSION/ERROR/nonblocking");
-    expect(result.stdout, diagnostics).toMatch(/ROLE_COVERAGE_(NOT_MEASURED\/WARN|NO_VALID_COVERAGE\/ERROR)\/nonblocking/);
     expectNoResidue(result, diagnostics);
   }, 40_000);
 });

@@ -1,8 +1,6 @@
 import { readBuzzSubscriberConfig } from "./buzz-mention-subscriber.ts";
 import { watchSubscriberConfig } from "./subscriber-config-watch.ts";
 import { CanonicalSessionRegistry } from "../registry/canonical-session-registry.ts";
-import { ProvisionedSessionRuntime } from "../runtime/provisioned-session-runtime.ts";
-import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { basename, dirname } from "node:path";
 import type { ControlPlane } from "../app/control-plane.ts";
@@ -31,34 +29,20 @@ import { HOLDER_CLAIMED_KIND_SQL, outboxDeliveryReadback } from "../outbox/outbo
 /** #1449 — the daemon's Buzz wiring: mention admission, the subscriber, message ingress and room checks, over the composition root. */
 
 /**
- * #246 C1b — one wake, routed by who holds the role now: a provisioned session's headless runtime
- * runs (or coalesces) a turn of its conversation; a PRIMARY_CTO's window has its channel rung
- * (#1441); anyone else is not written to at all and reads its own mail. A wake names what it is
- * for, so the runtime can refuse one it already ran; a wake that names nothing is its own trigger.
- * `ring` names the rows to ring the window for when they are not `ids` (an owner message's wake
- * names no runtime trigger, but its row).
+ * One wake, routed by who holds the role now: a PRIMARY_CTO's window has its channel rung (#1441); anyone else is not
+ * written to at all and reads its own mail. `ring` names the rows to ring the window for when they are not `ids` (an
+ * owner message's wake names no trigger, but its row).
  */
 export const wakeRoleHolder = async (
-  cp: Pick<ControlPlane, "bindings" | "sessionRuntime" | "config">,
+  cp: Pick<ControlPlane, "bindings" | "config">,
   roleKey: string,
   cause: { kind: string; ids: readonly string[]; ring?: readonly string[]; stillAdmissible?: () => boolean; served?: () => boolean },
 ): Promise<Decision<void>> => {
   const holder = cp.bindings.active(roleKey);
-  // Only a run's BOOTSTRAP_CTO is driven here. Nothing is written into any other session: a PRIMARY_CTO's channel is rung
-  // and reads the rows from the daemon's records itself (`windowBacklog`), and the row waits durably either way.
-  if (!holder || !ProvisionedSessionRuntime.drives(holder.role)) {
-    if (holder?.role === Role.PRIMARY_CTO && holder.projectId !== null) ringWindow(cp.config.databasePath, holder.projectId, cause.ring ?? cause.ids);
-    return allow(ReasonCode.OK, undefined);
-  }
-  const ids = cause.ids.length > 0 ? cause.ids : [`${cause.kind}:${randomUUID()}`];
-  const woke = cp.sessionRuntime.wake(roleKey, ids.map((id) => ({
-    id,
-    kind: cause.kind,
-    // A mention's gate rides with its trigger to the runtime's final check before the provider call.
-    ...(cause.stillAdmissible === undefined ? {} : { stillAdmissible: cause.stillAdmissible }),
-    ...(cause.served === undefined ? {} : { served: cause.served }),
-  })));
-  return woke.allowed ? allow(ReasonCode.OK, undefined) : (woke as Decision<void>);
+  // Nothing is written into any session: a PRIMARY_CTO's channel is rung and reads the rows from the daemon's records
+  // itself (`windowBacklog`), and the row waits durably either way.
+  if (holder?.role === Role.PRIMARY_CTO && holder.projectId !== null) ringWindow(cp.config.databasePath, holder.projectId, cause.ring ?? cause.ids);
+  return allow(ReasonCode.OK, undefined);
 };
 
 /**
@@ -132,7 +116,7 @@ export interface LocalBuzzMessageIngress {
  * would turn a session that is CTO of two projects into an unambiguous single answer whenever
  * only one of them had a peer — the ambiguity would disappear at exactly the moment it matters.
  */
-const MENTIONABLE_ROLES: readonly Role[] = [Role.CEO, Role.PRIMARY_CTO, Role.BOOTSTRAP_CTO];
+const MENTIONABLE_ROLES: readonly Role[] = [Role.CEO, Role.PRIMARY_CTO];
 
 /**
  * `p` tag → role, through the two things that already know the answer.
@@ -1554,11 +1538,6 @@ export const currentBindingsForRoles = (cp: ControlPlane, roles: readonly Role[]
       for (const project of cp.projects.list()) {
         const cto = cp.bindings.activePrimaryCto(project.projectId);
         if (cto) out.push(cto);
-      }
-    } else if (role === Role.BOOTSTRAP_CTO) {
-      for (const run of cp.runs.list()) {
-        const bootstrap = cp.bindings.active(roleKeyFor(Role.BOOTSTRAP_CTO, { runId: run.runId }));
-        if (bootstrap) out.push(bootstrap);
       }
     }
   }

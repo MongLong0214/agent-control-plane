@@ -8,6 +8,7 @@ import { promisify } from "node:util";
 import { CHILD_BUDGET_MS } from "../helpers/bounded-sync-child.ts";
 import { createOperatorClient, dispatch } from "../../src/cli/agentctl.ts";
 import { OPERATOR_METHOD } from "../../src/daemon/daemon.ts";
+import { enqueueAdHocNotice, NotificationKind } from "../../src/ceo/ceo-incident-notices.ts";
 import {
   startOperatorSocket,
   startDaemonOperatorSocket,
@@ -15,15 +16,8 @@ import {
 } from "../../src/daemon/agentcpd.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
 import { allow } from "../../src/core/errors.ts";
-import { cleanupTempDirs, gitSync, tempDir } from "../helpers/fixtures.ts";
-import {
-  makeStartedOperator,
-  makeHarness,
-  TEST_OWNER,
-  TEST_MCP_TOKEN,
-  TEST_OPERATOR_TOKEN,
-  registerFixtureProject,
-} from "../helpers/harness.ts";
+import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
+import { makeStartedOperator, makeHarness, type StartedOperator, TEST_OWNER, TEST_MCP_TOKEN, TEST_OPERATOR_TOKEN } from "../helpers/harness.ts";
 
 afterAll(cleanupTempDirs);
 
@@ -40,6 +34,13 @@ const adoptionConfig = () => ({
   ACP_HERMES_EXECUTOR_RUNTIME_IDENTITY: "hermes-runtime:test",
   ACP_HERMES_GATEWAY_API_KEY: "fixture-gateway-key",
 });
+
+/** One CEO notice that failed a delivery attempt and has not expired: what `retry_outbox` resets. The started operator's CEO is bound. */
+const retryableRow = (harness: StartedOperator["harness"]): void => {
+  const queued = enqueueAdHocNotice(harness.cp, NotificationKind.CRITICAL_SYSTEM_FAILURE, null, { whyItMatters: "a row to retry" });
+  if (!queued.allowed) throw new Error(queued.message);
+  harness.cp.db.run(`UPDATE outbox SET attempts = 1 WHERE kind = 'CEO_NOTIFICATION'`);
+};
 
 describe("daemon-owned Hermes incumbent adoption", () => {
 
@@ -440,7 +441,7 @@ describe("authenticated operator socket (#393/#405)", () => {
         requestId: "forged-repair",
         method: "repair.execute",
         params: {
-          operationId: "prune_orphan_worktrees",
+          operationId: "retry_outbox",
           parameters: {},
           owner: true,
           actor: TEST_OWNER.actor,
@@ -463,13 +464,9 @@ describe("authenticated operator socket (#393/#405)", () => {
   it("mints and admits the exact owner receipt in the daemon before executing repair", async () => {
     const running = await makeStartedOperator();
     try {
-      await registerFixtureProject(running.harness);
-      gitSync(running.harness.repoPath, [
-        "-c", "core.hooksPath=/dev/null", "worktree", "add", "--detach",
-        join(running.harness.root, "worktrees", "operator-owner-orphan"), "HEAD",
-      ]);
+      retryableRow(running.harness);
       const client = createOperatorClient({ socketPath: running.socketPath, token: OPERATOR_TOKEN });
-      const code = await dispatch(client, "repair", ["execute", "prune_orphan_worktrees"], true);
+      const code = await dispatch(client, "repair", ["execute", "retry_outbox"], true);
 
       expect(code).toBe(0);
       expect(running.harness.cp.audit.byKind("INGRESS_ADMITTED")).toHaveLength(1);
@@ -483,11 +480,7 @@ describe("authenticated operator socket (#393/#405)", () => {
     const running = await makeStartedOperator();
     const isolatedHome = tempDir("acp-operator-owner-cli-home-");
     try {
-      await registerFixtureProject(running.harness);
-      gitSync(running.harness.repoPath, [
-        "-c", "core.hooksPath=/dev/null", "worktree", "add", "--detach",
-        join(running.harness.root, "worktrees", "operator-owner-cli-orphan"), "HEAD",
-      ]);
+      retryableRow(running.harness);
       const cli = await new Promise<{ error: Error | null; stdout: string; stderr: string }>((resolve) => {
         execFileCallback(
           process.execPath,
@@ -496,7 +489,7 @@ describe("authenticated operator socket (#393/#405)", () => {
             join(process.cwd(), "src/cli/agentctl.ts"),
             "repair",
             "execute",
-            "prune_orphan_worktrees",
+            "retry_outbox",
             "--owner",
           ],
           {
@@ -518,7 +511,7 @@ describe("authenticated operator socket (#393/#405)", () => {
       expect(cli.error).toBeNull();
       expect(cli.stderr).toBe("");
       expect(JSON.parse(cli.stdout) as { operationId?: unknown; authorizedBy?: unknown }).toMatchObject({
-        operationId: "prune_orphan_worktrees",
+        operationId: "retry_outbox",
         authorizedBy: "OWNER",
       });
       expect(running.harness.cp.audit.byKind("INGRESS_ADMITTED")).toHaveLength(1);
