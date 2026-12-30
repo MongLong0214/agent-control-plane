@@ -505,9 +505,9 @@ describe("the board (PRD §13.18)", () => {
     const dir = tempDir("acp-board-paste-");
     // The pasted line, with agentctl replaced by one that prints its arguments, one a line.
     const printed = execFileSync("/bin/sh", ["-c", line.slice(line.indexOf("agentctl work add ")).replace("agentctl work add ", "printf '%s\\n' ")], { cwd: dir, encoding: "utf8" });
-    expect(printed.split("\n").slice(0, 3)).toEqual([title, "--project", "name-p1"]);
+    expect(printed.split("\n").slice(0, 3)).toEqual([title, "--project", "p1"]);
     expect(readdirSync(dir)).toEqual([]);
-    expect(h.source.brief().text).toContain("(agentctl board 'name-p1')");
+    expect(h.source.brief().text).toContain("(agentctl board 'p1')");
   });
 
   it("shows an unlinked pull request and a working session without a step off the book until they are written down, and tells the CTO once", async () => {
@@ -518,28 +518,29 @@ describe("the board (PRD §13.18)", () => {
     let board = h.source.board("p1");
     expect(board.offBook.pulls.map((pull) => pull.number)).toEqual([41, 42]);
     expect(board.offBook.session).toEqual({ since: NOW });
-    expect(h.told().map((one) => one.text)).toEqual([expect.stringContaining("--set pr=41")]);
-    // A CTO notice about the two pull requests, an in-band row the CTO's channel shows.
-    expect(h.told()[0]).toMatchObject({ status: "PENDING", pulls: [{ repository: "r1", number: 41 }, { repository: "r1", number: 42 }], stretch: null });
+    // One CTO notice per pull request, in the same pass: an in-band row the CTO's channel shows, withdrawn alone.
+    expect(h.told().map((one) => one.text)).toEqual([expect.stringContaining("--set pr=41"), expect.stringContaining("--set pr=42")]);
+    expect(h.told().map((one) => one.pulls)).toEqual([[{ repository: "r1", number: 41 }], [{ repository: "r1", number: 42 }]]);
+    expect(h.told()[0]).toMatchObject({ status: "PENDING", stretch: null });
     expect(h.db.get<{ kind: string }>("SELECT kind FROM outbox WHERE message_id = ?", [h.told()[0]!.message_id])!.kind).toBe("CTO_NOTICE");
     expect(IN_BAND_KINDS.has(MessageKind.CTO_NOTICE)).toBe(true);
-    expect(h.told()[0]!.text).toContain("--set pr=42");
-    expect(h.told()[0]!.text).not.toContain("열린 step 없이");
+    expect(h.told()[0]!.text).not.toContain("--set pr=42");
+    expect(h.told().some((one) => one.text.includes("열린 step 없이"))).toBe(false);
     // Past 30 minutes, the stretch is told, but within the hour no second message goes.
     h.clock.advance(31 * 60_000);
     await h.runner.pass();
-    expect(h.told()).toHaveLength(1);
+    expect(h.told()).toHaveLength(2);
     h.clock.advance(30 * 60_000);
     await h.runner.pass();
-    expect(h.told()).toHaveLength(2);
-    expect(h.told()[1]!.text).toContain("열린 step 없이");
-    expect(h.told()[1]!.text).not.toContain("pr=41");
+    expect(h.told()).toHaveLength(3);
+    expect(h.told()[2]!.text).toContain("열린 step 없이");
+    expect(h.told()[2]!.text).not.toContain("pr=41");
     h.clock.advance(2 * 3_600_000);
     await h.runner.pass();
-    expect(h.told()).toHaveLength(2);
+    expect(h.told()).toHaveLength(3);
     // A notice about a stretch of work names no pull request, and nothing withdraws it.
     expect(h.outbox.withdrawClosedWorkSteps()).toEqual([]);
-    expect(h.told().map((one) => one.status)).toEqual(["PENDING", "PENDING"]);
+    expect(h.told().map((one) => one.status)).toEqual(["PENDING", "PENDING", "PENDING"]);
 
     // Written down: the PR is an item's, at ci where the engine follows it; then the CTO's own work, which it holds a step of.
     add(h, "a fix", { set: { pr: 42 } });

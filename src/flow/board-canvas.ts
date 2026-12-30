@@ -315,10 +315,12 @@ export type TellCto = (projectId: string, notice: OffBookNotice) => boolean;
  * The notice as a `CTO_NOTICE` for the CTO's current session. The outbox withdraws it once every pull request it names has an
  * item; one withdrawn or superseded before it was shown counts as never sent, so the next pass tells the holder again.
  */
-export const tellCtoByOutbox = (db: Pick<Db, "get">, outbox: Pick<Outbox, "enqueue">, clock: Clock): TellCto => (projectId, notice) =>
-  queueCtoNotice(db, outbox, projectId, (holder) => `${OFF_BOOK_NOTICE}${holder.generation}:${holder.sessionId}:${clock.nowIso()}:${projectId}`, {
+export const tellCtoByOutbox = (db: Pick<Db, "get">, outbox: Pick<Outbox, "enqueue">, clock: Clock): TellCto => (projectId, notice) => {
+  const about = notice.pulls.map((pull) => `${pull.repository}#${pull.number}`).join(",") || "stretch";
+  return queueCtoNotice(db, outbox, projectId, (holder) => `${OFF_BOOK_NOTICE}${holder.generation}:${holder.sessionId}:${clock.nowIso()}:${projectId}:${about}`, {
     text: notice.text, pulls: notice.pulls, stretch: notice.stretch,
   }) === true;
+};
 
 /**
  * One pass, run by the daemon: the engine takes the next planned items, then for each project the canvas and the CTO's status
@@ -421,8 +423,9 @@ export class BoardRunner {
    * shown is as if never sent.
    */
   #told(projectId: string): { pulls: Set<string>; stretches: Set<string>; last: number | null } {
-    const rows = this.#db.all<{ payload_json: string; created_at: string }>(
-      `SELECT payload_json, created_at FROM outbox
+    // The hour between two notices counts from the later of when one was queued and when it was shown.
+    const rows = this.#db.all<{ payload_json: string; created_at: string; shown_at: string | null }>(
+      `SELECT payload_json, created_at, COALESCE(acked_at, sent_at) AS shown_at FROM outbox
         WHERE idempotency_key >= ? AND idempotency_key < ? AND role_key = ?
           AND (status NOT IN ('REJECTED','EXPIRED') OR sent_at IS NOT NULL)`,
       [OFF_BOOK_NOTICE, `${OFF_BOOK_NOTICE.slice(0, -1)};`, roleKeyFor(Role.PRIMARY_CTO, { projectId })],
@@ -432,14 +435,15 @@ export class BoardRunner {
       const payload = JSON.parse(row.payload_json) as { pulls?: { repository: string; number: number }[]; stretch?: string | null };
       for (const pull of payload.pulls ?? []) told.pulls.add(`${pull.repository}#${pull.number}`);
       if (payload.stretch) told.stretches.add(payload.stretch);
-      told.last = Math.max(told.last ?? 0, Date.parse(row.created_at));
+      told.last = Math.max(told.last ?? 0, Date.parse(row.created_at), row.shown_at === null ? 0 : Date.parse(row.shown_at));
     }
     return told;
   }
 
   /**
    * The CTO is told once per pull request off the book, and once per stretch of work longer than 30 minutes with no open step,
-   * to write it down; at most one message per project and hour, holding all there is.
+   * to write it down; at most once per project and hour, everything there is then, one row each, so a pull request that gets
+   * its item before it is shown is withdrawn alone.
    */
   #offBook(projectId: string, projectName: string, board: Board): void {
     if (this.#tell === null) return;
@@ -451,12 +455,21 @@ export class BoardRunner {
     if (pulls.length === 0 && stretch === null) return;
     if (told.last !== null && now - told.last < TELL_EVERY_MS) return;
     const name = fold(projectName);
-    const text = [
-      `[work off the book] ${name}: 장부에 없는 일이 보입니다. 보드는 장부에서 그려지므로, 아래를 장부에 적어 주세요.`,
-      ...pulls.map((pull) => `- PR #${pull.number} ${fold(pull.title)} (${pull.github}): agentctl work add ${shellWord(fold(pull.title))} --project ${shellWord(name)} --repo ${pull.github} --set pr=${pull.number}`),
-      ...(stretch === null ? [] : [`- 열린 step 없이 ${shortTime(stretch)}부터 일하는 중: agentctl work add '<하는 일>' --project ${shellWord(name)}`]),
-    ].join("\n");
-    const queued = this.#tell(projectId, { text, pulls: pulls.map((pull) => ({ repository: pull.repository, number: pull.number })), stretch });
+    // The project's id in every command: a name can be another project's id.
+    const head = `[work off the book] ${name}: 장부에 없는 일이 보입니다. 보드는 장부에서 그려지므로, 장부에 적어 주세요.`;
+    const notices: OffBookNotice[] = [
+      ...pulls.map((pull) => ({
+        text: `${head}\n- PR #${pull.number} ${fold(pull.title)} (${pull.github}): agentctl work add ${shellWord(fold(pull.title))} --project ${shellWord(projectId)} --repo ${pull.github} --set pr=${pull.number}`,
+        pulls: [{ repository: pull.repository, number: pull.number }],
+        stretch: null,
+      })),
+      ...(stretch === null ? [] : [{
+        text: `${head}\n- 열린 step 없이 ${shortTime(stretch)}부터 일하는 중: agentctl work add '<하는 일>' --project ${shellWord(projectId)}`,
+        pulls: [],
+        stretch,
+      }]),
+    ];
+    const queued = notices.map((notice) => this.#tell!(projectId, notice)).every(Boolean);
     if (!queued) this.#report(`tell:${projectId}`, `${name}: the CTO could not be told of work off the book, and is told on a later pass`);
     else this.#clear(`tell:${projectId}`);
   }

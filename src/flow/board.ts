@@ -319,6 +319,26 @@ const HEADINGS = [
   { key: "roadmap", name: "다음", urgency: 4 },
 ] as const;
 
+/** Longest a free text gets in the brief, and how many of an item's problems are quoted there. */
+const BRIEF_TEXT = 200;
+const BRIEF_PROBLEMS = 2;
+const cut = (text: string, max: number): string => (text.length <= max ? text : `${text.slice(0, max - 1)}…`);
+
+/**
+ * An item's brief line: its number, and why it stands, always; its words shortened, so that no one line can push the item, or
+ * the whole brief, out of the budget.
+ */
+const briefItemLine = (item: BoardItem): string => itemLine({
+  ...item,
+  title: cut(fold(item.title), BRIEF_TEXT / 2),
+  waitsFor: item.waitsFor === null ? null : cut(item.waitsFor, BRIEF_TEXT),
+  goal: item.goal === null ? null : cut(fold(item.goal), BRIEF_TEXT / 4),
+  problems: [
+    ...item.problems.slice(0, BRIEF_PROBLEMS).map((problem) => cut(fold(problem), BRIEF_TEXT)),
+    ...(item.problems.length > BRIEF_PROBLEMS ? [`외 ${item.problems.length - BRIEF_PROBLEMS}건`] : []),
+  ],
+}, false);
+
 /** One line per item, under its heading; off the book is one line between what is stuck and what runs. */
 const briefLines = (project: BriefProject): { urgency: number; heading: string | null; text: string }[] => {
   const off = [
@@ -326,10 +346,10 @@ const briefLines = (project: BriefProject): { urgency: number; heading: string |
     ...(project.offBook.session ? [`열린 step 없이 일하는 CTO 세션 ${shortTime(project.offBook.session)}부터`] : []),
   ];
   const under = (headings: readonly (typeof HEADINGS)[number][]) =>
-    headings.flatMap(({ key, name, urgency }) => project[key].map((item) => ({ urgency, heading: name as string, text: `- ${itemLine(item, false)}` })));
+    headings.flatMap(({ key, name, urgency }) => project[key].map((item) => ({ urgency, heading: name as string, text: `- ${briefItemLine(item)}` })));
   return [
     ...under(HEADINGS.slice(0, 2)),
-    ...(off.length > 0 ? [{ urgency: 2, heading: null, text: `${OFF_BOOK}: ${off.join(" · ")} (agentctl board ${shellWord(fold(project.name))})` }] : []),
+    ...(off.length > 0 ? [{ urgency: 2, heading: null, text: `${OFF_BOOK}: ${off.join(" · ")} (agentctl board ${shellWord(project.id)})` }] : []),
     ...under(HEADINGS.slice(2)),
   ];
 };

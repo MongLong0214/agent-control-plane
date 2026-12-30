@@ -98,6 +98,24 @@ interface Escalation extends Quiet {
   asked: Asked | null;
 }
 
+/**
+ * What the stall rule makes of one quiet step now: whether its current holder is to be asked, whether the CEO or the owner is
+ * to be told, and whether someone has been, or is now to be, told that it is stuck (`stuck`, the reason): the board reads that.
+ * Asking a new holder and telling that the earlier questions went unshown can both be due at once.
+ */
+interface Judgement {
+  quiet: Quiet;
+  ask: RoleHolder | null;
+  tell: Escalation | null;
+  stuck: Why | null;
+}
+
+/** Reads made once per pass, however many of one holder's steps are quiet. */
+interface Look {
+  activityOf(roleKey: string): SessionActivity;
+  goneOf(roleKey: string): boolean;
+}
+
 /** What the stall rule reads of `work run`s (`WorkRuns`). */
 interface Runs {
   running(step: string): boolean;
@@ -167,7 +185,6 @@ export class StallWatch {
   pass(): StallPass {
     const settings = this.#settings();
     const now = this.#clock.now().getTime();
-    const quietMs = settings.quietMinutes * MINUTE;
     const problems = this.tellProblems();
     const result: StallPass = { asked: [], ceo: [...problems.ceo], owner: [...problems.owner] };
     const ceoKey = roleKeyFor(Role.CEO);
@@ -188,48 +205,14 @@ export class StallWatch {
 
     for (const step of this.#ledger.openSteps()) {
       try {
-        const quiet = this.#quiet(step, now, quietMs, settings);
-        if (quiet === null) continue;
-        // The CEO was told for this news: still none for the step's cap after that, and the owner hears it.
-        const ceoTold = this.#asked(ASK_CEO, step.id, quiet.news);
-        if (ceoTold !== null) {
-          if (now - Date.parse(ceoTold.created_at) >= this.capMinutes(step.projectId, step.node, settings) * MINUTE) {
-            toTell.push({ ...quiet, why: "ceo", asked: ceoTold });
-          }
-          continue;
+        const judged = this.#judge(step, now, settings, { activityOf, goneOf });
+        if (judged?.ask) {
+          const key = `${judged.quiet.roleKey}|${judged.ask.generation}|${judged.ask.sessionId}`;
+          const batch = toAsk.get(key) ?? { holder: judged.ask, roleKey: judged.quiet.roleKey, steps: [] };
+          batch.steps.push(judged.quiet);
+          toAsk.set(key, batch);
         }
-        const holder = currentHolder(this.#db, quiet.roleKey);
-        // Nobody holds the role: nobody can answer a question, so the CEO is told of the step now it is quiet.
-        if (holder === null) {
-          if (this.#changingHands(quiet.roleKey, now)) continue;
-          toTell.push({ ...quiet, why: "unheld", asked: null });
-          continue;
-        }
-        // Every question for this news, withdrawn ones too, whoever it went to; the current holder's own counts for its answer.
-        const asks = this.#asks(step.id, quiet.news);
-        const mine = asks.filter((one) => !UNSENT_STATES.has(one.status) && one.generation === holder.generation && one.session === holder.sessionId).at(-1);
-        if (mine === undefined) {
-          // Not asked yet, or only an earlier holder was: the current one is asked before anyone hears it did not answer.
-          const cap = this.capMinutes(step.projectId, step.node, settings) * MINUTE;
-          if (quiet.quietMs >= cap || activityOf(quiet.roleKey) !== "running") {
-            const key = `${quiet.roleKey}|${holder.generation}|${holder.sessionId}`;
-            const batch = toAsk.get(key) ?? { holder, roleKey: quiet.roleKey, steps: [] };
-            batch.steps.push(quiet);
-            toAsk.set(key, batch);
-          }
-        } else if (mine.shown_at !== null) {
-          if (now - Date.parse(mine.shown_at) >= quietMs) toTell.push({ ...quiet, why: "quiet", asked: mine });
-          continue;
-        }
-        // The questions since the last one shown went unshown: counted from the first of them, whoever held the role.
-        const lastShown = asks.map((one) => one.shown_at !== null).lastIndexOf(true);
-        const unseen = asks[lastShown + 1];
-        if (mine !== undefined && goneOf(quiet.roleKey)) {
-          // A process proven gone will never show the question: no reason to wait for the cap.
-          toTell.push({ ...quiet, why: "dead", asked: mine });
-        } else if (unseen !== undefined && now - Date.parse(unseen.created_at) >= settings.capMinutes * MINUTE) {
-          toTell.push({ ...quiet, why: "unseen", asked: unseen });
-        }
+        if (judged?.tell) toTell.push(judged.tell);
         this.#failed.delete(step.id);
       } catch (error) {
         this.#once(step.id, `step ${step.id} could not be checked for news, which is tried again on every tick: ${error instanceof Error ? error.message : String(error)}`);
@@ -269,31 +252,67 @@ export class StallWatch {
   }
 
   /**
-   * The open steps the stall rule finds stuck now, with the news they have been quiet since: the holder was asked and there
-   * has been no news a quiet interval after the question was shown (`quiet`), the question was not shown `capMinutes` after it
-   * was queued (`unseen`), or nobody's live session holds the step's role (`gone`). Only reads.
+   * The open steps the stall rule finds stuck now (`#judge`), with the news they have been quiet since: the CEO was told, or the
+   * holder was asked and there has been no news a quiet interval after the question was shown (`quiet`), the questions were not
+   * shown `capMinutes` after the first was queued (`unseen`), or nobody's live session holds the step's role (`gone`). Only reads.
    */
   stuck(): { step: string; item: number; projectId: string; why: "quiet" | "unseen" | "gone"; since: string }[] {
     const settings = this.#settings();
     const now = this.#clock.now().getTime();
-    const quietMs = settings.quietMinutes * MINUTE;
+    const activity = new Map<string, SessionActivity>();
+    const gone = new Map<string, boolean>();
+    const look: Look = {
+      activityOf: (roleKey) => activity.get(roleKey) ?? activity.set(roleKey, this.#activity(roleKey)).get(roleKey)!,
+      goneOf: (roleKey) => gone.get(roleKey) ?? gone.set(roleKey, this.#gone(roleKey)).get(roleKey)!,
+    };
     const stuck: ReturnType<StallWatch["stuck"]> = [];
     for (const step of this.#ledger.openSteps()) {
       try {
-        const quiet = this.#quiet(step, now, quietMs, settings);
-        if (quiet === null) continue;
-        const asked = this.#asked(ASK, step.id, quiet.news);
-        const why = currentHolder(this.#db, quiet.roleKey) === null ? (this.#changingHands(quiet.roleKey, now) ? null : "gone")
-          : asked?.shown_at && now - Date.parse(asked.shown_at) >= quietMs ? "quiet"
-            : asked && asked.shown_at === null && this.#gone(quiet.roleKey) ? "gone"
-              : asked && asked.shown_at === null && now - Date.parse(asked.created_at) >= settings.capMinutes * MINUTE ? "unseen"
-                : null;
-        if (why !== null) stuck.push({ step: step.id, item: step.itemId, projectId: step.projectId, why, since: new Date(quiet.news).toISOString() });
+        const judged = this.#judge(step, now, settings, look);
+        if (!judged?.stuck) continue;
+        const why = judged.stuck;
+        stuck.push({
+          step: step.id, item: step.itemId, projectId: step.projectId,
+          why: why === "unheld" || why === "dead" ? "gone" : why === "unseen" ? "unseen" : "quiet",
+          since: new Date(judged.quiet.news).toISOString(),
+        });
       } catch {
         // What cannot be read is the pass's to report; the board shows it as not stuck.
       }
     }
     return stuck;
+  }
+
+  /** The stall rule for one open step, read by the pass that acts on it and by `stuck`, so the two never disagree. Only reads. */
+  #judge(step: WorkStep & { projectId: string }, now: number, settings: StallSettings, look: Look): Judgement | null {
+    const quietMs = settings.quietMinutes * MINUTE;
+    const quiet = this.#quiet(step, now, quietMs, settings);
+    if (quiet === null) return null;
+    const escalation = (why: Why, asked: Asked | null): Escalation => ({ ...quiet, why, asked });
+    const judged = (ask: RoleHolder | null, tell: Escalation | null, stuck: Why | null = tell?.why ?? null): Judgement => ({ quiet, ask, tell, stuck });
+    // The CEO was told for this news: still none for the step's cap after that, and the owner hears it.
+    const ceoTold = this.#asked(ASK_CEO, step.id, quiet.news);
+    if (ceoTold !== null) {
+      const due = now - Date.parse(ceoTold.created_at) >= this.capMinutes(step.projectId, step.node, settings) * MINUTE;
+      return judged(null, due ? escalation("ceo", ceoTold) : null, "ceo");
+    }
+    const holder = currentHolder(this.#db, quiet.roleKey);
+    // Nobody holds the role: nobody can answer a question, so the CEO is told of the step now it is quiet.
+    if (holder === null) return this.#changingHands(quiet.roleKey, now) ? judged(null, null) : judged(null, escalation("unheld", null));
+    // Every question for this news, withdrawn ones too, whoever it went to; the current holder's own counts for its answer.
+    const asks = this.#asks(step.id, quiet.news);
+    const mine = asks.filter((one) => !UNSENT_STATES.has(one.status) && one.generation === holder.generation && one.session === holder.sessionId).at(-1);
+    // Not asked yet, or only an earlier holder was: the current one is asked before anyone hears it did not answer.
+    const cap = this.capMinutes(step.projectId, step.node, settings) * MINUTE;
+    const ask = mine === undefined && (quiet.quietMs >= cap || look.activityOf(quiet.roleKey) !== "running") ? holder : null;
+    if (mine !== undefined && mine.shown_at !== null) return judged(null, now - Date.parse(mine.shown_at) >= quietMs ? escalation("quiet", mine) : null);
+    // The questions since the last one shown went unshown: counted from the first of them, whoever held the role.
+    const lastShown = asks.map((one) => one.shown_at !== null).lastIndexOf(true);
+    const unseen = asks[lastShown + 1];
+    // A process proven gone will never show the question: no reason to wait for the cap.
+    if (mine !== undefined && look.goneOf(quiet.roleKey)) return judged(ask, escalation("dead", mine));
+    if (unseen !== undefined && now - Date.parse(unseen.created_at) >= settings.capMinutes * MINUTE) return judged(ask, escalation("unseen", unseen));
+    return judged(ask, null);
   }
 
   /**
