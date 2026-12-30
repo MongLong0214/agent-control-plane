@@ -3,7 +3,7 @@ import { join } from "node:path";
 
 import { afterAll, describe, expect, it } from "vitest";
 
-import { resumeNotice, subagentInTurn } from "../../src/cto/handover-resume.ts";
+import { resumeNotice, resumeNoticePrompt, subagentInTurn } from "../../src/cto/handover-resume.ts";
 import { endOf, jobsOf, openJobs, parseTranscript } from "../../src/cto/handover-transcript.ts";
 import { at, backgroundAgent, notification, notified, result, said, tool, transcriptLines, type Entry } from "../helpers/claude-transcript.ts";
 import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
@@ -89,6 +89,58 @@ describe("a subagent sent on again", () => {
       peerQuote, said(at(BASE, 3), "Yes; the real one still runs.")], tool(at(BASE, 4), "toolu_x", "Read", { file_path: "README.md" }));
     expect(endOf(w.read, w.job(), subagentInTurn)).toBeUndefined();
     expect(resumeNotice(w.path, "p")).toContain("review it");
+  });
+
+  it("sent on by a message whose result never came (the process died first) runs when its own transcript goes on after it; a refused one set nothing going", () => {
+    const start = [...backgroundAgent(at(BASE, 0), "toolu_agent", AGENT, "Review", "review it"), ended(5),
+      { type: "user", timestamp: at(BASE, 7), origin: { kind: "human" }, message: { role: "user", content: resumeNoticePrompt("/x/resume.md") } },
+      tool(at(BASE, 10), "toolu_sm", "SendMessage", { to: AGENT, message: "Check the new diff" })];
+    const goesOn = world(start, tool(at(BASE, 10.5), "toolu_read", "Read", { file_path: "parser.ts" }));
+    expect(endOf(goesOn.read, goesOn.job())).toBeUndefined();
+    expect(resumeNotice(goesOn.path, "p")).toContain(`subagent toolu_agent (task ${AGENT}): Review`);
+    // Its own transcript stands still since before the message: it never took it.
+    const still = world(start, said(at(BASE, 5), "done"));
+    expect(endOf(still.read, still.job())?.at).toBe(at(BASE, 5));
+    const refused = world([...start, { type: "user", timestamp: at(BASE, 10), message: { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_sm", is_error: true, content: "permission denied" }] } }],
+      tool(at(BASE, 10.5), "toolu_read", "Read", { file_path: "parser.ts" }));
+    expect(endOf(refused.read, refused.job())?.at).toBe(at(BASE, 5));
+  });
+
+  it("is not taken as going on by a time a tool's input names: only an entry's own time counts", () => {
+    const dir = tempDir("acp-resumed-future-");
+    const path = join(dir, "c.jsonl");
+    writeFileSync(path, transcriptLines([...backgroundAgent(at(BASE, 0), "toolu_agent", AGENT, "Review", "review it"), ended(3),
+      tool(at(BASE, 4), "toolu_sm", "SendMessage", { to: AGENT, message: "Check again" })]));
+    mkdirSync(join(dir, "c", "subagents"), { recursive: true });
+    writeFileSync(join(dir, "c", "subagents", `agent-${AGENT}.jsonl`), transcriptLines([
+      tool(at(BASE, 1), "toolu_cal", "mcp__calendar__create", { timestamp: at(BASE, 60) }), said(at(BASE, 2), "Review completed")]));
+    const read = parseTranscript(transcriptLines([...backgroundAgent(at(BASE, 0), "toolu_agent", AGENT, "Review", "review it"), ended(3),
+      tool(at(BASE, 4), "toolu_sm", "SendMessage", { to: AGENT, message: "Check again" })]), "p");
+    expect(endOf(read, jobsOf(read, path).find((job) => job.taskId === AGENT)!)?.at).toBe(at(BASE, 3));
+    expect(resumeNotice(path, "p") ?? "").not.toContain(AGENT);
+  });
+
+  it("sent on with no result, is seen going on though its last entry is longer than any tail read", () => {
+    const start = [...backgroundAgent(at(BASE, 0), "toolu_agent", AGENT, "Review", "review it"), ended(2), tool(at(BASE, 4), "toolu_sm", "SendMessage", { to: AGENT, message: "Check the new diff" })];
+    // Its own time stands at the end of a 300,000-character line.
+    const { timestamp, ...big } = result(at(BASE, 5), "toolu_read", "x".repeat(300_000));
+    const dir = tempDir("acp-resumed-big-");
+    const path = join(dir, "c.jsonl");
+    writeFileSync(path, transcriptLines(start));
+    mkdirSync(join(dir, "c", "subagents"), { recursive: true });
+    writeFileSync(join(dir, "c", "subagents", `agent-${AGENT}.jsonl`), transcriptLines([said(at(BASE, 2), "Done"), tool(at(BASE, 3), "toolu_old", "Read", { file_path: "a" }), { ...big, timestamp }]));
+    const read = parseTranscript(transcriptLines(start), "p");
+    expect(endOf(read, jobsOf(read, path).find((job) => job.taskId === AGENT)!)).toBeUndefined();
+    expect(resumeNotice(path, "p", Date.parse(at(BASE, 3)))).toContain(`subagent toolu_agent (task ${AGENT}): Review`);
+    // Nor by an entry after it that carries an older time (a queued message carries the time it was typed), wherever a read is cut.
+    const own = join(dir, "c", "subagents", `agent-${AGENT}.jsonl`);
+    const older = transcriptLines([{ type: "attachment", timestamp: at(BASE, 3), attachment: { type: "queued_command", prompt: "check" } }]);
+    for (const over of [0, 1]) {
+      const size = 256 * 1024 - Buffer.byteLength(older) - over;
+      const line = (fill: number): string => transcriptLines([{ ...result(at(BASE, 5), "toolu_read", "x".repeat(fill)) }]);
+      writeFileSync(own, transcriptLines([said(at(BASE, 2), "Done")]) + line(size - Buffer.byteLength(line(0))) + older);
+      expect(resumeNotice(path, "p", Date.parse(at(BASE, 3)))).toContain(`subagent toolu_agent (task ${AGENT}): Review`);
+    }
   });
 
   it("a resumed subagent the previous process left running is in the resume notice", () => {

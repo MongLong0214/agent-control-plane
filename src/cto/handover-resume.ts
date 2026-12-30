@@ -91,19 +91,20 @@ export const resumeNoticePrompt = (file: string): string =>
 
 /**
  * The time of a transcript line that ends what came before it, else null: a text of the main conversation that ended its turn
- * (the one thing that answers), or Claude Code's own line that the owner interrupted the turn (what was cancelled is not asked for).
+ * (the one thing that answers), or Claude Code's own line that the owner interrupted the turn (what was cancelled is not asked
+ * for). The owner's own words that quote such a line are no interruption.
  */
 export const answeredAt = (line: string): string | null => {
   const ends = line.includes('"type":"assistant"') && (line.includes('"end_turn"') || line.includes('"stop_sequence"'));
   if (!ends && !(line.includes('"type":"user"') && line.includes("[Request interrupted by user"))) return null;
   try {
-    const entry = JSON.parse(line) as { type?: unknown; timestamp?: unknown; isSidechain?: unknown; message?: { stop_reason?: unknown; content?: unknown } };
+    const entry = JSON.parse(line) as { type?: unknown; timestamp?: unknown; isSidechain?: unknown; origin?: { kind?: unknown }; message?: { stop_reason?: unknown; content?: unknown } };
     const content = entry.message?.content;
     const texts = typeof content === "string" ? [content]
       : Array.isArray(content) ? content.flatMap((block: { type?: unknown; text?: unknown }) => (block?.type === "text" && typeof block.text === "string" ? [block.text] : [])) : [];
     const at = typeof entry.timestamp === "string" ? entry.timestamp : "";
     if (entry.isSidechain === true) return null;
-    if (entry.type === "user") return texts.some((text) => text.trimStart().startsWith("[Request interrupted by user")) ? at : null;
+    if (entry.type === "user") return entry.origin?.kind !== "human" && texts.some((text) => text.trimStart().startsWith("[Request interrupted by user")) ? at : null;
     return entry.type === "assistant" && (entry.message?.stop_reason === "end_turn" || entry.message?.stop_reason === "stop_sequence")
       && texts.some((text) => text.trim() !== "") ? at : null;
   } catch { return null; }
