@@ -1,4 +1,5 @@
 import { closeSync, fstatSync, openSync, readSync } from "node:fs";
+import { join } from "node:path";
 
 import { type Job, type Transcript, openJobs, readTranscriptFile } from "./handover-transcript.ts";
 
@@ -75,6 +76,16 @@ export const lastOf = (job: Job): string | null =>
  * The first message for a conversation resumed in a new process, or null when its previous process left nothing
  * unfinished. `since` is the previous process's start (ms), when known: jobs of processes before it are not listed.
  */
+/**
+ * Where a resumed conversation's notice is written, 0600: the command line, which any process may read, names the file and
+ * never carries its text (prompts, commands and output that may be private), as at a switch.
+ */
+export const resumeNoticeFileOf = (stateDir: string, conversation: string): string => join(stateDir, "resume", `${conversation}.md`);
+/** The first message of a resumed conversation whose notice stands in `file`. It begins as the notice does, so a later resume knows it. */
+export const resumeNoticePrompt = (file: string): string =>
+  `ACP handover: this conversation was resumed in a new process. What the previous process left unfinished (its subagents and ` +
+  `background jobs, with their last words) is in ${file}: read all of it before anything else.`;
+
 export const resumeNotice = (transcriptPath: string, projectId: string, since: number | null = null): string | null => {
   let read: Transcript;
   try { read = readTranscriptFile(transcriptPath, projectId); } catch { return null; }

@@ -19,7 +19,7 @@ import {
 } from "../runtime/cto-channel-launch.ts";
 import { readHostProvisionerReason, recordedResidentExitStatus } from "../runtime/host-provisioner-reason.ts";
 import { type HandoverExec, type LedgerRead, buildHandover } from "../cto/handover-facts.ts";
-import { resumeNotice } from "../cto/handover-resume.ts";
+import { resumeNotice, resumeNoticeFileOf, resumeNoticePrompt } from "../cto/handover-resume.ts";
 import { type Job, endOf, jobsOf, parseTranscript } from "../cto/handover-transcript.ts";
 import { type BashJob, bashJobsUnder } from "./cto-rotation-facts.ts";
 
@@ -1030,9 +1030,18 @@ const optionOf = (argv: readonly string[] | null | undefined, name: string): str
 };
 const RESUME_NOTICE = "ACP handover: this conversation was resumed";
 const isResumeNotice = (arg: string): boolean => arg.startsWith(RESUME_NOTICE);
-/** A resume's first message: what the previous process of the conversation left unfinished; null when nothing. */
-const resumePrompt = (ports: CtoPorts, projectId: string, at: { cwd: string; uuid: string }): string | null =>
-  UUID.test(at.uuid) ? resumeNotice(transcriptOf(ports, at.cwd, at.uuid), projectId) : null;
+/**
+ * A resume's first message: what the previous process of the conversation left unfinished, written to a 0600 file the
+ * message names (the command line never carries it); null when nothing.
+ */
+const resumePrompt = (ports: CtoPorts, projectId: string, at: { cwd: string; uuid: string }): string | null => {
+  if (!UUID.test(at.uuid)) return null;
+  const notice = resumeNotice(transcriptOf(ports, at.cwd, at.uuid), projectId);
+  if (notice === null) return null;
+  const file = resumeNoticeFileOf(ports.stateDir, at.uuid);
+  ports.files.replace(file, notice, 0o600);
+  return resumeNoticePrompt(file);
+};
 /** Claude Code's tmp folder for a conversation: `<tmp>/claude-<uid>/<folder with dashes>/<conversation>`. */
 const sessionTmpOf = (ports: CtoPorts, cwd: string, conversation: string): string =>
   join(ports.env["ACP_CLAUDE_TMP_ROOT"] || (process.platform === "darwin" ? "/private/tmp" : "/tmp"), `claude-${process.getuid?.() ?? 0}`,

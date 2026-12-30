@@ -7,6 +7,7 @@ import { afterAll, describe, expect, it } from "vitest";
 
 import { type CtoPorts, type CtoRecord, type HandoverStore, openHandoverStore, runCtoCommand } from "../../src/cli/cto-command.ts";
 import { allow, deny } from "../../src/core/errors.ts";
+import { resumeNoticeFileOf } from "../../src/cto/handover-resume.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
 import { Db } from "../../src/db/database.ts";
 import {
@@ -288,13 +289,22 @@ describe("relaunch --fresh with the two conversations overlapping", () => {
     expect(h.seen.signals).toEqual([]);
   });
 
-  it("a plain relaunch after a crash resumes the conversation with what its previous process left unfinished as its first message", async () => {
+  it("a plain relaunch after a crash resumes the conversation with what its previous process left unfinished as its first message, in a file the command line names", async () => {
     const h = host();
     h.alive.delete(OLD_PID);
     expect(await runCtoCommand(["relaunch", PROJECT, "--apply"], await h.ready())).toBe(0);
     const resume = h.launched();
     expect(resume.slice(0, 2)).toEqual(["--resume", OLD]);
+    const file = resumeNoticeFileOf(h.stateDir, OLD);
     expect(resume.at(-1)).toContain("ACP handover: this conversation was resumed in a new process");
-    expect(resume.at(-1)).toContain("subagent toolu_agent (task a1b2c3d4): Review the parser");
+    expect(resume.at(-1)).toContain(file);
+    // What the subagent was asked and did is private: in the 0600 file, never on a command line any process can read.
+    const launcherText = readFileSync(join(h.stateDir, `cto-launch-${PROJECT}.sh`), "utf8");
+    for (const text of [resume.join(" "), launcherText]) {
+      expect(text).not.toContain("Review the parser");
+      expect(text).not.toContain("review it");
+    }
+    expect(readFileSync(file, "utf8")).toContain("subagent toolu_agent (task a1b2c3d4): Review the parser");
+    expect(statSync(file).mode & 0o777).toBe(0o600);
   });
 });
