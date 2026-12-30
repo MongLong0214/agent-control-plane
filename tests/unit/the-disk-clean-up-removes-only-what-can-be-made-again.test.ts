@@ -451,6 +451,32 @@ describe("the disk clean-up", () => {
     expect(reasonFor(outcome.skips, release)).toContain("dist/ (it holds Final-3.2.0-notarized.dmg, an installer, archive or media");
   });
 
+  it.each([
+    ["target", "Cargo.toml", "release/bundle/dmg/App_1.0.0.dmg", "release/deps/vendored.tar.gz", "App_1.0.0.dmg"],
+    ["DerivedData", "Package.swift", "Logs/Test/Run.xcresult/Info.plist", "Build/Products/lib.o", "Run.xcresult"],
+  ])("keeps a %s that holds what a build does not make again, and removes one that does not", async (folder, manifest, product, built, named) => {
+    const w = world();
+    const make = (name: string, file: string): string => {
+      const path = worktree(w.checkout, name);
+      writeFileSync(join(path, manifest), `# ${name}\n`);
+      writeFileSync(join(path, ".gitignore"), `${folder}/\n`);
+      gitSync(path, ["add", "-A"]);
+      gitSync(path, ["commit", "-q", "-m", name]);
+      gitSync(path, ["push", "-q", "--force", "origin", `HEAD:refs/heads/${name}`]);
+      gitSync(path, ["checkout", "-q", "--detach"]);
+      gitSync(w.checkout, ["fetch", "-q", "origin"]);
+      mkdirSync(dirname(join(path, folder, file)), { recursive: true });
+      writeFileSync(join(path, folder, file), "x\n");
+      return path;
+    };
+    const kept = make("kept", product);
+    const gone = make("gone", built);
+    const outcome = await cleaner(w).clean();
+    expect(existsSync(join(kept, folder, product))).toBe(true);
+    expect(reasonFor(outcome.skips, kept)).toContain(`${folder}/ (it holds ${named}`);
+    expect(existsSync(gone)).toBe(false);
+  });
+
   it("reads open files again right before each removal", async () => {
     const w = world();
     const first = worktree(w.checkout, "aaa");
