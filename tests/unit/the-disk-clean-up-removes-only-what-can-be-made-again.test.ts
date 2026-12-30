@@ -75,7 +75,7 @@ const nodeModules = (root: string): string => {
 };
 
 const cleaner = (w: World, ports: Partial<DiskPorts> = {}, more: Partial<ConstructorParameters<typeof DiskClean>[0]> = {}): DiskClean =>
-  new DiskClean({ db: w.db, ports: { ...diskPorts(w.stateDir), now: later, ...ports }, onProblem: () => undefined, ...more });
+  new DiskClean({ db: w.db, ports: { ...diskPorts(w.stateDir), now: later, ...ports }, onProblem: () => undefined, enabled: true, ...more });
 
 const reasonFor = (skips: { path: string; reason: string }[], path: string): string | undefined =>
   skips.find((skip) => skip.path.endsWith(path.split("/").slice(-2).join("/")))?.reason;
@@ -569,5 +569,44 @@ describe("the disk clean-up's schedule", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("the disk clean-up as the daemon makes it: off", () => {
+  it("removes nothing in seven hours with 5 % free, even when its schedule is started, and refuses disk clean with the reason", async () => {
+    const w = world();
+    const done = worktree(w.checkout, "done");
+    const modules = nodeModules(done);
+    const commands: string[] = [];
+    const removals: string[] = [];
+    const real = diskPorts(w.stateDir);
+    // As agentcpd.ts makes it: without `enabled`.
+    const disk = new DiskClean({
+      db: w.db, onProblem: () => undefined,
+      ports: {
+        ...real, now: later,
+        run: (command, args, cwd) => { commands.push([command, ...args].join(" ")); return real.run(command, args, cwd); },
+        remove: async (path) => { removals.push(path); return real.remove(path); },
+        free: async () => ({ free: 50, total: 1000 }),
+      },
+    });
+    const said = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    vi.useFakeTimers();
+    const schedule = startDiskClean(disk);
+    try {
+      expect((await disk.free())?.ratio).toBe(0.05);
+      await vi.advanceTimersByTimeAsync(7 * HOUR);
+      expect(said.mock.calls.join("\n")).toContain("the disk clean-up is off");
+    } finally {
+      schedule.stop();
+      vi.useRealTimers();
+      said.mockRestore();
+    }
+    expect({ commands, removals }).toEqual({ commands: [], removals: [] });
+    expect([existsSync(modules), existsSync(done), existsSync(join(w.stateDir, "disk-clean.jsonl"))]).toEqual([true, true, false]);
+
+    const refused = await new DiskClean({ db: w.db, ports: real }).handle("disk.clean", {});
+    expect(refused).toMatchObject({ allowed: false, reasonCode: ReasonCode.OPERATOR_METHOD_NOT_ALLOWED, message: expect.stringContaining("the disk clean-up is off: nothing was removed") as unknown });
+    expect(existsSync(modules)).toBe(true);
   });
 });
