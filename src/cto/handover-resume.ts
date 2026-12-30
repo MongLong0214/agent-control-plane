@@ -89,15 +89,24 @@ export const resumeNoticePrompt = (file: string): string =>
   `ACP handover: this conversation was resumed in a new process. What the previous process left unfinished (its subagents and ` +
   `background jobs, with their last words, and messages of the owner and the CEO without an answer) is in ${file}: read all of it before anything else.`;
 
-/** Whether a transcript line is a text of the main conversation that ended its turn: the one thing that answers what came before. */
-const answers = (line: string): boolean => {
-  if (!line.includes('"type":"assistant"') || !(line.includes('"end_turn"') || line.includes('"stop_sequence"'))) return false;
+/**
+ * The time of a transcript line that ends what came before it, else null: a text of the main conversation that ended its turn
+ * (the one thing that answers), or Claude Code's own line that the owner interrupted the turn (what was cancelled is not asked for).
+ */
+export const answeredAt = (line: string): string | null => {
+  const ends = line.includes('"type":"assistant"') && (line.includes('"end_turn"') || line.includes('"stop_sequence"'));
+  if (!ends && !(line.includes('"type":"user"') && line.includes("[Request interrupted by user"))) return null;
   try {
-    const entry = JSON.parse(line) as { type?: unknown; isSidechain?: unknown; message?: { stop_reason?: unknown; content?: unknown } };
+    const entry = JSON.parse(line) as { type?: unknown; timestamp?: unknown; isSidechain?: unknown; message?: { stop_reason?: unknown; content?: unknown } };
     const content = entry.message?.content;
-    return entry.type === "assistant" && entry.isSidechain !== true && (entry.message?.stop_reason === "end_turn" || entry.message?.stop_reason === "stop_sequence")
-      && Array.isArray(content) && content.some((block: { type?: unknown; text?: unknown }) => block?.type === "text" && typeof block.text === "string" && block.text.trim() !== "");
-  } catch { return false; }
+    const texts = typeof content === "string" ? [content]
+      : Array.isArray(content) ? content.flatMap((block: { type?: unknown; text?: unknown }) => (block?.type === "text" && typeof block.text === "string" ? [block.text] : [])) : [];
+    const at = typeof entry.timestamp === "string" ? entry.timestamp : "";
+    if (entry.isSidechain === true) return null;
+    if (entry.type === "user") return texts.some((text) => text.trimStart().startsWith("[Request interrupted by user")) ? at : null;
+    return entry.type === "assistant" && (entry.message?.stop_reason === "end_turn" || entry.message?.stop_reason === "stop_sequence")
+      && texts.some((text) => text.trim() !== "") ? at : null;
+  } catch { return null; }
 };
 
 export const resumeNotice = (transcriptPath: string, projectId: string, since: number | null = null): string | null => {
@@ -108,7 +117,7 @@ export const resumeNotice = (transcriptPath: string, projectId: string, since: n
   let sinceAnswer: string[] = [];
   try {
     ({ read, unread } = readTranscriptWithUnread(transcriptPath, projectId, (line) => {
-      if (answers(line)) sinceAnswer = [];
+      if (answeredAt(line) !== null) sinceAnswer = [];
       // A tool's output is never the owner's and can be megabytes: not held.
       else if ((line.includes('"type":"user"') || line.includes('"queued_command"')) && !line.includes('"type":"tool_result"')) sinceAnswer.push(line);
     }));
@@ -128,7 +137,7 @@ export const resumeNotice = (transcriptPath: string, projectId: string, since: n
   const indented = (text: string): string => text.split("\n").map((line) => `    ${line}`).join("\n");
   return [
     "ACP handover: this conversation was resumed in a new process.",
-    ...(midTurn ? ["The previous process ended in the middle of a turn: go on with that turn's work from where it stopped, unless the owner had interrupted it. " +
+    ...(midTurn ? ["The previous process ended in the middle of a turn: go on with that turn's work from where it stopped. " +
       "Check what it had already done (files, branches, the remote state) before redoing anything."] : []),
     ...(open.length === 0 ? [] : [
       "The subagents and background jobs below had not finished in the previous process and ended with it; no notification will " +

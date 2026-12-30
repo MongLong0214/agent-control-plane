@@ -5,6 +5,7 @@ import { afterAll, describe, expect, it } from "vitest";
 
 import { buildHandover } from "../../src/cto/handover-facts.ts";
 import { resumeNotice } from "../../src/cto/handover-resume.ts";
+import { betweenTurns, parseTranscript } from "../../src/cto/handover-transcript.ts";
 import { unreadOwnerMessages } from "../../src/cto/handover-unread.ts";
 import { at, channel, notification, owner, said, transcriptLines, type Entry } from "../helpers/claude-transcript.ts";
 import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
@@ -29,6 +30,8 @@ const queued = (when: string, text: string): Entry => ({
   type: "attachment", timestamp: new Date(Date.parse(when) - 1).toISOString(), attachment: { type: "queued_command", origin: { kind: "human" }, prompt: [{ type: "text", text }] },
 });
 const typed = (when: string, text: string): Entry => ({ type: "user", timestamp: when, origin: { kind: "human" }, message: { role: "user", content: [{ type: "text", text }] } });
+/** What Claude Code writes when the owner stops a turn: no origin. */
+const interrupted = (when: string, text: string): Entry => ({ type: "user", timestamp: when, message: { role: "user", content: [{ type: "text", text }] } });
 const lines = (entries: Entry[]): string[] => transcriptLines(entries).split("\n");
 
 describe("D6 what the owner typed and the process never took in", () => {
@@ -121,6 +124,26 @@ describe("D7 a CTO resumed in the same conversation", () => {
     const late = notice([owner(at(BASE, 0), "first"), waiting(at(BASE, 1)), said(at(BASE, 2), "done"), queued(at(BASE, 1), "LATE one more thing"), said(at(BASE, 3), "on it", "tool_use")]) ?? "";
     expect(late).toContain("    LATE one more thing");
   });
+
+  it("whose turn the owner interrupted is not told to go on with it nor to do what was cancelled; only what came after is open", () => {
+    const entries = [owner(at(BASE, 0), "first"), said(at(BASE, 1), "done"), owner(at(BASE, 2), "INTERRUPTED rebuild all"),
+      said(at(BASE, 3), "Rebuilding.", "tool_use"), interrupted(at(BASE, 4), "[Request interrupted by user for tool use]")];
+    expect(betweenTurns(parseTranscript(transcriptLines(entries), "p"))).toBe(true);
+    // The interruption ends what came before it, as an answer does: nothing is open, nothing goes on.
+    expect(notice(entries)).toBeNull();
+    expect(notice([...entries.slice(0, 2), interrupted(at(BASE, 2), "[Request interrupted by user]")])).toBeNull();
+    // What the owner cancelled is not asked for again: only what came after the interruption is open.
+    const after = notice([...entries, owner(at(BASE, 5), "AFTER only show the diff")]) ?? "";
+    expect(after).toContain("    AFTER only show the diff");
+    expect(after).not.toContain("INTERRUPTED rebuild all");
+  });
+
+  it("whose turn Claude Code recorded as ended, or that ran only a local command after its answer, is told nothing", () => {
+    const answered = [owner(at(BASE, 0), "Publish once"), said(at(BASE, 1), "Published")];
+    expect(notice([...answered, channel(at(BASE, 2), "ceo", "m", ROOM, "e", "Acknowledge receipt"), ...reply(at(BASE, 3), "e"),
+      { type: "system", subtype: "turn_duration", timestamp: at(BASE, 4), durationMs: 1200 }])).toBeNull();
+    expect(notice([...answered, owner(at(BASE, 2), "<command-name>/cost</command-name>"), owner(at(BASE, 3), "<local-command-stdout>Total cost: $1</local-command-stdout>")])).toBeNull();
+  });
 });
 
 describe("D6 at a switch, the transcript read once", () => {
@@ -151,5 +174,14 @@ describe("D6 at a switch, the transcript read once", () => {
     ]);
     expect(document).not.toMatch(/ask the owner what it said/);
     expect(ownerFile).not.toMatch(/ask the owner what it said/);
+  });
+
+  it("asks again about one a resume named when the resumed process died before any answer", async () => {
+    const { document } = await build([
+      said(at(BASE, 0), "Working", "tool_use"), waiting(at(BASE, 1)),
+      owner(at(BASE, 2), "ACP handover: this conversation was resumed in a new process. What the previous process left is in /x.md: read all of it before anything else."),
+      said(at(BASE, 3), "Reading it.", "tool_use"),
+    ]);
+    expect(document).toContain(`a message the owner typed at ${at(BASE, 1)} had not been read`);
   });
 });

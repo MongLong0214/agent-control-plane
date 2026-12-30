@@ -1,7 +1,7 @@
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 
-import { describeJob, lastOf, subagentInTurn, tailOf } from "./handover-resume.ts";
+import { answeredAt, describeJob, lastOf, subagentInTurn, tailOf } from "./handover-resume.ts";
 import { type Job, type Transcript, openJobs, timersOf, transcriptFileLines } from "./handover-transcript.ts";
 import { readTranscriptWithUnread, unreadOwnerLine } from "./handover-unread.ts";
 
@@ -558,12 +558,18 @@ export const buildHandover = async (input: HandoverInput, home: string): Promise
   const unread: string[] = [];
   let read: Transcript | null = null;
   // What the owner typed while a turn ran and the old conversation had not taken in (only its time is on disk), from the same
-  // read as its messages; one an earlier resume asked the owner about is not asked again.
+  // read as its messages; one an earlier resume asked the owner about is not asked again, once that resume was answered (a
+  // process that died before any answer to it never asked).
   let lost: Array<{ at: string }> = [];
   try {
-    const both = readTranscriptWithUnread(input.transcript, input.projectId);
+    let answered = "";
+    const both = readTranscriptWithUnread(input.transcript, input.projectId, (line) => {
+      const at = line.includes('"type":"assistant"') ? answeredAt(line) : null;
+      if (at !== null) answered = at;
+    });
     read = both.read;
-    lost = both.unread.filter((one) => both.read.resumedAt === null || Date.parse(one.at) > Date.parse(both.read.resumedAt));
+    const told = both.read.resumedAt !== null && answered >= both.read.resumedAt ? Date.parse(both.read.resumedAt) : null;
+    lost = both.unread.filter((one) => told === null || Date.parse(one.at) > told);
   } catch (error) {
     unread.push(`the old transcript ${input.transcript} could not be read (${(error as Error).message}): owner and Buzz messages, jobs, timers and what it touched are missing below`);
   }

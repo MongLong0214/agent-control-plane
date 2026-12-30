@@ -81,6 +81,16 @@ describe("a subagent sent on again", () => {
     expect(resumeNotice(told.path, "p")).toBeNull();
   });
 
+  it("runs though the owner or another session quotes a notice of its end", () => {
+    const quote = notification("toolu_agent", AGENT, "failed", "Example failure");
+    const peerQuote: Entry = { type: "attachment", timestamp: at(BASE, 2), attachment: { type: "queued_command", origin: { kind: "peer" }, prompt: `<cross-session-message from="uds:/o.sock">${quote}</cross-session-message>` } };
+    const w = world([...backgroundAgent(at(BASE, 0), "toolu_agent", AGENT, "Review", "review it"),
+      { type: "user", timestamp: at(BASE, 1), origin: { kind: "human" }, message: { role: "user", content: `Would a failure look like this?\n${quote}` } },
+      peerQuote, said(at(BASE, 3), "Yes; the real one still runs.")], tool(at(BASE, 4), "toolu_x", "Read", { file_path: "README.md" }));
+    expect(endOf(w.read, w.job(), subagentInTurn)).toBeUndefined();
+    expect(resumeNotice(w.path, "p")).toContain("review it");
+  });
+
   it("a resumed subagent the previous process left running is in the resume notice", () => {
     const w = world([...backgroundAgent(at(BASE, 0), "toolu_agent", AGENT, "Review", "review it"), ended(5), ...resume(10, "toolu_sm1", AGENT)]);
     expect(resumeNotice(w.path, "p")).toContain(`subagent toolu_agent (task ${AGENT}): Review`);
