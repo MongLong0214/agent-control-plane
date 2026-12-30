@@ -113,7 +113,7 @@ export const renderStepBrief = (input: StepBriefInput): string => {
 
   const problem = input.problem === null ? null : [
     `This step cannot go on as it is: ${input.problem.text}`,
-    `Move the item to a node of the flow: agentctl work move ${step.id} <node> --why "<one line>"` +
+    `Move the item to a node of the flow: agentctl work move ${step.id} <node> [--why "<one line>"]` +
       (input.problem.nodes.length > 0 ? ` (nodes: ${input.problem.nodes.join(", ")})` : ""),
   ].join("\n");
 
@@ -128,7 +128,7 @@ export const renderStepBrief = (input: StepBriefInput): string => {
   const finish = sections !== null && sections.finish !== ""
     ? `${sections.headings.finish}\n${sections.finish}`
     : ["commands", ...input.outcomes.map((outcome) => `- agentctl work done ${step.id} ${outcome}`),
-      `- agentctl work wait ${step.id} --until <time> --note "<what it waits for>"`,
+      `- agentctl work wait ${step.id} --until <time> [--note "<what it waits for>"]`,
       `- agentctl work problem ${step.id} "<what does not work>"`].join("\n");
 
   const render = ({ value: limit, tried: triedLines, request: requestLimit, section: sectionLimit }: (typeof CUTS)[number]): string => {

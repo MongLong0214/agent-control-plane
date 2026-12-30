@@ -9,7 +9,6 @@ import { Role, roleKeyFor } from "../domain/types.ts";
 import { advance, type Advance, type Input, type ItemState, type Verdict } from "./advance.ts";
 import { nodeOf } from "./flow-file.ts";
 import { ENGINE_VARS_KEY, type FlowLookup } from "./flow-source.ts";
-import type { WorkSettings } from "./project-settings.ts";
 
 /** What the ledger needs of `FlowSource`. */
 export interface Flows {
@@ -151,8 +150,6 @@ const refuse = (reasonCode: ReasonCode, message: string, evidence: Record<string
   throw new Refusal(deny(reasonCode, message, evidence) as Denial);
 };
 
-const MAX_WAIT_MS = 14 * 24 * 60 * 60 * 1000;
-
 const sha256 = (text: string): string => `sha256:${createHash("sha256").update(text).digest("hex")}`;
 
 const itemIdOf = (ref: ItemRef): number | null => {
@@ -211,23 +208,13 @@ export class WorkLedger {
   readonly #audit: AuditLog;
   readonly #flows: Flows;
   readonly #holder: Holder;
-  readonly #settings: (projectId: string) => Pick<WorkSettings, "cto">;
 
-  constructor({ db, clock, audit, flows, holder = () => null, settings = () => ({ cto: null }) }: {
-    db: Db;
-    clock: Clock;
-    audit: AuditLog;
-    flows: Flows;
-    holder?: Holder;
-    /** A project's work settings (`project-settings.ts`): whose CTO does its repository's work. */
-    settings?: (projectId: string) => Pick<WorkSettings, "cto">;
-  }) {
+  constructor({ db, clock, audit, flows, holder = () => null }: { db: Db; clock: Clock; audit: AuditLog; flows: Flows; holder?: Holder }) {
     this.#db = db;
     this.#clock = clock;
     this.#audit = audit;
     this.#flows = flows;
     this.#holder = holder;
-    this.#settings = settings;
   }
 
   // ---- writing ----------------------------------------------------------------------------------------------------
@@ -250,12 +237,8 @@ export class WorkLedger {
         refuse(ReasonCode.INVALID_ARGUMENT, "pr must be a positive integer");
       }
       const repositoryId = input.repositoryId ?? this.primaryRepository(input.projectId);
-      if (input.repositoryId !== undefined) {
-        // Another project's repository takes work of this one only when that project's settings name this one as its CTO's.
-        const owner = this.#db.get<{ project_id: string | null }>("SELECT project_id FROM repositories WHERE repository_id = ?", [input.repositoryId]);
-        if (!owner || (owner.project_id !== input.projectId && (owner.project_id === null || this.#settings(owner.project_id).cto !== input.projectId))) {
-          refuse(ReasonCode.NOT_FOUND, `project ${input.projectId} has no repository ${input.repositoryId}, and no project whose work it does has it`);
-        }
+      if (input.repositoryId !== undefined && !this.#db.get("SELECT 1 FROM repositories WHERE repository_id = ?", [input.repositoryId])) {
+        refuse(ReasonCode.NOT_FOUND, `there is no repository ${input.repositoryId}`);
       }
       const flowName = input.flow ?? "code";
       const lookup = this.flowFor(input.projectId, flowName, repositoryId);
@@ -307,19 +290,17 @@ export class WorkLedger {
     });
   }
 
-  /** Nobody is asked about the open step until `until`, a future time at most 14 days away. */
-  wait(step: string, until: string, note: string): Decision<WorkItem> {
+  /** Nobody is asked about the open step until `until`, a time in the future. */
+  wait(step: string, until: string, note?: string): Decision<WorkItem> {
     return this.write(() => {
       const id = this.itemOfStep(step);
       const at = Date.parse(until);
       const now = this.#clock.now().getTime();
       if (Number.isNaN(at)) refuse(ReasonCode.INVALID_ARGUMENT, `until ${until} is not a time; give an ISO 8601 time`);
       if (at <= now) refuse(ReasonCode.INVALID_ARGUMENT, `until ${until} is not in the future`);
-      if (at > now + MAX_WAIT_MS) refuse(ReasonCode.INVALID_ARGUMENT, `until ${until} is more than 14 days away; wait at most 14 days, then wait again`);
-      if (note.trim() === "") refuse(ReasonCode.INVALID_ARGUMENT, "say what the step waits for");
       const written = this.#db.run("UPDATE work_steps SET again_at = ?, note = ? WHERE id = ? AND ended_at IS NULL", [
         new Date(at).toISOString(),
-        note,
+        note ?? null,
         step,
       ]);
       if (written.changes !== 1) this.refuseClosedStep(id, step);
@@ -327,16 +308,15 @@ export class WorkLedger {
     });
   }
 
-  /** Moves the item from its open step to any node, with the reason, which is recorded. */
-  move(step: string, node: string, why: string): Decision<WorkItem> {
+  /** Moves the item from its open step to any node. The move is recorded, with the reason when one is given. */
+  move(step: string, node: string, why?: string): Decision<WorkItem> {
     return this.write(() => {
-      if (why.trim() === "") refuse(ReasonCode.INVALID_ARGUMENT, "a move needs a reason");
       const id = this.itemOfStep(step);
-      this.apply(id, { type: "move", step, node, why });
+      this.apply(id, { type: "move", step, node, ...(why === undefined ? {} : { why }) });
       this.#audit.record({
         kind: "WORK_MOVED",
         projectId: this.row(id)!.project_id,
-        evidence: { item: `w${id}`, from: step, to: node, reason: why },
+        evidence: { item: `w${id}`, from: step, to: node, reason: why ?? null },
       });
       return allow(ReasonCode.OK, this.view(id));
     });
@@ -351,11 +331,10 @@ export class WorkLedger {
     });
   }
 
-  drop(item: ItemRef, why: string): Decision<WorkItem> {
+  drop(item: ItemRef, why?: string): Decision<WorkItem> {
     return this.write(() => {
-      if (why.trim() === "") refuse(ReasonCode.INVALID_ARGUMENT, "a drop needs a reason");
       const id = this.itemOf(item);
-      this.apply(id, { type: "drop", why });
+      this.apply(id, { type: "drop", ...(why === undefined ? {} : { why }) });
       return allow(ReasonCode.OK, this.view(id));
     });
   }
@@ -493,7 +472,7 @@ export class WorkLedger {
       this.#audit.record({
         kind: "WORK_DROPPED",
         projectId: row.project_id,
-        evidence: { item: `w${id}`, step: moved.closed?.id ?? null, reason: input.why },
+        evidence: { item: `w${id}`, step: moved.closed?.id ?? null, reason: input.why ?? null },
       });
     }
 
@@ -748,11 +727,14 @@ export class WorkLedger {
     ).map((row) => row.id);
   }
 
-  /** The pull requests an item's children merged. */
+  /** The pull requests merged below an item: by its children, and by theirs. */
   private childrenMerged(id: number): number[] {
     return this.#db.all<{ pr_number: number }>(
-      `SELECT pr_number FROM work_items WHERE state = 'done' AND evidence = 'pr:' || pr_number
-          AND split_step IN (SELECT id FROM work_steps WHERE item_id = ?) ORDER BY id`,
+      `WITH RECURSIVE below(id) AS (
+         SELECT i.id FROM work_items i JOIN work_steps s ON s.id = i.split_step WHERE s.item_id = ?
+         UNION SELECT i.id FROM work_items i JOIN work_steps s ON s.id = i.split_step JOIN below b ON b.id = s.item_id
+       )
+       SELECT pr_number FROM work_items WHERE id IN (SELECT id FROM below) AND state = 'done' AND evidence = 'pr:' || pr_number ORDER BY id`,
       [id],
     ).map((row) => row.pr_number);
   }

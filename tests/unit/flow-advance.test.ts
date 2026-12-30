@@ -144,33 +144,12 @@ describe("a split (§13.5)", () => {
   };
   const part = (title: string, paths: string[], after?: string[]) => ({ title, request: `do ${title}`, paths, ...(after ? { after } : {}) });
 
-  it("orders parts whose paths overlap, keeping an after that already orders them the other way", () => {
+  it("makes parts that run at once, overlapping paths or not, but for a written after", () => {
     const w = atPlan();
-    const split = w.done("many", {
-      parts: [
-        part("A", ["src/a"]),
-        part("B", ["src/a/x.ts"]),
-        part("C", ["src/c/"], ["D"]),
-        part("D", ["src/c"]),
-        part("E", ["src/ab"]),
-      ],
-    });
-    expect(split.opened).toEqual({ id: "w1.3", node: "parts", to: null });
-    expect(split.spawn.map((child) => [child.title, child.after])).toEqual([["A", []], ["B", [0]], ["C", [3]], ["D", []], ["E", []]]);
-    expect(split.spawn[1]).toEqual({ title: "B", request: "do B", paths: ["src/a/x.ts"], after: [0] });
+    const split = w.done("many", { parts: [part("A", ["src/a"]), part("B", ["src/a/x.ts"]), part("C", ["src/a"], ["D"]), part("D", ["."])] });
+    expect(split.spawn.map((child) => [child.title, child.after])).toEqual([["A", []], ["B", []], ["C", [3]], ["D", []]]);
   });
 
-  it("sees the same place behind a glob, a leading ./ and a dot", () => {
-    const after = (...paths: string[]) => {
-      const w = walk();
-      w.go({ type: "open" });
-      w.done("many");
-      return w.done("many", { parts: paths.map((path, n) => ({ title: `p${n}`, request: "x", paths: [path] })) }).spawn.map((part) => part.after);
-    };
-    expect(after("src/flow/**", "src/flow/advance.ts", "./src/flow/")).toEqual([[], [0], [0, 1]]);
-    expect(after("docs/a.md", ".")).toEqual([[], [0]]);
-    expect(after("src/flow", "src/flow-old", "src/*.ts")).toEqual([[], [], [0, 1]]);
-  });
 
   it("adds nothing when the parts are already ordered through another part", () => {
     const split = atPlan().done("many", { parts: [part("Z", ["p"]), part("Y", ["q"], ["Z"]), part("X", ["p"], ["Y"])] });
@@ -219,15 +198,14 @@ describe("a split (§13.5)", () => {
     expect(dropped.effects).toEqual([{ kind: "tell_dropped", input: { item: "w1", why: "owner cancelled" } }]);
   });
 
-  it("never lets a child split, and tells no one when a child is dropped", () => {
+  it("lets a child split again, and tells no one when a child is dropped", () => {
     const child = walk(newItem({ id: 2, node: "build", began: "build", isChild: true, vars: { request: "do A", paths: ["a"] } }));
     child.go({ type: "open" });
     child.done("rethink");
     expect(child.item.node).toBe("plan");
-    const split = child.try({ type: "result", step: child.item.open!.id, outcome: "many", set: { parts: [part("A1", [])] } });
-    expect(split).toEqual({ ok: false, reason: "w2 is a child and cannot split: drop it so its parent plans again" });
-    const dropped = child.go({ type: "drop", why: "needs a new plan" });
-    expect(dropped.effects).toEqual([]);
+    expect(child.done("many", { parts: [part("A1", []), part("A2", [])] }).spawn.map((made) => made.title)).toEqual(["A1", "A2"]);
+    expect(child.item.node).toBe("parts");
+    expect(child.go({ type: "drop" }).effects).toEqual([]);
   });
 
   it("tells no one when a child ends; its parent does", () => {
@@ -503,7 +481,8 @@ describe("a step's results and observations", () => {
     const w = atBuild();
     const step = w.item.open!.id;
     expect(w.try({ type: "result", step, outcome: "shipped" }).ok).toBe(false);
-    expect(w.try({ type: "result", step, outcome: "ok", set: { answer: "x" } })).toEqual({ ok: false, reason: "build does not set answer" });
+    expect(w.try({ type: "result", step, outcome: "ok", set: { pr: PR, request: "x" } })).toEqual({ ok: false, reason: "a result does not change the request: use edit" });
+    expect(w.try({ type: "result", step, outcome: "ok", set: { pr: PR, seen: "x" } })).toMatchObject({ ok: true, advance: { item: { vars: { seen: "x" } } } });
     expect(w.try({ type: "result", step, outcome: "ok", set: { pr: 0 } })).toEqual({ ok: false, reason: "pr must be a positive integer" });
     expect(w.try({ type: "result", step, outcome: "ok" })).toEqual({ ok: false, reason: "ci is missing pr" });
     expect(w.done("ok", { pr: PR }).opened?.node).toBe("ci");

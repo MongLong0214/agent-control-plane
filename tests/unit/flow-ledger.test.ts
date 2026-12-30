@@ -211,7 +211,7 @@ describe("a transition is one transaction (PRD §13.1)", () => {
     const h = harness();
     const parent = add(h).id;
     value(h.ledger.done(openStep(h, parent), "many"));
-    const parts = [part("A", ["src/a"]), part("B", ["src/a/x.ts"]), part("C", ["docs"])];
+    const parts = [part("A", ["src/a"]), part("B", ["src/a/x.ts"], ["A"]), part("C", ["src/a"])];
     survivesEveryFault(h, () => h.ledger.done(`w${parent}.2`, "many", { set: { parts } }));
     const children = h.ledger.list().filter((item) => item.splitStep === `w${parent}.3`);
     expect(children.map((child) => [child.title, child.node, child.open?.node ?? null, child.waitsFor])).toEqual([
@@ -327,12 +327,12 @@ describe("a code item through the ledger", () => {
     expect(h.ledger.list()).toHaveLength(1);
   });
 
-  it("takes a wait until a future time at most 14 days away", () => {
+  it("takes a wait until any future time, with or without a note", () => {
     const h = harness();
     const item = add(h);
     const step = openStep(h, item.id);
     expect(h.ledger.wait(step, "2026-12-29T00:00:00.000Z", "a build")).toMatchObject({ allowed: false, reasonCode: "INVALID_ARGUMENT" });
-    expect(h.ledger.wait(step, "2027-01-14T00:00:00.001Z", "a build")).toMatchObject({ allowed: false, reasonCode: "INVALID_ARGUMENT" });
+    expect(value(h.ledger.wait(step, "2027-06-01T00:00:00.000Z")).open).toMatchObject({ againAt: "2027-06-01T00:00:00.000Z", note: null });
     expect(h.ledger.wait(step, "soon", "a build")).toMatchObject({ allowed: false, reasonCode: "INVALID_ARGUMENT" });
     expect(value(h.ledger.wait(step, "2027-01-13T00:00:00.000Z", "the external build")).open).toMatchObject({
       againAt: "2027-01-13T00:00:00.000Z",
@@ -344,12 +344,31 @@ describe("a code item through the ledger", () => {
 });
 
 describe("a split through the ledger (§13.5)", () => {
-  it("does not open parts whose paths overlap together, and opens the later when the earlier is done", () => {
+  it("opens parts whose paths overlap together, and one written to come after another when that one is done", () => {
     const h = harness();
-    const { children: [a, b] } = split(h, [part("A", ["src/a"]), part("B", ["src/a/x.ts"])]);
-    expect(h.ledger.get(b!)).toMatchObject({ state: "open", open: null, waitsFor: [a] });
-    value(merge(h, a!, 11));
+    const { children: [a, b, c] } = split(h, [part("A", ["src/a"]), part("B", ["src/a/x.ts"]), part("C", ["src/a"], ["A"])]);
     expect(h.ledger.get(b!)).toMatchObject({ open: { node: "build" }, waitsFor: [] });
+    expect(h.ledger.get(c!)).toMatchObject({ state: "open", open: null, waitsFor: [a] });
+    value(merge(h, a!, 11));
+    expect(h.ledger.get(c!)).toMatchObject({ open: { node: "build" }, waitsFor: [] });
+  });
+
+  it("splits a part again: the top item ends after all of them, and tells the owner once, with every PR below it", () => {
+    const h = harness();
+    const { parent, children: [a, b] } = split(h, [part("A", ["a"]), part("B", ["b"])]);
+    value(h.ledger.done(openStep(h, a!), "rethink"));
+    value(h.ledger.done(openStep(h, a!), "many", { set: { parts: [part("A1", ["a/1"]), part("A2", ["a/2"])] } }));
+    const [a1, a2] = h.ledger.list().filter((item) => item.title === "A1" || item.title === "A2").map((item) => item.id);
+    value(merge(h, a1!, 21));
+    value(merge(h, a2!, 22));
+    expect(h.ledger.get(a!)).toMatchObject({ state: "done" });
+    expect(h.ledger.get(parent)).toMatchObject({ state: "open", node: "parts" });
+    value(merge(h, b!, 23));
+    expect(h.ledger.get(parent)).toMatchObject({ state: "done" });
+    const told = h.ledger.pendingEffects();
+    expect(told.map((effect) => effect.kind)).toEqual(["tell_done"]);
+    const text = JSON.stringify(told[0]);
+    for (const pr of [21, 22, 23]) expect(text).toContain(String(pr));
   });
 
   it("keeps a written after that orders overlapping parts the other way, so neither waits for the other for ever", () => {
@@ -448,7 +467,7 @@ describe("what the review of #1637 asked for", () => {
 
   it("records every drop with its reason, a waiting child's and a cascaded one's included (L2)", () => {
     const h = harness();
-    const { parent, children: [a, b] } = split(h, [part("A", ["x"]), part("B", ["x"])]);
+    const { parent, children: [a, b] } = split(h, [part("A", ["x"]), part("B", ["x"], ["A"])]);
     expect(h.ledger.get(b!)).toMatchObject({ open: null, waitsFor: [a] });
     value(h.ledger.drop(b!, "B is not needed"));
     expect(audits(h, "WORK_DROPPED")).toEqual([
