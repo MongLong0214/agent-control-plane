@@ -74,14 +74,18 @@ const copyBeside = (stateDir: string, conversation: string, path: string | null)
   try { cpSync(path, to, { force: true }); return to; } catch { return null; }
 };
 
-/** The text a job's end is told with. */
-export const endNoticeText = (row: HandoverRow, job: Job, end: TaskEnd | null, copied: string | null): string => {
+/** The text a job's end is told with; `earlier`: the end of a run before the subagent was set going again. */
+export const endNoticeText = (row: HandoverRow, job: Job, end: TaskEnd | null, copied: string | null, earlier = false): string => {
   const where = job.transcript ?? end?.outputFile ?? job.outputFile;
-  const last = job.transcript ? lastWordsOf(job.transcript) : where ? tailOf(where, 2_000) : null;
+  // What a resumed subagent says last is its present run's, not that earlier end's.
+  const last = earlier ? null : job.transcript ? lastWordsOf(job.transcript) : where ? tailOf(where, 2_000) : null;
   const how = end === null ? "ended with the old process, without a notification: what it finished is not known"
     : `${end.status}${end.exitCode !== null ? ` (exit code ${end.exitCode})` : ""}`;
+  const which = `${job.kind} ${job.id}${job.taskId ? ` (task ${job.taskId})` : ""} of the previous conversation ${row.conversation}`;
   return [
-    `ACP handover: the ${job.kind} ${job.id}${job.taskId ? ` (task ${job.taskId})` : ""} of the previous conversation ${row.conversation} has ended: ${how}.`,
+    earlier && end !== null
+      ? `ACP handover: an earlier run of the ${which} ended at ${end.at}: ${how}. It was set going again after that, so this is not its last end.`
+      : `ACP handover: the ${which} has ended: ${how}.`,
     `What it was: ${job.label}`,
     `For: ${job.purpose.replace(/\s+/g, " ").trim().slice(0, 4_000)}`,
     ...(end?.summary ? [`Summary: ${end.summary}`] : []),
@@ -174,12 +178,16 @@ export class HandoverFollower {
       const current = ends.get(job.id) ?? null;
       // Every end since the handover was put together, once each: a subagent resumed and ended twice while the daemon was
       // down is told twice. An open job's end is told whenever its notice is dated; an end the switch already saw is not news.
-      const news = endsOf(job).filter((end) => since(end.at) || (open.has(job.id) && end.at === current?.at));
+      // A subagent's notice in its present run that endOf does not take (its own turn still runs) is no end of it.
+      const sent = lastSentTo(transcript!, job);
+      const earlier = (end: TaskEnd): boolean => job.kind === "subagent" && Date.parse(end.at) <= sent;
+      const news = endsOf(job).filter((end) => (job.kind !== "subagent" || earlier(end) || end.at === current?.at)
+        && (since(end.at) || (open.has(job.id) && end.at === current?.at)));
       if (current !== null && !news.some((end) => end.at === current.at) && (since(current.at) || open.has(job.id))) news.push(current);
       for (const end of news) {
         const key = `${job.id}@${end.at}`;
         if (told.has(key)) continue;
-        if (!this.#tell(row, roleKey, job, end, told, key)) return;
+        if (!this.#tell(row, roleKey, job, end, told, key, earlier(end))) return;
       }
       // Running when the old process ended: it ended with it.
       if (current === null && !alive && !told.has(`${job.id}@gone`) && !this.#tell(row, roleKey, job, null, told, `${job.id}@gone`)) return;
@@ -204,9 +212,9 @@ export class HandoverFollower {
   }
 
   /** Queues the notice for the role's holder and records it told, in one transaction; false when nobody holds the role now. */
-  #tell(row: HandoverRow, roleKey: string, job: Job, end: TaskEnd | null, told: Set<string>, told1: string): boolean {
+  #tell(row: HandoverRow, roleKey: string, job: Job, end: TaskEnd | null, told: Set<string>, told1: string, earlier = false): boolean {
     const copied = copyBeside(this.#ports.stateDir, row.conversation, job.transcript ?? end?.outputFile ?? job.outputFile);
-    return this.#notify(row, roleKey, told, told1, endNoticeText(row, job, end, copied));
+    return this.#notify(row, roleKey, told, told1, endNoticeText(row, job, end, copied, earlier));
   }
 
   /**
