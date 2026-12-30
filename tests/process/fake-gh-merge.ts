@@ -1,4 +1,4 @@
-import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
 import type { GhExec, GhResult } from "../../src/flow/github-state.ts";
@@ -90,7 +90,11 @@ if (process.env["FAKE_GH_STATE"] && process.argv[1] !== undefined && import.meta
   }
   const gh = JSON.parse(readFileSync(path, "utf8")) as MergeGitHub;
   const result = mergeAnswer(gh, args);
-  if ((merging || (args[0] === "run" && args[1] === "rerun")) && result.code === 0) writeFileSync(path, JSON.stringify(gh));
+  if ((merging || (args[0] === "run" && args[1] === "rerun")) && result.code === 0) {
+    // Whole or not at all: a test reads it at any moment.
+    writeFileSync(`${path}.${process.pid}`, JSON.stringify(gh));
+    renameSync(`${path}.${process.pid}`, path);
+  }
   process.stdout.write(result.stdout);
   process.stderr.write(result.stderr);
   process.exitCode = result.code ?? 1;
