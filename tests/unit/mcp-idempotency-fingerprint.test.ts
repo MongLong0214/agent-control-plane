@@ -4,27 +4,16 @@ import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { allow, deny } from "../../src/core/errors.ts";
 import { digestOf } from "../../src/core/digest.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
-import { ArtifactKind, Role, RunState, RunKind } from "../../src/domain/types.ts";
-import { startLocalMcpListeners } from "../../src/daemon/agentcpd.ts";
-import { createCtoMcpPort, createCtoServer } from "../../src/mcp/cto-server.ts";
 import { createHermesMcpPort, createHermesServer } from "../../src/mcp/hermes-server.ts";
 import { HERMES_PROVENANCE_META_KEY } from "../../src/mcp/hermes-provenance.ts";
 import { idempotentMcpMutation, ok, type McpMutationRequest } from "../../src/mcp/shared.ts";
 import { isMcpReservationInFlight } from "../../src/ingress/ingress-guard.ts";
-import { cleanupTempDirs, seedRun, tempDir } from "../helpers/fixtures.ts";
-import { bindCeo, bindWorker, bootstrapCtoProvider, dispatchBootstrapRun, makeHarness, type Harness } from "../helpers/harness.ts";
-import { callCtoTool } from "../helpers/cto-tool.ts";
-import { callMcpToolOverSocket } from "../helpers/mcp-socket.ts";
-import { genesisPlanFixture } from "../helpers/genesis-github.ts";
-import { TestProductionAdapter } from "../helpers/production-adapter.ts";
-import { reviewBootstrapPlan, submitBootstrapPlan } from "../helpers/bootstrap-plan.ts";
+import { cleanupTempDirs, seedRun } from "../helpers/fixtures.ts";
+import { bindCeo, makeHarness, type Harness } from "../helpers/harness.ts";
 
 afterAll(cleanupTempDirs);
 afterEach(() => vi.restoreAllMocks());
 type Args = Record<string, unknown>;
-const contract = { goal: "first", why: "review", scope: [], nonGoals: [], acceptance: ["done"], priority: "NORMAL", humanGate: [], references: [] };
-const tasks = [{ key: "a", title: "first task", category: "implementation" as const, dependsOn: [], spec: {} }];
-const handoff = { projectStatus: "first", activeManifestDigest: null, recentDecisions: [], openBlockers: [], queuedWork: [], repositoryFacts: [], knownRisks: [], recommendedNextAction: "continue" };
 
 async function hermes(h: Harness, sessionId: string, name: string, args: Args, provenance: Args = {}) {
   const lineage = digestOf("review lineage");
@@ -62,81 +51,6 @@ interface Case {
 }
 
 const cases: Case[] = [
-  { name: "plan_submit", server: "cto", setup(f) {
-    return { first: { runId: f.run.runId, plan: { summary: "first" }, tasks },
-      changed: { runId: f.run.runId, plan: { summary: "second" }, tasks: [{ ...tasks[0], title: "second task" }] },
-      spy: vi.spyOn(f.h.cp.tasks, "submit"), check: () => expect(f.h.cp.artifacts.latest(f.run.runId, ArtifactKind.PLAN)?.content).toMatchObject({ summary: "first" }) };
-  } },
-  { name: "resource_claim", server: "cto", setup(f) {
-    return { first: { runId: f.run.runId, repositoryIdentity: f.run.identity, declaredPaths: ["first.ts"] },
-      changed: { runId: f.run.runId, repositoryIdentity: f.run.identity, declaredPaths: ["second.ts"] }, spy: vi.spyOn(f.h.cp.claims, "acquire"),
-      check: () => expect(f.h.cp.claims.heldByRun(f.run.runId).map(c => c.declaredPath)).toEqual(["first.ts"]) };
-  } },
-  { name: "resource_release", server: "cto", setup(f) {
-    const claims = value(f.h.cp.claims.acquire({ runId: f.run.runId, ownerSessionId: f.run.sessionId, ownerBindingGeneration: 1,
-      ownerRoleKey: f.run.roleKey, repositoryIdentity: f.run.identity, declaredPaths: ["first.ts", "second.ts"] }));
-    return { first: { runId: f.run.runId, claimId: claims[0]!.claimId }, changed: { runId: f.run.runId, claimId: claims[1]!.claimId },
-      spy: vi.spyOn(f.h.cp.claims, "release"), check: () => expect(f.h.cp.claims.heldByRun(f.run.runId).map(c => c.declaredPath)).toEqual(["second.ts"]) };
-  } },
-  // Scripted adapters perform no provider or network I/O.
-  { name: "task_receipt_submit", server: "cto", setup(f) {
-    const task = value(f.h.cp.tasks.submit(f.run.runId, tasks))[0]!;
-    const workerSessionId = bindWorker(f.h, task.taskId);
-    const spy = vi.spyOn(f.h.cp.tasks, "startWorkerExecution");
-    return { first: { runId: f.run.runId, taskId: task.taskId, phase: "started", workerSessionId },
-      changed: { runId: f.run.runId, taskId: task.taskId, phase: "finished", executionId: "different-execution", workerSessionId, status: "FAILED" }, spy,
-      check: () => expect(f.h.cp.tasks.executions(f.run.runId)[0]?.status).toBe("RUNNING") };
-  } },
-  { name: "task_worker_run", server: "cto", setup(f) {
-    const spy = vi.spyOn(f.h.cp.workerTurns, "start").mockResolvedValue(allow(ReasonCode.OK, { executionId: "execution-a" }));
-    return { first: { runId: f.run.runId, taskId: "task-a", claimId: "claim-a" }, changed: { runId: f.run.runId, taskId: "task-b", claimId: "claim-b" }, spy };
-  } },
-  { name: "task_worker_provision", server: "cto", setup(f) {
-    const [a, b] = value(f.h.cp.tasks.submit(f.run.runId, [tasks[0]!, { ...tasks[0]!, key: "b", title: "second task" }]));
-    f.h.cp.providers.registerForRole(new TestProductionAdapter(f.h.clock, "claude"), Role.WORKER);
-    const spy = vi.spyOn(f.h.cp.workers, "provision");
-    return { first: { runId: f.run.runId, taskId: a!.taskId, provider: "claude" }, changed: { runId: f.run.runId, taskId: b!.taskId, provider: "gpt" }, spy,
-      check: () => expect(f.h.cp.bindings.active(`WORKER:${b!.taskId}`)).toBeNull() };
-  } },
-  { name: "result_submit", server: "cto", async setup(f) {
-    const run = value(f.h.cp.runs.create({ kind: RunKind.PROJECT_BOOTSTRAP, executionMode: "STANDARD", contract: contract as never }));
-    const dispatched = await dispatchBootstrapRun(f.h.cp, f.h.clock, run.runId);
-    const session = f.h.cp.sessions.require(dispatched.ownerSessionId!);
-    f.peer = { sessionId: session.sessionId, incarnation: session.incarnation };
-    await submitBootstrapPlan(f.h, run.runId, genesisPlanFixture().artifact.content);
-    return { first: { runId: run.runId, resultSummary: "first", recommendation: "merge" }, changed: { runId: run.runId, resultSummary: "second", recommendation: "revise" }, spy: vi.spyOn(f.h.cp.pipeline, "submitResult") };
-  } },
-  { name: "escalation_open", server: "cto", setup(f) {
-    const base = { runId: f.run.runId, options: ["yes"], ctoRecommendation: "yes", whyItMatters: "review", blocksCriticalPath: false };
-    return { first: { ...base, question: "first?" }, changed: { ...base, question: "second?" }, spy: vi.spyOn(f.h.cp.ceo, "openEscalation") };
-  } },
-  { name: "handoff_submit", server: "cto", setup(f) {
-    const spy = vi.spyOn(f.h.cp.cto, "prepareSwitchover").mockResolvedValue(allow(ReasonCode.OK, { handoffId: "handoff-a", incomingSessionId: "incoming-a" }));
-    return { first: { projectId: f.run.projectId, handoff }, changed: { projectId: f.run.projectId, handoff: { ...handoff, projectStatus: "second" } }, spy };
-  } },
-  { name: "capacity_get", server: "cto", setup(f) {
-    return { first: { refresh: false }, changed: { refresh: true }, spy: vi.spyOn(f.h.cp.capacity, "all") };
-  } },
-  { name: "run_create", server: "hermes", setup(f) {
-    return { first: { executionMode: "SIMPLE", contract }, changed: { executionMode: "SIMPLE", contract: { ...contract, goal: "second" } }, spy: vi.spyOn(f.h.cp.runs, "create") };
-  } },
-  { name: "run_dispatch", server: "hermes", setup(f) {
-    bootstrapCtoProvider(f.h.cp, f.h.clock);
-    const a = value(f.h.cp.runs.create({ kind: RunKind.PROJECT_BOOTSTRAP, executionMode: "STANDARD", contract: contract as never }));
-    const b = value(f.h.cp.runs.create({ kind: RunKind.PROJECT_BOOTSTRAP, executionMode: "STANDARD", contract: contract as never }));
-    return { first: { runId: a.runId }, changed: { runId: b.runId }, spy: vi.spyOn(f.h.cp.runs, "dispatch"),
-      check: () => expect(f.h.cp.runs.require(b.runId).state).toBe("QUEUED") };
-  } },
-  { name: "run_cancel", server: "hermes", setup(f) {
-    return { first: { runId: f.run.runId, reason: "first" }, changed: { runId: "run-b", reason: "second" }, spy: vi.spyOn(f.h.cp.runs, "cancel") };
-  } },
-  { name: "run_priority_set", server: "hermes", setup(f) {
-    return { first: { runId: f.run.runId, priority: "LOW" }, changed: { runId: f.run.runId, priority: "CRITICAL" }, spy: vi.spyOn(f.h.cp.runs, "setPriority"),
-      check: () => expect(f.h.cp.runs.require(f.run.runId).priority).toBe("LOW") };
-  } },
-  { name: "cto_replace", server: "hermes", setup(f) {
-    return { first: { projectId: f.run.projectId, reason: "first" }, changed: { projectId: "project-b", reason: "second" }, spy: vi.spyOn(f.h.cp.cto, "requestReplacement") };
-  } },
   { name: "cto_suspend", server: "hermes", setup(f) {
     f.h.cp.projects.register({ projectId: "project-a", name: "a" });
     f.h.cp.projects.register({ projectId: "project-b", name: "b" });
@@ -146,21 +60,6 @@ const cases: Case[] = [
   { name: "cto_resume", server: "hermes", setup(f) {
     f.h.cp.projects.setSuspended(f.run.projectId, true, true);
     return { first: { projectId: f.run.projectId }, changed: { projectId: "project-b" }, spy: vi.spyOn(f.h.cp.cto, "resumeProject") };
-  } },
-  { name: "ceo_decision_submit", server: "hermes", async setup(f) {
-    const run = value(f.h.cp.runs.create({ kind: RunKind.PROJECT_BOOTSTRAP, executionMode: "STANDARD", contract: contract as never }));
-    await dispatchBootstrapRun(f.h.cp, f.h.clock, run.runId);
-    const reviewed = await reviewBootstrapPlan(f.h, run.runId, genesisPlanFixture().artifact.content);
-    const base = { runId: run.runId, decision: "FINAL_REVISE", candidateSnapshotDigest: reviewed.snapshotDigest, ceoSessionId: f.ceo, rationale: "first" };
-    const evaluate = vi.spyOn(f.h.cp.continuity, "evaluate");
-    const produce = vi.spyOn(f.h.cp.bootstrapProducer, "produceAndActivateApproved");
-    return { first: base, changed: { ...base, decision: "CONFIRM", candidateSnapshotDigest: "candidate-b" }, spy: vi.spyOn(f.h.cp.ceo, "submitCeoDecision"),
-      check: () => { expect(evaluate).not.toHaveBeenCalled(); expect(produce).not.toHaveBeenCalled(); } };
-  } },
-  { name: "owner_decision_submit", server: "hermes", setup(f) {
-    f.h.cp.runs.promoteCandidate(f.run.runId, digestOf("candidate-a"));
-    const base = { runId: f.run.runId, item: "delete data", approved: true, note: "first" };
-    return { first: base, changed: { ...base, approved: false, note: "second" }, spy: vi.spyOn(f.h.cp.ceo, "recordOwnerDecision") };
   } },
   { name: "repair_execute", server: "hermes", setup(f) {
     value(f.h.cp.claims.acquire({ runId: f.run.runId, ownerSessionId: f.run.sessionId, ownerBindingGeneration: 1,
@@ -178,9 +77,7 @@ describe("completed MCP keys bind the parsed request", () => {
     try {
       const s = await c.setup(f);
       const key = `review:${c.name}`;
-      const call = (args: Args) => c.server === "cto"
-        ? callCtoTool(f.h, f.peer, c.name, args)
-        : hermes(f.h, f.ceo, c.name, args);
+      const call = (args: Args) => hermes(f.h, f.ceo, c.name, args);
       const first = await call({ ...s.first, idempotencyKey: key });
       expect(first, JSON.stringify(first)).toMatchObject({ ok: true });
       const stored = f.h.cp.db.get("SELECT * FROM inbound_messages WHERE channel = 'mcp' AND nonce = ?", [key]);
@@ -195,76 +92,13 @@ describe("completed MCP keys bind the parsed request", () => {
   });
 });
 
-it("escalation_open refuses replay after a new generation is bound to the same session", async () => {
-  const f = fixture();
-  // seedRun intentionally omits credentials. Give its fixture session a test-owned
-  // credential before exercising the real socket authenticator.
-  const credential = f.h.cp.sessions.create({ provider: "scripted", model: "credential-fixture" });
-  f.h.cp.db.run("UPDATE sessions SET session_secret_hash = (SELECT session_secret_hash FROM sessions WHERE session_id = ?) WHERE session_id = ?", [credential.sessionId, f.run.sessionId]);
-  const rotated = value(f.h.cp.sessions.rotateSecret(f.run.sessionId, 0));
-  const token = "idem-sibling-local-token";
-  const listeners = await startLocalMcpListeners(f.h.cp, tempDir("idem-sibling-sockets-"), token);
-  const call = (args: Args) => callMcpToolOverSocket(listeners.socketPaths[1]!, {
-    token, sessionId: f.run.sessionId, sessionSecret: rotated.sessionSecret,
-  }, "escalation_open", args);
-  try {
-    const args = { runId: f.run.runId, question: "generation?", options: ["yes"], ctoRecommendation: "yes", whyItMatters: "review",
-      blocksCriticalPath: false, idempotencyKey: "generation-key" };
-    const first = await call(args);
-    expect(first).toMatchObject({ ok: true });
-    // Reconnect under the newly current assignment; keep the run pinned to the old generation.
-    value(f.h.cp.runs.transition(f.run.runId, RunState.BLOCKED, "generation change fixture"));
-    value(f.h.cp.bindings.revoke(f.run.roleKey, "generation change fixture", { allowBlockedRuns: true }));
-    const newBinding = f.h.cp.bindings.bind({ role: Role.PRIMARY_CTO, projectId: f.run.projectId, sessionId: f.run.sessionId });
-    expect(newBinding.allowed, JSON.stringify(newBinding)).toBe(true);
-    expect(value(newBinding).bindingGeneration).toBe(2);
-    const replay = await call(args);
-    expect(replay).toMatchObject({ ok: false, reasonCode: ReasonCode.BINDING_GENERATION_STALE });
-    const fresh = await call({ ...args, idempotencyKey: "generation-new-key" });
-    expect(fresh).toMatchObject({ ok: false, reasonCode: ReasonCode.BINDING_GENERATION_STALE });
-  } finally { await listeners.close(); f.h.cp.close(); }
-});
-
-it("v52 plan_submit refuses different inline genesis bytes", async () => {
-  const h = makeHarness();
-  try {
-    const run = value(h.cp.runs.create({ kind: RunKind.PROJECT_BOOTSTRAP, executionMode: "STANDARD", contract: contract as never }));
-    const dispatched = await dispatchBootstrapRun(h.cp, h.clock, run.runId);
-    const session = h.cp.sessions.require(dispatched.ownerSessionId!);
-    const peer = { sessionId: session.sessionId, incarnation: session.incarnation };
-    const plan = genesisPlanFixture().artifact.content as { genesis: { productIntent: Record<string, unknown> } };
-    const args = { runId: run.runId, idempotencyKey: "genesis-plan", plan, tasks };
-    const first = await callCtoTool(h, peer, "plan_submit", args);
-    expect(first, JSON.stringify(first)).toMatchObject({ ok: true });
-    const before = h.cp.artifacts.latest(run.runId, ArtifactKind.PLAN)!.digest;
-    const changed = { ...plan, summary: "second genesis", genesis: { ...plan.genesis, productIntent: { ...plan.genesis.productIntent, summary: "second product" } } };
-    const replay = await callCtoTool(h, peer, "plan_submit", { ...args, plan: changed });
-    expect(replay).toMatchObject({ ok: false, reasonCode: ReasonCode.CONFLICT });
-    expect(h.cp.artifacts.latest(run.runId, ArtifactKind.PLAN)!.digest).toBe(before);
-    expect(h.cp.tasks.list(run.runId)).toHaveLength(1);
-  } finally { h.cp.close(); }
-});
-
-it("escalation_resolve keeps its durable digest alongside shared replay verification", async () => {
+it("hermes returns the first success on a legitimate lost-response retry", async () => {
   const f = fixture();
   try {
-    const opened = value(f.h.cp.ceo.openEscalation({ runId: f.run.runId, question: "first?", options: ["yes"], ctoRecommendation: "yes",
-      whyItMatters: "review", blocksCriticalPath: true, openedBySessionId: f.run.sessionId, openedAt: f.h.clock.nowIso() }));
-    const args = { runId: f.run.runId, escalationId: opened.escalationId, resolution: "yes", idempotencyKey: "resolve-key" };
-    const first = await hermes(f.h, f.ceo, "escalation_resolve", args);
-    expect(first, JSON.stringify(first)).toMatchObject({ ok: true });
-    const replay = await hermes(f.h, f.ceo, "escalation_resolve", { ...args, resolution: "no" });
-    expect(replay).toMatchObject({ ok: false, reasonCode: ReasonCode.CONFLICT });
-  } finally { f.h.cp.close(); }
-});
-
-it.each(["cto", "hermes"] as const)("%s returns the first success on a legitimate lost-response retry", async server => {
-  const f = fixture();
-  try {
-    const c = cases.find(c => c.server === server && c.name === (server === "cto" ? "escalation_open" : "run_create"))!;
+    const c = cases.find(c => c.name === "cto_resume")!;
     const setup = await c.setup(f);
     const args = { ...setup.first, idempotencyKey: "lost-response" };
-    const call = () => server === "cto" ? callCtoTool(f.h, f.peer, c.name, args) : hermes(f.h, f.ceo, c.name, args);
+    const call = () => hermes(f.h, f.ceo, c.name, args);
     const first = await call();
     expect(first).toMatchObject({ ok: true });
     const count = setup.spy.mock.calls.length;
@@ -421,43 +255,29 @@ it("fingerprinted abandoned reservations refuse unknown outcomes without executi
 
 it("Hermes provenance separates owner and peer turns sharing a transport principal", async () => {
   const f = fixture();
-  const effect = vi.spyOn(f.h.cp.runs, "create");
+  f.h.cp.projects.setSuspended(f.run.projectId, true, true);
+  const effect = vi.spyOn(f.h.cp.cto, "resumeProject");
   try {
-    const args = { idempotencyKey: "provenance", executionMode: "SIMPLE", contract };
-    const first = await hermes(f.h, f.ceo, "run_create", args);
+    const args = { idempotencyKey: "provenance", projectId: f.run.projectId };
+    const first = await hermes(f.h, f.ceo, "cto_resume", args);
     expect(first).toMatchObject({ ok: true });
     const before = f.h.cp.db.all("SELECT * FROM inbound_messages");
-    expect(await hermes(f.h, f.ceo, "run_create", args, { principal: "peer", peer_grant: digestOf("grant") })).toMatchObject({ ok: false, reasonCode: ReasonCode.CONFLICT });
-    expect(await hermes(f.h, f.ceo, "run_create", args, { cron: true })).toMatchObject({ ok: false, reasonCode: ReasonCode.MCP_TOOL_PROVENANCE_REFUSED });
-    expect(await hermes(f.h, f.ceo, "run_create", args)).toEqual(first);
+    expect(await hermes(f.h, f.ceo, "cto_resume", args, { principal: "peer", peer_grant: digestOf("grant") })).toMatchObject({ ok: false, reasonCode: ReasonCode.CONFLICT });
+    expect(await hermes(f.h, f.ceo, "cto_resume", args, { cron: true })).toMatchObject({ ok: false, reasonCode: ReasonCode.MCP_TOOL_PROVENANCE_REFUSED });
+    expect(await hermes(f.h, f.ceo, "cto_resume", args)).toEqual(first);
     expect(effect).toHaveBeenCalledTimes(1);
     expect(f.h.cp.db.all("SELECT * FROM inbound_messages")).toEqual(before);
   } finally { f.h.cp.close(); }
 });
 
-it("handoff_submit rechecks the current project-primary fence before replay", async () => {
-  const f = fixture();
-  try {
-    const setup = await cases.find(c => c.name === "handoff_submit")!.setup(f);
-    const args = { ...setup.first, idempotencyKey: "project-authority" };
-    expect(await callCtoTool(f.h, f.peer, "handoff_submit", args)).toMatchObject({ ok: true });
-    value(f.h.cp.runs.transition(f.run.runId, RunState.BLOCKED, "revoke fixture"));
-    value(f.h.cp.bindings.revoke(f.run.roleKey, "revoke fixture", { allowBlockedRuns: true }));
-    const before = f.h.cp.db.all("SELECT * FROM inbound_messages");
-    expect(await callCtoTool(f.h, f.peer, "handoff_submit", args)).toMatchObject({ ok: false, reasonCode: ReasonCode.MCP_PEER_UNAUTHENTICATED });
-    expect(setup.spy).toHaveBeenCalledTimes(1);
-    expect(f.h.cp.db.all("SELECT * FROM inbound_messages")).toEqual(before);
-  } finally { f.h.cp.close(); }
-});
-
-it.each(["cto", "hermes"] as const)("%s authenticates every retry before replay", async kind => {
+it("hermes authenticates every retry before replay", async () => {
   const f = fixture();
   let current = true;
+  f.h.cp.projects.setSuspended(f.run.projectId, true, true);
   const authenticate = () => current ? allow(ReasonCode.OK, { actor: f.ceo, sessionId: f.ceo, sessionIncarnation: f.h.cp.sessions.require(f.ceo).incarnation, binding: { roleKey: f.run.roleKey, bindingGeneration: 1 } }) : deny<never>(ReasonCode.MCP_PEER_UNAUTHENTICATED, "credential revoked");
-  const server = kind === "cto" ? createCtoServer(createCtoMcpPort(f.h.cp), authenticate) : createHermesServer(createHermesMcpPort(f.h.cp), authenticate);
-  const name = kind === "cto" ? "capacity_get" : "run_create";
-  const args = kind === "cto" ? { idempotencyKey: "auth", refresh: false } : { idempotencyKey: "auth", executionMode: "SIMPLE", contract, repositories: [] };
-  const invoke = (server as unknown as { _registeredTools: Record<string, { handler: (args: Args) => Promise<{ structuredContent?: Args }> }> })._registeredTools[name]!.handler;
+  const server = createHermesServer(createHermesMcpPort(f.h.cp), authenticate);
+  const args = { idempotencyKey: "auth", projectId: f.run.projectId };
+  const invoke = (server as unknown as { _registeredTools: Record<string, { handler: (args: Args) => Promise<{ structuredContent?: Args }> }> })._registeredTools["cto_resume"]!.handler;
   try {
     expect((await invoke(args)).structuredContent).toMatchObject({ ok: true });
     const before = f.h.cp.db.all("SELECT * FROM inbound_messages");
@@ -465,22 +285,6 @@ it.each(["cto", "hermes"] as const)("%s authenticates every retry before replay"
     expect((await invoke(args)).structuredContent).toMatchObject({ ok: false, reasonCode: ReasonCode.MCP_PEER_UNAUTHENTICATED });
     expect(f.h.cp.db.all("SELECT * FROM inbound_messages")).toEqual(before);
   } finally { await server.close(); f.h.cp.close(); }
-});
-
-it("escalation's durable receipt cannot bypass an unverifiable legacy reservation", async () => {
-  const f = fixture();
-  try {
-    const opened = value(f.h.cp.ceo.openEscalation({ runId: f.run.runId, question: "first?", options: ["yes"], ctoRecommendation: "yes", whyItMatters: "test", blocksCriticalPath: true, openedBySessionId: f.run.sessionId, openedAt: f.h.clock.nowIso() }));
-    const args = { runId: f.run.runId, escalationId: opened.escalationId, resolution: "yes", idempotencyKey: "legacy-escalation" };
-    const first = await hermes(f.h, f.ceo, "escalation_resolve", args);
-    expect(first).toMatchObject({ ok: true });
-    f.h.cp.db.run("UPDATE inbound_messages SET result_json = ? WHERE nonce = ?", [JSON.stringify({ structuredContent: first, content: [] }), args.idempotencyKey]);
-    const before = f.h.cp.db.all("SELECT * FROM inbound_messages");
-    const resolve = vi.spyOn(f.h.cp.ceo, "resolveEscalation");
-    expect(await hermes(f.h, f.ceo, "escalation_resolve", args)).toMatchObject({ ok: false, reasonCode: ReasonCode.MCP_REPLAY_UNVERIFIABLE });
-    expect(resolve).not.toHaveBeenCalled();
-    expect(f.h.cp.db.all("SELECT * FROM inbound_messages")).toEqual(before);
-  } finally { f.h.cp.close(); }
 });
 
 it("replay rechecks authority after the reservation lookup yields", async () => {

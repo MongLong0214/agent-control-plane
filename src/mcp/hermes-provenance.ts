@@ -64,9 +64,7 @@ export interface HermesProvenanceAnchor {
  * `DOCTOR_REPORT` audit row and runs host probes, which is not nothing.
  */
 export const HERMES_READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
-  "run_get",
   "project_get",
-  "continuity_status",
 ]);
 
 /** The call being admitted: the tool's name and the arguments the SDK parsed for its handler. */

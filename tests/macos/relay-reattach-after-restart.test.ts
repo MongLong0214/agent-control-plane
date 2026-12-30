@@ -365,7 +365,7 @@ describe("a canonical CTO relay across a daemon restart", () => {
     // The relay serves again once its restore is answered, so the request below waits for the relay.
     expect((await servedAgain(r)).error).toBeUndefined();
     const listed = await r.request("tools/list", {});
-    expect(listed.result?.tools?.map((tool) => tool.name)).toContain("role_dispatch_pending");
+    expect(listed.result?.tools?.map((tool) => tool.name)).toContain("doctor_run");
     // #1441: owner and peer messages reach the CTO only through its Buzz channel; the pull tools are gone.
     expect(listed.result?.tools?.map((tool) => tool.name).filter((name) => name.startsWith("role_owner_message"))).toEqual([]);
     expect(generation(subject)).toEqual(before);
@@ -394,7 +394,7 @@ describe("a canonical CTO relay across a daemon restart", () => {
     expect((await servedAgain(r)).error).toBeUndefined();
     const listed = await r.request("tools/list", {});
     expect(listed.error).toBeUndefined();
-    expect(listed.result?.tools?.map((tool) => tool.name)).toContain("role_dispatch_pending");
+    expect(listed.result?.tools?.map((tool) => tool.name)).toContain("doctor_run");
     r.stdin.end();
     expect(await settles(r.exit)).toBe(ATTACH_EXIT.OK);
   });

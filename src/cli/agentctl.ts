@@ -15,10 +15,8 @@ import { runBoardCommand } from "./board-command.ts";
 import { digestOf } from "../core/digest.ts";
 import { type Decision, deny, isAcpError } from "../core/errors.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
-import type { RunState } from "../domain/types.ts";
 import { SingleInstanceLock } from "../db/single-instance.ts";
 import { loadFlow } from "../flow/flow-file.ts";
-import { prepareReviewEvidenceFile } from "../review/review-evidence-file.ts";
 
 /**
  * PRD §28.4 — the operator CLI is a client, never a composition root. Every command crosses
@@ -28,35 +26,16 @@ import { prepareReviewEvidenceFile } from "../review/review-evidence-file.ts";
 const USAGE = `agentctl — Agent Control Plane operator CLI
 
   agentctl doctor [scope] [target]        run a read-only doctor pass
-  agentctl run show <runId>               run state, tasks, evidence
-  agentctl run list [state]               list runs
-  agentctl run cancel <runId> <reason>    cancel a run and its task graph
-  agentctl continuity status              continuity mode and role coverage plan
   agentctl outbox retry                   reset delivery attempts on pending messages
-  agentctl owner approve <runId> <item>   record an owner decision for a human gate
   agentctl repair list                    show the repair operation allowlist
-  agentctl repair dry-run <op> [k=v...]   evaluate a repair without changing anything
   agentctl repair execute <op> [k=v...]   execute a repair (owner-risk ops need --owner)
-  agentctl capacity observe <provider> <json> record a short-lived, authenticated quota observation
-  agentctl capacity show                  current provider capacity and admission
   agentctl project register <name> <path> register a project and its primary repository
   agentctl project register <name> --no-repository [projectId]
                                            register a project with no repository, for a bootstrap
                                            that adopts its canonical CTO and binds the repository it
                                            creates; entitle the CTO in ACP_CANONICAL_SESSIONS_JSON next
-  agentctl project bind-repository <projectId> <path>
-                                           bind the primary repository of a project registered with
-                                           --no-repository: the checkout's origin must be its GitHub
-                                           repository, and the .agent-control-plane/project.json at its
-                                           HEAD must name the project and that remote as primary
   agentctl project retire <id> <reason>    retire a project, preserving history
   agentctl project list                   list projects with derived activity and CI observations
-  agentctl project rename-repository <id> <owner/name> [--role <role>] [--apply]
-                                           after the owner renamed the repository on GitHub, adopt the
-                                           new name for the SAME repository (GitHub must answer it with
-                                           the recorded node id; the project must have nothing in flight)
-                                           and point the local clones' origin at it. Prints the plan and
-                                           changes nothing without --apply; run it again to continue
   agentctl cto list                       every CTO: generation, live session, channel, room, last Buzz
   agentctl cto add|relaunch|retire <project> ...
                                            one command per CTO lifecycle step, composed from the ones
@@ -81,12 +60,6 @@ const USAGE = `agentctl — Agent Control Plane operator CLI
                                            live Gateway as its stdio MCP server and relayed to the
                                            adopted CEO tool socket, which admits it by kernel peer
                                            and Gateway ancestry. Takes no selector and no secret
-  agentctl review-evidence prepare <runId> <bundle-file>
-                                           write a review evidence bundle where review_evidence_stage
-                                           reads it with evidenceFromFile: true, as
-                                           <state root>/review-evidence/<runId>/<sha256> (0600 under
-                                           0700 directories, renamed into place whole), and print the
-                                           expectedSha256 to stage with. Needs no daemon and no token
   agentctl canonical-cto status --project <id>
                                            the canonical conversation, binding and Buzz delivery verdict
   agentctl daemon status                  daemon mode and health; falls back to the lock file
@@ -114,14 +87,9 @@ export interface OperatorClient {
 }
 
 const OPERATOR_MUTATION_METHOD_NAMES = new Set([
-  "run.cancel",
   "outbox.retry",
-  "owner.approve",
-  "repair.dry-run",
   "repair.execute",
-  "capacity.observe",
   "project.register",
-  "project.bindRepository",
   "project.retire",
 ]);
 
@@ -162,15 +130,6 @@ export const main = async (argv: string[]): Promise<number> => {
   // proves it — a relay that could read the owner/admin credential would be a claimant holding it.
   if (command === "attach") {
     return dispatchAttach(rest, config);
-  }
-
-  // GAP 2 — the owning CTO's way to hand ACP a large review evidence bundle without passing it through its MCP
-  // call. It writes one file below the state root and reaches no socket, so it sits above the token read too.
-  if (command === "review-evidence") {
-    if (rest[0] !== "prepare" || rest.length !== 3) return fail("usage: agentctl review-evidence prepare <runId> <bundle-file>");
-    const prepared = prepareReviewEvidenceFile(join(config.databasePath, ".."), rest[1]!, rest[2]!);
-    print(prepared.allowed ? prepared.value : prepared);
-    return prepared.allowed ? 0 : 1;
   }
 
   if (command === "flow") {
@@ -422,43 +381,15 @@ export const dispatch = async (
     return call("hermes.adoptIncumbent", {});
   }
 
-  if (command === "run") {
-    const [sub, ...params] = args;
-    if (sub === "show") return call("run.show", { runId: required(params[0], "runId") });
-    if (sub === "list") return call("run.list", params[0] ? { state: params[0] as RunState } : {});
-    if (sub === "cancel") {
-      return call("run.cancel", {
-        runId: required(params[0], "runId"),
-        reason: params.slice(1).join(" ") || "operator cancel",
-      });
-    }
-    return fail(`unknown run subcommand: ${sub ?? ""}`);
-  }
-
-  if (command === "continuity") {
-    if (args[0] !== "status") return fail(`unknown continuity subcommand: ${args[0] ?? ""}`);
-    return call("continuity.status");
-  }
-
   if (command === "outbox") {
     if (args[0] !== "retry") return fail(`unknown outbox subcommand: ${args[0] ?? ""}`);
     return call("outbox.retry");
   }
 
-  if (command === "owner") {
-    if (args[0] !== "approve") return fail(`unknown owner subcommand: ${args[0] ?? ""}`);
-    return call("owner.approve", {
-      runId: required(args[1], "runId"),
-      item: required(args[2], "item"),
-      note: args.slice(3).join(" "),
-      approved: true,
-    });
-  }
-
   if (command === "repair") {
     const [sub, operationId, ...params] = args;
     if (sub === "list") return call("repair.list");
-    if (sub !== "dry-run" && sub !== "execute") {
+    if (sub !== "execute") {
       return fail(`unknown repair subcommand: ${sub ?? ""}`);
     }
     const parameters: Record<string, string> = {};
@@ -475,48 +406,9 @@ export const dispatch = async (
     });
   }
 
-  if (command === "capacity") {
-    if (args[0] === "show") return call("capacity.show");
-    if (args[0] === "observe") {
-      const provider = required(args[1], "provider");
-      const payload = required(args.slice(2).join(" "), "json");
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(payload) as unknown;
-      } catch {
-        return fail("json must be valid JSON");
-      }
-      return call("capacity.observe", { provider, payload: parsed });
-    }
-    return fail(`unknown capacity subcommand: ${args[0] ?? ""}`);
-  }
-
   if (command === "project") {
     if (args[0] === "list") return call("project.list");
     if (args[0] === "retire") return call("project.retire",{projectId:required(args[1],"projectId"),reason:args.slice(2).join(" ") || "operator retirement"});
-    if (args[0] === "rename-repository") {
-      const [, projectId, to, ...rest] = args;
-      let role: string | undefined;
-      let apply = false;
-      for (let index = 0; index < rest.length; index += 1) {
-        if (rest[index] === "--apply") apply = true;
-        else if (rest[index] === "--role" && rest[index + 1] !== undefined) role = rest[++index];
-        else return fail(`unknown project rename-repository argument: ${rest[index] ?? ""}`);
-      }
-      const decision = await client.request("project.renameRepository", {
-        projectId: required(projectId, "projectId"),
-        to: required(to, "owner/name"),
-        ...(role === undefined ? {} : { role }),
-        apply,
-      });
-      print(decision.allowed ? decision.value : decision);
-      const clones = decision.allowed ? (decision.value as { clones?: Array<{ result?: string }> }).clones ?? [] : [];
-      return decision.allowed && !clones.some((clone) => clone.result === "FAILED") ? 0 : 1;
-    }
-    if (args[0] === "bind-repository") {
-      if (args.length > 3) return fail(`unknown project bind-repository argument: ${args[3] ?? ""}`);
-      return call("project.bindRepository", { projectId: required(args[1], "projectId"), checkoutPath: required(args[2], "checkoutPath") });
-    }
     if (args[0] === "register" && args[2] === "--no-repository") {
       if (args.length > 4) return fail(`unknown project register argument: ${args[4] ?? ""}`);
       return call("project.register", { name: required(args[1], "name"), withoutRepository: true, projectId: args[3] ?? undefined });
