@@ -218,11 +218,12 @@ Individual checks:
 
 | Script | Purpose |
 |---|---|
-| `pnpm test` | Full vitest run (`test:unit` and `test:scenarios` run the parts) |
+| `pnpm test` | Full vitest run except `tests/macos` (`test:unit` runs the unit part) |
+| `pnpm test:macos` | `tests/macos`: launchd, seatbelt and the native addon. By hand on a Mac, before a deployment that touches them |
 | `pnpm typecheck` | `tsc --noEmit` |
 | `pnpm lint` | `eslint .` |
 
-CI is [`.github/workflows/ci.yml`](.github/workflows/ci.yml): one job runs typecheck, lint and build, four shards run the suite, and a final `verify` job requires all of them.
+CI is [`.github/workflows/ci.yml`](.github/workflows/ci.yml): one job runs typecheck, lint and build, two Linux shards run the suite, and a final `verify` job requires all of them.
 
 Before a change, read [CONTRIBUTING](docs/CONTRIBUTING.md). Give an enforcement change a proof that its test fails when the enforcement is removed, and never present a fixture or local test as live GitHub, Buzz, Telegram, launchd or provider evidence. Pull requests are merged with `pnpm merge <number> --subject <text> --body-file <path>`.
 
