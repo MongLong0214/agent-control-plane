@@ -700,7 +700,7 @@ const workStepOpen = (db: Pick<Db, "get">, payloadJson: string): boolean => {
  * Whether a `CTO_NOTICE` about pull requests (`$.pulls`, `{ repository, number }`) still has one to tell of: a pull request
  * that has no item yet. A notice about none is always needed.
  */
-const noticeStillNeeded = (db: Pick<Db, "get">, payloadJson: string): boolean => {
+export const noticeStillNeeded = (db: Pick<Db, "get">, payloadJson: string): boolean => {
   const pulls = (readPayload(payloadJson) as { pulls?: unknown } | null)?.pulls;
   if (!Array.isArray(pulls) || pulls.length === 0) return true;
   return pulls.some((pull: { repository?: unknown; number?: unknown }) =>
