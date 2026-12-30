@@ -184,32 +184,45 @@ export const checkoutsOf = (touched: Touched, run: HandoverExec): { checkouts: C
     const root = ok(run("git", ["-C", folder, "rev-parse", "--show-toplevel"], { timeoutMs: 15_000 }));
     if (root !== null) roots.set(root, [...(roots.get(root) ?? []), folder]);
   }
-  const checkouts: Checkout[] = [];
-  for (const root of [...roots.keys()].sort()) {
-    const status = run("git", ["-C", root, "status", "--porcelain=v1", "--untracked-files=all"], { timeoutMs: 60_000 });
+  // Branches and remotes belong to the repository: read once for all of its worktrees.
+  const repositories = new Map<string, { worktrees: { root: string; branch: string | null }[]; refs: ExecResult; remotes: string[] }>();
+  const repositoryOf = (root: string) => {
+    const known = repositories.get(root);
+    if (known) return known;
+    const listed = ok(run("git", ["-C", root, "worktree", "list", "--porcelain"], { timeoutMs: 15_000 })) ?? "";
+    const worktrees = listed.split("\n\n").flatMap((entry) => {
+      const at = /^worktree (.+)$/m.exec(entry)?.[1];
+      return at === undefined || /^bare$/m.test(entry) ? [] : [{ root: at, branch: /^branch refs\/heads\/(.+)$/m.exec(entry)?.[1] ?? null }];
+    });
     const refs = run("git", ["-C", root, "for-each-ref", "--format=%(refname:short)\t%(upstream:short)\t%(upstream:track)", "refs/heads"], { timeoutMs: 30_000 });
-    if (status.status !== 0 || refs.status !== 0) { unread.push(`git state of ${root}: ${(status.stderr || refs.stderr).trim().split("\n")[0] ?? "git failed"}`); continue; }
     const remotes = (ok(run("git", ["-C", root, "remote", "-v"], { timeoutMs: 15_000 })) ?? "").split("\n")
       .flatMap((line) => /github\.com[:/]([A-Za-z0-9-]+\/[A-Za-z0-9._-]+?)(?:\.git)?\s/.exec(`${line} `)?.[1] ?? []);
+    const repository = { worktrees, refs, remotes: [...new Set(remotes)] };
+    for (const at of [root, ...worktrees.map((worktree) => worktree.root)]) repositories.set(at, repository);
+    return repository;
+  };
+  const checkouts: Checkout[] = [];
+  for (const root of [...roots.keys()].sort()) {
+    const { worktrees, refs, remotes } = repositoryOf(root);
+    const status = run("git", ["-C", root, "status", "--porcelain=v1", "--untracked-files=all"], { timeoutMs: 60_000 });
+    if (status.status !== 0 || refs.status !== 0) { unread.push(`git state of ${root}: ${(status.stderr || refs.stderr).trim().split("\n")[0] ?? "git failed"}`); continue; }
     checkouts.push({
-      root, branch: ok(run("git", ["-C", root, "branch", "--show-current"], { timeoutMs: 15_000 })) || null,
+      root, branch: worktrees.find((worktree) => worktree.root === root)?.branch ?? null,
       dirty: status.stdout.split("\n").filter(Boolean),
       branches: refs.stdout.split("\n").filter(Boolean).map((line) => { const [name = "", upstream = "", track = ""] = line.split("\t"); return { name, upstream, track }; }),
-      remotes: [...new Set(remotes)], folders: roots.get(root) ?? [],
+      remotes, folders: roots.get(root) ?? [],
     });
   }
   const seen = new Set(roots.keys());
   const beside: Beside[] = [];
   for (const root of [...roots.keys()].sort()) {
-    const listed = ok(run("git", ["-C", root, "worktree", "list", "--porcelain"], { timeoutMs: 15_000 }));
-    for (const entry of (listed ?? "").split("\n\n")) {
-      const at = /^worktree (.+)$/m.exec(entry)?.[1];
-      if (at === undefined || seen.has(at) || /^bare$/m.test(entry) || !existsSync(at)) continue;
+    for (const { root: at, branch } of repositoryOf(root).worktrees) {
+      if (seen.has(at) || !existsSync(at)) continue;
       seen.add(at);
       const status = run("git", ["-C", at, "status", "--porcelain=v1", "--untracked-files=all"], { timeoutMs: 60_000 });
       const commits = run("git", ["-C", at, "rev-list", "--count", "HEAD", "--not", "--remotes"], { timeoutMs: 30_000 });
       if (status.status !== 0 || commits.status !== 0) { unread.push(`git state of ${at}: ${(status.stderr || commits.stderr).trim().split("\n")[0] ?? "git failed"}`); continue; }
-      const one = { root: at, branch: /^branch refs\/heads\/(.+)$/m.exec(entry)?.[1] ?? null, dirty: status.stdout.split("\n").filter(Boolean), commits: Number(commits.stdout) };
+      const one = { root: at, branch, dirty: status.stdout.split("\n").filter(Boolean), commits: Number(commits.stdout) };
       if (one.dirty.length > 0 || one.commits > 0) beside.push(one);
     }
   }
