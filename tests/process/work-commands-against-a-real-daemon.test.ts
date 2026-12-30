@@ -214,7 +214,7 @@ describe("agentctl work against a real daemon (PRD §12)", () => {
 
     const late = await work(["done", "w1.1", "many"]);
     expect(late.code).toBe(1);
-    expect(late.stdout).toContain("refused (CONFLICT): w1.1 is not open; the open step is w1.2");
+    expect(late.stdout).toMatch(/refused \(CONFLICT\): w1\.1 is not open; it ended with one at \S+; the open step is w1\.2/u);
 
     const unknown = await work(["done", "w9.1", "ok"]);
     expect(unknown.code).toBe(1);

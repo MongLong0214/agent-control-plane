@@ -107,7 +107,7 @@ describe("a code item through the flow", () => {
     // On entering ci the PR is read again and shows the same pass.
     const passed = w.go(w.pr("pass", "h1"));
     expect(passed.closed).toEqual({ id: "w1.3", outcome: "pass", note: null });
-    expect(passed.opened?.node).toBe("landing");
+    expect(passed.opened?.node).toBe("merge");
     expect(w.item.head).toBe("h1");
     expect(w.try(w.pr("pass", "h1"))).toEqual({ ok: true, advance: null });
     const merged = w.go(w.pr("merged", "h1"));
@@ -336,8 +336,8 @@ describe("an edited request (§13.6)", () => {
     const w = atCi();
     w.go(w.pr("pass", "h1"));
     w.go({ type: "edit", request: "the same, in other words" });
-    w.go({ type: "move", step: w.item.open!.id, node: "landing", why: "already done" });
-    expect(w.item).toMatchObject({ node: "landing", edited: false, owed: false });
+    w.go({ type: "move", step: w.item.open!.id, node: "merge", why: "already done" });
+    expect(w.item).toMatchObject({ node: "merge", edited: false, owed: false });
     expect(w.go(w.pr("merged", "h1")).newItem).toBeNull();
   });
 });
@@ -696,7 +696,7 @@ describe("any sequence of inputs", () => {
           expect(moved.newItem).toBeNull();
           if (input.type === "edit" && before.open) owed = "unread";
           else if (input.type === "move" && reads && owed !== "no") {
-            if (["ci", "landing", "end", "joined", "answered"].includes(input.node)) owed = "no";
+            if (["ci", "risk", "review", "merge", "end", "joined", "answered"].includes(input.node)) owed = "no";
             else if (at !== "ceo" || !["triage", "plan", "build", "ceo"].includes(input.node)) owed = "unbuilt";
           }
           else if (owed !== "no" && moved.closed) {

@@ -86,14 +86,14 @@ describe("3: one pull request whose checks cannot be read whole", () => {
     w.setOverride((args) => (args.some((arg) => arg.startsWith("after=c")) ? { code: null, stdout: "", stderr: "", failure: "no answer within 60s" } : undefined));
     await w.pass();
     await w.pass();
-    expect(w.item(a.id).node).toBe("landing");
+    expect(w.item(a.id).node).toBe("merge");
     expect(w.item(b.id)).toMatchObject({ node: "ci", pr: 8 });
     expect(w.problems.filter((problem) => problem.includes("the checks of PR 8"))).toEqual([
       "the checks of PR 8 could not be paged: no answer within 60s; PR 8 of acme/widget waits at ci until they read",
     ]);
     w.setOverride(null);
     await w.pass();
-    expect(w.item(b.id).node).toBe("landing");
+    expect(w.item(b.id).node).toBe("merge");
   });
 });
 
@@ -110,7 +110,7 @@ describe("4: a stranger's pull request", () => {
     expect(w.ledger.list()).toHaveLength(1);
     value(w.service.handle("work.done", { step: w.item(item.id).open!.id, outcome: "ok", set: { pr: 8 } }));
     await w.pass();
-    expect(w.item(item.id)).toMatchObject({ node: "landing", pr: 8 });
+    expect(w.item(item.id)).toMatchObject({ node: "merge", pr: 8 });
   });
 });
 
@@ -211,7 +211,7 @@ describe("7: the head a step that leads to ci starts from", () => {
     w.clock.advance(MINUTE);
     w.pull(8, { headRefOid: "new", committedDate: w.clock.nowIso() });
     await w.pass();
-    expect(w.item(item.id).node).toBe("landing");
+    expect(w.item(item.id).node).toBe("merge");
   });
 
   it("is ended by a commit made after the step opened while the reads failed", async () => {
@@ -223,7 +223,7 @@ describe("7: the head a step that leads to ci starts from", () => {
     w.pull(7, { headRefOid: "h2", committedDate: w.clock.nowIso(), checks: GREEN });
     w.setOverride(null);
     await w.pass();
-    expect(w.item(item.id).node).toBe("landing");
+    expect(w.item(item.id).node).toBe("merge");
   });
 
   it("is ended by an older commit pushed after a read since the step opened saw another head", async () => {
@@ -233,7 +233,7 @@ describe("7: the head a step that leads to ci starts from", () => {
     expect(w.item(item.id).node).toBe("build");
     w.pull(7, { headRefOid: "made-before-the-step", committedDate: new Date(w.clock.now().getTime() - 30_000).toISOString(), checks: GREEN });
     await w.pass();
-    expect(w.item(item.id).node).toBe("landing");
+    expect(w.item(item.id).node).toBe("merge");
   });
 });
 
@@ -251,7 +251,7 @@ describe("8: ci and cto settings of one repository", () => {
     const own = w.atBuild("own");
     w.pull(7, { headRefName: `feat/w${own.id}`, checks: null });
     await w.pass();
-    expect(w.item(own.id).node).toBe("landing");
+    expect(w.item(own.id).node).toBe("merge");
     const there = value(w.ledger.add({ projectId: "p1", title: "lib fix", request: "fix lib", repositoryId: "r3" }));
     value(w.ledger.done(there.open!.id, "one"));
     w.pull(3, { headRefName: `fix/w${there.id}`, checks: null }, "acme/lib");

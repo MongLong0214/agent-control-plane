@@ -87,7 +87,7 @@ describe("G3: every repository an open item names is read", () => {
     const item = w.atBuild("login");
     w.pull(7, { headRefName: `feat/w${item.id}`, checks: GREEN });
     await w.pass();
-    expect(w.item(item.id).node).toBe("landing");
+    expect(w.item(item.id).node).toBe("merge");
     value(w.core.bindings.revoke(roleKeyFor(Role.PRIMARY_CTO, { projectId: "p1" }), "test: the CTO is gone"));
     expect(w.reader.repositories().find((repo) => repo.repositoryId === "r1")).toMatchObject({ follow: true });
 
@@ -110,7 +110,7 @@ describe("G3: every repository an open item names is read", () => {
     expect(w.reader.repositories().find((repo) => repo.repositoryId === "r9")).toMatchObject({ projectId: "p1", follow: true });
     w.pull(3, { headRefName: `fix/w${item.id}`, checks: GREEN }, "acme/lib");
     await w.reader.readNow("acme/lib");
-    expect(w.item(item.id)).toMatchObject({ pr: 3, node: "landing" });
+    expect(w.item(item.id)).toMatchObject({ pr: 3, node: "merge" });
   });
 });
 
@@ -127,7 +127,7 @@ describe("G4: mergeable UNKNOWN is read again", () => {
       return undefined;
     });
     await w.pass();
-    expect(w.item(item.id).node).toBe("landing");
+    expect(w.item(item.id).node).toBe("merge");
     expect(reads).toBe(2);
   });
 
