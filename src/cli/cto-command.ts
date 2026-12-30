@@ -1342,8 +1342,11 @@ const freshPlan = (ports: CtoPorts, record: CtoRecord): CtoStep[] => {
   claimedStep(ports, projectId, "wait for the new conversation to claim the PRIMARY_CTO role through the pending transfer", nextOf, true)].map(undoing), moved];
 };
 
-/** What tmux says when the session or pane it is asked to close is not there: no such target, or no server at all. */
-const TMUX_GONE = /can't find (?:session|pane|window)|no server running|error connecting to .*\(No such file or directory\)/;
+/**
+ * What tmux says when the session or pane it is asked to close is not there: no such target, no server at all, or one that ended
+ * just then (a server started after it gives the same pane number to somebody else's pane).
+ */
+const TMUX_GONE = /can't find (?:session|pane|window)|no server running|server exited|lost server|error connecting to .*\((?:No such file or directory|Connection refused)\)/;
 
 /**
  * The processes holding any of `files` open for writing (only such a one is a job: another may be reading its log, a tail -f),

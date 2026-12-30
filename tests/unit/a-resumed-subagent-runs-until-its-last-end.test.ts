@@ -132,6 +132,15 @@ describe("a subagent sent on again", () => {
     const read = parseTranscript(transcriptLines(start), "p");
     expect(endOf(read, jobsOf(read, path).find((job) => job.taskId === AGENT)!)).toBeUndefined();
     expect(resumeNotice(path, "p", Date.parse(at(BASE, 3)))).toContain(`subagent toolu_agent (task ${AGENT}): Review`);
+    // Nor by an entry after it that carries an older time (a queued message carries the time it was typed), wherever a read is cut.
+    const own = join(dir, "c", "subagents", `agent-${AGENT}.jsonl`);
+    const older = transcriptLines([{ type: "attachment", timestamp: at(BASE, 3), attachment: { type: "queued_command", prompt: "check" } }]);
+    for (const over of [0, 1]) {
+      const size = 256 * 1024 - Buffer.byteLength(older) - over;
+      const line = (fill: number): string => transcriptLines([{ ...result(at(BASE, 5), "toolu_read", "x".repeat(fill)) }]);
+      writeFileSync(own, transcriptLines([said(at(BASE, 2), "Done")]) + line(size - Buffer.byteLength(line(0))) + older);
+      expect(resumeNotice(path, "p", Date.parse(at(BASE, 3)))).toContain(`subagent toolu_agent (task ${AGENT}): Review`);
+    }
   });
 
   it("a resumed subagent the previous process left running is in the resume notice", () => {

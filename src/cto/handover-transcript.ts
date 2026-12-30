@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { closeSync, fstatSync, openSync, readSync } from "node:fs";
+import { closeSync, openSync, readSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 
 /**
@@ -382,34 +382,19 @@ const reachedBy = (result: string | undefined): string[] => {
 };
 
 /**
- * The latest time of an entry at the end of a transcript (ms), by each entry's own top-level timestamp (never one a tool's input
- * or output names), or NaN when it cannot be read. Read from the end, further back (up to the whole file) until a whole line
- * with its own timestamp is there: one tool result can be longer than any fixed tail.
+ * The latest time an entry of a transcript carries (ms), by each entry's own top-level timestamp (never one a tool's input or
+ * output names), or NaN when it cannot be read. The whole file: only a send without any result asks for it.
  */
 const lastEntryAt = (path: string): number => {
-  let fd: number;
-  try { fd = openSync(path, "r"); } catch { return Number.NaN; }
+  let last = Number.NaN;
   try {
-    const size = fstatSync(fd).size;
-    const chunks: Buffer[] = [];
-    for (let end = size, step = 256 * 1024; end > 0; step *= 2) {
-      const from = Math.max(0, end - step);
-      const chunk = Buffer.alloc(end - from);
-      readSync(fd, chunk, 0, chunk.length, from);
-      chunks.unshift(chunk);
-      end = from;
-      const lines = Buffer.concat(chunks).toString("utf8").split("\n");
-      let last = Number.NaN;
-      // The first line is whole only once the file's start is read.
-      for (const line of from === 0 ? lines : lines.slice(1)) {
-        let at = Number.NaN;
-        try { const entry = JSON.parse(line) as { timestamp?: unknown }; if (typeof entry?.timestamp === "string") at = Date.parse(entry.timestamp); } catch { /* not an entry */ }
-        if (Number.isFinite(at) && !(at <= last)) last = at;
-      }
-      if (Number.isFinite(last)) return last;
+    for (const line of transcriptFileLines(path)) {
+      let at = Number.NaN;
+      try { const entry = JSON.parse(line) as { timestamp?: unknown }; if (typeof entry?.timestamp === "string") at = Date.parse(entry.timestamp); } catch { /* not an entry */ }
+      if (Number.isFinite(at) && !(at <= last)) last = at;
     }
-    return Number.NaN;
-  } catch { return Number.NaN; } finally { closeSync(fd); }
+  } catch { /* what was read counts */ }
+  return last;
 };
 
 /**

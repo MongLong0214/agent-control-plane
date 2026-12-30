@@ -249,6 +249,7 @@ describe("the old conversation finishes beside the new one", () => {
   it.each([
     ["tmux failed to close it: it stays in the record and the daemon closes it", "error connecting to /private/tmp/tmux-501/default (Permission denied)", 2],
     ["tmux has no such session: it is gone, and nobody closes it again", `can't find session: finishing-${OLD}`, 1],
+    ["the tmux server ended just then: a new one may give the name to another", "server exited unexpectedly", 1],
   ])("a tmux target cto finish could not close (%s)", async (_name, stderr, closes) => {
     const w = await world();
     const { claude, pid } = fakeClaude([]);
