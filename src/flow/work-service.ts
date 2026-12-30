@@ -7,7 +7,7 @@ import type { Db } from "../db/database.ts";
 import type { BoardSource } from "./board-canvas.ts";
 import type { WorkItem, WorkLedger } from "./ledger.ts";
 import type { PrReader } from "./pr-reader.ts";
-import type { StepDelivery } from "./step-delivery.ts";
+import { otherRepository, type StepDelivery } from "./step-delivery.ts";
 import type { WorkRuns } from "./work-runs.ts";
 
 /**
@@ -232,6 +232,7 @@ export class WorkService {
       pr: item.pr,
       due: item.dueAt,
       updatedAt: item.updatedAt,
+      ...this.#where(item),
     })));
   }
 
@@ -245,6 +246,7 @@ export class WorkService {
     return allow(ReasonCode.OK, {
       item: `w${item.id}`,
       project: item.projectId,
+      ...this.#where(item),
       title: item.title,
       flow: item.flow,
       node: item.node,
@@ -311,6 +313,12 @@ export class WorkService {
     } catch (error) {
       process.stderr.write(`work: the read after a write could not be asked for and the periodic read makes it: ${error instanceof Error ? error.message : String(error)}\n`);
     }
+  }
+
+  /** `repository` and `checkout` for an item of a repository that is not its project's own; nothing otherwise. */
+  #where(item: WorkItem): { repository?: string; checkout?: string } {
+    const other = otherRepository(this.#db, item);
+    return other === null ? {} : { repository: other.name, checkout: other.checkout };
   }
 
   /** A registered GitHub repository by `owner/name`, whichever project it belongs to. */

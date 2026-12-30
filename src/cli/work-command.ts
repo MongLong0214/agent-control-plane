@@ -142,7 +142,7 @@ const str = (value: unknown): string => (value === null || value === undefined ?
 const listTable = (items: Row[]): string =>
   items.length === 0 ? "no items" : pad([
     ["item", "project", "node", "step", "waiting", "pr", "title"],
-    ...items.map((item) => [str(item["item"]), str(item["project"]), str(item["node"]), str(item["step"]), str(item["waiting"]), str(item["pr"]), short(str(item["title"]), 60)]),
+    ...items.map((item) => [str(item["item"]), str(item["project"]), str(item["node"]), str(item["step"]), str(item["waiting"]), str(item["pr"]), short(`${item["repository"] ? `[${str(item["repository"])}] ` : ""}${str(item["title"])}`, 60)]),
   ]);
 
 const showTable = (item: Row): string => {
@@ -151,6 +151,7 @@ const showTable = (item: Row): string => {
   return [
     `${str(item["item"])} ${str(item["title"])}`,
     `project ${str(item["project"])} · flow ${str(item["flow"])} · ${str(item["state"])} at ${str(item["node"])} · waiting ${str(item["waiting"])} · pr ${str(item["pr"])} · due ${str(item["due"])}`,
+    ...(item["repository"] ? [`repository ${str(item["repository"])} · checkout ${str(item["checkout"])}`] : []),
     ...(item["evidence"] ? [`evidence ${str(item["evidence"])}`] : []),
     ...((item["waitsFor"] as string[] | undefined)?.length ? [`waits for ${(item["waitsFor"] as string[]).join(", ")}`] : []),
     "",

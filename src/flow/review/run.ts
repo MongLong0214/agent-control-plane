@@ -4,8 +4,7 @@ import { constants } from "node:os";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { posix } from "node:path";
 
-import type { Db } from "../../db/database.ts";
-import { ProjectSettings } from "../project-settings.ts";
+import { parseSettings } from "../project-settings.ts";
 import {
   changedPaths, cleanEnv, diff, ensureHead, finishWork, freshWorktree, git, GitError, hasCommit, mergeBase, patchId, removeWorktree,
   resolveBase, sweep, worktreeOf,
@@ -97,8 +96,6 @@ interface Answer {
   endedAt: number;
 }
 
-const NO_DB: Pick<Db, "get"> = { get: () => undefined };
-
 const short = (sha: string): string => sha.slice(0, 12);
 
 /** The files of a reproduction directory, by their path in the repository, in a stable order. */
@@ -173,8 +170,8 @@ class Review {
   }
 
   async run(): Promise<ReviewRecord> {
-    this.readSettings();
     this.#prepared = this.prepare();
+    this.readSettings();
     const { head, mergeBase: base, patchId: patch } = this.#prepared;
     const previous = this.#request.previous;
     const record = { step: this.#request.step, head, base, patchId: patch };
@@ -234,12 +231,18 @@ class Review {
     };
   }
 
+  /** `setup` and `review_minutes` as the change itself has them: the checkout may be old or stand on another branch. */
   private readSettings(): void {
-    const problems: string[] = [];
-    const settings = new ProjectSettings({ db: NO_DB, onProblem: (problem) => problems.push(problem) }).forCheckout(this.#checkout);
-    if (problems.length > 0) throw new NoVerdict(problems[0]!);
-    this.#setup = settings.setup ?? null;
-    this.#reproMinutes = settings.reviewMinutes ?? REPRO_MINUTES;
+    const path = ".agent-control-plane/work.yaml";
+    const { head } = this.#prepared;
+    let text: string;
+    if (git(this.#checkout, ["ls-tree", "--name-only", head, "--", path]).trim() !== "") text = git(this.#checkout, ["show", `${head}:${path}`]);
+    else if (existsSync(join(this.#checkout, path))) text = readFileSync(join(this.#checkout, path), "utf8");
+    else return;
+    const parsed = parseSettings(text);
+    if (!parsed.ok) throw new NoVerdict(`${path}: ${parsed.problem}`);
+    this.#setup = parsed.settings.setup ?? null;
+    this.#reproMinutes = parsed.settings.reviewMinutes ?? REPRO_MINUTES;
   }
 
   private prepare(): Prepared {

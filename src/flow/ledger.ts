@@ -543,6 +543,22 @@ export class WorkLedger {
     });
   }
 
+  /**
+   * Where an open step that leads to ci starts from, as the reader judged it from commit times (§6.6): `head`, so only
+   * another one ends it, or none, so the next one seen does. No transition; nothing when `step` is not open.
+   */
+  startHead(step: string, head: string | null): void {
+    const id = stepItemOf(step);
+    if (id === null) return;
+    this.#db.tx(() => {
+      const row = this.row(id);
+      if (!row || this.openStepRow(id)?.id !== step) return;
+      const vars = JSON.parse(row.vars_json) as Record<string, unknown>;
+      const engine = (vars[ENGINE_VARS_KEY] ?? {}) as Record<string, unknown>;
+      this.#db.run("UPDATE work_items SET vars_json = ? WHERE id = ?", [JSON.stringify({ ...vars, [ENGINE_VARS_KEY]: { ...engine, head, unseen: false } }), id]);
+    });
+  }
+
   /** When the reader first saw the head an item's pull request has now; null when it has seen none. */
   headSeenAt(item: ItemRef): string | null {
     const id = itemIdOf(item);
