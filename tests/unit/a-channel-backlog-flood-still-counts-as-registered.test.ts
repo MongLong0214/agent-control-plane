@@ -73,10 +73,9 @@ describe("a channel whose backlog floods the screen", () => {
     expect(readChannelReceipts(channelReceiptPath(state, "logic")).receipts).toEqual([expect.objectContaining({ type: "emitted", launchId: "this-launch" })]);
   });
 
-  it("a CTO launch denies the user-scope logic-pro MCP server and still carries its channel", () => {
+  it("a CTO launch carries its channel and denies no MCP server", () => {
     const argv = channelLaunchArgs({ runtimeNode: "/n", runtimeCli: "/d/cli/agentctl.js", projectId: "logic", keyFile: "/k.priv", roomId: "room", stateDir: "/s" });
-    expect(argv.at(-2)).toBe("--settings");
-    expect(JSON.parse(argv.at(-1)!)).toEqual({ deniedMcpServers: [{ serverName: "logic-pro" }] });
+    expect(argv.join(" ")).not.toMatch(/--settings|deniedMcpServers/u);
     expect(argvCarriesChannel(["claude", ...argv, "--resume", "11111111-1111-4111-8111-111111111111"])).toBe(true);
   });
 

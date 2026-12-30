@@ -86,7 +86,7 @@ const world = async () => {
   const make = (ledgerFor?: (ledger: WorkLedger) => WorkLedger) => {
     const flows = new FlowSource({ db, onProblem: () => undefined });
     const settings = new ProjectSettings({ db, onProblem: (problem) => problems.push(problem) });
-    const plain = new WorkLedger({ db, clock, audit, flows, settings: (id) => settings.forProject(id) });
+    const plain = new WorkLedger({ db, clock, audit, flows });
     const ledger = ledgerFor ? ledgerFor(plain) : plain;
     const delivery = new StepDelivery({ db, clock, outbox: core.outbox, ledger: plain, flows });
     const reader = new PrReader({
@@ -554,8 +554,9 @@ describe("a project's work settings", () => {
     expect(value(w.service.handle("work.done", { step: own.open!.id, outcome: "straight" }))).toMatchObject({ node: "build" });
     const elsewhere = value(w.service.handle("work.add", { title: "by the default flow", project: "p1" })) as WorkItem;
     expect(w.service.handle("work.done", { step: elsewhere.open!.id, outcome: "straight" })).toMatchObject({ allowed: false });
-    const refused = w.service.handle("work.add", { title: "not its CTO", project: "p2", repo: "acme/third" });
-    expect(refused).toMatchObject({ allowed: false, reasonCode: "NOT_FOUND" });
+    // Any project adds work to any registered repository, named in its settings or not.
+    expect(value(w.service.handle("work.add", { title: "in another project's", project: "p1", repo: "acme/widget" }))).toMatchObject({ projectId: "p1", repositoryId: "r1" });
+    expect(value(w.service.handle("work.add", { title: "not its CTO", project: "p2", repo: "acme/widget" }))).toMatchObject({ projectId: "p2", repositoryId: "r1" });
     expect(w.service.handle("work.add", { title: "no such", project: "p1", repo: "acme/none" })).toMatchObject({ allowed: false, message: "there is no registered repository acme/none" });
   });
 });
