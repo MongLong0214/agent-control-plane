@@ -4,7 +4,7 @@ import { basename, dirname, join } from "node:path";
 import type BetterSqlite3 from "better-sqlite3";
 
 import { transcriptFolderOf } from "../buzz/session-transcript.ts";
-import { WHO, parseRowId, readRow, recall, termsOf, transcriptOfRow, transcriptsOf, type RecallSources, type Who } from "../cto/recall.ts";
+import { WHO, mask, parseRowId, readRow, recall, termsOf, transcriptOfRow, transcriptsOf, type RecallSources, type Who } from "../cto/recall.ts";
 
 /**
  * `agentctl cto recall`: search a CTO's own record (src/cto/recall.ts). No daemon and no token: ACP's database is opened read
@@ -30,11 +30,18 @@ export interface RecallPorts {
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const VALUE_FLAGS = new Set(["--who", "--before", "--project", "--read", "--from"]);
 
-interface Facts { projectId: string | null; conversations: string[]; transcripts: string[]; workdirs: string[] }
+interface Facts {
+  projectId: string | null;
+  conversations: string[];
+  transcripts: string[];
+  workdirs: string[];
+  /** Conversations ACP records for another project only: never searched, though they share the project's folder. */
+  foreign: Set<string>;
+}
 
 /** The project's conversations as ACP recorded them: bound, entitled, moved from and to, handed over. Read only. */
 const readFacts = async (databasePath: string, projectId: string | null, cwd: string): Promise<Facts> => {
-  const facts: Facts = { projectId, conversations: [], transcripts: [], workdirs: [] };
+  const facts: Facts = { projectId, conversations: [], transcripts: [], workdirs: [], foreign: new Set() };
   let db: BetterSqlite3.Database;
   try {
     const { default: Database } = await import("better-sqlite3");
@@ -56,51 +63,62 @@ const readFacts = async (databasePath: string, projectId: string | null, cwd: st
     }
     const id = facts.projectId;
     if (id === null) return facts;
-    for (const row of all<{ locator: string | null; workdir: string | null }>(
-      `SELECT tb.target_locator AS locator, s.workdir AS workdir FROM assignments a JOIN conversational_actors c ON c.actor_id = a.actor_id
+    // Every table that gives a conversation to a project, read whole: the others' conversations are left out by name.
+    const own = (project: string, ...conversations: Array<string | null>): boolean => {
+      for (const one of conversations) {
+        if (!one) continue;
+        if (project === id) facts.conversations.push(one);
+        else facts.foreign.add(one);
+      }
+      return project === id;
+    };
+    for (const row of all<{ project: string; locator: string | null; workdir: string | null }>(
+      `SELECT a.project_id AS project, tb.target_locator AS locator, s.workdir AS workdir FROM assignments a JOIN conversational_actors c ON c.actor_id = a.actor_id
          LEFT JOIN sessions s ON s.session_id = c.current_session_id LEFT JOIN actor_target_bindings tb ON tb.target_actor_id = a.actor_id
-        WHERE a.project_id = ? AND a.role = 'PRIMARY_CTO' ORDER BY a.binding_generation DESC`, id)) {
-      if (row.locator) facts.conversations.push(row.locator);
-      if (row.workdir) facts.workdirs.push(row.workdir);
+        WHERE a.role = 'PRIMARY_CTO' ORDER BY a.binding_generation DESC`)) {
+      if (own(row.project, row.locator) && row.workdir) facts.workdirs.push(row.workdir);
     }
-    for (const row of all<{ id: string }>("SELECT session_uuid AS id FROM canonical_session_entitlements WHERE project_id = ?", id)) facts.conversations.push(row.id);
-    for (const row of all<{ from: string; to: string }>(`SELECT from_session_uuid AS "from", to_session_uuid AS "to" FROM canonical_entitlement_transfers WHERE project_id = ?`, id)) {
-      facts.conversations.push(row.from, row.to);
+    for (const row of all<{ project: string; id: string }>("SELECT project_id AS project, session_uuid AS id FROM canonical_session_entitlements")) own(row.project, row.id);
+    for (const row of all<{ project: string; from: string; to: string }>(
+      `SELECT project_id AS project, from_session_uuid AS "from", to_session_uuid AS "to" FROM canonical_entitlement_transfers`)) own(row.project, row.from, row.to);
+    for (const row of all<{ project: string; conversation: string; next: string; transcript: string }>(
+      "SELECT project_id AS project, conversation, next_conversation AS next, transcript FROM cto_handovers")) {
+      if (own(row.project, row.conversation, row.next)) facts.transcripts.push(row.transcript);
+      else facts.foreign.add(basename(row.transcript, ".jsonl"));
     }
-    for (const row of all<{ conversation: string; next: string; transcript: string }>(
-      "SELECT conversation, next_conversation AS next, transcript FROM cto_handovers WHERE project_id = ?", id)) {
-      facts.conversations.push(row.conversation, row.next);
-      facts.transcripts.push(row.transcript);
-    }
-    for (const row of all<{ allocation: string }>("SELECT allocation_json AS allocation FROM resident_project_provisioning WHERE project_id = ?", id)) {
+    for (const row of all<{ project: string; allocation: string }>("SELECT project_id AS project, allocation_json AS allocation FROM resident_project_provisioning")) {
       try {
         const allocation = JSON.parse(row.allocation) as { sessionUuid?: unknown };
-        if (typeof allocation.sessionUuid === "string") facts.conversations.push(allocation.sessionUuid);
+        if (typeof allocation.sessionUuid === "string") own(row.project, allocation.sessionUuid);
       } catch { /* an allocation that does not parse names no conversation */ }
     }
   } finally {
     db.close();
   }
   facts.conversations = facts.conversations.filter((one) => UUID.test(one));
+  // A conversation recorded for this project too is the project's.
+  for (const one of facts.conversations) facts.foreign.delete(one);
   return facts;
 };
 
 const shellWord = (word: string): string => (/^[A-Za-z0-9._/:=@,+-]+$/.test(word) ? word : `'${word.replaceAll("'", "'\\''")}'`);
 
 export const runRecallCommand = async (args: readonly string[], ports: RecallPorts): Promise<number> => {
+  // Everything printed is masked on its way out, the words given echoed back in a refusal included.
+  const write = (text: string): void => ports.write(mask(text));
   const words: string[] = [];
   const flags = new Map<string, string>();
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
     if (arg === "--") { words.push(...args.slice(i + 1)); break; }
-    if (arg === "--help" || (arg === "help" && args.length === 1)) { ports.write(RECALL_USAGE); return 0; }
+    if (arg === "--help" || (arg === "help" && args.length === 1)) { write(RECALL_USAGE); return 0; }
     if (!arg.startsWith("--")) { words.push(arg); continue; }
     const value = args[i + 1];
-    if (!VALUE_FLAGS.has(arg) || value === undefined || !value.trim()) { ports.write(`agentctl cto recall: ${VALUE_FLAGS.has(arg) ? `${arg} needs a value` : `unknown option ${arg}`}\n${RECALL_USAGE}`); return 2; }
+    if (!VALUE_FLAGS.has(arg) || value === undefined || !value.trim()) { write(`agentctl cto recall: ${VALUE_FLAGS.has(arg) ? `${arg} needs a value` : `unknown option ${arg}`}\n${RECALL_USAGE}`); return 2; }
     flags.set(arg, value);
     i++;
   }
-  const fail = (message: string): number => { ports.write(`agentctl cto recall: ${message}\n`); return 2; };
+  const fail = (message: string): number => { write(`agentctl cto recall: ${message}\n`); return 2; };
   const read = flags.get("--read") ?? null;
   const terms = termsOf(words);
   if (read === null && terms.length === 0) return fail(`give the words to search for\n${RECALL_USAGE}`);
@@ -134,6 +152,7 @@ export const runRecallCommand = async (args: readonly string[], ports: RecallPor
     conversations: [...(present ? [present] : []), ...facts.conversations],
     transcripts: facts.transcripts,
     folders: facts.workdirs.map((workdir) => transcriptFolderOf(claudeDir, workdir)),
+    foreign: facts.foreign,
   };
   let transcripts = transcriptsOf(sources);
   // The project's transcript folder holds the conversations from before any record of them: the folder of the present or
@@ -154,12 +173,12 @@ export const runRecallCommand = async (args: readonly string[], ports: RecallPor
     const row = parseRowId(read);
     if (row === null) return fail(`--read takes <conversation>:<row> as an answer names it, as 3f2a1b9c:1832 or 3f2a1b9c/a0b3cafd:44; not ${read}`);
     const file = transcriptOfRow(row, transcripts, claudeDir);
-    if (typeof file === "string") { ports.write(`agentctl cto recall: ${file}\n`); return 1; }
-    ports.write(readRow(file.path, file.id, row, { from, projectId, sub: row.agent !== null }));
+    if (typeof file === "string") { write(`agentctl cto recall: ${file}\n`); return 1; }
+    write(readRow(file.path, file.id, row, { from, projectId, sub: row.agent !== null }));
     return 0;
   }
   if (transcripts.length === 0) {
-    ports.write(`agentctl cto recall: no transcript of ${explicit ?? facts.projectId ?? ports.cwd} was found under ${join(claudeDir, "projects")}\n`);
+    write(`agentctl cto recall: no transcript of ${explicit ?? facts.projectId ?? ports.cwd} was found under ${join(claudeDir, "projects")}\n`);
     return 1;
   }
   const mains = transcripts.filter((t) => !t.sub).length;
@@ -169,6 +188,6 @@ export const runRecallCommand = async (args: readonly string[], ports: RecallPor
     label: `${label ? `${label}: ` : ""}${mains} conversation${mains === 1 ? "" : "s"}${present ? ` (present ${present.slice(0, 8)})` : ""} and ${transcripts.length - mains} subagents`,
     again,
   });
-  ports.write(answer.text);
+  write(answer.text);
   return 0;
 };

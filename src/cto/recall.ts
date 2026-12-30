@@ -70,9 +70,14 @@ const lineTokens = (terms: readonly string[]): string[] =>
 
 // ---- masking --------------------------------------------------------------------------------------------------------
 
-/** A short number or word right after a password word, as the owner types one: "비밀번호는 4821", "password: hunter2". */
-const PASSWORD = /(암호|비밀번호|비번|패스워드|password|passcode|passwd)((?:는|은|가|이|란|를|을|도)?(?:\s+is\s+|\s*[:=]\s*|\s+|\s*["'“”‘’]\s*[:=]\s*["'“”‘’]?\s*))([A-Za-z0-9!#$%&*+./?@^_~-]{1,40})/giu;
-export const mask = (text: string): string => redactCredentialShapes(text).replace(PASSWORD, (_all, word: string, gap: string) => `${word}${gap}[masked]`);
+/**
+ * A value right after a password word, as the owner types one: "비밀번호는 4821", "암호 테스트값", "password: hunter2",
+ * `"password": "two words"`. A quoted value is masked to its closing quote, another one to the next space or bracket.
+ */
+const PASSWORD = /(암호|비밀번호|비번|패스워드|password|passcode|passwd)((?:는|은|가|이|란|를|을|도)?(?:\s+is\s+|\s*[:=]\s*|\s+|\s*["'“”‘’]\s*[:=]\s*))(?:(["'“”‘’])[^"'“”‘’\n]{1,80}(?=["'“”‘’])|[^\s"'“”‘’`,;()[\]{}<>]{1,40})/giu;
+/** Every credential shape ACP knows and every password value, replaced: run on all text recall prints. */
+export const mask = (text: string): string =>
+  redactCredentialShapes(text).replace(PASSWORD, (_all, word: string, gap: string, quote: string | undefined) => `${word}${gap}${quote ?? ""}[masked]`);
 
 // ---- reading a transcript -------------------------------------------------------------------------------------------
 
@@ -186,12 +191,24 @@ const typed = (text: string, at: string, line: string, meta: boolean, context: C
   const said = text.trim();
   if (!said) return [];
   // Each kind of delivery starts with its tag; the same tag quoted inside a typed message is the typist's.
-  const channel = /^<channel\s([^>]*)>/.exec(said);
-  if (channel) {
-    const principal = attr(channel[1]!, "principal");
-    const message = attr(channel[1]!, "event_id") || attr(channel[1]!, "message_id");
-    const body = said.replace(/<channel\s([^>]*)>\n?/g, (_tag, attrs: string) => `[${attr(attrs, "message_id") || "channel"}] `).replace(/\n?<\/channel>/g, "");
-    return [{ who: principal === "owner" ? "owner" : principal === "ceo" ? "ceo" : "acp", text: body, at, message: message ? `channel ${message}` : null }];
+  if (/^<channel\s/.test(said)) {
+    // Several messages delivered together are a row each, with its own sender; text between them is kept as system text.
+    const rows: Block[] = [];
+    let rest = "";
+    let from = 0;
+    for (const tag of said.matchAll(/<channel\s([^>]*)>\n?([\s\S]*?)\n?<\/channel>/g)) {
+      rest += said.slice(from, tag.index);
+      from = tag.index + tag[0].length;
+      const principal = attr(tag[1]!, "principal");
+      const message = attr(tag[1]!, "event_id") || attr(tag[1]!, "message_id");
+      rows.push({
+        who: principal === "owner" ? "owner" : principal === "ceo" ? "ceo" : "acp", text: `[${attr(tag[1]!, "message_id") || "channel"}] ${tag[2]!}`, at,
+        message: message ? `channel ${message}` : null,
+      });
+    }
+    rest += said.slice(from);
+    if (rest.trim()) rows.push({ who: "system", text: rest.trim(), at, message: null });
+    return rows;
   }
   if (/^(?:Another Claude session sent a message:\s*)?<cross-session-message/.test(said)) {
     const body = said.replace(/^Another Claude session sent a message:\s*/, "")
@@ -223,12 +240,14 @@ const blocksOf = (entry: Entry, line: string, context: Context): Block[] => {
   }
   if (entry.type === "user") {
     if (Array.isArray(content) && (content as Array<{ type?: unknown }>).some((block) => block?.type === "tool_result")) {
-      return (content as Array<{ type?: unknown; tool_use_id?: unknown; content?: unknown }>).flatMap((block): Block[] => {
+      const results = (content as Array<{ type?: unknown; tool_use_id?: unknown; content?: unknown }>).flatMap((block): Block[] => {
         if (block?.type !== "tool_result" || typeof block.tool_use_id !== "string") return [];
         const result = textOf(block.content);
         const use = result.trim() ? context.toolOf(block.tool_use_id) : null;
         return result.trim() && !use?.recall ? [{ who: "tool", text: `${use?.name ?? "tool"} result: ${result}`, at, message: null }] : [];
       });
+      // Text beside the results is kept, said by whoever its tags name (handover-transcript.ts never counts it the owner's).
+      return [...results, ...typed(textOf(content), at, line, entry.isMeta === true, context)];
     }
     const text = textOf(content);
     if (entry.isCompactSummary === true) return text.trim() ? [{ who: "system", text, at, message: null }] : [];
@@ -259,6 +278,8 @@ export interface RecallSources {
   transcripts: readonly string[];
   /** Transcript folders whose every conversation counts: the project's, for conversations before any record. */
   folders: readonly string[];
+  /** Conversations ACP gives to another project: left out, with their subagents, wherever they are found. */
+  foreign?: ReadonlySet<string>;
 }
 
 const namesIn = (folder: string): string[] => { try { return readdirSync(folder); } catch { return []; } };
@@ -285,6 +306,7 @@ export const transcriptsOf = (sources: RecallSources): RecallTranscript[] => {
   const out: RecallTranscript[] = [];
   for (const path of mains) {
     const conversation = basename(path, ".jsonl");
+    if (sources.foreign?.has(conversation)) continue;
     const main = statOf(path);
     if (main) out.push({ path, id: conversation.slice(0, 8), sub: false, ...main });
     const subagents = join(dirname(path), conversation, "subagents");
@@ -394,7 +416,8 @@ const scan = (transcript: RecallTranscript, query: RecallQuery, patterns: readon
         line: number, mtimeMs: transcript.mtimeMs, count: span.count, ...hitWindow(shown, span),
       };
       if (block.who !== "tool" && block.who !== "cto" && block.who !== "subagent") {
-        const same = block.message ?? `${block.who} ${shown.length} ${shown.slice(0, 200)} ${shown.slice(-200)}`;
+        // The same message is the same id or the same whole text: an order changed only in its middle is a new one.
+        const same = block.message ?? `${block.who} ${shown}`;
         const prior = seen.get(same);
         if (prior !== undefined && !prior.dropped) {
           if (block.message !== null || Math.abs(hit.ms - prior.ms) <= SAME_MESSAGE_MS) return;
@@ -524,31 +547,38 @@ export const recall = (transcripts: readonly RecallTranscript[], query: RecallQu
   }
   const { hits, total, searched, withHits, fits } = found;
   const rest = files.slice(searched);
-  const shown = hits.slice(0, fits);
-  const counted = `${total} ${some === null ? "hit" : "row"}${total === 1 ? "" : "s"} in ${withHits} of ${searched} transcripts searched`;
-  const first = shown[0];
-  const last = shown.at(-1);
-  const lines = some === null || !first || !last
-    ? [`${header("newest first")}: ${counted}`]
-    : [`${header("most words first, then newest")}: no row has all ${n} words; these have ${first.count}${last.count < first.count ? ` down to ${last.count}` : ""} (${counted})`];
-  for (const hit of shown) lines.push(lineOf(hit, some));
-  const left = total - fits;
-  if (left > 0 && last && some === null) {
-    lines.push(`${left} more hit${left === 1 ? "" : "s"} not shown${rest.length > 0 ? " (and any in the transcripts not searched)" : ""}, older than ${timeOf(last.at)}: ${options.again(new Date(last.ms).toISOString())}`);
-  }
-  if (left > 0 && last && some !== null) {
-    lines.push(`${left} more row${left === 1 ? "" : "s"} with ${some} or more of the ${n} words not shown: add a word they lack, quote a phrase, or narrow with --who or --before.`);
-  }
-  if (rest.length > 0) {
-    lines.push(`${rest.length} older transcript${rest.length === 1 ? "" : "s"} (${megabytes(rest.reduce((sum, file) => sum + file.size, 0))} MB) not searched: every row there is older than the last one shown${some === null ? "" : " and holds no more words"}.`);
-  }
-  if (total === 0) {
-    const bytes = files.reduce((sum, file) => sum + file.size, 0);
-    lines.push(`No row of the ${searched} transcripts (${megabytes(bytes)} MB) holds all of ${terms}${least === null ? "" : `, nor ${least} of them`}${query.who ? ` from ${[...query.who].join(", ")}` : ""}: try fewer or other words${query.who ? ", or no --who" : ""}.`);
-  } else {
-    lines.push("A row with the rows around it: agentctl cto recall --read <conversation>:<row>");
-  }
-  return { text: `${lines.join("\n")}\n`, hits: total, shown: fits, searched, notSearched: rest.length };
+  // Everything printed is masked once on its way out; a row dropped from the end makes room if that lengthened it.
+  const render = (count: number): string => {
+    const shown = hits.slice(0, count);
+    const counted = `${total} ${some === null ? "hit" : "row"}${total === 1 ? "" : "s"} in ${withHits} of ${searched} transcripts searched`;
+    const first = shown[0];
+    const last = shown.at(-1);
+    const lines = some === null || !first || !last
+      ? [`${header("newest first")}: ${counted}`]
+      : [`${header("most words first, then newest")}: no row has all ${n} words; these have ${first.count}${last.count < first.count ? ` down to ${last.count}` : ""} (${counted})`];
+    for (const hit of shown) lines.push(lineOf(hit, some));
+    const left = total - count;
+    if (left > 0 && last && some === null) {
+      lines.push(`${left} more hit${left === 1 ? "" : "s"} not shown${rest.length > 0 ? " (and any in the transcripts not searched)" : ""}, older than ${timeOf(last.at)}: ${options.again(new Date(last.ms).toISOString())}`);
+    }
+    if (left > 0 && last && some !== null) {
+      lines.push(`${left} more row${left === 1 ? "" : "s"} with ${some} or more of the ${n} words not shown: add a word they lack, quote a phrase, or narrow with --who or --before.`);
+    }
+    if (rest.length > 0) {
+      lines.push(`${rest.length} older transcript${rest.length === 1 ? "" : "s"} (${megabytes(rest.reduce((sum, file) => sum + file.size, 0))} MB) not searched: every row there is older than the last one shown${some === null ? "" : " and holds no more words"}.`);
+    }
+    if (total === 0) {
+      const bytes = files.reduce((sum, file) => sum + file.size, 0);
+      lines.push(`No row of the ${searched} transcripts (${megabytes(bytes)} MB) holds all of ${terms}${least === null ? "" : `, nor ${least} of them`}${query.who ? ` from ${[...query.who].join(", ")}` : ""}: try fewer or other words${query.who ? ", or no --who" : ""}.`);
+    } else {
+      lines.push("A row with the rows around it: agentctl cto recall --read <conversation>:<row>");
+    }
+    return mask(`${lines.join("\n")}\n`);
+  };
+  let count = fits;
+  let text = render(count);
+  while (text.length > ANSWER_MAX && count > 0) text = render(--count);
+  return { text, hits: total, shown: count, searched, notSearched: rest.length };
 };
 
 // ---- reading one row and its neighbours -----------------------------------------------------------------------------
@@ -648,5 +678,7 @@ export const readRow = (path: string, fileId: string, row: RowId, options: { fro
     if (end < text.length) middle.push(`… ${text.length - end} more characters: agentctl cto recall --read ${one.id} --from ${end}`);
     room -= end - from + 200;
   }
-  return `${[...shownBefore, ...middle, ...shownAfter, ...(ends.length > 0 ? [ends.join(" · ")] : [])].join("\n")}\n`;
+  // Masked once more on the way out, the ids and the read-on line with the rest; what masking lengthened is cut, never unmasked.
+  const text = mask(`${[...shownBefore, ...middle, ...shownAfter, ...(ends.length > 0 ? [ends.join(" · ")] : [])].join("\n")}\n`);
+  return text.length > ANSWER_MAX ? `${text.slice(0, atCodePoint(text, ANSWER_MAX - 1))}\n` : text;
 };
