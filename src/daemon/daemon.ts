@@ -311,6 +311,8 @@ export class Daemon {
   #serving: ServingStart | null = null;
   /** When the work a start held was first all released: its deferred checks and the database's full check passed. */
   #workReadyAt: string | null = null;
+  /** Whether a probing doctor's pass has run for this start; work is ready once it has and the full integrity check passed. */
+  #workProbed = false;
   /** The full integrity_check this start deferred failed: a stall of the serving daemon until one passes. */
   #integrityFailed = false;
   // A counter, not a one-shot waiter: an observation can land while the park is inside its
@@ -738,8 +740,11 @@ export class Daemon {
       const serving: ServingStart = { report, background: { cancelled: false }, integrity: new AbortController() };
       this.#serving = serving;
       this.#workReadyAt = null;
-      // A retirement a stop interrupted is finished now, and again on its timer.
-      await this.runPeriodic("project_retirements", () => resumeRetirements(this.cp));
+      this.#workProbed = false;
+      // A retirement a stop interrupted is finished off the start's path, and again on its timer: a slow host of one
+      // project delays no other.
+      const retirements = runAsBackgroundWork(serving.background, () =>
+        this.runPeriodic("project_retirements", () => resumeRetirements(this.cp))).catch(() => undefined);
       // The flow engine's open steps, derived again: a step a stop left unqueued (committed, then killed) is queued now.
       await this.runPeriodic("work_step_delivery", async () => { this.cp.stepDelivery.deliverOpenSteps(); });
       this.#startStall = null;
@@ -775,6 +780,7 @@ export class Daemon {
       })).catch(() => undefined).then(async () => {
         await this.#integrityChecked;
         await this.#heldWork;
+        await retirements;
       });
       return allow(ReasonCode.OK, report);
     } catch (err) {
@@ -925,9 +931,8 @@ export class Daemon {
       } else {
         this.#startStall = null;
       }
-      if (this.#workReadyAt === null && this.cp.db.integrityVerified) {
-        this.#workReadyAt = this.cp.clock.nowIso();
-      }
+      this.#workProbed = true;
+      this.markWorkReadyIfChecked();
       this.writeHealth(null);
     })).catch((error: unknown) => {
       try {
@@ -940,6 +945,11 @@ export class Daemon {
         // A control plane closed under the pass has nothing to record it in.
       }
     });
+  }
+
+  /** Work is ready once a probing doctor's pass has run and the database's full integrity check has passed, in either order. */
+  private markWorkReadyIfChecked(): void {
+    if (this.#workReadyAt === null && this.#workProbed && this.cp.db.integrityVerified) this.#workReadyAt = this.cp.clock.nowIso();
   }
 
   /**
@@ -969,6 +979,8 @@ export class Daemon {
     this.#integrityFailed = !verdict.ok;
     if (verdict.ok) {
       this.cp.db.markIntegrityVerified();
+      // The later of the two checks writes readyAt: here when the probing doctor's pass came first.
+      this.markWorkReadyIfChecked();
       // The mark a later integrity failure's episode is counted from (`servingEpisodeOf`).
       this.cp.audit.record({ kind: "DATABASE_INTEGRITY_VERIFIED", evidence: { pragma: "integrity_check" } });
       this.writeHealth(null);
