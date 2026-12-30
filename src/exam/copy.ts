@@ -4,7 +4,7 @@ import { copyFileSync, existsSync, mkdirSync, readdirSync, realpathSync, rmSync,
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
-import { cleanEnv, ExamError, git, runJob, tail, tryGit } from "./proc.ts";
+import { cleanEnv, ExamError, git, READ_ONLY_GIT, runJob, tail, tryGit } from "./proc.ts";
 
 /**
  * The closed copies an exam works in (ADR-0014): the tree of one commit without its history, one commit of its own, no
@@ -36,10 +36,14 @@ export const newRoot = (forModel = false): string => {
 
 const extract = (checkout: string, commit: string, dir: string): void => {
   const result = spawnSync("/bin/sh", ["-c", 'git -C "$1" archive --format=tar "$2" | tar -x -C "$3"', "sh", checkout, commit, dir], {
-    env: cleanEnv(), encoding: "utf8", maxBuffer: 64 * 1024 * 1024,
+    env: cleanEnv(READ_ONLY_GIT), encoding: "utf8", maxBuffer: 64 * 1024 * 1024,
   });
   if (result.status !== 0) throw new ExamError(`the tree of ${commit.slice(0, 12)} could not be read from ${checkout}: ${result.stderr.trim().slice(-300)}`);
 };
+
+/** The objects of `commits` (each commit, its tree and files) a checkout lacks, as a partial clone does; none is fetched. */
+export const missingObjects = (checkout: string, commits: readonly string[]): string[] =>
+  git(checkout, ["rev-list", "--objects", "--no-walk", "--missing=print", ...commits]).split("\n").filter((line) => line.startsWith("?")).map((line) => line.slice(1));
 
 const commitAll = (dir: string, message: string, date: string): string => {
   // An index from the tree before would trust its sizes and times: a file `git archive` wrote with the same size and the

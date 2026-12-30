@@ -1,3 +1,5 @@
+import { execFileSync } from "node:child_process";
+import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 
 import { readChecks, runCheck } from "../../src/exam/check.ts";
@@ -40,5 +42,22 @@ describe("exam check", () => {
     expect(report.results.map((one) => one.case)).toEqual(["good"]);
     expect(report.skipped.map((line) => line.split(":")[0]).sort()).toEqual(["fails-on-answer", "names-nothing", "passes-at-start"]);
     expect(world.callsMade()).toHaveLength(1);
+  });
+
+  it("says a case is ungradeable when a partial clone lacks its objects, and fetches nothing into that checkout", async () => {
+    const world = examWorld([{ id: "good", file: "a.mjs", split: "held_out" }]);
+    execFileSync("git", ["-C", world.repo, "config", "uploadpack.allowFilter", "true"]);
+    const partial = join(world.root, "partial");
+    // Blobs of the checked-out start only: the answer's files stay on the remote.
+    execFileSync("git", ["clone", "-q", "--filter=blob:none", `file://${world.repo}`, partial], { stdio: "ignore" });
+    const missing = (): string[] => execFileSync("git", ["-C", partial, "rev-list", "--objects", "--all", "--missing=print"], { encoding: "utf8" })
+      .split("\n").filter((line) => line.startsWith("?"));
+    const before = missing();
+    expect(before.length).toBeGreaterThan(0);
+
+    const [result] = await runCheck({ stateDir: world.stateDir, casesDir: world.casesDir, caseId: null, checkout: () => partial, out: () => undefined });
+    expect(result!.ok).toBe(false);
+    expect(result!.why).toMatch(/^ungradeable: .* lacks \d+ objects of the case's commits/);
+    expect(missing()).toEqual(before);
   });
 });

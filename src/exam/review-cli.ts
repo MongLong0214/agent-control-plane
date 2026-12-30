@@ -18,10 +18,7 @@ const copyRoot = common === "" ? null : dirname(dirname(isAbsolute(common) ? com
 const reads = copyRoot === null ? [] : [copyRoot];
 
 const rewritten: string[] = [];
-if (provider === "codex" && args[0] === "sandbox") {
-  // `codex sandbox` runs the engine's reproductions, not the model: they keep the sandbox the engine gives them.
-  rewritten.push(...args);
-} else if (provider === "codex") {
+if (provider === "codex") {
   for (let at = 0; at < args.length; at += 1) {
     const value = args[at + 1] ?? "";
     if (args[at] === "-c" && /^(sandbox_mode|sandbox_workspace_write)/.test(value)) {
@@ -30,7 +27,10 @@ if (provider === "codex" && args[0] === "sandbox") {
     }
     rewritten.push(args[at]!);
   }
-  rewritten.splice(rewritten[1] === "resume" ? 2 : 1, 0, ...codexProfile(cwd, reads));
+  // `codex sandbox` runs the engine's reproductions: in the exam's profile too, so that they read nothing of this Mac's
+  // home and its live ACP state, with the network the engine gives them (a daemon's unix socket needs it).
+  const network = rewritten[0] === "sandbox" ? ["-c", "permissions.box.network.enabled=true"] : [];
+  rewritten.splice(rewritten[1] === "resume" ? 2 : 1, 0, ...codexProfile(cwd, reads), ...network);
 } else {
   // Restricted, as an exam's own model: no messaging socket, no settings files; the tools named, the rest left out.
   rewritten.push("--restricted", "--tools", CLAUDE_TOOLS.join(","));
@@ -48,6 +48,8 @@ if (provider === "codex" && args[0] === "sandbox") {
 }
 
 prepareSurroundings(join(cwd, ".acp-tmp"));
-const env = { ...modelEnv(join(cwd, ".acp-tmp")), TMPDIR: process.env["TMPDIR"] ?? join(cwd, ".acp-tmp") };
+// The engine points ACP's state into the worktree; without it an agentctl in a reproduction would look for the live one.
+const state = process.env["ACP_STATE_DIR"];
+const env = { ...modelEnv(join(cwd, ".acp-tmp")), TMPDIR: process.env["TMPDIR"] ?? join(cwd, ".acp-tmp"), ...(state ? { ACP_STATE_DIR: state } : {}) };
 const result = spawnSync(real!, rewritten, { stdio: "inherit", env, cwd });
 process.exit(result.status ?? 1);

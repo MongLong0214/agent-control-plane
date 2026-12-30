@@ -1,11 +1,13 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 
 import { runCheck } from "../../src/exam/check.ts";
 import { modelChoice } from "../../src/exam/model.ts";
+import { sandboxReviewers } from "../../src/exam/review.ts";
 import { ExamRun } from "../../src/exam/run.ts";
+import { REPRO_SANDBOX } from "../../src/flow/review/reviewer.ts";
 import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
 import { installFakeReviewers, readCalls, type FakePlan } from "./fake-reviewer.ts";
 
@@ -127,4 +129,34 @@ describe("a review case", () => {
     expect(wrong.verdict).toMatchObject({ present: { held_out: 0 } });
     expect(wrong.results[0]!.why).toMatch(/^no reproduction failed at the change/);
   }, 120_000);
+
+  it("runs the engine's reproductions with the worktree's ACP state, in a sandbox that cannot read the home", () => {
+    const root = tempDir("acp-exam-repro-");
+    const home = join(root, "home");
+    const worktree = join(root, "copies", "widget");
+    mkdirSync(home);
+    mkdirSync(join(worktree, ".acp-review", "state"), { recursive: true });
+    mkdirSync(join(worktree, ".acp-review", "tmp"));
+    git(worktree, "init", "-q");
+    // A codex that says what it was given instead of running anything.
+    const fake = join(root, "codex");
+    writeFileSync(fake, "#!/usr/bin/env node\nconsole.log(JSON.stringify({ args: process.argv.slice(2), state: process.env.ACP_STATE_DIR ?? null }));\n");
+    chmodSync(fake, 0o755);
+    process.env["ACP_EXAM_CODEX_COMMAND"] = fake;
+    sandboxReviewers(join(root, "bin"));
+    const state = join(worktree, ".acp-review", "state");
+    const seen = JSON.parse(execFileSync(process.env["ACP_REVIEW_CODEX_COMMAND"]!, ["sandbox", ...REPRO_SANDBOX, "--", "/bin/sh", "-c", "true"], {
+      cwd: worktree, encoding: "utf8", env: { ...process.env, HOME: home, ACP_STATE_DIR: state, TMPDIR: join(worktree, ".acp-review", "tmp") },
+    })) as { args: string[]; state: string | null };
+    expect(seen.state).toBe(state);
+    const filesystem = seen.args.find((arg) => arg.startsWith("permissions.box.filesystem="))!;
+    expect(filesystem).toContain(`${JSON.stringify(home)}="deny"`);
+    const own = realpathSync(worktree);
+    expect(filesystem).toContain(`${JSON.stringify(own)}="write"`);
+    // Its TMPDIR lies in the worktree and stays open to it.
+    expect(filesystem).not.toContain(`${own}/`);
+    expect(seen.args).toContain("permissions.box.network.enabled=true");
+    expect(seen.args.filter((arg) => arg.startsWith("sandbox_"))).toEqual([]);
+    expect(seen.args.slice(-4)).toEqual(["--", "/bin/sh", "-c", "true"]);
+  });
 });

@@ -3,7 +3,7 @@ import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { basename, join, posix } from "node:path";
 
 import { graderFiles, loadCases, type ExamCase } from "./case.ts";
-import { applyPatch, closedCopy, isTestPath, placeFiles, removeCopy, runGrader, type Copy } from "./copy.ts";
+import { applyPatch, closedCopy, isTestPath, missingObjects, placeFiles, removeCopy, runGrader, type Copy } from "./copy.ts";
 import { ExamError, git, readJson, tryGit, writeAtomically } from "./proc.ts";
 
 /**
@@ -84,6 +84,10 @@ export const checkCase = async (examCase: ExamCase, checkout: string, workDir: s
   const digest = caseDigest(examCase);
   const result = (ok: boolean, why: string): CheckResult => ({ id: examCase.id, ok, why, digest, at: now().toISOString() });
   if (examCase.answer === null) return result(false, "its fix is not merged yet");
+  const missing = missingObjects(checkout, [examCase.start, examCase.answer, ...(examCase.grade === "review" ? [examCase.base] : [])]);
+  if (missing.length > 0) {
+    return result(false, `ungradeable: ${checkout} lacks ${missing.length} objects of the case's commits (a partial clone?), and the exam fetches nothing into it`);
+  }
   if (examCase.grade === "build") {
     const unnamed = unnamedImports(examCase, checkout);
     if (unnamed.length > 0) return result(false, `the request does not name what its grader imports: ${unnamed.join(", ")}`);

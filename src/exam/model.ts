@@ -55,6 +55,9 @@ export const deniedRoots = (): string[] => {
   return both([homedir(), "/var/folders", real(tmpdir()), `/tmp/claude-${uid}`, `/tmp/cc-socks-${uid}`]).filter((path) => !shared.includes(path));
 };
 
+/** The denied folders for a run that writes `root`: one inside it, as the engine's TMPDIR in a reviewer's worktree, stays open. */
+const deniedAround = (root: string): string[] => deniedRoots().filter((path) => !inside(path, root) && !inside(path, real(root)));
+
 /** The shared temporary folders, which a project's own tests write in as they would anywhere. */
 export const sharedTemp = (): string[] => both(["/tmp", "/var/tmp"]);
 
@@ -126,7 +129,7 @@ export const modelEnv = (root: string): Record<string, string> => {
 
 /** Claude Code's settings for a run: its sandbox for every command, file tools inside the working folder, no web tools. */
 export const claudeSettings = (root: string, reads: readonly string[] = []): string => {
-  const denied = deniedRoots();
+  const denied = deniedAround(root);
   // A deny rule cannot be lifted for the copy, so a folder the copy lies in is left to the working-folder limit and to
   // writes being closed outside `allowWrite` anyway.
   const aroundCopy = denied.filter((path) => !inside(root, path) && !inside(real(root), path));
@@ -152,7 +155,7 @@ export const claudeSettings = (root: string, reads: readonly string[] = []): str
 export const codexProfile = (root: string, reads: readonly string[] = []): string[] => {
   const table = [
     ...sharedTemp().map((path) => `${JSON.stringify(path)}="write"`),
-    ...deniedRoots().map((path) => `${JSON.stringify(path)}="deny"`),
+    ...deniedAround(root).map((path) => `${JSON.stringify(path)}="deny"`),
     ...[...toolRoots(), ...reads].map((path) => `${JSON.stringify(path)}="read"`),
     `${JSON.stringify(root)}="write"`,
   ].join(",");

@@ -5,7 +5,7 @@ import { basename, dirname, join } from "node:path";
 import { stringify } from "yaml";
 
 import { isTestPath } from "./copy.ts";
-import { cleanEnv, ExamError, git, tryGit } from "./proc.ts";
+import { cleanEnv, ExamError, git, READ_ONLY_GIT, tryGit } from "./proc.ts";
 
 /**
  * `agentctl exam add <pr>`: a build case from a merged pull request of a repository on this Mac. It starts at the merge's
@@ -75,7 +75,7 @@ export const addCase = (input: {
   for (const path of tests) {
     const target = join(dir, "files", path);
     mkdirSync(dirname(target), { recursive: true });
-    const blob = spawnSync("git", ["show", `${answer}:${path}`], { cwd: checkout, env: cleanEnv() });
+    const blob = spawnSync("git", ["show", `${answer}:${path}`], { cwd: checkout, env: cleanEnv(READ_ONLY_GIT) });
     if (blob.status !== 0) throw new ExamError(`git show ${answer.slice(0, 12)}:${path} failed`);
     writeFileSync(target, blob.stdout);
   }
