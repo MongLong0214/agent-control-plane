@@ -136,10 +136,13 @@ export const createProject = async (file: ProjectFile, io: ProjectCreateIo): Pro
   };
   let main = mainSha();
   let there = false;
-  if (own.first !== null && main !== null) {
+  if (own.first !== null && main === own.first) {
+    there = true;
+  } else if (own.first !== null && main !== null) {
+    // Any doubt stops: writing the first documents again over a main that has them is worse than asking again.
     const compared = ghApi(run, "GET", `repos/${repository}/compare/${own.first}...${main}`);
-    if (compared.status !== 200 && compared.status !== 404) throw new StepFailed(`whether the first commit is on main could not be read: GitHub answered ${compared.status}`);
-    const status = compared.status === 200 ? String((compared.body as { status?: unknown }).status) : null;
+    if (compared.status !== 200) throw new StepFailed(`whether the first commit ${own.first} is on main could not be told: GitHub answered ${compared.status}; nothing was written`);
+    const status = String((compared.body as { status?: unknown }).status);
     if (status === "ahead" || status === "identical") there = true;
     else if (status === "behind") {
       // Made and not yet on main: main moves forward to it.

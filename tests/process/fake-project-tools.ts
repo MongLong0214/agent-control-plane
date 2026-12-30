@@ -121,6 +121,7 @@ if ((m = /^git\\/commits\\/([0-9a-f]+)$/.exec(rest)) && method === "GET") {
   if (!found || found.type !== "commit") refuse(404, "Not Found");
   answer({ sha: m[1], tree: { sha: sha(found.tree) }, parents: found.parents.map((p) => ({ sha: p })) });
 }
+if (rest.startsWith("compare/") && process.env.FAKE_GH_COMPARE_404 === "1") refuse(404, "Not Found");
 if ((m = /^compare\\/([^.]+)\\.\\.\\.(.+)$/.exec(rest)) && method === "GET") {
   const base = m[1];
   const head = repo.refs[m[2]] ?? m[2];
