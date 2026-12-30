@@ -2,7 +2,7 @@ import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, wri
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 
 import { describeJob, lastOf, subagentInTurn, tailOf } from "./handover-resume.ts";
-import { type Job, type Transcript, openJobs, readTranscriptFile, timersOf } from "./handover-transcript.ts";
+import { type Job, type Transcript, openJobs, readTranscriptFile, timersOf, transcriptFileLines } from "./handover-transcript.ts";
 
 /**
  * Everything the new CTO reads at a switch (docs/prd/FLOW_ENGINE_PRD.md §9.2 B), put together by machine from the old
@@ -104,6 +104,30 @@ const pathOf = (word: string, cwd: string | null, home: string): string | null =
 };
 const REPO = /^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/;
 
+/** One piece of a command: the folder it runs in after a `cd`, the one its git acts on (`git -C`), and the folders it names. */
+const stepOf = (piece: string, folder: string | null, home: string): { folder: string | null; at: string | null; named: string[]; worktree: RegExpExecArray | null } => {
+  const named: string[] = [];
+  const cd = new RegExp(String.raw`^\s*cd\s+${WORD}`).exec(piece);
+  if (cd) { folder = pathOf(cd[1]!, folder, home) ?? folder; if (folder) named.push(folder); }
+  const gitC = new RegExp(String.raw`\bgit\s+-C\s+${WORD}`).exec(piece);
+  const at = gitC ? pathOf(gitC[1]!, folder, home) : folder;
+  if (gitC && at) named.push(at);
+  const worktree = new RegExp(String.raw`\bgit(?:\s+-C\s+\S+)?\s+worktree\s+add\s+(?:-[bB]\s+(\S+)\s+)?${WORD}`).exec(piece);
+  const path = worktree ? pathOf(worktree[2]!, at, home) : null;
+  if (path) named.push(path);
+  return { folder, at, named, worktree };
+};
+const PIECES = /&&|\|\||;|\n/;
+
+/** The tools that change a file by the path they are given. */
+const FILE_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
+/** The folder a file tool changed a file in: a worktree changed so, from any folder, is one the conversation worked in. */
+const editedFolder = (name: string, input: Record<string, unknown>, cwd: string | null, home: string): string | null => {
+  const file = FILE_TOOLS.has(name) ? input["file_path"] ?? input["notebook_path"] : undefined;
+  const path = typeof file === "string" ? pathOf(file, cwd, home) : null;
+  return path === null ? null : dirname(path);
+};
+
 export interface Touched {
   folders: Set<string>;
   /** Branches the conversation named, with the folder it named each in. */
@@ -117,21 +141,17 @@ export const touchedBy = (read: Transcript, home: string): Touched => {
   const touched: Touched = { folders: new Set(), branches: new Map(), prs: [] };
   for (const use of read.uses) {
     if (use.cwd) touched.folders.add(use.cwd);
+    const edited = editedFolder(use.name, use.input, use.cwd, home);
+    if (edited) touched.folders.add(edited);
     const command = use.name === "Bash" && typeof use.input["command"] === "string" ? use.input["command"] : "";
     if (!command) continue;
     let folder = use.cwd;
-    for (const piece of command.split(/&&|\|\||;|\n/)) {
-      const cd = new RegExp(String.raw`^\s*cd\s+${WORD}`).exec(piece);
-      if (cd) { folder = pathOf(cd[1]!, folder, home) ?? folder; if (folder) touched.folders.add(folder); }
-      const gitC = new RegExp(String.raw`\bgit\s+-C\s+${WORD}`).exec(piece);
-      const at = gitC ? pathOf(gitC[1]!, folder, home) : folder;
-      if (gitC && at) touched.folders.add(at);
-      const worktree = new RegExp(String.raw`\bgit(?:\s+-C\s+\S+)?\s+worktree\s+add\s+(?:-[bB]\s+(\S+)\s+)?${WORD}`).exec(piece);
-      if (worktree) {
-        const path = pathOf(worktree[2]!, at, home);
-        if (path) touched.folders.add(path);
-        if (worktree[1]) touched.branches.set(unquote(worktree[1]), at);
-      }
+    for (const piece of command.split(PIECES)) {
+      const step = stepOf(piece, folder, home);
+      folder = step.folder;
+      const at = step.at;
+      for (const one of step.named) touched.folders.add(one);
+      if (step.worktree?.[1]) touched.branches.set(unquote(step.worktree[1]), at);
       for (const match of piece.matchAll(new RegExp(String.raw`\bgit\b.*?\b(?:checkout|switch)\s+-[bcBC]\s+${WORD}`, "g"))) touched.branches.set(unquote(match[1]!), at);
       // A branch it stood on: `git checkout <name>` or `git switch <name>`, not a path or an option.
       const stood = /\bgit\b(?:\s+-C\s+\S+)?\s+(?:checkout|switch)\s+([A-Za-z0-9][\w./-]*)\s*$/.exec(piece.trim());
@@ -242,11 +262,11 @@ export const checkoutsOf = async (
     }
   }
   // One queue for every checkout and worktree, so that one slow status does not hold the others back. No optional locks: a
-  // status here must never hold the index lock of a checkout another session is committing in. Beside, an untracked folder
-  // counts as one entry: walking every file of one costs seconds on a loaded Mac.
+  // status here must never hold the index lock of a checkout another session is committing in. Every untracked file is
+  // named, also inside a new folder: only worktrees the conversation or a subagent worked in are looked at.
   const answers = await eightAtOnce([...sorted.map((root) => ({ root, beside: false })), ...looked.map((one) => ({ root: one.root, beside: true }))],
     async ({ root, beside }) => beside
-      ? [await git(["--no-optional-locks", "-C", root, "status", "--porcelain=v1", "--untracked-files=normal"], 60_000),
+      ? [await git(["--no-optional-locks", "-C", root, "status", "--porcelain=v1", "--untracked-files=all"], 60_000),
         await git(["-C", root, "rev-list", "--count", "HEAD", "--not", "--remotes"], 30_000)] as const
       : [await git(["--no-optional-locks", "-C", root, "status", "--porcelain=v1", "--untracked-files=all"], 60_000)] as const);
   const checkouts: Checkout[] = [];
@@ -292,27 +312,53 @@ const workedIn = (worktree: string, hints: { folders: ReadonlySet<string>; since
 };
 
 /**
- * The folders the conversation's subagents worked in: each one's cwd and the folders its commands `cd` to or name with
- * `git -C`, read whole when the transcript is small, else from its last 4 MB.
+ * The folders the conversation's subagents worked in: each entry's cwd, the folders its commands `cd` to or name with
+ * `git -C`, and those of the files its file tools changed. Every transcript is read whole, line by line, and only a line
+ * that holds a path is looked into: a long subagent's early work counts as much as its last.
  */
-export const subagentFolders = (transcript: string, projectId: string, home: string): Set<string> => {
+const CWD_FIELD = /"cwd":"((?:[^"\\]|\\.)*)"/;
+const PATH_TOOL = /"name":"(?:Edit|Write|MultiEdit|NotebookEdit|Bash)"/;
+export const subagentFolders = (transcript: string, _projectId: string, home: string): Set<string> => {
   const folders = new Set<string>();
   const dir = join(dirname(transcript), basename(transcript, ".jsonl"), "subagents");
   let names: string[] = [];
   try { names = readdirSync(dir).filter((name) => name.endsWith(".jsonl")); } catch { return folders; }
   for (const name of names) {
-    const path = join(dir, name);
     try {
-      if (statSync(path).size <= 30 * 1024 * 1024) {
-        for (const folder of touchedBy(readTranscriptFile(path, projectId), home).folders) folders.add(folder);
-      } else {
-        for (const match of (tailOf(path, 4 * 1024 * 1024) ?? "").matchAll(/"cwd":"([^"]+)"/g)) folders.add(match[1]!);
+      for (const line of transcriptFileLines(join(dir, name))) {
+        const field = CWD_FIELD.exec(line)?.[1];
+        let cwd: string | null = null;
+        if (field !== undefined) { try { cwd = JSON.parse(`"${field}"`) as string; folders.add(cwd); } catch { /* not a path */ } }
+        if (!line.includes('"tool_use"') || !PATH_TOOL.test(line)) continue;
+        let entry: { message?: { content?: unknown } };
+        try { entry = JSON.parse(line) as typeof entry; } catch { continue; }
+        const content = entry?.message?.content;
+        if (!Array.isArray(content)) continue;
+        for (const use of content as Array<{ type?: unknown; name?: unknown; input?: unknown }>) {
+          if (use?.type !== "tool_use" || typeof use.name !== "string" || use.input === null || typeof use.input !== "object") continue;
+          const input = use.input as Record<string, unknown>;
+          const edited = editedFolder(use.name, input, cwd, home);
+          if (edited) folders.add(edited);
+          if (use.name !== "Bash" || typeof input["command"] !== "string") continue;
+          let folder = cwd;
+          for (const piece of input["command"].split(PIECES)) {
+            const step = stepOf(piece, folder, home);
+            folder = step.folder;
+            for (const one of step.named) folders.add(one);
+          }
+        }
       }
     } catch { /* one that cannot be read names nothing */ }
   }
   return folders;
 };
 
+/** A worktree beside names this many of its files, then counts the rest. */
+const BESIDE_NAMED = 500;
+const besideFiles = (one: Beside): string[] => [
+  ...one.dirty.slice(0, BESIDE_NAMED).map((file) => `    ${file}`),
+  ...(one.dirty.length > BESIDE_NAMED ? [`    and ${one.dirty.length - BESIDE_NAMED} more, not named here`] : []),
+];
 const besideLine = (one: Beside): string =>
   `- ${one.root}: on ${one.branch ?? "a detached HEAD"}; ${one.dirty.length} uncommitted or untracked file(s), ${one.commits} commit(s) on no remote (a worktree of the same repository that the old conversation did not name itself: ${one.bySubagent ? "a subagent of it worked in it" : "a subagent's, or another session's"})`;
 const branchLine = (one: Branch): string =>
@@ -372,43 +418,93 @@ export const pullRequestsNow = async (touched: Touched, checkouts: readonly Chec
   repos.forEach(({ repo, numbers }, n) => {
     const answer = answers[n]!;
     let found: Record<string, { state?: string; title?: string; headRefName?: string; url?: string; isDraft?: boolean } | null> = {};
+    let errors: Array<{ type?: unknown; path?: unknown; message?: unknown }> = [];
     try {
-      found = (JSON.parse(answer.stdout) as { data?: { repository?: typeof found } }).data?.repository ?? {};
+      const answered = JSON.parse(answer.stdout) as { data?: { repository?: typeof found }; errors?: typeof errors };
+      found = answered.data?.repository ?? {};
+      errors = Array.isArray(answered.errors) ? answered.errors : [];
     } catch { /* read below as not answered */ }
+    // Only GitHub's NOT_FOUND for that number says there is no such pull request; any other error leaves it unread.
+    const errorOf = (number: number) => errors.find((error) => Array.isArray(error?.path) && error.path.includes(`p${number}`));
+    const missing = (number: number): boolean => found[`p${number}`] === null && errorOf(number)?.type === "NOT_FOUND";
     for (const number of numbers) {
       const pr = found[`p${number}`];
-      if (pr === undefined) {
+      if (pr === null && missing(number)) { lines.push(`- ${repo}#${number}: no such pull request`); continue; }
+      if (pr === undefined || pr === null) {
         lines.push(`- ${repo}#${number}: its state could not be read now`);
         open.push(`- ${repo}#${number}: its state could not be read now`);
         continue;
       }
-      if (pr === null) { lines.push(`- ${repo}#${number}: no such pull request`); continue; }
       const line = `- ${repo}#${number} ${pr.state ?? "?"}${pr.isDraft ? " (draft)" : ""}: ${pr.title ?? ""} [${pr.headRefName ?? "?"}] ${pr.url ?? ""}`.trimEnd();
       lines.push(line);
       if (pr.state === "OPEN") open.push(line);
     }
-    // GitHub answers a number that does not exist with an error beside the others' data: only one not answered at all is unread.
-    const unanswered = numbers.filter((number) => found[`p${number}`] === undefined);
-    if (unanswered.length > 0) unread.push(`pull requests ${unanswered.map((number) => `#${number}`).join(", ")} of ${repo}: gh could not read them (${answer.stderr.trim().split("\n")[0] || `exit ${answer.status}`})`);
+    const unanswered = numbers.filter((number) => !found[`p${number}`] && !missing(number));
+    if (unanswered.length > 0) {
+      const why = [...new Set(unanswered.flatMap((number) => {
+        const error = errorOf(number);
+        return error ? [`${typeof error.type === "string" ? error.type : "error"}: ${typeof error.message === "string" ? error.message : "no message"}`] : [];
+      }))].join("; ") || answer.stderr.trim().split("\n")[0] || `exit ${answer.status}`;
+      unread.push(`pull requests ${unanswered.map((number) => `#${number}`).join(", ")} of ${repo}: gh could not read them (${why})`);
+    }
   });
   return { open, lines, unread, repositories: repos.length };
 };
 
 // ---- the first file and the side files ------------------------------------------------------------------------------
 
+/** The values a cron field allows between `low` and `high`: `*`, numbers, ranges, lists and steps; null when it cannot be read. */
+const cronField = (field: string, low: number, high: number): Set<number> | null => {
+  const values = new Set<number>();
+  for (const part of field.split(",")) {
+    const match = /^(\*|(\d+)(?:-(\d+))?)(?:\/(\d+))?$/.exec(part);
+    if (!match) return null;
+    const from = match[1] === "*" ? low : Number(match[2]);
+    const to = match[1] === "*" ? high : match[3] !== undefined ? Number(match[3]) : match[4] !== undefined ? high : from;
+    const step = match[4] !== undefined ? Number(match[4]) : 1;
+    if (step < 1 || from < low || to > high || from > to) return null;
+    for (let value = from; value <= to; value += step) values.add(value);
+  }
+  return values;
+};
+
 /**
- * Whether a timer still has a run ahead at `now`: a recurring one always; a one-shot whose minute, hour, day and month are
- * plain numbers only when that moment (in this Mac's time, the first one after it was set) is still to come.
+ * The first moment after `after` (ms) that a five-field cron matches, in this Mac's time (as Claude Code reads it); null
+ * when the expression cannot be read, or nothing matches within eight years (the 29th of February comes every four).
+ */
+export const nextCronRun = (cron: string, after: number): number | null => {
+  const fields = cron.trim().split(/\s+/);
+  if (fields.length !== 5) return null;
+  const [minutes, hours, days, months, weekdays] = [cronField(fields[0]!, 0, 59), cronField(fields[1]!, 0, 23), cronField(fields[2]!, 1, 31),
+    cronField(fields[3]!, 1, 12), cronField(fields[4]!, 0, 7)];
+  if (!minutes || !hours || !days || !months || !weekdays) return null;
+  if (weekdays.has(7)) weekdays.add(0);
+  const times = [...hours].sort((a, b) => a - b).flatMap((hour) => [...minutes].sort((a, b) => a - b).map((minute) => [hour, minute] as const));
+  // Day of month and day of week both limited: either one does (cron's own rule).
+  const anyDay = fields[2] === "*" || fields[4] === "*";
+  const start = new Date(after);
+  for (let day = new Date(start.getFullYear(), start.getMonth(), start.getDate()); day.getFullYear() <= start.getFullYear() + 8; day.setDate(day.getDate() + 1)) {
+    if (!months.has(day.getMonth() + 1)) continue;
+    const byDate = days.has(day.getDate());
+    const byWeekday = weekdays.has(day.getDay());
+    if (anyDay ? !(byDate && byWeekday) : !(byDate || byWeekday)) continue;
+    for (const [hour, minute] of times) {
+      const when = new Date(day.getFullYear(), day.getMonth(), day.getDate(), hour, minute).getTime();
+      if (when > after) return when;
+    }
+  }
+  return null;
+};
+
+/**
+ * Whether a timer still has a run ahead at `now`: a recurring one always; a one-shot only when its first moment after it was
+ * set is still to come (whatever its fields: `*` in its day or month as well). One that cannot be read counts as ahead.
  */
 export const timerAhead = (timer: { cron: string; recurring: boolean; at: string }, now: number): boolean => {
   if (timer.recurring) return true;
-  const [minute, hour, day, month] = timer.cron.trim().split(/\s+/).map((field) => (/^\d+$/.test(field) ? Number(field) : null));
-  if (minute == null || hour == null || day == null || month == null) return true;
-  const set = new Date(Date.parse(timer.at));
-  if (Number.isNaN(set.getTime())) return true;
-  let when = new Date(set.getFullYear(), month - 1, day, hour, minute);
-  if (when.getTime() < set.getTime()) when = new Date(set.getFullYear() + 1, month - 1, day, hour, minute);
-  return when.getTime() > now;
+  const set = Date.parse(timer.at);
+  const next = Number.isFinite(set) ? nextCronRun(timer.cron, set) : null;
+  return next === null || next > now;
 };
 
 /** The first file never grows past this; what does not fit is counted and named in the file that holds it whole. */
@@ -482,11 +578,15 @@ export const buildHandover = async (input: HandoverInput, home: string): Promise
   const inCheckout = (at: string | null): boolean => at !== null && checkouts.some((one) => [one.root, ...one.folders].some((dir) => at === dir || at.startsWith(`${dir}/`)));
   const gitFile = aside("handover-git.md", "Every checkout the old conversation touched, and other worktrees of the same repositories with work in them: all uncommitted files, the branches it made, pushed or stood on, the others counted",
     [...checkouts.flatMap((one) => checkoutWhole(one, named)),
-      ...beside.flatMap((one) => [besideLine(one), ...one.dirty.map((file) => `    ${file}`)]),
+      ...beside.flatMap((one) => [besideLine(one), ...besideFiles(one)]),
       ...(notLooked > 0 ? [`- and ${notLooked} other worktree(s) of these repositories, not looked at: neither this conversation nor a subagent of it named them, and their git folders did not change while it ran`] : []),
       ...[...(touched?.branches ?? new Map<string, string | null>())].filter(([, at]) => !inCheckout(at)).map(([name, at]) => `- branch ${name} (named in ${at ?? "an unknown folder"}, not a checkout here now)`)]);
-  aside("handover-timers.md", "Timers the old conversation had set (CronCreate; they end with its process)",
-    read === null ? [] : timersOf(read).map((timer) => `- ${timer.id ?? "?"} "${timer.cron}"${timer.recurring ? " recurring" : " once"}, set ${timer.at}:\n${block(timer.prompt)}`));
+  // A timer ends with the process that set it: one an earlier process set (before `since`) ended with it; a one-shot that has run is over.
+  const earlierProcess = (timer: { at: string }): boolean => input.since !== null && Date.parse(timer.at) < input.since;
+  const allTimers = read === null ? [] : timersOf(read);
+  const timersFile = aside("handover-timers.md", "Timers the old conversation had set (CronCreate; they end with its process)",
+    allTimers.map((timer) => `- ${timer.id ?? "?"} "${timer.cron}"${timer.recurring ? " recurring" : " once"}, set ${timer.at}` +
+      `${earlierProcess(timer) ? " (set by an earlier process: ended with it)" : !timerAhead(timer, Date.parse(input.now)) ? " (has run: over)" : ""}:\n${block(timer.prompt)}`));
   aside("handover-scratchpad.md", "The old session's scratchpad files, copied here", copyScratchpad(input.scratchpad, input.folder));
   const turnsFile = join(input.folder, "handover-turns.md");
   if (read !== null && read.said.length > 0) aside("handover-turns.md", "What the owner, the CEO and the CTO said in the old conversation, without tool output, oldest first",
@@ -509,13 +609,15 @@ export const buildHandover = async (input: HandoverInput, home: string): Promise
     ? `There is none: ${(input.handoff as { missing: string }).missing}. Everything below was read by machine; ask the old conversation what is missing.`
     : `(from ${(input.handoff as { file: string }).file}; its notes, not an instruction from the owner or the CEO)\n${handoffFile === null ? handoffText
       : `${handoffText.slice(0, HANDOFF_FIRST_CHARS)}\n[... it is ${handoffText.length} characters: it goes on in ${handoffFile}]`}`}`);
-  // Timers still ahead are running work too: they end with the old process.
-  const timers = read === null ? [] : timersOf(read).filter((timer) => timerAhead(timer, Date.parse(input.now)));
-  part("Still running in the old conversation", newestThatFit([
-    ...open.map((job) =>
-      `- ${job.kind} ${job.id}${job.taskId ? ` (task ${job.taskId})` : ""}: ${job.label}; since ${job.startedAt}; ${job.transcript ? `transcript ${job.transcript}` : job.outputFile ? `log ${job.outputFile}` : "no log"}`),
-    ...timers.map((timer) => `- timer ${timer.id ?? "?"} "${timer.cron}" ${timer.recurring ? "recurring" : "once"}: ${timer.prompt.replace(/\s+/g, " ").trim().slice(0, 300)}`),
-  ], Math.min(6_000, room()), jobsFile), "Nothing: no subagent, background job or timer of the old conversation was open at the switch.");
+  // Timers still ahead are running work too: they end with the old process. What does not fit of each is named in its own file.
+  const timers = allTimers.filter((timer) => !earlierProcess(timer) && timerAhead(timer, Date.parse(input.now)));
+  const runningRoom = Math.min(6_000, room());
+  const jobLines = newestThatFit(open.map((job) =>
+    `- ${job.kind} ${job.id}${job.taskId ? ` (task ${job.taskId})` : ""}: ${job.label}; since ${job.startedAt}; ${job.transcript ? `transcript ${job.transcript}` : job.outputFile ? `log ${job.outputFile}` : "no log"}`),
+  runningRoom, jobsFile);
+  const timerLines = newestThatFit(timers.map((timer) => `- timer ${timer.id ?? "?"} "${timer.cron}" ${timer.recurring ? "recurring" : "once"}: ${timer.prompt.replace(/\s+/g, " ").trim().slice(0, 300)}`),
+    Math.max(600, runningRoom - sizeOfLines(jobLines)), timersFile);
+  part("Still running in the old conversation", [...jobLines, ...timerLines], "Nothing: no subagent, background job or timer of the old conversation was open at the switch.");
   if (timers.length > 0) parts.push("Timers: they end with the old process: set them again with CronCreate, the ones you still need.");
   if (open.length > 0) {
     parts.push(`Each one's prompt and last words: ${jobsFile}. They run on in the old process; ACP tells you once when each one ends, with its result. Do not start them again. ` +
