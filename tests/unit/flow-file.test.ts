@@ -32,7 +32,7 @@ describe("a flow file", () => {
     if (!loaded.ok) return;
     expect(loaded.flow.flow).toBe("code");
     expect(Object.keys(loaded.flow.nodes).sort()).toEqual(
-      ["answered", "build", "ci", "end", "joined", "landing", "parts", "plan", "sync", "triage"],
+      ["answered", "build", "ci", "end", "joined", "merge", "parts", "plan", "review", "risk", "sync", "triage"],
     );
   });
 
@@ -44,10 +44,11 @@ describe("a flow file", () => {
     expect(problemsOf("flow: t\nnodes: [\n")[0]).toMatch(/^yaml: /);
   });
 
-  it("is refused with a kind step 1 does not build", () => {
-    for (const kind of ["review", "run", "merge", "ask"]) {
-      expect(problemsOf(flowOf({ w: `{ kind: ${kind}, in: [pr], next: { pass: e } }` }))).toEqual([`w: kind ${kind} is not built yet`]);
-    }
+  it("is refused when a review, run, merge or ask does not have exactly its outcomes", () => {
+    expect(problemsOf(flowOf({ w: "{ kind: review, in: [pr], next: { pass: e } }" }))).toEqual(["w: a review node has exactly the outcomes pass, fail"]);
+    expect(problemsOf(flowOf({ w: "{ kind: run, with: make, in: [pr], next: { ok: e } }" }))).toEqual(["w: a run node has exactly the outcomes ok, fail"]);
+    expect(problemsOf(flowOf({ w: "{ kind: merge, in: [pr], next: { merged: e, moved: a } }" }))).toEqual(["w: a merge node has exactly the outcomes merged, moved, conflict"]);
+    expect(problemsOf(flowOf({ w: "{ kind: ask, send: pr, sets: [ok_pr], next: { good: e, bad: a } }" }))).toEqual(["w: an ask node has exactly the outcomes good, change"]);
   });
 
   it("is refused with an unknown kind or an unknown key", () => {
@@ -156,7 +157,7 @@ describe("a flow file", () => {
 
   it("is refused when a loop passes neither the body of a node with max nor ceo", () => {
     expect(problemsOf(flowOf({ a: "{ kind: task, to: cto, brief: a.md, in: [request], sets: [pr], next: { ok: w, stuck: ceo } }" })))
-      .toEqual(["a -> w: this loop passes neither the body of a node with max nor ceo"]);
+      .toEqual(["a -> w: this loop passes neither the body of a node with max, nor an ask, nor ceo"]);
   });
 
   it("is refused when two nodes with max name each other as over", () => {
@@ -173,8 +174,8 @@ describe("a flow file", () => {
     expect(problemsOf(flowOf({
       a: "{ kind: task, to: cto, brief: a.md, in: [request], sets: [pr], next: { ok: w }, max: 2, over: give_up }",
       give_up: "{ kind: task, to: cto, brief: g.md, in: [request], next: { ok: e } }",
-    }))).toEqual(["a: following over stops at give_up, which has no max and is not ceo"]);
+    }))).toEqual(["a: following over stops at give_up, which has no max and is neither ceo nor an ask"]);
     expect(problemsOf(flowOf({ a: "{ kind: task, to: cto, brief: a.md, in: [request], sets: [pr], next: { ok: w }, max: 2, over: e }" })))
-      .toEqual(["a: following over stops at e, which has no max and is not ceo"]);
+      .toEqual(["a: following over stops at e, which has no max and is neither ceo nor an ask"]);
   });
 });

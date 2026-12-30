@@ -1,6 +1,6 @@
-import { closeSync, fstatSync, openSync, readFileSync, readSync } from "node:fs";
+import { closeSync, fstatSync, openSync, readSync } from "node:fs";
 
-import { type Job, type Transcript, openJobs, parseTranscript } from "./handover-transcript.ts";
+import { type Job, type Transcript, openJobs, readTranscriptFile } from "./handover-transcript.ts";
 
 /**
  * What a conversation resumed in a new process is told first: the subagents and background jobs its previous process
@@ -39,6 +39,25 @@ export const lastWordsOf = (path: string, chars = 2_000): string | null => {
   return null;
 };
 
+/**
+ * Whether a subagent's own transcript stands inside a turn: its last entry is not an answer that ended the turn. Such a
+ * subagent runs, whatever its parent was notified. A transcript that cannot be read says nothing.
+ */
+export const subagentInTurn = (job: Job): boolean => {
+  if (job.kind !== "subagent" || job.transcript === null) return false;
+  const text = tailOf(job.transcript, 1024 * 1024);
+  if (text === null) return false;
+  for (const line of text.split("\n").reverse()) {
+    if (!line.includes('"type":"assistant"') && !line.includes('"type":"user"')) continue;
+    try {
+      const entry = JSON.parse(line) as { type?: unknown; message?: { stop_reason?: unknown } };
+      if (entry.type !== "assistant" && entry.type !== "user") continue;
+      return !(entry.type === "assistant" && (entry.message?.stop_reason === "end_turn" || entry.message?.stop_reason === "stop_sequence"));
+    } catch { /* a cut first line */ }
+  }
+  return false;
+};
+
 /** One job as a block of lines: what, what for, started, where its record is, and what it said or printed last. */
 export const describeJob = (job: Job, last: string | null): string => [
   `- ${job.kind} ${job.id}${job.taskId ? ` (task ${job.taskId})` : ""}: ${job.label}`,
@@ -58,7 +77,7 @@ export const lastOf = (job: Job): string | null =>
  */
 export const resumeNotice = (transcriptPath: string, projectId: string, since: number | null = null): string | null => {
   let read: Transcript;
-  try { read = parseTranscript(readFileSync(transcriptPath, "utf8"), projectId); } catch { return null; }
+  try { read = readTranscriptFile(transcriptPath, projectId); } catch { return null; }
   // A job an earlier resume already listed is not listed again.
   const told = read.resumedAt === null ? null : Date.parse(read.resumedAt);
   const open = openJobs(read, transcriptPath, told === null ? since : Math.max(told, since ?? 0));

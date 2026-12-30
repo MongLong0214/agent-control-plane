@@ -133,7 +133,7 @@ describe("the old conversation finishes beside the new one", () => {
       said(at(BASE, 10), "ok"),
     ]));
     await w.follower().pass();
-    expect(w.notices().map((n) => n.idempotency_key)).toEqual([noticeKey(OLD, "toolu_agent")]);
+    expect(w.notices().map((n) => n.idempotency_key)).toEqual([noticeKey(OLD, `toolu_agent@${at(BASE, 10)}`)]);
     const told = JSON.parse(w.notices()[0]!.payload_json) as { text: string };
     expect(told.text).toContain("subagent toolu_agent (task a1b2c3d4) of the previous conversation");
     expect(told.text).toContain("Result:\ntwo edge cases found");
@@ -152,12 +152,12 @@ describe("the old conversation finishes beside the new one", () => {
     const dying = { enqueue: () => { throw new Error("the daemon was killed"); } } as unknown as Pick<Outbox, "enqueue">;
     await w.follower(dying).pass();
     expect(w.notices()).toHaveLength(1);
-    expect(JSON.parse(w.handover().told_json)).toEqual(["toolu_agent"]);
+    expect(JSON.parse(w.handover().told_json)).toEqual([`toolu_agent@${at(BASE, 10)}`]);
     await w.follower().pass();
     // And after: passes over the same transcript tell nothing more.
     await w.follower().pass();
     await w.follower().pass();
-    expect(w.notices().map((n) => n.idempotency_key)).toEqual([noticeKey(OLD, "toolu_agent"), noticeKey(OLD, "toolu_job")]);
+    expect(w.notices().map((n) => n.idempotency_key)).toEqual([noticeKey(OLD, `toolu_agent@${at(BASE, 10)}`), noticeKey(OLD, `toolu_job@${at(BASE, 20)}`)]);
     const job = JSON.parse(w.notices()[1]!.payload_json) as { text: string };
     expect(job.text).toContain("has ended: completed (exit code 0)");
     expect(job.text).toContain("render done");

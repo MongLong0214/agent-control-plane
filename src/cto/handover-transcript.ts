@@ -1,3 +1,4 @@
+import { closeSync, openSync, readSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 
 /**
@@ -17,15 +18,19 @@ export interface ChannelMessage { at: string; principal: string; messageId: stri
 export interface PeerMessage { at: string; direction: "in" | "out"; address: string; text: string }
 export interface Transcript {
   uses: TranscriptUse[];
-  /** Tool results, by tool use id, for the calls whose result names a task: Agent, Task, Bash, Monitor, CronCreate. */
+  /** Tool results, by tool use id, for the calls whose result names a task: Agent, Task, Monitor, CronCreate, SendMessage, a background or moved Bash. */
   results: Map<string, string>;
-  /** Terminal task notifications, by tool use id and by task id. */
-  ends: Map<string, TaskEnd>;
+  /** Terminal task notifications, by tool use id and by task id, oldest first: a resumed subagent ends more than once. */
+  ends: Map<string, TaskEnd[]>;
   owner: Array<{ at: string; text: string }>;
   channel: ChannelMessage[];
   /** Buzz event ids the conversation replied to, named in also_answers, or acknowledged. */
   answered: Set<string>;
   peers: PeerMessage[];
+  /** What was said in the main conversation, without tool output: the owner's words, Buzz messages, the CTO's own text. */
+  said: Array<{ at: string; who: "owner" | "ceo" | "cto"; text: string }>;
+  /** Pull request URLs in the output of any command it ran, each with the tool call whose output named it. */
+  prUrls: Array<{ useId: string; repo: string; number: number }>;
   /** The last entry of the main conversation: whether a turn is under way. */
   last: { type: string; stopReason: string | null; at: string } | null;
   compactions: number;
@@ -38,13 +43,49 @@ const textOf = (content: unknown): string => (typeof content === "string" ? cont
 
 /** A typed copy of a queued message (Claude Code writes both for some) lands within this of it. */
 const SAME_MESSAGE_MS = 10 * 60_000;
-const TASK_RESULT_TOOLS = new Set(["Agent", "Task", "Bash", "Monitor", "CronCreate"]);
+const TASK_RESULT_TOOLS = new Set(["Agent", "Task", "Monitor", "CronCreate", "SendMessage"]);
+/**
+ * A foreground command that ran past its timeout, or was moved aside, and runs on as a background job. The output path
+ * must be a real one and the sentence Claude Code's own, at the start of a line: a command's output that quotes it (a grep
+ * of transcripts) is not a job. Both forms: past its timeout, and moved aside while it ran.
+ */
+const MOVED_TO_BACKGROUND = /(?:^|\n)Command (?:did not complete within its \d+s timeout and )?was moved to the background \(ID: ([^)\s]+)\)[^\n]*?Output is being written to: (\/\S+?\.output)/;
 const CHANNEL_TAG = /<channel source="acp-buzz-channel"([^>]*)>\n?([\s\S]*?)\n?<\/channel>/g;
 const attr = (attrs: string, name: string): string => new RegExp(`\\b${name}="([^"]*)"`).exec(attrs)?.[1] ?? "";
 
-export const parseTranscript = (text: string, projectId: string): Transcript => {
-  const read: Transcript = { uses: [], results: new Map(), ends: new Map(), owner: [], channel: [], answered: new Set(), peers: [], last: null, compactions: 0, resumedAt: null };
+export const parseTranscript = (text: string, projectId: string): Transcript => parseTranscriptLines(text.split("\n"), projectId);
+
+/**
+ * The lines of a transcript file, one at a time, read in chunks: the largest transcripts pass 300 MB, more than is wise to
+ * hold as one string.
+ */
+export function* transcriptFileLines(path: string): Generator<string> {
+  const fd = openSync(path, "r");
+  try {
+    const chunk = Buffer.alloc(4 * 1024 * 1024);
+    let carry: Buffer[] = [];
+    for (let read = readSync(fd, chunk, 0, chunk.length, null); read > 0; read = readSync(fd, chunk, 0, chunk.length, null)) {
+      let from = 0;
+      for (let at = chunk.indexOf(10, 0); at !== -1 && at < read; at = chunk.indexOf(10, from)) {
+        carry.push(chunk.subarray(from, at));
+        yield Buffer.concat(carry).toString("utf8");
+        carry = [];
+        from = at + 1;
+      }
+      if (from < read) carry.push(Buffer.from(chunk.subarray(from, read)));
+    }
+    if (carry.length > 0) yield Buffer.concat(carry).toString("utf8");
+  } finally { closeSync(fd); }
+}
+
+/** A transcript file, read by its lines. */
+export const readTranscriptFile = (path: string, projectId: string): Transcript => parseTranscriptLines(transcriptFileLines(path), projectId);
+
+export const parseTranscriptLines = (lines: Iterable<string>, projectId: string): Transcript => {
+  const read: Transcript = { uses: [], results: new Map(), ends: new Map(), owner: [], channel: [], answered: new Set(), peers: [], said: [], prUrls: [], last: null, compactions: 0, resumedAt: null };
   const taskUses = new Set<string>();
+  const useNames = new Map<string, string>();
+  const ghUses = new Set<string>();
   const channelSeen = new Set<string>();
   const ownerSaid = (at: string, said: string): void => {
     const one = said.trim();
@@ -54,6 +95,7 @@ export const parseTranscript = (text: string, projectId: string): Transcript => 
     const when = Date.parse(at);
     if (read.owner.some((m) => m.text === one && Math.abs(Date.parse(m.at) - when) <= SAME_MESSAGE_MS)) return;
     read.owner.push({ at, text: one });
+    read.said.push({ at, who: "owner", text: one });
   };
   const notifications = (at: string, said: string): void => {
     for (const note of said.match(/<task-notification>[\s\S]*?<\/task-notification>/g) ?? []) {
@@ -68,10 +110,8 @@ export const parseTranscript = (text: string, projectId: string): Transcript => 
         outputFile: /<output-file>([^<]+)<\/output-file>/.exec(note)?.[1] ?? null, exitCode: code === undefined ? null : Number(code),
       };
       // The notification after such a wait names only the task, which is the subagent's id.
-      for (const tag of ["tool-use-id", "task-id"]) {
-        const id = new RegExp(`<${tag}>([^<]+)</${tag}>`).exec(note)?.[1];
-        if (id) read.ends.set(id, end);
-      }
+      const ids = new Set(["tool-use-id", "task-id"].flatMap((tag) => new RegExp(`<${tag}>([^<]+)</${tag}>`).exec(note)?.[1] ?? []));
+      for (const id of ids) read.ends.set(id, [...(read.ends.get(id) ?? []), end]);
     }
   };
   const channelMessages = (at: string, said: string): void => {
@@ -83,6 +123,8 @@ export const parseTranscript = (text: string, projectId: string): Transcript => 
       if (!key || messageId === "..." || channelSeen.has(key)) continue;
       channelSeen.add(key);
       read.channel.push({ at, principal: attr(attrs, "principal"), messageId, room: attr(attrs, "room"), eventId, text: match[2]!.trim() });
+      const principal = attr(attrs, "principal");
+      if (principal === "owner" || principal === "ceo") read.said.push({ at, who: principal === "owner" ? "owner" : "ceo", text: match[2]!.trim() });
     }
   };
   const peerIn = (at: string, said: string): void => {
@@ -90,7 +132,7 @@ export const parseTranscript = (text: string, projectId: string): Transcript => 
       read.peers.push({ at, direction: "in", address: match[1]!, text: match[2]!.trim() });
     }
   };
-  for (const line of text.split("\n")) {
+  for (const line of lines) {
     if (line.length === 0) continue;
     if (line.includes('"subtype":"compact_boundary"')) read.compactions += 1;
     const assistant = line.includes('"type":"assistant"');
@@ -108,12 +150,18 @@ export const parseTranscript = (text: string, projectId: string): Transcript => 
     if ((entry.type === "assistant" || entry.type === "user") && entry.isSidechain !== true) {
       read.last = { type: entry.type, stopReason: typeof entry.message?.stop_reason === "string" ? entry.message.stop_reason : null, at };
     }
+    if (entry.type === "assistant" && Array.isArray(content) && entry.isSidechain !== true) {
+      const text = (content as Array<{ type?: unknown; text?: unknown }>).map((block) => (block?.type === "text" && typeof block.text === "string" ? block.text : "")).join("\n").trim();
+      if (text) read.said.push({ at, who: "cto", text });
+    }
     if (entry.type === "assistant" && Array.isArray(content)) {
       for (const block of content as Array<{ type?: unknown; id?: unknown; name?: unknown; input?: unknown }>) {
         if (block?.type !== "tool_use" || typeof block.id !== "string" || typeof block.name !== "string") continue;
         const input = (block.input ?? {}) as Record<string, unknown>;
         read.uses.push({ id: block.id, name: block.name, at, input, cwd: typeof entry.cwd === "string" ? entry.cwd : null });
-        if (TASK_RESULT_TOOLS.has(block.name)) taskUses.add(block.id);
+        if (TASK_RESULT_TOOLS.has(block.name) || block.name === "Bash") { taskUses.add(block.id); useNames.set(block.id, block.name); }
+        // A gh command's output names real pull requests: kept, short.
+        if (block.name === "Bash" && typeof input["command"] === "string" && /\bgh\s/.test(input["command"])) ghUses.add(block.id);
         if (block.name === "mcp__acp-buzz-channel__reply" || block.name === "mcp__acp-buzz-channel__acknowledge") {
           if (typeof input["event_id"] === "string") read.answered.add(input["event_id"]);
           for (const also of Array.isArray(input["also_answers"]) ? input["also_answers"] : []) if (typeof also === "string") read.answered.add(also);
@@ -140,7 +188,14 @@ export const parseTranscript = (text: string, projectId: string): Transcript => 
     if (entry.type !== "user") continue;
     if (Array.isArray(content)) {
       for (const block of content as Array<{ type?: unknown; tool_use_id?: unknown; content?: unknown }>) {
-        if (block?.type === "tool_result" && typeof block.tool_use_id === "string" && taskUses.has(block.tool_use_id)) read.results.set(block.tool_use_id, textOf(block.content));
+        if (block?.type !== "tool_result" || typeof block.tool_use_id !== "string" || !taskUses.has(block.tool_use_id)) continue;
+        const result = textOf(block.content);
+        // A Bash result is kept only when it names a background job: most are long output nobody needs here.
+        const bash = useNames.get(block.tool_use_id) === "Bash";
+        if (!bash || result.includes("running in background with ID:") || MOVED_TO_BACKGROUND.test(result)) read.results.set(block.tool_use_id, result);
+        else if (ghUses.has(block.tool_use_id)) read.results.set(block.tool_use_id, result.slice(0, 4_096));
+        // Only the pull request links of other output are kept: the output itself can be megabytes.
+        if (bash) for (const match of result.matchAll(/github\.com\/([A-Za-z0-9-]+\/[A-Za-z0-9._-]+)\/pull\/(\d+)/g)) read.prUrls.push({ useId: block.tool_use_id, repo: match[1]!, number: Number(match[2]) });
       }
     }
     const said = textOf(content);
@@ -156,6 +211,7 @@ export const parseTranscript = (text: string, projectId: string): Transcript => 
     if (entry.isMeta !== true && entry.isCompactSummary !== true && (kind === undefined || kind === "human")) ownerSaid(at, typed);
   }
   read.owner.sort((a, b) => a.at.localeCompare(b.at));
+  read.said.sort((a, b) => a.at.localeCompare(b.at));
   read.channel.sort((a, b) => a.at.localeCompare(b.at));
   return read;
 };
@@ -176,6 +232,8 @@ export interface Job {
   /** The subagent's own transcript; null for a command. */
   transcript: string | null;
   cwd: string | null;
+  /** What SendMessage may name it by: its agent id and the name it was given. */
+  names: string[];
 }
 
 const agentIdOf = (result: string | undefined): string | null => /agentId: ([0-9a-f]+)/.exec(result ?? "")?.[1] ?? null;
@@ -194,33 +252,66 @@ export const jobsOf = (read: Transcript, transcriptPath: string): Job[] => read.
     return [{
       id: use.id, kind: "subagent", label: oneLine(use.input["description"] ?? "subagent", 200), purpose: String(use.input["prompt"] ?? ""),
       startedAt: use.at, taskId: agent, outputFile: null, cwd: use.cwd,
+      names: [...(agent === null ? [] : [agent]), ...(typeof use.input["name"] === "string" ? [use.input["name"]] : [])],
       transcript: agent === null ? null : join(dirname(transcriptPath), basename(transcriptPath, ".jsonl"), "subagents", `agent-${agent}.jsonl`),
     }];
   }
-  if (use.name === "Bash" && use.input["run_in_background"] === true) {
-    const started = /running in background with ID: (\S+?)\.? Output is being written to: (\S+?)\.?(?:\s|$)/.exec(result ?? "");
+  if (use.name === "Bash" && (use.input["run_in_background"] === true || MOVED_TO_BACKGROUND.test(result ?? ""))) {
+    const started = /running in background with ID: (\S+?)\.? Output is being written to: (\S+?)\.?(?:\s|$)/.exec(result ?? "") ?? MOVED_TO_BACKGROUND.exec(result ?? "");
     return [{
       id: use.id, kind: "bash", label: oneLine(use.input["description"] ?? use.input["command"], 200), purpose: String(use.input["command"] ?? ""),
-      startedAt: use.at, taskId: started?.[1] ?? null, outputFile: started?.[2] ?? null, transcript: null, cwd: use.cwd,
+      startedAt: use.at, taskId: started?.[1] ?? null, outputFile: started?.[2] ?? null, transcript: null, cwd: use.cwd, names: [],
     }];
   }
   if (use.name === "Monitor") {
     const task = /\(task (\S+?),/.exec(result ?? "")?.[1] ?? null;
     return [{
       id: use.id, kind: "monitor", label: oneLine(use.input["description"] ?? use.input["command"], 200), purpose: String(use.input["command"] ?? ""),
-      startedAt: use.at, taskId: task, outputFile: null, transcript: null, cwd: use.cwd,
+      startedAt: use.at, taskId: task, outputFile: null, transcript: null, cwd: use.cwd, names: [],
     }];
   }
   return [];
 });
 
-/** How a job ended, by its tool use id or its task id; undefined while it runs. A stopped task ends it too. */
-export const endOf = (read: Transcript, job: Job): TaskEnd | undefined => {
-  const end = read.ends.get(job.id) ?? (job.taskId === null ? undefined : read.ends.get(job.taskId));
+/** The agent a SendMessage call reached, as its result names it: `resumedAgentId`, the pin, or "delivery to <id>". */
+const reachedBy = (result: string | undefined): string[] => {
+  if (result === undefined) return [];
+  const ids = [...result.matchAll(/"(?:resumedAgentId|revivedAgentId|id)\\?":\\?"([0-9a-f]{8,})/g)].map((m) => m[1]!);
+  const queued = /delivery to ([0-9a-f]{8,})/.exec(result)?.[1];
+  return [...ids, ...(queued ? [queued] : [])];
+};
+
+/**
+ * When the conversation last set a job going: its start, and for a subagent every SendMessage to it since (one that had
+ * ended is resumed by it, one that runs takes it at its next round). An end counts only after this.
+ */
+export const lastSentTo = (read: Transcript, job: Job): number => {
+  let at = Date.parse(job.startedAt);
+  if (job.kind !== "subagent" || job.names.length === 0) return at;
+  for (const use of read.uses) {
+    if (use.name !== "SendMessage") continue;
+    const to = typeof use.input["to"] === "string" ? use.input["to"] : "";
+    if (job.names.includes(to) || reachedBy(read.results.get(use.id)).some((id) => job.names.includes(id))) at = Math.max(at, Date.parse(use.at));
+  }
+  return at;
+};
+
+/**
+ * How a job ended, or undefined while it runs: the last end of its tool call or task that is later than the last time it
+ * was set going (`lastSentTo`). A subagent whose own transcript stands inside a turn runs, whatever the parent's notice
+ * said (`inTurn`). A stopped task ends it too, and a watch ends by itself at its expiry.
+ */
+export const endOf = (read: Transcript, job: Job, inTurn?: (job: Job) => boolean): TaskEnd | undefined => {
+  const sent = lastSentTo(read, job);
+  const ends = [...new Set([...(read.ends.get(job.id) ?? []), ...(job.taskId === null ? [] : read.ends.get(job.taskId) ?? [])])]
+    .filter((end) => Date.parse(end.at) > sent || (end.at !== "" && Date.parse(end.at) === sent && job.kind !== "subagent"))
+    .sort((a, b) => a.at.localeCompare(b.at));
+  if (job.kind === "subagent" && inTurn?.(job)) return undefined;
+  const end = ends.at(-1);
   if (end) return end;
   if (job.taskId !== null) {
     const stop = read.uses.find((use) => (use.name === "TaskStop" || use.name === "KillShell" || use.name === "KillBash")
-      && (use.input["task_id"] === job.taskId || use.input["shell_id"] === job.taskId));
+      && (use.input["task_id"] === job.taskId || use.input["shell_id"] === job.taskId) && Date.parse(use.at) >= sent);
     if (stop) return { status: "killed", at: stop.at, summary: "stopped with TaskStop", result: "", outputFile: job.outputFile, exitCode: null };
   }
   // A monitor ends by itself at its expiry; its notice may not say so.
@@ -232,9 +323,12 @@ export const endOf = (read: Transcript, job: Job): TaskEnd | undefined => {
   return undefined;
 };
 
-/** The jobs still open, started by the process that began at `since` (ms) or later: one of an earlier process ended with it. */
-export const openJobs = (read: Transcript, transcriptPath: string, since: number | null = null): Job[] =>
-  jobsOf(read, transcriptPath).filter((job) => !endOf(read, job) && !(since !== null && Date.parse(job.startedAt) < since));
+/**
+ * The jobs still open, set going by the process that began at `since` (ms) or later: one an earlier process started and
+ * never set going again ended with it.
+ */
+export const openJobs = (read: Transcript, transcriptPath: string, since: number | null = null, inTurn?: (job: Job) => boolean): Job[] =>
+  jobsOf(read, transcriptPath).filter((job) => !endOf(read, job, inTurn) && !(since !== null && lastSentTo(read, job) < since));
 
 /** Timers the conversation set and did not delete: CronCreate is session-only, so they end with its process. */
 export const timersOf = (read: Transcript): Array<{ id: string | null; cron: string; prompt: string; recurring: boolean; at: string }> => {

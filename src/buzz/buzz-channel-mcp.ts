@@ -29,6 +29,7 @@ export const CHANNEL_INSTRUCTIONS =
   "Under an owner message every reply is sent as a report, whatever kind you give; never wait for an answer. " +
   "The control plane records each message as delivered when it reaches you, and an owner or ceo message as answered when you reply to it with the reply tool; it stays answerable for as long as it is open, however old. " +
   "A reply answers only the event you name: when it also answers earlier messages, name their event_ids in also_answers. " +
+  "When a question you asked in a thread no longer needs the CEO, close it with a report in that thread with closes set to true; until then it comes back to the CEO every three hours. " +
   "A message that needs no answer is closed with the acknowledge tool, which posts nothing. A message you neither answer nor acknowledge stays open.";
 
 /**
@@ -62,7 +63,8 @@ export const buildChannelMcpServer = (
           "Post a reply in the project's Buzz room, threaded under a message that arrived on this channel. Signed as this CTO only. " +
           "Set kind to question or ruling_request when you need the CEO to answer or decide, and to report when the message is information only. " +
           "Under an owner message it is sent as a report whatever kind is given. " +
-          `A thread holds at most ${MAX_THREAD_REPLIES} replies: a reply to a full thread starts a new top-level message in the room by itself, naming the old thread and still answering that message.`,
+          `A thread holds at most ${MAX_THREAD_REPLIES} replies: a reply to a full thread starts a new top-level message in the room by itself, naming the old thread and still answering that message. ` +
+          "A report with closes set to true closes the questions you asked in that thread, so they stop coming back to the CEO.",
         inputSchema: {
           type: "object",
           properties: {
@@ -85,6 +87,10 @@ export const buildChannelMcpServer = (
               items: { type: "string" },
               description:
                 "The event_ids of earlier messages in the same room that this reply also answers. Each is recorded as answered by this reply; a message not named stays open.",
+            },
+            closes: {
+              type: "boolean",
+              description: "true, with kind report: this closes the questions you asked the CEO in this thread; they no longer come back to the CEO.",
             },
           },
           required: ["room", "event_id", "kind", "text"],
@@ -117,12 +123,15 @@ export const buildChannelMcpServer = (
         : { isError: true, content: [{ type: "text", text: acknowledged.reason }] };
     }
     if (request.params.name !== "reply") throw new Error(`unknown tool: ${request.params.name}`);
-    const input = request.params.arguments as { room?: unknown; event_id?: unknown; kind?: unknown; text?: unknown; new_thread?: unknown; also_answers?: unknown } | undefined;
+    const input = request.params.arguments as { room?: unknown; event_id?: unknown; kind?: unknown; text?: unknown; new_thread?: unknown; also_answers?: unknown; closes?: unknown } | undefined;
     if (typeof input?.room !== "string" || typeof input.event_id !== "string" || typeof input.text !== "string") {
       return { isError: true, content: [{ type: "text", text: "room, event_id, kind and text are required strings" }] };
     }
     if (input.new_thread !== undefined && typeof input.new_thread !== "boolean") {
       return { isError: true, content: [{ type: "text", text: "new_thread is true or false" }] };
+    }
+    if (input.closes !== undefined && typeof input.closes !== "boolean") {
+      return { isError: true, content: [{ type: "text", text: "closes is true or false" }] };
     }
     const alsoAnswers = input.also_answers;
     if (alsoAnswers !== undefined && !(Array.isArray(alsoAnswers) && alsoAnswers.every((id) => typeof id === "string"))) {
@@ -137,6 +146,7 @@ export const buildChannelMcpServer = (
       text: input.text,
       ...(input.new_thread === true ? { newThread: true } : {}),
       ...(alsoAnswers === undefined || alsoAnswers.length === 0 ? {} : { alsoAnswers: alsoAnswers as string[] }),
+      ...(input.closes === true ? { closes: true } : {}),
     });
     if (outcome.ok) {
       return { content: [{ type: "text", text: `posted ${outcome.eventId}${outcome.newThread ? " as a new top-level message" : ""}` }] };

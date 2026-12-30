@@ -144,3 +144,24 @@ export const roleActivity = (db: Pick<Db, "get">, roleKey: string, options: Acti
 /** The activity of a project's CTO. */
 export const ctoActivity = (db: Pick<Db, "get">, projectId: string, options: ActivityOptions = {}): SessionActivity =>
   roleActivity(db, roleKeyFor(Role.PRIMARY_CTO, { projectId }), options);
+
+/**
+ * Whether the process of the session that holds `roleKey` is proven gone: its recorded pid is dead, or now another process
+ * with another start time. A session with no recorded process, or one that cannot be checked, is not proven gone.
+ */
+export const roleProcessGone = (
+  db: Pick<Db, "get">,
+  roleKey: string,
+  liveness: (pid: number | null, startedAt: string | null) => SessionLiveness = (pid, startedAt) => probeSessionLiveness(pid, startedAt),
+): boolean => {
+  const row = db.get<{ pid: number | null; startedAt: string | null }>(
+    `SELECT s.os_pid AS pid, s.os_process_started_at AS startedAt
+       FROM assignments a
+       JOIN conversational_actors c ON c.actor_id = a.actor_id
+       JOIN sessions s ON s.session_id = COALESCE(c.current_session_id, a.session_id)
+      WHERE a.role_key = ? AND a.status = 'ACTIVE'
+      ORDER BY a.binding_generation DESC LIMIT 1`,
+    [roleKey],
+  );
+  return row !== undefined && row.pid !== null && liveness(row.pid, row.startedAt) === "DEAD";
+};

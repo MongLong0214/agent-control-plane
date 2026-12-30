@@ -1,4 +1,4 @@
-import { cpSync, existsSync, readFileSync, statSync } from "node:fs";
+import { cpSync, existsSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
 
 import type { Db } from "../db/database.ts";
@@ -8,8 +8,8 @@ import { MessageKind } from "../outbox/envelope.ts";
 import type { Outbox } from "../outbox/outbox.ts";
 import { bashJobsUnder } from "../cli/cto-rotation-facts.ts";
 import { roleConversation } from "./handover-notices.ts";
-import { lastWordsOf, tailOf } from "./handover-resume.ts";
-import { type Job, type TaskEnd, type Transcript, betweenTurns, endOf, jobsOf, parseTranscript } from "./handover-transcript.ts";
+import { lastWordsOf, subagentInTurn, tailOf } from "./handover-resume.ts";
+import { type Job, type TaskEnd, type Transcript, betweenTurns, endOf, jobsOf, lastSentTo, readTranscriptFile } from "./handover-transcript.ts";
 
 /**
  * The daemon follows each CTO conversation the role moved away from (`cto_handovers`) by its transcript, never by asking
@@ -63,8 +63,8 @@ const list = (json: string): string[] => {
   try { const value: unknown = JSON.parse(json); return Array.isArray(value) ? value.filter((one): one is string => typeof one === "string") : []; } catch { return []; }
 };
 
-/** The notice key of one job of one old conversation: what makes it told once. */
-export const noticeKey = (conversation: string, job: string): string => `handover:${conversation}:${job}`;
+/** The notice key of one end (`<job>@<end time>`) of one old conversation: what makes each end told once. */
+export const noticeKey = (conversation: string, end: string): string => `handover:${conversation}:${end}`;
 
 const copyBeside = (stateDir: string, conversation: string, path: string | null): string | null => {
   if (path === null || !existsSync(path)) return null;
@@ -125,7 +125,7 @@ export class HandoverFollower {
     try { stat = statSync(path); } catch { return null; }
     const seen = this.#read.get(path);
     if (seen && seen.mtime === stat.mtimeMs && seen.size === stat.size) return seen.transcript;
-    const transcript = parseTranscript(readFileSync(path, "utf8"), projectId);
+    const transcript = readTranscriptFile(path, projectId);
     this.#read.set(path, { mtime: stat.mtimeMs, size: stat.size, transcript });
     return transcript;
   }
@@ -157,13 +157,19 @@ export class HandoverFollower {
     const open = new Set(list(row.open_json));
     const told = new Set(list(row.told_json));
     const created = Date.parse(row.created_at);
-    const jobs = transcript === null ? [] : jobsOf(transcript, row.transcript).filter((job) => open.has(job.id) || Date.parse(job.startedAt) >= created);
+    // Open at the switch, or set going after it (started, or a subagent resumed): what the follower answers for.
+    const jobs = transcript === null ? [] : jobsOf(transcript, row.transcript)
+      .filter((job) => open.has(job.id) || lastSentTo(transcript, job) >= created);
     const alive = this.#alive(row);
+    const ends = new Map(jobs.map((job) => [job.id, endOf(transcript!, job, subagentInTurn) ?? null]));
     for (const job of jobs) {
-      if (told.has(job.id)) continue;
-      const end = endOf(transcript!, job) ?? null;
+      const end = ends.get(job.id) ?? null;
+      // Once per end, not per job: a resumed subagent that ends again is told again. An end the switch already saw is not news.
+      if (end !== null && Date.parse(end.at) < created && !open.has(job.id)) continue;
       if (end === null && alive) continue;
-      if (!this.#tell(row, roleKey, job, end, told)) return;
+      const key = end === null ? `${job.id}@gone` : `${job.id}@${end.at}`;
+      if (told.has(key)) continue;
+      if (!this.#tell(row, roleKey, job, end, told, key)) return;
     }
     if (!alive) {
       this.#closeTmux(row);
@@ -171,7 +177,7 @@ export class HandoverFollower {
       return;
     }
     // What runs, from the transcript and the process tree together: when they disagree, it still runs.
-    const running = jobs.filter((job) => !told.has(job.id) && !endOf(transcript!, job));
+    const running = jobs.filter((job) => ends.get(job.id) === null);
     const ps = ports.ps();
     const shells = ps === null ? null : bashJobsUnder(ps, row.pid!);
     if (running.length > 0 || shells === null || shells.length > 0) return;
@@ -183,12 +189,12 @@ export class HandoverFollower {
   }
 
   /** Queues the notice for the role's holder and records it told, in one transaction; false when nobody holds the role now. */
-  #tell(row: HandoverRow, roleKey: string, job: Job, end: TaskEnd | null, told: Set<string>): boolean {
+  #tell(row: HandoverRow, roleKey: string, job: Job, end: TaskEnd | null, told: Set<string>, told1: string): boolean {
     const ports = this.#ports;
     const holder = currentHolder(ports.db, roleKey);
     if (holder === null) return false;
     const copied = copyBeside(ports.stateDir, row.conversation, job.transcript ?? end?.outputFile ?? job.outputFile);
-    const key = noticeKey(row.conversation, job.id);
+    const key = noticeKey(row.conversation, told1);
     const text = endNoticeText(row, job, end, copied);
     ports.db.tx(() => {
       const queued = ports.outbox.enqueue({
@@ -196,7 +202,7 @@ export class HandoverFollower {
         kind: MessageKind.CTO_NOTICE, payload: { notice: key, text },
       });
       if (!queued.allowed) throw new Error(`the notice of ${job.id} could not be queued: ${queued.message}`);
-      told.add(job.id);
+      told.add(told1);
       ports.db.run("UPDATE cto_handovers SET told_json = ? WHERE conversation = ?", [JSON.stringify([...told]), row.conversation]);
     });
     return true;

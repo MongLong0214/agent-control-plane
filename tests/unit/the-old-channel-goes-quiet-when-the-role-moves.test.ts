@@ -109,7 +109,7 @@ const start = async () => {
    */
   const channel = async (
     launchId: string,
-    options: { store?: ChannelStateStore; watch?: boolean; onShown?: (notification: ChannelNotification) => void; conversation?: string; historyBefore?: number } = {},
+    options: { store?: ChannelStateStore; watch?: boolean; onShown?: (notification: ChannelNotification) => void; conversation?: string; historyBefore?: number; readFails?: () => boolean } = {},
   ) => {
     const store = options.store ?? memoryStore();
     const shown: ChannelNotification[] = [];
@@ -122,7 +122,8 @@ const start = async () => {
       store,
       // On the control plane's clock, the one the events are signed by, so what it remembers is not pruned as old.
       scheduler: { ...nativeChannelScheduler, nowSeconds: scheduler.nowSeconds },
-      backlog: () => windowBacklog(h.cp.db, projectId, options.conversation ?? null),
+      // A read of the daemon's database that fails is what `windowReader` makes of a database it cannot open: nothing, this time.
+      backlog: () => (options.readFails?.() ? [] : windowBacklog(h.cp.db, projectId, options.conversation ?? null)),
       ...(options.historyBefore === undefined ? {} : { historyBefore: options.historyBefore }),
       emitted: () => emittedIds(dir, projectId),
       redeliverable: (messageId) => stillRedelivered(h.cp.db, messageId),
@@ -250,6 +251,82 @@ describe("the old conversation's channel after the role moved", () => {
       await old.relay.drain();
       expect(fresh.shown).toHaveLength(2);
       expect(old.shown).toHaveLength(2);
+    } finally {
+      await s.close();
+    }
+  }, 30_000);
+});
+
+describe("two channel servers of one project during a switch", () => {
+  const SWITCH_ROW = `INSERT INTO cto_handovers (conversation, project_id, next_conversation, transcript, created_at) VALUES (?, ?, ?, '/t.jsonl', ?)`;
+
+  it.each([
+    ["the old one starts first, the move recorded", "old", true],
+    ["the new one starts first, the move recorded", "new", true],
+    ["the old one starts first, the daemon killed at the move before it recorded it", "old", false],
+    ["the new one starts first, the daemon killed at the move before it recorded it", "new", false],
+  ])("%s: each message is shown by exactly one of them, once, and none stays behind", async (_name, first, recorded) => {
+    const s = await start();
+    try {
+      targetTo(s.h, s.projectId, OLD);
+      // Every third read of each channel fails, as a database that cannot be opened for one read does.
+      const failing = () => { let reads = 0; return () => ++reads % 3 === 0; };
+      const open = async (who: "old" | "new") => s.channel(`launch-${who}`, { conversation: who === "old" ? OLD : NEW, readFails: failing(),
+        ...(who === "new" ? { historyBefore: Math.floor(Date.parse(s.h.clock.nowIso()) / 1000) - 1 } : {}) });
+      const a = await s.message("A: queued before the switch");
+      // The switch begins (its record is written before the new conversation is started), then both channels start, in either order.
+      s.h.cp.db.run(SWITCH_ROW, [OLD, s.projectId, NEW, s.h.clock.nowIso()]);
+      const channels = first === "old" ? { old: await open("old"), new: await open("new") } : { new: await open("new"), old: await open("old") };
+      const drainAll = async () => { for (let n = 0; n < 4; n++) { await channels.old.relay.drain(); await channels.new.relay.drain(); s.apply(); } };
+      /** The old conversation closes what it was shown, as a CTO answers before it is replaced. */
+      const closeShown = () => {
+        for (const one of channels.old.shown) {
+          if (one.meta["event_id"]) channels.old.relay.acknowledge({ room: ROOM, eventId: one.meta["event_id"] });
+        }
+        s.apply();
+      };
+      await drainAll();
+      // During the switch the old one keeps the role and alone shows; the new one is shown nothing.
+      const b = await s.message("B: queued during the switch");
+      await drainAll();
+      closeShown();
+      // The move: the new conversation's claim takes the role.
+      s.transfer();
+      targetTo(s.h, s.projectId, NEW);
+      if (recorded) s.h.cp.db.run("UPDATE cto_handovers SET moved_at = ? WHERE conversation = ?", [s.h.clock.nowIso(), OLD]);
+      const c = await s.message("C: queued after the move");
+      await drainAll();
+      const shownBy = (channel: typeof channels.old) => channel.shown.map((one) => one.meta["event_id"]).filter(Boolean);
+      expect(shownBy(channels.old)).toEqual([a.event.id, b.event.id]);
+      expect(shownBy(channels.new)).toEqual([c.event.id]);
+      expect(channels.old.shown.filter((one) => one.meta["kind"] === "CTO_NOTICE")).toHaveLength(1);
+      // None stays behind: nothing of the three is still waiting to be shown.
+      for (const one of [a, b, c]) expect(["ACKED", "SENT"]).toContain(s.row(one.messageId).status);
+    } finally {
+      await s.close();
+    }
+  }, 30_000);
+
+  it("while it cannot be told which side holds the role, neither shows, and the message is shown once when it can", async () => {
+    const s = await start();
+    try {
+      targetTo(s.h, s.projectId, OLD);
+      s.h.cp.db.run(SWITCH_ROW, [OLD, s.projectId, NEW, s.h.clock.nowIso()]);
+      const oldChannel = await s.channel("launch-old", { conversation: OLD });
+      const newChannel = await s.channel("launch-new", { conversation: NEW });
+      // The role moved to a session whose conversation the binding does not name (no target recorded): neither can tell.
+      s.transfer();
+      const d = await s.message("D: queued while it cannot be told");
+      await oldChannel.relay.drain();
+      await newChannel.relay.drain();
+      expect([...oldChannel.shown, ...newChannel.shown].filter((one) => one.meta["event_id"] === d.event.id)).toEqual([]);
+      expect(s.row(d.messageId).status).toBe("PENDING");
+      // Once the binding names the new conversation, it alone shows it.
+      targetTo(s.h, s.projectId, NEW);
+      await oldChannel.relay.drain();
+      await newChannel.relay.drain();
+      expect(newChannel.shown.filter((one) => one.meta["event_id"] === d.event.id)).toHaveLength(1);
+      expect(oldChannel.shown.filter((one) => one.meta["event_id"] === d.event.id)).toHaveLength(0);
     } finally {
       await s.close();
     }

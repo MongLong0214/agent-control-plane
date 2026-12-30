@@ -252,6 +252,11 @@ export class WorkRuns {
   /** Tells the end to the holder of the step, or of the item's open step once it closed; nobody once the item ended. */
   #tell(record: RunRecord): void {
     if (this.#told.has(record.id)) return;
+    // A `run` node's run ends its step through the engine (`effects/run.ts`), and the next step says so: told once, there.
+    if (this.#db.get("SELECT 1 FROM work_effects WHERE step_id = ? AND kind = 'run'", [record.step])) {
+      this.#told.add(record.id);
+      return;
+    }
     const prefix = `${TOLD}${record.id}:`;
     if (this.#db.get(
       `SELECT 1 FROM outbox WHERE idempotency_key >= ? AND idempotency_key < ? AND status NOT IN ('REJECTED','EXPIRED') LIMIT 1`,

@@ -10,7 +10,7 @@ import { currentCanonicalCeoBuzzRoute, daemonBuzzSigner } from '../src/outbox/ce
 import { OwnRoleRefused, publishOwnRole } from '../src/buzz/own-role-change.ts';
 import { canonicalJson } from '../src/core/digest.ts';
 import { readProcessStartToken } from '../src/core/process-argv.ts';
-import { channelEmittedBy, channelLaunchArgs, confirmChannelStartup, ctoModelArgs, firstPromptFileOf, freshSocketOf, tmuxChannelDriver, trustLaunchFolder } from '../src/runtime/cto-channel-launch.ts';
+import { channelEmittedBy, confirmChannelStartup, ctoCommandLine, firstPromptFileOf, freshSocketOf, tmuxChannelDriver, trustLaunchFolder } from '../src/runtime/cto-channel-launch.ts';
 import { resumeNotice } from '../src/cto/handover-resume.ts';
 import { assertNoOtherCtoProcess, ctoRoleScope, unreadableScopeVerdict } from '../src/cto/one-cto-per-project.ts';
 import { formatHostProvisionerReason, hostProvisionerReason, hostReasonKind, hostRefusalText, recordedResidentExitStatus } from '../src/runtime/host-provisioner-reason.ts';
@@ -754,7 +754,8 @@ try {
         const prompt = handover ?? notice ?? (resumes ? null : `You are ${a.projectId} CTO. Connect to acp-cto, read role_dispatch_pending, and acknowledge the bootstrap handoff with handoff_ack. The handoff contains the approved genesis bytes and product intent.`);
         // Two processes cannot serve one messaging socket: a conversation that took over has its own.
         const socketPath = tookOverFrom ? freshSocketOf(state,a.projectId,a.sessionUuid) : a.socketPath;
-        const args = [resolvedBinary('claude'),...ctoModelArgs(),...channelLaunchArgs({runtimeNode,runtimeCli,projectId:a.projectId,keyFile:a.privateKeyFile,roomId:a.roomId,stateDir:state,launchId:launch,...(handover ? {historyBefore:Math.floor(Date.now()/1000)} : {})}),resumes ? '--resume' : '--session-id',a.sessionUuid,'--name',`${a.projectId} CTO`,'--remote-control',`${a.projectId} CTO`,'--messaging-socket-path',socketPath,'--permission-mode','bypassPermissions','--dangerously-skip-permissions',...(prompt === null ? [] : [prompt])];
+        // The one CTO command line (src/runtime/cto-channel-launch.ts): the standing rule, the channel, the model and effort.
+        const args = ctoCommandLine(resolvedBinary('claude'),{runtimeNode,runtimeCli,projectId:a.projectId,keyFile:a.privateKeyFile,roomId:a.roomId,stateDir:state,launchId:launch,...(handover ? {historyBefore:Math.floor(Date.now()/1000)} : {})},[resumes ? '--resume' : '--session-id',a.sessionUuid,'--name',`${a.projectId} CTO`,'--remote-control',`${a.projectId} CTO`,'--messaging-socket-path',socketPath,'--permission-mode','bypassPermissions','--dangerously-skip-permissions',...(prompt === null ? [] : [prompt])]);
         // ACP_PROJECT_ID: whose work it is, inherited by every subagent, background job and Codex run of the session.
         atomic(launcher,`#!/bin/sh\nunset ACP_OPERATOR_TOKEN ACP_OPERATOR_TOKEN_FILE ACP_MCP_TOKEN ACP_BUZZ_INGRESS_SECRET GH_TOKEN GITHUB_TOKEN\nexport ACP_STATE_DIR=${quote(state)}\nexport ACP_PROJECT_ID=${quote(a.projectId)}\nBUZZ_PRIVATE_KEY=$(cat ${quote(a.privateKeyFile)}) || exit 1\nexport BUZZ_PRIVATE_KEY\ncd ${quote(a.clonePath)} || exit 1\nexport PATH="$PATH":${quote(join(home,'.local','bin'))}\n${args.map(quote).join(' ')}\n`+
           // Claude's exit status alone, bound to this launch and renamed into place whole; never its output or environment.

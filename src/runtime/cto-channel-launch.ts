@@ -25,6 +25,15 @@ export const CTO_CLAUDE_MODEL = "claude-opus-5-6";
 export const CTO_CLAUDE_EFFORT = "xhigh";
 export const ctoModelArgs = (): string[] => ["--model", CTO_CLAUDE_MODEL, "--effort", CTO_CLAUDE_EFFORT];
 
+/**
+ * The one standing rule every CTO launch carries in its system prompt, so it holds after a compaction and a resume:
+ * summaries and handovers leave details out, and the whole record is searchable (docs/prd/FLOW_ENGINE_PRD.md §9.2).
+ */
+export const CTO_STANDING_RULE = "Your earlier work is not all in your context: summaries and handovers leave details out. Before you answer " +
+  "anything about earlier work, redo something, or say that you do not know or cannot find it, search the record with " +
+  "`agentctl cto recall <words>`.";
+export const standingRuleArgs = (): string[] => ["--append-system-prompt", CTO_STANDING_RULE];
+
 /** The channel entry beside the agentctl entry a runtime ships: `dist/cli/agentctl.js` -> `dist/cli/buzz-channel.js`. */
 export const channelCliPath = (runtimeCli: string): string => join(dirname(runtimeCli), "buzz-channel.js");
 
@@ -63,6 +72,52 @@ export const channelMcpConfig = (input: ChannelLaunchInput): string =>
       },
     },
   });
+
+/**
+ * The one command line every CTO starts with, whichever way it starts (a first launch, `cto relaunch`, a switch, the
+ * daemon starting a dead one again, a resident's ensure-resident): the claude binary, the standing rule, the channel, then
+ * `session` (`--resume <id>` or `--session-id <id>`, then the rest) with the CTO model and effort right after its id. A
+ * model, effort or system-prompt addition an earlier launch carried in `session` is dropped, so none is ever kept twice.
+ */
+export const ctoCommandLine = (claude: string, channel: ChannelLaunchInput, session: readonly string[]): string[] => {
+  const rest: string[] = [];
+  for (let i = 2; i < session.length; i++) {
+    const one = session[i]!;
+    if ((one === "--model" || one === "--effort" || one === "--append-system-prompt") && i + 1 < session.length) { i++; continue; }
+    if (!one.startsWith("--model=") && !one.startsWith("--effort=") && !one.startsWith("--append-system-prompt=")) rest.push(one);
+  }
+  return [claude, ...standingRuleArgs(), ...channelLaunchArgs(channel), ...session.slice(0, 2), ...ctoModelArgs(), ...rest];
+};
+
+const shellQuoted = (text: string): string => `'${text.replaceAll("'", "'\\''")}'`;
+
+/**
+ * The script a CTO's tmux window runs, the same for `cto create` and `cto relaunch`: `record` is what a later relaunch reads
+ * back, `argv` the line of `ctoCommandLine`.
+ *
+ * A window of a tmux server that is already running gets the server's environment, not the caller's: the script sets the
+ * config folder itself, so claude reads the one whose entries and transcripts the caller checked. ACP_PROJECT_ID says whose
+ * work it is and is inherited by every subagent, background job and Codex run of the session (load control reads it).
+ *
+ * Claude's exit is written down, bound to this launch: code 0 is a person ending it on purpose, anything else a death the
+ * daemon may answer by starting it again (src/cto/handover-revive.ts). It is renamed into place whole.
+ */
+export const ctoLauncherScript = (input: {
+  record: object; projectId: string; stateDir: string; cwd: string; argv: readonly string[]; launchId?: string; configDir: string;
+  /** Further `export` lines. */
+  exports?: readonly string[];
+}): string => {
+  const exit = join(input.stateDir, `cto-exit-${input.projectId}.json`);
+  return `#!/bin/sh\n# cto-launch: ${JSON.stringify(input.record)}\n` +
+    "unset ACP_OPERATOR_TOKEN ACP_OPERATOR_TOKEN_FILE ACP_MCP_TOKEN ACP_BUZZ_INGRESS_SECRET GH_TOKEN GITHUB_TOKEN\n" +
+    `export ACP_PROJECT_ID=${shellQuoted(input.projectId)}\n` +
+    (input.configDir === "" ? "unset CLAUDE_CONFIG_DIR\n" : `export CLAUDE_CONFIG_DIR=${shellQuoted(input.configDir)}\n`) +
+    (input.exports ?? []).map((line) => `${line}\n`).join("") +
+    `cd ${shellQuoted(input.cwd)} || exit 1\n${input.argv.map(shellQuoted).join(" ")}\n` +
+    `status=$?\numask 077\nrecord=$(mktemp ${shellQuoted(`${exit}.XXXXXX`)}) && ` +
+    `printf '{"launch":"%s","exitCode":%d,"at":%d}\\n' ${shellQuoted(input.launchId ?? "unknown")} "$status" "$(date +%s)" > "$record" && ` +
+    `mv -f "$record" ${shellQuoted(exit)}\nexit "$status"\n`;
+};
 
 /** The argv fragment that gives a launch its channel. */
 export const channelLaunchArgs = (input: ChannelLaunchInput): string[] => [
