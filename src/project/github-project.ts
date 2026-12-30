@@ -271,14 +271,20 @@ export const createProject = async (file: ProjectFile, io: ProjectCreateIo): Pro
     const exclude = Array.isArray(rules?.conditions?.ref_name?.exclude) ? rules.conditions.ref_name.exclude as unknown[] : [];
     const types = new Set((rules?.rules ?? []).map((rule) => rule.type));
     // What a pattern covers as GitHub reads it: ~ALL every branch, ~DEFAULT_BRANCH the default one GitHub has now, and
-    // fnmatch, where * and ? stop at a slash and ** does not. A pattern read more narrowly than GitHub reads it only refuses.
+    // fnmatch, where * and ? stop at a slash, ** does not, and **/ is zero or more folders. Null for a form this does not
+    // read exactly (bracket, brace, backslash): it never counts as protection, so it covers nothing and excludes everything.
     const defaultRef = `refs/heads/${change.default_branch ?? now.default_branch ?? ""}`;
-    const covers = (pattern: unknown, ref: string): boolean => pattern === "~ALL" || (pattern === "~DEFAULT_BRANCH" ? ref === defaultRef
-      : typeof pattern === "string" && new RegExp(`^${pattern.split(/(\*\*|\*|\?)/u).map((part) => (part === "**" ? ".*" : part === "*" ? "[^/]*"
-        : part === "?" ? "[^/]" : part.replace(/[.+^${}()|[\]\\]/gu, "\\$&"))).join("")}$`, "u").test(ref));
+    const covers = (pattern: unknown, ref: string): boolean | null => {
+      if (pattern === "~ALL") return true;
+      if (pattern === "~DEFAULT_BRANCH") return ref === defaultRef;
+      if (typeof pattern !== "string" || /[[\]{}\\]/u.test(pattern)) return null;
+      const source = pattern.split(/(\*\*\/|\*\*|\*|\?)/u).map((part) => (part === "**/" ? "(?:.*/)?" : part === "**" ? ".*" : part === "*" ? "[^/]*"
+        : part === "?" ? "[^/]" : part.replace(/[.+^$()|]/gu, "\\$&"))).join("");
+      return new RegExp(`^${source}$`, "u").test(ref);
+    };
     const lacks = read.status !== 200 ? [`it could not be read (${said(read)})`] : [
       ...(rules?.enforcement === "active" ? [] : [`it is ${String(rules?.enforcement ?? "not active")}`]),
-      ...["refs/heads/main", "refs/heads/dev"].filter((ref) => !include.some((one) => covers(one, ref)) || exclude.some((one) => covers(one, ref)))
+      ...["refs/heads/main", "refs/heads/dev"].filter((ref) => !include.some((one) => covers(one, ref) === true) || exclude.some((one) => covers(one, ref) !== false))
         .map((ref) => `it does not cover ${ref}`),
       ...(types.has("deletion") ? [] : ["it does not forbid deletion"]),
       ...(types.has("non_fast_forward") ? [] : ["it does not forbid force pushes"]),
