@@ -754,7 +754,10 @@ const canonicalResumeSteps = (ports: CtoPorts, projectId: string, restart: boole
       if (freshTarget) kept = [...withoutOption(kept, "--messaging-socket-path"), "--messaging-socket-path", freshSocketOf(ports.stateDir, projectId, at.uuid)];
       const perm = kept.includes("--permission-mode") ? [] : ["--permission-mode", "bypassPermissions"];
       const mode = modeOf(at);
-      // A resume's notice is written by the launch, never here: a run that stops nothing must not replace the running one's.
+      // A resume's notice is put in place by the launch, never here: a run that stops nothing must not replace the running one's.
+      // Written now under its own name, a notice that cannot be written stops this run before anything is stopped.
+      const unwritable = mode === "--resume" ? stageResumeNotice(ports, projectId, at) : null;
+      if (unwritable !== null) return refused(unwritable);
       const prompt = mode === "--session-id" ? freshTarget?.prompt() ?? null : null;
       if (mode === "--session-id" && prompt === null) return refused("the new conversation's first prompt cannot be read; nothing was written");
       const resume = [mode, at.uuid, ...kept, ...perm, ...(prompt === null ? [] : [prompt])];
@@ -1033,16 +1036,31 @@ const optionOf = (argv: readonly string[] | null | undefined, name: string): str
 };
 const RESUME_NOTICE = "ACP handover: this conversation was resumed";
 const isResumeNotice = (arg: string): boolean => arg.startsWith(RESUME_NOTICE);
+/** Where a start's notice is written before it is put in place, so the running process's own stays as it is until then. */
+const stagedNoticeOf = (stateDir: string, uuid: string): string => `${resumeNoticeFileOf(stateDir, uuid)}.next`;
+/** Before the stop: the notice written under its own name; why it cannot be, or null. */
+const stageResumeNotice = (ports: CtoPorts, projectId: string, at: { cwd: string; uuid: string }): string | null => {
+  if (!UUID.test(at.uuid)) return null;
+  const staged = stagedNoticeOf(ports.stateDir, at.uuid);
+  try {
+    ports.files.replace(staged, resumeNotice(transcriptOf(ports, at.cwd, at.uuid), projectId) ?? "", 0o600);
+    return null;
+  } catch (error) {
+    return `the resume notice cannot be written at ${staged} (${error instanceof Error ? error.message : String(error)}); nothing was stopped`;
+  }
+};
 /**
  * A resume's first message: what the previous process of the conversation left unfinished, written to a 0600 file the
- * message names (the command line never carries it); null when nothing.
+ * message names (the command line never carries it), under its own name first and then moved into place; null when nothing.
  */
 const resumePrompt = (ports: CtoPorts, projectId: string, at: { cwd: string; uuid: string }): string | null => {
   if (!UUID.test(at.uuid)) return null;
   const notice = resumeNotice(transcriptOf(ports, at.cwd, at.uuid), projectId);
   if (notice === null) return null;
   const file = resumeNoticeFileOf(ports.stateDir, at.uuid);
-  ports.files.replace(file, notice, 0o600);
+  const staged = stagedNoticeOf(ports.stateDir, at.uuid);
+  ports.files.replace(staged, notice, 0o600);
+  ports.files.move(staged, file);
   return resumeNoticePrompt(file);
 };
 /** Claude Code's tmp folder for a conversation: `<tmp>/claude-<uid>/<folder with dashes>/<conversation>`. */

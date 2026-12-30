@@ -115,6 +115,11 @@ describe("agentctl project create", () => {
     }
     await expect(createProject(file, io(ranged(["~ALL"], ["~DEFAULT_BRANCH"])).io)).rejects.toThrow(/it does not cover refs\/heads\/dev;/u);
     await expect(createProject(file, io(ranged(["refs/heads/m*"])).io)).rejects.toThrow(/it does not cover refs\/heads\/dev;/u);
+    // **/ is zero folders or more; a bracket, brace or backslash is read as excluding and as not covering, never as protection.
+    for (const exclude of ["refs/heads/**/dev", "refs/heads/d[a-z]v", "refs/heads/{dev,x}", "refs/heads/d\\ev"]) {
+      await expect(createProject(file, io(ranged(["~ALL"], [exclude])).io)).rejects.toThrow(/it does not cover refs\/heads\/dev;/u);
+    }
+    await expect(createProject(file, io(ranged(["refs/heads/[dm]*"])).io)).rejects.toThrow(/it does not cover refs\/heads\/main, it does not cover refs\/heads\/dev;/u);
   });
 
   it("keeps the token of a create whose answer was lost through a read that still misses it and a second create refused", async () => {

@@ -301,10 +301,12 @@ export const ctoBuzzIdentity = (db: Pick<Db, "get">, home: string, projectId: st
 
 // ---- the runner ---------------------------------------------------------------------------------------------------
 
-/** What putting a pull request on the book sets going, said with the command: a ready one is merged as soon as its CI passes. */
-const mergeNote = (pull: { github: string; number: number; draft: boolean }): string => pull.draft
-  ? "\n  초안이라 적어 두기만 합니다. 초안을 풀면 CI가 통과하는 대로 ACP가 병합합니다."
-  : `\n  초안이 아니라서, 적으면 CI가 통과하는 대로 ACP가 병합합니다. 아직 병합하면 안 되면 먼저 초안으로 돌리세요: gh pr ready ${pull.number} --repo ${pull.github} --undo`;
+/**
+ * What putting a pull request on the book sets going, said with the command. One text whatever its draft flag and the
+ * repository's flow: either can change before the CTO reads it.
+ */
+const mergeNote = (pull: { github: string; number: number }): string =>
+  `\n  적으면 바로 ci 단계에서 시작합니다. 초안이 아니면 CI가 통과하는 대로 흐름에 따라 병합까지 갑니다. 아직 병합하면 안 되면 먼저 초안으로 돌리세요: gh pr ready ${pull.number} --repo ${pull.github} --undo`;
 
 /** What the CTO is told of work off the book: the text, and the pull requests and the stretch of work it is about. */
 export interface OffBookNotice {

@@ -308,6 +308,17 @@ describe("relaunch --fresh with the two conversations overlapping", () => {
     expect(statSync(file).mode & 0o777).toBe(0o600);
   });
 
+  it("a relaunch whose notice cannot be written stops before the stop, and the running CTO is left alone", async () => {
+    const h = host();
+    // The notices' folder cannot be made: a file has its name.
+    writeFileSync(join(h.stateDir, "resume"), "occupied");
+    expect(await runCtoCommand(["relaunch", PROJECT, "--apply"], await h.ready())).toBe(1);
+    expect(step(h.seen.lines, "launcher")).toMatchObject({ result: "failed" });
+    expect(JSON.stringify(step(h.seen.lines, "launcher"))).toContain("the resume notice cannot be written");
+    expect(h.seen.signals).toEqual([]);
+    expect(h.alive.has(OLD_PID)).toBe(true);
+  });
+
   it("a relaunch refused before its stop leaves the running process's notice as it was", async () => {
     const h = host();
     h.alive.delete(OLD_PID);
