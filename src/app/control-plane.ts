@@ -86,6 +86,8 @@ import { PrReader } from "../flow/pr-reader.ts";
 import { ProjectSettings } from "../flow/project-settings.ts";
 import { StepDelivery, currentHolder } from "../flow/step-delivery.ts";
 import { WorkService } from "../flow/work-service.ts";
+import { createEngineEffects } from "../flow/effects/engine-effects.ts";
+import type { EffectRunner } from "../flow/effects/runner.ts";
 import type { DaemonFinalizationAuthorities } from "../daemon/finalizer.ts";
 
 export interface ControlPlaneConfig {
@@ -195,6 +197,10 @@ export interface ControlPlaneConfig {
    * directly constructed control plane, a test fixture's included, reads nothing.
    */
   ghProgram?: string;
+  /** The owner's `hermes`, through which an `ask` step reaches the owner on Telegram. Set by `defaultConfig()`, like `ghProgram`. */
+  hermesProgram?: string;
+  /** The module whose `review` the flow engine's review step calls; `src/flow/review/index` when absent. */
+  reviewModule?: string;
   /**
    * #1268 — replaces, in tests, the pinned `commitlore` CLI port a worker turn commits through. Every run that pins a
    * manifest is governed whatever the manifest says (`commitloreRunMode`), so this chooses which CommitLore, never
@@ -238,6 +244,7 @@ export const defaultConfig = (root = join(homedir(), ".agent-control-plane")): C
   repoFactory: { workRoot: join(root, "repo-factory") },
   // The flow engine reads GitHub through the owner's `gh` on the daemon's PATH.
   ghProgram: "gh",
+  hermesProgram: "hermes",
   // §21 — owner identities are declared out of band, one per line as `channel:actor` in
   // `<root>/owner-identities`. An absent or empty file means this deployment has no owner,
   // so no human gate can be satisfied; that is the safe reading, not a permissive one.
@@ -363,6 +370,8 @@ export class ControlPlane {
   /** Moves items on what GitHub shows; reads only once the daemon starts it. */
   readonly prReader: PrReader;
   readonly workService: WorkService;
+  /** The flow engine's own steps: ask, merge, review, run. */
+  readonly workEffects: EffectRunner;
 
   /**
    * The evidence writer capabilities, minted here and nowhere else. Kept in a `#private`
@@ -957,6 +966,14 @@ export class ControlPlane {
         github: config.ghProgram === undefined ? null : new GhGitHub(execGh(config.ghProgram)),
       });
       this.workService = new WorkService({ db: this.db, audit: this.audit, ledger: this.work, delivery: this.stepDelivery, reader: this.prReader });
+      this.workEffects = createEngineEffects({
+        db: this.db, ledger: this.work, settings: (checkout) => this.workSettings.forCheckout(checkout), stateDir: dirname(config.databasePath),
+        ghProgram: config.ghProgram, hermesProgram: config.hermesProgram, reviewer: config.reviewModule,
+        afterSettle: (steps) => {
+          this.stepDelivery.deliverOpenSteps();
+          this.prReader.stepsOpened(steps);
+        },
+      });
     } catch (error) {
       this.db.close();
       throw error;

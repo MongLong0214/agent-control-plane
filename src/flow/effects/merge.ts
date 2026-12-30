@@ -1,0 +1,78 @@
+import type { Db } from "../../db/database.ts";
+import { ciVerdict, type PullRequest } from "../ci-verdict.ts";
+import type { EngineEffect, WorkLedger } from "../ledger.ts";
+import { DEFAULT_HIGH, type WorkSettings } from "../project-settings.ts";
+import type { EffectHandler, EffectOutcome } from "./runner.ts";
+import { matchesGlob, repositoryOf, type EngineGitHub, type MergeMethod } from "./github.ts";
+
+/**
+ * The `merge` step (docs/prd/FLOW_ENGINE_PRD.md §8, §13.12). It reads the pull request first, every time, so a merge a stop cut
+ * short is known by what GitHub shows. It merges only the head whose checks pass now (the §8 table read again for it) and, when
+ * the step came from `ci`, only the commit CI passed, through `--match-head-commit`. The result is read from the pull request
+ * afterwards, never from what `gh` said: merged; conflicting → `conflict`; anything else → `moved`, back to `ci`.
+ *
+ * A pull request that changes a path of the repository's `high` list and is not `high` yet becomes `high` here and goes back
+ * through `ci` to its review: the engine raises risk by itself and never lowers it.
+ */
+
+const METHODS: readonly MergeMethod[] = ["merge", "squash", "rebase"];
+
+export const mergeHandler = ({ db, ledger, settings, github }: {
+  db: Pick<Db, "get">;
+  ledger: Pick<WorkLedger, "get">;
+  settings: (checkout: string) => WorkSettings;
+  github: EngineGitHub;
+}): EffectHandler => ({
+  async run(effect: EngineEffect, signal: AbortSignal): Promise<EffectOutcome> {
+    const repo = repositoryOf(db, effect.repositoryId);
+    if (repo === null) return { fail: `w${effect.itemId} has no GitHub repository to merge in` };
+    const pr = Number(effect.input["pr"]);
+    const passed = typeof effect.input["head"] === "string" ? effect.input["head"] : null;
+    const where = `PR ${pr} of ${repo.owner}/${repo.name}`;
+    const merged = (pull: PullRequest, kept: Record<string, unknown> = {}): EffectOutcome =>
+      ({ settle: { observation: { pr, head: pull.headRefOid, draft: pull.isDraft, verdict: "merged" }, kept: { merged: pull.headRefOid, ...kept } } });
+    const result = (outcome: "moved" | "conflict", note: string, head: string, set?: Record<string, unknown>): EffectOutcome =>
+      ({ settle: { result: { outcome, note, head, ...(set === undefined ? {} : { set }) }, kept: { outcome } } });
+    // The item went elsewhere while this merge waited or ran: what it found is kept, nothing more is done.
+    const stillOpen = (): boolean => ledger.get(effect.itemId)?.open?.id === effect.stepId;
+
+    const read = await github.pull(repo.owner, repo.name, pr, signal);
+    if (!read.ok) return { fail: `${where} could not be read: ${read.reason}` };
+    const pull = read.value;
+    if (pull.state === "MERGED") return merged(pull);
+    if (!effect.stepOpen || !stillOpen()) return { settle: { kept: { skipped: "the step closed before the merge" } } };
+    if (pull.mergeable === "CONFLICTING") return result("conflict", `${where} conflicts with ${pull.baseRefName}`, pull.headRefOid);
+    const project = settings(repo.checkout);
+    const verdict = ciVerdict(pull, { ciNone: project.ci === "none" }).verdict;
+    if (verdict !== "pass") return result("moved", `CI is ${verdict} on ${pull.headRefOid}, so it was not merged`, pull.headRefOid);
+    if (passed !== null && pull.headRefOid !== passed) {
+      return result("moved", `${pull.headRefOid} was pushed after ${passed} passed, so it was not merged`, pull.headRefOid);
+    }
+
+    if (ledger.get(effect.itemId)?.vars["risk"] !== "high") {
+      const files = await github.files(repo.owner, repo.name, pr, signal);
+      if (!files.ok) return { fail: `the paths ${where} changes could not be read: ${files.reason}` };
+      const globs = project.high ?? DEFAULT_HIGH;
+      const risky = files.value.find((path) => globs.some((glob) => matchesGlob(path, glob)));
+      if (risky !== undefined) {
+        return result("moved", `it changes ${risky}, a high-risk path, so it is reviewed before it merges`, pull.headRefOid, { risk: "high" });
+      }
+    }
+
+    const allowed = await github.methods(repo.owner, repo.name, signal);
+    if (!allowed.ok) return { fail: `the merge methods ${repo.owner}/${repo.name} allows could not be read: ${allowed.reason}` };
+    const method = METHODS.find((one) => allowed.value[one]);
+    if (method === undefined) return { fail: `${repo.owner}/${repo.name} allows no merge method` };
+    if (!stillOpen()) return { settle: { kept: { skipped: "the step closed before the merge" } } };
+
+    const ran = await github.merge(repo.owner, repo.name, pr, method, pull.headRefOid, { title: pull.title, body: pull.body }, signal);
+    const after = await github.pull(repo.owner, repo.name, pr, signal);
+    if (!after.ok) return { fail: `${where} could not be read after the merge was asked for, and is read again: ${after.reason}` };
+    if (after.value.state === "MERGED") return merged(after.value, { method });
+    // No answer at all from gh: nothing is known to have been refused, so it is asked again rather than sent round.
+    if (ran.failure !== null) return { fail: `gh pr merge gave no answer: ${ran.failure}` };
+    const said = `${ran.stderr}\n${ran.stdout}`.trim().split("\n").find((line) => line.trim() !== "")?.trim() ?? "";
+    if (after.value.mergeable === "CONFLICTING") return result("conflict", `${where} conflicts with ${after.value.baseRefName}`, after.value.headRefOid);
+    return result("moved", `${where} was not merged${said ? `; gh said: ${said.slice(0, 300)}` : ""}`, after.value.headRefOid);
+  },
+});

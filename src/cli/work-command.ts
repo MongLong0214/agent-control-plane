@@ -10,7 +10,8 @@ agentctl work list [--project <id|name>] [--waiting owner|ceo|cto] [--all]
 agentctl work show w12 [--full]
 agentctl work edit w12 --request -|<text>
 agentctl work drop w12 [--why "<one line>"]
-agentctl work done w12.3 <outcome> [--set key=value]... [--note "<one line>"]
+agentctl work done w12.3 <outcome> [--set key=value]... [--note "<one line>"] [--written <time the owner wrote it>]
+agentctl work answer good|change --written <time the owner wrote it> [--note "<the owner's words>"]
 agentctl work wait w12.3 --until <time> [--note "<what it waits for>"]
 agentctl work move w12.3 <node> [--why "<one line>"]
 agentctl work problem w12.3 "<what does not work>"
@@ -198,11 +199,20 @@ const build = async (args: readonly string[], io: WorkCommandIo): Promise<{ meth
     return { method: "work.drop", params: { item: p.positional[0], ...(why ? { why } : {}) }, json: p.flag("--json"), view: "write" };
   }
   if (sub === "done") {
-    const p = parse(rest, ["--set", "--note"], ["--json"]);
+    const p = parse(rest, ["--set", "--note", "--written"], ["--json"]);
     if (p.positional.length !== 2) throw new Usage("work done takes a step and an outcome, like w12.3 ok");
     const set = Object.fromEntries(p.all("--set").map(setValue));
     const note = p.one("--note");
-    return { method: "work.done", params: { step: p.positional[0], outcome: p.positional[1], ...(Object.keys(set).length > 0 ? { set } : {}), ...(note ? { note } : {}) }, json: p.flag("--json"), view: "write" };
+    const written = p.one("--written");
+    return { method: "work.done", params: { step: p.positional[0], outcome: p.positional[1], ...(Object.keys(set).length > 0 ? { set } : {}), ...(note ? { note } : {}), ...(written ? { written } : {}) }, json: p.flag("--json"), view: "write" };
+  }
+  if (sub === "answer") {
+    const p = parse(rest, ["--note", "--written"], ["--json"]);
+    if (p.positional.length !== 1) throw new Usage("work answer takes good or change");
+    const written = p.one("--written");
+    if (!written) throw new Usage("work answer needs --written <time the owner wrote it>");
+    const note = p.one("--note");
+    return { method: "work.answer", params: { outcome: p.positional[0], written, ...(note ? { note } : {}) }, json: p.flag("--json"), view: "write" };
   }
   if (sub === "wait") {
     const p = parse(rest, ["--until", "--note"], ["--json"]);

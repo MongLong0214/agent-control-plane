@@ -172,8 +172,8 @@ describe("observing (PRD §13.2, §13.7)", () => {
     const item = w.atBuild();
     w.pull(7, { headRefName: `feat/w${item.id}`, checks: GREEN });
     await w.pass();
-    expect(w.item(item.id)).toMatchObject({ node: "landing", pr: 7 });
-    expect(w.steps(item.id).map((step) => [step.node, step.outcome])).toEqual([["triage", "one"], ["build", "ok"], ["ci", "pass"], ["landing", null]]);
+    expect(w.item(item.id)).toMatchObject({ node: "merge", pr: 7 });
+    expect(w.steps(item.id).map((step) => [step.node, step.outcome])).toEqual([["triage", "one"], ["build", "ok"], ["ci", "pass"], ["merge", null]]);
 
     // Built again on a PR it already has: a new commit with green CI goes through ci in one pass too.
     const again = w.atBuild("second");
@@ -182,12 +182,14 @@ describe("observing (PRD §13.2, §13.7)", () => {
     expect(w.item(again.id)).toMatchObject({ node: "build", pr: 8 });
     w.pull(8, { headRefOid: "pushed", checks: GREEN, isDraft: false });
     await w.pass();
-    expect(w.item(again.id).node).toBe("landing");
+    expect(w.item(again.id).node).toBe("merge");
 
     w.pull(7, { state: "MERGED" });
     await w.pass();
     expect(w.item(item.id)).toMatchObject({ state: "done", evidence: "pr:7" });
-    expect(w.db.all("SELECT kind FROM work_effects WHERE step_id LIKE ?", [`w${item.id}.%`])).toEqual([{ kind: "tell_done" }]);
+    // The engine's own merge was not needed: GitHub showed it merged first, and the merge not started is cancelled.
+    expect(w.db.all("SELECT kind, state FROM work_effects WHERE step_id LIKE ?", [`w${item.id}.%`]))
+      .toEqual([{ kind: "merge", state: "cancelled" }, { kind: "tell_done", state: "pending" }]);
   });
 
   it("brings a failure to the CTO's step with the log, and makes no message to the CEO", async () => {
@@ -262,7 +264,7 @@ describe("when a pass runs", () => {
     const reads = () => w.count("api graphql");
     const before = reads();
     value(w.service.handle("work.done", { step: w.item(item.id).open!.id, outcome: "ok", set: { pr: 7 } }));
-    await vi.waitFor(() => expect(w.item(item.id).node).toBe("landing"));
+    await vi.waitFor(() => expect(w.item(item.id).node).toBe("merge"));
     expect(reads()).toBe(before + 1);
 
     // Moved back to build while it has its PR: the read records the head the step starts from, so only a later commit closes it.
@@ -272,7 +274,7 @@ describe("when a pass runs", () => {
     expect(w.item(item.id).node).toBe("build");
     w.pull(7, { headRefOid: "later" });
     await w.pass();
-    expect(w.item(item.id).node).toBe("landing");
+    expect(w.item(item.id).node).toBe("merge");
   });
 
   it("gives exactly one more pass for two requests made during a pass, and never runs two passes of a repository at once", async () => {
@@ -322,7 +324,7 @@ describe("adopting the owner's pull request", () => {
 
     const adopted = w.ledger.list().filter((item) => item.origin?.startsWith("pr:"));
     expect(adopted.map((item) => [item.origin, item.projectId, item.repositoryId, item.title, item.request, item.node])).toEqual([
-      ["pr:acme/widget#31", "p1", "r1", "Speed up the build", "Cache the toolchain.", "landing"],
+      ["pr:acme/widget#31", "p1", "r1", "Speed up the build", "Cache the toolchain.", "merge"],
       ["pr:acme/widget#34", "p1", "r1", "Only a title", "Only a title", "ci"],
     ]);
     expect(w.steps(adopted[0]!.id)[0]).toMatchObject({ node: "ci", outcome: "pass" });
@@ -448,7 +450,7 @@ describe("what cannot be read moves nothing", () => {
     ]);
     w.setOverride(null);
     await w.pass();
-    expect(w.item(item.id)).toMatchObject({ node: "landing", pr: 7 });
+    expect(w.item(item.id)).toMatchObject({ node: "merge", pr: 7 });
   });
 
   it("does not let one repository, item or pull request that cannot be read or observed hold back the others", async () => {
@@ -477,7 +479,7 @@ describe("what cannot be read moves nothing", () => {
     w.setOverride((args) => (args.includes("owner=acme") && args.includes("name=other") ? { code: 1, stdout: "", stderr: "gh: HTTP 500", failure: null } : undefined));
     await engine.reader.readAll();
     await engine.reader.readAll();
-    expect(w.item(good.id).node).toBe("landing");
+    expect(w.item(good.id).node).toBe("merge");
     expect(w.item(bad.id)).toMatchObject({ node: "build", pr: null });
     expect(w.item(elsewhere.id).node).toBe("triage");
     const reported = (text: string) => w.problems.filter((problem) => problem.includes(text));
@@ -485,7 +487,7 @@ describe("what cannot be read moves nothing", () => {
     expect(reported("acme/other could not be read")).toHaveLength(1);
     broken = -1;
     await engine.reader.readAll();
-    expect(w.item(bad.id).node).toBe("landing");
+    expect(w.item(bad.id).node).toBe("merge");
   });
 
   it("moves an item on a failure whose log cannot be read, with the links, and goes on when a rerun cannot be asked for", async () => {
@@ -515,14 +517,14 @@ describe("a project's work settings", () => {
     const item = w.atBuild();
     w.pull(7, { headRefName: `feat/w${item.id}`, checks: null });
     await w.pass();
-    expect(w.item(item.id).node).toBe("landing");
+    expect(w.item(item.id).node).toBe("merge");
 
     writeFileSync(join(dir, "work.yaml"), "ci: [broken\n");
     const second = w.atBuild("second");
     w.pull(8, { headRefName: `feat/w${second.id}`, checks: null });
     await w.pass();
     await w.pass();
-    expect(w.item(second.id).node).toBe("landing");
+    expect(w.item(second.id).node).toBe("merge");
     expect(w.problems.filter((problem) => problem.includes("work.yaml"))).toHaveLength(1);
     expect(w.problems.find((problem) => problem.includes("work.yaml"))).toContain("the last good settings stay in use");
   });
@@ -542,7 +544,7 @@ describe("a project's work settings", () => {
     w.clock.advance(HOUR);
     w.pull(50, { title: "Third repo fix", body: "body", checks: GREEN }, "acme/third");
     await w.reader.readNow("acme/third");
-    expect(w.ledger.list().find((item) => item.origin === "pr:acme/third#50")).toMatchObject({ projectId: "p1", repositoryId: "r3", node: "landing" });
+    expect(w.ledger.list().find((item) => item.origin === "pr:acme/third#50")).toMatchObject({ projectId: "p1", repositoryId: "r3", node: "merge" });
 
     const added = value(w.service.handle("work.add", { title: "on the third repo", project: "p1", repo: "acme/third" })) as WorkItem;
     expect(added).toMatchObject({ projectId: "p1", repositoryId: "r3" });
