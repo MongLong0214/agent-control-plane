@@ -347,6 +347,13 @@ export const THREAD_CONTINUES_TAG = "acp-continues";
  */
 export const ALSO_ANSWERS_TAG = "acp-also-answers";
 
+/**
+ * On a report that closes this CTO's own questions in its thread (`closes`): one `["acp-closes", <question event id>]` for
+ * each post of its own this channel remembers in that thread. The daemon closes those that are open questions of the same
+ * author, so they stop coming back to the CEO; nothing is guessed from the text.
+ */
+export const CLOSES_TAG = "acp-closes";
+
 /** The kind of an acknowledgement's signed proof: a NIP-25 reaction, never posted. */
 export const ACKNOWLEDGE_PROOF_KIND = 7;
 
@@ -365,6 +372,8 @@ export interface ReplyInput {
   readonly newThread?: boolean;
   /** Earlier messages shown on this channel, in the same room, that this reply also answers. */
   readonly alsoAnswers?: readonly string[];
+  /** A report that closes this CTO's own questions in the thread: they are settled and no longer come back to the CEO. */
+  readonly closes?: boolean;
 }
 
 export interface AcknowledgeInput {
@@ -956,6 +965,12 @@ export class BuzzChannelRelay {
     this.#touchThread(root, room, Math.min(at, this.#sched.nowSeconds()));
   }
 
+  /** The posts of this CTO's own that this channel remembers in a thread: its root when that is one, and its replies there. */
+  #ownIn(root: string, room: string): string[] {
+    return [...this.#events].filter(([id, event]) => event.author === this.pubkey && event.room === room && (event.root === root || id === root))
+      .map(([id]) => id).sort();
+  }
+
   /**
    * Signs with this CTO's key, threads under `eventId` in `room`, and waits for the relay's verdict. A reply to a thread that
    * already holds `MAX_THREAD_REPLIES` replies starts a new top-level message by itself, its first line naming the old
@@ -978,6 +993,7 @@ export class BuzzChannelRelay {
     const kind: ReplyKind | null = parent.principal === "owner" ? "report"
       : (REPLY_KINDS as readonly string[]).includes(input.kind) ? input.kind : null;
     if (kind === null) return { ok: false, reason: `kind must be exactly one of ${REPLY_KINDS.join(", ")}` };
+    if (input.closes === true && kind !== "report") return { ok: false, reason: "closes goes with kind report: a question cannot close one" };
     const alsoAnswers = [...new Set(input.alsoAnswers ?? [])].filter((id) => id !== input.eventId);
     for (const id of alsoAnswers) {
       const refused = this.#notShownHere(id, input.room);
@@ -1010,6 +1026,7 @@ export class BuzzChannelRelay {
         [REPLY_KIND_TAG, kind],
         ...(newThread ? [[THREAD_CONTINUES_TAG, root, input.eventId]] : []),
         ...alsoAnswers.map((id) => [ALSO_ANSWERS_TAG, id]),
+        ...(input.closes === true ? this.#ownIn(root, input.room).map((id) => [CLOSES_TAG, id]) : []),
       ],
       content: newThread && input.newThread !== true ? `${continuesLine(root)}\n${input.text}` : input.text,
     });

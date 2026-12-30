@@ -112,6 +112,8 @@ export const flowWorld = async () => {
   await engine.reader.start();
   return {
     core, db, clock, gh, tips, calls, problems, settings, activity, gone, runs, make, ...engine,
+    /** The fake `gh` the world's reader runs. */
+    ghExec: exec,
     setOverride: (next: Override | null) => { override = next; },
     /** Adds or changes a pull request: by the owner, ready, opened now, unless said otherwise. */
     pull: (number: number, more: Partial<FakePull> = {}, repo = "acme/widget"): FakePull => {

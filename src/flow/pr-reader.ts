@@ -548,11 +548,15 @@ export class PrReader {
       if (open || this.#db.get("SELECT 1 FROM work_items WHERE origin = ?", [`${prefix}${tip.sha}`])) return;
       const log = await this.#log(pass, reading.failed);
       if (this.#stopped) return;
+      const projectId = pass.settings.cto ?? pass.repo.projectId;
+      // The one-task flow where the project has it: the item is the CTO's to see to, and a fix is work of its own.
+      const chore = this.#flows.flowFor(projectId, "chore", pass.repo.repositoryId).ok;
       const added = this.#ledger.add({
-        projectId: pass.settings.cto ?? pass.repo.projectId,
+        projectId,
         title: `${tip.branch} of ${pass.where} is red at ${tip.sha.slice(0, 7)}`,
-        request: `The checks of ${tip.branch} at ${tip.sha} in ${pass.where} fail. Make them pass again.\n\n${log}`,
-        flow: "code",
+        request: `The checks of ${tip.branch} at ${tip.sha} in ${pass.where} fail. Make them pass again.` +
+          `${chore ? " A fix goes through a pull request of its own." : ""}\n\n${log}`,
+        flow: chore ? "chore" : "code",
         repositoryId: pass.repo.repositoryId,
         origin: `${prefix}${tip.sha}`,
       });
