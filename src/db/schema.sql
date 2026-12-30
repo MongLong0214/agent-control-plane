@@ -4573,3 +4573,62 @@ BEFORE DELETE ON repository_identity_renames
 BEGIN
   SELECT RAISE(ABORT, 'REPOSITORY_RENAME_IMMUTABLE');
 END;
+
+-- ---------------------------------------------------------------------------
+-- work_items, work_after, work_steps, work_effects  (FLOW_ENGINE_PRD §11, v63)
+--   The flow engine's ledger. One transition of one item is one transaction over
+--   these tables (src/flow/ledger.ts): the step it closes, the step it opens, the
+--   effects it records and the children it makes, or none of them.
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS work_items (
+  id            INTEGER PRIMARY KEY,
+  project_id    TEXT NOT NULL REFERENCES projects(project_id),
+  split_step    TEXT REFERENCES work_steps(id),
+  flow          TEXT NOT NULL,
+  node          TEXT NOT NULL,
+  title         TEXT NOT NULL,
+  request       TEXT NOT NULL,
+  repository_id TEXT REFERENCES repositories(repository_id),
+  pr_number     INTEGER,
+  vars_json     TEXT NOT NULL DEFAULT '{}',
+  origin        TEXT UNIQUE,
+  due_at        TEXT,
+  state         TEXT NOT NULL DEFAULT 'open' CHECK (state IN ('open','done','dropped')),
+  evidence      TEXT,
+  created_at    TEXT NOT NULL,
+  updated_at    TEXT NOT NULL,
+  CHECK (state <> 'done' OR evidence IS NOT NULL),
+  UNIQUE (repository_id, pr_number)
+);
+
+CREATE TABLE IF NOT EXISTS work_after (
+  item_id  INTEGER NOT NULL REFERENCES work_items(id),
+  needs_id INTEGER NOT NULL REFERENCES work_items(id),
+  PRIMARY KEY (item_id, needs_id)
+);
+
+CREATE TABLE IF NOT EXISTS work_steps (
+  id          TEXT PRIMARY KEY,
+  item_id     INTEGER NOT NULL REFERENCES work_items(id),
+  node        TEXT NOT NULL,
+  role_key    TEXT,
+  harness     TEXT NOT NULL,
+  outcome     TEXT,
+  note        TEXT,
+  output_json TEXT,
+  again_at    TEXT,
+  started_at  TEXT NOT NULL,
+  ended_at    TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS work_steps_one_open ON work_steps(item_id) WHERE ended_at IS NULL;
+CREATE INDEX IF NOT EXISTS work_steps_item ON work_steps(item_id);
+
+CREATE TABLE IF NOT EXISTS work_effects (
+  id         INTEGER PRIMARY KEY,
+  step_id    TEXT NOT NULL REFERENCES work_steps(id),
+  kind       TEXT NOT NULL,
+  input_json TEXT NOT NULL,
+  state      TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending','started','done','cancelled')),
+  at         TEXT NOT NULL,
+  UNIQUE (step_id, kind)
+);

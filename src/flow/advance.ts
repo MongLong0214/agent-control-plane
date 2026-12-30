@@ -161,10 +161,12 @@ class Transition {
     const target = nodeOf(this.flow, input.node);
     if (!target) return refuse(`${input.node} is not a node of flow ${this.flow.flow}`);
     const from = nodeOf(this.flow, open.node);
-    if (from?.kind === "task" && from.in.includes("request") && (target.kind === "wait" || target.kind === "end")) {
-      // The holder read the request and says the work is already there.
-      this.item.edited = false;
-      this.item.owed = false;
+    if (from?.kind === "task" && from.in.includes("request")) {
+      // Whoever moves the item on has read the request. What the CEO read, a CTO still has to: the node it goes to
+      // may show it.
+      if (open.node !== "ceo" || !(target.kind === "task" && target.in.includes("request"))) this.item.edited = false;
+      // Moved on to a wait or an end, the work is already there.
+      if (target.kind === "wait" || target.kind === "end") this.item.owed = false;
     }
     this.close("moved", input.why);
     const problem = this.enter(input.node, { move: true });
@@ -177,8 +179,13 @@ class Transition {
     if (item.pr !== null && item.pr !== input.pr) return refuse(`w${item.id} is linked to PR ${item.pr}, not ${input.pr}`);
     const linked = item.pr === null;
     item.pr = input.pr;
+    const node = item.open ? nodeOf(this.flow, item.open.node) : undefined;
     if (input.verdict === "merged") {
       if (item.evidence === `pr:${input.pr}`) return NOTHING;
+      // Built and merged between two looks: a commit newer than the step is in the merge.
+      if (node?.kind === "task" && this.leadsToCi(node) !== undefined && !item.edited && !item.unseen && input.head !== item.head) {
+        item.owed = false;
+      }
       const target = mergedTarget(this.flow);
       if (target === undefined) return refuse(`flow ${this.flow.flow} has no node a merged PR leads to`);
       item.evidence = `pr:${input.pr}`;
@@ -191,7 +198,6 @@ class Transition {
       this.enterOrCeo(target);
       return this.done();
     }
-    const node = item.open ? nodeOf(this.flow, item.open.node) : undefined;
     if (node?.kind === "wait") {
       const outcome = waitOutcome(node, input);
       if (outcome !== null) {
