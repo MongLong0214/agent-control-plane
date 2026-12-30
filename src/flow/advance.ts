@@ -42,7 +42,8 @@ export type Input =
    * about, which the next step starts from.
    */
   | { type: "result"; step: string; outcome: string; set?: Record<string, unknown>; note?: string; engine?: boolean; head?: string }
-  | { type: "pr"; pr: number; head: string; draft: boolean; verdict: Verdict; log?: string }
+  /** `failed` names the checks that failed, kept on the closed step so later rounds can say how this one ended. */
+  | { type: "pr"; pr: number; head: string; draft: boolean; verdict: Verdict; log?: string; failed?: readonly string[] }
   | { type: "children"; outcome: "all_done" | "any_dropped"; evidence?: string }
   | { type: "move"; step: string; node: string; why?: string }
   | { type: "edit"; request: string }
@@ -276,7 +277,8 @@ class Transition {
           if (input.log === undefined) delete item.vars["ci_log"];
           else item.vars["ci_log"] = input.log;
         }
-        this.close(outcome, null);
+        // The failed checks' names outlive the next ci_log: the rounds after it are told what failed in this one.
+        this.close(outcome, outcome === "fail" && input.failed !== undefined && input.failed.length > 0 ? `failed: ${[...new Set(input.failed)].join(", ")}` : null);
         this.enterOrCeo(node.next[outcome]!, input.head);
         return this.done();
       }

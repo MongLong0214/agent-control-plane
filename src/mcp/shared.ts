@@ -4,9 +4,8 @@ import type { Clock } from "../core/clock.ts";
 import { MCP_THROWN_REFUSAL_WRITER } from "../core/credential-shapes.ts";
 import { type AcpError, type Decision, acpError, allow, deny, isAcpError } from "../core/errors.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
-import { credentialBearingField, prohibitedDurableField } from "../db/audit.ts";
+import { credentialBearingField, prohibitedDurableField, storedFacts } from "../db/audit.ts";
 import type { Db } from "../db/database.ts";
-import { registryView } from "../db/registry-view.ts";
 import { McpMutationNotExecuted, runMcpReservedMutation } from "../ingress/ingress-guard.ts";
 
 /** Shape the MCP SDK expects from a tool callback; the index signature is its contract. */
@@ -227,7 +226,7 @@ export const createMcpMutationPort = (source: McpMutationSource): McpMutationPor
  */
 const thrownRefusal = (error: AcpError, db: Db, runId: string | null): ToolResult => {
   const full = { reasonCode: error.reasonCode, message: error.message, evidence: error.evidence };
-  const site = { writer: MCP_THROWN_REFUSAL_WRITER, runId, registry: registryView(db) };
+  const site = { writer: MCP_THROWN_REFUSAL_WRITER, runId, registry: storedFacts(db) };
   return credentialBearingField(full, 0, [], site) === null && prohibitedDurableField(full) === null
     ? respond(deny(error.reasonCode, error.message, error.evidence))
     : respond(deny(error.reasonCode, "the refusal's message or evidence is not kept: it held credential-shaped or private content", {}));

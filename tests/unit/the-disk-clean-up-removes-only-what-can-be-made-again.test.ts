@@ -420,8 +420,10 @@ describe("the disk clean-up", () => {
       return path;
     };
     const built = swift("built");
-    repository(join(built, ".build", "checkouts", "swift-log"));
-    repository(join(built, ".build", "repositories", "swift-log-1a2b"));
+    // As SwiftPM makes them: a mirror of the dependency's remote, and a checkout cloned from that mirror.
+    const dependency = remote();
+    gitSync(built, ["clone", "-q", "--mirror", dependency, join(built, ".build", "repositories", "swift-log-1a2b")]);
+    gitSync(built, ["clone", "-q", join(built, ".build", "repositories", "swift-log-1a2b"), join(built, ".build", "checkouts", "swift-log")]);
     expect((await cleaner(w).clean()).removed.map((removal) => removal.kind)).toEqual(["folder", "worktree"]);
     expect(existsSync(built)).toBe(false);
 
@@ -448,7 +450,7 @@ describe("the disk clean-up", () => {
     const outcome = await cleaner(w).clean();
     expect(outcome.removed).toEqual([]);
     expect(existsSync(join(release, "dist", "mac", "Final-3.2.0-notarized.dmg"))).toBe(true);
-    expect(reasonFor(outcome.skips, release)).toContain("dist/ (it holds Final-3.2.0-notarized.dmg, an installer, archive or media");
+    expect(reasonFor(outcome.skips, release)).toContain("dist/ (it holds Final-3.2.0-notarized.dmg, a kind of file a build does not make");
   });
 
   it.each([

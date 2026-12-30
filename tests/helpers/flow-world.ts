@@ -79,9 +79,14 @@ export const flowWorld = async (options: { configDir?: boolean } = {}) => {
       const option = (name: string): string | undefined => args.find((arg) => arg.startsWith(`${name}=`))?.slice(name.length + 1);
       const repo = `${option("owner")}/${option("name")}`;
       const tip = tips[repo] ?? null;
+      // A hundred checks a page, as GitHub answers; `after` is the cursor `c<offset>`.
+      const from = Number(option("after")?.slice(1) ?? 0);
+      const nodes = tip === null ? [] : tip.checks.slice(from, from + 100);
+      const more = tip !== null && from + 100 < tip.checks.length;
+      const contexts = { pageInfo: { hasNextPage: more, endCursor: more ? `c${from + 100}` : null }, nodes };
       return {
         code: 0, stderr: "", failure: null,
-        stdout: JSON.stringify({ data: { repository: { defaultBranchRef: tip === null ? null : { name: tip.branch, target: { oid: tip.sha, statusCheckRollup: { contexts: { nodes: tip.checks } } } } } } }),
+        stdout: JSON.stringify({ data: { repository: { defaultBranchRef: tip === null ? null : { name: tip.branch, target: { oid: tip.sha, statusCheckRollup: { contexts } } } } } }),
       };
     }
     return (await override?.(args)) ?? answer(gh, args);
@@ -90,7 +95,8 @@ export const flowWorld = async (options: { configDir?: boolean } = {}) => {
   const activity = new Map<string, SessionActivity>();
   /** Roles whose session's process is proven gone. */
   const gone = new Set<string>();
-  const runs = { runningSteps: new Set<string>(), ends: new Map<string, string>() };
+  /** `work run`s by step: which run, when each step's last one ended, and when a running one's log last grew. */
+  const runs = { runningSteps: new Set<string>(), ends: new Map<string, string>(), outputs: new Map<string, string>() };
   const make = () => {
     const flows = new FlowSource({ db, configDir, onProblem: () => undefined });
     const workSettings = new ProjectSettings({ db, configDir, onProblem: (problem) => problems.push(problem) });
@@ -104,7 +110,11 @@ export const flowWorld = async (options: { configDir?: boolean } = {}) => {
     const stall = new StallWatch({
       db, clock, outbox: core.outbox, ledger, delivery, settings: () => settings,
       activity: (roleKey) => activity.get(roleKey) ?? "unknown",
-      runs: { running: (step) => runs.runningSteps.has(step), lastEnd: (step) => runs.ends.get(step) ?? null },
+      runs: {
+        running: (step) => runs.runningSteps.has(step),
+        lastEnd: (step) => runs.ends.get(step) ?? null,
+        lastOutput: (step) => (runs.runningSteps.has(step) ? runs.outputs.get(step) ?? null : null),
+      },
       gone: (roleKey) => gone.has(roleKey),
       onProblem: (problem) => problems.push(problem),
     });

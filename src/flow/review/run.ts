@@ -7,7 +7,7 @@ import { posix } from "node:path";
 
 import { parseSettings } from "../project-settings.ts";
 import {
-  changedPaths, cleanEnv, diff, ensureHead, fileAt, finishWork, freshWorktree, git, GitError, hasCommit, mergeBase, patchId, removeWorktree,
+  changedPaths, cleanEnv, diff, dropWorktrees, ensureHead, fileAt, finishWork, freshWorktree, git, GitError, hasCommit, mergeBase, patchId,
   resolveBase, sweep, worktreeOf,
 } from "./git.ts";
 import type { Finding, ReviewOutcome, ReviewRecord, ReviewRequest } from "./index.ts";
@@ -156,6 +156,17 @@ const isolated = (worktree: string): Record<string, string> => {
   mkdirSync(state, { recursive: true });
   mkdirSync(temporary, { recursive: true });
   return { ACP_STATE_DIR: state, TMPDIR: temporary };
+};
+
+/**
+ * An end the machine caused, not the command: nothing started (the shell and codex are always there, so a start that fails
+ * is the machine's), or it was killed from outside, as by the system when memory runs out. Such a run says nothing about
+ * the change and is run again.
+ */
+const byTheMachine = (end: JobEnd): string | null => {
+  if (end.error !== null) return end.error;
+  if (!end.timedOut && end.signal !== null && ["SIGKILL", "SIGTERM", "SIGHUP", "SIGINT"].includes(end.signal)) return `it was killed from outside (${end.signal})`;
+  return null;
 };
 
 /** How a command that ran in the project's way ended, as a reason; null when it ended well. */
@@ -369,7 +380,8 @@ class Review {
     const resultPath = join(runDir, "result.json");
     const cached = readJson<RunResult>(resultPath);
     if (cached) return cached;
-    const worktree = worktreeOf(runDir);
+    // Read anew each time: each attempt has a worktree of its own.
+    const worktree = (): string => worktreeOf(runDir);
     const setupDir = join(runDir, "setup");
     const runJobDir = join(runDir, "run");
     const done = (result: RunResult): RunResult => {
@@ -380,18 +392,33 @@ class Review {
     const again = (): void => {
       clearJob(setupDir);
       clearJob(runJobDir);
-      removeWorktree(this.#checkout, worktree);
+      dropWorktrees(this.#checkout, runDir);
+    };
+    // A run the machine ended, or whose worktree went away under it, is run again from a fresh worktree.
+    let lastLoss = "its job vanished";
+    const lost = (why: string): void => {
+      lastLoss = why;
+      again();
     };
     for (let losses = 0; ; losses += 1) {
-      if (losses === LOSSES) throw new NoVerdict(`a reproduction at ${short(commit)} was lost ${LOSSES} times before it ended`);
+      if (losses === LOSSES) {
+        const why = `a reproduction at ${short(commit)} ended for a reason of the machine ${LOSSES} times (last: ${lastLoss})`;
+        if (atHead) throw new NoVerdict(why);
+        return done({ outcome: "nothing", code: null, why, tail: "" });
+      }
       if (this.#setup !== null) {
         if (jobState(setupDir).kind === "new") {
           freshWorktree(this.#checkout, runDir, commit);
-          startJob(setupDir, this.shell(worktree, this.#setup, this.#cliMinutes));
+          startJob(setupDir, this.shell(worktree(), this.#setup, this.#cliMinutes));
         }
         const end = await waitJob(setupDir);
         if (end === "lost") {
-          again();
+          lost("its setup's job vanished");
+          continue;
+        }
+        const machine = byTheMachine(end) ?? (existsSync(worktree()) ? null : "its worktree went away during the setup");
+        if (machine !== null) {
+          lost(machine);
           continue;
         }
         const failure = trouble(end, this.#cliMinutes);
@@ -406,22 +433,26 @@ class Review {
       }
       if (jobState(runJobDir).kind === "new") {
         if (this.#setup === null) freshWorktree(this.#checkout, runDir, commit);
-        else if (!existsSync(worktree)) {
-          again();
+        else if (!existsSync(worktree())) {
+          lost("its worktree went away after the setup");
           continue;
         }
-        const refused = applyFiles(filesDir, worktree);
+        const refused = applyFiles(filesDir, worktree());
         if (refused !== null) return done({ outcome: "nothing", code: null, why: `its files do not apply: ${refused}`, tail: "" });
-        startJob(runJobDir, this.shell(worktree, command, this.#reproMinutes, true));
+        startJob(runJobDir, this.shell(worktree(), command, this.#reproMinutes, true));
       }
       const end = await waitJob(runJobDir);
       if (end === "lost") {
-        again();
+        lost("its job vanished");
+        continue;
+      }
+      const machine = byTheMachine(end) ?? (existsSync(worktree()) ? null : "its worktree went away while it ran");
+      if (machine !== null) {
+        lost(machine);
         continue;
       }
       trimFile(join(runJobDir, "out"), KEPT_OUTPUT_BYTES);
       const tail = tailOf(join(runJobDir, "out"), TAIL_CHARACTERS);
-      if (end.error !== null) return done({ outcome: "nothing", code: null, why: `it could not start: ${end.error}`, tail });
       if (end.timedOut) return done({ outcome: "nothing", code: null, why: `it ran out of time after ${this.#reproMinutes} minutes`, tail });
       if (end.code === 0) return done({ outcome: "passed", code: 0, why: null, tail });
       if (end.code === 126 || end.code === 127) {
@@ -456,7 +487,8 @@ class Review {
   }
 
   private async ask(dir: string, became: Map<string, Reproduced | null>): Promise<Answer> {
-    const worktree = worktreeOf(dir);
+    // Read anew each time: each attempt has a worktree of its own.
+    const worktree = (): string => worktreeOf(dir);
     const head = this.#prepared.head;
     if (this.#setup !== null) {
       const setupDir = join(dir, "setup");
@@ -464,10 +496,11 @@ class Review {
         if (losses === LOSSES) throw new NoVerdict(`the setup of the reviewer's worktree was lost ${LOSSES} times`, true);
         if (jobState(setupDir).kind === "new") {
           freshWorktree(this.#checkout, dir, head);
-          startJob(setupDir, this.shell(worktree, this.#setup, this.#cliMinutes));
+          startJob(setupDir, this.shell(worktree(), this.#setup, this.#cliMinutes));
         }
         const end = await waitJob(setupDir);
-        if (end === "lost") {
+        // Lost, ended by the machine, or its worktree gone: the setup runs again in a fresh one.
+        if (end === "lost" || byTheMachine(end) !== null || !existsSync(worktree())) {
           clearJob(setupDir);
           continue;
         }
@@ -479,7 +512,7 @@ class Review {
       }
     }
     const ensureWorktree = (): void => {
-      if (existsSync(worktree)) return;
+      if (existsSync(worktree())) return;
       if (this.#setup !== null) throw new NoVerdict("the reviewer's worktree disappeared after its setup", true);
       freshWorktree(this.#checkout, dir, head);
     };
@@ -493,9 +526,9 @@ class Review {
       const settings = reviewerSettings(provider);
       const providerDir = join(dir, provider);
       const spec = (jobDir: string, args: (files: { worktree: string; schema: string; last: string }) => string[], stdin: string): JobSpec => ({
-        argv: [settings.command, ...args({ worktree, schema: schemaPath, last: join(jobDir, "last.txt") })],
-        cwd: worktree,
-        env: cleanEnv(isolated(worktree)),
+        argv: [settings.command, ...args({ worktree: worktree(), schema: schemaPath, last: join(jobDir, "last.txt") })],
+        cwd: worktree(),
+        env: cleanEnv(isolated(worktree())),
         limitMs: this.#cliMinutes * 60_000,
         stdin,
         separateErr: true,

@@ -97,9 +97,17 @@ export const configProblem = (path: string, text: string | null, paths: Readonly
   return problems.length > 0 ? problems.join("; ") : null;
 };
 
-const TIP_QUERY = `query($owner: String!, $name: String!) {
+/** The files of the copy a flow needs to read: the briefs it names that ACP does not ship. */
+export const configNeeds = (path: string, text: string): string[] => {
+  const parsed = parseFlow(text);
+  if (!parsed.ok) return [];
+  return Object.values(parsed.flow.nodes).flatMap((def) =>
+    def.kind === "task" && !existsSync(join(defaultFlowsDir(), def.brief)) ? [`${path.slice(0, path.lastIndexOf("/") + 1)}${def.brief}`] : []);
+};
+
+const TIP_QUERY = `query($owner: String!, $name: String!, $after: String) {
   repository(owner: $owner, name: $name) {
-    defaultBranchRef { name target { ... on Commit { oid statusCheckRollup { contexts(first: 100) { nodes {
+    defaultBranchRef { name target { ... on Commit { oid statusCheckRollup { contexts(first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes {
       __typename
       ... on CheckRun { name status conclusion startedAt completedAt detailsUrl steps(first: 1) { totalCount } checkSuite { app { databaseId } workflowRun { databaseId workflow { databaseId } } } }
       ... on StatusContext { context state createdAt targetUrl }
@@ -114,7 +122,12 @@ const tipAnswer = z.object({
         name: z.string(),
         target: z.object({
           oid: z.string().min(1),
-          statusCheckRollup: z.object({ contexts: z.object({ nodes: z.array(z.record(z.string(), z.unknown())) }) }).nullable(),
+          statusCheckRollup: z.object({
+            contexts: z.object({
+              pageInfo: z.object({ hasNextPage: z.boolean(), endCursor: z.string().nullable() }).optional(),
+              nodes: z.array(z.record(z.string(), z.unknown())),
+            }),
+          }).nullable(),
         }),
       }).nullable(),
     }),
@@ -150,29 +163,43 @@ const tipCheckOf = (node: Record<string, unknown>): Check | null => {
   };
 };
 
-/** The default branch's tip through `gh api graphql`, one call. */
+/** At most this many pages of a tip's checks are read: a hundred each. */
+const TIP_PAGES = 20;
+
+/** The default branch's tip through `gh api graphql`, its checks page by page. */
 export const ghTipReader = (exec: GhExec): TipReader => ({
   async defaultBranchTip(owner, name, signal) {
-    const result = await exec(
-      ["api", "graphql", "-f", `query=${TIP_QUERY}`, "-f", `owner=${owner}`, "-f", `name=${name}`],
-      { timeoutMs: 60_000, maxBytes: 8 * 1024 * 1024, ...(signal === undefined ? {} : { signal }) },
-    );
-    if (result.failure !== null) return { ok: false, reason: result.failure };
-    if (result.code !== 0) return { ok: false, reason: `gh exited ${result.code ?? "by a signal"}: ${(result.stderr || result.stdout).trim().split("\n")[0]?.slice(0, 300) ?? ""}` };
-    let parsed: ReturnType<typeof tipAnswer.safeParse>;
-    try {
-      parsed = tipAnswer.safeParse(JSON.parse(result.stdout));
-    } catch {
-      return { ok: false, reason: "the answer is not JSON" };
+    const checks: Check[] = [];
+    let tip: { branch: string; sha: string } | null = null;
+    let after: string | null = null;
+    for (let page = 0; page < TIP_PAGES; page += 1) {
+      const result = await exec(
+        ["api", "graphql", "-f", `query=${TIP_QUERY}`, "-f", `owner=${owner}`, "-f", `name=${name}`, ...(after === null ? [] : ["-f", `after=${after}`])],
+        { timeoutMs: 60_000, maxBytes: 8 * 1024 * 1024, ...(signal === undefined ? {} : { signal }) },
+      );
+      if (result.failure !== null) return { ok: false, reason: result.failure };
+      if (result.code !== 0) return { ok: false, reason: `gh exited ${result.code ?? "by a signal"}: ${(result.stderr || result.stdout).trim().split("\n")[0]?.slice(0, 300) ?? ""}` };
+      let parsed: ReturnType<typeof tipAnswer.safeParse>;
+      try {
+        parsed = tipAnswer.safeParse(JSON.parse(result.stdout));
+      } catch {
+        return { ok: false, reason: "the answer is not JSON" };
+      }
+      if (!parsed.success) return { ok: false, reason: "the answer has no default branch" };
+      const ref = parsed.data.data.repository.defaultBranchRef;
+      if (ref === null) return { ok: true, value: null };
+      // A tip that moved while its checks were paged is read again at the next pass.
+      if (tip !== null && ref.target.oid !== tip.sha) return { ok: false, reason: "the default branch moved while its checks were read" };
+      tip = { branch: ref.name, sha: ref.target.oid };
+      const contexts = ref.target.statusCheckRollup?.contexts;
+      for (const node of contexts?.nodes ?? []) {
+        const check = tipCheckOf(node);
+        if (check !== null) checks.push(check);
+      }
+      if (contexts?.pageInfo?.hasNextPage !== true || contexts.pageInfo.endCursor === null) return { ok: true, value: { ...tip, checks } };
+      after = contexts.pageInfo.endCursor;
     }
-    if (!parsed.success) return { ok: false, reason: "the answer has no default branch" };
-    const ref = parsed.data.data.repository.defaultBranchRef;
-    if (ref === null) return { ok: true, value: null };
-    const checks = (ref.target.statusCheckRollup?.contexts.nodes ?? []).flatMap((node) => {
-      const check = tipCheckOf(node);
-      return check === null ? [] : [check];
-    });
-    return { ok: true, value: { branch: ref.name, sha: ref.target.oid, checks } };
+    return { ok: false, reason: `the default branch has more checks than ${TIP_PAGES} pages` };
   },
 });
 
@@ -198,6 +225,8 @@ interface Pass {
   stepsAtRead: Map<number, string>;
   /** Every pull request that could be linked was linked without an error: what merged before the read need not be read again. */
   clean: boolean;
+  /** Pull requests that named an open item while it had another one, read by number now that it has none. */
+  named: number[];
 }
 
 export class PrReader {
@@ -219,8 +248,8 @@ export class PrReader {
   readonly #slots = new Map<string, { again: boolean; done: Promise<void> }>();
   /** Reads in a row that could not find the pull request an item has, by `<repository>#<number>`, counted for that item. */
   readonly #misses = new Map<string, { item: number; count: number }>();
-  /** The last head of each item's open step seen by a read that began after the step opened. */
-  readonly #seen = new Map<number, { step: string; head: string }>();
+  /** Where the last read of each repository's merged pull requests stopped short, to read on from at the next. */
+  readonly #mergedFrom = new Map<string, string>();
   /** What each problem was last reported as, so a problem that stays is not reported again on every pass. */
   readonly #reported = new Map<string, string>();
 
@@ -425,6 +454,7 @@ export class PrReader {
       }
       pass = {
         repo, where: `${repo.owner}/${repo.name}`, settings: this.#settings(repo.repositoryId), moved: false, observed: new Set(), stepsAtRead: new Map(), clean: true,
+        named: this.#ledger.namedPrs(repositoryId),
       };
       attachedAt = this.#attachedAt(repo);
       rows = this.#db.all<{ id: number; pr_number: number }>(
@@ -443,14 +473,18 @@ export class PrReader {
       this.#report(problem, `repository ${repositoryId} could not be prepared for a read, which is tried again at the next pass: ${messageOf(error)}`);
       return;
     }
-    const numbers = [...new Set(rows.map((row) => row.pr_number))];
-    const read = await github.readRepository(pass.repo.owner, pass.repo.name, numbers, this.#abort.signal, { mergedSince: since, config: this.#configDir !== null });
+    const numbers = [...new Set([...rows.map((row) => row.pr_number), ...pass.named])];
+    const read = await github.readRepository(pass.repo.owner, pass.repo.name, numbers, this.#abort.signal, {
+      mergedSince: since, mergedAfter: since === null ? null : this.#mergedFrom.get(repositoryId) ?? null, config: this.#configDir !== null,
+    });
     if (this.#stopped) return;
     if (!read.ok) {
       this.#report(problem, `${pass.where} could not be read, so nothing moved; it is read again at the next pass: ${read.reason}`);
       return;
     }
     this.#clear(problem);
+    if (read.value.mergedResume === null) this.#mergedFrom.delete(repositoryId);
+    else this.#mergedFrom.set(repositoryId, read.value.mergedResume);
     const full: Pass = { ...pass, state: read.value };
     this.#countMisses(repositoryId, rows, read.value.missing);
     for (const number of read.value.pulls.keys()) {
@@ -463,6 +497,10 @@ export class PrReader {
       await this.#syncConfig(full, () => Promise.resolve({ ok: true as const, value: config }));
       if (this.#stopped) return;
       full.settings = this.#settings(repositoryId);
+      // Who follows the repository is decided again on the settings just read: a `cto:` removed there takes nothing more in.
+      const now = this.repositories().find((one) => one.repositoryId === repositoryId);
+      if (!now) return;
+      full.repo = now;
     }
     await this.#link(full);
     await this.#observeAll(full);
@@ -534,7 +572,7 @@ export class PrReader {
   async #configPass(repo: RepositoryToRead): Promise<void> {
     const pass: Pass = {
       repo, where: `${repo.owner}/${repo.name}`, settings: this.#settings(repo.repositoryId), moved: false, observed: new Set(), stepsAtRead: new Map(), clean: true,
-      state: { viewer: "", open: [], merged: [], mergedComplete: true, pulls: new Map(), missing: [], unchecked: new Map(), config: null },
+      named: [], state: { viewer: "", open: [], merged: [], mergedComplete: true, mergedResume: null, pulls: new Map(), missing: [], unchecked: new Map(), config: null },
     };
     await this.#syncConfig(pass, () => this.#github!.readConfig(repo.owner, repo.name, this.#abort.signal));
     if (!this.#stopped && this.repositories().some((one) => one.repositoryId === repo.repositoryId)) await this.#pass(repo.repositoryId);
@@ -542,7 +580,8 @@ export class PrReader {
 
   /**
    * Brings the repository's copy of `.agent-control-plane/` to its default branch, fetching only what changed. A file that
-   * does not read keeps its last good version; it is reported once and its CTO gets an item to fix it, once per version.
+   * does not read keeps its last good version; it is reported once, and its CTO gets an item to fix it, once per version:
+   * one that could not be made is made at a later pass, its origin keeps it single.
    */
   async #syncConfig(pass: Pass, entries: () => Promise<Read<ConfigEntry[]>>): Promise<void> {
     const key = `config:${pass.repo.repositoryId}`;
@@ -556,6 +595,7 @@ export class PrReader {
         entries: listed.value,
         fetch: (oids) => this.#github!.readBlobs(pass.repo.owner, pass.repo.name, oids, this.#abort.signal),
         problem: configProblem,
+        needs: configNeeds,
       });
       if (this.#stopped) return;
       if (!synced.ok) {
@@ -572,16 +612,18 @@ export class PrReader {
   #tellBroken(pass: Pass, broken: BrokenFile): void {
     const file = `.agent-control-plane/${broken.path}`;
     const instead = broken.kept ? "its last good version stays in use" : "it is left out, so what ACP ships stands in";
-    this.#report(`config:${pass.repo.repositoryId}:${broken.path}`, `${file} on the default branch of ${pass.where} does not read, and ${instead}: ${broken.problem}`);
+    if (broken.fresh) this.#report(`config:${pass.repo.repositoryId}:${broken.path}`, `${file} on the default branch of ${pass.where} does not read, and ${instead}: ${broken.problem}`);
     const key = `config-item:${pass.repo.repositoryId}:${broken.path}`;
+    const origin = `broken:${pass.where}:${broken.path}:${broken.oid}`;
     try {
+      if (this.#db.get("SELECT 1 FROM work_items WHERE origin = ?", [origin])) return;
       const added = this.#ledger.add({
         projectId: this.#settings(pass.repo.repositoryId).cto ?? pass.repo.projectId,
         title: `${file} of ${pass.where} does not read`,
         request: `${file} on the default branch of ${pass.where} (blob ${broken.oid.slice(0, 12)}) does not read, and ${instead}. Make it read again.\n\n${broken.problem}`,
         flow: "code",
         repositoryId: pass.repo.repositoryId,
-        origin: `broken:${pass.where}:${broken.path}:${broken.oid}`,
+        origin,
       });
       if (!added.allowed) this.#report(key, `the CTO could not be given an item for ${file} of ${pass.where}: ${added.message}`);
       else {
@@ -601,7 +643,7 @@ export class PrReader {
    * after the item was made. A stranger's, or one whose author cannot be read, is left alone.
    */
   async #link(pass: Pass): Promise<void> {
-    for (const number of [...pass.state.open, ...pass.state.merged]) {
+    for (const number of new Set([...pass.state.open, ...pass.state.merged, ...pass.named])) {
       if (this.#stopped) return;
       const pull = pass.state.pulls.get(number);
       if (!pull || pull.author === null || pull.author !== pass.state.viewer) continue;
@@ -613,7 +655,8 @@ export class PrReader {
         if (named === null) continue;
         const item = this.#ledger.get(named);
         if (!item || item.state !== "open" || item.repositoryId !== pass.repo.repositoryId || item.pr !== null || item.id === holder?.id) continue;
-        if (pull.state === "MERGED" && typeof pull.mergedAt === "string" && Date.parse(pull.mergedAt) < Date.parse(item.createdAt) - SKEW_MS) continue;
+        // Merged before the item was made, it is not the item's work: GitHub gives the time to the second, so that is all compared.
+        if (pull.state === "MERGED" && typeof pull.mergedAt === "string" && second(pull.mergedAt) < second(item.createdAt)) continue;
         if (await this.#observe(pass, item.id, number)) this.#clear(key);
         else pass.clean = false;
       } catch (error) {
@@ -668,9 +711,13 @@ export class PrReader {
             await this.#rerun(pass, pull, reading.unstarted);
           }
           const node = this.#openNode(item);
-          if (node?.kind === "task" && reading.verdict !== "merged" && reading.verdict !== "closed" && !this.#judgeHead(pass, item, pull)) break;
+          if (node?.kind === "task" && reading.verdict === "merged") this.#keepOwed(item, pull);
+          else if (node?.kind === "task" && reading.verdict !== "closed" && !this.#judgeHead(pass, item, pull)) break;
           // The log is fetched only when a wait closes on the failure: that is where it is kept.
-          if (reading.verdict === "fail" && node?.kind === "wait" && this.#ledger.wouldMove(id, observation)) observation.log = await this.#log(pass, reading.failed);
+          if (reading.verdict === "fail" && node?.kind === "wait" && this.#ledger.wouldMove(id, observation)) {
+            observation.log = await this.#log(pass, reading.failed);
+            observation.failed = reading.failed.map((check) => check.name);
+          }
           if (this.#stopped) return true;
         } else if (miss?.item === id && miss.count >= 2) {
           // Two reads in a row could not find it, since it became this item's.
@@ -703,11 +750,22 @@ export class PrReader {
   }
 
   /**
-   * Where a task's PR head stands (§6.6): a commit that was there before the step opened never ends it, one made or pushed
-   * after it does. A read that began before the step opened says nothing of it: false, nothing is observed. Otherwise the
-   * head is a result when its commit was made in the second the step opened or later, or when it differs from a head a read
-   * since the step opened saw; the step's starting head is set so the ledger's own rule ends the step on a result and on
-   * nothing else. A draft, an edited request or a commit with no time is left to that rule.
+   * A merge found late that came before the request was last changed carries only what was asked before it (§6.7): the
+   * step starts from the merged head, so the ledger does not count the merge as built and what the change added stays owed.
+   */
+  #keepOwed(item: WorkItem, pull: PullRequest): void {
+    if (typeof pull.mergedAt !== "string" || this.#engine(item.id).owed !== true) return;
+    const changed = this.#db.get<{ at: string | null }>("SELECT MAX(ended_at) AS at FROM work_steps WHERE item_id = ? AND outcome = 'edited'", [item.id])?.at;
+    if (typeof changed === "string" && Date.parse(pull.mergedAt) < Date.parse(changed)) this.#ledger.startHead(item.open!.id, pull.headRefOid);
+  }
+
+  /**
+   * Where a task's PR head stands (§6.6): a commit that was there before the step opened never ends it, one pushed after it
+   * does. A read that began before the step opened says nothing of it: false, nothing is observed. The head the ledger wrote
+   * down for the step comes first, and its own rule ends the step on any other. Only a step with none yet (opened while the
+   * PR was there, or linking one now) is judged by commit time: a commit made in the second the step opened or later is a
+   * result, an older one is where the step starts. An edited request, or a commit with no time, is left to the ledger's rule;
+   * a draft on a step with no head yet waits until it is ready.
    */
   #judgeHead(pass: Pass, item: WorkItem, pull: PullRequest): boolean {
     const step = item.open!;
@@ -715,20 +773,16 @@ export class PrReader {
     const node = lookup.ok ? nodeOf(lookup.flow, step.node) : undefined;
     if (!lookup.ok || node?.kind !== "task" || !leadsToCi(lookup.flow, node.next)) return true;
     if (pass.stepsAtRead.get(item.id) !== step.id) return false;
-    const seen = this.#seen.get(item.id);
-    const before = seen?.step === step.id ? seen.head : undefined;
-    this.#seen.set(item.id, { step: step.id, head: pull.headRefOid });
     const engine = this.#engine(item.id);
-    if (pull.isDraft || engine.edited === true || typeof pull.committedAt !== "string") return true;
-    const result = second(pull.committedAt) >= second(step.startedAt) || (before !== undefined && before !== pull.headRefOid);
     const unseen = engine.unseen === true;
-    if (result ? unseen || engine.head === pull.headRefOid : unseen || engine.head !== pull.headRefOid) {
-      this.#ledger.startHead(step.id, result ? null : pull.headRefOid);
-    }
+    if (pull.isDraft) return !unseen;
+    if (engine.edited === true || typeof pull.committedAt !== "string" || (!unseen && typeof engine.head === "string")) return true;
+    const result = second(pull.committedAt) >= second(step.startedAt);
+    if (!result || unseen) this.#ledger.startHead(step.id, result ? null : pull.headRefOid);
     return true;
   }
 
-  #engine(id: number): { head?: unknown; unseen?: unknown; edited?: unknown } {
+  #engine(id: number): { head?: unknown; unseen?: unknown; edited?: unknown; owed?: unknown } {
     const row = this.#db.get<{ vars_json: string }>("SELECT vars_json FROM work_items WHERE id = ?", [id]);
     const engine = row ? (JSON.parse(row.vars_json) as Record<string, unknown>)[ENGINE_VARS_KEY] : undefined;
     return typeof engine === "object" && engine !== null ? engine : {};
@@ -887,8 +941,12 @@ export class PrReader {
             this.#report(key, `PR ${number} of ${pass.where} names w${item.id}, which was dropped, and is not followed; agentctl work add takes it up again`);
             continue;
           }
-          // Its own item is open: linked at a pass where the item has no pull request.
-          if (item.state === "open") continue;
+          // Its own item is open: linked at a pass where the item has no pull request, which reads this one again by number,
+          // merged meanwhile or not.
+          if (item.state === "open") {
+            if (item.pr !== null && item.pr !== number) this.#ledger.noteNamedPr(item.id, number);
+            continue;
+          }
         }
         const added = this.#ledger.add({
           projectId: pass.settings.cto ?? pass.repo.projectId,

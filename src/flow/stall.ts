@@ -6,6 +6,7 @@ import { MessageKind } from "../outbox/envelope.ts";
 import type { Outbox } from "../outbox/outbox.ts";
 import { MAX_BRIEF_CHARACTERS, renderStepBrief, renderStepEssentials, type StepBriefInput } from "./brief.ts";
 import { OWNER_ROLE_KEY, type WorkLedger, type WorkStep } from "./ledger.ts";
+import { queueCtoNotice } from "./cto-notice.ts";
 import { currentHolder, type RoleHolder, type StepDelivery } from "./step-delivery.ts";
 import type { SessionActivity } from "./session-activity.ts";
 
@@ -16,10 +17,14 @@ import type { SessionActivity } from "./session-activity.ts";
  * of a `work wait` and a `work problem` written on it. A step with no news for `quietMinutes`, no `work wait` covering now
  * and no `work run` running is quiet, except a split. Its holder is asked once for that news (a wait's is the project's
  * CTO, or the CEO for a project that never had one); a holder in the middle of a turn only once the news is older than the
- * step's cap. Still no news `quietMinutes` after the question was shown, the question not shown `capMinutes` after it was
- * queued, or at once when the holder's process is proven gone: the CEO is told. A role nobody holds: the CEO is told after
- * `quietMinutes`. Still no news for the step's cap after the CEO was told: the owner hears it once (`tell_stuck`). The
- * owner instead of the CEO when the CEO was the one asked, the item is at `ceo`, or no CEO is bound.
+ * step's cap. A `work run` is news while its log grows, and hides its step only while it grew within the step's cap. Each
+ * step is asked in a row of its own, so a row asks only about a step that still needs an answer: the outbox withdraws one
+ * whose step closed or waits. A new holder is asked anew before anyone hears that it did not answer. Still no news
+ * `quietMinutes` after the current holder was shown the question, the questions for this news not shown `capMinutes` after
+ * the first of them was queued, whoever they went to, or at once when the holder's process is proven gone: the CEO is told.
+ * A role nobody holds: the CEO is told after `quietMinutes`. Still no news for the step's cap after the CEO was told: the
+ * owner hears it, once for each news (`tell_stuck`). The owner instead of the CEO when the CEO was the one asked, the item
+ * is at `ceo`, or no CEO is bound.
  *
  * A problem is an answer: its words go to the CEO at once, one message each (to the owner for a step the CEO holds, or
  * with no CEO bound), and it is news for the question.
@@ -50,6 +55,7 @@ const CAP_SAMPLE = 10;
 const REQUEST_CUTS = [3_000, 1_500, 800, 400, 200, 100];
 /** Rows that never reached anyone: withdrawn, superseded or expired. */
 const UNSENT = "('REJECTED','EXPIRED')";
+const UNSENT_STATES: ReadonlySet<string> = new Set(["REJECTED", "EXPIRED"]);
 const ASK = "work-ask:";
 const ASK_CEO = "work-ask-ceo:";
 const PROBLEM = "work-problem:";
@@ -80,6 +86,8 @@ interface Asked {
   status: string;
   created_at: string;
   shown_at: string | null;
+  generation: number;
+  session: string;
 }
 
 /** Why the CEO or the owner is told of a quiet step. */
@@ -90,6 +98,35 @@ interface Escalation extends Quiet {
   asked: Asked | null;
 }
 
+/**
+ * What the stall rule makes of one quiet step now: whether its current holder is to be asked, whether the CEO or the owner is
+ * to be told, and whether someone has been, or is now to be, told that it is stuck (`stuck`, the reason): the board reads that.
+ * Asking a new holder and telling that the earlier questions went unshown can both be due at once.
+ */
+interface Judgement {
+  quiet: Quiet;
+  ask: RoleHolder | null;
+  tell: Escalation | null;
+  stuck: Why | null;
+}
+
+/** Reads made once per pass, however many of one holder's steps are quiet. */
+interface Look {
+  activityOf(roleKey: string): SessionActivity;
+  goneOf(roleKey: string): boolean;
+}
+
+/** What the stall rule reads of `work run`s (`WorkRuns`). */
+interface Runs {
+  running(step: string): boolean;
+  lastEnd(step: string): string | null;
+  /** When the log of a run of the step that still runs last grew. */
+  lastOutput?(step: string): string | null;
+}
+
+/** The key prefix of the notice to a CTO whose item lost its pull request to another (`WORK_PR_TAKEN`). */
+const TAKEN = "work-pr-taken:";
+
 export class StallWatch {
   readonly #db: Db;
   readonly #clock: Clock;
@@ -98,7 +135,7 @@ export class StallWatch {
   readonly #delivery: Pick<StepDelivery, "briefOf">;
   readonly #settings: () => StallSettings;
   readonly #activity: (roleKey: string) => SessionActivity;
-  readonly #runs: { running(step: string): boolean; lastEnd(step: string): string | null } | null;
+  readonly #runs: Runs | null;
   readonly #gone: (roleKey: string) => boolean;
   readonly #onProblem: (problem: string) => void;
   readonly #failed = new Map<string, string>();
@@ -112,7 +149,7 @@ export class StallWatch {
     settings: () => StallSettings;
     /** Whether the session holding a role is in the middle of a turn; `unknown` counts as idle. */
     activity: (roleKey: string) => SessionActivity;
-    runs?: { running(step: string): boolean; lastEnd(step: string): string | null } | null;
+    runs?: Runs | null;
     /** Whether the process of the session holding a role is proven gone (`roleProcessGone`). */
     gone?: (roleKey: string) => boolean;
     onProblem?: (problem: string) => void;
@@ -148,7 +185,6 @@ export class StallWatch {
   pass(): StallPass {
     const settings = this.#settings();
     const now = this.#clock.now().getTime();
-    const quietMs = settings.quietMinutes * MINUTE;
     const problems = this.tellProblems();
     const result: StallPass = { asked: [], ceo: [...problems.ceo], owner: [...problems.owner] };
     const ceoKey = roleKeyFor(Role.CEO);
@@ -169,49 +205,21 @@ export class StallWatch {
 
     for (const step of this.#ledger.openSteps()) {
       try {
-        const quiet = this.#quiet(step, now, quietMs);
-        if (quiet === null) continue;
-        // The CEO was told for this news: still none for the step's cap after that, and the owner hears it.
-        const ceoTold = this.#asked(ASK_CEO, step.id, quiet.news);
-        if (ceoTold !== null) {
-          if (now - Date.parse(ceoTold.created_at) >= this.capMinutes(step.projectId, step.node, settings) * MINUTE) {
-            toTell.push({ ...quiet, why: "ceo", asked: ceoTold });
-          }
-          continue;
-        }
-        const holder = currentHolder(this.#db, quiet.roleKey);
-        // Nobody holds the role: nobody can answer a question, so the CEO is told of the step now it is quiet.
-        if (holder === null) {
-          if (this.#changingHands(quiet.roleKey, now)) continue;
-          toTell.push({ ...quiet, why: "unheld", asked: null });
-          continue;
-        }
-        const asked = this.#asked(ASK, step.id, quiet.news);
-        if (asked === null) {
-          const cap = this.capMinutes(step.projectId, step.node, settings) * MINUTE;
-          if (quiet.quietMs < cap && activityOf(quiet.roleKey) === "running") continue;
-          const key = `${quiet.roleKey}|${holder.generation}|${holder.sessionId}`;
-          const batch = toAsk.get(key) ?? { holder, roleKey: quiet.roleKey, steps: [] };
-          batch.steps.push(quiet);
+        const judged = this.#judge(step, now, settings, { activityOf, goneOf });
+        if (judged?.ask) {
+          const key = `${judged.quiet.roleKey}|${judged.ask.generation}|${judged.ask.sessionId}`;
+          const batch = toAsk.get(key) ?? { holder: judged.ask, roleKey: judged.quiet.roleKey, steps: [] };
+          batch.steps.push(judged.quiet);
           toAsk.set(key, batch);
-        } else if (asked.shown_at !== null) {
-          if (now - Date.parse(asked.shown_at) >= quietMs) toTell.push({ ...quiet, why: "quiet", asked });
-        } else if (goneOf(quiet.roleKey)) {
-          // A process proven gone will never show the question: no reason to wait for the cap.
-          toTell.push({ ...quiet, why: "dead", asked });
-        } else if (now - Date.parse(asked.created_at) >= settings.capMinutes * MINUTE) {
-          toTell.push({ ...quiet, why: "unseen", asked });
         }
+        if (judged?.tell) toTell.push(judged.tell);
         this.#failed.delete(step.id);
       } catch (error) {
         this.#once(step.id, `step ${step.id} could not be checked for news, which is tried again on every tick: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
 
-    for (const batch of toAsk.values()) {
-      const id = this.#ask(batch.roleKey, batch.holder, batch.steps, now);
-      if (id !== null) result.asked.push(id);
-    }
+    for (const batch of toAsk.values()) result.asked.push(...this.#ask(batch.roleKey, batch.holder, batch.steps, now));
 
     const forCeo: Escalation[] = [];
     const ceoAway = ceo === null && this.#changingHands(ceoKey, now);
@@ -226,6 +234,7 @@ export class StallWatch {
           title: quiet.brief.item.title,
           holder: quiet.roleKey,
           minutes: Math.floor(quiet.quietMs / MINUTE),
+          news: new Date(quiet.news).toISOString(),
           why: quiet.why,
           ...(quiet.why === "ceo" ? { toldAt: quiet.asked!.created_at } : {}),
           ...(ceo === null && quiet.why !== "ceo" ? { noCeo: true } : {}),
@@ -243,31 +252,67 @@ export class StallWatch {
   }
 
   /**
-   * The open steps the stall rule finds stuck now, with the news they have been quiet since: the holder was asked and there
-   * has been no news a quiet interval after the question was shown (`quiet`), the question was not shown `capMinutes` after it
-   * was queued (`unseen`), or nobody's live session holds the step's role (`gone`). Only reads.
+   * The open steps the stall rule finds stuck now (`#judge`), with the news they have been quiet since: the CEO was told, or the
+   * holder was asked and there has been no news a quiet interval after the question was shown (`quiet`), the questions were not
+   * shown `capMinutes` after the first was queued (`unseen`), or nobody's live session holds the step's role (`gone`). Only reads.
    */
   stuck(): { step: string; item: number; projectId: string; why: "quiet" | "unseen" | "gone"; since: string }[] {
     const settings = this.#settings();
     const now = this.#clock.now().getTime();
-    const quietMs = settings.quietMinutes * MINUTE;
+    const activity = new Map<string, SessionActivity>();
+    const gone = new Map<string, boolean>();
+    const look: Look = {
+      activityOf: (roleKey) => activity.get(roleKey) ?? activity.set(roleKey, this.#activity(roleKey)).get(roleKey)!,
+      goneOf: (roleKey) => gone.get(roleKey) ?? gone.set(roleKey, this.#gone(roleKey)).get(roleKey)!,
+    };
     const stuck: ReturnType<StallWatch["stuck"]> = [];
     for (const step of this.#ledger.openSteps()) {
       try {
-        const quiet = this.#quiet(step, now, quietMs);
-        if (quiet === null) continue;
-        const asked = this.#asked(ASK, step.id, quiet.news);
-        const why = currentHolder(this.#db, quiet.roleKey) === null ? (this.#changingHands(quiet.roleKey, now) ? null : "gone")
-          : asked?.shown_at && now - Date.parse(asked.shown_at) >= quietMs ? "quiet"
-            : asked && asked.shown_at === null && this.#gone(quiet.roleKey) ? "gone"
-              : asked && asked.shown_at === null && now - Date.parse(asked.created_at) >= settings.capMinutes * MINUTE ? "unseen"
-                : null;
-        if (why !== null) stuck.push({ step: step.id, item: step.itemId, projectId: step.projectId, why, since: new Date(quiet.news).toISOString() });
+        const judged = this.#judge(step, now, settings, look);
+        if (!judged?.stuck) continue;
+        const why = judged.stuck;
+        stuck.push({
+          step: step.id, item: step.itemId, projectId: step.projectId,
+          why: why === "unheld" || why === "dead" ? "gone" : why === "unseen" ? "unseen" : "quiet",
+          since: new Date(judged.quiet.news).toISOString(),
+        });
       } catch {
         // What cannot be read is the pass's to report; the board shows it as not stuck.
       }
     }
     return stuck;
+  }
+
+  /** The stall rule for one open step, read by the pass that acts on it and by `stuck`, so the two never disagree. Only reads. */
+  #judge(step: WorkStep & { projectId: string }, now: number, settings: StallSettings, look: Look): Judgement | null {
+    const quietMs = settings.quietMinutes * MINUTE;
+    const quiet = this.#quiet(step, now, quietMs, settings);
+    if (quiet === null) return null;
+    const escalation = (why: Why, asked: Asked | null): Escalation => ({ ...quiet, why, asked });
+    const judged = (ask: RoleHolder | null, tell: Escalation | null, stuck: Why | null = tell?.why ?? null): Judgement => ({ quiet, ask, tell, stuck });
+    // The CEO was told for this news: still none for the step's cap after that, and the owner hears it.
+    const ceoTold = this.#asked(ASK_CEO, step.id, quiet.news);
+    if (ceoTold !== null) {
+      const due = now - Date.parse(ceoTold.created_at) >= this.capMinutes(step.projectId, step.node, settings) * MINUTE;
+      return judged(null, due ? escalation("ceo", ceoTold) : null, "ceo");
+    }
+    const holder = currentHolder(this.#db, quiet.roleKey);
+    // Nobody holds the role: nobody can answer a question, so the CEO is told of the step now it is quiet.
+    if (holder === null) return this.#changingHands(quiet.roleKey, now) ? judged(null, null) : judged(null, escalation("unheld", null));
+    // Every question for this news, withdrawn ones too, whoever it went to; the current holder's own counts for its answer.
+    const asks = this.#asks(step.id, quiet.news);
+    const mine = asks.filter((one) => !UNSENT_STATES.has(one.status) && one.generation === holder.generation && one.session === holder.sessionId).at(-1);
+    // Not asked yet, or only an earlier holder was: the current one is asked before anyone hears it did not answer.
+    const cap = this.capMinutes(step.projectId, step.node, settings) * MINUTE;
+    const ask = mine === undefined && (quiet.quietMs >= cap || look.activityOf(quiet.roleKey) !== "running") ? holder : null;
+    if (mine !== undefined && mine.shown_at !== null) return judged(null, now - Date.parse(mine.shown_at) >= quietMs ? escalation("quiet", mine) : null);
+    // The questions since the last one shown went unshown: counted from the first of them, whoever held the role.
+    const lastShown = asks.map((one) => one.shown_at !== null).lastIndexOf(true);
+    const unseen = asks[lastShown + 1];
+    // A process proven gone will never show the question: no reason to wait for the cap.
+    if (mine !== undefined && look.goneOf(quiet.roleKey)) return judged(ask, escalation("dead", mine));
+    if (unseen !== undefined && now - Date.parse(unseen.created_at) >= settings.capMinutes * MINUTE) return judged(ask, escalation("unseen", unseen));
+    return judged(ask, null);
   }
 
   /**
@@ -276,6 +321,7 @@ export class StallWatch {
    * write. Answers the CEO's message ids and the owner's steps.
    */
   tellProblems(): { ceo: string[]; owner: string[] } {
+    this.#tellTakeovers();
     const told = { ceo: [] as string[], owner: [] as string[] };
     const rows = this.#db.all<{ event: number; step: string; text: string }>(
       `SELECT e.event_id AS event, json_extract(e.evidence_json, '$.step') AS step, json_extract(e.evidence_json, '$.problem') AS text
@@ -325,11 +371,46 @@ export class StallWatch {
     return told;
   }
 
+  /**
+   * An item whose pull request another item took over, kept because somebody had worked on it (`WORK_PR_TAKEN`): its project's
+   * CTO is told once, while the item is open. Told means shown or on its way: a row withdrawn first is followed by another.
+   */
+  #tellTakeovers(): void {
+    const taken = this.#db.all<{ event: number; item: string; by: string; pr: number; project: string | null }>(
+      `SELECT e.event_id AS event, json_extract(e.evidence_json, '$.item') AS item, json_extract(e.evidence_json, '$.by') AS by,
+              json_extract(e.evidence_json, '$.pr') AS pr, e.project_id AS project
+         FROM audit_events e
+        WHERE e.kind = 'WORK_PR_TAKEN'
+          AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.idempotency_key >= ? || e.event_id || ':' AND o.idempotency_key < ? || e.event_id || ';'
+                            AND o.status NOT IN ${UNSENT})
+        ORDER BY e.event_id`,
+      [TAKEN, TAKEN],
+    );
+    for (const row of taken) {
+      const item = this.#ledger.get(row.item);
+      if (item === null || item.state !== "open" || row.project === null) continue;
+      const text = [
+        `[work] ${row.item} "${item.title}" lost its PR #${row.pr}: ${row.by} took it over as its own result.`,
+        `${row.item} was worked on, so it stays open${item.open ? ` at ${item.open.id} (${item.node})` : ""} with its request, its parts and what waits for it, and has no PR now.`,
+        `Give it one with agentctl work done <step> <outcome> --set pr=<n>, move it with agentctl work move <step> <node>, or drop it with agentctl work drop ${row.item} --why "<one line>".`,
+      ].join("\n");
+      try {
+        const count = this.#db.get<{ n: number }>("SELECT COUNT(*) AS n FROM outbox WHERE idempotency_key >= ? AND idempotency_key < ?", [`${TAKEN}${row.event}:`, `${TAKEN}${row.event};`])!.n;
+        queueCtoNotice(this.#db, this.#outbox, item.projectId, (holder) => `${TAKEN}${row.event}:${holder.generation}:${holder.sessionId}:${count}`, { text, item: row.item });
+      } catch (error) {
+        this.#once(`taken:${row.event}`, `the CTO could not be told that ${row.item} lost its PR, which is tried again on the next tick: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+  }
+
   /** The step's news and how long it has been quiet, or null when it is not quiet now. */
-  #quiet(step: WorkStep & { projectId: string }, now: number, quietMs: number): Quiet | null {
+  #quiet(step: WorkStep & { projectId: string }, now: number, quietMs: number, settings: StallSettings): Quiet | null {
     if (step.againAt !== null && Date.parse(step.againAt) > now) return null;
-    if (this.#runs?.running(step.id) === true) return null;
-    const news = latest(step.startedAt, this.#ledger.headSeenAt(step.itemId), this.#runs?.lastEnd(step.id), step.againAt, this.#problemAt(step.id));
+    // A run that keeps writing is at work: it hides its step while its log grew within the step's cap, and that is news.
+    const output = this.#runs?.lastOutput?.(step.id) ?? null;
+    if (this.#runs?.running(step.id) === true &&
+      (output === null || now - Date.parse(output) < this.capMinutes(step.projectId, step.node, settings) * MINUTE)) return null;
+    const news = latest(step.startedAt, this.#ledger.headSeenAt(step.itemId), this.#runs?.lastEnd(step.id), step.againAt, this.#problemAt(step.id), output);
     if (now - news < quietMs) return null;
     // The engine's own steps are quiet only while their effect keeps failing, and the question says why; an ask sent waits for
     // the owner, who answers when he can, so only its due time speaks up.
@@ -368,10 +449,24 @@ export class StallWatch {
     )?.at ?? null;
   }
 
+  /** Every question for a step queued at or after its news, withdrawn ones too, oldest first. */
+  #asks(step: string, news: number): Asked[] {
+    return this.#db.all<Asked>(
+      `SELECT o.status, o.created_at, o.binding_generation AS generation, o.target_session_id AS session,
+              CASE WHEN o.status IN ('SENT','ACKED') THEN COALESCE(o.acked_at, o.sent_at, o.created_at) END AS shown_at
+         FROM outbox o
+        WHERE o.idempotency_key >= ? AND o.idempotency_key < ? AND o.created_at >= ?
+          AND json_valid(o.payload_json) AND EXISTS (SELECT 1 FROM json_each(o.payload_json, '$.steps') j WHERE j.value = ?)
+        ORDER BY o.created_at, o.rowid`,
+      [ASK, after(ASK), new Date(news).toISOString(), step],
+    );
+  }
+
   /** The latest row of `prefix` that names the step and was queued at or after its news, unless it never reached anyone. */
   #asked(prefix: string, step: string, news: number): Asked | null {
     return this.#db.get<Asked>(
-      `SELECT o.status, o.created_at, CASE WHEN o.status IN ('SENT','ACKED') THEN COALESCE(o.acked_at, o.sent_at, o.created_at) END AS shown_at
+      `SELECT o.status, o.created_at, o.binding_generation AS generation, o.target_session_id AS session,
+              CASE WHEN o.status IN ('SENT','ACKED') THEN COALESCE(o.acked_at, o.sent_at, o.created_at) END AS shown_at
          FROM outbox o
         WHERE o.idempotency_key >= ? AND o.idempotency_key < ? AND o.created_at >= ? AND o.status NOT IN ${UNSENT}
           AND json_valid(o.payload_json) AND EXISTS (SELECT 1 FROM json_each(o.payload_json, '$.steps') j WHERE j.value = ?)
@@ -380,48 +475,53 @@ export class StallWatch {
     ) ?? null;
   }
 
-  /** One question for all of one holder's quiet steps, each step's text again: the first may never have been shown. */
-  #ask(roleKey: string, holder: RoleHolder, steps: Quiet[], now: number): string | null {
-    const ids = steps.map((quiet) => quiet.step.id);
-    const head = [
-      `[work ask] No news for a while on ${steps.length === 1 ? `step ${ids[0]}` : `${steps.length} steps: ${ids.join(", ")}`}. For each, answer with one of:`,
-      "- its result: agentctl work done <step> <outcome> (the lines under each step)",
-      "- when to look again: agentctl work wait <step> --until <time> [--note \"<what it waits for>\"]",
-      "- what does not work: agentctl work problem <step> \"<what does not work>\"",
-      "Each step's text follows again, in case it never reached you.",
-    ].join("\n");
-    const section = (quiet: Quiet, body: string): string => `--- ${quiet.step.id}: no news for ${spent(quiet.quietMs)} ---\n${body}`;
-    const compose = (render: (quiet: Quiet) => string): string => [head, ...steps.map((quiet) => section(quiet, render(quiet)))].join("\n\n");
-    let text = compose((quiet) => renderStepBrief(quiet.brief));
-    for (const limit of REQUEST_CUTS) {
-      if (text.length <= MAX_BRIEF_CHARACTERS) break;
-      text = compose((quiet) => renderStepEssentials(quiet.brief, limit));
-    }
-    if (text.length > MAX_BRIEF_CHARACTERS) text = `${text.slice(0, MAX_BRIEF_CHARACTERS - 40)}\n… (cut; agentctl work show w<id> --full)`;
-    const first = steps[0]!.step;
-    const payload = { workStep: first.id, steps: ids, item: `w${first.itemId}`, project: first.projectId, node: first.node, text };
-    const key = `${ASK}${holder.generation}:${holder.sessionId}:${new Date(now).toISOString()}:${first.id}`;
-    try {
-      const queued = roleKey === roleKeyFor(Role.CEO)
-        ? enqueueCeoNotice(this.#outbox, { roleKey, bindingGeneration: holder.generation, sessionId: holder.sessionId }, { idempotencyKey: key, runId: null, payload })
-        : this.#outbox.enqueue({
-          idempotencyKey: key,
-          roleKey,
-          bindingGeneration: holder.generation,
-          targetSessionId: holder.sessionId,
-          runId: null,
-          kind: MessageKind.WORK_STEP,
-          payload,
-        });
-      if (queued.allowed) {
-        this.#failed.delete(`ask:${roleKey}`);
-        return queued.value.messageId;
+  /**
+   * The questions for one holder's quiet steps, a row for each, with the step's text again: the first may never have been
+   * shown. A row of its own lets the outbox withdraw it when its step closes or waits, and holds the step's whole text within
+   * 6,000 characters. The message ids queued.
+   */
+  #ask(roleKey: string, holder: RoleHolder, steps: Quiet[], now: number): string[] {
+    const queued: string[] = [];
+    for (const quiet of steps) {
+      const step = quiet.step;
+      const head = [
+        `[work ask] No news on ${step.id} for ${spent(quiet.quietMs)}. Answer with one of:`,
+        "- its result: agentctl work done <step> <outcome> (the lines below)",
+        "- when to look again: agentctl work wait <step> --until <time> [--note \"<what it waits for>\"]",
+        "- what does not work: agentctl work problem <step> \"<what does not work>\"",
+        "The step's text follows again, in case it never reached you.",
+      ].join("\n");
+      let text = `${head}\n\n${renderStepBrief(quiet.brief)}`;
+      for (const limit of REQUEST_CUTS) {
+        if (text.length <= MAX_BRIEF_CHARACTERS) break;
+        text = `${head}\n\n${renderStepEssentials(quiet.brief, limit)}`;
       }
-      this.#once(`ask:${roleKey}`, `a question about quiet steps could not be queued for ${roleKey}, which is tried again on the next tick: ${queued.message}`);
-    } catch (error) {
-      this.#once(`ask:${roleKey}`, `a question about quiet steps could not be queued for ${roleKey}, which is tried again on the next tick: ${error instanceof Error ? error.message : String(error)}`);
+      if (text.length > MAX_BRIEF_CHARACTERS) text = `${text.slice(0, MAX_BRIEF_CHARACTERS - 40)}\n… (cut; agentctl work show w${step.itemId} --full)`;
+      const payload = { workStep: step.id, steps: [step.id], item: `w${step.itemId}`, project: step.projectId, node: step.node, text };
+      const key = `${ASK}${holder.generation}:${holder.sessionId}:${new Date(now).toISOString()}:${step.id}`;
+      try {
+        const enqueued = roleKey === roleKeyFor(Role.CEO)
+          ? enqueueCeoNotice(this.#outbox, { roleKey, bindingGeneration: holder.generation, sessionId: holder.sessionId }, { idempotencyKey: key, runId: null, payload })
+          : this.#outbox.enqueue({
+            idempotencyKey: key,
+            roleKey,
+            bindingGeneration: holder.generation,
+            targetSessionId: holder.sessionId,
+            runId: null,
+            kind: MessageKind.WORK_STEP,
+            payload,
+          });
+        if (enqueued.allowed) {
+          this.#failed.delete(`ask:${roleKey}`);
+          queued.push(enqueued.value.messageId);
+        } else {
+          this.#once(`ask:${roleKey}`, `a question about a quiet step could not be queued for ${roleKey}, which is tried again on the next tick: ${enqueued.message}`);
+        }
+      } catch (error) {
+        this.#once(`ask:${roleKey}`, `a question about a quiet step could not be queued for ${roleKey}, which is tried again on the next tick: ${error instanceof Error ? error.message : String(error)}`);
+      }
     }
-    return null;
+    return queued;
   }
 
   /** One notification to the CEO for the steps whose holders did not answer, cannot be shown the question, or are none. */

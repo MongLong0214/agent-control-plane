@@ -1,0 +1,17 @@
+repository: MongLong0214/agent-control-plane
+grade: build
+split: held_out
+title: "Ask again whether a dead session still blocks before telling the CEO"
+request: |-
+  During a planned CTO handover the CEO gets a CRITICAL_SYSTEM_FAILURE (SESSION_PROCESS_MISSING) about the old session although it was already released; three times in nine days, each time with nothing to repair. The doctor reads the sessions at its start and then probes for ten seconds or more, and the notice is built from that early reading.
+  Right before telling the CEO, read that session's state again with the doctor's own rules; if it no longer blocks, leave the finding out of the notice and out of startStall in health.json. A dead session that still holds a binding or unfinished work is told as before, once per episode, and other blocking findings of the same report are told as before.
+setup: pnpm install --frozen-lockfile --prefer-offline
+merged: 2026-12-29
+pr: 1631
+start: 39d6f9cf4f5c1d4f5e126a529a20026c73e3c50d
+answer: e6adc3e30b2cd320855105fee4ab098b9b17ea53
+grader:
+  files:
+    - tests/unit/a-dead-session-released-before-the-notice-is-not-told.test.ts
+  command: pnpm vitest run tests/unit/a-dead-session-released-before-the-notice-is-not-told.test.ts --maxWorkers=1
+  minutes: 10

@@ -15,6 +15,8 @@ export const RECALL_USAGE = `agentctl cto recall <words> [--who <who>[,<who>]] [
 agentctl cto recall --read <conversation>:<row> [--from <character>] [--project <id>]
   search the transcripts of the present CTO conversation, its predecessors and all their subagents. Every word
   must occur, in any case and width; quoted words stay together. Newest first, at most 12,000 characters.
+  When no row has every word, the rows with the most of them come first, then the newest: such a row holds
+  every quoted phrase and at least half of the other words, two at the least (so two words are both needed).
   --who: ${WHO.join(", ")}. The project is --project, else ACP_PROJECT_ID, else the present folder's.
 `;
 

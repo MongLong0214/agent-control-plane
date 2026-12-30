@@ -5,12 +5,6 @@ import { promisify } from "node:util";
 import { sha256 } from "../core/digest.ts";
 import { type Decision, deny, fail } from "../core/errors.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
-import {
-  WorktreeAction,
-  WriteOperation,
-  type GuardRequest,
-  type ManagedWriteGuard,
-} from "../guard/managed-write-guard.ts";
 import { canonical } from "../guard/workspace-probe.ts";
 
 const exec = promisify(execFile);
@@ -29,16 +23,29 @@ export interface GitResult {
   exitCode: number;
 }
 
-/** Complete authorization carried by each ACP-owned Git mutation. */
-export interface GuardedGitEffect {
-  readonly guard: ManagedWriteGuard;
-  readonly request: GuardRequest;
+/** The guard request a worktree mutation carries, by its shape alone: the guard module goes with the verification engine. */
+interface GitWorktreeRequest {
+  readonly operation: string;
+  readonly worktreeAction?: string | null;
+  readonly targetPath?: string | null;
 }
+
+/**
+ * Complete authorization carried by each ACP-owned Git mutation. Only the verification engine (step 4 deletes it) still
+ * makes one; the three worktree functions below go with it.
+ */
+export interface GuardedGitEffect {
+  readonly guard: { authorize(request: GitWorktreeRequest, effect: () => void | Promise<void>): Promise<Decision<void>> };
+  readonly request: GitWorktreeRequest;
+}
+
+const WorktreeAction = { ADD: "ADD", REMOVE: "REMOVE", PRUNE: "PRUNE" } as const;
+const WriteOperation = { GIT_WORKTREE: "GIT_WORKTREE" } as const;
 
 const authorizeGitMutation = async (
   authorization: GuardedGitEffect | undefined,
   expectedTarget: string,
-  expectedAction: WorktreeAction,
+  expectedAction: string,
   cwd: string,
   effect: () => Promise<GitResult>,
 ): Promise<Decision<void>> => {

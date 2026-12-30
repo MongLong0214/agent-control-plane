@@ -152,6 +152,7 @@ export interface PrObservation {
   draft: boolean;
   verdict: Verdict;
   log?: string;
+  failed?: readonly string[];
 }
 
 interface ItemRow {
@@ -601,15 +602,50 @@ export class WorkLedger {
   }
 
   /**
-   * A step the CEO holds, or an item at `ceo`, had no news after it was asked: one notice to the owner, a `tell_stuck`
-   * effect on that step. Answers whether this call recorded it.
+   * A stuck step the owner hears of: a `tell_stuck` effect on that open step, once for each news it was quiet since
+   * (`input.news`). A step keeps one such effect: newer news opens it again with the new input. Answers whether this call
+   * recorded it.
    */
-  tellStuck(step: string, input: Record<string, unknown>): boolean {
-    return this.#db.run(
-      `INSERT OR IGNORE INTO work_effects (step_id, kind, input_json, at)
-       SELECT id, 'tell_stuck', ?, ? FROM work_steps WHERE id = ? AND ended_at IS NULL`,
-      [JSON.stringify(input), this.#clock.nowIso(), step],
-    ).changes === 1;
+  tellStuck(step: string, input: Record<string, unknown> & { news: string }): boolean {
+    return this.#db.tx(() => {
+      if (!this.#db.get("SELECT 1 FROM work_steps WHERE id = ? AND ended_at IS NULL", [step])) return false;
+      const now = this.#clock.nowIso();
+      const row = this.#db.get<{ id: number; input_json: string }>("SELECT id, input_json FROM work_effects WHERE step_id = ? AND kind = 'tell_stuck'", [step]);
+      if (!row) {
+        this.#db.run("INSERT INTO work_effects (step_id, kind, input_json, at) VALUES (?, 'tell_stuck', ?, ?)", [step, JSON.stringify(input), now]);
+        return true;
+      }
+      if ((JSON.parse(row.input_json) as { news?: unknown }).news === input.news) return false;
+      this.#db.run("UPDATE work_effects SET state = 'pending', input_json = ?, at = ? WHERE id = ?", [JSON.stringify(input), now, row.id]);
+      return true;
+    });
+  }
+
+  /**
+   * A pull request whose `w<number>` names an open item that has another one: kept on the item, so the pass reads it again
+   * once the item has none, merged meanwhile or not.
+   */
+  noteNamedPr(item: ItemRef, pr: number): void {
+    const id = itemIdOf(item);
+    if (id === null) return;
+    this.#db.tx(() => {
+      const row = this.row(id);
+      if (!row) return;
+      const vars = JSON.parse(row.vars_json) as Record<string, unknown>;
+      const engine = (vars[ENGINE_VARS_KEY] ?? {}) as Record<string, unknown>;
+      const named = Array.isArray(engine["named"]) ? (engine["named"] as number[]) : [];
+      if (named.includes(pr)) return;
+      this.#db.run("UPDATE work_items SET vars_json = ? WHERE id = ?", [JSON.stringify({ ...vars, [ENGINE_VARS_KEY]: { ...engine, named: [...named, pr] } }), id]);
+    });
+  }
+
+  /** The pull requests open items of a repository with no pull request were named by (`noteNamedPr`). */
+  namedPrs(repositoryId: string): number[] {
+    return this.#db.all<{ pr: number }>(
+      `SELECT DISTINCT CAST(j.value AS INTEGER) AS pr FROM work_items i, json_each(i.vars_json, '$."$".named') j
+        WHERE i.repository_id = ? AND i.state = 'open' AND i.pr_number IS NULL ORDER BY pr`,
+      [repositoryId],
+    ).map((row) => row.pr);
   }
 
   /**
@@ -643,22 +679,41 @@ export class WorkLedger {
     });
   }
 
-  /** One `tell_late` for each open item whose due time has passed and that has none, on its latest step. The ids told. */
+  /**
+   * One `tell_late` for each open item whose due time has passed and that has none, on its latest step. An item that still
+   * waits for the items it comes after has no step of its own: its notice, `tell_late:w<id>`, is kept on the latest step of
+   * the nearest item it waits for, and names it in `item`. The ids told.
+   */
   recordLate(): number[] {
     return this.#db.tx(() => {
       const now = this.#clock.nowIso();
-      const late = this.#db.all<{ id: number; due_at: string; step: string }>(
+      const late = this.#db.all<{ id: number; due_at: string; step: string | null }>(
         `SELECT i.id, i.due_at, (SELECT s.id FROM work_steps s WHERE s.item_id = i.id ORDER BY s.rowid DESC LIMIT 1) AS step
            FROM work_items i
           WHERE i.state = 'open' AND i.due_at IS NOT NULL AND i.due_at <= ?
             AND NOT EXISTS (SELECT 1 FROM work_effects e JOIN work_steps s ON s.id = e.step_id WHERE s.item_id = i.id AND e.kind = 'tell_late')
+            AND NOT EXISTS (SELECT 1 FROM work_effects e WHERE e.kind = 'tell_late:w' || i.id)
           ORDER BY i.id`,
         [now],
       );
-      return late.filter((row) => row.step !== null && this.#db.run(
-        "INSERT OR IGNORE INTO work_effects (step_id, kind, input_json, at) VALUES (?, 'tell_late', ?, ?)",
-        [row.step, JSON.stringify({ item: `w${row.id}`, due: row.due_at }), now],
-      ).changes === 1).map((row) => row.id);
+      return late.filter((row) => {
+        const input = JSON.stringify({ item: `w${row.id}`, due: row.due_at });
+        if (row.step !== null) {
+          return this.#db.run("INSERT OR IGNORE INTO work_effects (step_id, kind, input_json, at) VALUES (?, 'tell_late', ?, ?)", [row.step, input, now]).changes === 1;
+        }
+        const host = this.#db.get<{ id: string }>(
+          `WITH RECURSIVE up(id, depth) AS (
+             SELECT needs_id, 1 FROM work_after WHERE item_id = ?
+             UNION SELECT a.needs_id, up.depth + 1 FROM work_after a JOIN up ON a.item_id = up.id WHERE up.depth < 64
+           )
+           SELECT s.id FROM up JOIN work_steps s ON s.item_id = up.id ORDER BY up.depth, s.rowid DESC LIMIT 1`,
+          [row.id],
+        );
+        // Nothing it waits for has a step yet: told once one has.
+        return host !== undefined && this.#db.run("INSERT OR IGNORE INTO work_effects (step_id, kind, input_json, at) VALUES (?, ?, ?, ?)", [
+          host.id, `tell_late:w${row.id}`, input, now,
+        ]).changes === 1;
+      }).map((row) => row.id);
     });
   }
 
@@ -860,7 +915,11 @@ export class WorkLedger {
 
   /** A pending effect that no longer says anything true (the step or item it was about ended first) is not carried out. */
   cancelEffect(id: number): Decision<number> {
-    return this.moveEffect(id, "pending", "cancelled");
+    return this.write(() => {
+      // A started one too: a send that failed is not repeated once what it says is no longer true.
+      const written = this.#db.run("UPDATE work_effects SET state = 'cancelled' WHERE id = ? AND state IN ('pending','started')", [id]);
+      return written.changes === 1 ? allow(ReasonCode.OK, id) : deny(ReasonCode.CONFLICT, `effect ${id} is not pending or started`, { effect: id });
+    });
   }
 
   // ---- reading ----------------------------------------------------------------------------------------------------
@@ -949,7 +1008,7 @@ export class WorkLedger {
       // A late item stays late when it moves: its notice is the runner's to drop if the item ended first.
       this.#db.run(
         `UPDATE work_effects SET state = 'cancelled'
-          WHERE state = 'pending' AND step_id IN (SELECT id FROM work_steps WHERE item_id = ?) AND kind <> 'tell_late'
+          WHERE state = 'pending' AND step_id IN (SELECT id FROM work_steps WHERE item_id = ?) AND kind NOT LIKE 'tell_late%'
             AND NOT (kind IN ('tell_done','tell_dropped','close_issue') AND ? <> 'open')`,
         [id, item.state],
       );
@@ -1291,16 +1350,35 @@ export class WorkLedger {
     );
     if (!other) return;
     if (other.state === "open" && by !== null && other.origin?.startsWith("pr:")) {
-      this.apply(other.id, { type: "drop", why: `w${by} took over its PR ${pr}` });
-      this.#db.run(
-        `UPDATE work_effects SET state = 'cancelled'
-          WHERE kind = 'tell_dropped' AND state = 'pending' AND step_id IN (SELECT id FROM work_steps WHERE item_id = ?)`,
-        [other.id],
-      );
+      if (this.touched(other.id)) {
+        // Somebody worked on it: it keeps its request, parts and followers and goes on without the PR; its CTO is told.
+        this.#audit.record({ kind: "WORK_PR_TAKEN", projectId, evidence: { item: `w${other.id}`, by: `w${by}`, pr } });
+        this.change(other.id, projectId, `w${other.id}의 PR #${pr}을 w${by}가 가져갔습니다`);
+      } else {
+        this.apply(other.id, { type: "drop", why: `w${by} took over its PR ${pr}` });
+        this.#db.run(
+          `UPDATE work_effects SET state = 'cancelled'
+            WHERE kind = 'tell_dropped' AND state = 'pending' AND step_id IN (SELECT id FROM work_steps WHERE item_id = ?)`,
+          [other.id],
+        );
+      }
     } else if (other.state !== "dropped") {
       refuse(ReasonCode.CONFLICT, `PR ${pr} is already w${other.id}'s; one PR belongs to one item`, { item: `w${other.id}` });
     }
     this.#db.run("UPDATE work_items SET pr_number = NULL WHERE id = ?", [other.id]);
+  }
+
+  /**
+   * Whether anybody worked on an item: a result, a move or an edit closed one of its steps, it was split into parts, or another
+   * item comes after it.
+   */
+  private touched(id: number): boolean {
+    return this.#db.get(
+      `SELECT 1 WHERE EXISTS (SELECT 1 FROM work_steps WHERE item_id = ? AND ended_at IS NOT NULL AND (role_key IS NOT NULL OR outcome IN ('edited','moved')))
+          OR EXISTS (SELECT 1 FROM work_after WHERE needs_id = ?)
+          OR EXISTS (SELECT 1 FROM work_items c JOIN work_steps s ON s.id = c.split_step WHERE s.item_id = ?)`,
+      [id, id, id],
+    ) !== undefined;
   }
 
   private moveEffect(id: number, from: WorkEffect["state"], to: WorkEffect["state"]): Decision<number> {

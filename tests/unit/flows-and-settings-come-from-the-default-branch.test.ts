@@ -114,8 +114,8 @@ describe("flows and settings from the default branch", () => {
     expect(reports.every((problem) => problem.includes("its last good version stays in use"))).toBe(true);
     const items = w.ledger.list().filter((one) => one.origin?.startsWith("broken:"));
     expect(items.map((one) => [one.title, one.projectId, one.node])).toEqual([
-      [".agent-control-plane/flows/code.yaml of acme/widget does not read", "p1", "triage"],
       [".agent-control-plane/work.yaml of acme/widget does not read", "p1", "triage"],
+      [".agent-control-plane/flows/code.yaml of acme/widget does not read", "p1", "triage"],
     ]);
     // The last good settings stay too: a PR with no checks passes.
     const built = value(w.step("ci none stays", "straight"));

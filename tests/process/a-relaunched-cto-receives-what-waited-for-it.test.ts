@@ -31,7 +31,7 @@ const setup = (messages: number) => {
   const ids = Array.from({ length: messages }, (_, n) => {
     const queued = h.cp.outbox.enqueue({
       idempotencyKey: `waiting-${n}`, roleKey: CTO, bindingGeneration: binding.bindingGeneration, targetSessionId: binding.sessionId,
-      runId: null, kind: MessageKind.RUN_DISPATCH, payload: { instruction: `work ${n}` },
+      runId: null, kind: MessageKind.CTO_NOTICE, payload: { instruction: `work ${n}` },
     });
     if (!queued.allowed) throw new Error(queued.message);
     return queued.value.messageId;
