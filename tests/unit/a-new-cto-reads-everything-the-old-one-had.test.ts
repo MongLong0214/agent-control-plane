@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { afterAll, describe, expect, it } from "vitest";
@@ -210,6 +210,30 @@ describe("what the new CTO reads at a switch", () => {
     const gitFile = side(join(dir, "handover", OLD), "handover-git.md");
     expect(gitFile).toContain("and 5001 other local branch(es), 5000 of them without an upstream");
     expect(gitFile).toContain("branch feature-x: not pushed (no upstream)");
+  });
+
+  it("a worktree only a subagent worked in is named with its uncommitted files and unpushed commits; a clean one is not", async () => {
+    const dir = tempDir("acp-handover-beside-");
+    const work = checkout();
+    const add = (name: string): string => {
+      const at = join(dir, name);
+      git(work, "worktree", "add", "-q", "-b", name, at, "dev");
+      return realpathSync(at);
+    };
+    const changed = add("changed");
+    const committed = add("committed");
+    const clean = add("clean");
+    writeFileSync(join(changed, "parser.ts"), "half done\n");
+    writeFileSync(join(committed, "lexer.ts"), "done\n");
+    git(committed, "add", "-A");
+    git(committed, "commit", "-q", "-m", "lexer");
+    const path = join(dir, `${OLD}.jsonl`);
+    writeFileSync(path, transcriptLines([tool(at(Date.parse("2026-12-29T00:00:00Z"), 0), "toolu_g", "Bash", { command: `cd ${work} && git status` }, work)]));
+    const { document } = await buildHandover(input(dir, path), "/home/none");
+    expect(document).toContain(`- ${changed}: on changed; 1 uncommitted or untracked file(s), 0 commit(s) on no remote`);
+    expect(document).toContain(`- ${committed}: on committed; 0 uncommitted or untracked file(s), 1 commit(s) on no remote`);
+    expect(document).not.toContain(`- ${clean}:`);
+    expect(side(join(dir, "handover", OLD), "handover-git.md")).toContain("    ?? parser.ts");
   });
 
   it("a missing handoff and a source that cannot be read are said, not dropped", async () => {

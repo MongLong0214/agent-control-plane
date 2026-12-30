@@ -160,9 +160,15 @@ const ok = (answer: ExecResult): string | null => (answer.status === 0 ? answer.
 
 interface Branch { name: string; upstream: string; track: string }
 interface Checkout { root: string; branch: string | null; dirty: string[]; branches: Branch[]; remotes: string[]; folders: string[] }
+/** A worktree of a touched repository that the conversation never named, with work in it that is nowhere else. */
+interface Beside { root: string; branch: string | null; dirty: string[]; commits: number }
 
-/** Each touched folder that is a git checkout, read once by its root, with every GitHub repository it has as a remote. */
-export const checkoutsOf = (touched: Touched, run: HandoverExec): { checkouts: Checkout[]; unread: string[] } => {
+/**
+ * Each touched folder that is a git checkout, read once by its root, with every GitHub repository it has as a remote; and
+ * `beside`, the other worktrees of those repositories that hold uncommitted changes or commits on no remote. A subagent works
+ * in a worktree its CTO may never name in a command, and that work must not be missed at a switch.
+ */
+export const checkoutsOf = (touched: Touched, run: HandoverExec): { checkouts: Checkout[]; beside: Beside[]; unread: string[] } => {
   const roots = new Map<string, string[]>();
   const unread: string[] = [];
   // Shortest first, so a folder inside a checkout already found costs no git call.
@@ -192,9 +198,26 @@ export const checkoutsOf = (touched: Touched, run: HandoverExec): { checkouts: C
       remotes: [...new Set(remotes)], folders: roots.get(root) ?? [],
     });
   }
-  return { checkouts, unread };
+  const seen = new Set(roots.keys());
+  const beside: Beside[] = [];
+  for (const root of [...roots.keys()].sort()) {
+    const listed = ok(run("git", ["-C", root, "worktree", "list", "--porcelain"], { timeoutMs: 15_000 }));
+    for (const entry of (listed ?? "").split("\n\n")) {
+      const at = /^worktree (.+)$/m.exec(entry)?.[1];
+      if (at === undefined || seen.has(at) || /^bare$/m.test(entry) || !existsSync(at)) continue;
+      seen.add(at);
+      const status = run("git", ["-C", at, "status", "--porcelain=v1", "--untracked-files=all"], { timeoutMs: 60_000 });
+      const commits = run("git", ["-C", at, "rev-list", "--count", "HEAD", "--not", "--remotes"], { timeoutMs: 30_000 });
+      if (status.status !== 0 || commits.status !== 0) { unread.push(`git state of ${at}: ${(status.stderr || commits.stderr).trim().split("\n")[0] ?? "git failed"}`); continue; }
+      const one = { root: at, branch: /^branch refs\/heads\/(.+)$/m.exec(entry)?.[1] ?? null, dirty: status.stdout.split("\n").filter(Boolean), commits: Number(commits.stdout) };
+      if (one.dirty.length > 0 || one.commits > 0) beside.push(one);
+    }
+  }
+  return { checkouts, beside, unread };
 };
 
+const besideLine = (one: Beside): string =>
+  `- ${one.root}: on ${one.branch ?? "a detached HEAD"}; ${one.dirty.length} uncommitted or untracked file(s), ${one.commits} commit(s) on no remote (a worktree of the same repository that the old conversation did not name itself: a subagent's, or another session's)`;
 const branchLine = (one: Branch): string =>
   `branch ${one.name}: ${!one.upstream ? "not pushed (no upstream)" : one.track ? `${one.track} against ${one.upstream}` : `even with ${one.upstream}`}`;
 const unpushed = (one: Branch): boolean => !one.upstream || /ahead/.test(one.track);
@@ -325,7 +348,7 @@ export const buildHandover = async (input: HandoverInput, home: string): Promise
   const ledger = (() => { try { return input.ledger(); } catch (error) { return (error as Error).message; } })();
   if (typeof ledger === "string") unread.push(`the ledger could not be read (${ledger})`);
   const touched = read === null ? null : touchedBy(read, home);
-  const { checkouts, unread: gitUnread } = touched === null ? { checkouts: [], unread: [] } : checkoutsOf(touched, input.run);
+  const { checkouts, beside, unread: gitUnread } = touched === null ? { checkouts: [], beside: [], unread: [] } : checkoutsOf(touched, input.run);
   const prs = touched === null ? { open: [], lines: [], unread: [], repositories: 0 } : await pullRequestsNow(touched, checkouts, input.run, input.runAsync);
   unread.push(...gitUnread, ...prs.unread);
   const named = new Set(touched?.branches.keys() ?? []);
@@ -342,8 +365,9 @@ export const buildHandover = async (input: HandoverInput, home: string): Promise
     (read?.channel ?? []).filter((m) => m.principal === "acp").map((m) => `- ${m.at} ${m.messageId}:\n${block(m.text)}`));
   const prFile = aside("handover-pull-requests.md", "Every pull request the old conversation touched, as GitHub has it now", prs.lines);
   const inCheckout = (at: string | null): boolean => at !== null && checkouts.some((one) => [one.root, ...one.folders].some((dir) => at === dir || at.startsWith(`${dir}/`)));
-  const gitFile = aside("handover-git.md", "Every checkout the old conversation touched: all uncommitted files, the branches it made, pushed or stood on, the others counted",
+  const gitFile = aside("handover-git.md", "Every checkout the old conversation touched, and other worktrees of the same repositories with work in them: all uncommitted files, the branches it made, pushed or stood on, the others counted",
     [...checkouts.flatMap((one) => checkoutWhole(one, named)),
+      ...beside.flatMap((one) => [besideLine(one), ...one.dirty.map((file) => `    ${file}`)]),
       ...[...(touched?.branches ?? new Map<string, string | null>())].filter(([, at]) => !inCheckout(at)).map(([name, at]) => `- branch ${name} (named in ${at ?? "an unknown folder"}, not a checkout here now)`)]);
   aside("handover-timers.md", "Timers the old conversation had set (CronCreate; they end with its process)",
     read === null ? [] : timersOf(read).map((timer) => `- ${timer.id ?? "?"} "${timer.cron}"${timer.recurring ? " recurring" : " once"}, set ${timer.at}:\n${block(timer.prompt)}`));
@@ -387,7 +411,7 @@ export const buildHandover = async (input: HandoverInput, home: string): Promise
     ], Math.min(3_000, room()), "agentctl work list"), "None open.");
   part("Open now: pull requests", newestThatFit(prs.open, Math.min(2_000, room()), prFile), "None open.");
   const changed = checkouts.filter((one) => one.dirty.length > 0 || ownBranches(one, named).some(unpushed));
-  const briefs = changed.map((one) => checkoutBrief(one, named).join("\n"));
+  const briefs = [...changed.map((one) => checkoutBrief(one, named).join("\n")), ...beside.map(besideLine)];
   part("Open now: checkouts with uncommitted or unpushed work", newestThatFit(briefs, Math.min(5_000, room()), gitFile), "None: every checkout it touched is clean and pushed.");
   // Every word the owner typed stands whole and first in what is left; the last turns get what remains after it.
   const ownerLines = (read?.owner ?? []).map((m) => `- ${m.at}:\n${block(m.text)}`);

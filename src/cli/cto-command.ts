@@ -1815,8 +1815,10 @@ export const openHandoverStore = async (databasePath: string): Promise<HandoverS
     unfinished: (projectId) => withDb((db) => (db.prepare("SELECT * FROM cto_handovers WHERE project_id = ? AND finished_at IS NULL ORDER BY created_at")
       .all(projectId) as HandoverRow[]).map(handoverOf)),
     earlier: (projectId) => withDb((db) => {
-      const rows = db.prepare("SELECT * FROM cto_handovers WHERE project_id = ? ORDER BY created_at").all(projectId) as HandoverRow[];
-      return rows.map((row) => ({ conversation: row.conversation, from: rows.find((one) => one.next_conversation === row.conversation)?.moved_at ?? null, to: row.moved_at }));
+      // Every switch is a transfer of the role; those from before cto_handovers existed are recorded there alone.
+      const rows = db.prepare(`SELECT from_session_uuid AS conversation, to_session_uuid AS next, claimed_at AS at FROM canonical_entitlement_transfers
+        WHERE project_id = ? AND claimed_at IS NOT NULL ORDER BY claimed_at`).all(projectId) as Array<{ conversation: string; next: string; at: string }>;
+      return rows.map((row) => ({ conversation: row.conversation, from: rows.find((one) => one.next === row.conversation)?.at ?? null, to: row.at }));
     }),
   };
 };
