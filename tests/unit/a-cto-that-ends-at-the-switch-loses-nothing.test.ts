@@ -421,6 +421,11 @@ describe("what was written to the old conversation is told word for word, once, 
     });
     expect({ same: times("SAME-WORD"), copy: times("ONE-COPY") }).toEqual({ same: 2, copy: 1 });
   }, 60_000);
+
+  it("a message the old process had not taken in when it ended is named once, though its text is on no disk", async () => {
+    const { seen } = await after((w) => w.write({ type: "queue-operation", operation: "enqueue", timestamp: w.now(), sessionId: OLD }));
+    expect(seen.filter((text) => /ask the owner what it said/.test(text))).toHaveLength(1);
+  }, 60_000);
 });
 
 describe("a CTO that is started again in the same conversation", () => {

@@ -3,6 +3,7 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 
 import { describeJob, lastOf, subagentInTurn, tailOf } from "./handover-resume.ts";
 import { type Job, type Transcript, openJobs, readTranscriptFile, timersOf, transcriptFileLines } from "./handover-transcript.ts";
+import { unreadOwnerMessages, unreadOwnerLine } from "./handover-unread.ts";
 
 /**
  * Everything the new CTO reads at a switch (docs/prd/FLOW_ENGINE_PRD.md §9.2 B), put together by machine from the old
@@ -584,7 +585,13 @@ export const buildHandover = async (input: HandoverInput, home: string): Promise
   const handoffText = "text" in input.handoff ? input.handoff.text : null;
   const handoffFile = handoffText !== null && handoffText.length > HANDOFF_FIRST_CHARS ? aside("handover-handoff.md", "The old CTO's handoff, whole", [handoffText]) : null;
   const jobsFile = aside("handover-jobs.md", "What still runs in the old conversation, with each one's prompt or command and its last words", open.map((job) => describeJob(job, lastOf(job))));
-  const ownerFile = aside("handover-owner.md", "Every message the owner typed in the old conversation, oldest first", (read?.owner ?? []).map((m) => `- ${m.at}:\n${block(m.text)}`));
+  // What the owner typed while a turn ran and the old conversation had not taken in: only its time is on disk.
+  let lost: Array<{ at: string }> = [];
+  if (read !== null) { try { lost = unreadOwnerMessages(transcriptFileLines(input.transcript), input.projectId); } catch { /* the transcript was read above */ } }
+  const lostLines = lost.map((one) => unreadOwnerLine(one, false));
+  const ownerFile = aside("handover-owner.md", "Every message the owner typed in the old conversation, oldest first",
+    [...(read?.owner ?? []).map((m) => ({ at: m.at, line: `- ${m.at}:\n${block(m.text)}` })), ...lost.map((one, n) => ({ at: one.at, line: lostLines[n]! }))]
+      .sort((a, b) => a.at.localeCompare(b.at)).map((one) => one.line));
   const ceoFile = aside("handover-ceo.md", "Every owner and CEO message through Buzz, oldest first, answered or not", people.map(message));
   aside("handover-sessions.md", "Messages the old conversation exchanged with other sessions (SendMessage)",
     (read?.peers ?? []).map((m) => `- ${m.at} ${m.direction === "in" ? `from ${m.address}` : `to ${m.address}`}:\n${block(m.text)}`));
@@ -653,6 +660,7 @@ export const buildHandover = async (input: HandoverInput, home: string): Promise
   }
   part("Open now: owner and CEO messages without an answer", newestThatFit(unanswered.map(message), Math.min(10_000, room()), ceoFile),
     "None: every owner and CEO message it was shown has an answer.");
+  if (lostLines.length > 0) part("Open now: what the owner typed that the old conversation had not read", newestThatFit(lostLines, Math.min(2_000, room()), ownerFile), "");
   part("Open now: items and steps of the project (agentctl work)", typeof ledger === "string"
     ? [`The ledger could not be read; run \`agentctl work list --project ${input.projectId}\`.`]
     : newestThatFit(ledgerLines, Math.min(3_000, room()), ledgerFile), "None open.");

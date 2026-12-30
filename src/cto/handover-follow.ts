@@ -11,7 +11,8 @@ import { freshSocketOf } from "../runtime/cto-channel-launch.ts";
 import { roleConversation } from "./handover-notices.ts";
 import { SWITCH_EXPLAINS_MS } from "./handover-revive.ts";
 import { lastWordsOf, subagentInTurn, tailOf } from "./handover-resume.ts";
-import { type Job, type TaskEnd, type Transcript, betweenTurns, endOf, jobsOf, lastSentTo, readTranscriptFile } from "./handover-transcript.ts";
+import { type Job, type TaskEnd, type Transcript, betweenTurns, endOf, jobsOf, lastSentTo, readTranscriptFile, transcriptFileLines } from "./handover-transcript.ts";
+import { unreadOwnerLine, unreadOwnerMessages } from "./handover-unread.ts";
 
 /**
  * The daemon follows each CTO conversation the role moved away from (`cto_handovers`) by its transcript, never by asking
@@ -187,6 +188,7 @@ export class HandoverFollower {
     // What the owner or another session wrote to the old conversation after its handover was put together goes to the new CTO.
     if (transcript !== null && !this.#forwardWrittenAfter(row, roleKey, transcript, told)) return;
     if (!alive) {
+      if (transcript !== null && !this.#tellUnread(row, roleKey, told)) return;
       this.#closeTmux(row);
       this.#finish(row, "its process has ended");
       return;
@@ -232,6 +234,19 @@ export class HandoverFollower {
         `${before ? "while the role was moving to you, so it is not in your handover. It may have been answered there" : "after the role moved to you. Nothing is done about it there"}. ` +
         `Word for word:\n${m.text}`;
       if (!this.#notify(row, roleKey, told, key, text)) return false;
+    }
+    return true;
+  }
+
+  /**
+   * What the owner typed after the handover was written that no turn of the old conversation took in before its process
+   * ended: only its time is on disk, so that is told. What waited before is in the handover's first file.
+   */
+  #tellUnread(row: HandoverRow, roleKey: string, told: Set<string>): boolean {
+    for (const message of unreadOwnerMessages(transcriptFileLines(row.transcript!), row.project_id)) {
+      const key = `unread@${message.at}`;
+      if (told.has(key) || Date.parse(message.at) <= Date.parse(row.created_at)) continue;
+      if (!this.#notify(row, roleKey, told, key, `ACP handover: in the previous conversation ${row.conversation}, ${unreadOwnerLine(message, true).slice(2)}`)) return false;
     }
     return true;
   }
