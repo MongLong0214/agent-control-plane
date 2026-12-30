@@ -1,13 +1,19 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { closeSync, mkdirSync, openSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import type { ControlPlane } from "../app/control-plane.ts";
 import { type Decision, deny } from "../core/errors.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
 import type { AuthenticatedOperatorPeer } from "../daemon/daemon.ts";
 import { Role, roleKeyFor } from "../domain/types.ts";
+import { enqueueCeoNotice } from "../ceo/ceo-incident-notices.ts";
+import { currentHolder } from "../flow/step-delivery.ts";
 import { transferCanonicalEntitlementAudited } from "../registry/canonical-session-registry.ts";
 import { HandoverFollower } from "./handover-follow.ts";
+import { CtoReviver } from "./handover-revive.ts";
 import { processStartToken } from "./one-cto-per-project.ts";
 
 /**
@@ -55,12 +61,39 @@ export const ctoWorkMethods = (
   };
 };
 
-/** The follower on a timer: a pass every `intervalMs`, one at a time. Stopped before the database closes. */
+/** `agentctl cto relaunch <project> --apply`, from this build, in a process of its own, its output appended to a log. */
+const relaunchCto = (stateDir: string) => (projectId: string): number | null => {
+  const log = join(stateDir, `cto-revive-${projectId}.log`);
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  const out = openSync(log, "a", 0o600);
+  try {
+    const child = spawn(process.execPath, [fileURLToPath(new URL("../cli/agentctl.js", import.meta.url)), "cto", "relaunch", projectId, "--apply"],
+      { detached: true, stdio: ["ignore", out, out], env: process.env });
+    child.unref();
+    return child.pid ?? null;
+  } finally { closeSync(out); }
+};
+
+/**
+ * The follower and the reviver (a CTO whose process died is started again) on one timer: a pass every `intervalMs`, one at
+ * a time. Stopped before the database closes.
+ */
 export const startHandoverFollower = (
   cp: Pick<ControlPlane, "db" | "outbox">,
   stateDir: string,
   intervalMs = 15_000,
 ): { stop(): void; pass(): Promise<void> } => {
+  const gone = (pid: number): boolean => { try { process.kill(pid, 0); return false; } catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; } };
+  const reviver = new CtoReviver({
+    db: cp.db, stateDir, now: () => Date.now(), startToken: processStartToken, gone, relaunch: relaunchCto(stateDir),
+    tellCeo: (_projectId, key, text) => {
+      const ceo = currentHolder(cp.db, roleKeyFor(Role.CEO));
+      if (ceo === null) return;
+      enqueueCeoNotice(cp.outbox, { roleKey: roleKeyFor(Role.CEO), bindingGeneration: ceo.generation, sessionId: ceo.sessionId },
+        { idempotencyKey: key, runId: null, payload: { kind: "CTO_NOT_RESTARTED", text } });
+    },
+    report: (line) => { process.stderr.write(`${line}\n`); },
+  });
   const follower = new HandoverFollower({
     db: cp.db,
     outbox: cp.outbox,
@@ -80,7 +113,11 @@ export const startHandoverFollower = (
   let stopped = false;
   let running: Promise<void> = Promise.resolve();
   const pass = (): Promise<void> => {
-    running = running.then(() => (stopped ? undefined : follower.pass()));
+    running = running.then(async () => {
+      if (stopped) return;
+      await follower.pass();
+      reviver.pass();
+    });
     return running;
   };
   const timer = setInterval(() => void pass(), intervalMs);

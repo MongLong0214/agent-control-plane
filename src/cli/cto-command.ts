@@ -1,4 +1,4 @@
-import { spawn, spawnSync } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
@@ -14,7 +14,7 @@ import {
 import { residentWorkerCheckoutPath } from "../core/resident-allocation-paths.ts";
 import { daemonBuzzSigner } from "../outbox/ceo-buzz-signer.ts";
 import {
-  argvCarriesChannel, channelEmittedBy, channelLaunchArgs, confirmChannelStartup, ctoHandoffFile, ctoModelArgs, firstPromptFileOf, freshSocketOf,
+  argvCarriesChannel, channelEmittedBy, confirmChannelStartup, ctoCommandLine, ctoHandoffFile, ctoModelArgs, firstPromptFileOf, freshSocketOf,
   handoverPrompt, launchFolderTrust, tmuxChannelDriver, trustLaunchFolder,
 } from "../runtime/cto-channel-launch.ts";
 import { readHostProvisionerReason, recordedResidentExitStatus } from "../runtime/host-provisioner-reason.ts";
@@ -170,6 +170,8 @@ export interface HandoverStore {
   remove(conversation: string): void;
   finish(conversation: string, at: string, reason: string): void;
   unfinished(projectId: string): HandoverRecord[];
+  /** Every conversation the role moved away from, oldest first, with when it took the role and when it gave it up. */
+  earlier?(projectId: string): Array<{ conversation: string; from: string | null; to: string | null }>;
 }
 
 export interface CtoStateReader {
@@ -196,6 +198,8 @@ export interface CtoPorts {
   operator: CtoOperator;
   state: CtoStateReader;
   run: CtoExec;
+  /** The same without blocking, for reads that may go a few at a time (pull requests at a switch). */
+  runAsync?: (bin: string, args: readonly string[], options?: CtoExecOptions) => Promise<CtoExecResult>;
   /** The shared one-CTO process reader (`systemCtoProcessReader`): kernel argv, a table that fails closed. */
   ctoProcesses: CtoProcessReader;
   startToken(pid: number): string | null;
@@ -556,7 +560,7 @@ const withCtoModel = (resume: readonly string[]): string[] => {
   const rest: string[] = [];
   for (let i = 2; i < resume.length; i++) {
     const one = resume[i]!;
-    if ((one === "--model" || one === "--effort") && i + 1 < resume.length) { i++; continue; }
+    if ((one === "--model" || one === "--effort" || one === "--append-system-prompt") && i + 1 < resume.length) { i++; continue; }
     if (!one.startsWith("--model=") && !one.startsWith("--effort=")) rest.push(one);
   }
   return [...resume.slice(0, 2), ...ctoModelArgs(), ...rest];
@@ -568,12 +572,10 @@ const withCtoModel = (resume: readonly string[]): string[] => {
  */
 const writeCanonicalLauncher = (ports: CtoPorts, projectId: string, given: CanonicalLauncher, launchId?: string, historyBefore?: number): string[] => {
   const plan = { ...given, resume: withCtoModel(given.resume) };
-  const argv = [plan.claude,
-    ...channelLaunchArgs({
-      runtimeNode: runtimeNodeOf(ports), runtimeCli: runtimeCliOf(ports), projectId, keyFile: plan.keyFile, roomId: plan.roomId, stateDir: ports.stateDir,
-      ...(launchId ? { launchId } : {}), ...(historyBefore !== undefined ? { historyBefore } : {}),
-    }),
-    ...plan.resume];
+  const argv = ctoCommandLine(plan.claude, {
+    runtimeNode: runtimeNodeOf(ports), runtimeCli: runtimeCliOf(ports), projectId, keyFile: plan.keyFile, roomId: plan.roomId, stateDir: ports.stateDir,
+    ...(launchId ? { launchId } : {}), ...(historyBefore !== undefined ? { historyBefore } : {}),
+  }, plan.resume);
   // A window of a tmux server that is already running gets the server's environment, not this one's: the script sets the config
   // folder itself, so claude reads the one whose entries and transcripts this run checked.
   const configDir = ports.env["CLAUDE_CONFIG_DIR"] ?? "";
@@ -582,7 +584,12 @@ const writeCanonicalLauncher = (ports: CtoPorts, projectId: string, given: Canon
     // Whose work it is, inherited by every subagent, background job and Codex run of the session (load control reads it).
     `export ACP_PROJECT_ID=${quoteShell(projectId)}\n` +
     (configDir === "" ? "unset CLAUDE_CONFIG_DIR\n" : `export CLAUDE_CONFIG_DIR=${quoteShell(configDir)}\n`) +
-    `cd ${quoteShell(plan.cwd)} || exit 1\nexec ${argv.map(quoteShell).join(" ")}\n`, 0o700);
+    `cd ${quoteShell(plan.cwd)} || exit 1\n${argv.map(quoteShell).join(" ")}\n` +
+    // Claude's exit, bound to this launch: code 0 is a person ending it on purpose, anything else a death the daemon may
+    // answer by starting it again (src/cto/handover-revive.ts). Renamed into place whole.
+    `status=$?\numask 077\nrecord=$(mktemp ${quoteShell(`${join(ports.stateDir, `cto-exit-${projectId}.json`)}.XXXXXX`)}) && ` +
+    `printf '{"launch":"%s","exitCode":%d,"at":%d}\\n' ${quoteShell(launchId ?? "unknown")} "$status" "$(date +%s)" > "$record" && ` +
+    `mv -f "$record" ${quoteShell(join(ports.stateDir, `cto-exit-${projectId}.json`))}\nexit "$status"\n`, 0o700);
   return argv;
 };
 /** The launcher's recorded line, whatever version wrote it; null when there is none or it does not parse. */
@@ -1155,13 +1162,14 @@ const freshPlan = (ports: CtoPorts, record: CtoRecord): CtoStep[] => {
       const socket = optionOf(argv, "--messaging-socket-path");
       const text = ports.files.exists(handoffFile) ? ports.files.read(handoffFile).trim() : "";
       const since = live ? startedMsOf(role.snapshot, live.pid) : null;
-      const built = buildHandover({
+      const built = await buildHandover({
         projectId, oldConversation: old, newConversation: to, transcript,
         handoff: text.length > 0 ? { text, file: handoffFile } : { missing: ports.files.exists(handoffFile) ? `${handoffFile} is empty` : `the old CTO wrote no ${handoffFile}` },
         oldSocket: socket, oldPid: live?.pid ?? null, oldTmux: live?.tmux ?? null, folder,
         scratchpad: join(sessionTmpOf(ports, cwd, old), "scratchpad"),
         ledger: () => ports.state.ledger?.(projectId) ?? "the ledger reader is not available here",
-        run: ports.run as HandoverExec, now: new Date(ports.now()).toISOString(), since,
+        run: ports.run as HandoverExec, ...(ports.runAsync ? { runAsync: ports.runAsync } : {}), now: new Date(ports.now()).toISOString(), since,
+        earlier: (handovers.earlier?.(projectId) ?? []).filter((one) => one.conversation !== old),
       }, ports.home);
       const file = join(folder, "handover.md");
       ports.files.replace(file, built.document, 0o600);
@@ -1171,7 +1179,7 @@ const freshPlan = (ports: CtoPorts, record: CtoRecord): CtoStep[] => {
         tmux: resident ? finishingTmuxOf(old) : live ? paneOf(ports, live.pid, role.snapshot) : null,
         transcript, socket, open: built.open.map((job) => job.id), createdAt: new Date(ports.now()).toISOString(),
       });
-      return ok({ handover: file, bytes: Buffer.byteLength(built.document), open: built.open.length, unread: built.unread });
+      return ok({ handover: file, chars: built.document.length, beside: built.files.map((one) => one.name), open: built.open.length, unread: built.unread });
     },
   }, {
     id: "handoff-aside",
@@ -1612,7 +1620,19 @@ export const runCtoCommand = async (args: readonly string[], ports: CtoPorts): P
   if (sub === "relaunch") {
     if (record.retiredAt) return refuse(ports, `project ${projectId} is retired`);
     if (record.kind === "none") return refuse(ports, `project ${projectId} has no CTO allocation or entitlement to relaunch`);
-    if (!flags.has("--fresh")) return executeCtoPlan(ports, { command: "relaunch", project: projectId, kind: record.kind }, relaunchPlan(ports, record), apply, rerun);
+    if (!flags.has("--fresh")) {
+      if (!apply) return executeCtoPlan(ports, { command: "relaunch", project: projectId, kind: record.kind }, relaunchPlan(ports, record), apply, rerun);
+      // A relaunch of the same conversation takes the project's one relaunch lock too: the daemon starting a dead CTO again
+      // and a person doing it at the same moment start one claude, and neither runs beside a switch.
+      const lock = new SingleInstanceLock(join(ports.stateDir, `cto-fresh-${projectId}.lock`));
+      const taken = lock.acquire(new Date(ports.now()).toISOString());
+      if (!taken.allowed) {
+        const holder = (taken.evidence["holder"] ?? null) as LockInfo | null;
+        ports.write({ command: "relaunch", project: projectId, alreadyRunning: holder === null ? null : { pid: holder.pid, since: holder.startedAt }, nothingChanged: true });
+        return holder === null ? 1 : 0;
+      }
+      try { return await executeCtoPlan(ports, { command: "relaunch", project: projectId, kind: record.kind }, relaunchPlan(ports, record), apply, rerun); } finally { lock.release(); }
+    }
     if (!record.conversation || !UUID.test(record.conversation)) return refuse(ports, `project ${projectId}'s CTO has no conversation to replace`);
     const header = { command: "relaunch", project: projectId, kind: record.kind, fresh: true };
     if (!apply) return executeCtoPlan(ports, header, freshPlan(ports, record), apply, rerun);
@@ -1806,6 +1826,10 @@ export const openHandoverStore = async (databasePath: string): Promise<HandoverS
     }),
     unfinished: (projectId) => withDb((db) => (db.prepare("SELECT * FROM cto_handovers WHERE project_id = ? AND finished_at IS NULL ORDER BY created_at")
       .all(projectId) as HandoverRow[]).map(handoverOf)),
+    earlier: (projectId) => withDb((db) => {
+      const rows = db.prepare("SELECT * FROM cto_handovers WHERE project_id = ? ORDER BY created_at").all(projectId) as HandoverRow[];
+      return rows.map((row) => ({ conversation: row.conversation, from: rows.find((one) => one.next_conversation === row.conversation)?.moved_at ?? null, to: row.moved_at }));
+    }),
   };
 };
 
@@ -1851,6 +1875,10 @@ export const createCtoPorts = async (input: {
   const runner = hostRunner(env);
   return {
     home, stateDir, databasePath: input.databasePath, env, operator: workSocketOperator(join(stateDir, "agentcpd.work.sock")), run: runner,
+    runAsync: (bin, args, options = {}) => new Promise((resolveRun) => {
+      execFile(bin, [...args], { encoding: "utf8", timeout: options.timeoutMs ?? 30_000, maxBuffer: 8_000_000, cwd: options.cwd, env: (options.env ?? env) as NodeJS.ProcessEnv },
+        (error, stdout, stderr) => resolveRun({ status: error ? (typeof error.code === "number" ? error.code : null) : 0, stdout: stdout ?? "", stderr: stderr ?? "" }));
+    }),
     state: await openCtoState(input.databasePath),
     handovers: await openHandoverStore(input.databasePath),
     ctoProcesses: systemCtoProcessReader(),

@@ -235,7 +235,7 @@ describe("relaunch --fresh with the two conversations overlapping", () => {
     expect(h.launched().at(-1)!).not.toContain("keep the render going");
   });
 
-  it("a 300 KB handoff is kept whole in the file the first prompt names", async () => {
+  it("a 300 KB handoff: its beginning in the first file the prompt names, the whole beside it", async () => {
     const big = `Goal line one\n${Array.from({ length: 6_000 }, (_, n) => `line ${n} ${"x".repeat(40)}`).join("\n")}\nTHE LAST LINE`;
     expect(Buffer.byteLength(big)).toBeGreaterThan(290_000);
     const h = host({ handoff: big });
@@ -244,7 +244,9 @@ describe("relaunch --fresh with the two conversations overlapping", () => {
     const file = join(h.stateDir, "handover", OLD, "handover.md");
     expect(prompt).toContain(`Read all of ${file} before anything else`);
     expect(prompt).not.toContain("Goal line one");
-    expect(readFileSync(file, "utf8")).toContain(big);
+    expect(readFileSync(file, "utf8")).toContain("Goal line one");
+    expect(readFileSync(file, "utf8").length).toBeLessThanOrEqual(40_000);
+    expect(readFileSync(join(h.stateDir, "handover", OLD, "handover-handoff.md"), "utf8")).toContain(big);
     expect(statSync(file).mode & 0o777).toBe(0o600);
   });
 
