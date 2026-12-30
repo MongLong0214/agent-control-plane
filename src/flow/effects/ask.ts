@@ -82,8 +82,8 @@ const HELPER = [
 
 export const askHandler = ({ stateDir, hermes, ledger }: {
   stateDir: string;
-  /** The `hermes` program; tests give a fake one. */
-  hermes: string;
+  /** The `hermes` program, read each time a question goes; tests give a fake one. */
+  hermes: string | (() => string);
   ledger: Pick<WorkLedger, "get">;
 }): EffectHandler => ({
   async run(effect: EngineEffect): Promise<EffectOutcome> {
@@ -110,7 +110,7 @@ export const askHandler = ({ stateDir, hermes, ledger }: {
       if (Math.abs(bootTime() - sending.boot) > BOOT_SLACK_MS) {
         // The Mac stopped after the helper started: whether it went cannot be known, and one too many is better than none.
         for (const name of ["pid", "out.log"]) rmSync(join(dir, name), { force: true });
-        return send(dir, hermes, true, effect);
+        return send(dir, typeof hermes === "string" ? hermes : hermes(), true, effect);
       }
       const pid = existsSync(join(dir, "pid")) ? Number(readFileSync(join(dir, "pid"), "utf8").split(" ")[0]) : null;
       if (pid !== null && Number.isSafeInteger(pid) && pid > 0) {
@@ -124,11 +124,11 @@ export const askHandler = ({ stateDir, hermes, ledger }: {
       }
       if (Date.now() - sending.at < START_GRACE_MS) return { wait: {} };
       // It never wrote its pid, so it never ran hermes.
-      return send(dir, hermes, sending.again, effect);
+      return send(dir, typeof hermes === "string" ? hermes : hermes(), sending.again, effect);
     }
     // Nothing went yet and the step closed meanwhile: it is not asked.
     if (!effect.stepOpen) return { settle: { kept: { skipped: "the step closed before the question was sent" } } };
-    return send(dir, hermes, false, effect);
+    return send(dir, typeof hermes === "string" ? hermes : hermes(), false, effect);
   },
 });
 

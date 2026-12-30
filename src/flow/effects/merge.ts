@@ -9,7 +9,8 @@ import { matchesGlob, repositoryOf, type EngineGitHub, type MergeMethod } from "
  * The `merge` step (docs/prd/FLOW_ENGINE_PRD.md §8, §13.12). It reads the pull request first, every time, so a merge a stop cut
  * short is known by what GitHub shows. It merges only the head whose checks pass now (the §8 table read again for it) and, when
  * the step came from `ci`, only the commit CI passed, through `--match-head-commit`. The result is read from the pull request
- * afterwards, never from what `gh` said: merged; conflicting → `conflict`; anything else → `moved`, back to `ci`.
+ * afterwards, never from what `gh` said: merged; conflicting → `conflict`; anything else → `moved`, back to `ci`. While GitHub has
+ * not worked out whether it can merge (UNKNOWN), it is read again a few seconds later.
  *
  * A pull request that changes a path of the repository's `high` list and is not `high` yet becomes `high` here and goes back
  * through `ci` to its review: the engine raises risk by itself and never lowers it.
@@ -43,11 +44,14 @@ export const mergeHandler = ({ db, ledger, settings, github }: {
     if (!effect.stepOpen || !stillOpen()) return { settle: { kept: { skipped: "the step closed before the merge" } } };
     if (pull.mergeable === "CONFLICTING") return result("conflict", `${where} conflicts with ${pull.baseRefName}`, pull.headRefOid);
     const project = settings(repo.checkout);
-    const verdict = ciVerdict(pull, { ciNone: project.ci === "none" }).verdict;
-    if (verdict !== "pass") return result("moved", `CI is ${verdict} on ${pull.headRefOid}, so it was not merged`, pull.headRefOid);
     if (passed !== null && pull.headRefOid !== passed) {
       return result("moved", `${pull.headRefOid} was pushed after ${passed} passed, so it was not merged`, pull.headRefOid);
     }
+    // GitHub works out whether a pull request can merge again each time its base moves: while it has not, it is read again.
+    const unknown = pull.mergeable === "UNKNOWN";
+    const verdict = ciVerdict(unknown ? { ...pull, mergeable: "MERGEABLE" } : pull, { ciNone: project.ci === "none" }).verdict;
+    if (verdict !== "pass") return result("moved", `CI is ${verdict} on ${pull.headRefOid}, so it was not merged`, pull.headRefOid);
+    if (unknown) return { wait: {} };
 
     if (ledger.get(effect.itemId)?.vars["risk"] !== "high") {
       const files = await github.files(repo.owner, repo.name, pr, signal);

@@ -26,7 +26,7 @@ const PASS_MS = 1_000;
 
 const messageOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
-type RunnerLedger = Pick<WorkLedger, "engineEffects" | "startEffect" | "settleEffect" | "cancelEngineEffect" | "recordProblem">;
+type RunnerLedger = Pick<WorkLedger, "engineEffects" | "startEffect" | "settleEffect" | "cancelEngineEffect" | "recordProblem" | "noteEffectFailing">;
 
 export class EffectRunner {
   readonly #ledger: RunnerLedger;
@@ -122,6 +122,7 @@ export class EffectRunner {
     if (this.#stopped && !("settle" in outcome)) return;
     if ("fail" in outcome) return this.#failed(effect, outcome.fail);
     if ("wait" in outcome) {
+      if (effect.input["failing"] !== undefined) this.#ledger.noteEffectFailing(effect.id, null);
       if (outcome.wait.problem !== undefined) this.#problem(effect, outcome.wait.problem);
       this.#notBefore.set(effect.id, { at: Date.now() + LOOK_AGAIN_MS, pause: 0 });
       return;
@@ -142,6 +143,11 @@ export class EffectRunner {
     const before = this.#notBefore.get(effect.id)?.pause ?? 0;
     const pause = Math.min(LAST_RETRY_MS, before === 0 ? this.#firstRetryMs : before * 2);
     this.#notBefore.set(effect.id, { at: Date.now() + pause, pause });
+    try {
+      if (effect.input["failing"] !== reason) this.#ledger.noteEffectFailing(effect.id, reason);
+    } catch {
+      /* what it failed with is said below either way */
+    }
     this.#problem(effect, `${effect.kind} for ${effect.stepId} failed and is tried again: ${reason}`);
   }
 

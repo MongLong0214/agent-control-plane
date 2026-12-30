@@ -18,8 +18,8 @@ export const createEngineEffects = ({ db, ledger, settings, stateDir, ghProgram,
   stateDir: string;
   /** No `gh` (and no `github`) merges and reviews nothing: a control plane that is not the daemon's has none to run. */
   ghProgram?: string | undefined;
-  /** No `hermes` asks the owner nothing. */
-  hermesProgram?: string | undefined;
+  /** The `hermes` an ask goes through, read when it is sent (`engineSettings.current().hermes`); none asks the owner nothing. */
+  hermesProgram?: string | (() => string) | undefined;
   /** A module whose `review` is the reviewer; `src/flow/review/index` by default. */
   reviewer?: string | Reviewer | undefined;
   github?: EngineGitHub;

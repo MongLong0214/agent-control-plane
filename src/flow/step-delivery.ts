@@ -4,7 +4,7 @@ import type { Db } from "../db/database.ts";
 import { Role, roleKeyFor } from "../domain/types.ts";
 import { MessageKind } from "../outbox/envelope.ts";
 import type { Outbox } from "../outbox/outbox.ts";
-import { renderStepBrief } from "./brief.ts";
+import { renderStepBrief, type StepBriefInput } from "./brief.ts";
 import { nodeOf, type Flow } from "./flow-file.ts";
 import { ENGINE_VARS_KEY } from "./flow-source.ts";
 import type { Flows, WorkLedger, WorkStep } from "./ledger.ts";
@@ -101,8 +101,11 @@ export class StepDelivery {
     return { enqueued, withdrawn };
   }
 
-  /** Queues `step` for its role's holder if no row of it names that holder; the message id, or null when nothing was queued. */
-  #deliver(step: WorkStep & { projectId: string }): string | null {
+  /**
+   * What a holder is shown of `step` and the role that holder is asked through: the step's role, or, for a step that cannot
+   * go on as it is (`problem`), the project's CTO or the CEO. Null for a step whose item is gone.
+   */
+  briefOf(step: WorkStep & { projectId: string }): { roleKey: string | null; problem: boolean; kind: string | null; input: StepBriefInput } | null {
     const item = this.#ledger.get(step.itemId);
     if (!item) return null;
     const lookup = this.#flows.flowFor(step.projectId, item.flow, item.repositoryId);
@@ -114,32 +117,45 @@ export class StepDelivery {
     const ctoKey = roleKeyFor(Role.PRIMARY_CTO, { projectId: step.projectId });
     const roleKey = problem === null ? step.roleKey
       : this.#db.get("SELECT 1 FROM assignments WHERE role_key = ? LIMIT 1", [ctoKey]) ? ctoKey : roleKeyFor(Role.CEO);
-    if (roleKey === null) return null;
-    const holder = currentHolder(this.#db, roleKey);
-    // No holder: the next one gets it.
-    if (holder === null || this.#addressed(step.id, holder, problem !== null)) return null;
-
     const task = node?.kind === "task" ? node : null;
     const engine = this.#engineVars(item.id);
-    const text = renderStepBrief({
-      step: { id: step.id, node: step.node },
-      item: { id: item.id, title: item.title, projectId: item.projectId, flow: item.flow, vars: item.vars, pr: item.pr, createdAt: item.createdAt },
-      projectName: this.#db.get<{ name: string }>("SELECT name FROM projects WHERE project_id = ?", [item.projectId])?.name ?? item.projectId,
-      declared: { in: task?.in ?? [], maybe: task?.maybe ?? [] },
-      outcomes: task === null ? [] : Object.keys(task.next),
-      brief: lookup.ok && problem === null ? lookup.brief(step.node)?.text ?? null : null,
-      tried: this.#tried(item.id),
-      leadsToCi: task === null || flow === null ? null : leadsToCi(flow, task.next),
-      edited: engine.edited === true,
-      unseen: engine.unseen === true,
-      problem: problem === null ? null : { text: problem, nodes: flow === null ? [] : [...Object.keys(flow.nodes), "ceo"] },
-      now: this.#clock.nowIso(),
-    });
+    return {
+      roleKey,
+      problem: problem !== null,
+      kind: node?.kind ?? null,
+      input: {
+        step: { id: step.id, node: step.node },
+        item: { id: item.id, title: item.title, projectId: item.projectId, flow: item.flow, vars: item.vars, pr: item.pr, createdAt: item.createdAt },
+        projectName: this.#db.get<{ name: string }>("SELECT name FROM projects WHERE project_id = ?", [item.projectId])?.name ?? item.projectId,
+        declared: { in: task?.in ?? [], maybe: task?.maybe ?? [] },
+        outcomes: task === null ? [] : Object.keys(task.next),
+        brief: lookup.ok && problem === null ? lookup.brief(step.node)?.text ?? null : null,
+        tried: this.#tried(item.id),
+        leadsToCi: task === null || flow === null ? null : leadsToCi(flow, task.next),
+        edited: engine.edited === true,
+        unseen: engine.unseen === true,
+        problem: problem === null ? null : { text: problem, nodes: flow === null ? [] : [...Object.keys(flow.nodes), "ceo"] },
+        now: this.#clock.nowIso(),
+      },
+    };
+  }
+
+  /** Queues `step` for its role's holder if no row of it names that holder; the message id, or null when nothing was queued. */
+  #deliver(step: WorkStep & { projectId: string }): string | null {
+    const brief = this.briefOf(step);
+    if (brief === null || brief.roleKey === null) return null;
+    const { roleKey, problem } = brief;
+    const holder = currentHolder(this.#db, roleKey);
+    // No holder: the next one gets it.
+    if (holder === null || this.#addressed(step.id, holder, problem)) return null;
+
+    const item = brief.input.item;
+    const text = renderStepBrief(brief.input);
     const payload = { workStep: step.id, item: `w${item.id}`, project: item.projectId, node: step.node, text };
-    const key = workStepKey(step.id, holder.generation, holder.sessionId, problem !== null);
+    const key = workStepKey(step.id, holder.generation, holder.sessionId, problem);
     return this.#db.tx(() => {
       // Read again in the queueing transaction: another pass may have addressed it since.
-      if (this.#addressed(step.id, holder, problem !== null)) return null;
+      if (this.#addressed(step.id, holder, problem)) return null;
       const queued = roleKey === roleKeyFor(Role.CEO)
         ? enqueueCeoNotice(this.#outbox, { roleKey, bindingGeneration: holder.generation, sessionId: holder.sessionId }, { idempotencyKey: key, runId: null, payload })
         : this.#outbox.enqueue({

@@ -631,12 +631,15 @@ describe("schema v63", () => {
     seed(db, tempDir("acp-ledger-v63-checkout-"));
     db.run("INSERT INTO audit_events (at, kind, evidence_json) VALUES (?, 'FIXTURE', '{}')", [NOW]);
     db.close();
-    // Take the file back to v62: without the four tables, with a v62 receipt in place of the v63 one.
+    // Take the file back to v62: without the work tables, with a v62 receipt in place of the v63 one.
     const raw = new Database(path);
     const guards = raw.prepare("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'schema_migrations'").all() as { sql: string }[];
+    const workTables = (raw.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'work\\_%' ESCAPE '\\'").all() as { name: string }[])
+      .map((table) => table.name);
+    raw.pragma("foreign_keys = OFF");
     raw.exec(`
       DROP INDEX work_steps_one_open;
-      DROP TABLE work_effects; DROP TABLE work_steps; DROP TABLE work_after; DROP TABLE work_items;
+      ${workTables.map((name) => `DROP TABLE ${name};`).join(" ")}
       DROP TRIGGER schema_migrations_insert_authority; DROP TRIGGER schema_migrations_no_delete; DROP TRIGGER schema_migrations_immutable;
       DELETE FROM schema_migrations WHERE version = 63;
       INSERT INTO schema_migrations (version, migration_id, checksum, applied_at)
@@ -660,6 +663,6 @@ describe("schema v63", () => {
     expect(shape(path)).toEqual(shape(freshPath));
     const after = rows(path, ["schema_migrations"]);
     expect(Object.fromEntries(Object.entries(after).filter(([name]) => !name.startsWith("work_")))).toEqual(v62);
-    expect(["work_items", "work_after", "work_steps", "work_effects"].map((name) => after[name])).toEqual([[], [], [], []]);
+    expect(workTables.map((name) => after[name])).toEqual(workTables.map(() => []));
   });
 });

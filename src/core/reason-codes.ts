@@ -383,13 +383,8 @@ export const ReasonCode = {
   SESSION_STOP_FAILED: "SESSION_STOP_FAILED",
 
   // --- buzz delivery -------------------------------------------------------
-  /** Configured policy identity is not proven equal to the wrapper's evaluated policy. */
-  BUZZ_SEND_POLICY_BINDING_UNVERIFIED: "BUZZ_SEND_POLICY_BINDING_UNVERIFIED",
-  /** The local send wrapper refused this signer; roster membership alone cannot release the hold. */
-  BUZZ_LOCAL_SEND_POLICY_REFUSED: "BUZZ_LOCAL_SEND_POLICY_REFUSED",
   /** The daemon signing identity is absent from the exact destination room. */
   BUZZ_SIGNER_NOT_REGISTERED: "BUZZ_SIGNER_NOT_REGISTERED",
-  BUZZ_SIGNER_MEMBERSHIP_UNVERIFIED: "BUZZ_SIGNER_MEMBERSHIP_UNVERIFIED",
   /**
    * An outbound Buzz message named no recipient, so nobody was addressed by it.
    *
@@ -408,17 +403,6 @@ export const ReasonCode = {
    * repeating the same send cannot change that.
    */
   BUZZ_MENTION_NOT_RESOLVED: "BUZZ_MENTION_NOT_RESOLVED",
-  /**
-   * The thread already holds the most replies one thread may hold (the owner's rule: 6). Refused
-   * before anything is signed; the poster summarizes the thread as a new top-level message.
-   */
-  BUZZ_THREAD_REPLY_CAP_REACHED: "BUZZ_THREAD_REPLY_CAP_REACHED",
-  /**
-   * The relay did not finish saying how many replies the thread holds (it refused the question,
-   * did not answer in time, or the connection went), so the reply was refused before anything
-   * was signed rather than risk exceeding the cap.
-   */
-  BUZZ_THREAD_REPLY_COUNT_UNAVAILABLE: "BUZZ_THREAD_REPLY_COUNT_UNAVAILABLE",
 
   // --- registries ----------------------------------------------------------
   MANIFEST_ACTIVATION_GRANT_CONSUMED: "MANIFEST_ACTIVATION_GRANT_CONSUMED",

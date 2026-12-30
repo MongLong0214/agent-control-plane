@@ -96,6 +96,21 @@ describe("the merge step", () => {
     expect(t.world.steps(item.id).at(-2)?.note).toBe("CI is fail on h1, so it was not merged");
   });
 
+  it("reads a pull request GitHub has not worked out yet again, and merges it on the one visit once it has", async () => {
+    const t = setup({ mergeable: "UNKNOWN" });
+    const item = toMerge(t.world);
+    // Each pass is a later look, as the runner makes every few seconds.
+    for (let look = 0; look < 5; look += 1) await t.runner().pass();
+    expect(t.merges()).toEqual([]);
+    expect(t.world.item(item.id).open?.node).toBe("merge");
+    expect(t.world.effects().find((effect) => effect.kind === "merge")?.state).toBe("started");
+    t.pull().mergeable = "MERGEABLE";
+    await t.runner().pass();
+    expect(t.merges()).toHaveLength(1);
+    expect(t.world.item(item.id)).toMatchObject({ state: "done", evidence: "pr:7" });
+    expect(t.world.steps(item.id).filter((step) => step.node === "merge")).toHaveLength(1);
+  });
+
   it("goes to sync on a conflict", async () => {
     const t = setup({ mergeable: "CONFLICTING" });
     const item = toMerge(t.world);

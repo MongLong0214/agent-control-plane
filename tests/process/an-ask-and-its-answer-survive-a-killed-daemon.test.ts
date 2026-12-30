@@ -42,7 +42,6 @@ const [mode, root] = process.argv.slice(2);
 const stateRoot = join(root, ".agent-control-plane");
 const config = {
   ...defaultConfig(stateRoot),
-  hermesProgram: process.env.FAKE_HERMES,
   adapters: [new HeadlessRuntimeDouble(systemClock, "claude"), new StartupAdapter(systemClock, "gpt")],
   ctoPreference: { provider: "claude", model: "scripted-cto", effort: null },
 };
@@ -54,6 +53,8 @@ if (mode === "seed") {
   const key = join(credentials, "github-app.private-key.pem");
   writeFileSync(key, generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs1", format: "pem" }), { mode: 0o600 });
   writeFileSync(join(credentials, "github-app.env"), ["GITHUB_APP_ID=4586878", "GITHUB_APP_INSTALLATION_ID=153553922", "GITHUB_APP_PRIVATE_KEY_PATH=" + key].join("\\n"), { mode: 0o600 });
+  // The one hermes setting, for notices and questions alike: the fake one.
+  writeFileSync(join(stateRoot, "settings.json"), JSON.stringify({ hermes: process.env.FAKE_HERMES }));
   const cp = new ControlPlane(config);
   const project = cp.projects.register({ name: "work-test", projectId: "p1" });
   if (!project.allowed) throw new Error(project.message);

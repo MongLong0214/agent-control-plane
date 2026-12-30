@@ -255,7 +255,11 @@ describe("a work item from add to done on what GitHub shows (PRD §6.6, §8, §1
     expect(item(at.root)).toEqual({ node: "end", state: "done", pr: 7, evidence: "pr:7" });
     expect(query<{ node: string; outcome: string | null }>(at.root, "SELECT node, outcome FROM work_steps WHERE item_id = 1 ORDER BY rowid"))
       .toEqual([{ node: "triage", outcome: "one" }, { node: "build", outcome: "ok" }, { node: "ci", outcome: "pass" }, { node: "merge", outcome: "merged" }]);
-    expect(query(at.root, "SELECT kind, state FROM work_effects ORDER BY id")).toEqual([{ kind: "merge", state: "done" }, { kind: "tell_done", state: "pending" }]);
+    // The engine's merge, done, and one notice for the owner not sent: this root has no hermes.
+    const effects = query<{ kind: string; state: string }>(at.root, "SELECT kind, state FROM work_effects ORDER BY id");
+    expect(effects.map((row) => row.kind)).toEqual(["merge", "tell_done"]);
+    expect(effects[0]!.state).toBe("done");
+    expect(["pending", "started"]).toContain(effects[1]!.state);
     expect(query<{ step: string }>(at.root, "SELECT json_extract(payload_json, '$.workStep') AS step FROM outbox WHERE kind = 'WORK_STEP' ORDER BY rowid").map((row) => row.step))
       .toEqual(["w1.1", "w1.2"]);
     const calls = ghCalls(at.state);

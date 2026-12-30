@@ -11,6 +11,7 @@ import type { Db } from "../db/database.ts";
  *
  *   ci: none          the project has no CI; a pull request with no checks passes
  *   cto: <project id> another project's CTO does this repository's work
+ *   clean: [<path>]   ignored paths, relative to the repository, the disk clean-up removes whatever their age
  *   high: [globs]     a pull request that changes a path matching one is reviewed before it merges (`DEFAULT_HIGH` without it)
  *
  * Read like a flow file: again when its mtime or size changes; one that does not read or parse keeps the last good one in
@@ -20,6 +21,7 @@ import type { Db } from "../db/database.ts";
 export interface WorkSettings {
   ci: "none" | null;
   cto: string | null;
+  clean: readonly string[];
   /** The paths whose change makes a pull request `high` risk; null for `DEFAULT_HIGH`. */
   high: readonly string[] | null;
 }
@@ -27,11 +29,12 @@ export interface WorkSettings {
 /** Database structure, data deletion and deployment code (the owner, 2026-12-30). */
 export const DEFAULT_HIGH: readonly string[] = Object.freeze(["**/migrations/**", "**/migrations.*", "**/schema.sql", "deploy/**"]);
 
-export const NO_SETTINGS: WorkSettings = Object.freeze({ ci: null, cto: null, high: null });
+export const NO_SETTINGS: WorkSettings = Object.freeze({ ci: null, cto: null, clean: Object.freeze([]), high: null });
 
 const schema = z.object({
   ci: z.literal("none").optional(),
   cto: z.string().trim().min(1).optional(),
+  clean: z.array(z.string().trim().min(1)).optional(),
   high: z.array(z.string().trim().min(1)).optional(),
 }).strict();
 
@@ -94,6 +97,7 @@ export class ProjectSettings {
     const good: WorkSettings = Object.freeze({
       ci: parsed.data.ci ?? null,
       cto: parsed.data.cto ?? null,
+      clean: Object.freeze(parsed.data.clean ?? []),
       high: parsed.data.high === undefined ? null : Object.freeze([...parsed.data.high]),
     });
     this.#cache.set(path, { ...stat, good });
