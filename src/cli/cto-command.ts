@@ -1346,7 +1346,7 @@ const freshPlan = (ports: CtoPorts, record: CtoRecord): CtoStep[] => {
  * What tmux says when the session or pane it is asked to close is not there: no such target, no server at all, or one that ended
  * just then (a server started after it gives the same pane number to somebody else's pane).
  */
-const TMUX_GONE = /can't find (?:session|pane|window)|no server running|server exited|lost server|error connecting to .*\((?:No such file or directory|Connection refused)\)/;
+const TMUX_GONE = /^(?:can't find (?:session|pane|window)|no server running|server exited|lost server|error connecting to .*\((?:No such file or directory|Connection refused)\)$)/m;
 
 /**
  * The processes holding any of `files` open for writing (only such a one is a job: another may be reading its log, a tail -f),
