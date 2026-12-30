@@ -9,7 +9,7 @@ import { Role, roleKeyFor } from "../domain/types.ts";
 import { advance, type Advance, type Input, type ItemState, type Verdict } from "./advance.ts";
 import { nodeOf } from "./flow-file.ts";
 import { ENGINE_VARS_KEY, type FlowLookup } from "./flow-source.ts";
-import { holderKorean, nodeKorean } from "./board.ts";
+import { fold, holderKorean, nodeKorean } from "./board.ts";
 import { closeIssueInput, rankBetween, RANK_GAP } from "./roadmap.ts";
 
 /** What the ledger needs of `FlowSource`. */
@@ -897,7 +897,8 @@ export class WorkLedger {
   /** One line of `work brief --since`, written in the transaction of the change it tells. */
   private change(itemId: number, projectId: string, line: string): void {
     const name = this.#db.get<{ name: string }>("SELECT name FROM projects WHERE project_id = ?", [projectId])?.name ?? projectId;
-    this.#db.run("INSERT INTO work_changes (item_id, project_id, at, line) VALUES (?, ?, ?, ?)", [itemId, projectId, this.#clock.nowIso(), `${name} ${line}`]);
+    // One line: a title, note or reason with a line break in it is folded.
+    this.#db.run("INSERT INTO work_changes (item_id, project_id, at, line) VALUES (?, ?, ?, ?)", [itemId, projectId, this.#clock.nowIso(), fold(`${name} ${line}`)]);
   }
 
   // ---- the roadmap ------------------------------------------------------------------------------------------------
