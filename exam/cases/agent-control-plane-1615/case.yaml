@@ -1,0 +1,18 @@
+repository: MongLong0214/agent-control-plane
+grade: build
+split: held_out
+title: "Start every Claude CTO on claude-opus-5-6 at xhigh"
+request: |-
+  Owner's instruction: every Claude CTO session runs claude-opus-5-6 at effort xhigh. Today a canonical relaunch copies --model and --effort from the running session, so a CTO on another model keeps it at every relaunch, and a resident CTO starts with --model opus.
+  Have one definition of the pair, `ctoModelArgs()`, used by both the canonical relaunch launcher and the resident launch: the launcher sets the pair once and drops any model or effort carried by the running argv (also `--model=x` forms and repeats), an earlier launcher record or a legacy launcher.
+  Export the pair's parts as CTO_CLAUDE_MODEL and CTO_CLAUDE_EFFORT beside ctoModelArgs(). A driven bootstrap CTO's Claude turn runs on the pair too while its session row keeps the model it was constituted with, and a session turn passes --effort when its handle names one.
+setup: pnpm install --frozen-lockfile --prefer-offline
+merged: 2026-12-22
+pr: 1615
+start: dd95ba4bf5abf386bfe9b73823020483222a74ff
+answer: e8ec744383eea7ddd1bdf8bfb73e93b3689c9b1c
+grader:
+  files:
+    - tests/unit/a-claude-cto-runs-on-the-cto-model.test.ts
+  command: pnpm vitest run tests/unit/a-claude-cto-runs-on-the-cto-model.test.ts --maxWorkers=1
+  minutes: 10

@@ -182,6 +182,7 @@ export const main = async (argv: string[]): Promise<number> => {
   // The flow engine's commands are every participant's, so they read no token either (PRD §12).
   if (command === "work") return runWorkCommand(rest, { socketPath: join(config.databasePath, "..", "agentcpd.work.sock"), stdout: process.stdout, stderr: process.stderr, readStdin: readAllStdin });
   if (command === "board") return runBoardCommand(rest, { socketPath: join(config.databasePath, "..", "agentcpd.work.sock"), stdout: process.stdout, stderr: process.stderr });
+  if (command === "exam") return (await import("./exam-command.ts")).runExamCommand(rest, { stateDir: join(config.databasePath, ".."), stdout: process.stdout, stderr: process.stderr });
 
   const owner = rest.includes("--owner");
   const args = command === "adopt" ? rest : rest.filter((arg) => arg !== "--owner");

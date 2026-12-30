@@ -1,0 +1,18 @@
+repository: MongLong0214/agent-control-plane
+grade: review
+split: practice
+title: "Quiet steps are asked about, the owner hears of ends"
+request: |-
+  Nothing may stand still unnoticed, and the owner hears of an end without a model being called.
+  A step without news for an hour is asked about once, all quiet steps of one holder in one message; a holder in the middle of a turn, or with a subagent at work, is not asked before the step's cap. No answer an hour after the question was shown: the CEO is told; a question that was never shown is told as a dead session or channel; what the CEO itself holds goes to the owner.
+  The owner gets one Telegram message each, through hermes send, for done, dropped, merged after a drop, stuck, and past its due time; a notice cut off by a restart goes out again.
+setup: pnpm install --frozen-lockfile --prefer-offline
+merged: 2026-12-30
+pr: 1648
+base: 51e97440532cdd02e354826600a4cef9186eccae
+start: 80f4d779
+answer: null
+grader:
+  files: [tests/unit/work-that-stands-still-is-heard-of.test.ts]
+  command: "pnpm vitest run tests/unit/work-that-stands-still-is-heard-of.test.ts --maxWorkers=1"
+  minutes: 10

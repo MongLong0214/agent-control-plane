@@ -219,6 +219,7 @@ const v63Sql = (): string => {
     schemaObjectDdl("INDEX", "work_steps_item", ddl),
     schemaObjectDdl("TABLE", "work_effects", ddl),
     ...["work_goals", "work_unlinked_prs", "work_board_sent", "work_changes"].map((table) => schemaObjectDdl("TABLE", table, ddl)),
+    schemaObjectDdl("TABLE", "harness_log", ddl),
   ].join("\n\n");
 };
 const v63: SchemaMigration = {

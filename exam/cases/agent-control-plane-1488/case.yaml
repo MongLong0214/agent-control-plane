@@ -1,0 +1,17 @@
+repository: MongLong0214/agent-control-plane
+grade: build
+split: practice
+title: "Continuation pages of pr_evidence_get list only new gaps"
+request: |-
+  pr_evidence_get on a pull request with many binary files takes thousands of continuation pages, because every page lists the same omitted-patch gaps again before the diff.
+  Make a continuation list only the gaps earlier pages have not listed yet (the signed cursor can carry what was already counted), put gaps that are not PATCH_OMITTED (comparison failures) first, and keep each page's gap list within a bounded budget. A 40-binary pull request should read in about ten pages.
+setup: pnpm install --frozen-lockfile --prefer-offline
+merged: 2026-11-22
+pr: 1488
+start: e9d6395753afb7a0cbe8766b2a606d8b4f08897a
+answer: 7c86d12bb67996615d93fe9a42f961da8c354318
+grader:
+  files:
+    - tests/unit/the-ceo-reads-a-pr-at-its-exact-head.test.ts
+  command: pnpm vitest run tests/unit/the-ceo-reads-a-pr-at-its-exact-head.test.ts --maxWorkers=1
+  minutes: 10
