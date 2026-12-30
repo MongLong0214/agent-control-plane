@@ -226,6 +226,9 @@ const v63Sql = (): string => {
     schemaObjectDdl("UNIQUE INDEX", "work_steps_one_open", ddl),
     schemaObjectDdl("INDEX", "work_steps_item", ddl),
     schemaObjectDdl("TABLE", "work_effects", ddl),
+    // A CTO conversation finishing after its role moved (§9.2).
+    schemaObjectDdl("TABLE", "cto_handovers", ddl),
+    schemaObjectDdl("INDEX", "cto_handovers_project", ddl),
     ...v63LoadSql(ddl),
     schemaObjectDdl("TABLE", "cto_questions", ddl),
     schemaObjectDdl("INDEX", "cto_questions_open", ddl),

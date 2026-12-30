@@ -4637,6 +4637,32 @@ CREATE TABLE IF NOT EXISTS work_effects (
 );
 
 -- ---------------------------------------------------------------------------
+-- cto_handovers  (FLOW_ENGINE_PRD §9.2, v63)
+--   A CTO conversation the role is moving or has moved away from, while its
+--   process finishes what it started. Written by `agentctl cto relaunch --fresh`
+--   before the new conversation starts (moved_at NULL), stamped when the role
+--   moves, followed by the daemon (src/cto/handover-follow.ts) until the old
+--   process ends (finished_at). The one-CTO check does not count its process.
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS cto_handovers (
+  conversation      TEXT PRIMARY KEY,
+  project_id        TEXT NOT NULL,
+  next_conversation TEXT NOT NULL,
+  pid               INTEGER,
+  start_token       TEXT,
+  tmux              TEXT,
+  transcript        TEXT NOT NULL,
+  socket            TEXT,
+  open_json         TEXT NOT NULL DEFAULT '[]',
+  told_json         TEXT NOT NULL DEFAULT '[]',
+  created_at        TEXT NOT NULL,
+  moved_at          TEXT,
+  finished_at       TEXT,
+  finish_reason     TEXT
+);
+CREATE INDEX IF NOT EXISTS cto_handovers_project ON cto_handovers(project_id) WHERE finished_at IS NULL;
+
+-- ---------------------------------------------------------------------------
 -- load_jobs, load_machine, load_settings, load_projects, load_changes  (FLOW_ENGINE_PRD §9.3, v63)
 --   `heavy` jobs and how they ended, one machine reading a minute, and the
 --   settings the CEO changes at run time (src/load/load-service.ts). Jobs and

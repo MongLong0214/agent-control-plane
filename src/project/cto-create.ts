@@ -8,7 +8,7 @@ import { generateSecretKey, getPublicKey } from "nostr-tools/pure";
 import { transcriptFolderOf } from "../buzz/session-transcript.ts";
 import { newRepositoryId } from "../core/ids.ts";
 import {
-  channelEmittedBy, channelLaunchArgs, confirmChannelStartup, ctoModelArgs, launchFolderTrust, tmuxChannelDriver,
+  channelEmittedBy, confirmChannelStartup, ctoCommandLine, ctoLauncherScript, ctoModelArgs, launchFolderTrust, tmuxChannelDriver,
 } from "../runtime/cto-channel-launch.ts";
 import type { ProjectFile } from "./project-file.ts";
 import { registerProjectWithoutRepository, type Rows } from "./project-id.ts";
@@ -321,13 +321,13 @@ export const createCto = async (file: ProjectFile, notes: string, io: CtoCreateI
           "--messaging-socket-path", join(stateDir, `cc-session-${projectId}.sock`), "--permission-mode", "bypassPermissions", ...(first ? [prompt] : [])],
         launchId,
       };
-      const argv = [claude, ...channelLaunchArgs({ runtimeNode, runtimeCli, projectId, keyFile, roomId, stateDir, launchId, ...(first ? { historyBefore: Math.floor(Date.now() / 1000) } : {}) }), ...plan.resume];
-      const configDir = env["CLAUDE_CONFIG_DIR"] ?? "";
-      writeWhole(launcherFile, `#!/bin/sh\n# cto-launch: ${JSON.stringify(plan)}\n`
-        + "unset ACP_OPERATOR_TOKEN ACP_OPERATOR_TOKEN_FILE ACP_MCP_TOKEN ACP_BUZZ_INGRESS_SECRET GH_TOKEN GITHUB_TOKEN\n"
-        + (configDir === "" ? "unset CLAUDE_CONFIG_DIR\n" : `export CLAUDE_CONFIG_DIR=${quote(configDir)}\n`)
-        + `export ACP_STATE_DIR=${quote(stateDir)}\nexport PATH="$PATH":${quote(join(home, ".local", "bin"))}\n`
-        + `cd ${quote(checkout)} || exit 1\nexec ${argv.map(quote).join(" ")}\n`, 0o700);
+      const argv = ctoCommandLine(claude, {
+        runtimeNode, runtimeCli, projectId, keyFile, roomId, stateDir, launchId, ...(first ? { historyBefore: Math.floor(Date.now() / 1000) } : {}),
+      }, plan.resume);
+      writeWhole(launcherFile, ctoLauncherScript({
+        record: plan, projectId, stateDir, cwd: checkout, argv, launchId, configDir: env["CLAUDE_CONFIG_DIR"] ?? "",
+        exports: [`export ACP_STATE_DIR=${quote(stateDir)}`, `export PATH="$PATH":${quote(join(home, ".local", "bin"))}`],
+      }), 0o700);
       const started = hasSession
         ? tmux(["new-window", "-d", "-P", "-F", "#{pane_id}", "-t", `=${session}:`, launcherFile])
         : tmux(["new-session", "-d", "-s", session, "-P", "-F", "#{pane_id}", launcherFile]);

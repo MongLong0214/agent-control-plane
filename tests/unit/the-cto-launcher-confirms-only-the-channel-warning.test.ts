@@ -11,10 +11,10 @@ import {
 
 /**
  * The owner allowed the CTO launcher to confirm one screen: Claude Code's development-channels warning for
- * exactly `server:acp-buzz-channel`, on a launch that carries that flag. Every row here is a way a
- * plausible implementation still presses something it should not: any dialog with a footer, the warning
- * for another channel list, the warning with a word changed, a warning that also lists a second channel,
- * a trust or permission prompt, or a keystroke repeated because the first one looked slow.
+ * exactly `server:acp-buzz-channel`, on a launch that carries that flag. The warning is recognised by its parts, so a
+ * reworded sentence still passes; every row here is a way a plausible implementation still presses something it should
+ * not: any dialog with a footer, the warning for another channel list, a warning whose selected option is not the
+ * local-development one, a warning also listing a second channel, a trust or permission prompt, or a repeated keystroke.
  */
 
 const RULE = "─".repeat(120);
@@ -74,13 +74,21 @@ describe("the one screen that may be confirmed", () => {
     ["a second channel listed", WARNING.replace("Channels: server:acp-buzz-channel", "Channels: server:acp-buzz-channel server:other"), "WARNING_OTHER_CHANNELS"],
     ["a different server", WARNING.replace("server:acp-buzz-channel", "server:something-else"), "WARNING_OTHER_CHANNELS"],
     ["a plugin entry", WARNING.replace("server:acp-buzz-channel", "plugin:telegram@claude-plugins-official"), "WARNING_OTHER_CHANNELS"],
-    ["a changed sentence", WARNING.replace("for local channel development only", "for production use"), "WARNING_ALTERED"],
     ["a changed confirm label", WARNING.replace("I am using this for local development", "Trust everything"), "WARNING_ALTERED"],
     ["the options swapped", WARNING.replace("1. I am using this for local development\n    2. Exit", "1. Exit\n    2. I am using this for local development"), "WARNING_ALTERED"],
-    ["extra text beside the warning", `${WARNING}\n  Never ask again`, "WARNING_ALTERED"],
-    ["no title", WARNING.replace("WARNING: Loading development channels", "Loading development channels"), "WARNING_ALTERED"],
+    ["no confirm footer yet", WARNING.replace("Enter to confirm · Esc to cancel", ""), "WARNING_ALTERED"],
   ])("does not treat %s as the warning it may confirm", (_name, screen, expected) => {
     expect(classifyScreen(screen)).toBe(expected);
+  });
+
+  it.each([
+    ["a changed sentence", WARNING.replace("for local channel development only", "for production use")],
+    ["extra text beside the warning", `${WARNING}\n  Never ask again`],
+    ["no title", WARNING.replace("WARNING: Loading development channels", "Loading development channels")],
+    ["a reworded warning of a new Claude Code", WARNING.replace("Do not use this option to run channels you have downloaded off the internet.", "Only load channels you wrote yourself.")
+      .replace("I am using this for local development", "Yes, I am using this for local development")],
+  ])("recognises the warning by its parts with %s", (_name, screen) => {
+    expect(classifyScreen(screen)).toBe("EXACT_WARNING");
   });
 });
 
@@ -106,7 +114,7 @@ describe("confirming, and only confirming", () => {
     ["a screen that never becomes anything", STARTING, "UNRECOGNIZED_SCREEN", "OTHER"],
     ["a blank terminal", "", "UNRECOGNIZED_SCREEN", "OTHER"],
     ["the warning for another channel list", WARNING.replace("server:acp-buzz-channel", "server:acp-buzz-channel server:other"), "WARNING_DIFFERS", "WARNING_OTHER_CHANNELS"],
-    ["the warning with altered text", WARNING.replace("is for local channel development only", "is fine"), "WARNING_DIFFERS", "WARNING_ALTERED"],
+    ["the warning with another selected option", WARNING.replace("I am using this for local development", "Trust everything"), "WARNING_DIFFERS", "WARNING_ALTERED"],
   ])("sends no key on %s, and reports it", async (_name, screen, failure, seen) => {
     const t = terminal(() => screen);
     const result = await confirmChannelStartup(t.driver, t.bounds);
@@ -141,7 +149,7 @@ describe("confirming, and only confirming", () => {
 
   it("presses nothing when a partial warning, then an exact one, is redrawn to altered text before the key: one exact snapshot does not authorize Enter", async () => {
     const half = WARNING.slice(0, WARNING.indexOf("Please use --channels to run a list") + "Please use --channels to run a list".length);
-    const altered = WARNING.replace("is for local channel development only", "is fine");
+    const altered = WARNING.replace("I am using this for local development", "Trust everything");
     const t = terminal((_pressed, tick) => (tick === 0 ? half : tick === 1 ? WARNING : altered));
     const result = await confirmChannelStartup(t.driver, t.bounds);
     expect(result).toMatchObject({ ok: false, failure: "WARNING_DIFFERS", screen: "WARNING_ALTERED", confirmed: false });

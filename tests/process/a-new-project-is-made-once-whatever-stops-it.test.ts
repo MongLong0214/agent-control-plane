@@ -26,7 +26,8 @@ const stopFakes = (root: string): void => {
   if (!existsSync(panes)) return;
   for (const pane of JSON.parse(readFileSync(panes, "utf8")) as Array<{ pid: number }>) {
     try {
-      process.kill(pane.pid, "SIGKILL");
+      // A pane is the launcher's shell and claude under it, in a group of their own.
+      process.kill(-pane.pid, "SIGKILL");
     } catch {
       // already gone
     }
