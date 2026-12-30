@@ -750,7 +750,8 @@ describe("a rollback installs one whole generation", () => {
     );
   });
 
-  it("puts the previous generation back at every post-stop failure point", async () => {
+  // It installs a generation once per failure point: 15 to 47 s here, 87 s on a slow GitHub runner.
+  it("puts the previous generation back at every post-stop failure point", { timeout: 180_000 }, async () => {
     const fixture = makeGenerationFixture("acp-rollback-recovery-");
     new Db(fixture.databasePath).close();
     probeDatabase(fixture.databasePath, "generation-a");
