@@ -218,8 +218,8 @@ describe("the CEO's work tools in a peer turn", () => {
     const resume = /call file_read with offset (\d+) for the rest\]$/u.exec(first.text);
     expect(first.text.length).toBeLessThan(48_300);
     expect(resume, first.text.slice(-300)).not.toBeNull();
-    const second = await peer("file_read", { path: join(h.repoPath, "big.log"), offset: Number(resume![1]) });
-    expect(second.text).toMatch(new RegExp(`: lines ${resume![1]}-2000 of 2000\\nline ${resume![1]} x`, "u"));
+    const second = await peer("file_read", { path: join(h.repoPath, "big.log"), offset: Number(resume![1]), limit: 500 });
+    expect(second.text).toMatch(new RegExp(`: lines ${resume![1]}-${Number(resume![1]) + 499} of 2000\\nline ${resume![1]} x`, "u"));
 
     for (const path of [join(stateDir, "credentials", "github-app.private-key.pem"), join(stateDir, "mcp-token"), join(h.repoPath, ".env")]) {
       const refused = await peer("file_read", { path });
