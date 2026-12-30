@@ -179,23 +179,16 @@ const startDaemon = async (input: {
 const configuredValues = (entries: readonly CanonicalEntry[]): string[] =>
   entries.flatMap((entry) => [entry.sessionUuid, entry.projectId, entry.buzzActorId]);
 
-describe("a configured canonical session's project must be registered before the claim door opens", () => {
-  it("refuses startup when the only configured entry names a project the registry does not hold", async () => {
+describe("a configured canonical session whose project is not registered is skipped, and the daemon still starts", () => {
+  it("starts with the claim door open when the only configured entry names a project the registry does not hold, and says so once", async () => {
     const outcome = await startDaemon({ entries: [FIRST], registeredProjects: [] });
 
     const diagnostics = `stdout:\n${outcome.stdout}\nstderr:\n${outcome.stderr}`;
-    expect(outcome.startupError?.message, diagnostics).toBe(
-      "ACP_CANONICAL_SESSIONS_JSON is invalid: entry 0 of 1 names a project that is not registered",
-    );
-    // The whole message, not merely the presence of the variable name: the point of this path's
-    // refusal shape is that an operator learns which entry to fix without the daemon printing any
-    // part of what they configured.
-    for (const value of configuredValues([FIRST])) {
-      expect(outcome.startupError?.message, `the refusal disclosed a configured value\n${diagnostics}`)
-        .not.toContain(value);
-    }
-    expect(outcome.stdout, diagnostics).not.toContain("canonical self-claim listener started");
-    expect(outcome.claimDoorOpenAtShutdown, diagnostics).toBe(false);
+    expect(outcome.startupError, diagnostics).toBeNull();
+    const line = "ACP_CANONICAL_SESSIONS_JSON: entry 0 of 1 skipped: it names a project that is not registered";
+    expect(outcome.stderr.split(line).length - 1, diagnostics).toBe(1);
+    // The report names the entry by its position, never by anything it holds.
+    for (const value of configuredValues([FIRST])) expect(outcome.stderr, diagnostics).not.toContain(value);
   }, 40_000);
 
   it("starts the daemon and opens the claim door when every configured entry names a registered project", async () => {
@@ -207,27 +200,23 @@ describe("a configured canonical session's project must be registered before the
     const diagnostics = `stdout:\n${outcome.stdout}\nstderr:\n${outcome.stderr}`;
     expect(outcome.startupError, diagnostics).toBeNull();
     expect(outcome.stdout, diagnostics).toContain("canonical self-claim listener started");
-    // Without this the refusals above would also pass against a daemon that never comes up at all.
     expect(outcome.claimDoorOpenAtShutdown, diagnostics).toBe(true);
+    expect(outcome.stderr, diagnostics).not.toContain("skipped");
   }, 40_000);
 
-  it("refuses a set whose second entry alone is unregistered, and reports that entry's index", async () => {
+  it("uses the registered first entry and skips the unregistered second, reporting that entry's index", async () => {
     const outcome = await startDaemon({
       entries: [FIRST, SECOND],
       registeredProjects: [FIRST.projectId],
     });
 
     const diagnostics = `stdout:\n${outcome.stdout}\nstderr:\n${outcome.stderr}`;
-    // The index is the entry's own position, not the first position: a refusal that always said
-    // `entry 0` would send an operator to the entry that is correct.
-    expect(outcome.startupError?.message, diagnostics).toBe(
-      "ACP_CANONICAL_SESSIONS_JSON is invalid: entry 1 of 2 names a project that is not registered",
-    );
-    for (const value of configuredValues([FIRST, SECOND])) {
-      expect(outcome.startupError?.message, `the refusal disclosed a configured value\n${diagnostics}`)
-        .not.toContain(value);
-    }
-    expect(outcome.stdout, diagnostics).not.toContain("canonical self-claim listener started");
-    expect(outcome.claimDoorOpenAtShutdown, diagnostics).toBe(false);
+    expect(outcome.startupError, diagnostics).toBeNull();
+    // The index is the entry's own position, not the first position: a report that always said `entry 0` would send an
+    // operator to the entry that is correct.
+    expect(outcome.stderr, diagnostics).toContain("ACP_CANONICAL_SESSIONS_JSON: entry 1 of 2 skipped: it names a project that is not registered");
+    for (const value of configuredValues([FIRST, SECOND])) expect(outcome.stderr, diagnostics).not.toContain(value);
+    expect(outcome.stdout, diagnostics).toContain("canonical self-claim listener started");
+    expect(outcome.claimDoorOpenAtShutdown, diagnostics).toBe(true);
   }, 40_000);
 });

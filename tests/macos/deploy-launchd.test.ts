@@ -319,7 +319,6 @@ if [[ "$target" == *"agentcpd.js" ]]; then
     "\${ACP_HERMES_EXECUTOR_RUNTIME_IDENTITY-}" "\${ACP_HERMES_GATEWAY_API_KEY-}" \\
     "\${ACP_REVIEWER_CODEX_HOME:-<unset>}" \\
     "\${ACP_HOST_PROJECT_PROVISIONER:-<unset>}" "\${ACP_BUZZ_ADMISSION_COMMAND:-<unset>}" >> "$ACP_LAUNCHER_ENV_LOG"
-  printf '%s' "\${ACP_BUZZ_SEND_POLICY_FILE-}" > "$ACP_LAUNCHER_POLICY_RAW"
   # The CommitLore pin (#246 B3), byte for byte. Its reader trims and splits the line above, which would
   # erase the difference between the newline security appends and a newline in the stored value. No
   # file means the variable was not exported.
@@ -356,8 +355,6 @@ exit 90
   const stdoutLog = join(home, ".agent-control-plane", "agentcpd.out.log");
   const lock = join(home, ".agent-control-plane", "agentcpd.lock");
 
-  const policyFile = join(home, "required-mentions.json");
-  writeFileSync(policyFile, "{}");
   return {
     home,
     bin,
@@ -371,13 +368,11 @@ exit 90
     env: {
       ...process.env,
       HOME: home,
-      ACP_BUZZ_SEND_POLICY_FILE: policyFile,
       PATH: `${bin}:${process.env["PATH"] ?? "/usr/bin:/bin"}`,
       ACP_LAUNCHCTL_LOG: launchLog,
       ACP_SECURITY_LOG: securityLog,
       ACP_LAUNCHER_ENV_LOG: launcherEnvLog,
       ACP_LAUNCHER_COMMITLORE_RAW: join(home, "launcher-commitlore.raw"),
-      ACP_LAUNCHER_POLICY_RAW: join(home, "launcher-policy.raw"),
       ACP_STATE_ADMIN_LOG: stateAdminLog,
       ACP_LAUNCHD_LOADED: loaded,
       ACP_LAUNCHD_BOOTOUT_PENDING: join(home, "launchd.bootout-pending"),
@@ -1568,24 +1563,4 @@ exec /bin/cp "$@"
     expect(existsSync(harness.launchLog), "the preflight refusal still called launchctl").toBe(false);
   });
 
-});
-
-it.each([{ command: "upgrade", policy: "/no-such-acp1202-policy" as string | undefined }])("an undeterminable Buzz send policy preserves an existing installation ($command, $policy)", ({ command, policy }) => {
-  const harness = makeHarness(); const appRoot = makeDisposableAppRoot();
-  const installed = runInstaller(installer, ["install", "--app-root", appRoot, "--node", harness.node], harness);
-  expect(installed.status, installed.stderr).toBe(0); expect(existsSync(harness.loaded)).toBe(true);
-  const runtime = join(appRoot, "dist", "bin", "node");
-  const before = { launcher: readFileSync(launcherPath(harness)), plist: readFileSync(plistPath(harness)),
-    runtime: readFileSync(runtime), launchLog: readFileSync(harness.launchLog), link: readlinkSync(currentLinkPath(harness)) };
-  if (policy === undefined) delete harness.env["ACP_BUZZ_SEND_POLICY_FILE"];
-  else harness.env["ACP_BUZZ_SEND_POLICY_FILE"] = policy;
-  const replacement = makeDisposableAppRoot();
-  const refused = runInstaller(installer, [command, "--app-root", replacement, "--node", harness.node], harness);
-  expect(readFileSync(harness.launchLog), "refusal must precede any launchd stop or other operation").toEqual(before.launchLog);
-  expect(readFileSync(launcherPath(harness)), "refusal must preserve the existing launcher").toEqual(before.launcher);
-  expect(readFileSync(plistPath(harness))).toEqual(before.plist);
-  expect(readFileSync(runtime)).toEqual(before.runtime);
-  expect(readlinkSync(currentLinkPath(harness))).toBe(before.link);
-  expect(existsSync(harness.loaded), "the original service must remain loaded").toBe(true);
-  expect(refused.status).not.toBe(0); expect(refused.stderr).toContain("ACP_BUZZ_SEND_POLICY_FILE");
 });
