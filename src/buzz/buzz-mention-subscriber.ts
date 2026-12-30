@@ -2557,6 +2557,7 @@ class BuzzMentionSubscription {
   #filters(
     since: number | null,
     page: { readonly limit: number | null; readonly until: number | null },
+    authors: readonly string[] = this.#authors(),
   ): Record<string, unknown>[] {
     const bounds: Record<string, unknown> = {};
     if (since !== null) bounds["since"] = since;
@@ -2575,7 +2576,6 @@ class BuzzMentionSubscription {
       ...bounds,
     }];
     // The owners' and the CEO's posts in these rooms: an untagged one addresses the room's CTO.
-    const authors = [...new Set([...this.#deps.ownerAuthors, ...this.#deps.ceoAuthors()])];
     if (authors.length > 0) {
       filters.push({
         kinds: [BUZZ_MENTION_KIND],
@@ -2703,24 +2703,34 @@ class BuzzMentionSubscription {
     return ACCEPTED;
   }
 
-  /** The live subscription, asked for pushes only (`limit: 0`), with the authors of now. */
-  #askLive(generation: number, since: number | null): void {
-    this.#live = { authors: this.#authorsKey(), since };
-    this.#send(generation, JSON.stringify(["REQ", this.#subscriptionId, ...this.#filters(since, { limit: 0, until: null })]));
+  /**
+   * The live subscription, asked for pushes only (`limit: 0`), with the authors of one read: the same ones are asked for and
+   * remembered, and only once the request is written.
+   */
+  #askLive(generation: number, since: number | null, authors: readonly string[] = this.#authors()): void {
+    this.#send(generation, JSON.stringify(["REQ", this.#subscriptionId, ...this.#filters(since, { limit: 0, until: null }, authors)]));
+    this.#live = { authors: [...authors].sort().join(","), since };
   }
 
-  #authorsKey(): string {
-    return [...new Set([...this.#deps.ownerAuthors, ...this.#deps.ceoAuthors()])].sort().join(",");
+  /** The owners and the CEO, as one read of the CEO finds them. */
+  #authors(): string[] {
+    return [...new Set([...this.#deps.ownerAuthors, ...this.#deps.ceoAuthors()])];
   }
 
   /**
    * The CEO changed, or was bound since the live subscription was asked: it is asked again under the same id, which the
    * relay takes as a replacement, so the new CEO's untagged posts are pushed live too. Nothing when the authors are the same.
+   * A request that cannot be written leaves nothing remembered and throws nothing: the next pass asks again.
    */
   refreshLiveAuthors(): void {
     const live = this.#live;
-    if (live === null || !this.#subscribed || !this.#isCurrent(this.#generation) || live.authors === this.#authorsKey()) return;
-    this.#askLive(this.#generation, live.since);
+    if (live === null || !this.#subscribed || !this.#isCurrent(this.#generation)) return;
+    try {
+      const authors = this.#authors();
+      if (live.authors !== [...authors].sort().join(",")) this.#askLive(this.#generation, live.since, authors);
+    } catch {
+      /* the next pass asks again */
+    }
   }
 
   /**

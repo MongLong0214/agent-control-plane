@@ -744,9 +744,11 @@ export class BuzzAdapter {
       // A compare-and-set on the claim: a row reclaimed or retargeted meanwhile stays eligible rather than marked sent.
       return this.outbox.markSent(message.messageId, message.claimToken).allowed ? "DELIVERED" : "FAILED";
     } catch (err) {
-      // The relay stored the post and did not resolve its recipient: the post is there, so it counts as sent, and what is
-      // wrong with the recipient is said once, with it. Sending it again would only post it again.
-      if (isAcpError(err) && err.reasonCode === ReasonCode.BUZZ_MENTION_NOT_RESOLVED && typeof err.evidence["eventId"] === "string") {
+      // The relay stored a CEO notice and did not resolve its recipient: the CEO reads the room, so it counts as sent, and
+      // what is wrong with the recipient is said once, with it. Any other kind goes to a CTO who is told only by the mention:
+      // it keeps its failure below, stays pending, and the watchdog reports it.
+      if (message.kind === MessageKind.CEO_NOTIFICATION && isAcpError(err) && err.reasonCode === ReasonCode.BUZZ_MENTION_NOT_RESOLVED &&
+        typeof err.evidence["eventId"] === "string") {
         const stored = err.evidence["eventId"];
         return this.db.tx(() => {
           this.outbox.recordAcceptedSend(message.messageId, destination);
