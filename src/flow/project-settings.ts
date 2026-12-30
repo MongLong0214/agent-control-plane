@@ -11,6 +11,8 @@ import type { Db } from "../db/database.ts";
  *
  *   ci: none          the project has no CI; a pull request with no checks passes
  *   cto: <project id> another project's CTO does this repository's work
+ *   setup: <command>  a shell line a review runs first in each fresh worktree, for example an install
+ *   review_minutes: N how long one review reproduction may run; 10 when absent
  *   clean: [<path>]   ignored paths, relative to the repository, the disk clean-up removes whatever their age
  *
  * Read like a flow file: again when its mtime or size changes; one that does not read or parse keeps the last good one in
@@ -20,6 +22,8 @@ import type { Db } from "../db/database.ts";
 export interface WorkSettings {
   ci: "none" | null;
   cto: string | null;
+  setup?: string | null;
+  reviewMinutes?: number | null;
   clean: readonly string[];
 }
 
@@ -28,6 +32,8 @@ export const NO_SETTINGS: WorkSettings = Object.freeze({ ci: null, cto: null, cl
 const schema = z.object({
   ci: z.literal("none").optional(),
   cto: z.string().trim().min(1).optional(),
+  setup: z.string().trim().min(1).optional(),
+  review_minutes: z.number().positive().optional(),
   clean: z.array(z.string().trim().min(1)).optional(),
 }).strict();
 
@@ -87,7 +93,13 @@ export class ProjectSettings {
       const issue = parsed.error.issues[0]!;
       return this.#problem(path, stat, `${path}: ${issue.path.join(".") || "settings"}: ${issue.message}`);
     }
-    const good: WorkSettings = Object.freeze({ ci: parsed.data.ci ?? null, cto: parsed.data.cto ?? null, clean: Object.freeze(parsed.data.clean ?? []) });
+    const good: WorkSettings = Object.freeze({
+      ci: parsed.data.ci ?? null,
+      cto: parsed.data.cto ?? null,
+      setup: parsed.data.setup ?? null,
+      reviewMinutes: parsed.data.review_minutes ?? null,
+      clean: Object.freeze(parsed.data.clean ?? []),
+    });
     this.#cache.set(path, { ...stat, good });
     return good;
   }
