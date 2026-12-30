@@ -86,6 +86,7 @@ import { PrReader } from "../flow/pr-reader.ts";
 import { ProjectSettings } from "../flow/project-settings.ts";
 import { StepDelivery, currentHolder } from "../flow/step-delivery.ts";
 import { WorkService } from "../flow/work-service.ts";
+import { LoadService } from "../load/load-service.ts";
 import type { DaemonFinalizationAuthorities } from "../daemon/finalizer.ts";
 
 export interface ControlPlaneConfig {
@@ -363,6 +364,8 @@ export class ControlPlane {
   /** Moves items on what GitHub shows; reads only once the daemon starts it. */
   readonly prReader: PrReader;
   readonly workService: WorkService;
+  /** `heavy` jobs: which start now (PRD §9.3); samples the machine only once the daemon starts it. */
+  readonly loadService: LoadService;
 
   /**
    * The evidence writer capabilities, minted here and nowhere else. Kept in a `#private`
@@ -958,6 +961,7 @@ export class ControlPlane {
         github: config.ghProgram === undefined ? null : new GhGitHub(execGh(config.ghProgram)),
       });
       this.workService = new WorkService({ db: this.db, audit: this.audit, ledger: this.work, delivery: this.stepDelivery, reader: this.prReader });
+      this.loadService = new LoadService({ db: this.db, clock: this.clock, ledger: this.work, delivery: this.stepDelivery });
     } catch (error) {
       this.db.close();
       throw error;

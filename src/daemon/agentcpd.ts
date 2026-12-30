@@ -99,6 +99,7 @@ import {
   wakeRoleHolder,
 } from "../buzz/buzz-daemon.ts";
 import { channelQueueDepsFor } from "../ingress/owner-message-ledger.ts";
+import { isLoadMethod } from "../load/load-service.ts";
 
 /** The exit status of a stop that could not confirm every worker git process group finished. */
 const STOP_INCOMPLETE_EXIT_CODE = 75;
@@ -1796,7 +1797,7 @@ export interface LocalWorkListener {
  * the same commands. It also delivers the open steps again after every committed switch of a role's holder.
  */
 export const startWorkSocket = async (
-  cp: Pick<ControlPlane, "workService" | "stepDelivery" | "bindings">,
+  cp: Pick<ControlPlane, "workService" | "stepDelivery" | "bindings"> & Partial<Pick<ControlPlane, "loadService">>,
   stateDir: string,
   daemon: { lock: { held(): boolean } },
   options: { requestTimeoutMs?: number } = {},
@@ -1829,7 +1830,7 @@ export const startWorkSocket = async (
         if (!daemon.lock.held()) return finish(deny(ReasonCode.DAEMON_LOCK_LOST, "daemon lock is not held for work requests", {}));
         const request = typeof value === "object" && value !== null ? (value as { method?: unknown; params?: unknown }) : {};
         try {
-          finish(cp.workService.handle(request.method, request.params));
+          finish(cp.loadService && isLoadMethod(request.method) ? cp.loadService.handle(request.method, request.params) : cp.workService.handle(request.method, request.params));
         } catch (error) {
           finish(deny(ReasonCode.INTERNAL_ERROR, "work request failed", { error: error instanceof Error ? error.message : String(error) }));
         }

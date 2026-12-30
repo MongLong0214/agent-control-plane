@@ -1274,6 +1274,7 @@ export class Daemon {
       this.startTimers();
       // The flow engine reads every repository once at start, off the start's path: a wait sees what GitHub shows now.
       void this.cp.prReader.start();
+      this.cp.loadService.start();
       this.clearCrashLoop();
 
       this.cp.audit.record({
@@ -2542,6 +2543,7 @@ export class Daemon {
     this.#timers = [];
     // A read of GitHub in flight is stopped, its `gh` killed, and writes nothing after this.
     await this.cp.prReader.stop();
+    this.cp.loadService.stop();
     // No daemon serves this control plane once it stops, and what its start set off in the background ends: its full
     // integrity check's worker is terminated at once, which ends that thread's connection; the deferred checks and the
     // held-work passes see `#serving` gone and end at their next step; and this stop waits for all of it, at most
