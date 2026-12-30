@@ -170,9 +170,11 @@ def admit(ident):
 
 
 def why(held):
+    """The code and the text of what it waited for longest."""
     if not held:
-        return None
-    return max(held.values(), key=lambda entry: entry[0])[1][:400]
+        return None, None
+    code = max(held, key=lambda one: held[one][0])
+    return code[:40], held[code][1][:400]
 
 
 def status():
@@ -229,7 +231,7 @@ def main():
     peak = 0
 
     def end(rc):
-        call("load.end", dict(ident, peak=peak * 1024, startedAt=started, exit=rc, waited=round(waited, 1), why=reason), timeout=2.0)
+        call("load.end", dict(ident, peak=peak * 1024, startedAt=started, exit=rc, waited=round(waited, 1), code=reason[0], why=reason[1]), timeout=2.0)
         if lock is not None:
             lock.close()
 

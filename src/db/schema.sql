@@ -4649,6 +4649,7 @@ CREATE TABLE IF NOT EXISTS load_jobs (
   kind        TEXT NOT NULL,
   class       TEXT NOT NULL,
   waited_s    REAL NOT NULL,
+  wait_code   TEXT,
   wait_why    TEXT,
   ran_s       REAL NOT NULL,
   peak_bytes  INTEGER NOT NULL,

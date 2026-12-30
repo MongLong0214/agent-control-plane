@@ -206,10 +206,6 @@ const schemaObjectDdl = (kind: "TABLE" | "INDEX" | "UNIQUE INDEX", name: string,
   return match[0];
 };
 
-/**
- * v63 adds the flow engine's ledger (docs/prd/FLOW_ENGINE_PRD.md §11): four tables, the index that keeps one open
- * step per item and one to find an item's steps, defined in schema.sql and read from it by name. Additive: no trigger, and no existing table or row moves.
- */
 /** v63, load control (PRD §9.3): finished `heavy` jobs, a machine reading a minute, and the CEO's settings. */
 const v63LoadSql = (ddl: string): string[] => [
   schemaObjectDdl("TABLE", "load_jobs", ddl),
@@ -218,6 +214,10 @@ const v63LoadSql = (ddl: string): string[] => [
   ...["load_machine", "load_settings", "load_projects", "load_changes"].map((table) => schemaObjectDdl("TABLE", table, ddl)),
 ];
 
+/**
+ * v63 adds the flow engine's ledger (docs/prd/FLOW_ENGINE_PRD.md §11): four tables, the index that keeps one open
+ * step per item and one to find an item's steps, defined in schema.sql and read from it by name. Additive: no trigger, and no existing table or row moves.
+ */
 const V63_ID = "v63-flow-ledger";
 const v63Sql = (): string => {
   const ddl = schemaDdl();

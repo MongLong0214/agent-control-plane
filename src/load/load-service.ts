@@ -41,7 +41,10 @@ const SECOND = 1000;
 const MINUTE = 60 * SECOND;
 /** A waiting caller that has not asked for this long has gone. */
 const ASK_GONE_MS = 10 * SECOND;
+/** From the first request on: every running job beats well within it. */
 const SETTLE_MS = 10 * SECOND;
+/** A job not heard from for longer is not signalled: its heavy may be gone and its pid another process's. */
+const HEARD_MS = 10 * SECOND;
 const CPU_WINDOW_MS = 30 * SECOND;
 const SWAP_WINDOW_MS = 10 * MINUTE;
 const CALL_AFTER_MS = 5 * MINUTE;
@@ -137,6 +140,8 @@ const requests = {
     exit: z.number().int().nullable(),
     waited: z.number().nonnegative(),
     why: z.string().max(400).nullable(),
+    /** The code of the longest reason; `why` is its text, whose numbers differ each time. */
+    code: z.string().max(40).nullable().optional(),
   }).strict(),
   "load.status": z.object({}).strict(),
   "load.set": z.object({ at_once: z.number().int().min(1).max(64) }).strict(),
@@ -170,7 +175,9 @@ interface Waiting extends Job {
   code: WaitCode | null;
   reason: string | null;
   cpuSince: number | null;
-  /** Time it waited while the CPU was 40 % idle and its memory free. */
+  /** From when its wait counts as something to call the CEO for: his own hold or cap is not. */
+  from: number;
+  /** Time it waited since then while the CPU was 40 % idle and its memory free. */
   roomMs: number;
 }
 
@@ -191,7 +198,8 @@ export class LoadService {
   readonly #delivery: Pick<StepDelivery, "deliverOpenSteps"> | null;
   readonly #alive: (pid: number) => boolean;
   readonly #kill: (pid: number, signal: NodeJS.Signals) => void;
-  readonly #startedAt: number;
+  /** When the first job was heard from: a daemon opens its socket seconds after it made this service. */
+  #heardAt: number | null = null;
   readonly #waiting = new Map<string, Waiting>();
   readonly #running = new Map<string, Running>();
   readonly #projects = new Map<string, { project: string | null; at: number }>();
@@ -220,7 +228,6 @@ export class LoadService {
     this.#delivery = delivery;
     this.#alive = alive;
     this.#kill = kill;
-    this.#startedAt = clock.now().getTime();
   }
 
   start(): void {
@@ -270,7 +277,7 @@ export class LoadService {
     switch (method) {
       case "load.ask": return this.#ask(p as Identity);
       case "load.beat": return this.#beat(p as Identity & { footprint: number; peak: number; startedAt: number });
-      case "load.end": return this.#end(p as Identity & { peak: number; startedAt: number; exit: number | null; waited: number; why: string | null });
+      case "load.end": return this.#end(p as Identity & { peak: number; startedAt: number; exit: number | null; waited: number; why: string | null; code?: string | null });
       case "load.status": return allow(ReasonCode.OK, this.status());
       case "load.set": return this.#change(`at_once=${String(p["at_once"])}`, () => this.#put("at_once", String(p["at_once"])));
       case "load.project": return this.#setProject(p["project"] as string, p["priority"] as number | undefined, p["cap"] as number | null | undefined);
@@ -289,7 +296,7 @@ export class LoadService {
     if (this.#running.has(p.job)) return allow(ReasonCode.OK, { start: true });
     const idle = this.#running.size === 0 && this.#waiting.size === 0;
     const known = this.#waiting.get(p.job);
-    const entry: Waiting = known ?? { ...this.#describe(p), lastAsk: now, code: null, reason: null, cpuSince: null, roomMs: 0 };
+    const entry: Waiting = known ?? { ...this.#describe(p), lastAsk: now, from: p.since, code: null, reason: null, cpuSince: null, roomMs: 0 };
     entry.lastAsk = now;
     this.#waiting.set(p.job, entry);
     // After a quiet spell the reading may be a minute old: the caller asks again in two seconds, on a fresh one.
@@ -323,10 +330,10 @@ export class LoadService {
     return allow(ReasonCode.OK, { known: true });
   }
 
-  #end(p: Identity & { peak: number; startedAt: number; exit: number | null; waited: number; why: string | null }): Decision<unknown> {
+  #end(p: Identity & { peak: number; startedAt: number; exit: number | null; waited: number; why: string | null; code?: string | null }): Decision<unknown> {
     this.#claim(p);
     const entry = this.#running.get(p.job) ?? { ...this.#describe(p), startedAt: p.startedAt, footprint: 0, peak: 0, lastBeat: 0 };
-    this.#record(entry, { peak: Math.max(entry.peak, p.peak), exit: p.exit, waited: p.waited, why: p.why, startedAt: p.startedAt });
+    this.#record(entry, { peak: Math.max(entry.peak, p.peak), exit: p.exit, waited: p.waited, why: p.why, code: p.code ?? null, startedAt: p.startedAt });
     this.#running.delete(p.job);
     this.#waiting.delete(p.job);
     return allow(ReasonCode.OK, { recorded: true });
@@ -334,6 +341,7 @@ export class LoadService {
 
   /** A pid is used again: an entry under the same job id that arrived at another time is another job, and it is over. */
   #claim(p: Identity): void {
+    this.#heardAt ??= this.#clock.now().getTime();
     const running = this.#running.get(p.job);
     if (running && running.since !== p.since) {
       this.#record(running, { peak: running.peak, exit: null, waited: 0, why: null, startedAt: running.startedAt });
@@ -362,15 +370,15 @@ export class LoadService {
     };
   }
 
-  #record(job: Job, end: { peak: number; exit: number | null; waited: number; why: string | null; startedAt: number }): void {
+  #record(job: Job, end: { peak: number; exit: number | null; waited: number; why: string | null; code?: string | null; startedAt: number }): void {
     const now = this.#clock.now().getTime();
     // A job taken for over that comes back and ends has its real end recorded in the same row.
     this.#db.run(
-      `INSERT INTO load_jobs (job, project_id, kind, class, waited_s, wait_why, ran_s, peak_bytes, exit_code, arrived_at, started_at, ended_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT (job, arrived_at) DO UPDATE SET waited_s = max(waited_s, excluded.waited_s), wait_why = coalesce(excluded.wait_why, wait_why),
+      `INSERT INTO load_jobs (job, project_id, kind, class, waited_s, wait_code, wait_why, ran_s, peak_bytes, exit_code, arrived_at, started_at, ended_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (job, arrived_at) DO UPDATE SET waited_s = max(waited_s, excluded.waited_s), wait_code = coalesce(excluded.wait_code, wait_code), wait_why = coalesce(excluded.wait_why, wait_why),
          ran_s = excluded.ran_s, peak_bytes = max(peak_bytes, excluded.peak_bytes), exit_code = excluded.exit_code, ended_at = excluded.ended_at`,
-      [job.job, job.project, job.kind, job.cls, end.waited, end.why, Math.max(0, (now - end.startedAt) / SECOND), Math.round(end.peak), end.exit, iso(job.since), iso(end.startedAt), iso(now)],
+      [job.job, job.project, job.kind, job.cls, end.waited, end.code ?? null, end.why, Math.max(0, (now - end.startedAt) / SECOND), Math.round(end.peak), end.exit, iso(job.since), iso(end.startedAt), iso(now)],
     );
   }
 
@@ -389,7 +397,7 @@ export class LoadService {
       running: [...this.#running.values()],
       machine: this.#reading,
       settings,
-      settling: now - this.#startedAt < SETTLE_MS,
+      settling: this.#heardAt === null || now - this.#heardAt < SETTLE_MS,
     });
     for (const id of decision.start) {
       const entry = this.#waiting.get(id)!;
@@ -404,6 +412,7 @@ export class LoadService {
       if (!entry) continue;
       Object.assign(entry, wait);
       entry.cpuSince = wait.code === "cpu" ? (entry.cpuSince ?? now) : null;
+      if (wait.code === "held" || wait.code === "project_cap") Object.assign(entry, { from: now, roomMs: 0 });
     }
   }
 
@@ -480,13 +489,13 @@ export class LoadService {
       why = `memory or swap has been under pressure for ${Math.round((now - this.#pressuredSince) / MINUTE)} minutes`;
       project = [...this.#running.values()].sort((a, b) => b.footprint - a.footprint)[0]?.project ?? null;
     } else {
-      const stuck = [...this.#waiting.values()].filter((entry) => now - entry.since >= CALL_AFTER_MS && entry.roomMs >= CALL_AFTER_MS).sort((a, b) => a.since - b.since);
-      const front = queueOrder([...this.#waiting.values()], this.#settings()).find((entry) => entry.code !== "held");
+      const stuck = [...this.#waiting.values()].filter((entry) => now - entry.from >= CALL_AFTER_MS && entry.roomMs >= CALL_AFTER_MS).sort((a, b) => a.since - b.since);
+      const front = queueOrder([...this.#waiting.values()], this.#settings()).find((entry) => entry.code !== "held" && entry.code !== "project_cap");
       if (stuck.length > 0) {
         why = `${stuck.length} job(s) waited over 5 minutes while 40 % of the CPU and the memory they need were free: ${stuck.map((entry) => `${entry.job} (${entry.reason ?? "?"})`).join("; ")}`;
         project = stuck.find((entry) => entry.project !== null)?.project ?? null;
-      } else if (front && now - front.since >= FRONT_CALL_MS) {
-        why = `the front job ${front.job} (${front.kind}) has waited ${Math.round((now - front.since) / MINUTE)} minutes: ${front.reason ?? "?"}`;
+      } else if (front && now - front.from >= FRONT_CALL_MS) {
+        why = `the front job ${front.job} (${front.kind}) has waited ${Math.round((now - front.from) / MINUTE)} minutes: ${front.reason ?? "?"}`;
         project = front.project;
       }
     }
@@ -652,6 +661,8 @@ export class LoadService {
     const entry = this.#running.get(id);
     if (!entry) return deny(ReasonCode.NOT_FOUND, `${id} is not running`);
     if (!entry.redo) return deny(ReasonCode.CONFLICT, `${id} was not started with HEAVY_REDO=1, so it is not stopped`);
+    const silent = this.#clock.now().getTime() - entry.lastBeat;
+    if (silent > HEARD_MS) return deny(ReasonCode.CONFLICT, `${id} was last heard from ${Math.round(silent / SECOND)} s ago, so its pid may be another process's now; nothing was signalled`);
     try {
       this.#kill(entry.pid, "SIGTERM");
     } catch (error) {
@@ -717,7 +728,7 @@ export class LoadService {
       [midnight.toISOString()],
     )!;
     const why = this.#db.all<{ why: string; n: number }>(
-      "SELECT wait_why AS why, count(*) AS n FROM load_jobs WHERE ended_at >= ? AND waited_s > 60 AND wait_why IS NOT NULL GROUP BY wait_why ORDER BY n DESC LIMIT 5",
+      "SELECT wait_code AS why, count(*) AS n FROM load_jobs WHERE ended_at >= ? AND waited_s > 60 AND wait_code IS NOT NULL GROUP BY wait_code ORDER BY n DESC, wait_code",
       [midnight.toISOString()],
     );
     return {

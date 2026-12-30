@@ -68,9 +68,14 @@ const beat = (svc: LoadService, who: Record<string, unknown>, footprint = 1 * GB
 const end = (svc: LoadService, who: Record<string, unknown>, over: Record<string, unknown> = {}) =>
   value(svc.handle("load.end", { ...who, peak: 2 * GB, startedAt: who["since"], exit: 0, waited: 0, why: null, ...over }));
 
-/** A service past the ten seconds after its start, with one machine reading. */
+/** A caller that has gone: what the service hears first, and nothing after. */
+const GONE = { job: "j1", pid: 1, cwd: "/", argv: ["true"], since: 0 };
+
+/** A service past the ten seconds after its first request, with one machine reading. */
 const ready = async (h: H): Promise<LoadService> => {
   const svc = h.make();
+  ask(svc, GONE);
+  svc.sweep();
   h.clock.advance(11_000);
   await svc.sample();
   return svc;
@@ -120,6 +125,21 @@ describe("load service", () => {
     end(after, running);
     expect(ask(after, waiting).start).toBe(true);
     expect(h.db.all("SELECT job FROM load_jobs")).toEqual([{ job: running.job }]);
+  });
+
+  it("counts the ten seconds of a restart from the first request, however long the daemon took to open its socket", async () => {
+    const h = harness();
+    const svc = h.make();
+    h.clock.advance(12_000);
+    await svc.sample();
+    const [waiting, running] = [caller(h, "p1"), caller(h, "p1")];
+    expect(ask(svc, waiting)).toMatchObject({ start: false, code: "settling" });
+    h.clock.advance(2_000);
+    beat(svc, running, 3 * GB);
+    value(svc.handle("load.set", { at_once: 1 }));
+    h.clock.advance(9_000);
+    await svc.sample();
+    expect(ask(svc, waiting)).toMatchObject({ start: false, code: "at_once" });
   });
 
   it("admits a job a restarted daemon has not heard from when the machine is plainly empty", async () => {
@@ -239,6 +259,19 @@ describe("load service", () => {
     expect(h.kills).toEqual([[redo.pid, "SIGTERM"]]);
   });
 
+  it("signals no job it has not heard from for ten seconds: its pid may be another process's", async () => {
+    const h = harness();
+    const svc = await ready(h);
+    const redo = caller(h, "p1", { redo: true });
+    ask(svc, redo);
+    h.clock.advance(11_000);
+    expect(svc.handle("load.stop", { job: redo.job })).toMatchObject({ allowed: false, reasonCode: "CONFLICT", message: expect.stringMatching(/last heard from 11 s ago/u) });
+    expect(h.kills).toEqual([]);
+    beat(svc, redo);
+    value(svc.handle("load.stop", { job: redo.job }));
+    expect(h.kills).toEqual([[redo.pid, "SIGTERM"]]);
+  });
+
   it("calls the CEO once after five minutes of pressure, never while that item is open, and at most once an hour", async () => {
     const h = harness();
     const svc = await ready(h);
@@ -274,18 +307,42 @@ describe("load service", () => {
   it("calls the CEO when a job waited five minutes while 40 % of the CPU and its memory were free", async () => {
     const h = harness();
     const svc = await ready(h);
+    value(svc.handle("load.project", { project: "p2", cap: 1 }));
+    const [blocker, capped, second, waiting] = [caller(h, "p2"), caller(h, "p2"), caller(h, "p1"), caller(h, "p1")];
+    let now = 0;
+    // A sample every two seconds, as the daemon takes them.
+    const wait = async (who: Record<string, unknown>[], minutes: number): Promise<void> => {
+      for (let tick = 0; tick < minutes * 30; tick += 1) {
+        if (tick % 4 === 0) for (const one of [blocker, second]) beat(svc, one);
+        if (tick % 4 === 0) for (const one of who) ask(svc, one);
+        now += 1;
+        h.reading.cpu = { idle: 50 * now, total: 100 * now };
+        await svc.sample();
+        if (tick % 30 === 0) svc.minute();
+        h.clock.advance(2_000);
+      }
+    };
+    const rows = () => h.db.all<{ project_id: string; title: string }>("SELECT project_id, title FROM work_items");
+    // What the CEO holds or caps waits by his choice, with room or without.
+    await wait([capped], 30);
     value(svc.handle("load.hold", {}));
-    const waiting = caller(h, "p2");
-    // A sample every two seconds, as the daemon takes them, for six minutes.
-    for (let tick = 0; tick <= 180; tick += 1) {
-      if (tick % 4 === 0) ask(svc, waiting);
-      h.reading.cpu = { idle: 50 * tick, total: 100 * tick };
-      await svc.sample();
-      if (tick % 30 === 0) svc.minute();
-      h.clock.advance(2_000);
+    await wait([capped, waiting], 30);
+    expect(rows()).toEqual([]);
+    value(svc.handle("load.set", { at_once: 2 }));
+    value(svc.handle("load.release", {}));
+    await wait([waiting], 4);
+    expect(rows()).toEqual([]);
+    await wait([waiting], 3);
+    expect(rows()).toEqual([{ project_id: "p1", title: expect.stringMatching(new RegExp(`waited over 5 minutes .*: ${waiting.job} `, "u")) }]);
+  });
+
+  it("counts today's long waits by their reason, whatever the numbers in its text", async () => {
+    const h = harness();
+    const svc = await ready(h);
+    for (const [code, why] of [["memory", "needs 4.0 GB; 1.2 GB is free"], ["memory", "needs 4.0 GB; 0.7 GB is free"], ["at_once", "8 run, the most at once"]]) {
+      end(svc, caller(h, "p1"), { waited: 90, code, why });
     }
-    const rows = h.db.all<{ project_id: string; title: string }>("SELECT project_id, title FROM work_items");
-    expect(rows).toEqual([{ project_id: "p2", title: expect.stringMatching(/waited over 5 minutes/u) }]);
+    expect((svc.status()["today"] as { why: unknown }).why).toEqual([{ why: "memory", n: 2 }, { why: "at_once", n: 1 }]);
   });
 
   it("puts one line on the open item fifteen minutes after a change, with the fifteen minutes before and after", async () => {
@@ -427,8 +484,9 @@ describe("load service", () => {
 
   it("reads the machine every two seconds only while something runs or waits, and afresh for a first ask", async () => {
     const h = harness();
+    const svc = await ready(h);
     vi.useFakeTimers();
-    const svc = h.make();
+    const base = h.reads();
     try {
       svc.start();
       await vi.advanceTimersByTimeAsync(0);
@@ -439,17 +497,17 @@ describe("load service", () => {
         }
       };
       await ticks(10);
-      expect(h.reads()).toBe(1);
+      expect(h.reads() - base).toBe(1);
       await ticks(20);
-      expect(h.reads()).toBe(2);
+      expect(h.reads() - base).toBe(2);
       h.clock.advance(11_000);
       const job = caller(h, "p1");
       expect(ask(svc, job)).toMatchObject({ start: false, code: "reading" });
       await vi.advanceTimersByTimeAsync(0);
-      expect(h.reads()).toBe(3);
+      expect(h.reads() - base).toBe(3);
       expect(ask(svc, job).start).toBe(true);
       await ticks(3);
-      expect(h.reads()).toBe(6);
+      expect(h.reads() - base).toBe(6);
     } finally {
       svc.stop();
       vi.useRealTimers();
