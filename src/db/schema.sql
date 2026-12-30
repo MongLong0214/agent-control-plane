@@ -4650,9 +4650,10 @@ CREATE TABLE IF NOT EXISTS load_jobs (
   ran_s       REAL NOT NULL,
   peak_bytes  INTEGER NOT NULL,
   exit_code   INTEGER,
+  arrived_at  TEXT NOT NULL,
   started_at  TEXT NOT NULL,
   ended_at    TEXT NOT NULL,
-  UNIQUE (job, started_at)
+  UNIQUE (job, arrived_at)
 );
 CREATE INDEX IF NOT EXISTS load_jobs_kind ON load_jobs(project_id, kind, ended_at);
 CREATE INDEX IF NOT EXISTS load_jobs_ended ON load_jobs(ended_at);

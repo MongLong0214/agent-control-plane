@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -29,8 +29,8 @@ const env = (over: Record<string, string> = {}): NodeJS.ProcessEnv => {
   return { ...base, ACP_STATE_DIR: stateDir, HEAVY_ASK_S: "0.2", HEAVY_SAMPLE_S: "0.2", ...over };
 };
 
-const heavy = (args: string[], over: Record<string, string> = {}) => {
-  const child = spawn(PYTHON, [HEAVY, ...args], { cwd: checkout, env: env(over), stdio: ["ignore", "pipe", "pipe"] });
+const heavy = (args: string[], over: Record<string, string> = {}, cwd = checkout) => {
+  const child = spawn(PYTHON, [HEAVY, ...args], { cwd, env: env(over), stdio: ["ignore", "pipe", "pipe"] });
   let stderr = "";
   let stdout = "";
   child.stderr.on("data", (chunk: Buffer) => (stderr += chunk.toString()));
@@ -56,6 +56,7 @@ beforeAll(async () => {
   checkout = tempDir("acp-heavy-checkout-");
   stateDir = tempDir("acp-heavy-state-");
   db.run("INSERT INTO projects (project_id, name, created_at) VALUES ('p1', 'p1', ?)", [NOW]);
+  db.run("INSERT INTO projects (project_id, name, created_at) VALUES ('p2', 'p2', ?)", [NOW]);
   db.run(
     `INSERT INTO repositories (repository_id, identity, checkout_path, project_id, repository_role, created_at)
      VALUES ('r1', 'github:acme/one', ?, 'p1', 'primary', ?)`,
@@ -93,7 +94,7 @@ describe("heavy", () => {
   it("passes the exit code on, and the daemon records the job", async () => {
     const { done } = heavy(["sh", "-c", "exit 7"]);
     expect((await done).code).toBe(7);
-    expect(db.all("SELECT project_id, kind, exit_code FROM load_jobs")).toEqual([{ project_id: "p1", kind: "sh exit", exit_code: 7 }]);
+    expect(db.all("SELECT project_id, kind, exit_code FROM load_jobs")).toEqual([{ project_id: "p1", kind: "exit", exit_code: 7 }]);
   }, 20_000);
 
   it("passes a signal on to the job and exits as the job did", async () => {
@@ -135,6 +136,20 @@ describe("heavy", () => {
     const result = await run.done;
     expect(result.code).toBe(0);
     expect(result.stderr).toMatch(/heavy: resumed \(waited \d+s\)/u);
+  }, 20_000);
+
+  it("names its project from ACP_PROJECT_ID, else from the git directory of a worktree outside the checkout", async () => {
+    const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, ...args], { stdio: "ignore" });
+    git(checkout, "init", "-q");
+    git(checkout, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "first");
+    const worktree = join(tempDir("acp-heavy-wt-"), "wt");
+    git(checkout, "worktree", "add", "-q", worktree);
+    expect((await heavy(["sh", "-c", "exit 4"], {}, worktree).done).code).toBe(4);
+    expect((await heavy(["sh", "-c", "exit 5"], { ACP_PROJECT_ID: "p2" }, worktree).done).code).toBe(5);
+    expect(db.all("SELECT project_id, exit_code FROM load_jobs WHERE exit_code IN (4, 5) ORDER BY exit_code")).toEqual([
+      { project_id: "p1", exit_code: 4 },
+      { project_id: "p2", exit_code: 5 },
+    ]);
   }, 20_000);
 
   it("agentctl load changes the settings and shows them", async () => {

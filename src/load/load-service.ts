@@ -1,7 +1,6 @@
-import { execFile, execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { realpathSync } from "node:fs";
 import { cpus, freemem } from "node:os";
-import { basename, dirname } from "node:path";
 import { promisify } from "node:util";
 
 import { z } from "zod";
@@ -17,11 +16,13 @@ import {
   DEFAULT_PRIORITY,
   GB,
   KEEP_FREE,
+  NO_PROJECT,
   PEAK_RUNS,
   SWAP_GROWTH_CRITICAL,
   classOf,
   decide,
   expectedPeak,
+  expectedRun,
   kindOf,
   queueOrder,
   type JobClass,
@@ -48,6 +49,12 @@ const CALL_EVERY_MS = 60 * MINUTE;
 const FOLLOW_AFTER_MS = 15 * MINUTE;
 const KEEP_MS = 30 * 24 * 60 * MINUTE;
 const ROOM_IDLE = 0.4;
+/** A running job with no beat for this long is over: its heavy was killed and its pid may be another process's now. */
+const BEAT_GONE_MS = 2 * MINUTE;
+/** The machine is read every two seconds while anything runs or waits, else once a minute; a first ask wants it fresh. */
+const IDLE_READ_MS = MINUTE;
+const FRESH_MS = 5 * SECOND;
+const FRONT_CALL_MS = 20 * MINUTE;
 const ORIGIN = "load:";
 
 /** One raw reading; the service turns readings into idle share and swap growth. */
@@ -113,6 +120,10 @@ const identity = {
   estimate: z.number().positive().optional(),
   redo: z.boolean().optional(),
   since: z.number().nonnegative(),
+  /** ACP_PROJECT_ID of the caller; it wins over the directory. */
+  project: z.string().trim().min(1).max(200).optional(),
+  /** The git common directory of `cwd`, found by the caller so the daemon runs no git. */
+  gitDir: z.string().min(1).max(4096).optional(),
 };
 const projectRef = z.string().trim().min(1);
 
@@ -151,12 +162,14 @@ interface Job {
   redo: boolean;
   since: number;
   expectedPeak: number;
+  expectedRun: number | null;
 }
 
 interface Waiting extends Job {
   lastAsk: number;
   code: WaitCode | null;
   reason: string | null;
+  cpuSince: number | null;
   /** Time it waited while the CPU was 40 % idle and its memory free. */
   roomMs: number;
 }
@@ -165,6 +178,7 @@ interface Running extends Job {
   startedAt: number;
   footprint: number;
   peak: number;
+  lastBeat: number;
 }
 
 const iso = (ms: number): string => new Date(ms).toISOString();
@@ -222,17 +236,22 @@ export class LoadService {
       this.#timers.push(timer);
     };
     every(2 * SECOND, "sample", async () => {
-      if (this.#sampling) return;
-      this.#sampling = true;
-      try {
-        await this.sample();
-        this.sweep();
-      } finally {
-        this.#sampling = false;
-      }
+      const busy = this.#running.size > 0 || this.#waiting.size > 0;
+      if (busy || this.#clock.now().getTime() - this.#lastSample >= IDLE_READ_MS) await this.#sampleOnce();
+      if (busy) this.sweep();
     });
     every(MINUTE, "minute", () => this.minute());
-    quietly("sample", () => this.sample());
+    quietly("sample", () => this.#sampleOnce());
+  }
+
+  async #sampleOnce(): Promise<void> {
+    if (this.#sampling) return;
+    this.#sampling = true;
+    try {
+      await this.sample();
+    } finally {
+      this.#sampling = false;
+    }
   }
 
   stop(): void {
@@ -266,11 +285,18 @@ export class LoadService {
 
   #ask(p: Identity): Decision<unknown> {
     const now = this.#clock.now().getTime();
+    this.#claim(p);
     if (this.#running.has(p.job)) return allow(ReasonCode.OK, { start: true });
+    const idle = this.#running.size === 0 && this.#waiting.size === 0;
     const known = this.#waiting.get(p.job);
-    const entry: Waiting = known ?? { ...this.#describe(p), lastAsk: now, code: null, reason: null, roomMs: 0 };
+    const entry: Waiting = known ?? { ...this.#describe(p), lastAsk: now, code: null, reason: null, cpuSince: null, roomMs: 0 };
     entry.lastAsk = now;
     this.#waiting.set(p.job, entry);
+    // After a quiet spell the reading may be a minute old: the caller asks again in two seconds, on a fresh one.
+    if (idle && now - this.#lastSample > FRESH_MS) {
+      void this.#sampleOnce().catch(() => undefined);
+      return allow(ReasonCode.OK, { start: false, code: "reading", reason: "reading the machine", position: 1 });
+    }
     this.#evaluate(now);
     if (this.#running.has(p.job)) return allow(ReasonCode.OK, { start: true });
     const ordered = queueOrder([...this.#waiting.values()], this.#settings());
@@ -283,29 +309,46 @@ export class LoadService {
   }
 
   #beat(p: Identity & { footprint: number; peak: number; startedAt: number }): Decision<unknown> {
+    this.#claim(p);
     let entry = this.#running.get(p.job);
-    // A daemon that restarted learns what runs from the beats.
+    // A daemon that restarted, or that took the job for over, learns what runs from the beats.
     if (!entry) {
       this.#waiting.delete(p.job);
-      entry = { ...this.#describe(p), startedAt: p.startedAt, footprint: 0, peak: 0 };
+      entry = { ...this.#describe(p), startedAt: p.startedAt, footprint: 0, peak: 0, lastBeat: 0 };
       this.#running.set(p.job, entry);
     }
+    entry.lastBeat = this.#clock.now().getTime();
     entry.footprint = p.footprint;
     entry.peak = Math.max(entry.peak, p.peak, p.footprint);
     return allow(ReasonCode.OK, { known: true });
   }
 
   #end(p: Identity & { peak: number; startedAt: number; exit: number | null; waited: number; why: string | null }): Decision<unknown> {
-    const entry = this.#running.get(p.job) ?? { ...this.#describe(p), startedAt: p.startedAt, footprint: 0, peak: 0 };
+    this.#claim(p);
+    const entry = this.#running.get(p.job) ?? { ...this.#describe(p), startedAt: p.startedAt, footprint: 0, peak: 0, lastBeat: 0 };
     this.#record(entry, { peak: Math.max(entry.peak, p.peak), exit: p.exit, waited: p.waited, why: p.why, startedAt: p.startedAt });
     this.#running.delete(p.job);
     this.#waiting.delete(p.job);
     return allow(ReasonCode.OK, { recorded: true });
   }
 
+  /** A pid is used again: an entry under the same job id that arrived at another time is another job, and it is over. */
+  #claim(p: Identity): void {
+    const running = this.#running.get(p.job);
+    if (running && running.since !== p.since) {
+      this.#record(running, { peak: running.peak, exit: null, waited: 0, why: null, startedAt: running.startedAt });
+      this.#running.delete(p.job);
+    }
+    if (this.#waiting.get(p.job)?.since !== p.since) this.#waiting.delete(p.job);
+  }
+
   #describe(p: Identity): Job {
-    const project = this.projectOf(p.cwd);
+    const project = p.project ?? this.projectOf(p.cwd, p.gitDir);
     const kind = kindOf(p.argv);
+    const last = this.#db.all<{ peak_bytes: number; ran_s: number }>(
+      "SELECT peak_bytes, ran_s FROM load_jobs WHERE project_id IS ? AND kind = ? AND exit_code IS NOT NULL ORDER BY ended_at DESC, id DESC LIMIT ?",
+      [project, kind, PEAK_RUNS],
+    );
     return {
       job: p.job,
       pid: p.pid,
@@ -314,19 +357,20 @@ export class LoadService {
       cls: classOf(p.priority, p.estimate),
       redo: p.redo === true,
       since: p.since,
-      expectedPeak: expectedPeak(this.#db.all<{ peak_bytes: number }>(
-        "SELECT peak_bytes FROM load_jobs WHERE project_id IS ? AND kind = ? ORDER BY ended_at DESC, id DESC LIMIT ?",
-        [project, kind, PEAK_RUNS],
-      ).map((row) => row.peak_bytes)),
+      expectedPeak: expectedPeak(last.map((row) => row.peak_bytes)),
+      expectedRun: expectedRun(last.map((row) => row.ran_s * SECOND)),
     };
   }
 
   #record(job: Job, end: { peak: number; exit: number | null; waited: number; why: string | null; startedAt: number }): void {
     const now = this.#clock.now().getTime();
+    // A job taken for over that comes back and ends has its real end recorded in the same row.
     this.#db.run(
-      `INSERT OR IGNORE INTO load_jobs (job, project_id, kind, class, waited_s, wait_why, ran_s, peak_bytes, exit_code, started_at, ended_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [job.job, job.project, job.kind, job.cls, end.waited, end.why, Math.max(0, (now - end.startedAt) / SECOND), Math.round(end.peak), end.exit, iso(end.startedAt), iso(now)],
+      `INSERT INTO load_jobs (job, project_id, kind, class, waited_s, wait_why, ran_s, peak_bytes, exit_code, arrived_at, started_at, ended_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (job, arrived_at) DO UPDATE SET waited_s = max(waited_s, excluded.waited_s), wait_why = coalesce(excluded.wait_why, wait_why),
+         ran_s = excluded.ran_s, peak_bytes = max(peak_bytes, excluded.peak_bytes), exit_code = excluded.exit_code, ended_at = excluded.ended_at`,
+      [job.job, job.project, job.kind, job.cls, end.waited, end.why, Math.max(0, (now - end.startedAt) / SECOND), Math.round(end.peak), end.exit, iso(job.since), iso(end.startedAt), iso(now)],
     );
   }
 
@@ -335,7 +379,12 @@ export class LoadService {
     this.#forgetGone(now);
     const settings = this.#settings();
     if (this.#reading === null) return;
+    if (settings.order.some((id) => !this.#waiting.has(id))) {
+      settings.order = settings.order.filter((id) => this.#waiting.has(id));
+      this.#put("order", JSON.stringify(settings.order));
+    }
     const decision = decide({
+      now,
       waiting: [...this.#waiting.values()],
       running: [...this.#running.values()],
       machine: this.#reading,
@@ -345,14 +394,16 @@ export class LoadService {
     for (const id of decision.start) {
       const entry = this.#waiting.get(id)!;
       this.#waiting.delete(id);
-      this.#running.set(id, { ...entry, startedAt: now, footprint: 0, peak: 0 });
+      this.#running.set(id, { ...entry, startedAt: now, footprint: 0, peak: 0, lastBeat: now });
     }
     if (decision.start.some((id) => settings.order.includes(id))) {
       this.#put("order", JSON.stringify(settings.order.filter((id) => !decision.start.includes(id))));
     }
     for (const [id, wait] of Object.entries(decision.wait)) {
       const entry = this.#waiting.get(id);
-      if (entry) Object.assign(entry, wait);
+      if (!entry) continue;
+      Object.assign(entry, wait);
+      entry.cpuSince = wait.code === "cpu" ? (entry.cpuSince ?? now) : null;
     }
   }
 
@@ -362,12 +413,12 @@ export class LoadService {
     }
   }
 
-  /** A running job whose process is gone is over. */
+  /** A running job whose process is gone, or that has not beaten for two minutes, is over. */
   sweep(): void {
     const now = this.#clock.now().getTime();
     this.#forgetGone(now);
     for (const [id, entry] of this.#running) {
-      if (this.#alive(entry.pid)) continue;
+      if (this.#alive(entry.pid) && now - entry.lastBeat <= BEAT_GONE_MS) continue;
       this.#record(entry, { peak: entry.peak, exit: null, waited: 0, why: null, startedAt: entry.startedAt });
       this.#running.delete(id);
     }
@@ -430,9 +481,13 @@ export class LoadService {
       project = [...this.#running.values()].sort((a, b) => b.footprint - a.footprint)[0]?.project ?? null;
     } else {
       const stuck = [...this.#waiting.values()].filter((entry) => now - entry.since >= CALL_AFTER_MS && entry.roomMs >= CALL_AFTER_MS).sort((a, b) => a.since - b.since);
+      const front = queueOrder([...this.#waiting.values()], this.#settings()).find((entry) => entry.code !== "held");
       if (stuck.length > 0) {
         why = `${stuck.length} job(s) waited over 5 minutes while 40 % of the CPU and the memory they need were free: ${stuck.map((entry) => `${entry.job} (${entry.reason ?? "?"})`).join("; ")}`;
         project = stuck.find((entry) => entry.project !== null)?.project ?? null;
+      } else if (front && now - front.since >= FRONT_CALL_MS) {
+        why = `the front job ${front.job} (${front.kind}) has waited ${Math.round((now - front.since) / MINUTE)} minutes: ${front.reason ?? "?"}`;
+        project = front.project;
       }
     }
     if (why === null) return;
@@ -605,8 +660,9 @@ export class LoadService {
     return this.#change(`stop ${id}`, () => undefined);
   }
 
-  /** A project by id, or by name when exactly one has it. */
+  /** A project by id, or by name when exactly one has it; `none` is the jobs of no project. */
   #project(ref: string): Decision<string> {
+    if (ref === NO_PROJECT) return allow(ReasonCode.OK, NO_PROJECT);
     if (this.#db.get("SELECT 1 FROM projects WHERE project_id = ?", [ref])) return allow(ReasonCode.OK, ref);
     const named = this.#db.all<{ project_id: string }>("SELECT project_id FROM projects WHERE name = ? AND retired_at IS NULL", [ref]);
     if (named.length === 1) return allow(ReasonCode.OK, named[0]!.project_id);
@@ -617,10 +673,14 @@ export class LoadService {
 
   // ---- reading ----------------------------------------------------------------------------------------------------
 
-  /** The project of the registered repository, or of a worktree of it, that `cwd` is in. */
-  projectOf(cwd: string): string | null {
+  /**
+   * The project of the registered repository, or of a worktree of it, that `cwd` is in. `gitDir` is the git common
+   * directory the caller found: a worktree elsewhere is matched by the checkout that holds it. No git runs here.
+   */
+  projectOf(cwd: string, gitDir?: string): string | null {
     const now = this.#clock.now().getTime();
-    const cached = this.#projects.get(cwd);
+    const key = `${cwd}\0${gitDir ?? ""}`;
+    const cached = this.#projects.get(key);
     if (cached && now - cached.at < MINUTE) return cached.project;
     const real = (path: string): string => {
       try {
@@ -629,13 +689,7 @@ export class LoadService {
         return path;
       }
     };
-    const places = [real(cwd)];
-    try {
-      const common = execFileSync("git", ["-C", cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"], { encoding: "utf8", timeout: 2_000, stdio: ["ignore", "pipe", "ignore"] }).trim();
-      places.push(real(basename(common) === ".git" ? dirname(common) : common));
-    } catch {
-      // not in a git checkout: only the directory itself is matched
-    }
+    const places = [real(cwd), ...(gitDir === undefined ? [] : [real(gitDir)])];
     const repositories = this.#db.all<{ project_id: string; checkout_path: string }>(
       "SELECT project_id, checkout_path FROM repositories WHERE retired_at IS NULL AND project_id IS NOT NULL AND checkout_path IS NOT NULL",
     ).map((row) => ({ project: row.project_id, path: real(row.checkout_path) }));
@@ -647,7 +701,7 @@ export class LoadService {
       if (found) break;
     }
     const project = found?.project ?? null;
-    this.#projects.set(cwd, { project, at: now });
+    this.#projects.set(key, { project, at: now });
     return project;
   }
 

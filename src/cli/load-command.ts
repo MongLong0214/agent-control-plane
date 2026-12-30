@@ -7,10 +7,11 @@ import { createConnection } from "node:net";
 
 export const LOAD_USAGE = `agentctl load                              running, waiting with the reason, the machine, today's waits
 agentctl load set at_once=<n>
-agentctl load project <id|name> [priority=<n>] [cap=<n>|cap=none]   a smaller priority goes first
+agentctl load project <id|name|none> [priority=<n>] [cap=<n>|cap=none]   a smaller priority goes first; none is
+                                           the jobs of no project
 agentctl load move <job> first
-agentctl load hold [<id|name>]             new jobs of every project, or of one
-agentctl load release [<id|name>]
+agentctl load hold [<id|name|none>]        new jobs of every project, or of one
+agentctl load release [<id|name|none>]
 agentctl load stop <job>                   only a job started with HEAVY_REDO=1
   every one takes --json; no token is read`;
 
@@ -123,12 +124,12 @@ export const statusText = (status: Row): string => {
     `running ${running.length} of ${str(settings["atOnce"])} at once`,
     ...(running.length === 0 ? [] : [table([
       ["job", "project", "kind", "seconds", "footprint", "expects", "redo"],
-      ...running.map((job) => [str(job["job"]), str(job["project"]), str(job["kind"]), str(job["seconds"]), gb(job["footprint"]), gb(job["expectedPeak"]), job["redo"] ? "yes" : "no"]),
+      ...running.map((job) => [str(job["job"]), str(job["project"] ?? "none"), str(job["kind"]), str(job["seconds"]), gb(job["footprint"]), gb(job["expectedPeak"]), job["redo"] ? "yes" : "no"]),
     ])]),
     `waiting ${waiting.length}`,
     ...(waiting.length === 0 ? [] : [table([
       ["job", "project", "kind", "seconds", "expects", "reason"],
-      ...waiting.map((job) => [str(job["job"]), str(job["project"]), str(job["kind"]), str(job["seconds"]), gb(job["expectedPeak"]), str(job["reason"])]),
+      ...waiting.map((job) => [str(job["job"]), str(job["project"] ?? "none"), str(job["kind"]), str(job["seconds"]), gb(job["expectedPeak"]), str(job["reason"])]),
     ])]),
     machine
       ? `machine: free ${gb(machine["free"])}, pressure ${str(machine["pressure"])}, swap grew ${gb(machine["swapGrowth"])} in 10 minutes, CPU idle ${typeof machine["idle"] === "number" ? `${Math.round(machine["idle"] * 100)}%` : "not known yet"}`

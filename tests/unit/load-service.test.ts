@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 
 import { ManualClock } from "../../src/core/clock.ts";
 import type { Decision } from "../../src/core/errors.ts";
@@ -36,6 +36,7 @@ const harness = () => {
     );
   }
   const reading: MachineReading = { free: 40 * GB, pressure: "normal", swap: 0, cpu: null };
+  let reads = 0;
   const alive = new Set<number>();
   const kills: [number, string][] = [];
   const delivered: number[] = [];
@@ -43,13 +44,13 @@ const harness = () => {
   const make = (): LoadService => new LoadService({
     db,
     clock,
-    machine: { read: () => Promise.resolve({ ...reading }) },
+    machine: { read: () => ((reads += 1), Promise.resolve({ ...reading })) },
     ledger,
     delivery: { deliverOpenSteps: () => (delivered.push(1), { enqueued: [], withdrawn: [] }) },
     alive: (pid) => alive.has(pid),
     kill: (pid, signal) => void kills.push([pid, signal]),
   });
-  return { db, clock, checkouts, reading, alive, kills, delivered, ledger, make };
+  return { db, clock, checkouts, reading, alive, kills, delivered, ledger, make, reads: () => reads };
 };
 
 type H = ReturnType<typeof harness>;
@@ -61,7 +62,7 @@ const caller = (h: H, project: "p1" | "p2", over: Record<string, unknown> = {}) 
   return { job: `j${pid}`, pid, cwd: h.checkouts[project], argv: ["python3", "tools/render.py", "--n", "3"], since: h.clock.now().getTime(), ...over };
 };
 const ask = (svc: LoadService, who: Record<string, unknown>) =>
-  value(svc.handle("load.ask", who)) as { start: boolean; reason?: string; position?: number };
+  value(svc.handle("load.ask", who)) as { start: boolean; code?: string; reason?: string; position?: number };
 const beat = (svc: LoadService, who: Record<string, unknown>, footprint = 1 * GB) =>
   value(svc.handle("load.beat", { ...who, footprint, peak: footprint, startedAt: who["since"] }));
 const end = (svc: LoadService, who: Record<string, unknown>, over: Record<string, unknown> = {}) =>
@@ -169,7 +170,7 @@ describe("load service", () => {
     expect(waiting.find((job) => job.job === elsewhere.job)).toMatchObject({ expectedPeak: 4 * GB });
   });
 
-  it("finds the project of a registered checkout and of a worktree of it, and none elsewhere", () => {
+  it("finds the project of a registered checkout, and of a worktree of it from the git directory the caller sends", () => {
     const h = harness();
     const svc = h.make();
     const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, ...args], { stdio: "ignore" });
@@ -178,7 +179,9 @@ describe("load service", () => {
     const worktree = join(tempDir("acp-load-wt-"), "wt");
     git(h.checkouts.p1, "worktree", "add", "-q", worktree);
     mkdirSync(join(worktree, "deep", "er"), { recursive: true });
-    expect(svc.projectOf(join(worktree, "deep", "er"))).toBe("p1");
+    // The daemon runs no git: without the caller's git directory a worktree elsewhere has no project.
+    expect(svc.projectOf(join(worktree, "deep", "er"))).toBeNull();
+    expect(svc.projectOf(join(worktree, "deep", "er"), join(h.checkouts.p1, ".git"))).toBe("p1");
     expect(svc.projectOf(h.checkouts.p2)).toBe("p2");
     expect(svc.projectOf(tempDir("acp-load-none-"))).toBeNull();
   });
@@ -335,13 +338,162 @@ describe("load service", () => {
     const svc = await ready(h);
     const old = new Date(h.clock.now().getTime() - 31 * 24 * 60 * MINUTE).toISOString();
     h.db.run(
-      `INSERT INTO load_jobs (job, project_id, kind, class, waited_s, ran_s, peak_bytes, exit_code, started_at, ended_at)
-       VALUES ('old', 'p1', 'k', 'normal', 0, 1, 1, 0, ?, ?)`,
-      [old, old],
+      `INSERT INTO load_jobs (job, project_id, kind, class, waited_s, ran_s, peak_bytes, exit_code, arrived_at, started_at, ended_at)
+       VALUES ('old', 'p1', 'k', 'normal', 0, 1, 1, 0, ?, ?, ?)`,
+      [old, old, old],
     );
     h.db.run("INSERT INTO load_machine (at, free_bytes, pressure, swap_bytes, swap_growth, cpu_idle, running, waiting) VALUES (?, 1, 'normal', 0, 0, NULL, 0, 0)", [old]);
     svc.minute();
     expect(h.db.all("SELECT job FROM load_jobs")).toEqual([]);
     expect(h.db.all<{ at: string; free_bytes: number }>("SELECT at, free_bytes FROM load_machine")).toEqual([{ at: h.clock.nowIso(), free_bytes: 40 * GB }]);
+  });
+  it("takes a running job with no beat for two minutes for over, and a later beat brings it back with its real end", async () => {
+    const h = harness();
+    const svc = await ready(h);
+    const job = caller(h, "p1");
+    expect(ask(svc, job).start).toBe(true);
+    beat(svc, job, 2 * GB);
+    // Its heavy was killed and the pid now belongs to another process, which is alive.
+    h.clock.advance(2 * MINUTE + 1_000);
+    svc.sweep();
+    expect((svc.status() as { running: unknown[] }).running).toEqual([]);
+    expect(h.db.all("SELECT exit_code FROM load_jobs")).toEqual([{ exit_code: null }]);
+    beat(svc, job, 3 * GB);
+    expect((svc.status() as { running: unknown[] }).running).toHaveLength(1);
+    end(svc, job, { exit: 0, peak: 3 * GB });
+    expect(h.db.all("SELECT job, exit_code, peak_bytes FROM load_jobs")).toEqual([{ job: job.job, exit_code: 0, peak_bytes: 3 * GB }]);
+  });
+
+  it("does not take a new job whose pid was used before for the old one, which is over", async () => {
+    const h = harness();
+    const svc = await ready(h);
+    const old = caller(h, "p1");
+    expect(ask(svc, old).start).toBe(true);
+    value(svc.handle("load.hold", {}));
+    h.clock.advance(MINUTE);
+    await svc.sample();
+    const reused = { ...old, argv: ["swift", "build"], since: h.clock.now().getTime() };
+    expect(ask(svc, reused)).toMatchObject({ start: false, code: "held" });
+    expect(h.db.all("SELECT job, exit_code FROM load_jobs")).toEqual([{ job: old.job, exit_code: null }]);
+    expect(beat(svc, old)).toEqual({ known: true });
+    expect((svc.status() as { running: { job: string }[]; waiting: { job: string }[] }).waiting).toEqual([]);
+  });
+
+  it("starts the front job that a busy CPU alone holds back once five minutes have passed", async () => {
+    const h = harness();
+    const svc = await ready(h);
+    const first = caller(h, "p1");
+    expect(ask(svc, first).start).toBe(true);
+    let total = 0;
+    const busy = async (): Promise<void> => {
+      total += 1_000;
+      h.reading.cpu = { idle: total * 0.03, total };
+      await svc.sample();
+      beat(svc, first);
+    };
+    await busy();
+    h.clock.advance(2_000);
+    await busy();
+    const next = caller(h, "p2");
+    const began = h.clock.now().getTime();
+    let waited = -1;
+    for (let tick = 0; tick < 200 && waited < 0; tick += 1) {
+      if (ask(svc, next).start) waited = h.clock.now().getTime() - began;
+      else expect(ask(svc, next).code).toBe("cpu");
+      h.clock.advance(2_000);
+      await busy();
+    }
+    expect(waited).toBeGreaterThanOrEqual(5 * MINUTE);
+    expect(waited).toBeLessThanOrEqual(5 * MINUTE + 2_000);
+  });
+
+  it("takes the project the caller names over its directory, and ranks the jobs of no project as none", async () => {
+    const h = harness();
+    const svc = await ready(h);
+    value(svc.handle("load.set", { at_once: 1 }));
+    const blocker = caller(h, "p1");
+    expect(ask(svc, blocker).start).toBe(true);
+    const named = caller(h, "p1", { project: "p2" });
+    ask(svc, named);
+    const nowhere = caller(h, "p1", { cwd: tempDir("acp-load-nowhere-") });
+    ask(svc, nowhere);
+    const waiting = (svc.status() as { waiting: { job: string; project: string | null }[] }).waiting;
+    expect(waiting.map((job) => [job.job, job.project])).toEqual([[named.job, "p2"], [nowhere.job, null]]);
+    value(svc.handle("load.project", { project: "none", priority: 1 }));
+    end(svc, blocker);
+    expect(ask(svc, named).start).toBe(false);
+    expect(ask(svc, nowhere).start).toBe(true);
+  });
+
+  it("reads the machine every two seconds only while something runs or waits, and afresh for a first ask", async () => {
+    const h = harness();
+    vi.useFakeTimers();
+    const svc = h.make();
+    try {
+      svc.start();
+      await vi.advanceTimersByTimeAsync(0);
+      const ticks = async (n: number): Promise<void> => {
+        for (let i = 0; i < n; i += 1) {
+          h.clock.advance(2_000);
+          await vi.advanceTimersByTimeAsync(2_000);
+        }
+      };
+      await ticks(10);
+      expect(h.reads()).toBe(1);
+      await ticks(20);
+      expect(h.reads()).toBe(2);
+      h.clock.advance(11_000);
+      const job = caller(h, "p1");
+      expect(ask(svc, job)).toMatchObject({ start: false, code: "reading" });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(h.reads()).toBe(3);
+      expect(ask(svc, job).start).toBe(true);
+      await ticks(3);
+      expect(h.reads()).toBe(6);
+    } finally {
+      svc.stop();
+      vi.useRealTimers();
+    }
+  });
+
+  it("drops from the CEO's order a job that has gone", async () => {
+    const h = harness();
+    const svc = await ready(h);
+    value(svc.handle("load.set", { at_once: 1 }));
+    const blocker = caller(h, "p1");
+    expect(ask(svc, blocker).start).toBe(true);
+    const gone = caller(h, "p1");
+    ask(svc, gone);
+    value(svc.handle("load.move", { job: gone.job }));
+    h.alive.delete(gone.pid);
+    ask(svc, caller(h, "p2"));
+    expect(JSON.parse(h.db.get<{ value: string }>("SELECT value FROM load_settings WHERE key = 'order'")!.value)).toEqual([]);
+  });
+
+  it("calls the CEO when the front job has waited twenty minutes for anything but a hold", async () => {
+    const h = harness();
+    const svc = await ready(h);
+    value(svc.handle("load.set", { at_once: 1 }));
+    value(svc.handle("load.hold", { project: "p2" }));
+    const blocker = caller(h, "p1");
+    expect(ask(svc, blocker).start).toBe(true);
+    const held = caller(h, "p2");
+    const items = () => h.db.all<{ title: string }>("SELECT title FROM work_items");
+    const wait = async (who: Record<string, unknown>[], minutes: number): Promise<void> => {
+      for (let tick = 0; tick < minutes * 12; tick += 1) {
+        for (const one of who) ask(svc, one);
+        beat(svc, blocker);
+        await svc.sample();
+        if (tick % 12 === 0) svc.minute();
+        h.clock.advance(5_000);
+      }
+    };
+    await wait([held], 25);
+    expect(items()).toEqual([]);
+    const front = caller(h, "p1");
+    await wait([held, front], 19);
+    expect(items()).toEqual([]);
+    await wait([held, front], 2);
+    expect(items()).toEqual([{ title: expect.stringMatching(new RegExp(`^Load: the front job ${front.job} \\(python render\\.py\\) has waited 20 minutes: 1 run, the most at once`, "u")) }]);
   });
 });

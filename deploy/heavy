@@ -39,7 +39,7 @@ def footprint_kb(pid, fallback):
 
 def tree(root):
     """The job's process group plus every descendant by parent pid: swift-driver starts children in their own groups."""
-    out = subprocess.run(["ps", "-axo", "pid=,ppid=,pgid=,rss="], capture_output=True, text=True).stdout
+    out = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,pgid=,rss="], capture_output=True, text=True).stdout
     rows = [tuple(int(x) for x in line.split()) for line in out.splitlines() if len(line.split()) == 4]
     kids = {}
     for pid, ppid, _, _ in rows:
@@ -54,10 +54,11 @@ def tree(root):
 
 
 def kill_tree(root):
+    # macOS answers EPERM, not ESRCH, for a process or group that is only zombies: the job died first.
     for pid in tree(root):
         try:
             os.kill(pid, signal.SIGKILL)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
             pass
 
 
@@ -85,6 +86,16 @@ def lock_path():
     return os.path.join(tempfile.gettempdir(), "heavy-%d.lock" % os.getuid())
 
 
+def git_dir(cwd):
+    """The git common directory of cwd, so the daemon can tell the project of a worktree without running git."""
+    try:
+        out = subprocess.run(["git", "-C", cwd, "rev-parse", "--git-common-dir"], capture_output=True, text=True, timeout=2)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    found = out.stdout.strip()
+    return os.path.realpath(os.path.join(cwd, found)) if out.returncode == 0 and found else None
+
+
 def identity(args):
     try:
         cwd = os.getcwd()
@@ -92,6 +103,12 @@ def identity(args):
         cwd = "/"
     ident = {"job": "j%d" % os.getpid(), "pid": os.getpid(), "cwd": cwd, "argv": [a[:4096] for a in args[:256]],
              "redo": os.environ.get("HEAVY_REDO") == "1", "since": int(time.time() * 1000)}
+    project = os.environ.get("ACP_PROJECT_ID", "").strip()
+    if project:
+        ident["project"] = project[:200]
+    common = git_dir(cwd)
+    if common:
+        ident["gitDir"] = common[:4096]
     priority = os.environ.get("HEAVY_PRIORITY", "").strip()
     if priority:
         ident["priority"] = priority[:32]
@@ -127,7 +144,8 @@ def admit(ident):
             code = value.get("code") or reason
             held.setdefault(code, [0.0, reason])[1] = reason
             last = (code, now)
-            if not told:
+            # A first ask after a quiet spell waits two seconds for a fresh reading; that is not a wait to report.
+            if not told and code != "reading":
                 print("heavy: waiting: %s" % reason, file=sys.stderr, flush=True)
                 told = True
         else:
@@ -170,10 +188,10 @@ def status():
     settings = value.get("settings") or {}
     print("running %d of %s at once" % (len(value["running"]), settings.get("atOnce")))
     for job in value["running"]:
-        print("  %s %s %s %ss footprint %s expects %s" % (job["job"], job["project"], job["kind"], job["seconds"], gb(job["footprint"]), gb(job["expectedPeak"])))
+        print("  %s %s %s %ss footprint %s expects %s" % (job["job"], job["project"] or "none", job["kind"], job["seconds"], gb(job["footprint"]), gb(job["expectedPeak"])))
     print("waiting %d" % len(value["waiting"]))
     for job in value["waiting"]:
-        print("  %s %s %s %ss expects %s: %s" % (job["job"], job["project"], job["kind"], job["seconds"], gb(job["expectedPeak"]), job["reason"]))
+        print("  %s %s %s %ss expects %s: %s" % (job["job"], job["project"] or "none", job["kind"], job["seconds"], gb(job["expectedPeak"]), job["reason"]))
     machine = value.get("machine")
     if machine:
         idle = machine.get("idle")
@@ -225,7 +243,7 @@ def main():
     def fwd(sig, _):
         try:
             os.killpg(p.pid, sig)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
             pass
     for sg in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sg, fwd)
@@ -241,7 +259,7 @@ def main():
             kill_tree(p.pid)
             try:
                 os.killpg(p.pid, signal.SIGKILL)
-            except ProcessLookupError:
+            except (ProcessLookupError, PermissionError):
                 pass
             p.wait()
             break
