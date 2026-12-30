@@ -1274,6 +1274,8 @@ export class Daemon {
       this.startTimers();
       // The flow engine reads every repository once at start, off the start's path: a wait sees what GitHub shows now.
       void this.cp.prReader.start();
+      // And its tick, off the start's path too: runs that ended while no daemon ran are told, notices left started go out.
+      void this.runPeriodic("work_tick", () => this.cp.workTick());
       this.clearCrashLoop();
 
       this.cp.audit.record({
@@ -2046,6 +2048,7 @@ export class Daemon {
       void this.runPeriodic("ownerless_stall_routing", async () => { routeCeoIncidents(this.cp); });
       // Open flow steps against their holders: whatever no trigger caught is queued here.
       void this.runPeriodic("work_step_delivery", async () => { this.cp.stepDelivery.deliverOpenSteps(); });
+      void this.runPeriodic("work_tick", () => this.cp.workTick());
     }, watchdogMs);
     watchdog.unref();
     this.#timers.push(watchdog);
@@ -2542,6 +2545,8 @@ export class Daemon {
     this.#timers = [];
     // A read of GitHub in flight is stopped, its `gh` killed, and writes nothing after this.
     await this.cp.prReader.stop();
+    await this.cp.webhook.stop();
+    await this.cp.ownerNotices.stop();
     // No daemon serves this control plane once it stops, and what its start set off in the background ends: its full
     // integrity check's worker is terminated at once, which ends that thread's connection; the deferred checks and the
     // held-work passes see `#serving` gone and end at their next step; and this stop waits for all of it, at most

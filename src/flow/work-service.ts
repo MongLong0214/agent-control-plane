@@ -7,6 +7,7 @@ import type { Db } from "../db/database.ts";
 import type { WorkItem, WorkLedger } from "./ledger.ts";
 import type { PrReader } from "./pr-reader.ts";
 import type { StepDelivery } from "./step-delivery.ts";
+import type { WorkRuns } from "./work-runs.ts";
 
 /**
  * `agentctl work` on the daemon's side (docs/prd/FLOW_ENGINE_PRD.md §12): one request, one answer, through the ledger.
@@ -34,6 +35,10 @@ const requests = {
   "work.wait": z.object({ step: stepId, until: text, note: text.optional() }).strict(),
   "work.move": z.object({ step: stepId, node: text, why: text.optional() }).strict(),
   "work.problem": z.object({ step: stepId, text }).strict(),
+  /** Whether a `work run` may start on the step: it must be open. The command itself is started by the caller. */
+  "work.run": z.object({ step: stepId }).strict(),
+  /** A run's supervisor wrote its end: the runs folder is read now. */
+  "work.ran": z.object({}).passthrough(),
 } as const;
 
 export type WorkMethod = keyof typeof requests;
@@ -60,19 +65,23 @@ export class WorkService {
   readonly #ledger: WorkLedger;
   readonly #delivery: Pick<StepDelivery, "deliverOpenSteps">;
   readonly #reader: Pick<PrReader, "stepsOpened"> | null;
+  readonly #runs: Pick<WorkRuns, "scan"> | null;
 
-  constructor({ db, audit, ledger, delivery, reader = null }: {
+  constructor({ db, audit, ledger, delivery, reader = null, runs = null }: {
     db: Db;
     audit: AuditLog;
     ledger: WorkLedger;
     delivery: Pick<StepDelivery, "deliverOpenSteps">;
     reader?: Pick<PrReader, "stepsOpened"> | null;
+    /** The daemon's view of `work run`s, read again when a supervisor pokes. */
+    runs?: Pick<WorkRuns, "scan"> | null;
   }) {
     this.#db = db;
     this.#audit = audit;
     this.#ledger = ledger;
     this.#delivery = delivery;
     this.#reader = reader;
+    this.#runs = runs;
   }
 
   handle(method: unknown, params: unknown): Decision<unknown> {
@@ -84,7 +93,7 @@ export class WorkService {
       const issue = parsed.error.issues[0]!;
       return deny(ReasonCode.INVALID_ARGUMENT, `${issue.path.join(".") || "request"}: ${issue.message}`);
     }
-    const writes = method !== "work.list" && method !== "work.show";
+    const writes = !["work.list", "work.show", "work.run", "work.ran"].includes(method);
     const before = writes ? this.#openStepIds() : null;
     const answer = this.#dispatch(method as WorkMethod, parsed.data as Record<string, unknown>);
     if (answer.allowed && before !== null) {
@@ -122,6 +131,11 @@ export class WorkService {
       "work.wait": () => this.#ledger.wait(p["step"] as string, p["until"] as string, p["note"] as string | undefined),
       "work.move": () => this.#ledger.move(p["step"] as string, p["node"] as string, p["why"] as string | undefined),
       "work.problem": () => this.#problem(p["step"] as string, p["text"] as string),
+      "work.run": () => this.#runnable(p["step"] as string),
+      "work.ran": () => {
+        this.#runs?.scan();
+        return allow(ReasonCode.OK, { read: this.#runs !== null });
+      },
     };
     return handlers[method]();
   }
@@ -191,6 +205,17 @@ export class WorkService {
       return allow(ReasonCode.OK, { ...this.#ledger.get(closed.item_id)!, already: { step, outcome, endedAt: closed.ended_at } }, { idempotent: true });
     }
     return this.#ledger.done(step, outcome, { ...(set === undefined ? {} : { set }), ...(note === undefined ? {} : { note }) });
+  }
+
+  /** A step that is no longer open is refused at the start of a `work run`; one that closes later does not stop it. */
+  #runnable(step: string): Decision<unknown> {
+    const row = this.#db.get<{ item_id: number; ended_at: string | null }>("SELECT item_id, ended_at FROM work_steps WHERE id = ?", [step]);
+    if (!row) return deny(ReasonCode.NOT_FOUND, `there is no step ${step}`);
+    if (row.ended_at !== null) {
+      const open = this.#db.get<{ id: string }>("SELECT id FROM work_steps WHERE item_id = ? AND ended_at IS NULL", [row.item_id]);
+      return deny(ReasonCode.CONFLICT, open ? `${step} is not open; the open step is ${open.id}` : `${step} is not open; w${row.item_id} has no open step`);
+    }
+    return allow(ReasonCode.OK, { step, item: `w${row.item_id}` });
   }
 
   /** A problem is recorded on the open step it names (`WORK_PROBLEM`), for the harness to learn from (PRD §7, §10). */

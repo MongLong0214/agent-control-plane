@@ -1,4 +1,9 @@
 import { createConnection } from "node:net";
+import { dirname } from "node:path";
+
+import { EngineSettings } from "../flow/engine-settings.ts";
+import { configureRepositoryHook, ghWithInput, webhookSecret } from "../flow/webhook.ts";
+import { startWorkRun } from "../flow/work-runs.ts";
 
 /**
  * `agentctl work` (docs/prd/FLOW_ENGINE_PRD.md §12): one JSON line to `agentcpd.work.sock`, the answer printed. It never
@@ -14,6 +19,8 @@ agentctl work done w12.3 <outcome> [--set key=value]... [--note "<one line>"]
 agentctl work wait w12.3 --until <time> [--note "<what it waits for>"]
 agentctl work move w12.3 <node> [--why "<one line>"]
 agentctl work problem w12.3 "<what does not work>"
+agentctl work run w12.3 -- <command…>
+agentctl work webhook <owner/name> [--remove]
   every one takes --json; no token is read`;
 
 const WORK_TIMEOUT_MS = 30_000;
@@ -233,11 +240,66 @@ export const readAllStdin = async (): Promise<string> => {
   return Buffer.concat(chunks).toString("utf8");
 };
 
+/**
+ * `work run`: the daemon says whether the step is open, then the command starts detached under its supervisor and this
+ * returns at once with the log. With no daemon nothing starts: whether the step is open is the daemon's to say.
+ */
+const runCommand = async (args: readonly string[], io: WorkCommandIo): Promise<number> => {
+  const separator = args.indexOf("--");
+  const before = separator === -1 ? args : args.slice(0, separator);
+  const argv = separator === -1 ? [] : args.slice(separator + 1);
+  const json = before.includes("--json");
+  const positional = before.filter((arg) => arg !== "--json");
+  if (positional.length !== 1 || argv.length === 0) {
+    io.stderr.write(`work run takes one step and a command after --, like w12.3 -- pnpm test\n\n${WORK_USAGE}\n`);
+    return 2;
+  }
+  const answer = await exchange(io.socketPath, { method: "work.run", params: { step: positional[0] } });
+  if ("unreachable" in answer) {
+    io.stderr.write(`agentcpd is not running or not answering at ${io.socketPath} (${answer.unreachable}); nothing was started\n`);
+    return 1;
+  }
+  if (!answer.allowed) {
+    io.stdout.write(json ? `${JSON.stringify(answer, null, 2)}\n` : `refused (${answer.reasonCode}): ${answer.message ?? ""}\n`);
+    return 1;
+  }
+  const started = await startWorkRun({ stateDir: dirname(io.socketPath), socketPath: io.socketPath, step: positional[0]!, argv, cwd: process.cwd() });
+  io.stdout.write(json ? `${JSON.stringify({ step: positional[0], ...started }, null, 2)}\n` : `started ${started.id} on ${positional[0]}; log: ${started.log}\n`);
+  return 0;
+};
+
+/** `work webhook`: the repository's hook, through the owner's `gh`, at the url in this machine's settings. */
+const webhookCommand = async (args: readonly string[], io: WorkCommandIo): Promise<number> => {
+  const remove = args.includes("--remove");
+  const json = args.includes("--json");
+  const positional = args.filter((arg) => arg !== "--remove" && arg !== "--json");
+  if (positional.length !== 1 || !/^[^/\s]+\/[^/\s]+$/u.test(positional[0]!)) {
+    io.stderr.write(`work webhook takes one repository, like owner/name\n\n${WORK_USAGE}\n`);
+    return 2;
+  }
+  const stateDir = dirname(io.socketPath);
+  const settings = new EngineSettings({ stateDir, onProblem: (problem) => io.stderr.write(`${problem}\n`) }).current();
+  const url = settings.webhook?.url ?? null;
+  if (url === null) {
+    io.stderr.write(`${stateDir}/settings.json names no webhook url; set "webhook": { "port": <port>, "url": "https://…/github" }\n`);
+    return 1;
+  }
+  const done = await configureRepositoryHook(ghWithInput("gh"), { repository: positional[0]!, url, secret: webhookSecret(stateDir), remove });
+  if (!done.ok) {
+    io.stderr.write(`${done.reason}\n`);
+    return 1;
+  }
+  io.stdout.write(json ? `${JSON.stringify({ repository: positional[0], did: done.did }, null, 2)}\n` : `${done.did}\n`);
+  return 0;
+};
+
 export const runWorkCommand = async (args: readonly string[], io: WorkCommandIo): Promise<number> => {
   if (args[0] === "help" || args[0] === "--help") {
     io.stdout.write(`${WORK_USAGE}\n`);
     return 0;
   }
+  if (args[0] === "run") return runCommand(args.slice(1), io);
+  if (args[0] === "webhook") return webhookCommand(args.slice(1), io);
   let built: Awaited<ReturnType<typeof build>>;
   try {
     built = await build(args, io);

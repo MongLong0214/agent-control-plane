@@ -162,14 +162,22 @@ const stepItemOf = (step: string): number | null => {
   return Number.isSafeInteger(id) && id > 0 ? id : null;
 };
 
-const parseVars = (json: string): { declared: Record<string, unknown>; engine: Partial<EngineVars> } => {
+const parseVars = (json: string): { declared: Record<string, unknown>; engine: Partial<EngineVars> & Record<string, unknown> } => {
   const { [ENGINE_VARS_KEY]: engine, ...declared } = JSON.parse(json) as Record<string, unknown>;
-  return { declared, engine: (engine ?? {}) as Partial<EngineVars> };
+  return { declared, engine: (engine ?? {}) as Partial<EngineVars> & Record<string, unknown> };
 };
 
-const varsJson = (item: ItemState): string => {
+/** The head of an item's pull request the reader last saw open, and when it first saw it: news of the step (§9). */
+interface SeenHead {
+  head: string;
+  at: string;
+}
+
+/** `kept` is the engine part the row had: what a transition does not know of (the head seen and when) stays. */
+const varsJson = (item: ItemState, kept: Record<string, unknown> = {}): string => {
   const { request: _request, ...declared } = item.vars;
-  const engine: EngineVars = {
+  const engine: EngineVars & Record<string, unknown> = {
+    ...kept,
     began: item.began,
     visits: item.visits,
     edited: item.edited,
@@ -381,6 +389,61 @@ export class WorkLedger {
     });
   }
 
+  /** Keeps the head the reader sees on an item's open pull request, with the time it first saw it. No transition. */
+  noteHead(item: ItemRef, head: string): void {
+    const id = itemIdOf(item);
+    if (id === null || head === "") return;
+    this.#db.tx(() => {
+      const row = this.row(id);
+      if (!row) return;
+      const vars = JSON.parse(row.vars_json) as Record<string, unknown>;
+      const engine = (vars[ENGINE_VARS_KEY] ?? {}) as Record<string, unknown>;
+      if ((engine["seen"] as Partial<SeenHead> | undefined)?.head === head) return;
+      const seen: SeenHead = { head, at: this.#clock.nowIso() };
+      this.#db.run("UPDATE work_items SET vars_json = ? WHERE id = ?", [JSON.stringify({ ...vars, [ENGINE_VARS_KEY]: { ...engine, seen } }), id]);
+    });
+  }
+
+  /** When the reader first saw the head an item's pull request has now; null when it has seen none. */
+  headSeenAt(item: ItemRef): string | null {
+    const id = itemIdOf(item);
+    const row = id === null ? undefined : this.row(id);
+    if (!row) return null;
+    const at = (parseVars(row.vars_json).engine["seen"] as Partial<SeenHead> | undefined)?.at;
+    return typeof at === "string" ? at : null;
+  }
+
+  /**
+   * A step the CEO holds, or an item at `ceo`, had no news after it was asked: one notice to the owner, a `tell_stuck`
+   * effect on that step. Answers whether this call recorded it.
+   */
+  tellStuck(step: string, input: Record<string, unknown>): boolean {
+    return this.#db.run(
+      `INSERT OR IGNORE INTO work_effects (step_id, kind, input_json, at)
+       SELECT id, 'tell_stuck', ?, ? FROM work_steps WHERE id = ? AND ended_at IS NULL`,
+      [JSON.stringify(input), this.#clock.nowIso(), step],
+    ).changes === 1;
+  }
+
+  /** One `tell_late` for each open item whose due time has passed and that has none, on its latest step. The ids told. */
+  recordLate(): number[] {
+    return this.#db.tx(() => {
+      const now = this.#clock.nowIso();
+      const late = this.#db.all<{ id: number; due_at: string; step: string }>(
+        `SELECT i.id, i.due_at, (SELECT s.id FROM work_steps s WHERE s.item_id = i.id ORDER BY s.rowid DESC LIMIT 1) AS step
+           FROM work_items i
+          WHERE i.state = 'open' AND i.due_at IS NOT NULL AND i.due_at <= ?
+            AND NOT EXISTS (SELECT 1 FROM work_effects e JOIN work_steps s ON s.id = e.step_id WHERE s.item_id = i.id AND e.kind = 'tell_late')
+          ORDER BY i.id`,
+        [now],
+      );
+      return late.filter((row) => row.step !== null && this.#db.run(
+        "INSERT OR IGNORE INTO work_effects (step_id, kind, input_json, at) VALUES (?, 'tell_late', ?, ?)",
+        [row.step, JSON.stringify({ item: `w${row.id}`, due: row.due_at }), now],
+      ).changes === 1).map((row) => row.id);
+    });
+  }
+
   // ---- effects ----------------------------------------------------------------------------------------------------
 
   /** Effects not finished yet, oldest first: `pending` ones, and `started` ones a stop interrupted. */
@@ -406,6 +469,11 @@ export class WorkLedger {
 
   finishEffect(id: number): Decision<number> {
     return this.moveEffect(id, "started", "done");
+  }
+
+  /** A pending effect that no longer says anything true (the step or item it was about ended first) is not carried out. */
+  cancelEffect(id: number): Decision<number> {
+    return this.moveEffect(id, "pending", "cancelled");
   }
 
   // ---- reading ----------------------------------------------------------------------------------------------------
@@ -477,9 +545,10 @@ export class WorkLedger {
     }
 
     if (input.type === "move" || input.type === "edit" || input.type === "drop") {
+      // A late item stays late when it moves: its notice is the runner's to drop if the item ended first.
       this.#db.run(
         `UPDATE work_effects SET state = 'cancelled'
-          WHERE state = 'pending' AND step_id IN (SELECT id FROM work_steps WHERE item_id = ?)
+          WHERE state = 'pending' AND step_id IN (SELECT id FROM work_steps WHERE item_id = ?) AND kind <> 'tell_late'
             AND NOT (kind IN ('tell_done','tell_dropped') AND ? <> 'open')`,
         [id, item.state],
       );
@@ -488,7 +557,7 @@ export class WorkLedger {
     this.#db.run(
       `UPDATE work_items SET node = ?, state = ?, evidence = ?, pr_number = ?, request = ?, vars_json = ?, updated_at = ?
         WHERE id = ?`,
-      [item.node, item.state, item.evidence, item.pr, String(item.vars["request"] ?? row.request), varsJson(item), now, id],
+      [item.node, item.state, item.evidence, item.pr, String(item.vars["request"] ?? row.request), varsJson(item, parseVars(row.vars_json).engine), now, id],
     );
 
     if (moved.closed) {
@@ -652,15 +721,26 @@ export class WorkLedger {
     return Number(written.lastInsertRowid);
   }
 
-  /** One pull request belongs to one item. A dropped item gives its own up to the item that goes on with it. */
+  /**
+   * One pull request belongs to one item. A dropped item gives its own up to the item that goes on with it. An open item the
+   * engine made from the pull request by itself (`pr:` origin) gives it up to an item that names it as its result: that item
+   * is dropped, and the owner is not told of a drop nobody asked for.
+   */
   private claimPr(pr: number, repositoryId: string | null, projectId: string, by: number | null): void {
-    const other = this.#db.get<{ id: number; state: string }>(
-      `SELECT id, state FROM work_items WHERE pr_number = ? AND id IS NOT ?
+    const other = this.#db.get<{ id: number; state: string; origin: string | null }>(
+      `SELECT id, state, origin FROM work_items WHERE pr_number = ? AND id IS NOT ?
           AND (repository_id = ? OR (? IS NULL AND repository_id IS NULL AND project_id = ?))`,
       [pr, by, repositoryId, repositoryId, projectId],
     );
     if (!other) return;
-    if (other.state !== "dropped") {
+    if (other.state === "open" && by !== null && other.origin?.startsWith("pr:")) {
+      this.apply(other.id, { type: "drop", why: `w${by} took over its PR ${pr}` });
+      this.#db.run(
+        `UPDATE work_effects SET state = 'cancelled'
+          WHERE kind = 'tell_dropped' AND state = 'pending' AND step_id IN (SELECT id FROM work_steps WHERE item_id = ?)`,
+        [other.id],
+      );
+    } else if (other.state !== "dropped") {
       refuse(ReasonCode.CONFLICT, `PR ${pr} is already w${other.id}'s; one PR belongs to one item`, { item: `w${other.id}` });
     }
     this.#db.run("UPDATE work_items SET pr_number = NULL WHERE id = ?", [other.id]);

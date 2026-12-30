@@ -246,8 +246,10 @@ describe("a work item from add to done on what GitHub shows (PRD §6.6, §8, §1
     expect(item(at.root)).toEqual({ node: "end", state: "done", pr: 7, evidence: "pr:7" });
     expect(query<{ node: string; outcome: string | null }>(at.root, "SELECT node, outcome FROM work_steps WHERE item_id = 1 ORDER BY rowid"))
       .toEqual([{ node: "triage", outcome: "one" }, { node: "build", outcome: "ok" }, { node: "ci", outcome: "pass" }, { node: "landing", outcome: "merged" }]);
-    // Exactly one open step at every node it passed, and one notice for the owner waiting to go out.
-    expect(query(at.root, "SELECT kind, state FROM work_effects")).toEqual([{ kind: "tell_done", state: "pending" }]);
+    // Exactly one open step at every node it passed, and one notice for the owner not sent: this root has no hermes.
+    const notice = query<{ kind: string; state: string }>(at.root, "SELECT kind, state FROM work_effects");
+    expect(notice.map((row) => row.kind)).toEqual(["tell_done"]);
+    expect(["pending", "started"]).toContain(notice[0]!.state);
     expect(query<{ step: string }>(at.root, "SELECT json_extract(payload_json, '$.workStep') AS step FROM outbox WHERE kind = 'WORK_STEP' ORDER BY rowid").map((row) => row.step))
       .toEqual(["w1.1", "w1.2"]);
     const calls = existsSync(`${at.state}.calls`) ? readFileSync(`${at.state}.calls`, "utf8").trim().split("\n").map((line) => JSON.parse(line) as string[]) : [];
