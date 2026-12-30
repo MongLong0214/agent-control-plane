@@ -4775,3 +4775,20 @@ CREATE TABLE IF NOT EXISTS work_changes (
   at         TEXT NOT NULL,
   line       TEXT NOT NULL
 );
+
+-- ---------------------------------------------------------------------------
+-- harness_log  (FLOW_ENGINE_PRD §10, §11, v63)
+--   Every harness candidate the exam measured, kept or not: its problem, change
+--   (a diff), prediction and observed scores. `run` is the exam run that measured
+--   it, so a run stopped and started again keeps one row.
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS harness_log (
+  id        INTEGER PRIMARY KEY,
+  at        TEXT NOT NULL,
+  problem   TEXT NOT NULL,
+  change    TEXT NOT NULL,
+  predicted TEXT NOT NULL,
+  observed  TEXT,
+  kept      INTEGER CHECK (kept IN (0, 1)),
+  run       TEXT UNIQUE
+);

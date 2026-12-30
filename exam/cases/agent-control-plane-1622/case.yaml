@@ -1,0 +1,18 @@
+repository: MongLong0214/agent-control-plane
+grade: build
+split: practice
+title: "One Claude usage read for all roles, and the last known reading when time runs out"
+request: |-
+  The doctor reports CAPACITY_SENSOR_FAILED for Claude although nothing failed: `claude -p /usage` now takes 6 to 20 seconds, and ACP asks it once per role, one after another, which uses up the doctor's 45-second budget.
+  Have the Claude adapters share one read: overlapping calls join it and a healthy reading is handed out again for 30 seconds with its original time; a failed read is never reused. When the sweep runs out of time or is deferred, use the last known role readings, listing each one's time and age, and mark a finding built from one `lastKnown`. A role probe's audit row carries observedAt.
+  Name the shared read SharedUsageRead (a usage collector both Claude adapters use) and its reuse time SHARED_USAGE_REUSE_MS (30 seconds).
+setup: pnpm install --frozen-lockfile --prefer-offline
+merged: 2026-12-26
+pr: 1622
+start: 81b9e124b87ada3f8fff9c606fd4aff3904a6003
+answer: 27757706a6dca30c1908b5ade467dfadad7710b0
+grader:
+  files:
+    - tests/unit/claude-roles-share-one-usage-read.test.ts
+  command: pnpm vitest run tests/unit/claude-roles-share-one-usage-read.test.ts --maxWorkers=1
+  minutes: 10
