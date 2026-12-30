@@ -309,6 +309,8 @@ export interface RecallQuery {
 
 interface Hit {
   id: string; at: string; ms: number; who: Who; line: number; mtimeMs: number;
+  /** How many of the terms the row holds: all of them, unless no row did. */
+  count: number;
   /** The hit and MARGIN characters either side, on one line; masked only when shown. */
   wide: string; offset: number; cutBefore: boolean; cutAfter: boolean;
   shown?: string;
@@ -316,25 +318,36 @@ interface Hit {
   dropped?: boolean;
 }
 
-/** The newest KEEP hits, newest first; the rest marked dropped. Returns how many were dropped. */
-const keepNewest = (hits: Hit[]): number => {
-  hits.sort(newestFirst);
+/** The best KEEP hits, most terms first, then newest; the rest marked dropped. Returns how many were dropped. */
+const keepBest = (hits: Hit[]): number => {
+  hits.sort(mostThenNewest);
   const gone = hits.splice(KEEP);
   for (const hit of gone) hit.dropped = true;
   return gone.length;
 };
 
-/** Where the terms stand in a text: from the first one's start to the last one's end; null when one is missing. */
-const spanOf = (text: string, patterns: readonly RegExp[]): { lo: number; hi: number } | null => {
+/** Where the terms that occur stand in a text, from the first one's start to the last one's end, and which occur. */
+const termsIn = (text: string, patterns: readonly RegExp[]): { lo: number; hi: number; count: number; held: boolean[] } => {
   let lo = Infinity;
   let hi = 0;
-  for (const pattern of patterns) {
+  const held = patterns.map((pattern) => {
     const found = pattern.exec(text);
-    if (!found) return null;
+    if (!found) return false;
     lo = Math.min(lo, found.index);
     hi = Math.max(hi, found.index + found[0].length);
-  }
-  return { lo: Number.isFinite(lo) ? lo : 0, hi };
+    return true;
+  });
+  return { lo: Number.isFinite(lo) ? lo : 0, hi, count: held.filter(Boolean).length, held };
+};
+
+/**
+ * When no row holds every term, a row still counts that holds every quoted phrase and at least half of the other words,
+ * two terms at the least: one common word out of several is no answer. Null when that asks for every term anyway.
+ */
+export const leastTerms = (terms: readonly string[]): number | null => {
+  const phrases = terms.filter((term) => term.includes(" ")).length;
+  const least = Math.max(2, phrases + Math.ceil((terms.length - phrases) / 2));
+  return least < terms.length ? least : null;
 };
 
 const hitWindow = (shown: string, { lo, hi }: { lo: number; hi: number }): Pick<Hit, "wide" | "offset" | "cutBefore" | "cutAfter"> => {
@@ -343,27 +356,42 @@ const hitWindow = (shown: string, { lo, hi }: { lo: number; hi: number }): Pick<
   return { wide: shown.slice(from, to), offset: lo - from, cutBefore: from > 0, cutAfter: to < shown.length };
 };
 
-/** One transcript's hits, oldest first. A message delivered twice is one hit; tool and CTO rows are never merged. */
-const scan = (transcript: RecallTranscript, query: RecallQuery, patterns: readonly RegExp[], tokens: readonly string[]): { hits: Hit[]; dropped: number } => {
+/**
+ * One transcript's hits, oldest first: rows with every term, or with `least` of them (`leastTerms`). A message delivered
+ * twice is one hit; tool and CTO rows are never merged.
+ */
+const scan = (transcript: RecallTranscript, query: RecallQuery, patterns: readonly RegExp[], tokens: readonly string[], least: number | null): { hits: Hit[]; dropped: number } => {
   const tools = toolFinder();
   const context: Context = { sub: transcript.sub, projectId: query.projectId, toolOf: tools.toolOf };
   const hits: Hit[] = [];
   let dropped = 0;
   const seen = new Map<string, Hit>();
   const others = tokens.slice(1).map((token) => patternOf(token));
+  // With some terms enough, a line is read when it can hold every phrase and `least` terms.
+  const phrase = query.terms.map((term) => term.includes(" "));
+  const termTokens = query.terms.map((term) => lineTokens([term]).map((token) => patternOf(token)));
+  const lineHolds = (line: string): boolean => {
+    if (least === null) return others.every((token) => token.test(line));
+    let count = 0;
+    for (const [i, needed] of termTokens.entries()) {
+      if (needed.every((token) => token.test(line))) count += 1;
+      else if (phrase[i]) return false;
+    }
+    return count >= least;
+  };
   const take = (line: string, number: number): void => {
-    if (!others.every((token) => token.test(line))) return;
+    if (!lineHolds(line)) return;
     const blocks = rowsOfLine(line, context);
     blocks.forEach((block, k) => {
       if (query.who && !query.who.has(block.who)) return;
       const ms = Date.parse(block.at);
       if (query.before !== null && ms >= query.before) return;
       const shown = collapse(block.text);
-      const span = spanOf(shown, patterns);
-      if (span === null) return;
+      const span = termsIn(shown, patterns);
+      if (least === null ? span.count < patterns.length : span.count < least || span.held.some((held, i) => !held && phrase[i])) return;
       const hit: Hit = {
         id: `${transcript.id}:${number}${blocks.length > 1 ? `.${k}` : ""}`, at: block.at, ms: Number.isFinite(ms) ? ms : 0, who: block.who,
-        line: number, mtimeMs: transcript.mtimeMs, ...hitWindow(shown, span),
+        line: number, mtimeMs: transcript.mtimeMs, count: span.count, ...hitWindow(shown, span),
       };
       if (block.who !== "tool" && block.who !== "cto" && block.who !== "subagent") {
         const same = block.message ?? `${block.who} ${shown.length} ${shown.slice(0, 200)} ${shown.slice(-200)}`;
@@ -376,10 +404,13 @@ const scan = (transcript: RecallTranscript, query: RecallQuery, patterns: readon
         seen.set(same, hit);
       }
       hits.push(hit);
-      if (hits.length >= 4 * KEEP) dropped += keepNewest(hits);
+      if (hits.length >= 4 * KEEP) dropped += keepBest(hits);
     });
   };
-  const driver = tokens.length > 0 ? patternOf(tokens[0]!, "gi") : null;
+  // The longest word drives the search; with some terms enough, any word does, unless a term has no word to look for.
+  const driver = least === null
+    ? (tokens.length > 0 ? patternOf(tokens[0]!, "gi") : null)
+    : (termTokens.every((needed) => needed.length > 0) ? new RegExp(tokens.map((token) => patternOf(token).source).join("|"), "gi") : null);
   for (const { text, firstLine } of chunksOf(transcript.path)) {
     tools.chunk(text);
     let cursor = 0;
@@ -392,7 +423,7 @@ const scan = (transcript: RecallTranscript, query: RecallQuery, patterns: readon
       for (let start = 0; start <= text.length;) { const end = lineEnd(text, start); lineAt(start, end); start = end + 1; }
       continue;
     }
-    // Only a line that holds the longest word is cut out of the chunk.
+    // Only a line that holds the driving word is cut out of the chunk.
     driver.lastIndex = 0;
     for (let found = driver.exec(text); found; found = driver.exec(text)) {
       const end = lineEnd(text, found.index);
@@ -409,7 +440,8 @@ const atCodePoint = (text: string, index: number): number => (index > 0 && index
 const snippetOf = (hit: Hit, patterns: readonly RegExp[]): string => {
   const masked = mask(hit.wide);
   // A term that was itself masked away is not found again: the snippet then starts where the hit did.
-  const { lo, hi } = spanOf(masked, patterns) ?? { lo: Math.min(hit.offset, masked.length), hi: Math.min(hit.offset, masked.length) };
+  const span = termsIn(masked, patterns);
+  const { lo, hi } = span.count > 0 ? span : { lo: Math.min(hit.offset, masked.length), hi: Math.min(hit.offset, masked.length) };
   let start = hi - lo <= SNIPPET ? lo - Math.floor((SNIPPET - (hi - lo)) / 2) : lo - 60;
   start = atCodePoint(masked, Math.max(0, Math.min(start, masked.length - SNIPPET)));
   const end = atCodePoint(masked, Math.min(masked.length, start + SNIPPET));
@@ -431,6 +463,8 @@ const clock = (timeZone: string): ((at: string) => string) => {
 };
 const megabytes = (bytes: number): string => (bytes / 1e6).toFixed(bytes < 1e7 ? 1 : 0);
 const newestFirst = (a: Hit, b: Hit): number => b.ms - a.ms || b.mtimeMs - a.mtimeMs || b.line - a.line || b.id.localeCompare(a.id);
+/** Every hit of a search holding all terms has the same count, so this is newest first there. */
+const mostThenNewest = (a: Hit, b: Hit): number => b.count - a.count || newestFirst(a, b);
 
 /** Search the transcripts, newest first, and answer in plain lines of at most ANSWER_MAX characters. */
 export const recall = (transcripts: readonly RecallTranscript[], query: RecallQuery, options: RecallOptions): RecallAnswer => {
@@ -440,51 +474,77 @@ export const recall = (transcripts: readonly RecallTranscript[], query: RecallQu
   const patterns = query.terms.map((term) => patternOf(term));
   const files = [...transcripts].sort((a, b) => b.mtimeMs - a.mtimeMs);
   const terms = query.terms.map((term) => (term.includes(" ") ? `"${term}"` : term)).join(" ");
-  const header = `recall ${terms}${query.who ? ` (--who ${[...query.who].join(",")})` : ""} in ${options.label}, newest first, times ${timeZone}`;
-  const room = ANSWER_MAX - FOOTER_RESERVE - header.length - 200;
-  let hits: Hit[] = [];
-  let total = 0;
-  let searched = 0;
-  let withHits = 0;
-  let fits = 0;
-  const lineOf = (hit: Hit): string => (hit.shown ??= `${hit.id} ${timeOf(hit.at)} ${hit.who}: ${snippetOf(hit, patterns)}`);
-  const fit = (): number => {
+  const n = query.terms.length;
+  const least = leastTerms(query.terms);
+  const who = query.who ? ` (--who ${[...query.who].join(",")})` : "";
+  const header = (order: string): string => `recall ${terms}${who} in ${options.label}, ${order}, times ${timeZone}`;
+  const room = ANSWER_MAX - FOOTER_RESERVE - header("most words first, then newest").length - 200;
+  const lineOf = (hit: Hit, some: number | null): string =>
+    (hit.shown ??= `${hit.id} ${timeOf(hit.at)} ${hit.who}: ${some === null ? "" : `[${hit.count}/${n}] `}${snippetOf(hit, patterns)}`);
+  const fit = (hits: readonly Hit[], some: number | null): number => {
     let used = 0;
     let count = 0;
     for (const hit of hits) {
-      const length = lineOf(hit).length + 1;
+      const length = lineOf(hit, some).length + 1;
       if (used + length > room) break;
       used += length;
       count += 1;
     }
     return count;
   };
-  for (const file of files) {
-    // Full, and every row of this file and the older ones is older than the last row shown: nothing there can be shown.
-    if (fits > 0 && fits < total && file.mtimeMs < hits[fits - 1]!.ms) break;
-    const found = scan(file, query, patterns, tokens);
-    searched += 1;
-    if (found.hits.length === 0) continue;
-    withHits += 1;
-    total += found.hits.length + found.dropped;
-    hits = [...hits, ...found.hits];
-    keepNewest(hits);
-    fits = fit();
+  /** One pass over the files, newest first: rows with every term, or (`some`) with that many of them. */
+  const search = (some: number | null): { hits: Hit[]; total: number; searched: number; withHits: number; fits: number } => {
+    let hits: Hit[] = [];
+    let total = 0;
+    let searched = 0;
+    let withHits = 0;
+    let fits = 0;
+    // A row of an older file can still come first only by holding more terms than the last row shown.
+    const best = some === null ? n : n - 1;
+    for (const file of files) {
+      // Full, and every row of this file and the older ones is older than the last row shown and holds no more terms.
+      if (fits > 0 && fits < total && file.mtimeMs < hits[fits - 1]!.ms && hits[fits - 1]!.count >= best) break;
+      const found = scan(file, query, patterns, tokens, some);
+      searched += 1;
+      if (found.hits.length === 0) continue;
+      withHits += 1;
+      total += found.hits.length + found.dropped;
+      hits = [...hits, ...found.hits];
+      keepBest(hits);
+      fits = fit(hits, some);
+    }
+    return { hits, total, searched, withHits, fits };
+  };
+  let some: number | null = null;
+  let found = search(null);
+  // No row holds every term: the rows that hold the most of them, at the cost of a second pass only then.
+  if (found.total === 0 && least !== null) {
+    some = least;
+    found = search(least);
   }
+  const { hits, total, searched, withHits, fits } = found;
   const rest = files.slice(searched);
-  const lines = [`${header}: ${total} hit${total === 1 ? "" : "s"} in ${withHits} of ${searched} transcripts searched`];
-  for (const hit of hits.slice(0, fits)) lines.push(lineOf(hit));
+  const shown = hits.slice(0, fits);
+  const counted = `${total} ${some === null ? "hit" : "row"}${total === 1 ? "" : "s"} in ${withHits} of ${searched} transcripts searched`;
+  const first = shown[0];
+  const last = shown.at(-1);
+  const lines = some === null || !first || !last
+    ? [`${header("newest first")}: ${counted}`]
+    : [`${header("most words first, then newest")}: no row has all ${n} words; these have ${first.count}${last.count < first.count ? ` down to ${last.count}` : ""} (${counted})`];
+  for (const hit of shown) lines.push(lineOf(hit, some));
   const left = total - fits;
-  const last = fits > 0 ? hits[fits - 1]! : null;
-  if (left > 0 && last) {
+  if (left > 0 && last && some === null) {
     lines.push(`${left} more hit${left === 1 ? "" : "s"} not shown${rest.length > 0 ? " (and any in the transcripts not searched)" : ""}, older than ${timeOf(last.at)}: ${options.again(new Date(last.ms).toISOString())}`);
   }
+  if (left > 0 && last && some !== null) {
+    lines.push(`${left} more row${left === 1 ? "" : "s"} with ${some} or more of the ${n} words not shown: add a word they lack, quote a phrase, or narrow with --who or --before.`);
+  }
   if (rest.length > 0) {
-    lines.push(`${rest.length} older transcript${rest.length === 1 ? "" : "s"} (${megabytes(rest.reduce((sum, file) => sum + file.size, 0))} MB) not searched: every row there is older than the last one shown.`);
+    lines.push(`${rest.length} older transcript${rest.length === 1 ? "" : "s"} (${megabytes(rest.reduce((sum, file) => sum + file.size, 0))} MB) not searched: every row there is older than the last one shown${some === null ? "" : " and holds no more words"}.`);
   }
   if (total === 0) {
     const bytes = files.reduce((sum, file) => sum + file.size, 0);
-    lines.push(`No row of the ${searched} transcripts (${megabytes(bytes)} MB) holds all of ${terms}${query.who ? ` from ${[...query.who].join(", ")}` : ""}: try fewer or other words${query.who ? ", or no --who" : ""}.`);
+    lines.push(`No row of the ${searched} transcripts (${megabytes(bytes)} MB) holds all of ${terms}${least === null ? "" : `, nor ${least} of them`}${query.who ? ` from ${[...query.who].join(", ")}` : ""}: try fewer or other words${query.who ? ", or no --who" : ""}.`);
   } else {
     lines.push("A row with the rows around it: agentctl cto recall --read <conversation>:<row>");
   }

@@ -3943,7 +3943,7 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
     listeners = await startDaemonMcpListeners(cp, stateDir, mcpToken, daemon);
     // After the wake port exists, so a step a request queues rings its holder's window at once.
     const disk = new DiskClean({
-      db: cp.db, ports: diskPorts(stateDir), clean: (checkout) => cp.workSettings.forCheckout(checkout).clean,
+      db: cp.db, ports: diskPorts(stateDir), clean: (repositoryId) => cp.workSettings.cleanPaths(repositoryId),
       gh: cp.config.ghProgram ?? null, ledger: cp.work,
     });
     work = await startWorkSocket(cp, stateDir, daemon, { disk, cto: ctoWorkMethods(cp, daemon, operatorActor) });

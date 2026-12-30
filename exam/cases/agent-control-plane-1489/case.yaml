@@ -1,0 +1,17 @@
+repository: MongLong0214/agent-control-plane
+grade: build
+split: held_out
+title: "Re-report a CTO reply whose receipt never landed"
+request: |-
+  When the Buzz channel restarts it remembers the CTO's own replies, but a reply whose replied receipt was never written (the append failed) is then never reported, so its turn stays open.
+  Report a remembered own reply again unless this process already wrote its replied receipt; retry a failed receipt append on the next replay; never write a second receipt for a replayed expired reply; and do not touch the thread's activity time for remembered replies. Once per process, no duplicates.
+setup: pnpm install --frozen-lockfile --prefer-offline
+merged: 2026-11-22
+pr: 1489
+start: 7c86d12bb67996615d93fe9a42f961da8c354318
+answer: 6c632362791e609e50983b6ef93d2c0c9d586ea3
+grader:
+  files:
+    - tests/unit/the-buzz-channel-delivers-a-mention-to-its-cto-once.test.ts
+  command: pnpm vitest run tests/unit/the-buzz-channel-delivers-a-mention-to-its-cto-once.test.ts --maxWorkers=1
+  minutes: 10

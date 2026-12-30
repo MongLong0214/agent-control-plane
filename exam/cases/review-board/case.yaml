@@ -1,0 +1,17 @@
+repository: MongLong0214/agent-control-plane
+grade: review
+split: practice
+title: "Roadmap, board and the CEO's brief from the ledger"
+request: |-
+  Draw every project's roadmap and board from the ledger, so nobody edits a board and it cannot disagree with the work.
+  agentctl work plan writes an item that has not started, under a goal and in an order; the engine starts the first planned item whose after items are done when the CTO holds no open task. One pure function builds the board, which agentctl board, its --json, the room's canvas and the CEO's brief all use. agentctl work brief [--since <n>] gives the CEO every project in a few lines, most urgent first, within 6,000 characters, or each numbered change after n.
+setup: pnpm install --frozen-lockfile --prefer-offline
+merged: 2026-12-30
+pr: 1646
+base: 75556582cae1f33efe84d63470bef941793fe164
+start: 13f015eb
+answer: null
+grader:
+  files: []
+  command: "false"
+  minutes: 10

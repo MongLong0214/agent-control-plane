@@ -7,6 +7,7 @@ import { currentHolder } from "../flow/step-delivery.ts";
 import { MessageKind } from "../outbox/envelope.ts";
 import type { Outbox } from "../outbox/outbox.ts";
 import { bashJobsUnder } from "../cli/cto-rotation-facts.ts";
+import { freshSocketOf } from "../runtime/cto-channel-launch.ts";
 import { roleConversation } from "./handover-notices.ts";
 import { lastWordsOf, subagentInTurn, tailOf } from "./handover-resume.ts";
 import { type Job, type TaskEnd, type Transcript, betweenTurns, endOf, jobsOf, lastSentTo, readTranscriptFile } from "./handover-transcript.ts";
@@ -171,6 +172,8 @@ export class HandoverFollower {
       if (told.has(key)) continue;
       if (!this.#tell(row, roleKey, job, end, told, key)) return;
     }
+    // What the owner or another session wrote to the old conversation after its handover was put together goes to the new CTO.
+    if (transcript !== null && !this.#forwardWrittenAfter(row, roleKey, transcript, told)) return;
     if (!alive) {
       this.#closeTmux(row);
       this.#finish(row, "its process has ended");
@@ -190,18 +193,48 @@ export class HandoverFollower {
 
   /** Queues the notice for the role's holder and records it told, in one transaction; false when nobody holds the role now. */
   #tell(row: HandoverRow, roleKey: string, job: Job, end: TaskEnd | null, told: Set<string>, told1: string): boolean {
+    const copied = copyBeside(this.#ports.stateDir, row.conversation, job.transcript ?? end?.outputFile ?? job.outputFile);
+    return this.#notify(row, roleKey, told, told1, endNoticeText(row, job, end, copied));
+  }
+
+  /**
+   * Every message the owner typed, and every message another session sent, into the old conversation later than the moment
+   * its handover was put together (the minutes before the claim included), word for word, once each. Not what the new CTO
+   * itself sent there (its check), and not ACP's own notices, which are neither.
+   */
+  #forwardWrittenAfter(row: HandoverRow, roleKey: string, transcript: Transcript, told: Set<string>): boolean {
+    const built = Date.parse(row.created_at);
+    const own = `uds:${freshSocketOf(this.#ports.stateDir, row.project_id, row.next_conversation)}`;
+    const written = [
+      ...transcript.owner.map((m) => ({ at: m.at, who: "the owner", text: m.text })),
+      ...transcript.peers.filter((m) => m.direction === "in" && m.address !== own).map((m) => ({ at: m.at, who: `another session (${m.address})`, text: m.text })),
+    ].filter((m) => Date.parse(m.at) > built).sort((a, b) => a.at.localeCompare(b.at));
+    for (const [n, m] of written.entries()) {
+      // Numbered among those of the same moment only: a message that shows up late must not make the later ones look new.
+      const key = `written@${m.at}@${written.slice(0, n).filter((one) => one.at === m.at).length}`;
+      if (told.has(key)) continue;
+      // Until the role moved the old conversation still acted for the project; from then on it does nothing with what it gets.
+      const before = row.moved_at === null || Date.parse(m.at) <= Date.parse(row.moved_at);
+      const text = `ACP handover: ${m.who} wrote to the previous conversation ${row.conversation} at ${m.at}, ` +
+        `${before ? "while the role was moving to you, so it is not in your handover. It may have been answered there" : "after the role moved to you. Nothing is done about it there"}. ` +
+        `Word for word:\n${m.text}`;
+      if (!this.#notify(row, roleKey, told, key, text)) return false;
+    }
+    return true;
+  }
+
+  /** One notice to the role's holder, recorded as told in the same transaction; false when nobody holds the role now. */
+  #notify(row: HandoverRow, roleKey: string, told: Set<string>, told1: string, text: string): boolean {
     const ports = this.#ports;
     const holder = currentHolder(ports.db, roleKey);
     if (holder === null) return false;
-    const copied = copyBeside(ports.stateDir, row.conversation, job.transcript ?? end?.outputFile ?? job.outputFile);
     const key = noticeKey(row.conversation, told1);
-    const text = endNoticeText(row, job, end, copied);
     ports.db.tx(() => {
       const queued = ports.outbox.enqueue({
         idempotencyKey: key, roleKey, bindingGeneration: holder.generation, targetSessionId: holder.sessionId, runId: null,
         kind: MessageKind.CTO_NOTICE, payload: { notice: key, text },
       });
-      if (!queued.allowed) throw new Error(`the notice of ${job.id} could not be queued: ${queued.message}`);
+      if (!queued.allowed) throw new Error(`the notice ${told1} could not be queued: ${queued.message}`);
       told.add(told1);
       ports.db.run("UPDATE cto_handovers SET told_json = ? WHERE conversation = ?", [JSON.stringify([...told]), row.conversation]);
     });

@@ -1,0 +1,17 @@
+repository: MongLong0214/agent-control-plane
+grade: review
+split: held_out
+title: "Load control: heavy jobs ask the daemon before they start"
+request: |-
+  Heavy jobs (builds, test runs, renders) ask the daemon over the work socket before they start, and the daemon starts them by free memory, CPU and the CEO's priorities, so one Mac never runs out of memory and nothing waits when there is room.
+  agentctl load shows what runs and waits and why, and takes the CEO's settings (how many at once, holds, project priorities); load items for the CEO go through their own decide flow.
+setup: pnpm install --frozen-lockfile --prefer-offline
+merged: 2026-12-30
+pr: null
+base: 7b54c73cb7714ea310be36db421050056d708cb3
+start: eb529765
+answer: null
+grader:
+  files: [tests/unit/the-load-queue-over-a-day-of-jobs.test.ts, tests/unit/load-holds-pids-and-busy-cpus.test.ts, tests/unit/fixtures/a-day-of-heavy-jobs.json]
+  command: "pnpm vitest run tests/unit/the-load-queue-over-a-day-of-jobs.test.ts tests/unit/load-holds-pids-and-busy-cpus.test.ts --maxWorkers=1"
+  minutes: 10

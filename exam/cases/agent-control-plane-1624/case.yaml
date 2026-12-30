@@ -1,0 +1,17 @@
+repository: MongLong0214/agent-control-plane
+grade: build
+split: practice
+title: "Keep the user's logic-pro MCP server out of CTO sessions"
+request: |-
+  Every CTO session ACP starts also starts every MCP server configured for all of the user's sessions. One of them, logic-pro, reads Logic Pro's screen while it runs, and a CTO relaunch just brought it up in the middle of another project's measurement. No CTO uses it.
+  Make the launch arguments both CTO launchers share end with `--settings {"deniedMcpServers":[{"serverName":"logic-pro"}]}`, rebuilt at every launch. Do not change the user's own configuration.
+setup: pnpm install --frozen-lockfile --prefer-offline
+merged: 2026-12-26
+pr: 1624
+start: e5fec0d3f7719fcf33b5776b7f940af99f672ae1
+answer: 1001ddc468ab8c92fbbc46710d158224f175ee88
+grader:
+  files:
+    - tests/unit/a-channel-backlog-flood-still-counts-as-registered.test.ts
+  command: pnpm vitest run tests/unit/a-channel-backlog-flood-still-counts-as-registered.test.ts --maxWorkers=1
+  minutes: 10

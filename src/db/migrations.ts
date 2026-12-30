@@ -216,8 +216,17 @@ const v63LoadSql = (ddl: string): string[] => [
 
 /**
  * v63 adds the flow engine's ledger (docs/prd/FLOW_ENGINE_PRD.md §11): four tables, the index that keeps one open
- * step per item and one to find an item's steps, defined in schema.sql and read from it by name. Additive: no trigger, and no existing table or row moves.
+ * step per item and one to find an item's steps, defined in schema.sql and read from it by name. Additive: no trigger, and no existing table moves.
+ *
+ * One change to rows: a resident project's repository, registered at the clone its worker turns ran in, is registered at the
+ * CTO's own clone again (`allocation_json.clonePath`). No worker turn runs any more and nothing keeps the worker clone up to
+ * date, while the engine's `run` steps, the reviewer and load control go by `checkout_path`.
  */
+const v63ResidentCheckoutSql = `UPDATE repositories
+   SET checkout_path = (SELECT json_extract(p.allocation_json, '$.clonePath') FROM resident_project_provisioning p WHERE p.project_id = repositories.project_id)
+ WHERE retired_at IS NULL AND repository_role = 'primary' AND checkout_path LIKE '%/.acp-worker-checkouts/%'
+   AND EXISTS (SELECT 1 FROM resident_project_provisioning p
+                WHERE p.project_id = repositories.project_id AND p.status = 'COMPLETE' AND json_type(p.allocation_json, '$.clonePath') = 'text');`;
 const V63_ID = "v63-flow-ledger";
 const v63Sql = (): string => {
   const ddl = schemaDdl();
@@ -233,6 +242,8 @@ const v63Sql = (): string => {
     schemaObjectDdl("TABLE", "cto_questions", ddl),
     schemaObjectDdl("INDEX", "cto_questions_open", ddl),
     ...["work_goals", "work_unlinked_prs", "work_board_sent", "work_changes"].map((table) => schemaObjectDdl("TABLE", table, ddl)),
+    schemaObjectDdl("TABLE", "harness_log", ddl),
+    v63ResidentCheckoutSql,
   ].join("\n\n");
 };
 const v63: SchemaMigration = {

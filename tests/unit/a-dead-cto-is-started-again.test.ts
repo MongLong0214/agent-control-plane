@@ -95,6 +95,7 @@ describe("the daemon starts a CTO whose process died", () => {
 
   it("does not start one somebody ended on purpose: claude exited with code 0", () => {
     const w = world();
+    writeFileSync(join(w.stateDir, `cto-launch-${PROJECT}.sh`), "#!/bin/sh\n# launch-id: l\n");
     writeFileSync(join(w.stateDir, `cto-exit-${PROJECT}.json`), JSON.stringify({ launch: "l", exitCode: 0, at: Math.floor(Date.now() / 1000) + 3600 }));
     w.reviver.pass();
     expect(w.started).toEqual([]);

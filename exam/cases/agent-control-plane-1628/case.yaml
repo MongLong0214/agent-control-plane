@@ -1,0 +1,20 @@
+repository: MongLong0214/agent-control-plane
+grade: build
+split: practice
+title: "Do not take a live metadata push as a query's answer, and warn when history queries keep failing"
+request: |-
+  Each mention request ends with the room's metadata event so that a failed relay query is not read as an empty page. But the request's subscription is open while its queries run: if the room changed at that moment the relay pushes the new metadata event live, and when the queries then fail the subscriber takes that push as the answer and records the recovery point with mentions still missing.
+  Count the metadata event only when the relay signed it at least 10 seconds before the request was sent. Also: when live mentions arrive but no stored query is answered for 180 seconds (five in a row), send the CEO one BUZZ_MENTION_HISTORY_FAILING notice through the same owed-until-delivered route as the stall notice, and have doctor show a BUZZ_MENTION_HISTORY_FAILING finding (WARN, not blocking).
+setup: pnpm install --frozen-lockfile --prefer-offline
+merged: 2026-12-27
+pr: 1628
+start: 968e76c2c965678e6fc22f05e2e16fb21884a2a7
+answer: 8973ef30a557a7128a2b0ca334286c2f8d02f35e
+grader:
+  files:
+    - tests/helpers/buzz-mention-relay.ts
+    - tests/helpers/local-websocket-relay.ts
+    - tests/unit/a-failed-relay-query-is-not-an-empty-page.test.ts
+    - tests/unit/a-stalled-buzz-subscription-is-replaced.test.ts
+  command: pnpm vitest run tests/unit/a-failed-relay-query-is-not-an-empty-page.test.ts tests/unit/a-stalled-buzz-subscription-is-replaced.test.ts --maxWorkers=1
+  minutes: 10

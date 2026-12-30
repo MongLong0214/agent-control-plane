@@ -116,17 +116,18 @@ export class OwnerNotices {
     let sent = 0;
     for (const effect of this.#ledger.pendingEffects()) {
       if (this.#stopped) break;
-      if (!NOTICE_KINDS.has(effect.kind)) continue;
+      // A late notice of an item that waits for others with no step of its own is kept on a step of an item it waits for.
+      const late = effect.kind.startsWith("tell_late:");
+      if (!NOTICE_KINDS.has(effect.kind) && !late) continue;
       const retry = this.#retry.get(effect.id);
       if (retry !== undefined && retry.at > this.#clock.now().getTime()) continue;
-      const item = this.#ledger.get(effect.itemId);
-      if (effect.state === "pending") {
-        if (!this.#stillTrue(effect, item)) {
-          this.#ledger.cancelEffect(effect.id);
-          continue;
-        }
-        if (!this.#ledger.startEffect(effect.id).allowed) continue;
+      const item = this.#ledger.get(late ? String(effect.input["item"] ?? "") : effect.itemId);
+      // Asked again before every send, a retry and a resend after a restart too: what is no longer true is not sent.
+      if (!this.#stillTrue(effect, item)) {
+        this.#ledger.cancelEffect(effect.id);
+        continue;
       }
+      if (effect.state === "pending" && !this.#ledger.startEffect(effect.id).allowed) continue;
       const text = this.text(effect, item);
       let failure: string | null;
       try {
@@ -157,7 +158,7 @@ export class OwnerNotices {
 
   /** A late notice for an item that ended, or a stuck one for a step that closed, says nothing true any more. */
   #stillTrue(effect: WorkEffect, item: WorkItem | null): boolean {
-    if (effect.kind === "tell_late") return item?.state === "open";
+    if (effect.kind === "tell_late" || effect.kind.startsWith("tell_late:")) return item?.state === "open";
     if (effect.kind === "tell_stuck" || effect.kind === "tell_problem") return item?.open?.id === effect.stepId;
     return true;
   }
@@ -165,7 +166,7 @@ export class OwnerNotices {
   /** The notice: the item, its title and what happened; what helps; the step last. Korean, plain, at most 900 characters. */
   text(effect: WorkEffect, item: WorkItem | null): string {
     const input = effect.input;
-    const name = `w${effect.itemId}${item ? ` ${item.title}` : ""}`;
+    const name = `${item ? `w${item.id} ${item.title}` : `w${effect.itemId}`}`;
     const prLink = (pr: unknown): string | null => {
       if (typeof pr !== "number") return null;
       const identity = item?.repositoryId
@@ -176,7 +177,7 @@ export class OwnerNotices {
     };
     const merged = Array.isArray(input["merged"]) ? (input["merged"] as unknown[]).map(prLink).filter((link): link is string => link !== null) : [];
     const lines: string[] = [];
-    switch (effect.kind) {
+    switch (effect.kind.startsWith("tell_late:") ? "tell_late" : effect.kind) {
       case "tell_done": {
         lines.push(`${name} — 끝났습니다.`);
         const evidence = String(input["evidence"] ?? item?.evidence ?? "");
@@ -226,7 +227,8 @@ export class OwnerNotices {
       default:
         lines.push(`${name} — ${effect.kind}`);
     }
-    lines.push(effect.stepId);
+    // The step last; an item that waits for others has none of its own yet, so its number.
+    lines.push(effect.kind.startsWith("tell_late:") && item ? item.open?.id ?? `w${item.id}` : effect.stepId);
     return fit(lines, MAX_CHARACTERS);
   }
 

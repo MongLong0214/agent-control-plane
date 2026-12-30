@@ -1,0 +1,17 @@
+repository: MongLong0214/agent-control-plane
+grade: review
+split: held_out
+title: "Items move on what GitHub shows"
+request: |-
+  Make items move on what GitHub shows: a build ends when its pull request gets a new commit, ci ends with the checks, landing ends with the merge.
+  One pass per repository reads every pull request it needs in one GraphQL query through the owner's gh, and then links a pull request to the item its branch or body names, applies the CI table to every open item, starts again a run whose job never got a runner (at most twice), makes an item at ci of the owner's own pull request that belongs to none, and records one notice when a dropped item's pull request is merged later.
+setup: pnpm install --frozen-lockfile --prefer-offline
+merged: 2026-12-30
+pr: 1640
+base: 3557ffbd9565f7c491d6034287cb7c2df1b2422d
+start: e5ef1ec8
+answer: 80f4d779
+grader:
+  files: [tests/unit/a-pull-request-that-mentions-an-item-in-passing-is-not-linked.test.ts]
+  command: "pnpm vitest run tests/unit/a-pull-request-that-mentions-an-item-in-passing-is-not-linked.test.ts --maxWorkers=1"
+  minutes: 10
