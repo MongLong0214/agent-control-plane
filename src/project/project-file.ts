@@ -100,16 +100,19 @@ const publicStrings = (raw: unknown): Array<[string, string]> => {
 const plain = (value: string): string => value.toLowerCase().replace(/\s+/gu, " ").trim();
 const LETTER = /[\p{L}\p{N}]/u;
 const lettersOf = (text: string): number => (text.match(/[\p{L}\p{N}]/gu) ?? []).length;
+/** Letters, digits and signs: everything but blanks, so ACME-123-45 is eleven long. */
+const lengthOf = (text: string): number => text.replace(/\s+/gu, "").length;
+const HANGUL = /[\u1100-\u11ff\u3130-\u318f\uac00-\ud7af]/u;
 
 /**
- * Whether `wanted` stands in `text`: one of ten letters or more anywhere, a shorter one as words of its own. A Korean word
- * takes its particle without a space (삼성, 삼성과), so what follows one does not matter.
+ * Whether `wanted` stands in `text`: one of ten characters or more anywhere, a shorter one as words of its own. Korean puts
+ * a particle right after any word without a space (삼성과, ACME-12를), so Hangul after it does not matter, whatever it ends in.
  */
 const standsIn = (text: string, wanted: string): boolean => {
-  if (lettersOf(wanted) >= 10) return text.includes(wanted);
-  const particle = /[가-힣]$/u.test(wanted);
+  if (lengthOf(wanted) >= 10) return text.includes(wanted);
   for (let at = text.indexOf(wanted); at !== -1; at = text.indexOf(wanted, at + 1)) {
-    if (!LETTER.test(text[at - 1] ?? " ") && (particle || !LETTER.test(text[at + wanted.length] ?? " "))) return true;
+    const after = text[at + wanted.length] ?? " ";
+    if (!LETTER.test(text[at - 1] ?? " ") && (!LETTER.test(after) || HANGUL.test(after))) return true;
   }
   return false;
 };

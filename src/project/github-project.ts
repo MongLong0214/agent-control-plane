@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -41,8 +42,12 @@ interface Repo {
 /** What this Mac made at a repository's name, and for which project. */
 interface Mark {
   project: string;
-  /** When the create was about to be sent: a repository at the name made after it is the one it made. */
-  intentAt: string;
+  /**
+   * A one-time token the create puts in the repository's description, which the next step replaces with the file's: when
+   * the answer to the create never came, a repository at the name carrying it is the one the create made, and no other is.
+   */
+  token?: string;
+  /** GitHub's id for the repository this Mac's create made; the mark is ours by this alone. */
   nodeId: string | null;
   /** The first commit, README.md and docs/PRD.md together. */
   first: string | null;
@@ -50,8 +55,6 @@ interface Mark {
 
 /** The ruleset this command makes, found again by its name. */
 export const RULESET_NAME = "No force push or deletion of main and dev";
-/** How much earlier than the mark GitHub's clock may date the repository the create made. */
-const CLOCK_SKEW_MS = 120_000;
 /** GitHub's own words when a plan has no rulesets or protection for a private repository. */
 const NOT_ON_THIS_PLAN = /upgrade to github (pro|team)|make this repository public/iu;
 
@@ -96,10 +99,10 @@ export const createProject = async (file: ProjectFile, io: ProjectCreateIo): Pro
   let repo: Repo;
   let own: Mark;
   if (found.status === 404) {
-    const intent = save({ project, intentAt: new Date().toISOString(), nodeId: null, first: null });
+    const intent = save({ project, token: `acp-create-${randomBytes(8).toString("hex")}`, nodeId: null, first: null });
     const viewer = file.owner === undefined ? owner : String((ghOk(run, "GET", "user") as { login: string }).login);
     const where = viewer.toLowerCase() === owner.toLowerCase() ? "user/repos" : `orgs/${owner}/repos`;
-    repo = ghOk(run, "POST", where, { name: file.name, description: file.description, private: wantPrivate }) as Repo;
+    repo = ghOk(run, "POST", where, { name: file.name, description: `${file.description} (${intent.token})`, private: wantPrivate }) as Repo;
     own = save({ ...intent, nodeId: repo.node_id });
     say(`repository: made ${repo.full_name}`);
   } else if (found.status >= 300) {
@@ -107,10 +110,13 @@ export const createProject = async (file: ProjectFile, io: ProjectCreateIo): Pro
   } else {
     repo = found.body as Repo;
     const current = mark as Mark | null;
+    // Ours by GitHub's id for what our create made, or, when its answer was lost, by the token only that create wrote.
     const made = current !== null && current.project === project && (current.nodeId === repo.node_id
-      || (current.nodeId === null && Date.parse(repo.created_at ?? "") >= Date.parse(current.intentAt) - CLOCK_SKEW_MS));
+      || (current.nodeId === null && current.token !== undefined && (repo.description ?? "").includes(current.token)));
     if (current === null || !made) {
-      throw new StepFailed(`${repository} is already there, and this Mac did not make it for project ${project}${current !== null && current.project !== project ? ` (it made it for project ${current.project})` : ""}; choose another name, nothing was changed`);
+      const lost = current !== null && current.project === project && current.nodeId === null
+        ? ` (a create of this Mac for it got no answer, and this repository does not carry that create's token ${current.token ?? "-"} in its description, so someone else made it)` : "";
+      throw new StepFailed(`${repository} is already there, and this Mac did not make it for project ${project}${current !== null && current.project !== project ? ` (it made it for project ${current.project})` : lost}; choose another name, nothing was changed`);
     }
     own = current.nodeId === null ? save({ ...current, nodeId: repo.node_id }) : current;
     say(`repository: ${repo.full_name} is there`);
@@ -249,8 +255,22 @@ export const createProject = async (file: ProjectFile, io: ProjectCreateIo): Pro
   // which stays as it is. No required check: none could hold up the first pull request.
   const rulesets = ghApi(run, "GET", `repos/${repository}/rulesets?per_page=100`);
   const said = (answer: { status: number; body: unknown }): string => `GitHub answered ${answer.status}${messageOf(answer.body) ? `, ${messageOf(answer.body)}` : ""}`;
-  if (rulesets.status === 200 && (rulesets.body as Array<{ name?: unknown }>).some((one) => one.name === RULESET_NAME)) {
-    say("ruleset: there");
+  const named = rulesets.status === 200 ? (rulesets.body as Array<{ id?: unknown; name?: unknown }>).find((one) => one.name === RULESET_NAME) : undefined;
+  if (named !== undefined) {
+    // Ours by name; protection only when it is active, covers both branches and forbids both. Otherwise it stays as it is.
+    const read = ghApi(run, "GET", `repos/${repository}/rulesets/${String(named.id)}`);
+    const rules = read.body as { enforcement?: unknown; conditions?: { ref_name?: { include?: unknown; exclude?: unknown } }; rules?: Array<{ type?: unknown }> } | null;
+    const include = Array.isArray(rules?.conditions?.ref_name?.include) ? rules.conditions.ref_name.include as unknown[] : [];
+    const exclude = Array.isArray(rules?.conditions?.ref_name?.exclude) ? rules.conditions.ref_name.exclude as unknown[] : [];
+    const types = new Set((rules?.rules ?? []).map((rule) => rule.type));
+    const lacks = read.status !== 200 ? [`it could not be read (${said(read)})`] : [
+      ...(rules?.enforcement === "active" ? [] : [`it is ${String(rules?.enforcement ?? "not active")}`]),
+      ...["refs/heads/main", "refs/heads/dev"].filter((ref) => !include.includes(ref) || exclude.includes(ref)).map((ref) => `it does not cover ${ref}`),
+      ...(types.has("deletion") ? [] : ["it does not forbid deletion"]),
+      ...(types.has("non_fast_forward") ? [] : ["it does not forbid force pushes"]),
+    ];
+    if (lacks.length === 0) say("ruleset: there");
+    else missing.push(`the ruleset "${RULESET_NAME}" does not protect main and dev: ${lacks.join(", ")}; it was left as it is`);
   } else if (rulesets.status !== 200) {
     if (NOT_ON_THIS_PLAN.test(messageOf(rulesets.body))) say(`ruleset: not on this plan, GitHub says: ${messageOf(rulesets.body)}`);
     else missing.push(`the ruleset against force pushes and deletion (its list could not be read: ${said(rulesets)})`);

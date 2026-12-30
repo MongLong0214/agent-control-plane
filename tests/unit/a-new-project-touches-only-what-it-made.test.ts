@@ -13,6 +13,7 @@ import { createCto } from "../../src/project/cto-create.ts";
 import { createProject } from "../../src/project/github-project.ts";
 import { projectFileSchema } from "../../src/project/project-file.ts";
 import { exec, type Exec, type ExecResult } from "../../src/project/tools.ts";
+import { seedCeo } from "../helpers/ceo-in-ledger.ts";
 import { cleanupTempDirs, makeCore, tempDir } from "../helpers/fixtures.ts";
 import { writeFakeTools } from "../process/fake-project-tools.ts";
 
@@ -47,7 +48,10 @@ const ours = (answer: (method: string, path: string) => ExecResult | null) => {
     if (path === "repos/acme/widget") return reply({ full_name: "acme/widget", node_id: "R_1", default_branch: "dev", private: false, description: "Widget" });
     if (path.includes("/compare/")) return reply({ status: "ahead" });
     if (path.includes("/git/ref/heads/")) return reply({ object: { sha: "head" } });
-    if (path.includes("/rulesets")) return reply([{ name: "No force push or deletion of main and dev" }]);
+    if (path.endsWith("/rulesets/1")) {
+      return reply({ enforcement: "active", conditions: { ref_name: { include: ["refs/heads/main", "refs/heads/dev"], exclude: [] } }, rules: [{ type: "deletion" }, { type: "non_fast_forward" }] });
+    }
+    if (path.includes("/rulesets")) return reply([{ id: 1, name: "No force push or deletion of main and dev" }]);
     return reply([]);
   };
   return { stateDir, run, writes };
@@ -91,13 +95,23 @@ describe("agentctl project create", () => {
     const hook = ours(() => null);
     await expect(createProject(file, io(hook, { ok: false, detail: "GitHub 503" }).io)).rejects.toThrow(/webhook \(GitHub 503\)/u);
   });
+
+  it("takes its ruleset for protection only when it is active, covers both branches and forbids both, and changes it not", async () => {
+    const lacking = ours((method, path) => (path.endsWith("/rulesets/7") ? reply({
+      enforcement: "evaluate", conditions: { ref_name: { include: ["refs/heads/main"], exclude: [] } }, rules: [{ type: "deletion" }],
+    }) : path.includes("/rulesets") && method === "GET" ? reply([{ id: 7, name: "No force push or deletion of main and dev" }]) : null));
+    await expect(createProject(file, io(lacking).io)).rejects.toThrow(/it is evaluate, it does not cover refs\/heads\/dev, it does not forbid force pushes; it was left as it is/u);
+    expect(lacking.writes).toEqual([]);
+  });
 });
 
 /** `cto create` up to the launch, with the fake Buzz and Claude; tmux refuses, so the run stops there. */
-const ctoWorld = () => {
+const ctoWorld = (ceo: string | null = "b".repeat(64)) => {
   const home = tempDir("acp-cto-review-");
   const databasePath = join(home, "state.sqlite");
-  new Db(databasePath).close();
+  const seeded = new Db(databasePath);
+  if (ceo !== null) seedCeo(seeded, ceo);
+  seeded.close();
   writeFakeTools(home);
   writeFileSync(join(home, "package.json"), '{ "type": "module" }\n');
   const keys = join(home, ".hermes", "bridge", "keys");
@@ -130,13 +144,9 @@ const ctoWorld = () => {
 
 describe("agentctl cto create", () => {
   it("puts the CEO the ledger names now in the room and the roster, and repairs the room on the next run", async () => {
-    const w = ctoWorld();
-    const db = new Db(w.databasePath);
+    // ceo.pub names "c…"; the ledger's CEO, "b…", is the one invited.
     const ceo = "b".repeat(64);
-    db.run("INSERT INTO sessions (session_id, incarnation, provider, model, lifecycle, buzz_actor_id, created_at, updated_at) VALUES ('s', 'i', 'claude', 'm', 'READY', ?, 't', 't')", [ceo]);
-    db.run("INSERT INTO conversational_actors (actor_id, kind, current_session_id, current_session_incarnation, created_at) VALUES ('a', 'CEO', 's', 'i', 't')");
-    db.run("INSERT INTO assignments (assignment_id, role_key, role, actor_id, session_id, session_incarnation, binding_generation, mode, status, created_at) VALUES ('b', 'CEO', 'CEO', 'a', 's', 'i', 1, 'PREFERRED', 'ACTIVE', 't')");
-    db.close();
+    const w = ctoWorld(ceo);
     await expect(w.create()).rejects.toThrow(/stop before launch/u);
     const buzz = w.json(join(w.home, "buzz.json")) as { channels: Array<{ channel_id: string; members: Array<{ pubkey: string; role: string }> }> };
     const room = buzz.channels[0]!;
@@ -157,6 +167,20 @@ describe("agentctl cto create", () => {
     const room = (w.json(join(w.home, "buzz.json")) as { channels: Array<{ channel_id: string }> }).channels[0]!.channel_id;
     expect(readBuzzSubscriberConfig(w.home)?.identities.some((one) => one.rooms.includes(room) && one.privateKeyFile === join(w.keys, "cto-widget.priv"))).toBe(true);
     expect(readFileSync(join(w.keys, "cto-widget.pub"), "utf8").trim()).toBe(getPublicKey(secret));
+  });
+
+  it("invites no CEO the operator dismissed, and makes nothing while nobody stands", async () => {
+    const w = ctoWorld(null);
+    const db = new Db(w.databasePath);
+    seedCeo(db, "b".repeat(64));
+    db.run("UPDATE assignments SET status = 'REVOKED', revoked_at = 'u', revoked_reason = 'operator release' WHERE role_key = 'CEO'");
+    db.close();
+    await expect(w.create()).rejects.toThrow(/no CEO stands in the ledger now \(the last one was dismissed\)/u);
+    expect(existsSync(join(w.home, "buzz.json"))).toBe(false);
+    expect(existsSync(join(w.keys, "cto-widget.priv"))).toBe(false);
+    const after = new Db(w.databasePath);
+    expect(after.all("SELECT project_id FROM projects")).toEqual([]);
+    after.close();
   });
 
   it("refuses a repository registered with another project before it registers anything", async () => {
