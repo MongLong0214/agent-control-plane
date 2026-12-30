@@ -172,7 +172,8 @@ describe("5. finish --job after a stop", () => {
       ] } },
     ]);
   };
-  const run = ((bin: string) => ({ status: 0, stderr: "", stdout: bin.endsWith("lsof") ? "" : "101 100 01:00 /bin/sh -c source shell-snapshots/x && eval 'make'" })) as unknown as CtoPorts["run"];
+  // The job runs: its shell writes its output file.
+  const run = ((bin: string) => ({ status: 0, stderr: "", stdout: bin.endsWith("lsof") ? "p101\nf1\naw\n" : "101 100 01:00 /bin/sh -c source shell-snapshots/x && eval 'make'" })) as unknown as CtoPorts["run"];
 
   it("that was refused still ends the job, which runs", async () => {
     const signals: number[] = [];

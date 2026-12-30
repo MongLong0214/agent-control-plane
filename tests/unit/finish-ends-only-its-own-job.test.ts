@@ -28,7 +28,8 @@ const fakePorts = (input: { transcript: string; ps: string; signals: number[]; o
   state: { project: () => ({ projectId: "p" }) },
   handovers: { unfinished: () => [{ conversation: "old", pid: 100, startToken: "old", transcript: "t", movedAt: new Date().toISOString(), tmux: null }] },
   files: { read: () => input.transcript }, startToken: () => "old", now: () => Date.now(),
-  run: () => ({ status: 0, stdout: input.ps, stderr: "" }),
+  // lsof cannot be run here: the shell is chosen from the process table alone.
+  run: (bin: string) => (bin.endsWith("lsof") ? { status: 1, stdout: "", stderr: "lsof: not found" } : { status: 0, stdout: input.ps, stderr: "" }),
   signal: (pid: number) => { input.signals.push(pid); }, write: (value: unknown) => { input.out.push(value); },
 } as unknown as CtoPorts);
 const shellLine = (pid: number, etime: string, command: string): string => `${pid} 100 ${etime} /bin/zsh -c source /h/.claude/shell-snapshots/snapshot-zsh-1.sh && eval '${command}' < /dev/null && pwd -P >| /tmp/cwd`;

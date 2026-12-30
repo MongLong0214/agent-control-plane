@@ -1193,6 +1193,11 @@ const freshPlan = (ports: CtoPorts, record: CtoRecord): CtoStep[] => {
       const answer = await ports.operator.request("canonicalCto.transfer", { projectId, fromSessionUuid: old, toSessionUuid: to }, `cto:${ports.newUuid()}`);
       if (!answer.allowed) return refused(`the daemon refused the transfer (${answer.reasonCode}): ${answer.message}; nothing was changed`);
       next = to;
+      // Read back: one taken back between the daemon's yes and here is not started; another request is never taken for it.
+      const pending = ports.state.pendingTransfer(projectId);
+      if (!(pending?.from === old && pending.to === to) && fresh(ports, projectId)?.conversation?.toLowerCase() !== to.toLowerCase()) {
+        return refused(`the transfer to ${to} was withdrawn before this start could use it; nothing was started`);
+      }
       return ok({ from: old, to });
     },
   }, {
@@ -1236,10 +1241,13 @@ const freshPlan = (ports: CtoPorts, record: CtoRecord): CtoStep[] => {
       const file = join(folder, "handover.md");
       ports.files.replace(file, built.document, 0o600);
       ports.files.replace(firstPromptOf(ports.stateDir, old), handoverPrompt({ projectId, file, oldAddress: socket }), 0o600);
+      // The same switch recorded again keeps the jobs open at its first writing: one that ended in between is still told.
+      const before = handovers.get(old);
+      const earlierOpen = before !== null && before.next === to && before.movedAt == null ? before.open : [];
       handovers.record({
         conversation: old, projectId, next: to, pid: live?.pid ?? null, startToken: live?.startToken ?? null,
         tmux: resident ? finishingTmuxOf(old) : live ? paneOf(ports, live.pid, role.snapshot) : null,
-        transcript, socket, open: built.open.map((job) => job.id), createdAt: recordedAt,
+        transcript, socket, open: [...new Set([...earlierOpen, ...built.open.map((job) => job.id)])], createdAt: recordedAt,
       });
       return ok({ handover: file, chars: built.document.length, beside: built.files.map((one) => one.name), open: built.open.length, unread: built.unread });
     },
@@ -1313,29 +1321,41 @@ const etimeSeconds = (etime: string): number | null => {
 const JOB_START_SLACK_MS = 30_000;
 
 /**
- * The one shell of the old process that is certainly `job`: the one holding the job's output file open for writing (the Bash tool
- * points the shell's output there and nothing else writes it); else the one shell with exactly its command that started
- * when the job did. Two or more alike, or none found though the job never ended: nothing, with the ones there are said.
- * Never a shell whose command merely begins alike.
+ * The processes holding any of `files` open for writing (only such a one is a job: another may be reading its log, a tail -f),
+ * and whether lsof could tell: it answers 1 with nothing on stderr when no process holds them.
  */
-const jobShellOf = (ports: CtoPorts, job: Job, shells: readonly BashJob[]): { shell: BashJob | null } | { refused: string } => {
+const writersOf = (ports: CtoPorts, files: readonly string[]): { pids: Set<number>; read: boolean } => {
+  const held = ports.run("lsof", ["-Fpa", "--", ...files], { timeoutMs: 15_000 });
+  const pids = new Set<number>();
+  let pid: number | null = null;
+  for (const line of held.stdout.split("\n")) {
+    if (/^p\d+$/.test(line)) pid = Number(line.slice(1));
+    else if (pid !== null && /^a[wu]$/.test(line)) pids.add(pid);
+  }
+  return { pids, read: held.status === 0 || (held.status === 1 && held.stderr.trim() === "") };
+};
+
+/**
+ * The one shell of the old process that is certainly `job`: the one holding the job's output file open for writing (the Bash tool
+ * points the shell's output there and nothing else writes it). When lsof reads that file and no shell writes it, the job has
+ * ended. Only for a job without an output file, or when lsof failed: the one shell with exactly its command that started
+ * when the job did, never one writing another job's output (`others`). Two or more alike, or none found though the job never
+ * ended: nothing, with the ones there are said. Never a shell whose command merely begins alike.
+ */
+const jobShellOf = (ports: CtoPorts, job: Job, shells: readonly BashJob[], others: readonly string[] = []): { shell: BashJob | null } | { refused: string } => {
   const listed = (some: readonly BashJob[]): string => some.map((one) => `pid ${one.pid} (running ${one.etime}): ${one.command.slice(0, 160)}`).join("; ");
   if (job.outputFile !== null) {
-    // Only a process holding the file open for writing is the job: another job may be reading its log (a tail -f).
-    const held = ports.run("lsof", ["-Fpa", "--", job.outputFile], { timeoutMs: 15_000 });
-    const holders = new Set<number>();
-    let pid: number | null = null;
-    for (const line of held.stdout.split("\n")) {
-      if (/^p\d+$/.test(line)) pid = Number(line.slice(1));
-      else if (pid !== null && /^a[wu]$/.test(line)) holders.add(pid);
-    }
-    const holding = shells.filter((one) => one.pids.some((process) => holders.has(process.pid)));
+    const own = writersOf(ports, [job.outputFile]);
+    const holding = shells.filter((one) => one.pids.some((process) => own.pids.has(process.pid)));
     if (holding.length === 1) return { shell: holding[0]! };
     if (holding.length > 1) return { refused: `more than one shell holds the output of ${job.id} (${listed(holding)}); nothing was signalled` };
+    if (own.read) return { shell: null };
   }
+  const elsewhere = others.length === 0 ? new Set<number>() : writersOf(ports, others).pids;
   const wanted = job.purpose.replace(/\s+/g, " ").trim();
   const started = Date.parse(job.startedAt);
   const same = shells.filter((one) => {
+    if (one.pids.some((process) => elsewhere.has(process.pid))) return false;
     const command = one.command.replace(/\s+/g, " ").trim();
     return command === wanted || (command.endsWith("…") && command.length > 200 && wanted.startsWith(command.slice(0, -1)));
   });
@@ -1374,7 +1394,8 @@ const finishPlan = (ports: CtoPorts, projectId: string, job: string | null): Cto
           const ps = ports.run("/bin/ps", ["-A", "-o", "pid=,ppid=,etime=,command="], { timeoutMs: 15_000 });
           const shells = ps.status === 0 ? bashJobsUnder(ps.stdout, row.pid) : null;
           if (shells === null) return refused(`the process table could not be read: ${firstLine(ps.stderr)}; nothing was signalled`);
-          const picked = jobShellOf(ports, found, shells);
+          const others = jobsOf(read, row.transcript).flatMap((one) => (one.id !== found.id && one.outputFile !== null ? [one.outputFile] : []));
+          const picked = jobShellOf(ports, found, shells, others);
           if ("refused" in picked) return refused(picked.refused);
           if (picked.shell === null) return ok({ running: false });
           // Each process by its exact pid and the start time read when it was picked, never by name: one that has been
