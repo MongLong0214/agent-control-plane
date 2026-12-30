@@ -74,6 +74,11 @@ export interface DiskOutcome extends DiskPlan {
 
 export const LOW_FREE = 0.1;
 const HOUR = 60 * 60 * 1000;
+/**
+ * The clean-up removes nothing by itself or by command until its smaller version is reviewed and approved: on 2026-12-30 its
+ * first pass on the real machine removed worktrees that nobody had agreed to.
+ */
+export const CLEAN_IS_OFF = "the disk clean-up is off: nothing was removed; `agentctl disk` shows what it would remove";
 const QUIET_MS = 12 * HOUR;
 const LIVE_SESSIONS = "('STARTING','READY','DRAINING')";
 const ORIGIN = "disk-clean:";
@@ -217,10 +222,11 @@ export class DiskClean {
   readonly #gh: string | null;
   readonly #ledger: Pick<WorkLedger, "add"> | null;
   readonly #onProblem: (problem: string) => void;
+  readonly #enabled: boolean;
   #queue: Promise<unknown> = Promise.resolve();
   #stopped = false;
 
-  constructor({ db, ports, clean = () => [], gh = null, ledger = null, onProblem = (problem) => process.stderr.write(`disk: ${problem}\n`) }: {
+  constructor({ db, ports, clean = () => [], gh = null, ledger = null, onProblem = (problem) => process.stderr.write(`disk: ${problem}\n`), enabled = false }: {
     db: Pick<Db, "all" | "get">;
     ports: DiskPorts;
     /** A repository's `clean:` paths as its settings read now; none while they do not read. */
@@ -228,7 +234,10 @@ export class DiskClean {
     gh?: string | null;
     ledger?: Pick<WorkLedger, "add"> | null;
     onProblem?: (problem: string) => void;
+    /** Off unless said: the daemon does not say it. */
+    enabled?: boolean;
   }) {
+    this.#enabled = enabled;
     this.#db = db;
     this.#ports = ports;
     this.#clean = clean;
@@ -237,10 +246,11 @@ export class DiskClean {
     this.#onProblem = onProblem;
   }
 
-  /** `disk.show` and `disk.clean` from `agentcpd.work.sock`. */
+  /** `disk.show` and `disk.clean` from `agentcpd.work.sock`; the second is refused while the clean-up is off. */
   async handle(method: unknown, params: unknown): Promise<Decision<unknown>> {
     if (method !== "disk.show" && method !== "disk.clean") return deny(ReasonCode.INVALID_ARGUMENT, `unknown disk method ${String(method)}; one of disk.show, disk.clean`);
     if (params != null && (typeof params !== "object" || Object.keys(params).length > 0)) return deny(ReasonCode.INVALID_ARGUMENT, `${method} takes no parameters`);
+    if (method === "disk.clean" && !this.#enabled) return deny(ReasonCode.OPERATOR_METHOD_NOT_ALLOWED, CLEAN_IS_OFF);
     try {
       return allow(ReasonCode.OK, method === "disk.show" ? await this.show() : await this.clean());
     } catch (error) {
@@ -253,7 +263,9 @@ export class DiskClean {
     return this.#serial(async () => this.#checked(await this.#plan(this.#look())));
   }
 
+  /** Refused, whoever asks, unless it was made with `enabled`. */
   clean(): Promise<DiskOutcome> {
+    if (!this.#enabled) return Promise.reject(new Error(CLEAN_IS_OFF));
     return this.#serial(async () => {
       const first = this.#look();
       const plan = await this.#plan(first);
