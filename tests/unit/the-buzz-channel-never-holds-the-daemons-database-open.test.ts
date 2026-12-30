@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from "node:child_process";
-import { readFileSync, readdirSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, readlinkSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -109,12 +109,23 @@ describe("against a real SQLite database in WAL mode, as the daemon keeps it", (
     return { dir, path, daemon };
   };
 
-  /** Every descriptor this process holds on the database's files: lsof's `n` lines for state.sqlite, -wal and -shm. */
+  /** Every descriptor this process holds on the database's files (state.sqlite, -wal and -shm): /proc/self/fd on Linux, lsof's `n` lines elsewhere. */
+  const procFds = existsSync("/proc/self/fd");
   const held = (dir: string): string[] => {
+    const target = join(dir, "state.sqlite");
+    if (procFds) {
+      return readdirSync("/proc/self/fd").flatMap((fd) => {
+        try {
+          return [readlinkSync(join("/proc/self/fd", fd))];
+        } catch {
+          return [];
+        }
+      }).filter((path) => path.includes(target));
+    }
     const out = execFileSync("lsof", ["-p", String(process.pid), "-Fn"], { encoding: "utf8", maxBuffer: 8_000_000, timeout: 15_000 });
-    return out.split("\n").filter((line) => line.startsWith("n") && line.includes(join(dir, "state.sqlite")));
+    return out.split("\n").filter((line) => line.startsWith("n") && line.includes(target));
   };
-  const hasLsof = ((): boolean => {
+  const hasLsof = procFds || ((): boolean => {
     try {
       execFileSync("lsof", ["-p", String(process.pid), "-Fn"], { stdio: "ignore", maxBuffer: 8_000_000, timeout: 15_000 });
       return true;
