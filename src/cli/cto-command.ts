@@ -174,9 +174,12 @@ export interface HandoverStore {
   remove(conversation: string): void;
   /**
    * Its process was ended here: the daemon's follower tells the new CTO what was written to it and what it never read, as
-   * after its own stop (the next daemon, when none runs now), and then finishes the record with `reason`.
+   * after its own stop (the next daemon, when none runs now), and then finishes the record with `reason`. Null takes it back:
+   * the process was not ended after all.
    */
-  ended(conversation: string, reason: string): void;
+  ended(conversation: string, reason: string | null): void;
+  /** The record's tmux target was closed here: nobody closes it again (a new tmux server can give its name to another). */
+  tmuxClosed(conversation: string): void;
   unfinished(projectId: string): HandoverRecord[];
   /** Every conversation the role moved away from, oldest first, with when it took the role and when it gave it up. */
   earlier?(projectId: string): Array<{ conversation: string; from: string | null; to: string | null }>;
@@ -1362,16 +1365,28 @@ const writersOf = (ports: CtoPorts, files: readonly string[]): { pids: Set<numbe
   return { pids, read: held.status === 0 || (held.status === 1 && held.stderr.trim() === "") };
 };
 
+/** Whether a shell's command, as bashJobsUnder gives it (whitespace joined, past 2,000 characters cut with "…"), can be `command`. */
+const couldRun = (shown: string, command: string): boolean => {
+  const one = shown.replace(/\s+/g, " ").trim();
+  const wanted = command.replace(/\s+/g, " ").trim();
+  return one === wanted || (one.endsWith("…") && one.length > 200 && wanted.startsWith(one.slice(0, -1)));
+};
+/** A command as a shell running it is shown by bashJobsUnder. */
+const shownAs = (command: string): string => {
+  const one = command.replace(/\s+/g, " ").trim();
+  return one.length > 2_000 ? `${one.slice(0, 1_999)}…` : one;
+};
+
 /**
  * The one shell of the old process that is certainly `job`: the one holding the job's output file open for writing (the Bash tool
  * points the shell's output there and nothing else writes it). When lsof reads that file and no shell writes it, the job has
- * ended. Only for a job without an output file, or when that file cannot be read: the one shell with exactly its command that
- * started when the job did, and only when no other shell of that command and time was ever there (`twins`: the conversation's
- * other Bash calls of it at that time, foreground ones too). A shell that does not write another job's log is not proven to
- * be this one. Two or more alike, or none found though the job never ended: nothing, with the ones there are said. Never a
- * shell whose command merely begins alike.
+ * ended. Only for a job without an output file, or when that file cannot be read: the one shell with its command that started
+ * when the job did, never one writing another job's output (`others`), and only when no other shell that would look the same
+ * was ever there (`twins`: the conversation's other Bash calls at that time whose command its shell would show alike,
+ * foreground ones too): not writing another job's log proves nothing by itself. Two or more alike, or none found though the
+ * job never ended: nothing, with the ones there are said. Never a shell whose command merely begins alike.
  */
-const jobShellOf = (ports: CtoPorts, job: Job, shells: readonly BashJob[], twins: readonly string[] = []): { shell: BashJob | null } | { refused: string } => {
+const jobShellOf = (ports: CtoPorts, job: Job, shells: readonly BashJob[], twins: readonly string[] = [], others: readonly string[] = []): { shell: BashJob | null } | { refused: string } => {
   const listed = (some: readonly BashJob[]): string => some.map((one) => `pid ${one.pid} (running ${one.etime}): ${one.command.slice(0, 160)}`).join("; ");
   if (job.outputFile !== null) {
     const own = writersOf(ports, [job.outputFile]);
@@ -1380,12 +1395,9 @@ const jobShellOf = (ports: CtoPorts, job: Job, shells: readonly BashJob[], twins
     if (holding.length > 1) return { refused: `more than one shell holds the output of ${job.id} (${listed(holding)}); nothing was signalled` };
     if (own.read) return { shell: null };
   }
-  const wanted = job.purpose.replace(/\s+/g, " ").trim();
+  const elsewhere = others.length === 0 ? new Set<number>() : writersOf(ports, others).pids;
   const started = Date.parse(job.startedAt);
-  const same = shells.filter((one) => {
-    const command = one.command.replace(/\s+/g, " ").trim();
-    return command === wanted || (command.endsWith("…") && command.length > 200 && wanted.startsWith(command.slice(0, -1)));
-  });
+  const same = shells.filter((one) => !one.pids.some((process) => elsewhere.has(process.pid)) && couldRun(one.command, job.purpose));
   const when = same.filter((one) => {
     const seconds = etimeSeconds(one.etime);
     // ps counts from the kernel's clock, not the plan's.
@@ -1425,10 +1437,11 @@ const finishPlan = (ports: CtoPorts, projectId: string, job: string | null): Cto
           const ps = ports.run("/bin/ps", ["-A", "-o", "pid=,ppid=,etime=,command="], { timeoutMs: 15_000 });
           const shells = ps.status === 0 ? bashJobsUnder(ps.stdout, row.pid) : null;
           if (shells === null) return refused(`the process table could not be read: ${firstLine(ps.stderr)}; nothing was signalled`);
-          const command = found.purpose.replace(/\s+/g, " ").trim();
-          const twins = read.uses.filter((use) => use.name === "Bash" && use.id !== found.id && String(use.input["command"] ?? "").replace(/\s+/g, " ").trim() === command
+          // Compared as far as a shell shows its command: two that differ only past its cut look the same in the process table.
+          const twins = read.uses.filter((use) => use.name === "Bash" && use.id !== found.id && couldRun(shownAs(String(use.input["command"] ?? "")), found.purpose)
             && Math.abs(Date.parse(use.at) - Date.parse(found.startedAt)) <= JOB_START_SLACK_MS).map((use) => use.id);
-          const picked = jobShellOf(ports, found, shells, twins);
+          const others = jobsOf(read, row.transcript).flatMap((one) => (one.id !== found.id && one.outputFile !== null ? [one.outputFile] : []));
+          const picked = jobShellOf(ports, found, shells, twins, others);
           if ("refused" in picked) return refused(picked.refused);
           if (picked.shell === null) return ok({ running: false });
           // Each process by its exact pid and the start time read when it was picked, never by name: one that has been
@@ -1452,16 +1465,26 @@ const finishPlan = (ports: CtoPorts, projectId: string, job: string | null): Cto
     run: async () => {
       const ended: string[] = [];
       for (const row of rows()) {
-        // Recorded before the signal, so that a daemon that sees the process gone first finishes it with this reason too.
+        // Recorded before the signal, so that a daemon that sees the process gone first finishes it with this reason too; taken
+        // back when the process was not ended, so that what it still runs is told when it ends some other way.
         ports.handovers!.ended(row.conversation, "agentctl cto finish");
         if (row.pid !== null && ports.startToken(row.pid) === row.startToken) {
-          try { ports.signal(row.pid, "SIGTERM"); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
+          try { ports.signal(row.pid, "SIGTERM"); } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ESRCH") { ports.handovers!.ended(row.conversation, null); throw error; }
+          }
           for (const deadline = ports.now() + STOP_TIMEOUT_MS; ports.startToken(row.pid) === row.startToken;) {
-            if (ports.now() >= deadline) return refused(`pid ${row.pid} did not exit within ${STOP_TIMEOUT_MS / 1000}s of SIGTERM`, { ended });
+            if (ports.now() >= deadline) {
+              ports.handovers!.ended(row.conversation, null);
+              return refused(`pid ${row.pid} did not exit within ${STOP_TIMEOUT_MS / 1000}s of SIGTERM`, { ended });
+            }
             await ports.sleep(POLL_MS);
           }
         }
-        if (row.tmux !== null) ports.run("tmux", /^%\d+$/.test(row.tmux) ? ["kill-pane", "-t", row.tmux] : ["kill-session", "-t", `=${row.tmux}`], { timeoutMs: 5_000 });
+        // Closed once: the record says so, and the daemon does not close it again. One the daemon closed and finished first is left.
+        if (row.tmux !== null && ports.handovers!.get(row.conversation)?.finishedAt == null) {
+          ports.run("tmux", /^%\d+$/.test(row.tmux) ? ["kill-pane", "-t", row.tmux] : ["kill-session", "-t", `=${row.tmux}`], { timeoutMs: 5_000 });
+          ports.handovers!.tmuxClosed(row.conversation);
+        }
         ended.push(row.conversation);
       }
       return ok({ ended });
@@ -1989,6 +2012,7 @@ export const openHandoverStore = async (databasePath: string): Promise<HandoverS
     ended: (conversation, reason) => withDb((db) => {
       db.prepare("UPDATE cto_handovers SET finish_reason = ? WHERE conversation = ? AND finished_at IS NULL").run(reason, conversation);
     }),
+    tmuxClosed: (conversation) => withDb((db) => { db.prepare("UPDATE cto_handovers SET tmux = NULL WHERE conversation = ?").run(conversation); }),
     unfinished: (projectId) => withDb((db) => (db.prepare("SELECT * FROM cto_handovers WHERE project_id = ? AND finished_at IS NULL ORDER BY created_at")
       .all(projectId) as HandoverRow[]).map(handoverOf)),
     earlier: (projectId) => withDb((db) => {

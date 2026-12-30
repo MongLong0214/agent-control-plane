@@ -91,6 +91,20 @@ describe("finish --job for a job whose output file cannot be read", () => {
     expect(JSON.stringify(out)).toContain("second");
   });
 
+  it("signals no shell when two long commands of the same moment differ only past what the process table shows", async () => {
+    const prefix = `make ${"FEATURE=enabled ".repeat(140)}`;
+    const transcript = transcriptLines([...backgroundBash(ago(60), "first", "b1", `${prefix}check`, "/logs"), ...backgroundBash(ago(60), "second", "b2", `${prefix}publish`, "/logs")]);
+    const shell = `102 100 01:00 /bin/sh -c source shell-snapshots/x && eval '${prefix}publish'`;
+    const missing = { status: 1, stdout: "", stderr: "lsof: /logs/b1.output: No such file or directory" };
+    for (const writes of [true, false]) {
+      const signals: number[] = [];
+      // It writes the second job's log; or lsof cannot tell that either, and only the commands are left to compare.
+      const lsof = (args: readonly string[]) => (writes && args.includes("/logs/b2.output") ? { status: 0, stdout: "p102\nf1\naw\n", stderr: "" } : missing);
+      expect(await runCtoCommand(["finish", "p", "--job", "first", "--apply"], ports(transcript, [shell], lsof, signals))).not.toBe(0);
+      expect(signals).toEqual([]);
+    }
+  });
+
   // From the review of #1693: the first of two makes ended before its notice; its log is read by others or its stop refused.
   it.each(["refused stop", "two log readers"])("leaves the other make after the first exits with %s", async (scenario) => {
     const dir = tempDir("acp-finish-twin-");

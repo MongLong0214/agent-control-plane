@@ -105,6 +105,7 @@ const host = (claude: Array<{ pid: number; argv: string[] }> = []) => {
       moved: (conversation, at) => { const row = handovers.get(conversation); if (row) row.movedAt = at; },
       remove: (conversation) => { if (handovers.get(conversation)?.movedAt == null) handovers.delete(conversation); },
       ended: (conversation, reason) => { const row = handovers.get(conversation); if (row) row.finishReason = reason; },
+      tmuxClosed: (conversation) => { const row = handovers.get(conversation); if (row) row.tmux = null; },
       unfinished: () => [...handovers.values()].filter((row) => row.finishedAt == null),
     },
     node: process.execPath,

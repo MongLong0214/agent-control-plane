@@ -56,12 +56,15 @@ const textOf = (content: unknown): string => (typeof content === "string" ? cont
 /** What Claude Code and ACP wrap around text that is not the owner's own words: a command's echo, its output, a notice. */
 const NOT_OWNER_WRAPPERS = [
   "<command-name>", "<command-message>", "<command-args>", "<local-command-stdout>", "<local-command-stderr>", "<local-command-caveat>",
-  "<bash-input>", "<bash-stdout>", "<bash-stderr>", "<system-reminder>", "<task-notification>", "<channel source=",
+  "<bash-input>", "<bash-stdout>", "<bash-stderr>", "<system-reminder>", "<task-notification>",
   "<user-memory-input>", "[Request interrupted by user", "[SYSTEM NOTIFICATION - NOT USER INPUT", "[Cross-session delivery notice",
   "[Cross-session idle notice", "[Your previous response had no visible output",
 ];
-/** How another session's message begins: judged by its text only on an entry without an origin, as a pasted one is the owner's. */
-const PEER_LOOKALIKES = ["<cross-session-message", "Another Claude session sent a message"];
+/**
+ * How another session's message or a Buzz message begins: judged by its text only on an entry whose origin is not `human`,
+ * as a pasted one is the owner's.
+ */
+const LOOKALIKES = ["<cross-session-message", "Another Claude session sent a message", "<channel source="];
 /** A typed copy of a queued message (Claude Code writes both for some) lands within this of it. */
 const SAME_MESSAGE_MS = 10 * 60_000;
 const TASK_RESULT_TOOLS = new Set(["Agent", "Task", "Monitor", "CronCreate", "SendMessage"]);
@@ -124,7 +127,7 @@ export const parseTranscriptLines = (lines: Iterable<string>, projectId: string)
     // with a bracket ("[중요] ...") or a paste is the owner's.
     if (!one || NOT_OWNER_WRAPPERS.some((wrapper) => one.startsWith(wrapper)) || one.includes("<task-notification>") || one.includes("--- handoff ---")
       || one.startsWith(`You are ${projectId} CTO.`) || one.startsWith(`You are ${projectId}'s CTO`) || one.startsWith("This session is being continued from a previous conversation")
-      || (!human && PEER_LOOKALIKES.some((start) => one.startsWith(start))) || one.startsWith("ACP handover:")) return;
+      || (!human && LOOKALIKES.some((start) => one.startsWith(start))) || one.startsWith("ACP handover:")) return;
     // Kept as written, blanks at the ends of lines included.
     ownerRows.push({ at, text: said, id, one, source, fromQueue });
   };
@@ -284,8 +287,9 @@ export const parseTranscriptLines = (lines: Iterable<string>, projectId: string)
     if (entry.isMeta !== true && entry.isCompactSummary !== true && (kind === undefined || kind === "human")) ownerSaid(at, typed, "typed", entryId, kind === "human", fromQueue);
   }
   // Two rows are one message only when one is the queued copy of the other, and each pairs once: the same words typed twice
-  // are two answers. A queued command's copy follows it, as a rule: the nearest after it is taken first, one before it only
-  // when none follows, so that one typed earlier is not taken for the copy of a later one. The first of a pair stands.
+  // are two answers. A typed row right before a queued one, of the same time, is its copy; else its copy follows it: the
+  // nearest after it is taken first, one before it only when none follows, so that one typed earlier is not taken for the
+  // copy of a later one. The first of a pair stands.
   const pairedRows = new Set<number>();
   const copies = new Set<number>();
   for (const [i, row] of ownerRows.entries()) {
@@ -294,7 +298,7 @@ export const parseTranscriptLines = (lines: Iterable<string>, projectId: string)
       const other = ownerRows[j]!;
       return other.source === "typed" && !other.fromQueue && !pairedRows.has(j) && other.one === row.one && Math.abs(Date.parse(other.at) - Date.parse(row.at)) <= SAME_MESSAGE_MS;
     };
-    let copy = -1;
+    let copy = i > 0 && fits(i - 1) && Date.parse(ownerRows[i - 1]!.at) === Date.parse(row.at) ? i - 1 : -1;
     for (let j = i + 1; j < ownerRows.length && copy < 0; j += 1) if (fits(j)) copy = j;
     for (let j = i - 1; j >= 0 && copy < 0; j -= 1) if (fits(j)) copy = j;
     if (copy < 0) continue;
@@ -377,7 +381,10 @@ const reachedBy = (result: string | undefined): string[] => {
   return [...ids, ...(queued ? [queued] : [])];
 };
 
-/** The latest entry time in the last 256 KB of a transcript (ms), or NaN when it cannot be read. */
+/**
+ * The latest time of an entry in the last 256 KB of a transcript (ms), by each entry's own top-level timestamp (never one a
+ * tool's input or output names), or NaN when it cannot be read.
+ */
 const lastEntryAt = (path: string): number => {
   let fd: number;
   try { fd = openSync(path, "r"); } catch { return Number.NaN; }
@@ -386,7 +393,11 @@ const lastEntryAt = (path: string): number => {
     const buffer = Buffer.alloc(Math.min(size, 256 * 1024));
     readSync(fd, buffer, 0, buffer.length, size - buffer.length);
     let last = Number.NaN;
-    for (const m of buffer.toString("utf8").matchAll(/"timestamp":"([^"]+)"/g)) { const at = Date.parse(m[1]!); if (!(at <= last)) last = Number.isFinite(at) ? at : last; }
+    for (const line of buffer.toString("utf8").split("\n")) {
+      let at = Number.NaN;
+      try { const entry = JSON.parse(line) as { timestamp?: unknown }; if (typeof entry?.timestamp === "string") at = Date.parse(entry.timestamp); } catch { /* a cut first line */ }
+      if (Number.isFinite(at) && !(at <= last)) last = at;
+    }
     return last;
   } catch { return Number.NaN; } finally { closeSync(fd); }
 };

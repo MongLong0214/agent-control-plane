@@ -22,10 +22,11 @@ export interface UnreadOwnerMessage { at: string }
 
 /**
  * Whether a line can be the owner's or a waiting message: the owner's words carry the origin `human`, or no origin at all
- * (what the transcript reader counts as the owner's too); a tool's output is neither.
+ * (what the transcript reader counts as the owner's too); a tool's output is neither, and an entry of a side chain (a
+ * subagent's prompt) is never the owner's.
  */
-const mayCount = (line: string): boolean => line.includes('"queue-operation"') || line.includes('"human"')
-  || (line.includes('"type":"user"') && !line.includes('"origin"') && !line.includes('"tool_result"'));
+const mayCount = (line: string): boolean => !line.includes('"isSidechain":true') && (line.includes('"queue-operation"') || line.includes('"human"')
+  || (line.includes('"type":"user"') && !line.includes('"origin"') && !line.includes('"tool_result"')));
 
 export const unreadOwnerMessages = (lines: Iterable<string>, projectId: string): UnreadOwnerMessage[] => {
   const waiting: string[] = [];

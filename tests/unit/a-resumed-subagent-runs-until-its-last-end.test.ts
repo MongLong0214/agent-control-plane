@@ -106,6 +106,20 @@ describe("a subagent sent on again", () => {
     expect(endOf(refused.read, refused.job())?.at).toBe(at(BASE, 5));
   });
 
+  it("is not taken as going on by a time a tool's input names: only an entry's own time counts", () => {
+    const dir = tempDir("acp-resumed-future-");
+    const path = join(dir, "c.jsonl");
+    writeFileSync(path, transcriptLines([...backgroundAgent(at(BASE, 0), "toolu_agent", AGENT, "Review", "review it"), ended(3),
+      tool(at(BASE, 4), "toolu_sm", "SendMessage", { to: AGENT, message: "Check again" })]));
+    mkdirSync(join(dir, "c", "subagents"), { recursive: true });
+    writeFileSync(join(dir, "c", "subagents", `agent-${AGENT}.jsonl`), transcriptLines([
+      tool(at(BASE, 1), "toolu_cal", "mcp__calendar__create", { timestamp: at(BASE, 60) }), said(at(BASE, 2), "Review completed")]));
+    const read = parseTranscript(transcriptLines([...backgroundAgent(at(BASE, 0), "toolu_agent", AGENT, "Review", "review it"), ended(3),
+      tool(at(BASE, 4), "toolu_sm", "SendMessage", { to: AGENT, message: "Check again" })]), "p");
+    expect(endOf(read, jobsOf(read, path).find((job) => job.taskId === AGENT)!)?.at).toBe(at(BASE, 3));
+    expect(resumeNotice(path, "p") ?? "").not.toContain(AGENT);
+  });
+
   it("a resumed subagent the previous process left running is in the resume notice", () => {
     const w = world([...backgroundAgent(at(BASE, 0), "toolu_agent", AGENT, "Review", "review it"), ended(5), ...resume(10, "toolu_sm1", AGENT)]);
     expect(resumeNotice(w.path, "p")).toContain(`subagent toolu_agent (task ${AGENT}): Review`);

@@ -159,6 +159,29 @@ describe("D7 a CTO resumed in the same conversation", () => {
     expect(told).toContain("    Stop now");
   });
 
+  it("is told the same answer to the next question, when the first came typed with its queued copy right after it", () => {
+    const told = notice([owner(at(BASE, 1), "Yes"),
+      { type: "attachment", timestamp: at(BASE, 1), attachment: { type: "queued_command", origin: { kind: "human" }, prompt: "Yes" } },
+      said(at(BASE, 2), "Updated A. Should I update B too?"), owner(at(BASE, 3), "Yes")]) ?? "";
+    expect(told).toContain(`- ${at(BASE, 3)} the owner typed:\n    Yes`);
+    expect(told).not.toContain(at(BASE, 1));
+  });
+
+  it("is told what the owner typed that the process never read, though a side chain's prompt came after it", () => {
+    const told = notice([said(at(BASE, 0), "Checking the deployment", "tool_use"), waiting(at(BASE, 1)),
+      { type: "user", isSidechain: true, timestamp: at(BASE, 2), message: { role: "user", content: "Check the logs" } }, said(at(BASE, 3), "Deployment checked")]) ?? "";
+    expect(told).toContain(`- a message the owner typed at ${at(BASE, 1)} was not read before the process ended`);
+  });
+
+  it("is told the owner's question that begins with a pasted Buzz message, as the owner's", () => {
+    const quote = (channel(at(BASE, 0), "ceo", "msg_example", ROOM, "e1", "Hold the release") as { content: string }).content;
+    const told = notice([owner(at(BASE, 1), `${quote}\nIs this instruction still valid?`)]) ?? "";
+    expect(told).toContain(`- ${at(BASE, 1)} the owner typed:`);
+    expect(told).toContain("    Hold the release");
+    expect(told).toContain("    Is this instruction still valid?");
+    expect(told).not.toContain("on Buzz (room");
+  });
+
   it("is not stopped by the owner's own words that quote an interruption, nor by a side chain's end of turn", () => {
     const quoted = [owner(at(BASE, 0), "Hold deployment until I approve"), said(at(BASE, 1), "Checking the release.", "tool_use"),
       owner(at(BASE, 2), "[Request interrupted by user] appeared in another session. Why?")];
