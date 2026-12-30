@@ -176,3 +176,10 @@ So the support this narrows was declared and never exercised, and no lane verifi
 work this creates is the honest half: a declared range with no leg that runs its edges is the same
 shape this repository keeps finding elsewhere — a name that exceeds its enforcement. `>=24` is now
 declared and untested, exactly as `23.x` was.
+
+## Amendment 2026-12-30 — CI is Linux only
+
+`.github/workflows/ci.yml` runs on `ubuntu-latest` only, on Node `22.23.2`; no CI job builds or
+loads `native/peercred`, and there is no `macos-15` runner or Node matrix. The addon is built by
+`postinstall` on a Mac, and what needs it runs there by hand (`pnpm test:macos`). The rest of the
+decision stands; `native/peercred` now has callers (the canonical self-claim listener).

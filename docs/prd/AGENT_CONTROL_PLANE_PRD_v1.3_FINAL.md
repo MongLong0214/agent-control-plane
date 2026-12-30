@@ -1,5 +1,7 @@
 # Agent Control Plane — Product Requirements Document
 
+> **대체됨 (schema v64, 2026-12-30).** 이 문서는 더 이상 ACP의 설계가 아니다. 현재 설계는 [`FLOW_ENGINE_PRD.md`](FLOW_ENGINE_PRD.md)이고, 이 문서는 이력으로 남긴다.
+
 - **버전:** 1.3 FINAL
 - **상태:** 구현·원자 티켓 분해 승인
 - **대체 문서:** `AGENT_CONTROL_PLANE_PRD_v1.2_FINAL.md`

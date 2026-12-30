@@ -1,5 +1,4 @@
-import Database from "better-sqlite3";
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, describe, expect, it } from "vitest";
@@ -7,8 +6,7 @@ import { afterAll, describe, expect, it } from "vitest";
 import { ManualClock } from "../../src/core/clock.ts";
 import type { Decision } from "../../src/core/errors.ts";
 import { AuditLog } from "../../src/db/audit.ts";
-import { Db, SCHEMA_VERSION } from "../../src/db/database.ts";
-import { approveMigration } from "../../src/db/migration-approval.ts";
+import { Db } from "../../src/db/database.ts";
 import { FlowSource } from "../../src/flow/flow-source.ts";
 import { WorkLedger, type WorkItem } from "../../src/flow/ledger.ts";
 import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
@@ -588,94 +586,5 @@ describe("flow files", () => {
     expect(snapshot(h.db)).toBe(before);
     writeFileSync(join(override(h), "code.yaml"), `${CODE_FLOW}\n`);
     expect(value(restarted.observePr(item.id, { pr: 7, head: "h1", draft: false, verdict: "pass" })).node).toBe("merge");
-  });
-});
-
-describe("schema v63", () => {
-  const stateDir = (): string => {
-    const dir = join(tempDir("acp-ledger-v63-"), "state");
-    mkdirSync(dir, { recursive: true });
-    chmodSync(dir, 0o700);
-    return dir;
-  };
-
-  const shape = (path: string) => {
-    const raw = new Database(path, { readonly: true, fileMustExist: true });
-    try {
-      const objects = raw.prepare("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name").all() as { type: string; name: string }[];
-      const columns = objects.filter((object) => object.type === "table").map((table) => [table.name, raw.pragma(`table_info("${table.name}")`)]);
-      return { objects, columns };
-    } finally {
-      raw.close();
-    }
-  };
-
-  const rows = (path: string, except: string[]) => {
-    const raw = new Database(path, { readonly: true, fileMustExist: true });
-    try {
-      const tables = (raw.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all() as { name: string }[])
-        .map((table) => table.name).filter((name) => !except.includes(name));
-      return Object.fromEntries(tables.map((name) => [name, raw.prepare(`SELECT * FROM "${name}"`).all()]));
-    } finally {
-      raw.close();
-    }
-  };
-
-  // A v62 database made from today's schema (without v64's tables, which v64 drops anyway): v63 then v64 run on it.
-  it("migrates a v62 database to the objects and columns of a fresh one, leaving every row it had", () => {
-    expect(SCHEMA_VERSION).toBe(64);
-    const freshPath = join(stateDir(), "state.sqlite");
-    new Db(freshPath).close();
-
-    const path = join(stateDir(), "state.sqlite");
-    const db = new Db(path);
-    seed(db, tempDir("acp-ledger-v63-checkout-"));
-    db.run("INSERT INTO audit_events (at, kind, evidence_json) VALUES (?, 'FIXTURE', '{}')", [NOW]);
-    // A resident project registered at its worker clone, and one whose worker clone has no provisioning to go back by.
-    for (const project of ["resident", "unprovisioned"]) {
-      db.run("INSERT INTO projects (project_id, name, created_at) VALUES (?, ?, ?)", [project, project, NOW]);
-      db.run("INSERT INTO repositories (repository_id, identity, checkout_path, project_id, repository_role, created_at) VALUES (?, ?, ?, ?, 'primary', ?)",
-        [`repo_${project}`, `github:acme/${project}`, `/home/projects/.acp-worker-checkouts/repo_${project}`, project, NOW]);
-    }
-    db.run(`INSERT INTO resident_project_provisioning (run_id, project_id, binding_json, allocation_json, confirmation_json, status, updated_at)
-      VALUES ('run_resident', 'resident', '{}', '{"clonePath":"/home/projects/resident"}', '{}', 'COMPLETE', ?)`, [NOW]);
-    db.close();
-    // Take the file back to v62: without the tables v63 adds, with a v62 receipt in place of the v63 one.
-    const raw = new Database(path);
-    const guards = raw.prepare("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'schema_migrations'").all() as { sql: string }[];
-    const workTables = (raw.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND (name LIKE 'work\\_%' ESCAPE '\\' OR name IN ('cto_handovers', 'cto_questions'))").all() as { name: string }[])
-      .map((table) => table.name);
-    raw.pragma("foreign_keys = OFF");
-    raw.exec(`
-      DROP INDEX work_steps_one_open;
-      ${workTables.map((name) => `DROP TABLE ${name};`).join(" ")}
-      DROP TRIGGER schema_migrations_insert_authority; DROP TRIGGER schema_migrations_no_delete; DROP TRIGGER schema_migrations_immutable;
-      DELETE FROM schema_migrations WHERE version = 64;
-      INSERT INTO schema_migrations (version, migration_id, checksum, applied_at)
-        VALUES (62, 'bootstrap-v62', 'sha256:${"0".repeat(64)}', '${NOW}');
-    `);
-    for (const guard of guards) raw.exec(guard.sql);
-    raw.pragma("user_version = 62");
-    raw.close();
-    const v62 = rows(path, ["schema_migrations"]);
-    expect(Object.keys(v62).filter((name) => name.startsWith("work_") || name === "cto_handovers")).toEqual([]);
-
-    approveMigration(path, "flow-ledger test");
-    const migrated = new Db(path);
-    expect(Number(migrated.raw.pragma("user_version", { simple: true }))).toBe(64);
-    expect(migrated.all("SELECT version, migration_id FROM schema_migrations ORDER BY version")).toEqual([
-      { version: 62, migration_id: "bootstrap-v62" },
-      { version: 63, migration_id: "v63-flow-ledger" },
-      { version: 64, migration_id: "v64-drop-run-tables" },
-    ]);
-    migrated.close();
-
-    expect(shape(path)).toEqual(shape(freshPath));
-    const after = rows(path, ["schema_migrations"]);
-    // The one row that changes: the resident project's repository is at the CTO's own clone again.
-    const repositories = v62["repositories"] as { repository_id: string; checkout_path: string }[];
-    v62["repositories"] = repositories.map((row) => (row.repository_id === "repo_resident" ? { ...row, checkout_path: "/home/projects/resident" } : row));
-    expect(Object.fromEntries(Object.entries(after).filter(([name]) => !workTables.includes(name)))).toEqual(v62);
-    expect(workTables.map((name) => after[name])).toEqual(workTables.map(() => []));
   });
 });

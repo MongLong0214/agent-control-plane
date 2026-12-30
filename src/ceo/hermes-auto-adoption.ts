@@ -5,7 +5,7 @@ import { Role, roleKeyFor } from "../domain/types.ts";
 import { deadBindingRecoveredSql } from "../daemon/dead-binding-recovery.ts";
 import { probeSessionLiveness, type SessionLiveness } from "../session/session-liveness.ts";
 import { isRuntimeLossRevocationReason } from "../continuity/revocation-reasons.ts";
-import type { AutomaticAdoptionIncumbent } from "./hermes-incumbent-adoption.ts";
+import { type AutomaticAdoptionIncumbent, INCUMBENT_NOT_ESTABLISHED } from "./hermes-incumbent-adoption.ts";
 
 /**
  * The daemon re-adopts a restarted Hermes Gateway as the CEO by itself (2026-10-03).
@@ -34,7 +34,8 @@ import type { AutomaticAdoptionIncumbent } from "./hermes-incumbent-adoption.ts"
  * that generation or nothing: the Gateway is read between this check and the bind, and a generation
  * bound and revoked by a decision in that window is not one this pass may restore (ACP1053-01).
  *
- * A refused attempt is retried on a later pass, no sooner than an exponential backoff allows. Its
+ * A refused attempt is retried on a later pass, no sooner than an exponential backoff allows (one known to have written
+ * nothing, as while the Gateway restarts, on the next pass). Its
  * audit row is written once per distinct refusal of a revoked generation, not once per pass: the
  * newest refusal row is compared first, so a Gateway that stays down for a day leaves one row.
  */
@@ -141,7 +142,7 @@ export const createHermesAutoAdoption = (cp: ControlPlane, options: HermesAutoAd
     try {
       decision = await options.adopt(eligible);
     } catch {
-      decision = deny(ReasonCode.CONFLICT, "authenticated live Gateway incumbent cannot be established", {});
+      decision = deny(ReasonCode.CONFLICT, "the Gateway adoption stopped with an error, perhaps after it wrote a session", {});
     } finally {
       inFlight = false;
     }
@@ -157,9 +158,16 @@ export const createHermesAutoAdoption = (cp: ControlPlane, options: HermesAutoAd
       }
       return { attempted: true, decision };
     }
-    const count = failure !== null && failure.generation === eligible.generation ? failure.count + 1 : 1;
-    const delay = Math.min(backoff.maxMs, backoff.baseMs * 2 ** Math.min(count - 1, 20));
-    failure = { generation: eligible.generation, count, retryNotBefore: cp.clock.now().getTime() + delay };
+    // Only a refusal known to have written nothing (INCUMBENT_NOT_ESTABLISHED, given before any session row, as while the
+    // Gateway restarts) counts toward no backoff: else such tries leave the first refusal after it answers a long wait
+    // (12-30: 120 s after the fourth try, though the next pass came 30 s later). A thrown error counts.
+    if (decision.message === INCUMBENT_NOT_ESTABLISHED) {
+      failure = null;
+    } else {
+      const count = failure !== null && failure.generation === eligible.generation ? failure.count + 1 : 1;
+      const delay = Math.min(backoff.maxMs, backoff.baseMs * 2 ** Math.min(count - 1, 20));
+      failure = { generation: eligible.generation, count, retryNotBefore: cp.clock.now().getTime() + delay };
+    }
     recordRefusal(eligible.generation, decision, trigger);
     return { attempted: true, decision };
   };

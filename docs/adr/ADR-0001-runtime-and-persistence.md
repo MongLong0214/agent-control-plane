@@ -1,6 +1,6 @@
 # ADR-0001 — Single Node process, SQLite state, no external infrastructure
 
-- **Status:** Accepted
+- **Status:** Accepted; partly superseded 2026-12-30 (schema v64): the run, claim and receipt state it names is gone, and the state is now the flow ledger ([Flow Engine PRD](../prd/FLOW_ENGINE_PRD.md) §11). One Node process over one SQLite file still holds.
 - **Date:** 2026-08-12
 - **Drivers:** PRD §33.1, §30, §40 Performance/Maintainability
 

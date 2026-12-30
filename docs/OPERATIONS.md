@@ -69,8 +69,8 @@ it in a project checkout or commit it.
 
 `deploy/com.agentcontrolplane.agentcpd.plist.template` is a template: `deploy/install-launchd.sh`
 renders it per host. Do not copy it into `~/Library/LaunchAgents` directly. Check a host's actual
-state with `deploy/install-launchd.sh status` before assuming a first install; reconciling a running
-deployment with a newer `main` is in [Owner actions §4](ops/owner-actions.md).
+state with `deploy/install-launchd.sh status` before assuming a first install; a newer `main` is
+deployed, and an earlier generation put back, with `deploy/install-launchd.sh upgrade --app-root <generation>`.
 
 The daemon does not make up its owner identity, its MCP token, or its Buzz credentials and actor
 ingress configuration. An absent one is a condition to fix, never a placeholder.

@@ -883,8 +883,8 @@ export const ReasonCode = {
    */
   SCHEMA_MIGRATION_NOT_APPROVED: "SCHEMA_MIGRATION_NOT_APPROVED",
   /**
-   * #1551. The database is older than the oldest schema version this build opens (v61). Nothing is
-   * changed; there is no upgrade path from it, and the way back is a v61 backup.
+   * #1551. The database is older than the oldest schema version this build opens (v63). Nothing is
+   * changed; there is no upgrade path from it, and the way back is a v63 backup.
    */
   SCHEMA_VERSION_UNSUPPORTED: "SCHEMA_VERSION_UNSUPPORTED",
   FINALIZATION_ATTEMPT_STALE: "FINALIZATION_ATTEMPT_STALE",

@@ -1,9 +1,9 @@
 import { execFile, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 
 import { projectPath } from "../project-path.ts";
 
@@ -114,13 +114,64 @@ const root = (): string => join(realpathSync(tmpdir()), "acp-review");
 
 const hashOf = (workDir: string): string => createHash("sha256").update(workDir).digest("hex").slice(0, 16);
 
+/** The one name `freshWorktree` gives a worktree: the prefix, 16 hex of its work's hash, "-", 8 hex of this attempt. */
+const MADE_NAME = /^acp-review-([0-9a-f]{16})-[0-9a-f]{8}$/;
+
+/**
+ * Whether `path` is a worktree this module made: a name of the exact form, and a real path (its parent's while the folder
+ * is gone) directly in `root()`. Only such a path is ever removed; whatever else a note or git names is left alone.
+ */
+const madeHere = (path: string): boolean => {
+  if (!MADE_NAME.test(basename(path))) return false;
+  try {
+    const base = root();
+    if (dirname(resolve(path)) !== base) return false;
+    try {
+      if (realpathSync(base) !== base) return false;
+    } catch {
+      // The temporary folder was emptied: nothing is on disk there, and only git's registration is taken away.
+      try {
+        lstatSync(base);
+        return false;
+      } catch {
+        return true;
+      }
+    }
+    try {
+      return realpathSync(path) === resolve(path);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false;
+      // Gone, and not a link to something gone.
+      try {
+        lstatSync(path);
+        return false;
+      } catch {
+        return true;
+      }
+    }
+  } catch {
+    return false;
+  }
+};
+
+const noteOf = (path: string): string | null => {
+  try {
+    return readFileSync(`${path}.owner`, "utf8");
+  } catch {
+    return null;
+  }
+};
+
 /** Written whole: a reader sees the old content or the new, never half. */
 const writeWhole = (path: string, content: string): void => {
   writeFileSync(`${path}.${process.pid}.tmp`, content);
   renameSync(`${path}.${process.pid}.tmp`, path);
 };
 
-/** The worktree of the work in `workDir`: the one its last attempt made, or a path where there is none. */
+/**
+ * The worktree of the work in `workDir`: the one its last attempt made, or, before any attempt, a path no worktree is ever
+ * made at (it is no `MADE_NAME`), so that nothing takes it for one.
+ */
 export const worktreeOf = (workDir: string): string => {
   try {
     const path = readFileSync(join(workDir, "worktree"), "utf8");
@@ -128,7 +179,7 @@ export const worktreeOf = (workDir: string): string => {
   } catch {
     // no attempt yet
   }
-  return join(root(), `${PREFIX}${hashOf(workDir)}`);
+  return join(root(), `${PREFIX}${hashOf(workDir)}.none`);
 };
 
 /** Every review worktree by its owner note: `[worktree, the work it serves]`. */
@@ -155,6 +206,8 @@ const notes = (): [string, string][] => {
 export const freshWorktree = (checkout: string, workDir: string, commit: string): string => {
   dropWorktrees(checkout, workDir);
   mkdirSync(root(), { recursive: true });
+  // Made only where it can be removed again (`madeHere`).
+  if (realpathSync(root()) !== root()) throw new GitError(`${root()} is not a folder at its own place (a link?): no review worktree is made there`);
   // The work's directory before its note, and the note whole: another review's sweep then never reads a note that names
   // no work, or half a note, and takes the worktree away while its work goes on.
   mkdirSync(workDir, { recursive: true });
@@ -166,20 +219,25 @@ export const freshWorktree = (checkout: string, workDir: string, commit: string)
 };
 
 export const removeWorktree = (checkout: string, path: string): void => {
+  if (!madeHere(path) || resolve(path) === resolve(checkout)) return;
   tryGit(checkout, ["worktree", "remove", "--force", "--force", path]);
   try {
     rmSync(path, { recursive: true, force: true });
   } catch {
     // something still writes there; once its note is gone, `sweep` takes what is left
   }
-  tryGit(checkout, ["worktree", "prune"]);
+  // With the folder gone, a second remove drops this one registration, also the locked one a `git worktree add` killed
+  // before it wrote the folder's `.git` leaves. Never `git worktree prune`: it drops every registration whose folder is
+  // away at that moment, a person's included.
+  tryGit(checkout, ["worktree", "remove", "--force", "--force", path]);
   rmSync(`${path}.owner`, { force: true });
 };
 
 /** Removes every worktree made for the work in `workDir`: its current one and what killed attempts left. */
 export const dropWorktrees = (checkout: string, workDir: string): void => {
   const paths = new Set([worktreeOf(workDir), ...notes().filter(([, owner]) => owner === workDir).map(([path]) => path)]);
-  for (const path of paths) removeWorktree(checkout, path);
+  // Never one another work noted.
+  for (const path of paths) if ((noteOf(path) ?? workDir) === workDir) removeWorktree(checkout, path);
 };
 
 /** Marks the work in `workDir` finished and removes its worktrees; a crash in between leaves them for `sweep`. */
@@ -189,15 +247,32 @@ export const finishWork = (checkout: string, workDir: string): void => {
   dropWorktrees(checkout, workDir);
 };
 
+/**
+ * Removes every worktree git lists that this module made for a work in `work` (each one that ever had a worktree holds a
+ * `worktree` file), unless another work's note names it: for a review that has ended, when all of its work is over. What
+ * a killed attempt's git wrote after its note was gone, or late, goes with it.
+ */
+export const dropNamed = (checkout: string, work: string): void => {
+  const hashes = new Set<string>();
+  const walk = (dir: string): void => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.isDirectory()) walk(join(dir, entry.name));
+      else if (entry.name === "worktree") hashes.add(hashOf(dir));
+    }
+  };
+  walk(work);
+  const ours = (owner: string | null): boolean => owner === null || owner === work || owner.startsWith(`${work}${sep}`);
+  const porcelain = tryGit(checkout, ["worktree", "list", "--porcelain"]);
+  for (const path of porcelain === null ? [] : listed(porcelain)) {
+    const hash = MADE_NAME.exec(basename(path))?.[1];
+    if (hash !== undefined && hashes.has(hash) && ours(noteOf(path))) removeWorktree(checkout, path);
+  }
+};
+
 /** A review worktree whose work finished or no longer exists: what a crash left behind. */
 const leftOver = (path: string): boolean => {
-  if (!basename(path).startsWith(PREFIX)) return false;
-  let owner: string | null = null;
-  try {
-    owner = readFileSync(`${path}.owner`, "utf8");
-  } catch {
-    owner = null;
-  }
+  if (!madeHere(path)) return false;
+  const owner = noteOf(path);
   return owner === null || !existsSync(owner) || existsSync(join(owner, "finished"));
 };
 
@@ -228,8 +303,8 @@ const strays = (): string[] => {
   }
   const noted = new Set(notes().map(([path]) => path));
   const notes_ = [...noted].filter((path) => !existsSync(path) && leftOver(path)).map((path) => `${path}.owner`);
-  const folders = names.filter((name) => name.startsWith(PREFIX) && !name.includes(".")).map((name) => join(root(), name))
-    .filter((path) => !noted.has(path));
+  const folders = names.filter((name) => MADE_NAME.test(name)).map((name) => join(root(), name))
+    .filter((path) => !noted.has(path) && madeHere(path));
   return [...notes_, ...folders];
 };
 
@@ -248,7 +323,8 @@ export const sweepAsync = async (checkout: string): Promise<void> => {
     if (!leftOver(path)) continue;
     await gitAsync(checkout, ["worktree", "remove", "--force", "--force", path]);
     await rm(path, { recursive: true, force: true });
-    await gitAsync(checkout, ["worktree", "prune"]);
+    // This registration only, never `prune` (`removeWorktree`).
+    await gitAsync(checkout, ["worktree", "remove", "--force", "--force", path]);
     await rm(`${path}.owner`, { force: true });
   }
   for (const path of strays()) await rm(path, { recursive: true, force: true });

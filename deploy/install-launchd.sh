@@ -12,18 +12,8 @@ Usage:
   deploy/install-launchd.sh install [--app-root PATH] [--node PATH] [--keychain-service NAME] [--no-start]
   deploy/install-launchd.sh start | stop | restart | status | uninstall
   deploy/install-launchd.sh upgrade --app-root PATH [--node PATH] [--keychain-service NAME]
-  deploy/install-launchd.sh rollback --pair-id UUID --expected-index-digest sha256:HEX \
-    --expect-schema-version N --expect-service-generation NAME --expect-node-version vX.Y.Z [--replacement-database IMAGE]
 
-rollback restores one sealed pair, named by its UUID under
-$HOME/.agent-control-plane/rollback-pairs/. It selects nothing implicitly: the pair holds the
-WAL-complete database backup, the runtime closure and the launchd generation together, and
---expected-index-digest is the SHA256(SHA256SUMS) retained outside the pair, without which a
-pair can vouch for a forgery of itself. Prevalidation runs before anything is stopped.
-The rollback is validated and applied by this installer's own checkout's
-dist/deploy/rollback-pair.js, never the deployment's, and is refused unless that build checks
-the pair against the live database; after rolling back into an older generation, run the next
-rollback from a current checkout with --app-root.
+To go back to an earlier generation, upgrade to it: `upgrade --app-root <that generation>`.
 
 The job always uses $HOME/.agent-control-plane because that is agentcpd's configured
 state root. Secrets never go in the plist: store ACP_MCP_TOKEN and ACP_OPERATOR_TOKEN (both required),
@@ -55,13 +45,6 @@ keychain_service="com.agentcontrolplane.agentcpd"
 buzz_keychain_service="${ACP_BUZZ_KEYCHAIN_SERVICE:-buzz-desktop}"
 buzz_keychain_account="${ACP_BUZZ_KEYCHAIN_ACCOUNT:-secrets}"
 buzz_keychain_identity="${ACP_BUZZ_KEYCHAIN_IDENTITY:-identity}"
-pair_id=""
-expected_index_digest=""
-expect_schema_version=""
-expect_service_generation=""
-expect_node_version=""
-replacement_database=""
-replacement_database_given=0
 no_start=0
 
 while [[ $# -gt 0 ]]; do
@@ -72,18 +55,6 @@ while [[ $# -gt 0 ]]; do
       node_path="${2:-}"; shift 2 ;;
     --keychain-service)
       keychain_service="${2:-}"; shift 2 ;;
-    --pair-id)
-      pair_id="${2:-}"; shift 2 ;;
-    --expected-index-digest)
-      expected_index_digest="${2:-}"; shift 2 ;;
-    --expect-schema-version)
-      expect_schema_version="${2:-}"; shift 2 ;;
-    --expect-service-generation)
-      expect_service_generation="${2:-}"; shift 2 ;;
-    --expect-node-version)
-      expect_node_version="${2:-}"; shift 2 ;;
-    --replacement-database)
-      replacement_database_given=1; replacement_database="${2:-}"; shift 2 ;;
     --no-start)
       no_start=1; shift ;;
     --help|-h)
@@ -93,7 +64,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-[[ "$command_name" =~ ^(install|start|stop|restart|status|uninstall|upgrade|rollback)$ ]] || {
+[[ "$command_name" =~ ^(install|start|stop|restart|status|uninstall|upgrade)$ ]] || {
   usage
   exit 2
 }
@@ -106,7 +77,6 @@ launch_agents_dir="$home_dir/Library/LaunchAgents"
 plist_path="$launch_agents_dir/$LABEL.plist"
 launcher_path="$state_dir/agentcpd-launch.sh"
 deploy_backups_dir="$state_dir/deploy-backups"
-rollback_pairs_dir="$state_dir/rollback-pairs"
 domain="gui/$(id -u)"
 job="$domain/$LABEL"
 
@@ -118,22 +88,6 @@ private_directory() {
     chmod 700 "$target"
   fi
   [[ -d "$target" && ! -L "$target" ]] || fail "not a direct directory: $target"
-  local metadata owner mode
-  metadata="$(stat -f '%u %Lp' "$target")"
-  owner="${metadata%% *}"
-  mode="${metadata##* }"
-  [[ "$owner" == "$(id -u)" ]] || fail "directory is not owned by this user: $target"
-  [[ "$mode" == "700" ]] || fail "directory mode must be 0700, found $mode: $target"
-}
-
-# Read-only. `private_directory` creates and chmods, which is a mutation: running it during
-# rollback prevalidation means a refused rollback has already changed the filesystem, and the
-# directory it silently created is one nobody chose to have. Setup mutation belongs to
-# install/upgrade; validation only ever asks.
-assert_existing_private_directory() {
-  local target="$1"
-  [[ ! -L "$target" ]] || fail "refusing symlinked directory: $target"
-  [[ -d "$target" ]] || fail "required directory does not exist: $target"
   local metadata owner mode
   metadata="$(stat -f '%u %Lp' "$target")"
   owner="${metadata%% *}"
@@ -183,12 +137,8 @@ resolve_app_root() {
   # by name then finds an ambient one or none. A PATH entry cannot represent the path at all.
   [[ "$app_root" != *:* ]] || fail "app root path cannot contain ':' after canonicalisation, because the launcher exports its runtime interpreter directory as a POSIX PATH entry and ':' separates entries; install from a path without ':'"
   # '/' — every path this installer derives is "$app_root/..." , which at the filesystem root
-  # yields a leading '//', whose meaning POSIX leaves to the implementation. The sealed rollback
-  # binding canonicalises the same location to a single leading '/', so the two disagree about one
-  # install. Refusing is the narrow answer: making every derived path root-safe would mean
-  # changing how the binding builds paths too, which is a different module and a wider change than
-  # the deployment shape it would buy.
-  [[ "$app_root" != "/" ]] || fail "app root cannot be the filesystem root after canonicalisation, because every path derived from it would carry a leading '//' that the sealed rollback binding canonicalises differently; install into a directory"
+  # yields a leading '//', whose meaning POSIX leaves to the implementation.
+  [[ "$app_root" != "/" ]] || fail "app root cannot be the filesystem root after canonicalisation, because every path derived from it would carry a leading '//'; install into a directory"
   [[ -f "$app_root/dist/daemon/agentcpd.js" ]] || fail "build missing: $app_root/dist/daemon/agentcpd.js"
   [[ -f "$app_root/dist/db/state-admin.js" ]] || fail "state maintenance build missing: $app_root/dist/db/state-admin.js"
   [[ -f "$app_root/deploy/render-launchd-plist.mjs" ]] || fail "plist renderer missing from app root"
@@ -233,17 +183,11 @@ resolve_node() {
     fail "the Node path does not resolve to an absolute regular executable"
 }
 
-# A sealed pair's own guarantee is that its bytes plus the interpreter it names is the whole
-# runtime — nothing the machine acquires or loses after sealing changes what a restored generation
-# executes. `resolve_node` above answers "what does this host currently call node", which is
-# outside the app root on every host that manages its own interpreter (a version manager, a
-# user-local install) — and a launcher bound to that path is a launcher `sealRollbackPair` refuses
-# to seal at all: it names an interpreter the closure does not carry, converting "this exact
-# generation" into "these bytes under whatever node is around later", which is the defect
-# `assertGenerationBindings` (src/deploy/rollback-pair.ts) exists to end. So the interpreter is
-# cloned into the runtime root itself, once per install/upgrade, and every later step — the
-# launcher this script writes and the closure a seal later copies — is bound to that in-tree copy
-# rather than the host's own PATH resolution.
+# A generation carries its own interpreter: `resolve_node` above answers "what does this host
+# currently call node", which is outside the app root on every host that manages its own interpreter
+# (a version manager, a user-local install), and a launcher bound to that path runs whatever node is
+# around later. So the interpreter is cloned into the runtime root itself, once per install/upgrade,
+# and the launcher this script writes is bound to that in-tree copy.
 staged_node=""
 # The stage is disposable until promotion. In particular, a bootout timeout must not leave a
 # second interpreter in the old generation, even when the service is recovered or still loaded.
@@ -522,8 +466,8 @@ fi
 # BOOTSTRAP_ACTIVATION_INCOMPLETE without one, so this launcher always exports it.
 #
 # The default is this generation's own copy, beside the entrypoint exec'd below. It is derived from
-# ACP_APP_ROOT on every launch and never baked as a path, so it follows each install, upgrade and
-# rollback to the generation that launcher belongs to. The operator's persistent override is the
+# ACP_APP_ROOT on every launch and never baked as a path, so it follows each install and upgrade to
+# the generation that launcher belongs to. The operator's persistent override is the
 # Keychain item of that name, read through the same loader as every optional account, which also
 # clears a value inherited from launchd: only this generation or the Keychain can name the script.
 #
@@ -694,12 +638,12 @@ wait_for_stop() {
 # `assert_current_link_safe` only looks; it never writes. Every call site below runs it before the
 # first deployment mutation (stop_job, the runtime/database/launcher/plist replacement, start_job),
 # so a refusal here leaves the filesystem and the service exactly as it found them — the same
-# "nothing changes on refusal" rule rollback's own prevalidation already keeps. Checked here as the
+# "nothing changes on refusal" rule. Checked here as the
 # directive owner (not the resolved target): a non-symlink at that name, or a symlink this user does
 # not own, is something the next step must not overwrite, and that is true whether or not the
 # command upstream of it ultimately succeeds.
 #
-# `publish_current_link` runs only after an install, upgrade or rollback has already fully
+# `publish_current_link` runs only after an install or upgrade has already fully
 # succeeded — runtime, database, launcher, plist and (unless --no-start) the running service are
 # already the new generation's. At that point `current` is a convenience pointer for an external
 # reader, not this deployment's own correctness boundary: a reader who cannot resolve through it
@@ -709,8 +653,8 @@ wait_for_stop() {
 # stderr, not a refusal, and this command still exits 0.
 #
 # $state_dir is already required to be owned by this user, unlinked and mode 0700 before either
-# function can be reached — install/upgrade enforce that through `private_directory`, rollback
-# through `assert_existing_private_directory`, both ahead of every call site below — so the
+# function can be reached — install/upgrade enforce that through `private_directory` ahead of every
+# call site below — so the
 # directory the link lives in is already trusted.
 assert_current_link_safe() {
   local current_link="$state_dir/current"
@@ -823,141 +767,5 @@ case "$command_name" in
     [[ ! -e "$launcher_path" || ! -L "$launcher_path" ]] || fail "refusing symlinked launcher"
     rm -f "$plist_path" "$launcher_path"
     printf 'removed launchd artifacts only; database and backups remain in %s\n' "$state_dir"
-    ;;
-  rollback)
-    # The pair is named, never discovered. This branch used to take
-    # `find "$deploy_backups_dir" -maxdepth 1 -type d | sort | tail -n 1` — the newest directory
-    # by name — and separately an operator-supplied database backup. Newest is not approved, and
-    # two independently chosen halves are not a pair: the plist could be from one generation and
-    # the database from another with nothing noticing. One sealed pair holds both.
-    [[ -n "$pair_id" ]] ||
-      fail "rollback requires --pair-id <uuid> naming the sealed pair to restore"
-    [[ "$pair_id" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] ||
-      fail "rollback pair id must be a UUID, never a name like 'latest': $pair_id"
-    [[ -n "$expected_index_digest" ]] ||
-      fail "rollback requires --expected-index-digest sha256:<hex>, the digest retained outside the pair"
-    [[ "$expected_index_digest" =~ ^sha256:[0-9a-f]{64}$ ]] ||
-      fail "expected index digest must be sha256:<64 hex digits>: $expected_index_digest"
-    # Structural compatibility is not optional. A rollback that does not state which schema,
-    # generation and runtime it is restoring can be applied to a deployment it was never for, and
-    # the pair would have no way to object.
-    [[ "$expect_schema_version" =~ ^[0-9]+$ ]] ||
-      fail "rollback requires --expect-schema-version <integer>, the schema the sealed image is at"
-    [[ -n "$expect_service_generation" ]] ||
-      fail "rollback requires --expect-service-generation <name>, the generation being restored"
-    [[ -n "$expect_node_version" ]] ||
-      fail "rollback requires --expect-node-version <version>, the runtime the sealed closure declares"
-    resolve_app_root
-    resolve_node
-    # Read-only from here to the last prevalidation line: a refused rollback must leave the
-    # filesystem exactly as it found it, including not having created the directories it looked in.
-    assert_existing_private_directory "$state_dir"
-    assert_existing_private_directory "$rollback_pairs_dir"
-    # Still prevalidation: a refusal here must leave the runtime, database, launcher, plist and
-    # service exactly as found, the same as every check above it (ACP1052-R1).
-    assert_current_link_safe
-    pair_root="$rollback_pairs_dir/$pair_id"
-    [[ -d "$pair_root" && ! -L "$pair_root" ]] || fail "no sealed rollback pair with this id: $pair_root"
-    pair_root="$(cd -P -- "$pair_root" && pwd)"
-    [[ "${pair_root##*/}" == "$pair_id" ]] ||
-      fail "the sealed pair directory resolves to a different id: $pair_root"
-    # The coordinator is this installer's own checkout's build, never the deployment's (ACP1058-R1).
-    # The deployment's is the runtime this rollback replaces: a deployment built before a check
-    # would validate and apply a pair without it, and a rollback into an older generation installs
-    # that generation's coordinator for the next rollback to find. This is the rule
-    # scripts/verify-pair-independently.mjs already keeps for the same reason. When this installer
-    # runs from inside the deployment the two are the same build, so the coordinator is asked what it
-    # enforces before it is handed anything: one that cannot check whether the live database has
-    # moved past the pair is refused here, before anything is stopped, and the way forward is the
-    # installer of a checkout built with the check, given --app-root.
-    coordinator="$DEFAULT_APP_ROOT/dist/deploy/rollback-pair.js"
-    [[ -f "$coordinator" ]] || fail "rollback coordinator build missing from this installer's checkout: $coordinator"
-    declared_high_water=""
-    declared_replacement=""
-    if coordinator_guards="$("$node_path" "$coordinator" guards)"; then
-      while IFS='=' read -r guard_key guard_value; do
-        if [[ "$guard_key" == "ACP_ROLLBACK_DATABASE_HIGH_WATER" ]]; then declared_high_water="$guard_value"; fi
-        if [[ "$guard_key" == "ACP_ROLLBACK_REPLACEMENT_DATABASE" ]]; then declared_replacement="$guard_value"; fi
-      done <<< "$coordinator_guards"
-    fi
-    [[ "$declared_high_water" =~ ^agent-control-plane\.database-content/v[0-9]+$ ]] ||
-      fail "the rollback coordinator in this installer's checkout does not declare the database high-water check, so it could restore a pair the live database has moved past; run deploy/install-launchd.sh from a checkout built with that check and pass --app-root"
-
-    # Prevalidation, before anything is stopped, restored or replaced. The index digest is the one
-    # value deliberately kept outside the pair: a pair that vouches for its own index vouches for
-    # a forged one, because a forger rewrites the index alongside the member it altered.
-    index_shasum="$(/usr/bin/shasum -a 256 "$pair_root/SHA256SUMS")" ||
-      fail "sealed pair index is unreadable: $pair_root/SHA256SUMS"
-    actual_index_digest="sha256:${index_shasum%% *}"
-    [[ "$actual_index_digest" == "$expected_index_digest" ]] ||
-      fail "sealed pair index digest does not match the retained digest: expected $expected_index_digest, found $actual_index_digest"
-
-    # One invocation, one authority. The installer never learns a path inside the pair and never
-    # hands one back in: validate, private verified copy, install and post-condition all happen
-    # inside the command below, so there is no stage directory anyone can name and apply later.
-    # It also states what the deployment *is* — database, service label, app root, install root,
-    # schema, generation and runtime — so a pair sealed for a different one is refused.
-    rollback_flags=(
-      --pair-root "$pair_root"
-      --pair-id "$pair_id"
-      --expected-index-digest "$expected_index_digest"
-      --expect-database "$state_dir/state.sqlite"
-      --expect-service-label "$LABEL"
-      --expect-working-directory "$app_root"
-      --expect-runtime-root "$app_root/dist"
-      --expect-schema-version "$expect_schema_version"
-      --expect-service-generation "$expect_service_generation"
-      --expect-node-version "$expect_node_version"
-      --stage-parent "$state_dir/rollback-stage"
-    )
-    # Optional: a converted copy to install instead of the pair's own database image. Handed to the
-    # coordinator as given; it checks the image, its manifest and its source record. A coordinator
-    # that does not declare the flag would ignore it and run a plain rollback, so it is refused here.
-    # An empty value (an unset variable, say) is refused rather than dropped: dropping it would run a
-    # plain rollback when the operator asked for a replacement.
-    if [[ "$replacement_database_given" == "1" ]]; then
-      [[ -n "$replacement_database" ]] ||
-        fail "--replacement-database requires a path to the converted image"
-      [[ "$replacement_database" == /* ]] ||
-        fail "--replacement-database must be an absolute path: $replacement_database"
-      [[ -n "$declared_replacement" ]] ||
-        fail "the rollback coordinator in this installer's checkout does not declare --replacement-database; run deploy/install-launchd.sh from a checkout built with it and pass --app-root"
-      rollback_flags+=(--replacement-database "$replacement_database")
-    fi
-
-    # Everything below this line is one generation being replaced. The command installs the sealed
-    # runtime closure, plist, launcher and database together — restoring the database through the
-    # *sealed* state-admin under the *sealed* Node, because pair A's image installed by generation
-    # B's code is the defect this whole mechanism exists to prevent — and puts the previous
-    # generation back if any step fails. A failed rollback therefore ends with the old generation
-    # whole, so the job is started again rather than left down.
-    "$node_path" "$coordinator" validate "${rollback_flags[@]}" >/dev/null ||
-      fail "sealed rollback pair failed validation: $pair_root"
-
-    # The service state before this rollback touched it. Always starting the job afterwards would
-    # leave a deployment running that the operator had deliberately stopped — a state change
-    # nobody asked for, arrived at through a failure path. So the original state is captured here
-    # and restored on both the success and the compensation path.
-    if job_loaded; then service_was_loaded=1; else service_was_loaded=0; fi
-    if [[ "$service_was_loaded" == "1" ]]; then stop_job maintenance; else stop_job; fi
-    wait_for_stop
-    if ! rollback_report="$("$node_path" "$coordinator" rollback "${rollback_flags[@]}")"; then
-      rm -rf "$state_dir/rollback-stage"
-      if [[ "$service_was_loaded" == "1" ]]; then start_job; fi
-      fail "rollback failed; the previous generation and the original service state were restored"
-    fi
-    if [[ "$service_was_loaded" == "1" ]]; then start_job; fi
-    # $app_root is the directory applyRollbackPair just overwrote in place — its runtime root is
-    # resolved from --expect-runtime-root "$app_root/dist" above, and rollback never creates a new
-    # generation directory — so it is exactly what current should name now. Published only here,
-    # after the pair is already fully applied; this never fails the command.
-    publish_current_link "$app_root"
-    applied_generation=""
-    while IFS='=' read -r report_key report_value; do
-      case "$report_key" in
-        ACP_APPLIED_GENERATION) applied_generation="$report_value" ;;
-      esac
-    done <<< "$rollback_report"
-    printf 'rolled back to sealed pair %s (generation %s)\n' "$pair_id" "$applied_generation"
     ;;
 esac

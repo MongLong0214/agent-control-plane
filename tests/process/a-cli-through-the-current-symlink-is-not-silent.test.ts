@@ -42,8 +42,7 @@ beforeEach(() => clearSessionMessagingEnv());
  * generation directory's real path.
  *
  * Each entrypoint decided whether it was the running program with
- * `import.meta.url === pathToFileURL(process.argv[1]).href` (agentctl, state-admin,
- * rollback-pair) or `fileURLToPath(import.meta.url) === resolve(process.argv[1])` (agentcpd).
+ * `import.meta.url === pathToFileURL(process.argv[1]).href` (agentctl, state-admin) or `fileURLToPath(import.meta.url) === resolve(process.argv[1])` (agentcpd).
  * `import.meta.url` is always the realpath Node resolved the module through; `process.argv[1]` is
  * whatever path the caller passed. Handing that comparison a symlinked `argv[1]` never matches, so
  * the module's own `main()` guard never fires. Measured directly before this fix:
@@ -53,8 +52,8 @@ beforeEach(() => clearSessionMessagingEnv());
  * selector error on stderr and exited 2. A silent exit 0 here is not "nothing to do" — it is the
  * attach relay, the restore, or the migration never having run.
  *
- * This runs the *built* `dist/cli/agentctl.js`, `dist/db/state-admin.js` and
- * `dist/deploy/rollback-pair.js` (not the source; `pnpm build` must have already run) through a
+ * This runs the *built* `dist/cli/agentctl.js` and `dist/db/state-admin.js` (not the source;
+ * `pnpm build` must have already run) through a
  * fresh symlink standing in for `current`, and compares that run against the same argv through
  * the real path. The comparison, rather than a hardcoded exit code, is the assertion that must
  * hold: the two runs must agree. Before the fix they did not — the symlinked run went quiet while
@@ -62,21 +61,13 @@ beforeEach(() => clearSessionMessagingEnv());
  *
  * `src/daemon/agentcpd.ts` has the same fix but is not run here directly: spawning `agentcpd.js`
  * for real opens a listening socket and a database.
- *
- * `src/deploy/rollback-pair.ts` has the same fix and *is* run here, through `--help`:
- * `rollback-pair-wal.test.ts`'s realpath regression launches `dist/deploy/rollback-pair.js` only
- * from the checkout path (`REPO_DIST = join(process.cwd(), "dist")`), so nothing there exercises
- * this entrypoint through a symlink. `--help` is the cheap, side-effect-free argv for it: `main()`
- * reaches it before any flag is read, so it never touches a pair, a database or the filesystem.
  */
 
 const REPO_ROOT = process.cwd();
 const AGENTCTL_REL = join("dist", "cli", "agentctl.js");
 const STATE_ADMIN_REL = join("dist", "db", "state-admin.js");
-const ROLLBACK_PAIR_REL = join("dist", "deploy", "rollback-pair.js");
 const AGENTCTL = join(REPO_ROOT, AGENTCTL_REL);
 const STATE_ADMIN = join(REPO_ROOT, STATE_ADMIN_REL);
-const ROLLBACK_PAIR = join(REPO_ROOT, ROLLBACK_PAIR_REL);
 
 /**
  * A fresh `<tmp>/current -> REPO_ROOT` symlink, one per call, so two cases in this file never
@@ -139,34 +130,6 @@ describe("a CLI run through the `current` symlink is not silent", () => {
 
     expect(direct.status, direct.stderr || direct.stdout).not.toBe(0);
 
-    expect(viaSymlink.status).toBe(direct.status);
-    expect(viaSymlink.stdout).toBe(direct.stdout);
-    expect(viaSymlink.stderr).toBe(direct.stderr);
-  });
-
-  it("rollback-pair: fails the same way through the symlink as through the real path", () => {
-    expect(existsSync(ROLLBACK_PAIR), `${ROLLBACK_PAIR} is missing — run pnpm build first`).toBe(
-      true,
-    );
-
-    // `--help` reaches the usage branch before any flag is read, so this is the cheap,
-    // side-effect-free path through an entrypoint that otherwise seals, validates or applies a
-    // sealed pair against a real database and runtime closure.
-    const argv = ["--help"];
-    const direct = boundedSpawnSync(process.execPath, [ROLLBACK_PAIR, ...argv], {
-      encoding: "utf8",
-      env: withoutSessionMessagingEnv(process.env),
-    });
-    const viaSymlink = runThroughCurrentSymlink(ROLLBACK_PAIR_REL, argv);
-
-    // Pinned first, independently of the comparison below: `--help` prints the usage text and
-    // exits 0 on the real path.
-    expect(direct.status, direct.stderr).toBe(0);
-    expect(direct.stdout.length).toBeGreaterThan(0);
-
-    // The regression this guards: before the fix, the symlinked run's own `isMainModule()` check
-    // never matched, so `main()` never ran and the process exited 0 having printed nothing —
-    // indistinguishable from `--help` having "worked", except silently.
     expect(viaSymlink.status).toBe(direct.status);
     expect(viaSymlink.stdout).toBe(direct.stdout);
     expect(viaSymlink.stderr).toBe(direct.stderr);

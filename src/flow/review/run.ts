@@ -7,7 +7,7 @@ import { posix } from "node:path";
 
 import { parseSettings } from "../project-settings.ts";
 import {
-  changedPaths, cleanEnv, diff, dropWorktrees, ensureHead, fileAt, finishWork, freshWorktree, git, GitError, hasCommit, mergeBase, patchId,
+  changedPaths, cleanEnv, diff, dropNamed, dropWorktrees, ensureHead, fileAt, finishWork, freshWorktree, git, GitError, hasCommit, mergeBase, patchId,
   resolveBase, sweep, worktreeOf,
 } from "./git.ts";
 import type { Finding, ReviewOutcome, ReviewRecord, ReviewRequest } from "./index.ts";
@@ -65,6 +65,7 @@ export const runReview = async (request: ReviewRequest, work: string): Promise<R
   try {
     const record = await new Review(request, work).run();
     writeAtomically(join(work, "record.json"), `${JSON.stringify(record, null, 2)}\n`);
+    dropNamed(request.repository.checkout, work);
     return { done: true, record };
   } catch (error) {
     if (error instanceof NoVerdict || error instanceof GitError) return { done: false, why: error.message };

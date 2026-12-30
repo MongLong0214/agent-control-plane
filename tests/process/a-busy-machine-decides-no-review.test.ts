@@ -1,6 +1,7 @@
 import { execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { freshWorktree, worktreeOf } from "../../src/flow/review/git.ts";
@@ -63,8 +64,11 @@ describe("a busy machine", () => {
     f.commit({ "value.txt": "2\n" }, "value 2");
     const request = f.request(f.pushPr());
     f.writePlan({ codex: [{ reply: { findings: [defect("value.txt는 3이어야 한다", "sh checks/value.sh", { "checks/value.sh": 'test "$(cat value.txt)" = "3"\n' })] } }] });
-    // A former `git worktree add`, still writing where the reproduction's worktree would be made.
-    const former = worktreeOf(join(workDirOf(request), "reviewer-1", "repro-1", "head"));
+    // A killed attempt's `git worktree add`, still writing at its own path: the form every attempt's worktree has (the
+    // prefix, its work's hash, "-", 8 hex of the attempt), with no note. Only a path of that form is ever swept.
+    const runDir = join(workDirOf(request), "reviewer-1", "repro-1", "head");
+    const hash = createHash("sha256").update(runDir).digest("hex").slice(0, 16);
+    const former = join(dirname(worktreeOf(runDir)), `acp-review-${hash}-0dead0ff`);
     const writer = spawn(process.execPath, ["-e", `const fs = require("node:fs"); const at = ${JSON.stringify(former)};
       for (;;) { try { fs.mkdirSync(at, { recursive: true }); fs.writeFileSync(at + "/half-written", "x"); } catch {} }`], { stdio: "ignore" });
     try {

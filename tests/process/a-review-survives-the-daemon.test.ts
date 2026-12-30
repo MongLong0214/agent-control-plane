@@ -1,9 +1,10 @@
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
+import { freshWorktree, removeWorktree, sweep } from "../../src/flow/review/git.ts";
 import { review, sweepReviewWorktrees, workDirOf, type ReviewOutcome, type ReviewRequest } from "../../src/flow/review/index.ts";
 import { defect, reviewFixture, workSettings, type ReviewFixture } from "./review-fixture.ts";
 
@@ -17,14 +18,27 @@ const driver = fileURLToPath(new URL("./review-driver.ts", import.meta.url));
 let f: ReviewFixture;
 let daemons: ChildProcess[] = [];
 
+const savedTmp = process.env["TMPDIR"];
+
 beforeEach(() => {
   f = reviewFixture();
 });
 afterEach(() => {
   for (const daemon of daemons) daemon.kill("SIGKILL");
   daemons = [];
+  // Back before the close, which reads the temporary folder.
+  if (savedTmp === undefined) delete process.env["TMPDIR"];
+  else process.env["TMPDIR"] = savedTmp;
   f.close();
 });
+
+/** A temporary folder of this test's own, inherited by the review's jobs, so that nothing made there is anybody else's. */
+const ownTmp = (): string => {
+  const dir = join(f.root, "tmp");
+  mkdirSync(dir);
+  process.env["TMPDIR"] = dir;
+  return realpathSync(dir);
+};
 
 /** Fails at the head and on the merge base, slowly enough to be killed in. */
 const slowCheck = defect("value.txt는 3이어야 한다", "sleep 0.4; sh checks/value.sh", { "checks/value.sh": 'test "$(cat value.txt)" = "3"\n' });
@@ -157,6 +171,116 @@ describe("a review whose daemon is killed", () => {
     expect(outcome).toEqual({ done: false, why: expect.stringContaining("could not be fetched from origin") });
     expect(Date.now() - started).toBeGreaterThan(5_000);
     expect(longest).toBeLessThan(1_000);
+  });
+
+  it("removes at its end a worktree a killed attempt's git wrote under one of its names after its note was gone", async () => {
+    const { request, work } = prepare();
+    f.writePlan({ codex: [{ sleepMs: 600, reply: { findings: [slowCheck] } }] });
+    const running = review(request);
+    const run = join(work, "reviewer-1", "codex", "run-1");
+    while (!existsSync(join(run, "pid.json"))) await new Promise((resolve) => setTimeout(resolve, 20));
+    // Half made, as a `git worktree add` killed before it wrote the folder's `.git` leaves it: locked, with no note.
+    const late = readFileSync(join(work, "reviewer-1", "worktree"), "utf8").replace(/-[0-9a-f]+$/, "-0dead0ff");
+    execFileSync("git", ["-C", f.checkout, "worktree", "add", "--quiet", "--detach", late, "HEAD"]);
+    const admin = execFileSync("git", ["-C", late, "rev-parse", "--absolute-git-dir"], { encoding: "utf8" }).trim();
+    writeFileSync(join(admin, "locked"), "initializing");
+    rmSync(join(late, ".git"));
+    expectFailed(await running);
+    expect(f.reviewWorktrees()).toEqual([]);
+  });
+
+  /** A person's worktree at `path`, with a file nobody committed. */
+  const personal = (path: string): string => {
+    if (existsSync(path)) throw new Error(`${path} is there already`);
+    execFileSync("git", ["-C", f.checkout, "worktree", "add", "--quiet", "--detach", path, "HEAD"]);
+    writeFileSync(join(path, "notes"), "draft\n");
+    return path;
+  };
+  const kept = (paths: string[]): void => {
+    for (const path of paths) expect(readFileSync(join(path, "notes"), "utf8"), path).toBe("draft\n");
+    expect(f.reviewWorktrees()).toEqual(expect.arrayContaining(paths));
+  };
+
+  it("leaves a person's worktrees named like its own, beside the checkout and beside or in its folder, through a sweep, a review and a start", async () => {
+    const folder = join(ownTmp(), "acp-review");
+    mkdirSync(folder);
+    const paths = [join(f.root, "acp-review-notes"), join(folder, "..", "acp-review-mine"), join(folder, "acp-review-mine")].map(personal);
+    sweep(f.checkout);
+    const { request } = prepare();
+    f.writePlan({ codex: [{ reply: { findings: [slowCheck] } }] });
+    expectFailed(await review(request));
+    await sweepReviewWorktrees(f.checkout);
+    kept(paths.map((path) => realpathSync(path)));
+  });
+
+  it("leaves at its end what is named like its own worktrees but is a person's, or another review's", async () => {
+    ownTmp();
+    const { request, work } = prepare();
+    f.writePlan({ codex: [{ sleepMs: 600, reply: { findings: [slowCheck] } }] });
+    const running = review(request);
+    while (!existsSync(join(work, "reviewer-1", "codex", "run-1", "pid.json"))) await new Promise((resolve) => setTimeout(resolve, 20));
+    const own = readFileSync(join(work, "reviewer-1", "worktree"), "utf8");
+    const elsewhere = personal(join(f.root, `${basename(own)}-personal`));
+    // Inside the folder, in the exact form, but noted by another review that still runs.
+    const other = join(f.root, "other-review", "reviewer-1");
+    mkdirSync(other, { recursive: true });
+    const noted = personal(own.replace(/-[0-9a-f]{8}$/, "-0ddba11e"));
+    writeFileSync(`${noted}.owner`, other);
+    expectFailed(await running);
+    await sweepReviewWorktrees(f.checkout);
+    kept([elsewhere, noted]);
+  });
+
+  it("says so and starts nothing when its temporary folder is a link", async () => {
+    const elsewhere = join(f.root, "elsewhere");
+    mkdirSync(elsewhere);
+    symlinkSync(elsewhere, join(ownTmp(), "acp-review"));
+    const { request } = prepare();
+    f.writePlan({ codex: [{ reply: { findings: [slowCheck] } }] });
+    expect(await review(request)).toEqual({ done: false, why: expect.stringContaining("is not a folder at its own place") });
+    expect(readdirSync(elsewhere)).toEqual([]);
+    expect(f.reviewWorktrees()).toEqual([]);
+  });
+
+  it("takes away the locked registration of a worktree whose temporary folder was emptied, in a sweep and at a start", async () => {
+    const folder = join(ownTmp(), "acp-review");
+    // Registered and locked as a `git worktree add` killed half way leaves it, then the folder goes.
+    const halfMade = (attempt: string): void => {
+      mkdirSync(folder, { recursive: true });
+      const path = join(folder, `acp-review-${"a".repeat(16)}-${attempt}`);
+      execFileSync("git", ["-C", f.checkout, "worktree", "add", "--quiet", "--detach", path, "HEAD"]);
+      const admin = execFileSync("git", ["-C", path, "rev-parse", "--absolute-git-dir"], { encoding: "utf8" }).trim();
+      writeFileSync(join(admin, "locked"), "initializing");
+      rmSync(folder, { recursive: true });
+      expect(f.reviewWorktrees()).toEqual([path]);
+    };
+    halfMade("0000000a");
+    sweep(f.checkout);
+    expect(f.reviewWorktrees()).toEqual([]);
+    halfMade("0000000b");
+    await sweepReviewWorktrees(f.checkout);
+    expect(f.reviewWorktrees()).toEqual([]);
+  });
+
+  it("keeps the registration of a person's worktree whose folder is away for a moment, while it removes its own", async () => {
+    ownTmp();
+    const mine = join(f.root, "mine");
+    const away = join(f.root, "away");
+    execFileSync("git", ["-C", f.checkout, "worktree", "add", "--quiet", "--detach", mine, "HEAD"]);
+    writeFileSync(join(mine, "staged.txt"), "x\n");
+    execFileSync("git", ["-C", mine, "add", "staged.txt"]);
+    const whileAway = async (act: () => Promise<void> | void): Promise<void> => {
+      renameSync(mine, away);
+      await act();
+      renameSync(away, mine);
+      expect(execFileSync("git", ["-C", mine, "status", "--porcelain"], { encoding: "utf8" })).toContain("A  staged.txt");
+    };
+    await whileAway(() => removeWorktree(f.checkout, freshWorktree(f.checkout, join(f.root, "reviews", "w1", "work"), f.main)));
+    const gone = join(f.root, "reviews", "w2");
+    const left = freshWorktree(f.checkout, join(gone, "work"), f.main);
+    rmSync(gone, { recursive: true });
+    await whileAway(() => sweepReviewWorktrees(f.checkout));
+    expect(f.reviewWorktrees()).not.toContain(left);
   });
 
   it("leaves a worktree that the next start removes once its review is gone", async () => {

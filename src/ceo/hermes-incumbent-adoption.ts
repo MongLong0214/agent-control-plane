@@ -26,6 +26,9 @@ export interface GatewayIncumbentProof {
   process_started_at: string;
 }
 
+/** Every refusal made before anything is written: the Gateway could not be asked, or what it says does not hold. */
+export const INCUMBENT_NOT_ESTABLISHED = "authenticated live Gateway incumbent cannot be established";
+
 export type HermesIncumbentAdoptionResult = Decision<{
   sessionId: string; actorId: string; bindingGeneration: number; sessionIncarnation: string;
 }>;
@@ -60,7 +63,7 @@ export const createHermesIncumbentAdoption = (cp: ControlPlane, options: {
     gatewayPid: number; gatewayStartToken: string; automatic?: AutomaticAdoptionIncumbent;
   }): Promise<HermesIncumbentAdoptionResult> {
     const refuse = (): HermesIncumbentAdoptionResult =>
-      deny(ReasonCode.CONFLICT, "authenticated live Gateway incumbent cannot be established", {});
+      deny(ReasonCode.CONFLICT, INCUMBENT_NOT_ESTABLISHED, {});
     const automatic = request.automatic;
     /** For an automatic adoption, the newest CEO generation must still be the eligible one, as it was. */
     const stillEligible = (row: { assignment_id: string; binding_generation: number; status: string;
