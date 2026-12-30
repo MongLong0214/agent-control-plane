@@ -15,6 +15,6 @@
 - agentctl work done <step> one
 - agentctl work done <step> many
 - agentctl work done <step> answered --set answer="<답>"
-- 밖의 일을 기다리면: agentctl work wait <step> --until <시각> --note "<무엇을 기다리나>"
+- 밖의 일을 기다리면: agentctl work wait <step> --until <시각> [--note "<무엇을 기다리나>"]
 - 막히면: agentctl work problem <step> "<무엇이 안 되나>"
-- 이 흐름에 맞지 않으면: agentctl work move <step> <node> --why "<한 줄>"
+- 이 흐름에 맞지 않으면: agentctl work move <step> <node> [--why "<한 줄>"]
