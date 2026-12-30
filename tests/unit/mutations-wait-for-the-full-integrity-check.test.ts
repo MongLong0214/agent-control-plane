@@ -144,6 +144,32 @@ describe("a daemon whose start opened its database with quick_check", () => {
     }
   });
 
+  it("writes readyAt when the full check passes after the probing doctor's pass", async () => {
+    let answer: (verdict: IntegrityVerdict) => void = () => undefined;
+    verdicts.next = () => new Promise<IntegrityVerdict>((resolve) => { answer = resolve; });
+    const { h } = await reopenedWithQuickCheck();
+    const stateDir = tempDir("acp-integrity-late-");
+    const daemon = new Daemon(h.cp, { stateDir });
+    const work = () => (JSON.parse(readFileSync(join(stateDir, "health.json"), "utf8")) as { work: Record<string, unknown> }).work;
+    try {
+      const reports = () => h.cp.db.get<{ n: number }>("SELECT COUNT(*) AS n FROM audit_events WHERE kind = 'DOCTOR_REPORT'")!.n;
+      expect((await daemon.start()).allowed).toBe(true);
+      // The probing doctor the start deferred has reported, and its pass has run, while the full check still waits.
+      const atStart = reports();
+      await vi.waitFor(() => expect(reports()).toBeGreaterThan(atStart), { timeout: 10_000 });
+      await daemon.heldWorkSettled();
+      expect(work()).toMatchObject({ integrityVerified: false, readyAt: null });
+
+      answer({ ok: true });
+      await daemon.startupChecksSettled();
+      expect(work()).toMatchObject({ integrityVerified: true, readyAt: expect.any(String) });
+    } finally {
+      answer({ ok: true });
+      await daemon.stop();
+      h.cp.close();
+    }
+  });
+
   it("R9: a failed full integrity check stays the serving daemon's stall in health.json after a later healthy check", async () => {
     verdicts.next = async () => ({ ok: false, result: "row 3 missing from index outbox_idempotency" });
     const { h } = await reopenedWithQuickCheck();
@@ -261,7 +287,7 @@ describe("a daemon whose start opened its database with quick_check", () => {
     type Periodic = { runPeriodic(name: string, action: () => Promise<void>): Promise<void> };
     const periodic = (daemon as unknown as Periodic).runPeriodic.bind(daemon);
     vi.spyOn(daemon as unknown as Periodic, "runPeriodic").mockImplementation(async (name, action) => {
-      if (name === "project_retirements") {
+      if (name === "work_step_delivery") {
         entered();
         await goOn;
       }

@@ -74,6 +74,8 @@ const UNRESOLVED_TURN_ESCALATION_MINUTES = 15;
 export const BUZZ_CHANNEL_PENDING_AFTER_MS = 120_000;
 /** How long a Buzz message may stay PENDING or SENT for a CTO that has no live process with the channel before the doctor says it is being missed. */
 export const BUZZ_CHANNEL_MISSED_AFTER_MS = 600_000;
+/** How long a flow-engine step or CTO notice may stay PENDING with no attempt before the doctor says its CTO has not read it. */
+export const IN_BAND_UNSEEN_AFTER_MS = 600_000;
 
 export type Severity = "INFO" | "WARN" | "ERROR" | "CRITICAL";
 
@@ -975,6 +977,33 @@ export class Doctor {
         recommendedAction:
           "a Buzz message has waited for its CTO session without being delivered: check that the session was started with the acp-buzz-channel channel " +
           "(--dangerously-load-development-channels server:acp-buzz-channel) and that its server is connected (/mcp in the session); the message stays queued and is delivered when it is",
+      });
+    }
+    // A flow-engine step or CTO notice reaches its CTO in band, and is shown once it is SENT or ACKED (the stall pass counts
+    // a question shown by the same test). One still PENDING with no attempt after this long has not been read: its CTO's
+    // channel is not taking messages. A warning only: the stall pass decides what the step's wait means.
+    const unseenCutoff = new Date(Date.parse(this.clock.nowIso()) - IN_BAND_UNSEEN_AFTER_MS).toISOString();
+    const unseen = this.db.all<{ message_id: string; role_key: string; kind: string; created_at: string }>(
+      `SELECT message_id, role_key, kind, created_at FROM outbox
+        WHERE status = 'PENDING' AND attempts = 0 AND kind IN ('WORK_STEP','CTO_NOTICE') AND created_at <= ?
+        ORDER BY created_at, rowid`,
+      [unseenCutoff],
+    );
+    if (unseen.length > 0) {
+      findings.push({
+        code: "IN_BAND_MESSAGES_UNSEEN",
+        severity: "WARN",
+        scope: "outbox",
+        blocking: false,
+        confidence: "MEDIUM",
+        observedEvidence: {
+          count: unseen.length,
+          roleKeys: [...new Set(unseen.map((row) => row.role_key))],
+          oldestCreatedAt: unseen[0]!.created_at,
+          messages: unseen.slice(0, 20).map((row) => ({ messageId: row.message_id, kind: row.kind, createdAt: row.created_at })),
+        },
+        recommendedAction:
+          "a flow-engine step or CTO notice has waited unread by its CTO: check that the CTO session runs with the acp-buzz-channel channel and that its server is connected (/mcp in the session); the message stays queued",
       });
     }
     // A CTO launch whose Buzz channel did not come up: the launcher confirms Claude Code's development-channels
