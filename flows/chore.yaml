@@ -1,0 +1,14 @@
+# One task for the project's CTO that no pull request follows; its answer ends the item.
+flow: chore
+start: task
+
+nodes:
+  task:
+    kind: task
+    to: cto
+    brief: briefs/chore.md
+    in: [request]
+    sets: [answer]
+    next: { done: done }
+
+  done: { kind: end, evidence: answer }
