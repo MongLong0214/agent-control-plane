@@ -13,7 +13,7 @@ import { daemonBuzzSigner } from "../outbox/ceo-buzz-signer.ts";
 import { MessageKind } from "../outbox/envelope.ts";
 import type { Outbox } from "../outbox/outbox.ts";
 import {
-  boardCanvas, briefOf, briefText, buildBoard, fold, shortTime, TEXT_BUDGET,
+  boardCanvas, briefOf, briefText, buildBoard, fold, shellWord, shortTime, TEXT_BUDGET,
   type Board, type BoardRowItem, type BoardRows, type Brief, type BriefChange, type StuckWhy,
 } from "./board.ts";
 import { nodeOf } from "./flow-file.ts";
@@ -466,8 +466,8 @@ export class BoardRunner {
     const name = fold(projectName);
     const text = [
       `[work off the book] ${name}: 장부에 없는 일이 보입니다. 보드는 장부에서 그려지므로, 아래를 장부에 적어 주세요.`,
-      ...pulls.map((pull) => `- PR #${pull.number} ${fold(pull.title)} (${pull.github}): agentctl work add ${JSON.stringify(fold(pull.title))} --project ${name} --repo ${pull.github} --set pr=${pull.number}`),
-      ...(stretch === null ? [] : [`- 열린 step 없이 ${shortTime(stretch)}부터 일하는 중: agentctl work add "<하는 일>" --project ${name}`]),
+      ...pulls.map((pull) => `- PR #${pull.number} ${fold(pull.title)} (${pull.github}): agentctl work add ${shellWord(fold(pull.title))} --project ${shellWord(name)} --repo ${pull.github} --set pr=${pull.number}`),
+      ...(stretch === null ? [] : [`- 열린 step 없이 ${shortTime(stretch)}부터 일하는 중: agentctl work add '<하는 일>' --project ${shellWord(name)}`]),
     ].join("\n");
     const queued = this.#tell(projectId, { text, pulls: pulls.map((pull) => ({ repository: pull.repository, number: pull.number })), stretch });
     if (!queued) this.#report(`tell:${projectId}`, `${name}: the CTO could not be told of work off the book, and is told on a later pass`);

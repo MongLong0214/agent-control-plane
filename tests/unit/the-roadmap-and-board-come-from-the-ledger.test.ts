@@ -1,5 +1,5 @@
-import { mkdirSync, writeFileSync } from "node:fs";
-import { spawn } from "node:child_process";
+import { mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
 import { join } from "node:path";
 
 import { generateSecretKey, getPublicKey } from "nostr-tools/pure";
@@ -496,6 +496,20 @@ describe("the board (PRD §13.18)", () => {
     expect(briefText(brief.projects).text).toBe(brief.text);
   });
 
+  it("writes the title and the project of a line to paste in single quotes, so a shell runs nothing in them", async () => {
+    const h = harness();
+    const title = "it's `touch pwned` and $(touch pwned) and $HOME";
+    unlinked(h, [{ number: 43, title, draft: false }]);
+    await h.runner.pass();
+    const line = h.told()[0]!.text.split("\n").find((one) => one.includes("agentctl work add"))!;
+    const dir = tempDir("acp-board-paste-");
+    // The pasted line, with agentctl replaced by one that prints its arguments, one a line.
+    const printed = execFileSync("/bin/sh", ["-c", line.slice(line.indexOf("agentctl work add ")).replace("agentctl work add ", "printf '%s\\n' ")], { cwd: dir, encoding: "utf8" });
+    expect(printed.split("\n").slice(0, 3)).toEqual([title, "--project", "name-p1"]);
+    expect(readdirSync(dir)).toEqual([]);
+    expect(h.source.brief().text).toContain("(agentctl board 'name-p1')");
+  });
+
   it("shows an unlinked pull request and a working session without a step off the book until they are written down, and tells the CTO once", async () => {
     const h = harness();
     unlinked(h, [{ number: 41, title: "an old draft", draft: true }, { number: 42, title: "a fix", draft: false }]);
@@ -654,9 +668,11 @@ describe("the board after the final review", () => {
     expect(lines.slice(lines.indexOf("## p2"), lines.indexOf("## p2") + 5)).toEqual([
       "## p2", "멈춤", expect.stringMatching(new RegExp(`^- w${asked.id} asked .*멈춤: 물어본 뒤에도 답 없음`)), "진행", expect.stringMatching(new RegExp(`^- w${unseen.id} unseen `)),
     ]);
-    expect(lines.find((line) => line.startsWith(`- w${render.id} `))).toMatch(/· 문제: the render is slow$/);
-    expect(lines.slice(lines.indexOf("## p1"))).toEqual(expect.arrayContaining(["진행"]));
-    expect(lines.slice(lines.indexOf("## p1")).some((line) => line === "멈춤")).toBe(false);
+    // An item whose holder wrote a problem stands with what is stuck, its line saying the problem.
+    const p1 = lines.slice(lines.indexOf("## p1"));
+    expect(p1[p1.indexOf("멈춤") + 1]).toMatch(new RegExp(`^- w${render.id} render .*· 문제: the render is slow$`));
+    expect(p1.indexOf("진행")).toBeGreaterThan(p1.indexOf("멈춤"));
+    expect(p1.slice(p1.indexOf("진행")).some((line) => line.startsWith(`- w${render.id} `))).toBe(false);
 
     at(250 * MINUTE);
     expect(w.stall.stuck().map((one) => [one.item, one.why])).toEqual([[asked.id, "quiet"], [unseen.id, "unseen"]]);
@@ -679,6 +695,10 @@ describe("the board after the final review", () => {
     expect(brief.text).toContain(`외 ${brief.omitted}개`);
     const shown = brief.text.split("\n").filter((line) => /^- w\d+ /.test(line)).length;
     expect(shown + brief.omitted).toBe(120);
+    // A problem written down is among the last lines cut, not the first.
+    const last = value(h.ledger.add({ projectId: "p2", title: `the troubled item ${"z".repeat(60)}`, request: "r" }));
+    value(h.ledger.problem(last.open!.id, "the build machine is gone"));
+    expect(h.source.brief().text).toContain("문제: the build machine is gone");
   });
 
   it("folds line breaks in titles, notes, problems and goal names wherever they are drawn", async () => {
