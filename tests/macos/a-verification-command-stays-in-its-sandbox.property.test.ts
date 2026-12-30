@@ -18,7 +18,7 @@ import { parseVerificationCommand } from "../../src/contracts/verification-comma
 import { runVerificationCommand } from "../../src/verify/run-command.ts";
 import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
 import { requireSeatbelt } from "../helpers/seatbelt.ts";
-import { forAll } from "./random.ts";
+import { forAll } from "../property/random.ts";
 
 afterAll(cleanupTempDirs);
 

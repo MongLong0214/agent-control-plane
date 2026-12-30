@@ -64,20 +64,12 @@ export const channelMcpConfig = (input: ChannelLaunchInput): string =>
     },
   });
 
-/**
- * The user-scope `logic-pro` MCP server reads Logic Pro's screen and stops that project's live measurements; no CTO
- * uses it, so every CTO launch denies it.
- */
-export const CTO_DENIED_MCP_SETTINGS = JSON.stringify({ deniedMcpServers: [{ serverName: "logic-pro" }] });
-
-/** The argv fragment that gives a launch its channel and keeps `logic-pro` from starting. */
+/** The argv fragment that gives a launch its channel. */
 export const channelLaunchArgs = (input: ChannelLaunchInput): string[] => [
   "--mcp-config",
   channelMcpConfig(input),
   CHANNEL_DEV_FLAG,
   `server:${BUZZ_CHANNEL_SERVER}`,
-  "--settings",
-  CTO_DENIED_MCP_SETTINGS,
 ];
 
 // ---- a CTO's conversation replaced by a fresh one (`agentctl cto relaunch --fresh`) -------------

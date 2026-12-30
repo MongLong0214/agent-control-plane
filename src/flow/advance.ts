@@ -37,9 +37,9 @@ export type Input =
   | { type: "result"; step: string; outcome: string; set?: Record<string, unknown>; note?: string }
   | { type: "pr"; pr: number; head: string; draft: boolean; verdict: Verdict; log?: string }
   | { type: "children"; outcome: "all_done" | "any_dropped"; evidence?: string }
-  | { type: "move"; step: string; node: string; why: string }
+  | { type: "move"; step: string; node: string; why?: string }
   | { type: "edit"; request: string }
-  | { type: "drop"; why: string };
+  | { type: "drop"; why?: string };
 
 export interface Advance {
   item: ItemState;
@@ -100,10 +100,10 @@ class Transition {
       case "edit":
         return this.edit(input);
       case "drop":
-        this.close("dropped", input.why);
+        this.close("dropped", input.why ?? null);
         this.item.state = "dropped";
         this.dropChildren = true;
-        if (!this.item.isChild) this.effects.push({ kind: "tell_dropped", input: { item: `w${this.item.id}`, why: input.why } });
+        if (!this.item.isChild) this.effects.push({ kind: "tell_dropped", input: { item: `w${this.item.id}`, why: input.why ?? null } });
         return this.done();
     }
   }
@@ -140,8 +140,8 @@ class Transition {
       return refuse(`${open.node} has no outcome ${input.outcome}; its outcomes are ${Object.keys(node.next).join(", ")}`);
     }
     const set = input.set ?? {};
-    const unknown = Object.keys(set).filter((key) => !(node.sets ?? []).includes(key));
-    if (unknown.length > 0) return refuse(`${open.node} does not set ${unknown.join(", ")}`);
+    // Changed here, the request would not count as edited, and what it now asks for could be lost.
+    if (Object.hasOwn(set, "request")) return refuse("a result does not change the request: use edit");
     if (Object.hasOwn(set, "pr") && !isPrNumber(set["pr"])) return refuse("pr must be a positive integer");
 
     this.close(input.outcome, input.note ?? null);
@@ -168,7 +168,7 @@ class Transition {
       // Moved on to a wait or an end, the work is already there.
       if (target.kind === "wait" || target.kind === "end") this.item.owed = false;
     }
-    this.close("moved", input.why);
+    this.close("moved", input.why ?? null);
     const problem = this.enter(input.node, { move: true });
     return problem === null ? this.done() : refuse(problem);
   }
@@ -362,7 +362,6 @@ class Transition {
   }
 
   private split(name: string, node: SplitNode, head: string | undefined): string | null {
-    if (this.item.isChild) return `w${this.item.id} is a child and cannot split: drop it so its parent plans again`;
     const parts = planParts(this.item.vars[node.each]);
     if (typeof parts === "string") return `${name}: ${node.each} ${parts}`;
     this.spawn = parts;
@@ -396,25 +395,7 @@ const partList = z.array(z.object({
   after: z.array(z.string().min(1)).optional(),
 })).min(1);
 
-/** The folder or file a written path covers: no leading `./` or trailing slash, and a glob up to its first wildcard. */
-const covered = (path: string): string => {
-  const parts = path.split("/").filter((part) => part !== "" && part !== ".");
-  const wild = parts.findIndex((part) => /[*?[{]/.test(part));
-  return (wild === -1 ? parts : parts.slice(0, wild)).join("/");
-};
-
-/** Two paths overlap when they cover the same place or one covers a folder holding the other. */
-const overlap = (left: string[], right: string[]): boolean =>
-  left.some((l) => right.some((r) => {
-    const a = covered(l);
-    const b = covered(r);
-    return a === b || a === "" || b === "" || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
-  }));
-
-/**
- * The parts of a split as children to make. Two parts whose paths overlap and that nothing orders yet run one
- * after the other: the later waits for the earlier.
- */
+/** The parts of a split as children to make. They run at once, but for the ones a part is written to come after. */
 const planParts = (value: unknown): Advance["spawn"] | string => {
   const parsed = partList.safeParse(value);
   if (!parsed.success) {
@@ -453,13 +434,6 @@ const planParts = (value: unknown): Advance["spawn"] | string => {
   };
   for (const [at, part] of parts.entries()) {
     if (waitsFor(at, at)) return `has part ${part.title} waiting for itself through after`;
-  }
-  for (let later = 1; later < parts.length; later += 1) {
-    for (let earlier = 0; earlier < later; earlier += 1) {
-      if (overlap(parts[earlier]!.paths ?? [], parts[later]!.paths ?? []) && !waitsFor(later, earlier) && !waitsFor(earlier, later)) {
-        after[later]!.add(earlier);
-      }
-    }
   }
   return parts.map((part, at) => ({
     title: part.title,

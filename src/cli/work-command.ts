@@ -9,10 +9,10 @@ export const WORK_USAGE = `agentctl work add "<title>" --project <id|name> [--re
 agentctl work list [--project <id|name>] [--waiting owner|ceo|cto] [--all]
 agentctl work show w12 [--full]
 agentctl work edit w12 --request -|<text>
-agentctl work drop w12 --why "<one line>"
+agentctl work drop w12 [--why "<one line>"]
 agentctl work done w12.3 <outcome> [--set key=value]... [--note "<one line>"]
-agentctl work wait w12.3 --until <time> --note "<what it waits for>"
-agentctl work move w12.3 <node> --why "<one line>"
+agentctl work wait w12.3 --until <time> [--note "<what it waits for>"]
+agentctl work move w12.3 <node> [--why "<one line>"]
 agentctl work problem w12.3 "<what does not work>"
   every one takes --json; no token is read`;
 
@@ -194,7 +194,8 @@ const build = async (args: readonly string[], io: WorkCommandIo): Promise<{ meth
   if (sub === "drop") {
     const p = parse(rest, ["--why"], ["--json"]);
     if (p.positional.length !== 1) throw new Usage("work drop takes one item, like w12");
-    return { method: "work.drop", params: { item: p.positional[0], why: p.one("--why") ?? "" }, json: p.flag("--json"), view: "write" };
+    const why = p.one("--why");
+    return { method: "work.drop", params: { item: p.positional[0], ...(why ? { why } : {}) }, json: p.flag("--json"), view: "write" };
   }
   if (sub === "done") {
     const p = parse(rest, ["--set", "--note"], ["--json"]);
@@ -206,12 +207,16 @@ const build = async (args: readonly string[], io: WorkCommandIo): Promise<{ meth
   if (sub === "wait") {
     const p = parse(rest, ["--until", "--note"], ["--json"]);
     if (p.positional.length !== 1) throw new Usage("work wait takes one step, like w12.3");
-    return { method: "work.wait", params: { step: p.positional[0], until: p.one("--until") ?? "", note: p.one("--note") ?? "" }, json: p.flag("--json"), view: "write" };
+    const until = p.one("--until");
+    if (!until) throw new Usage("work wait needs --until <time>");
+    const note = p.one("--note");
+    return { method: "work.wait", params: { step: p.positional[0], until, ...(note ? { note } : {}) }, json: p.flag("--json"), view: "write" };
   }
   if (sub === "move") {
     const p = parse(rest, ["--why"], ["--json"]);
     if (p.positional.length !== 2) throw new Usage("work move takes a step and a node, like w12.3 build");
-    return { method: "work.move", params: { step: p.positional[0], node: p.positional[1], why: p.one("--why") ?? "" }, json: p.flag("--json"), view: "write" };
+    const why = p.one("--why");
+    return { method: "work.move", params: { step: p.positional[0], node: p.positional[1], ...(why ? { why } : {}) }, json: p.flag("--json"), view: "write" };
   }
   if (sub === "problem") {
     const p = parse(rest, [], ["--json"]);

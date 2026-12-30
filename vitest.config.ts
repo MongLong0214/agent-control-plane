@@ -1,4 +1,4 @@
-import { defineConfig } from "vitest/config";
+import { configDefaults, defineConfig } from "vitest/config";
 import { fileURLToPath } from "node:url";
 
 import { prepareVitestRpcTrace, VITEST_RPC_TRACE_ENV } from "./tests/helpers/vitest-rpc-trace.ts";
@@ -12,6 +12,8 @@ const setupFiles = [
   fileURLToPath(new URL("./tests/helpers/isolated-home.ts", import.meta.url)),
   ...(rpcTrace ? [fileURLToPath(new URL("./tests/helpers/vitest-rpc-trace-worker.ts", import.meta.url))] : []),
 ];
+// tests/macos tests code that exists only for macOS; it runs only through `pnpm test:macos`.
+const macos = process.env["ACP_TEST_MACOS"] === "1";
 
 export default defineConfig({
   resolve: {
@@ -24,7 +26,8 @@ export default defineConfig({
         resolve: { alias: sourceAlias },
         test: {
           name: "parallel",
-          include: ["tests/**/*.test.ts"],
+          include: macos ? ["tests/macos/**/*.test.ts"] : ["tests/**/*.test.ts"],
+          exclude: macos ? configDefaults.exclude : [...configDefaults.exclude, "tests/macos/**"],
           testTimeout: 60_000,
           hookTimeout: 60_000,
           // Forks isolate native addons and real sandbox children. Hosted arm64 runners have

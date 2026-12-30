@@ -29,10 +29,10 @@ const requests = {
   "work.list": z.object({ project: text.optional(), waiting: z.enum(["owner", "ceo", "cto"]).optional(), all: z.boolean().optional() }).strict(),
   "work.show": z.object({ item: itemRef, full: z.boolean().optional() }).strict(),
   "work.edit": z.object({ item: itemRef, request: text }).strict(),
-  "work.drop": z.object({ item: itemRef, why: text }).strict(),
+  "work.drop": z.object({ item: itemRef, why: text.optional() }).strict(),
   "work.done": z.object({ step: stepId, outcome: text, set: z.record(z.string(), z.unknown()).optional(), note: text.optional() }).strict(),
-  "work.wait": z.object({ step: stepId, until: text, note: text }).strict(),
-  "work.move": z.object({ step: stepId, node: text, why: text }).strict(),
+  "work.wait": z.object({ step: stepId, until: text, note: text.optional() }).strict(),
+  "work.move": z.object({ step: stepId, node: text, why: text.optional() }).strict(),
   "work.problem": z.object({ step: stepId, text }).strict(),
 } as const;
 
@@ -117,10 +117,10 @@ export class WorkService {
       "work.list": () => this.#list(p),
       "work.show": () => this.#show(p["item"] as string, p["full"] === true),
       "work.edit": () => this.#ledger.edit(p["item"] as string, p["request"] as string),
-      "work.drop": () => this.#ledger.drop(p["item"] as string, p["why"] as string),
+      "work.drop": () => this.#ledger.drop(p["item"] as string, p["why"] as string | undefined),
       "work.done": () => this.#done(p["step"] as string, p["outcome"] as string, p["set"] as Record<string, unknown> | undefined, p["note"] as string | undefined),
-      "work.wait": () => this.#ledger.wait(p["step"] as string, p["until"] as string, p["note"] as string),
-      "work.move": () => this.#ledger.move(p["step"] as string, p["node"] as string, p["why"] as string),
+      "work.wait": () => this.#ledger.wait(p["step"] as string, p["until"] as string, p["note"] as string | undefined),
+      "work.move": () => this.#ledger.move(p["step"] as string, p["node"] as string, p["why"] as string | undefined),
       "work.problem": () => this.#problem(p["step"] as string, p["text"] as string),
     };
     return handlers[method]();
@@ -235,7 +235,7 @@ export class WorkService {
     }
   }
 
-  /** A registered GitHub repository by `owner/name`, whichever project it belongs to; the ledger decides whether it takes the work. */
+  /** A registered GitHub repository by `owner/name`, whichever project it belongs to. */
   #repository(name: string): Decision<string> {
     const row = this.#db.get<{ repository_id: string }>(
       "SELECT repository_id FROM repositories WHERE lower(identity) = lower(?) AND retired_at IS NULL ORDER BY created_at, repository_id LIMIT 1",
