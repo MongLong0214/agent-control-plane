@@ -4680,8 +4680,9 @@ CREATE INDEX IF NOT EXISTS cto_questions_open ON cto_questions(room) WHERE close
 -- ---------------------------------------------------------------------------
 -- work_goals, work_unlinked_prs, work_board_sent, work_changes  (FLOW_ENGINE_PRD §9.1, v63)
 --   The roadmap's goals; the owner's open pull requests no item is linked to, as
---   the last read of each repository left them; what the board last wrote or
---   told per project (canvas, status, notices), so a restart repeats none of it;
+--   the last read of each repository left them; what the board last wrote per
+--   project (canvas, status) and since when its CTO works off the book, so a
+--   restart repeats none of it;
 --   and one line per change of an item, written in the change's own transaction,
 --   so `work brief --since <n>` never skips one that commits later.
 -- ---------------------------------------------------------------------------

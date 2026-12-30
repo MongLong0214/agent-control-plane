@@ -14,7 +14,7 @@ import {
 import { residentWorkerCheckoutPath } from "../core/resident-allocation-paths.ts";
 import { daemonBuzzSigner } from "../outbox/ceo-buzz-signer.ts";
 import {
-  argvCarriesChannel, channelEmittedBy, confirmChannelStartup, ctoCommandLine, ctoHandoffFile, ctoModelArgs, firstPromptFileOf, freshSocketOf,
+  argvCarriesChannel, channelEmittedBy, confirmChannelStartup, ctoCommandLine, ctoLauncherScript, ctoHandoffFile, ctoModelArgs, firstPromptFileOf, freshSocketOf,
   handoverPrompt, launchFolderTrust, tmuxChannelDriver, trustLaunchFolder,
 } from "../runtime/cto-channel-launch.ts";
 import { readHostProvisionerReason, recordedResidentExitStatus } from "../runtime/host-provisioner-reason.ts";
@@ -551,7 +551,6 @@ const channelOf = (ports: CtoPorts, record: CtoRecord): { keyFile: string; roomI
 
 /** What a canonical launch starts: the binary, the resume and the options it keeps, and its channel's key and room. */
 interface CanonicalLauncher { tmux: string; cwd: string; claude: string; keyFile: string; roomId: string; resume: string[] }
-const quoteShell = (v: string): string => `'${v.replaceAll("'", "'\\''")}'`;
 /**
  * A launch's resume with the CTO model and effort (`ctoModelArgs`) once, right after its conversation: a model or effort an
  * earlier launch, its record or a legacy launcher named is dropped, so a relaunch never keeps another one.
@@ -576,20 +575,9 @@ const writeCanonicalLauncher = (ports: CtoPorts, projectId: string, given: Canon
     runtimeNode: runtimeNodeOf(ports), runtimeCli: runtimeCliOf(ports), projectId, keyFile: plan.keyFile, roomId: plan.roomId, stateDir: ports.stateDir,
     ...(launchId ? { launchId } : {}), ...(historyBefore !== undefined ? { historyBefore } : {}),
   }, plan.resume);
-  // A window of a tmux server that is already running gets the server's environment, not this one's: the script sets the config
-  // folder itself, so claude reads the one whose entries and transcripts this run checked.
-  const configDir = ports.env["CLAUDE_CONFIG_DIR"] ?? "";
-  ports.files.replace(canonicalLauncherOf(ports, projectId), `#!/bin/sh\n# cto-launch: ${JSON.stringify(plan)}\n` +
-    "unset ACP_OPERATOR_TOKEN ACP_OPERATOR_TOKEN_FILE ACP_MCP_TOKEN ACP_BUZZ_INGRESS_SECRET GH_TOKEN GITHUB_TOKEN\n" +
-    // Whose work it is, inherited by every subagent, background job and Codex run of the session (load control reads it).
-    `export ACP_PROJECT_ID=${quoteShell(projectId)}\n` +
-    (configDir === "" ? "unset CLAUDE_CONFIG_DIR\n" : `export CLAUDE_CONFIG_DIR=${quoteShell(configDir)}\n`) +
-    `cd ${quoteShell(plan.cwd)} || exit 1\n${argv.map(quoteShell).join(" ")}\n` +
-    // Claude's exit, bound to this launch: code 0 is a person ending it on purpose, anything else a death the daemon may
-    // answer by starting it again (src/cto/handover-revive.ts). Renamed into place whole.
-    `status=$?\numask 077\nrecord=$(mktemp ${quoteShell(`${join(ports.stateDir, `cto-exit-${projectId}.json`)}.XXXXXX`)}) && ` +
-    `printf '{"launch":"%s","exitCode":%d,"at":%d}\\n' ${quoteShell(launchId ?? "unknown")} "$status" "$(date +%s)" > "$record" && ` +
-    `mv -f "$record" ${quoteShell(join(ports.stateDir, `cto-exit-${projectId}.json`))}\nexit "$status"\n`, 0o700);
+  ports.files.replace(canonicalLauncherOf(ports, projectId), ctoLauncherScript({
+    record: plan, projectId, stateDir: ports.stateDir, cwd: plan.cwd, argv, configDir: ports.env["CLAUDE_CONFIG_DIR"] ?? "", ...(launchId ? { launchId } : {}),
+  }), 0o700);
   return argv;
 };
 /** The launcher's recorded line, whatever version wrote it; null when there is none or it does not parse. */

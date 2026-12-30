@@ -49,10 +49,12 @@ export const bindReady = (core: CoreHarness, role: Role, projectId?: string): st
 /** The default branch tip by repository, answered for the tip query. */
 export type Tips = Record<string, { branch: string; sha: string; checks: unknown[] } | null>;
 
-type Override = (args: readonly string[]) => GhResult | undefined;
+type Override = (args: readonly string[]) => GhResult | undefined | Promise<GhResult | undefined>;
 
-export const flowWorld = async () => {
+/** `configDir`: keep copies of each repository's `.agent-control-plane/` from GitHub, as the daemon does, in a folder of its own. */
+export const flowWorld = async (options: { configDir?: boolean } = {}) => {
   const core = makeCore({ clock: new ManualClock(NOW) });
+  const configDir = options.configDir === true ? tempDir("acp-repo-config-") : null;
   const { db, clock, audit } = core;
   const checkouts: Record<string, string> = {};
   for (const [project, repository, identity] of [["p1", "r1", "github:acme/widget"], ["p2", "r2", "github:acme/other"]] as const) {
@@ -82,25 +84,28 @@ export const flowWorld = async () => {
         stdout: JSON.stringify({ data: { repository: { defaultBranchRef: tip === null ? null : { name: tip.branch, target: { oid: tip.sha, statusCheckRollup: { contexts: { nodes: tip.checks } } } } } } }),
       };
     }
-    return override?.(args) ?? answer(gh, args);
+    return (await override?.(args)) ?? answer(gh, args);
   };
   const settings: StallSettings = { quietMinutes: 60, capMinutes: 180 };
   const activity = new Map<string, SessionActivity>();
+  /** Roles whose session's process is proven gone. */
+  const gone = new Set<string>();
   const runs = { runningSteps: new Set<string>(), ends: new Map<string, string>() };
   const make = () => {
-    const flows = new FlowSource({ db, onProblem: () => undefined });
-    const workSettings = new ProjectSettings({ db, onProblem: (problem) => problems.push(problem) });
+    const flows = new FlowSource({ db, configDir, onProblem: () => undefined });
+    const workSettings = new ProjectSettings({ db, configDir, onProblem: (problem) => problems.push(problem) });
     const ledger = new WorkLedger({ db, clock, audit, flows });
     const delivery = new StepDelivery({ db, clock, outbox: core.outbox, ledger, flows });
     const reader = new PrReader({
-      db, clock, audit, ledger, flows, settings: (id) => workSettings.forProject(id), delivery, github: new GhGitHub(exec),
-      tips: ghTipReader(exec), pause: async () => undefined, onProblem: (problem) => problems.push(problem),
+      db, clock, audit, ledger, flows, settings: (id) => workSettings.forRepository(id), delivery, github: new GhGitHub(exec),
+      tips: ghTipReader(exec), configDir, pause: async () => undefined, onProblem: (problem) => problems.push(problem),
     });
     const service = new WorkService({ db, audit, ledger, delivery, reader });
     const stall = new StallWatch({
       db, clock, outbox: core.outbox, ledger, delivery, settings: () => settings,
       activity: (roleKey) => activity.get(roleKey) ?? "unknown",
       runs: { running: (step) => runs.runningSteps.has(step), lastEnd: (step) => runs.ends.get(step) ?? null },
+      gone: (roleKey) => gone.has(roleKey),
       onProblem: (problem) => problems.push(problem),
     });
     return { flows, ledger, delivery, reader, service, stall };
@@ -108,7 +113,9 @@ export const flowWorld = async () => {
   const engine = make();
   await engine.reader.start();
   return {
-    core, db, clock, gh, tips, calls, problems, settings, activity, runs, make, ...engine,
+    core, db, clock, gh, tips, calls, problems, settings, activity, gone, runs, make, configDir, checkouts, ...engine,
+    /** The fake `gh` the world's reader runs. */
+    ghExec: exec,
     setOverride: (next: Override | null) => { override = next; },
     /** Adds or changes a pull request: by the owner, ready, opened now, unless said otherwise. */
     pull: (number: number, more: Partial<FakePull> = {}, repo = "acme/widget"): FakePull => {

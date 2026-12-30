@@ -102,6 +102,7 @@ import {
   wakeRoleHolder,
 } from "../buzz/buzz-daemon.ts";
 import { channelQueueDepsFor } from "../ingress/owner-message-ledger.ts";
+import { DiskClean, diskPorts, startDiskClean } from "../disk/disk-clean.ts";
 
 /** The exit status of a stop that could not confirm every worker git process group finished. */
 const STOP_INCOMPLETE_EXIT_CODE = 75;
@@ -1802,7 +1803,7 @@ export const startWorkSocket = async (
   cp: Pick<ControlPlane, "workService" | "stepDelivery" | "bindings">,
   stateDir: string,
   daemon: { lock: { held(): boolean } },
-  options: { requestTimeoutMs?: number; cto?: CtoWorkMethods } = {},
+  options: { requestTimeoutMs?: number; disk?: Pick<DiskClean, "handle">; cto?: CtoWorkMethods } = {},
 ): Promise<LocalWorkListener> => {
   const socketPath = join(stateDir, "agentcpd.work.sock");
   const timeoutMs = options.requestTimeoutMs ?? DEFAULT_MCP_HANDSHAKE_TIMEOUT_MS;
@@ -1831,6 +1832,12 @@ export const startWorkSocket = async (
       (value) => {
         if (!daemon.lock.held()) return finish(deny(ReasonCode.DAEMON_LOCK_LOST, "daemon lock is not held for work requests", {}));
         const request = typeof value === "object" && value !== null ? (value as { method?: unknown; params?: unknown }) : {};
+        if (options.disk && typeof request.method === "string" && request.method.startsWith("disk.")) {
+          // A clean-up run takes as long as it takes; the request deadline is for the request arriving.
+          clearTimeout(timer);
+          return void options.disk.handle(request.method, request.params).then(finish, (error: unknown) =>
+            finish(deny(ReasonCode.INTERNAL_ERROR, "disk request failed", { error: error instanceof Error ? error.message : String(error) })));
+        }
         try {
           // `agentctl cto`'s few daemon requests share this token-free socket (src/cto/handover-daemon.ts).
           const cto = options.cto?.(request.method, request.params);
@@ -3705,6 +3712,7 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
   let operator: LocalOperatorListener | null = null;
   let work: LocalWorkListener | null = null;
   let handovers: { stop(): void } | null = null;
+  let diskClean: { stop(): void } | null = null;
   let canonicalSelfClaim: CanonicalSelfClaimListener | null = null;
   let adoptedCeoTools: CanonicalSelfClaimListener | null = null;
   let hermesAutoAdoptionTimer: NodeJS.Timeout | null = null;
@@ -3727,6 +3735,7 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
       const stopped = await gracefulStop(startTracker, {
         closeListeners: async () => {
           if (hermesAutoAdoptionTimer) clearInterval(hermesAutoAdoptionTimer);
+          diskClean?.stop();
           buzzMentionSubscriber?.close();
           await buzzMessageIngress?.close();
           await buzzActorIngress?.close();
@@ -3932,8 +3941,13 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
     }
     listeners = await startDaemonMcpListeners(cp, stateDir, mcpToken, daemon);
     // After the wake port exists, so a step a request queues rings its holder's window at once.
-    work = await startWorkSocket(cp, stateDir, daemon, { cto: ctoWorkMethods(cp, daemon, operatorActor) });
+    const disk = new DiskClean({
+      db: cp.db, ports: diskPorts(stateDir), clean: (checkout) => cp.workSettings.forCheckout(checkout).clean,
+      gh: cp.config.ghProgram ?? null, ledger: cp.work,
+    });
+    work = await startWorkSocket(cp, stateDir, daemon, { disk, cto: ctoWorkMethods(cp, daemon, operatorActor) });
     process.stdout.write("work socket started\n");
+    diskClean = startDiskClean(disk);
     handovers = startHandoverFollower(cp, stateDir);
     // O4b B' — only now, after `daemon.start()` has passed the database admission, does the daemon check
     // in the raw-Mach launch service that hands driven turns their credential. A #738 database refusal

@@ -8,7 +8,7 @@ import { transcriptFolderOf } from "../../src/buzz/session-transcript.ts";
 import { ManualClock } from "../../src/core/clock.ts";
 import { processStartedAt } from "../../src/core/process-identity.ts";
 import { Role, SessionLifecycle, roleKeyFor } from "../../src/domain/types.ts";
-import { TRANSCRIPT_TAIL_BYTES, ctoActivity, roleActivity, transcriptActivity, turnStateOf } from "../../src/flow/session-activity.ts";
+import { TRANSCRIPT_TAIL_BYTES, ctoActivity, roleActivity, roleProcessGone, transcriptActivity, turnStateOf } from "../../src/flow/session-activity.ts";
 import { cleanupTempDirs, makeCore, tempDir } from "../helpers/fixtures.ts";
 import { value } from "../helpers/flow-world.ts";
 
@@ -125,5 +125,16 @@ describe("a project's CTO", () => {
     expect(ctoActivity(w.core.db, "p2", { claudeDir: w.claudeDir })).toBe("unknown");
     // Another folder: the transcript cannot be read.
     expect(ctoActivity(w.core.db, "p1", { claudeDir: tempDir("acp-other-claude-") })).toBe("unknown");
+  });
+
+  it("is proven gone only when its recorded process is dead, not for a live one, the CEO or a session with no process", async () => {
+    const w = await world(user("fix it") + assistant("tool_use"));
+    const cto = roleKeyFor(Role.PRIMARY_CTO, { projectId: "p1" });
+    expect(roleProcessGone(w.core.db, cto)).toBe(false);
+    expect(roleProcessGone(w.core.db, roleKeyFor(Role.CEO))).toBe(false);
+    expect(roleProcessGone(w.core.db, cto, () => "UNKNOWN")).toBe(false);
+    w.sleeper.kill("SIGKILL");
+    await new Promise((resolve) => w.sleeper.once("exit", resolve));
+    expect(roleProcessGone(w.core.db, cto)).toBe(true);
   });
 });

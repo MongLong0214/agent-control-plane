@@ -1,0 +1,63 @@
+# A new project (docs/prd/FLOW_ENGINE_PRD.md §6.4): the CEO writes the project file, `agentctl project create` makes the
+# repository, `agentctl cto create` its CTO, and that CTO lands the first code and puts the rest on its roadmap. Both
+# commands skip what is already there, so a `run` repeated after a stop makes nothing twice. `agentctl work add --flow
+# project "<name>"` registers the project before it has a repository.
+flow: project
+start: brief
+
+nodes:
+  brief:
+    kind: task
+    to: ceo
+    brief: briefs/project.md
+    in: [request]
+    maybe: [run_log]
+    sets: [project_file]
+    next: { ok: repo }
+    max: 3
+    over: ceo
+
+  repo:
+    kind: run
+    with: agentctl project create
+    in: [project_file]
+    next: { ok: cto, fail: brief }
+
+  cto:
+    kind: run
+    with: agentctl cto create
+    in: [project_file]
+    next: { ok: base, fail: ceo }
+
+  base:
+    kind: task
+    to: cto
+    brief: briefs/base.md
+    in: [request, project_file]
+    maybe: [ci_log]
+    sets: [pr]
+    next: { ok: ci }
+    max: 3
+    over: ceo
+
+  ci:
+    kind: wait
+    for: github.checks
+    in: [pr]
+    next: { pass: merge, fail: base, conflict: base, closed: base }
+
+  merge:
+    kind: merge
+    in: [pr]
+    next: { merged: rest, moved: ci, conflict: base }
+    max: 3
+    over: ceo
+
+  rest:
+    kind: task
+    to: cto
+    brief: briefs/backlog.md
+    in: [project_file]
+    next: { ok: end }
+
+  end: { kind: end, evidence: merged_pr, tell: owner }
