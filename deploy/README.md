@@ -368,3 +368,39 @@ stopped until the rollback returns.
 
 `uninstall` removes only the LaunchAgent plist and launcher. It intentionally leaves the
 database and backups intact.
+
+## The flow engine on this machine
+
+**`agentctl` on every session's PATH.** `install` and `upgrade` write `~/.local/bin/agentctl`, a two-line script
+that runs the generation `current` names. A file there that the installer did not write is left alone with a
+warning; remove it and install again. Every participant runs `agentctl work …` without a token.
+
+**`settings.json`.** `~/.agent-control-plane/settings.json` is optional; the daemon reads it again whenever it
+changes, and a file that does not parse keeps the last good settings and is reported once in `agentcpd.err.log`.
+
+```json
+{ "quietMinutes": 60, "capMinutes": 180, "hermes": "/Users/<you>/.local/bin/hermes",
+  "webhook": { "port": 4751, "url": "https://<machine>.<tailnet>.ts.net:8443/github" } }
+```
+
+- `quietMinutes` (60): a step without news this long is asked about; the CEO is told the same time after the
+  question was shown. `capMinutes` (180): the longest a CTO in the middle of a turn is left alone, until a node has
+  ten finished steps in a project and its own cap is learned.
+- `hermes` (`~/.local/bin/hermes`): owner notices go out as `hermes send --to telegram --quiet`. No model runs.
+- `webhook`: absent, nothing listens and the five-minute read of GitHub does the work.
+
+**The GitHub webhook.** The daemon listens on `127.0.0.1:<port>` only. Make the port public through Tailscale
+Funnel on 8443, leaving whatever 443 serves as it is, then point each repository's hook at it:
+
+```bash
+tailscale funnel --bg --https=8443 4751
+agentctl work webhook owner/name            # creates or updates the hook; twice leaves one
+agentctl work webhook owner/name --remove
+```
+
+The hook's secret is `~/.agent-control-plane/webhook.secret` (0600), made at first use by the daemon or by
+`agentctl work webhook`; every request without its signature is refused. The request only makes the daemon read
+that repository now.
+
+**`work run`.** `agentctl work run w12.3 -- <command…>` keeps its record and log in
+`~/.agent-control-plane/work-runs/`; they go 14 days after their item closed.
