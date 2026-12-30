@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -57,6 +57,25 @@ describe("a busy machine", () => {
     const path = freshWorktree(f.checkout, join(f.root, "reviews", "w9", head, "reviewer-1", "repro-1", "head"), head);
     await sweepReviewWorktrees(f.checkout);
     expect(f.reviewWorktrees()).toEqual([path]);
+  });
+
+  it("makes each attempt's worktree at a path of its own, so that a git a killed attempt left running is in nobody's way", async () => {
+    f.commit({ "value.txt": "2\n" }, "value 2");
+    const request = f.request(f.pushPr());
+    f.writePlan({ codex: [{ reply: { findings: [defect("value.txt는 3이어야 한다", "sh checks/value.sh", { "checks/value.sh": 'test "$(cat value.txt)" = "3"\n' })] } }] });
+    // A former `git worktree add`, still writing where the reproduction's worktree would be made.
+    const former = worktreeOf(join(workDirOf(request), "reviewer-1", "repro-1", "head"));
+    const writer = spawn(process.execPath, ["-e", `const fs = require("node:fs"); const at = ${JSON.stringify(former)};
+      for (;;) { try { fs.mkdirSync(at, { recursive: true }); fs.writeFileSync(at + "/half-written", "x"); } catch {} }`], { stdio: "ignore" });
+    try {
+      expect(record(await review(request))).toMatchObject({ verdict: "fail", findings: [{ failed: true }] });
+    } finally {
+      writer.kill("SIGKILL");
+      await new Promise((resolve) => (writer.exitCode !== null || writer.signalCode !== null ? resolve(null) : writer.once("exit", resolve)));
+    }
+    // What it left is swept: a worktree folder with no note is no live one.
+    await sweepReviewWorktrees(f.checkout);
+    expect(existsSync(former)).toBe(false);
   });
 
   it("runs a reproduction again when its worktree is taken away while it runs, so that a failure stays a failure", async () => {

@@ -1,5 +1,5 @@
 import { execFile, spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -112,36 +112,81 @@ export const patchId = (checkout: string, from: string, to: string): string => {
 const PREFIX = "acp-review-";
 const root = (): string => join(realpathSync(tmpdir()), "acp-review");
 
-/** The worktree of the work in `workDir`: always the same path for the same work. */
-export const worktreeOf = (workDir: string): string =>
-  join(root(), `${PREFIX}${createHash("sha256").update(workDir).digest("hex").slice(0, 16)}`);
+const hashOf = (workDir: string): string => createHash("sha256").update(workDir).digest("hex").slice(0, 16);
 
-/** A worktree at `commit` made afresh for the work in `workDir`; what was at its path before is removed first. */
+/** Written whole: a reader sees the old content or the new, never half. */
+const writeWhole = (path: string, content: string): void => {
+  writeFileSync(`${path}.${process.pid}.tmp`, content);
+  renameSync(`${path}.${process.pid}.tmp`, path);
+};
+
+/** The worktree of the work in `workDir`: the one its last attempt made, or a path where there is none. */
+export const worktreeOf = (workDir: string): string => {
+  try {
+    const path = readFileSync(join(workDir, "worktree"), "utf8");
+    if (path) return path;
+  } catch {
+    // no attempt yet
+  }
+  return join(root(), `${PREFIX}${hashOf(workDir)}`);
+};
+
+/** Every review worktree by its owner note: `[worktree, the work it serves]`. */
+const notes = (): [string, string][] => {
+  let names: string[] = [];
+  try {
+    names = readdirSync(root());
+  } catch {
+    return [];
+  }
+  return names.filter((name) => name.startsWith(PREFIX) && name.endsWith(".owner")).flatMap((name): [string, string][] => {
+    try {
+      return [[join(root(), name.slice(0, -".owner".length)), readFileSync(join(root(), name), "utf8")]];
+    } catch {
+      return [];
+    }
+  });
+};
+
+/**
+ * A worktree at `commit` made afresh for the work in `workDir`, at a path of this attempt alone: a `git worktree add` that
+ * a killed attempt left running writes into its own path, never into this one. The worktrees of earlier attempts go first.
+ */
 export const freshWorktree = (checkout: string, workDir: string, commit: string): string => {
-  const path = worktreeOf(workDir);
-  removeWorktree(checkout, path);
+  dropWorktrees(checkout, workDir);
   mkdirSync(root(), { recursive: true });
   // The work's directory before its note, and the note whole: another review's sweep then never reads a note that names
   // no work, or half a note, and takes the worktree away while its work goes on.
   mkdirSync(workDir, { recursive: true });
-  writeFileSync(`${path}.owner.${process.pid}`, workDir);
-  renameSync(`${path}.owner.${process.pid}`, `${path}.owner`);
+  const path = join(root(), `${PREFIX}${hashOf(workDir)}-${randomBytes(4).toString("hex")}`);
+  writeWhole(`${path}.owner`, workDir);
+  writeWhole(join(workDir, "worktree"), path);
   git(checkout, ["worktree", "add", "--detach", "--force", path, commit]);
   return path;
 };
 
 export const removeWorktree = (checkout: string, path: string): void => {
   tryGit(checkout, ["worktree", "remove", "--force", "--force", path]);
-  rmSync(path, { recursive: true, force: true });
+  try {
+    rmSync(path, { recursive: true, force: true });
+  } catch {
+    // something still writes there; once its note is gone, `sweep` takes what is left
+  }
   tryGit(checkout, ["worktree", "prune"]);
   rmSync(`${path}.owner`, { force: true });
 };
 
-/** Marks the work in `workDir` finished and removes its worktree; a crash in between leaves it for `sweep`. */
+/** Removes every worktree made for the work in `workDir`: its current one and what killed attempts left. */
+export const dropWorktrees = (checkout: string, workDir: string): void => {
+  const paths = new Set([worktreeOf(workDir), ...notes().filter(([, owner]) => owner === workDir).map(([path]) => path)]);
+  for (const path of paths) removeWorktree(checkout, path);
+};
+
+/** Marks the work in `workDir` finished and removes its worktrees; a crash in between leaves them for `sweep`. */
 export const finishWork = (checkout: string, workDir: string): void => {
   mkdirSync(workDir, { recursive: true });
   writeFileSync(join(workDir, "finished"), "");
-  removeWorktree(checkout, worktreeOf(workDir));
+  dropWorktrees(checkout, workDir);
 };
 
 /** A review worktree whose work finished or no longer exists: what a crash left behind. */
@@ -167,20 +212,25 @@ export const sweep = (checkout: string): void => {
   const porcelain = tryGit(checkout, ["worktree", "list", "--porcelain"]);
   if (porcelain === null) return;
   for (const path of listed(porcelain)) if (leftOver(path)) removeWorktree(checkout, path);
-  for (const path of strayOwners()) rmSync(`${path}.owner`, { force: true });
+  for (const path of strays()) rmSync(path, { recursive: true, force: true });
 };
 
-/** Owner notes whose worktree is gone and whose work is over: left by a crash between the two. */
-const strayOwners = (): string[] => {
+/**
+ * What a crash left in the worktrees' folder: notes whose worktree is gone and whose work is over, and worktree folders
+ * with no note. A note is written before its worktree and removed after it, so a folder without one is no live worktree.
+ */
+const strays = (): string[] => {
   let names: string[] = [];
   try {
     names = readdirSync(root());
   } catch {
     return [];
   }
-  return names.filter((name) => name.endsWith(".owner"))
-    .map((name) => join(root(), name.slice(0, -".owner".length)))
-    .filter((path) => !existsSync(path) && leftOver(path));
+  const noted = new Set(notes().map(([path]) => path));
+  const notes_ = [...noted].filter((path) => !existsSync(path) && leftOver(path)).map((path) => `${path}.owner`);
+  const folders = names.filter((name) => name.startsWith(PREFIX) && !name.includes(".")).map((name) => join(root(), name))
+    .filter((path) => !noted.has(path));
+  return [...notes_, ...folders];
 };
 
 const gitAsync = (cwd: string, args: string[]): Promise<string | null> =>
@@ -201,5 +251,5 @@ export const sweepAsync = async (checkout: string): Promise<void> => {
     await gitAsync(checkout, ["worktree", "prune"]);
     await rm(`${path}.owner`, { force: true });
   }
-  for (const path of strayOwners()) await rm(`${path}.owner`, { force: true });
+  for (const path of strays()) await rm(path, { recursive: true, force: true });
 };

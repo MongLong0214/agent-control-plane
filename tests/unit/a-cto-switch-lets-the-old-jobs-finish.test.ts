@@ -8,6 +8,7 @@ import { type CtoPorts, type CtoRecord, openHandoverStore, runCtoCommand } from 
 import { bashJobsUnder } from "../../src/cli/cto-rotation-facts.ts";
 import { HandoverFollower, noticeKey } from "../../src/cto/handover-follow.ts";
 import { processStartToken } from "../../src/cto/one-cto-per-project.ts";
+import { freshSocketOf } from "../../src/runtime/cto-channel-launch.ts";
 import { allow } from "../../src/core/errors.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
 import { Role, SessionLifecycle, roleKeyFor } from "../../src/domain/types.ts";
@@ -185,8 +186,8 @@ describe("the old conversation finishes beside the new one", () => {
       ...backgroundBash(at(BASE, 0), "toolu_watch", "bwatch", "while true; do sleep 1; done", w.tasks, "Watch CI"),
       said(at(BASE, 1), "watching"),
       // The new CTO's check arrived and the old one answered it.
-      { type: "user", timestamp: at(BASE, 3), message: { role: "user", content: "Another Claude session sent a message:\n<cross-session-message from=\"uds:/s/new.sock\">goal: ship</cross-session-message>" } },
-      { type: "assistant", timestamp: at(BASE, 4), message: { role: "assistant", content: [{ type: "tool_use", id: "toolu_sm", name: "SendMessage", input: { to: "uds:/s/new.sock", message: "missing: the deploy is at 9" } }], stop_reason: "tool_use" } },
+      { type: "user", timestamp: at(BASE, 3), message: { role: "user", content: `Another Claude session sent a message:\n<cross-session-message from="uds:${freshSocketOf(w.stateDir, w.projectId, NEW)}">goal: ship</cross-session-message>` } },
+      { type: "assistant", timestamp: at(BASE, 4), message: { role: "assistant", content: [{ type: "tool_use", id: "toolu_sm", name: "SendMessage", input: { to: `uds:${freshSocketOf(w.stateDir, w.projectId, NEW)}`, message: "missing: the deploy is at 9" } }], stop_reason: "tool_use" } },
       said(at(BASE, 5), "answered"),
     ]));
     w.record(pid, ["toolu_watch"]);

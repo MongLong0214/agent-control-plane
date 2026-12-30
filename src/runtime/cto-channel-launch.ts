@@ -108,7 +108,8 @@ export const ctoLauncherScript = (input: {
   exports?: readonly string[];
 }): string => {
   const exit = join(input.stateDir, `cto-exit-${input.projectId}.json`);
-  return `#!/bin/sh\n# cto-launch: ${JSON.stringify(input.record)}\n` +
+  // The launch id stands on its own line too: the daemon compares claude's recorded exit with the present launch.
+  return `#!/bin/sh\n# cto-launch: ${JSON.stringify(input.record)}\n${input.launchId ? `# launch-id: ${input.launchId}\n` : ""}` +
     "unset ACP_OPERATOR_TOKEN ACP_OPERATOR_TOKEN_FILE ACP_MCP_TOKEN ACP_BUZZ_INGRESS_SECRET GH_TOKEN GITHUB_TOKEN\n" +
     `export ACP_PROJECT_ID=${shellQuoted(input.projectId)}\n` +
     (input.configDir === "" ? "unset CLAUDE_CONFIG_DIR\n" : `export CLAUDE_CONFIG_DIR=${shellQuoted(input.configDir)}\n`) +

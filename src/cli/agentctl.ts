@@ -163,6 +163,7 @@ export const main = async (argv: string[]): Promise<number> => {
   if (command === "project" && rest[0] === "create") return runProjectCreate(rest.slice(1), { databasePath: config.databasePath, stdout: process.stdout, stderr: process.stderr });
   if (command === "disk") return runDiskCommand(rest, { socketPath: join(config.databasePath, "..", "agentcpd.work.sock"), stdout: process.stdout, stderr: process.stderr });
   if (command === "board") return runBoardCommand(rest, { socketPath: join(config.databasePath, "..", "agentcpd.work.sock"), stdout: process.stdout, stderr: process.stderr });
+  if (command === "exam") return (await import("./exam-command.ts")).runExamCommand(rest, { stateDir: join(config.databasePath, ".."), stdout: process.stdout, stderr: process.stderr });
 
   const owner = rest.includes("--owner");
   const args = command === "adopt" ? rest : rest.filter((arg) => arg !== "--owner");

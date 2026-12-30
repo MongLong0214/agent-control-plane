@@ -1,0 +1,19 @@
+repository: MongLong0214/agent-control-plane
+grade: build
+split: practice
+title: "Ask a refused or unanswered Buzz liveness probe again"
+request: |-
+  A Buzz identity goes STALE although the relay is fine: a liveness probe the relay refused with CLOSED, or never answered, stays outstanding, and no other probe is ever sent.
+  Drop a probe refused with CLOSED at once and retire one unanswered for LIVENESS_PROBE_RETRY_SECONDS (20 s) at the tick, then ask again. A retired probe's late EOSE still answers its page while that page is asked; a page's missed events still count when another probe of it ends; retired probes older than the stall bound are closed. Log a refused probe with the relay's reason, and when it really stalls say which probe was waiting and for how long.
+  Report a refused probe as a BuzzMentionProbeRefusal (which identity, which probe, how long after it was sent, and the relay's reason, bounded, with control characters replaced).
+setup: pnpm install --frozen-lockfile --prefer-offline
+merged: 2026-12-22
+pr: 1616
+start: e8ec744383eea7ddd1bdf8bfb73e93b3689c9b1c
+answer: 5fd26bd48c5ef2d3d4093d613a255fbd44c0de5d
+grader:
+  files:
+    - tests/helpers/local-websocket-relay.ts
+    - tests/unit/a-stalled-buzz-subscription-is-replaced.test.ts
+  command: pnpm vitest run tests/unit/a-stalled-buzz-subscription-is-replaced.test.ts --maxWorkers=1
+  minutes: 10

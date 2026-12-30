@@ -1,0 +1,19 @@
+repository: MongLong0214/agent-control-plane
+grade: build
+split: held_out
+title: "A CTO's direct reply closes the turn it names"
+request: |-
+  When a CTO answers a CEO message directly in its thread with the buzz CLI instead of the channel reply tool, the turn stays TURN_OUTCOME_UNKNOWN and someone has to settle it by hand; it happened twice today.
+  Have the CTO identity's existing relay subscription also receive this CTO's own posts in the room (no new connection), and settle a turn ANSWERED_BY_REPLY when such a post is validly signed by the role's bound Buzz actor key, is in the same room and carries an `e` tag marked `reply` that names the turn's source event. It must work whoever holds the role now; a SENT row becomes ACKED in the same transaction, other rows are left alone. Posts from the reply tool (tagged acp-kind) stay with the existing receipt path.
+  Keep how far back the subscription asks for the CTO's own posts as an exported OWN_POST_WINDOW_SECONDS (30 days); a direct reply older than that closes nothing on a start.
+setup: pnpm install --frozen-lockfile --prefer-offline
+merged: 2026-12-14
+pr: 1609
+start: df30a3bfee4f6993f62dba277d6c9606def90202
+answer: e7847494927bae5a01b4ad59c62fe2f46305be49
+grader:
+  files:
+    - tests/unit/a-cto-direct-reply-closes-the-turn-it-names.test.ts
+    - tests/unit/a-stalled-buzz-subscription-is-replaced.test.ts
+  command: pnpm vitest run tests/unit/a-cto-direct-reply-closes-the-turn-it-names.test.ts tests/unit/a-stalled-buzz-subscription-is-replaced.test.ts --maxWorkers=1
+  minutes: 10
