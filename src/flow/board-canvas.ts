@@ -10,10 +10,12 @@ import { ReasonCode } from "../core/reason-codes.ts";
 import type { Db } from "../db/database.ts";
 import { Role, roleKeyFor } from "../domain/types.ts";
 import { daemonBuzzSigner } from "../outbox/ceo-buzz-signer.ts";
+import type { Outbox } from "../outbox/outbox.ts";
 import {
-  boardCanvas, briefOf, briefText, buildBoard, shortTime, TEXT_BUDGET,
-  type Board, type BoardRowItem, type BoardRows, type Brief, type BriefChange,
+  boardCanvas, briefOf, briefText, buildBoard, fold, shortTime, TEXT_BUDGET,
+  type Board, type BoardRowItem, type BoardRows, type Brief, type BriefChange, type StuckWhy,
 } from "./board.ts";
+import { queueCtoNotice } from "./cto-notice.ts";
 import { nodeOf } from "./flow-file.ts";
 import type { Flows } from "./ledger.ts";
 
@@ -23,8 +25,14 @@ import type { Flows } from "./ledger.ts";
  * the ledger (`BoardRunner`, docs/prd/FLOW_ENGINE_PRD.md §9.1).
  */
 
-/** Whether a project's CTO session is working now; built elsewhere (`session-activity.ts`), `unknown` until then. */
+/** Whether a project's CTO session is in the middle of a turn (`ctoActivity`). */
 export type SessionActivity = (projectId: string) => "running" | "idle" | "unknown";
+
+/** The open steps the stall rule finds stuck now (`StallWatch.stuck`). */
+export type StuckSteps = () => { item: number; why: StuckWhy; since: string }[];
+
+/** The idempotency key prefix of the CTO's notices of work off the book. */
+export const OFF_BOOK_NOTICE = "work-tell:";
 
 const CANVAS_EVERY_MS = 60_000;
 const READ_BACK_EVERY_MS = 60 * 60_000;
@@ -40,12 +48,16 @@ export class BoardSource {
   readonly #clock: Clock;
   readonly #flows: Flows;
   readonly #activity: SessionActivity;
+  readonly #stuck: StuckSteps;
 
-  constructor({ db, clock, flows, activity = () => "unknown" }: { db: Db; clock: Clock; flows: Flows; activity?: SessionActivity }) {
+  constructor({ db, clock, flows, activity = () => "unknown", stuck = () => [] }: {
+    db: Db; clock: Clock; flows: Flows; activity?: SessionActivity; stuck?: StuckSteps;
+  }) {
     this.#db = db;
     this.#clock = clock;
     this.#flows = flows;
     this.#activity = activity;
+    this.#stuck = stuck;
   }
 
   /** Projects not retired, by name. */
@@ -64,12 +76,22 @@ export class BoardSource {
       : deny(ReasonCode.INVALID_ARGUMENT, `${named.length} projects are named ${ref}; give its id: ${named.map((row) => row.project_id).join(", ")}`);
   }
 
-  board(projectId: string): Board {
-    return buildBoard(this.rows(projectId));
+  board(projectId: string, stuck = this.#stuckByItem()): Board {
+    return buildBoard(this.rows(projectId, stuck));
   }
 
   boards(): Board[] {
-    return this.projects().map((project) => this.board(project.id));
+    const stuck = this.#stuckByItem();
+    return this.projects().map((project) => this.board(project.id, stuck));
+  }
+
+  /** What the stall rule finds stuck, by item; nothing when it cannot be read. */
+  #stuckByItem(): Map<number, { why: StuckWhy; since: string }> {
+    try {
+      return new Map(this.#stuck().map((one) => [one.item, { why: one.why, since: one.since }]));
+    } catch {
+      return new Map();
+    }
   }
 
   /** Whether the project's CTO session works now while holding no open step. */
@@ -78,7 +100,7 @@ export class BoardSource {
       !this.#db.get("SELECT 1 FROM work_steps WHERE role_key = ? AND ended_at IS NULL LIMIT 1", [roleKeyFor(Role.PRIMARY_CTO, { projectId })]);
   }
 
-  rows(projectId: string): BoardRows {
+  rows(projectId: string, stuck = this.#stuckByItem()): BoardRows {
     const project = this.#db.get<{ name: string }>("SELECT name FROM projects WHERE project_id = ?", [projectId]);
     type Row = { id: number; title: string; state: BoardRowItem["state"]; node: string; flow: string; repository_id: string | null; pr_number: number | null;
       due_at: string | null; created_at: string; updated_at: string; split_step: string | null; goal_id: number | null; rank: number | null; issue_number: number | null };
@@ -127,6 +149,7 @@ export class BoardSource {
             WHERE kind = 'WORK_PROBLEM' AND json_extract(evidence_json, '$.step') = ? ORDER BY event_id`,
           [step.id],
         ).map((one) => String(one.problem)),
+        stuck: step === undefined ? null : stuck.get(row.id) ?? null,
       };
     });
     const goals = this.#db.all<{ name: string; due_at: string | null; done: number; total: number }>(
@@ -143,7 +166,7 @@ export class BoardSource {
       if (at === null) return [];
       return (JSON.parse(row.pulls_json) as { number: number; title: string; draft: boolean }[])
         .filter((pull) => !this.#db.get("SELECT 1 FROM work_items WHERE repository_id = ? AND pr_number = ?", [row.repository_id, pull.number]))
-        .map((pull) => ({ github: at, number: pull.number, title: pull.title, draft: pull.draft }));
+        .map((pull) => ({ repository: row.repository_id, github: at, number: pull.number, title: pull.title, draft: pull.draft }));
     });
     const working = this.workingWithoutStep(projectId);
     return {
@@ -278,8 +301,24 @@ export const ctoBuzzIdentity = (db: Pick<Db, "get">, home: string, projectId: st
 
 // ---- the runner ---------------------------------------------------------------------------------------------------
 
-/** Queues `text` for the project's CTO; called inside the transaction that records it was told. True when queued. */
-export type TellCto = (projectId: string, text: string) => boolean;
+/** What the CTO is told of work off the book: the text, and the pull requests and the stretch of work it is about. */
+export interface OffBookNotice {
+  text: string;
+  pulls: { repository: string; number: number }[];
+  stretch: string | null;
+}
+
+/** Queues the notice for the project's CTO; true when it was queued. */
+export type TellCto = (projectId: string, notice: OffBookNotice) => boolean;
+
+/**
+ * The notice as a `CTO_NOTICE` for the CTO's current session. The outbox withdraws it once every pull request it names has an
+ * item; one withdrawn or superseded before it was shown counts as never sent, so the next pass tells the holder again.
+ */
+export const tellCtoByOutbox = (db: Pick<Db, "get">, outbox: Pick<Outbox, "enqueue">, clock: Clock): TellCto => (projectId, notice) =>
+  queueCtoNotice(db, outbox, projectId, (holder) => `${OFF_BOOK_NOTICE}${holder.generation}:${holder.sessionId}:${clock.nowIso()}:${projectId}`, {
+    text: notice.text, pulls: notice.pulls, stretch: notice.stretch,
+  }) === true;
 
 /**
  * One pass, run by the daemon: the engine takes the next planned items, then for each project the canvas and the CTO's status
@@ -378,29 +417,48 @@ export class BoardRunner {
   }
 
   /**
+   * What the CTO was told of work off the book, read back from the outbox: a notice withdrawn or superseded before it was
+   * shown is as if never sent.
+   */
+  #told(projectId: string): { pulls: Set<string>; stretches: Set<string>; last: number | null } {
+    const rows = this.#db.all<{ payload_json: string; created_at: string }>(
+      `SELECT payload_json, created_at FROM outbox
+        WHERE idempotency_key >= ? AND idempotency_key < ? AND role_key = ?
+          AND (status NOT IN ('REJECTED','EXPIRED') OR sent_at IS NOT NULL)`,
+      [OFF_BOOK_NOTICE, `${OFF_BOOK_NOTICE.slice(0, -1)};`, roleKeyFor(Role.PRIMARY_CTO, { projectId })],
+    );
+    const told = { pulls: new Set<string>(), stretches: new Set<string>(), last: null as number | null };
+    for (const row of rows) {
+      const payload = JSON.parse(row.payload_json) as { pulls?: { repository: string; number: number }[]; stretch?: string | null };
+      for (const pull of payload.pulls ?? []) told.pulls.add(`${pull.repository}#${pull.number}`);
+      if (payload.stretch) told.stretches.add(payload.stretch);
+      told.last = Math.max(told.last ?? 0, Date.parse(row.created_at));
+    }
+    return told;
+  }
+
+  /**
    * The CTO is told once per pull request off the book, and once per stretch of work longer than 30 minutes with no open step,
    * to write it down; at most one message per project and hour, holding all there is.
    */
   #offBook(projectId: string, projectName: string, board: Board): void {
     if (this.#tell === null) return;
     const now = this.#clock.now().getTime();
-    const pulls = board.offBook.pulls.filter((pull) => !this.#mark(projectId, `told:pr:${pull.github}#${pull.number}`));
+    const told = this.#told(projectId);
+    const pulls = board.offBook.pulls.filter((pull) => !told.pulls.has(`${pull.repository}#${pull.number}`));
     const since = board.offBook.session?.since ?? null;
-    const stretch = since !== null && now - Date.parse(since) > OFF_BOOK_STRETCH_MS && !this.#mark(projectId, `told:busy:${since}`) ? since : null;
+    const stretch = since !== null && now - Date.parse(since) > OFF_BOOK_STRETCH_MS && !told.stretches.has(since) ? since : null;
     if (pulls.length === 0 && stretch === null) return;
-    const last = this.#mark(projectId, "told");
-    if (last && now - Date.parse(last.at) < TELL_EVERY_MS) return;
+    if (told.last !== null && now - told.last < TELL_EVERY_MS) return;
+    const name = fold(projectName);
     const text = [
-      `${projectName}: 장부에 없는 일이 보입니다. 보드는 장부에서 그려지므로, 아래를 장부에 적어 주세요.`,
-      ...pulls.map((pull) => `- PR #${pull.number} ${pull.title} (${pull.github}): agentctl work add ${JSON.stringify(pull.title)} --project ${projectName} --repo ${pull.github} --set pr=${pull.number}`),
-      ...(stretch === null ? [] : [`- 열린 step 없이 ${shortTime(stretch)}부터 일하는 중: agentctl work add "<하는 일>" --project ${projectName}`]),
+      `[work off the book] ${name}: 장부에 없는 일이 보입니다. 보드는 장부에서 그려지므로, 아래를 장부에 적어 주세요.`,
+      ...pulls.map((pull) => `- PR #${pull.number} ${fold(pull.title)} (${pull.github}): agentctl work add ${JSON.stringify(fold(pull.title))} --project ${name} --repo ${pull.github} --set pr=${pull.number}`),
+      ...(stretch === null ? [] : [`- 열린 step 없이 ${shortTime(stretch)}부터 일하는 중: agentctl work add "<하는 일>" --project ${name}`]),
     ].join("\n");
-    this.#db.tx(() => {
-      if (!this.#tell!(projectId, text)) return;
-      for (const pull of pulls) this.#setMark(projectId, `told:pr:${pull.github}#${pull.number}`, null);
-      if (stretch !== null) this.#setMark(projectId, `told:busy:${stretch}`, null);
-      this.#setMark(projectId, "told", null);
-    });
+    const queued = this.#tell(projectId, { text, pulls: pulls.map((pull) => ({ repository: pull.repository, number: pull.number })), stretch });
+    if (!queued) this.#report(`tell:${projectId}`, `${name}: the CTO could not be told of work off the book, and is told on a later pass`);
+    else this.#clear(`tell:${projectId}`);
   }
 
   /** The canvas and the status, as the project's CTO. */
@@ -458,7 +516,7 @@ export class BoardRunner {
   /** The CTO's Buzz status: the number and title of what it works on now, the newest of its open tasks; cleared when none. */
   async #status(projectId: string, board: Board, key: string): Promise<void> {
     const working = [...board.columns.find((column) => column.key === "working")!.items].sort((a, b) => b.since.localeCompare(a.since) || b.id - a.id)[0];
-    const text = working ? `${working.ref} ${working.title}`.slice(0, 120) : "";
+    const text = working ? `${working.ref} ${fold(working.title)}`.slice(0, 120) : "";
     const last = this.#mark(projectId, "status");
     if (last && last.value === text) return;
     if (!last && text === "") return;

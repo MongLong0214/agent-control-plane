@@ -9,7 +9,7 @@ import { Role, roleKeyFor } from "../domain/types.ts";
 import { advance, type Advance, type Input, type ItemState, type Verdict } from "./advance.ts";
 import { nodeOf } from "./flow-file.ts";
 import { ENGINE_VARS_KEY, type FlowLookup } from "./flow-source.ts";
-import { holderKorean, nodeKorean } from "./board.ts";
+import { fold, holderKorean, nodeKorean } from "./board.ts";
 import { closeIssueInput, rankBetween, RANK_GAP } from "./roadmap.ts";
 
 /** What the ledger needs of `FlowSource`. */
@@ -119,9 +119,11 @@ export interface PlanInput {
 /** The role key of a step the owner finishes: the answer to an `ask`. No session holds it, so nothing is delivered for it. */
 export const OWNER_ROLE_KEY = "OWNER";
 
-/** The effects the engine carries out itself (`effects/runner.ts`); the owner's notices are carried out elsewhere. */
+/** The effects the engine carries out itself (`effects/runner.ts`), each the work of its step; the owner's notices are carried out elsewhere. */
 export const ENGINE_EFFECT_KINDS = ["ask_owner", "run", "merge", "review"] as const;
 const ENGINE_EFFECT_SQL = ENGINE_EFFECT_KINDS.map((kind) => `'${kind}'`).join(", ");
+/** What the engine also tells of a step after it closed: the opinions of a passed review (`tell_cto`). */
+export const ENGINE_NOTICE_KINDS = ["tell_cto"] as const;
 
 /** An engine effect still to finish, with what its runner needs to know of its step and item. */
 export interface EngineEffect extends WorkEffect {
@@ -593,6 +595,37 @@ export class WorkLedger {
     ).changes === 1;
   }
 
+  /**
+   * A problem written on an open step that nobody but the owner can be told of: a `tell_problem` effect on the step, its
+   * `problems` the ones not sent yet. A step has one such effect; a later problem goes into it again, or opens it again
+   * once it was sent. Answers whether this problem was recorded now; a problem already in it is not recorded twice.
+   */
+  tellProblem(step: string, problem: { event: number; text: string }, input: Record<string, unknown>): boolean {
+    return this.#db.tx(() => {
+      const now = this.#clock.nowIso();
+      if (!this.#db.get("SELECT 1 FROM work_steps WHERE id = ? AND ended_at IS NULL", [step])) return false;
+      const row = this.#db.get<{ id: number; state: string; input_json: string }>(
+        "SELECT id, state, input_json FROM work_effects WHERE step_id = ? AND kind = 'tell_problem'",
+        [step],
+      );
+      if (!row) {
+        this.#db.run("INSERT INTO work_effects (step_id, kind, input_json, at) VALUES (?, 'tell_problem', ?, ?)", [
+          step, JSON.stringify({ ...input, problems: [problem], events: [problem.event] }), now,
+        ]);
+        return true;
+      }
+      // `events` is every problem this effect ever carried, so one sent long ago is not told again.
+      const before = JSON.parse(row.input_json) as { problems?: { event: number }[]; events?: number[] };
+      if (before.events?.includes(problem.event)) return false;
+      // Sent already, it is opened again for this problem alone; not sent yet, this one goes with the others.
+      const unsent = row.state === "pending" || row.state === "started" ? before.problems ?? [] : [];
+      this.#db.run("UPDATE work_effects SET state = 'pending', input_json = ?, at = ? WHERE id = ?", [
+        JSON.stringify({ ...input, problems: [...unsent, problem], events: [...(before.events ?? []), problem.event] }), now, row.id,
+      ]);
+      return true;
+    });
+  }
+
   /** One `tell_late` for each open item whose due time has passed and that has none, on its latest step. The ids told. */
   recordLate(): number[] {
     return this.#db.tx(() => {
@@ -650,7 +683,8 @@ export class WorkLedger {
       `SELECT e.id, e.step_id, s.item_id, e.kind, e.input_json, e.state, e.at, s.node, s.ended_at, i.project_id, i.repository_id,
               i.state AS item_state
          FROM work_effects e JOIN work_steps s ON s.id = e.step_id JOIN work_items i ON i.id = s.item_id
-        WHERE e.state IN ('pending','started') AND e.kind IN (${ENGINE_EFFECT_SQL}) ORDER BY e.id`,
+        WHERE e.state IN ('pending','started') AND e.kind IN (${ENGINE_EFFECT_SQL}, ${ENGINE_NOTICE_KINDS.map((kind) => `'${kind}'`).join(", ")})
+        ORDER BY e.id`,
     ).map((row) => ({
       id: row.id,
       stepId: row.step_id,
@@ -1097,7 +1131,8 @@ export class WorkLedger {
   /** One line of `work brief --since`, written in the transaction of the change it tells. */
   private change(itemId: number, projectId: string, line: string): void {
     const name = this.#db.get<{ name: string }>("SELECT name FROM projects WHERE project_id = ?", [projectId])?.name ?? projectId;
-    this.#db.run("INSERT INTO work_changes (item_id, project_id, at, line) VALUES (?, ?, ?, ?)", [itemId, projectId, this.#clock.nowIso(), `${name} ${line}`]);
+    // One line: a title, note or reason with a line break in it is folded.
+    this.#db.run("INSERT INTO work_changes (item_id, project_id, at, line) VALUES (?, ?, ?, ?)", [itemId, projectId, this.#clock.nowIso(), fold(`${name} ${line}`)]);
   }
 
   // ---- the roadmap ------------------------------------------------------------------------------------------------

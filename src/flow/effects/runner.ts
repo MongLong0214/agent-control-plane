@@ -1,4 +1,4 @@
-import type { EffectSettlement, EngineEffect, WorkLedger } from "../ledger.ts";
+import { ENGINE_EFFECT_KINDS, type EffectSettlement, type EngineEffect, type WorkLedger } from "../ledger.ts";
 
 /**
  * Carries out the effects of the steps the engine runs itself: `ask_owner`, `run`, `merge`, `review` (docs/prd/FLOW_ENGINE_PRD.md
@@ -103,7 +103,8 @@ export class EffectRunner {
   async #one(effect: EngineEffect): Promise<void> {
     const handler = this.#handlers[effect.kind];
     if (effect.state === "pending") {
-      if (!effect.stepOpen) {
+      // A step's own work is not done once the step closed; a notice about it still goes.
+      if (!effect.stepOpen && (ENGINE_EFFECT_KINDS as readonly string[]).includes(effect.kind)) {
         this.#ledger.cancelEngineEffect(effect.id);
         return;
       }

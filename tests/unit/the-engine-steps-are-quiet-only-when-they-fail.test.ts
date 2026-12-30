@@ -2,6 +2,8 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 
+import { EffectRunner } from "../../src/flow/effects/runner.ts";
+import { tellCtoHandler } from "../../src/flow/effects/tell-cto.ts";
 import { WorkRuns, workRunsDir, type RunRecord } from "../../src/flow/work-runs.ts";
 import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
 import { HOUR, flowWorld, value, type FlowWorld } from "../helpers/flow-world.ts";
@@ -85,5 +87,21 @@ describe("the engine's steps and quiet steps", () => {
     record(task.open!.id, `${task.open!.id}-1-bbbbbb`);
     new WorkRuns({ stateDir, db: w.db, clock: w.clock, outbox: w.core.outbox, ledger: w.ledger }).scan();
     expect(w.rows("work-run:").map((row) => row.payload.workStep)).toEqual([task.open!.id]);
+  });
+
+  it("sends a passed review's opinions to the CTO once, as a notice that asks for nothing", async () => {
+    const w = await flowWorld();
+    const item = w.add();
+    const step = item.open!.id;
+    expect(w.ledger.tellCto(step, "p1", "- Name the constant: SESSION_TTL reads better")).toBe(true);
+    // The review step closed before the notice went: a notice still goes.
+    value(w.ledger.done(step, "one"));
+    const runner = () => new EffectRunner({ ledger: w.ledger, handlers: { tell_cto: tellCtoHandler({ db: w.db, outbox: w.core.outbox }) }, onProblem: () => undefined });
+    await runner().pass();
+    await runner().pass();
+    const notices = w.db.all<{ kind: string; payload_json: string }>("SELECT kind, payload_json FROM outbox WHERE kind = 'CTO_NOTICE'");
+    expect(notices).toHaveLength(1);
+    expect(JSON.parse(notices[0]!.payload_json)).toMatchObject({ project: "p1", pulls: [], text: expect.stringContaining("SESSION_TTL reads better") });
+    expect(w.db.get<{ state: string }>("SELECT state FROM work_effects WHERE kind = 'tell_cto'")?.state).toBe("done");
   });
 });

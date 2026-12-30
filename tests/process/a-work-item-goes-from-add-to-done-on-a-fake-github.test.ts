@@ -305,6 +305,8 @@ describe("a work item from add to done on what GitHub shows (PRD §6.6, §8, §1
     expect(readFileSync(join(at.root, "review-plan.json.started"), "utf8").trim().split("\n")).toEqual(["w1.6 c0ffee1 previous=0"]);
     expect(query<{ text: string }>(at.root, "SELECT json_extract(input_json, '$.text') AS text FROM work_effects WHERE kind = 'tell_cto'").map((row) => row.text))
       .toEqual([expect.stringContaining("Index the new column: lookups by token scan the table")]);
+    expect(query<{ text: string }>(at.root, "SELECT json_extract(payload_json, '$.text') AS text FROM outbox WHERE kind = 'CTO_NOTICE'").map((row) => row.text))
+      .toEqual([expect.stringContaining("Index the new column: lookups by token scan the table")]);
     expect(ghCalls(at.state).filter((call) => call[0] === "pr" && call[1] === "merge")).toHaveLength(1);
   });
 });

@@ -7,10 +7,12 @@ import { GhEngineGitHub, type EngineGitHub } from "./github.ts";
 import { mergeHandler } from "./merge.ts";
 import { loadReviewer, reviewHandler, type Reviewer } from "./review-step.ts";
 import { runHandler } from "./run.ts";
+import { tellCtoHandler } from "./tell-cto.ts";
+import type { Outbox } from "../../outbox/outbox.ts";
 import { EffectRunner, type EffectHandler } from "./runner.ts";
 
 /** The daemon's runner of the engine's own steps, with a handler for each kind. */
-export const createEngineEffects = ({ db, ledger, settings, stateDir, ghProgram, hermesProgram, reviewer, github, afterSettle, more = {} }: {
+export const createEngineEffects = ({ db, ledger, settings, stateDir, ghProgram, hermesProgram, reviewer, github, outbox, afterSettle, more = {} }: {
   db: Db;
   ledger: WorkLedger;
   /** The work settings of a checkout (`ProjectSettings.forCheckout`). */
@@ -23,6 +25,8 @@ export const createEngineEffects = ({ db, ledger, settings, stateDir, ghProgram,
   /** A module whose `review` is the reviewer; `src/flow/review/index` by default. */
   reviewer?: string | Reviewer | undefined;
   github?: EngineGitHub;
+  /** Where the opinions of a passed review go to the CTO; without one they wait. */
+  outbox?: Pick<Outbox, "enqueue">;
   afterSettle?: (openedSteps: string[]) => void;
   /** Handlers to use in place of the built ones, by kind. */
   more?: Partial<Record<string, EffectHandler>>;
@@ -45,6 +49,7 @@ export const createEngineEffects = ({ db, ledger, settings, stateDir, ghProgram,
       }),
       ...(hermesProgram === undefined ? {} : { ask_owner: askHandler({ stateDir, hermes: hermesProgram, ledger }) }),
       run: runHandler({ db, stateDir }),
+      ...(outbox === undefined ? {} : { tell_cto: tellCtoHandler({ db, outbox }) }),
       ...more,
     },
   });
