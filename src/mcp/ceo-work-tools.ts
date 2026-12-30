@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 
+import { REDACTED, redactCredentialShapes } from "../core/credential-shapes.ts";
 import { type Decision, allow, deny } from "../core/errors.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
 import type { Db } from "../db/database.ts";
@@ -36,6 +37,38 @@ const BUZZ_TIMEOUT_MS = 120_000;
 const STREAM_KEEP_CHARS = 1_000_000;
 
 const plain = (text: string): ToolResult => ({ content: [{ type: "text", text }] });
+
+/** A git commit or a sha256 digest: names, not secrets, kept from the long-run shape. */
+const HEX_NAME = /\b(?:[0-9a-f]{64}|[0-9a-f]{40})\b/gu;
+/** The password or token in a URL's user part, as a remote in `.git/config` holds it: `scheme://user:<secret>@host`. */
+const URL_SECRET = /\b([a-z][a-z0-9+.-]*:\/\/[^\s:/@]+:)([^\s/@]+)@/giu;
+
+/** `text` with every credential shape ACP knows (`credential-shapes.ts`), and a URL's password, replaced; the rest kept. */
+export const maskSecrets = (text: string): string => {
+  const names: string[] = [];
+  // A placeholder of characters no shape takes, so a name set aside cannot join its neighbours into a shape.
+  const aside = text.replace(HEX_NAME, (name) => `\u0000${names.push(name) - 1}\u0000`);
+  const masked = redactCredentialShapes(aside.replace(URL_SECRET, (_all, user: string) => `${user}${REDACTED}@`));
+  return masked.replace(/\u0000(\d+)\u0000/gu, (_all, at: string) => names[Number(at)] ?? "");
+};
+
+/** What a tool returns with secrets masked, and a line saying so when anything was. */
+const masked = (result: ToolResult): ToolResult => {
+  let changed = false;
+  const mask = (text: string): string => {
+    const out = maskSecrets(text);
+    if (out !== text) changed = true;
+    return out;
+  };
+  const walk = (node: unknown): unknown => typeof node === "string" ? mask(node)
+    : Array.isArray(node) ? node.map(walk)
+      : node !== null && typeof node === "object" ? Object.fromEntries(Object.entries(node).map(([key, value]) => [key, walk(value)])) : node;
+  const content = result.content.map((part) => ({ ...part, text: mask(part.text) }));
+  const structured = result.structuredContent === undefined ? undefined : walk(result.structuredContent) as Record<string, unknown>;
+  if (!changed) return result;
+  content.push({ type: "text", text: `[masked: what looked like a secret was replaced with ${REDACTED}; the rest is as it was]` });
+  return { ...result, content, ...(structured === undefined ? {} : { structuredContent: structured }) };
+};
 
 /** `text` cut at CEO_WORK_MAX_CHARS, never inside a character, with a line naming what is left out and how to get it. */
 const cut = (text: string, total: number, rest: string): string => {
@@ -331,7 +364,7 @@ export const createCeoWorkPort = (source: CeoWorkSource) => {
     return found;
   };
 
-  return Object.freeze({
+  const tools = {
     /** agentctl as its command line runs, for the commands the CEO may run; `owner` is whether the owner's own turn asks. */
     agentctl: async (input: { args: readonly string[]; stdin?: string }, owner: boolean): Promise<ToolResult> => {
       const args = input.args[0] === "agentctl" ? input.args.slice(1) : [...input.args];
@@ -422,6 +455,13 @@ export const createCeoWorkPort = (source: CeoWorkSource) => {
       if (looksBinary(path)) return respond(deny(ReasonCode.INVALID_ARGUMENT, `${asked} is not a text file`));
       return plain(await textLines(path, input.offset ?? 1, input.limit));
     },
+  };
+  // Whatever a tool answers passes the credential shapes first: a remote's URL in .git/config, a log line, a command's output.
+  return Object.freeze({
+    agentctl: async (input: Parameters<typeof tools.agentctl>[0], owner: boolean) => masked(await tools.agentctl(input, owner)),
+    roomSend: async (input: Parameters<typeof tools.roomSend>[0]) => masked(await tools.roomSend(input)),
+    githubRead: async (input: Parameters<typeof tools.githubRead>[0]) => masked(await tools.githubRead(input)),
+    fileRead: async (input: Parameters<typeof tools.fileRead>[0]) => masked(await tools.fileRead(input)),
   });
 };
 
