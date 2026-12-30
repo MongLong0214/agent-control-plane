@@ -166,6 +166,9 @@ export interface Incident {
 
 export const correlationOf = (cls: IncidentClass, subject: string): string => `ceo-incident:${cls}:${subject}`;
 
+/** The key suffix of the one notice sent again for an episode whose notice expired undelivered. */
+const SENT_AGAIN = "|again";
+
 /** Every delivery of one episode shares this prefix; the CEO generation it was sent to ends the key. */
 const episodePrefix = (incident: Incident): string => `${correlationOf(incident.cls, incident.subject)}|${incident.episode}|`;
 const deliveryKey = (incident: Incident, generation: number): string => `${episodePrefix(incident)}g${generation}`;
@@ -187,7 +190,7 @@ export type NoticeState = "NOT_ENQUEUED" | "ENQUEUED" | "ACKED" | "REJECTED" | "
 export interface NoticeStatus {
   state: NoticeState;
   correlation: string;
-  deliveries: Array<{ messageId: string; status: string; generation: number }>;
+  deliveries: Array<{ messageId: string; status: string; generation: number; again?: true }>;
   resolvedBy: Resolution | null;
 }
 
@@ -369,12 +372,13 @@ const backlogOf = (db: Pick<Db, "all">, deliveries: NoticeStatus["deliveries"]):
 
 const deliveriesOf = (db: Pick<Db, "all">, incident: Incident): NoticeStatus["deliveries"] => {
   const prefix = episodePrefix(incident);
-  return db.all<{ message_id: string; status: string; binding_generation: number }>(
-    `SELECT message_id, status, binding_generation FROM outbox
+  return db.all<{ message_id: string; status: string; binding_generation: number; idempotency_key: string }>(
+    `SELECT message_id, status, binding_generation, idempotency_key FROM outbox
       WHERE idempotency_key >= ? AND idempotency_key < ? AND kind = 'CEO_NOTIFICATION'
       ORDER BY created_at, message_id`,
     [prefix, `${prefix}\u007f`],
-  ).map((row) => ({ messageId: row.message_id, status: row.status, generation: row.binding_generation }));
+  ).map((row) => ({ messageId: row.message_id, status: row.status, generation: row.binding_generation,
+    ...(row.idempotency_key.endsWith(SENT_AGAIN) ? { again: true as const } : {}) }));
 };
 
 /**
@@ -936,7 +940,11 @@ export const deliverIncident = (ports: NoticePorts, incident: Incident): Decisio
       return allow(ReasonCode.CEO_INCIDENT_RESOLVED, { state: "RESOLVED", messageId: null, created: false, redelivery: false });
     }
     const backlog = incident.replacesBacklog === true ? backlogOf(ports.db, status.deliveries) : new Set<string>();
-    const deliveries = status.deliveries.filter((delivery) => !backlog.has(delivery.messageId));
+    // A notice that expired undelivered (CEO notices expired until ACP-R2-01) never reached the CEO: while its incident is
+    // still stated it counts as not sent, and is sent once more under its own key. A second one is never sent.
+    const unsent = status.deliveries.filter((delivery) => delivery.status === "EXPIRED" && delivery.again !== true);
+    const sendAgain = unsent.length > 0 && !status.deliveries.some((delivery) => delivery.again === true);
+    const deliveries = status.deliveries.filter((delivery) => !backlog.has(delivery.messageId) && !(sendAgain && unsent.includes(delivery)));
     const state: NoticeState = deliveries.length === 0 ? "NOT_ENQUEUED"
       : deliveries.some((delivery) => UNSETTLED.has(delivery.status)) ? "ENQUEUED"
         : deliveries.some((delivery) => delivery.status === "ACKED") ? "ACKED" : "REJECTED";
@@ -959,7 +967,7 @@ export const deliverIncident = (ports: NoticePorts, incident: Incident): Decisio
     }
     // Beside a backlog notice to this generation, under its own key: replaying that key would name the backlog again.
     const beside = status.deliveries.filter((delivery) => backlog.has(delivery.messageId) && delivery.generation === ceo.bindingGeneration).at(-1);
-    const key = `${deliveryKey(incident, ceo.bindingGeneration)}${beside ? `|after:${beside.messageId}` : ""}`;
+    const key = `${deliveryKey(incident, ceo.bindingGeneration)}${beside ? `|after:${beside.messageId}` : ""}${sendAgain ? SENT_AGAIN : ""}`;
     const payload = incident.describe ? { ...incident.payload, ...incident.describe() } : incident.payload;
     let refusal: { reasonCode: ReasonCode; outcome: "REFUSED" | "UNKNOWN"; error?: string } | null = null;
     try {

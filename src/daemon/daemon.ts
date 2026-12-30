@@ -79,6 +79,7 @@ import {
 } from "../session/session-liveness.ts";
 import { SingleInstanceLock } from "../db/single-instance.ts";
 import { readProcessGroup } from "../bootstrap/attempt-writer-group.ts";
+import { remindUnansweredCtoQuestions } from "../buzz/cto-question-reminders.ts";
 
 /**
  * How often the sensor tick refreshes capacity and re-evaluates continuity.
@@ -2046,6 +2047,8 @@ export class Daemon {
       void this.runPeriodic("ownerless_stall_routing", async () => { routeCeoIncidents(this.cp); });
       // Open flow steps against their holders: whatever no trigger caught is queued here.
       void this.runPeriodic("work_step_delivery", async () => { this.cp.stepDelivery.deliverOpenSteps(); });
+      // A CTO's question to the CEO that stays unanswered comes back to the CEO by itself.
+      void this.runPeriodic("cto_question_reminders", async () => { remindUnansweredCtoQuestions(this.cp); });
     }, watchdogMs);
     watchdog.unref();
     this.#timers.push(watchdog);
@@ -2070,12 +2073,8 @@ export class Daemon {
 
     if (this.options.buzz) {
       const delivery = setInterval(() => {
-        void this.runPeriodic("buzz_delivery", async () => {
-          const result = await this.options.buzz!.deliverPending();
-          if (result.failed.length > 0) {
-            throw new Error(`delivery failed for ${result.failed.length} outbox message(s)`);
-          }
-        });
+        // A failed message pauses on its own retry time; only a pass that cannot run backs the timer off.
+        void this.runPeriodic("buzz_delivery", async () => { await this.options.buzz!.deliverPending(); });
       }, deliveryMs);
       delivery.unref();
       this.#timers.push(delivery);
