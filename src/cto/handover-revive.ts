@@ -33,6 +33,8 @@ export interface ReviverPorts {
 /** The pauses before the first, second and third start within an hour. */
 export const REVIVE_PAUSES_MS = [0, 2 * 60_000, 8 * 60_000];
 const HOUR_MS = 60 * 60_000;
+/** How long a switch under way explains a holder that is not running. */
+export const SWITCH_EXPLAINS_MS = 30 * 60_000;
 
 interface ReviveRecord { attempts: string[]; spawned?: { pid: number; token: string | null }; told?: string }
 
@@ -50,14 +52,33 @@ const writeRecord = (path: string, record: ReviveRecord): void => {
   renameSync(tmp, path);
 };
 
-/** What the launcher recorded of claude's last exit: the canonical launcher's or a resident's. */
+/** The id of the launch that started the present process: the canonical launcher's, or a resident's launch marker. */
+const presentLaunchOf = (stateDir: string, projectId: string): string | null => {
+  try {
+    const script = readFileSync(join(stateDir, `cto-launch-${projectId}.sh`), "utf8");
+    const id = /^# launch-id: (\S+)$/m.exec(script)?.[1] ?? /"--launch-id","([^"]+)"/.exec(script)?.[1];
+    if (id) return id;
+  } catch { /* none written by a canonical launch */ }
+  try {
+    const marker = JSON.parse(readFileSync(join(stateDir, `launched-${projectId}`), "utf8")) as { launch?: unknown };
+    if (typeof marker.launch === "string") return marker.launch;
+  } catch { /* none written by a resident launch */ }
+  return null;
+};
+
+/**
+ * What the launcher recorded of the present launch's claude exit: the canonical launcher's or a resident's. A record of
+ * another launch (an old window closed after a switch) says nothing about the present one.
+ */
 const exitOf = (stateDir: string, projectId: string): { exitCode: number; at: number | null } | null => {
+  const present = presentLaunchOf(stateDir, projectId);
   for (const file of [`cto-exit-${projectId}.json`, `resident-${projectId}.exit.json`]) {
     const path = join(stateDir, file);
     if (!existsSync(path)) continue;
     try {
-      const value = JSON.parse(readFileSync(path, "utf8")) as { exitCode?: unknown; at?: unknown };
-      if (typeof value.exitCode === "number") return { exitCode: value.exitCode, at: typeof value.at === "number" ? value.at * 1000 : null };
+      const value = JSON.parse(readFileSync(path, "utf8")) as { exitCode?: unknown; at?: unknown; launch?: unknown };
+      if (typeof value.exitCode !== "number" || present === null || value.launch !== present) continue;
+      return { exitCode: value.exitCode, at: typeof value.at === "number" ? value.at * 1000 : null };
     } catch { /* unreadable says nothing */ }
   }
   return null;
@@ -101,8 +122,12 @@ export class CtoReviver {
   #explained(row: Holder): string | null {
     const ports = this.#ports;
     const has = (sql: string, params: unknown[]): boolean => { try { return ports.db.get(sql, params) !== undefined; } catch { return false; } };
-    if (has("SELECT 1 AS pending FROM canonical_entitlement_transfers WHERE project_id = ? AND claimed_at IS NULL AND revoked_at IS NULL", [row.project_id])) return "a switch is under way";
-    if (row.conversation !== null && has("SELECT 1 AS finishing FROM cto_handovers WHERE conversation = ?", [row.conversation])) return "the role moved away from that conversation";
+    // A switch explains a dead holder only while it is young: one that has not finished in 30 minutes explains nothing.
+    const young = new Date(ports.now() - SWITCH_EXPLAINS_MS).toISOString();
+    if (has("SELECT 1 AS pending FROM canonical_entitlement_transfers WHERE project_id = ? AND claimed_at IS NULL AND revoked_at IS NULL AND created_at > ?", [row.project_id, young])) return "a switch is under way";
+    if (has("SELECT 1 AS pending FROM cto_handovers WHERE project_id = ? AND moved_at IS NULL AND finished_at IS NULL AND created_at > ?", [row.project_id, young])) return "a switch is under way";
+    // Only a record of a role that really moved away from this conversation explains its end.
+    if (row.conversation !== null && has("SELECT 1 AS finishing FROM cto_handovers WHERE conversation = ? AND moved_at IS NOT NULL", [row.conversation])) return "the role moved away from that conversation";
     // Only a process the project is meant to have: a canonical entitlement or a resident not retired.
     if (!has("SELECT 1 AS cto FROM canonical_session_entitlements WHERE project_id = ?", [row.project_id])
       && !has("SELECT 1 AS cto FROM resident_project_provisioning WHERE project_id = ? AND status <> 'RETIRED'", [row.project_id])) return "the project has no CTO to start";
@@ -115,9 +140,10 @@ export class CtoReviver {
   #one(row: Holder): void {
     const ports = this.#ports;
     const path = recordOf(ports.stateDir, row.project_id);
-    if (row.status === "ACTIVE" && this.#alive(row.pid, row.started)) {
-      // Healthy again: the next death starts from nothing.
-      if (existsSync(path)) writeRecord(path, { attempts: [] });
+    if (this.#alive(row.pid, row.started)) {
+      // Healthy again: the next death starts from nothing. A process that lives with its binding released is never started
+      // over either: a relaunch would stop it with the subagents it runs.
+      if (row.status === "ACTIVE" && existsSync(path)) writeRecord(path, { attempts: [] });
       return;
     }
     // A process the daemon never knew (no pid) is never taken as dead.
