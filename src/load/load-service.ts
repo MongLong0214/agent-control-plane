@@ -276,6 +276,7 @@ export class LoadService {
     const ordered = queueOrder([...this.#waiting.values()], this.#settings());
     return allow(ReasonCode.OK, {
       start: false,
+      code: entry.code ?? "no_reading",
       reason: entry.reason ?? "no machine reading yet",
       position: ordered.findIndex((job) => job.job === p.job) + 1,
     });
