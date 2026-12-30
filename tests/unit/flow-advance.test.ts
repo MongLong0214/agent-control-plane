@@ -22,8 +22,10 @@ const newItem = (fields: Partial<ItemState> = {}): ItemState => ({
   vars: { request: "fix the login bug" },
   visits: {},
   edited: false,
+  owed: false,
   pr: null,
   head: null,
+  unseen: false,
   steps: 0,
   open: null,
   evidence: null,
@@ -80,6 +82,7 @@ describe("a code item through the flow", () => {
     while (w.item.node !== "ceo") {
       if (commit > 20) throw new Error("the item never reached ceo");
       if (w.item.node === "build") {
+        if (w.item.unseen) w.go(w.pr("fail", `h${commit}`));
         commit += 1;
         w.go(w.pr("pending", `h${commit}`));
       } else if (w.item.node === "ci") {
@@ -155,6 +158,18 @@ describe("a split (§13.5)", () => {
     expect(split.opened).toEqual({ id: "w1.3", node: "parts", to: null });
     expect(split.spawn.map((child) => [child.title, child.after])).toEqual([["A", []], ["B", [0]], ["C", [3]], ["D", []], ["E", []]]);
     expect(split.spawn[1]).toEqual({ title: "B", request: "do B", paths: ["src/a/x.ts"], after: [0] });
+  });
+
+  it("sees the same place behind a glob, a leading ./ and a dot", () => {
+    const after = (...paths: string[]) => {
+      const w = walk();
+      w.go({ type: "open" });
+      w.done("many");
+      return w.done("many", { parts: paths.map((path, n) => ({ title: `p${n}`, request: "x", paths: [path] })) }).spawn.map((part) => part.after);
+    };
+    expect(after("src/flow/**", "src/flow/advance.ts", "./src/flow/")).toEqual([[], [0], [0, 1]]);
+    expect(after("docs/a.md", ".")).toEqual([[], [0]]);
+    expect(after("src/flow", "src/flow-old", "src/*.ts")).toEqual([[], [], [0, 1]]);
   });
 
   it("adds nothing when the parts are already ordered through another part", () => {
@@ -310,11 +325,66 @@ describe("an edited request (§13.6)", () => {
     expect(merged.newItem).toEqual({ request: "fix the logout bug too" });
   });
 
-  it("does not become a new item once a holder has read it", () => {
+  it("becomes a new item when the old PR merges after it was read and before it was built", () => {
+    const building = atCi();
+    building.go({ type: "edit", request: "fix the logout bug too" });
+    building.done("one");
+    expect(building.item).toMatchObject({ node: "build", edited: false, owed: true });
+    expect(building.go(building.pr("merged", "h1")).newItem).toEqual({ request: "fix the logout bug too" });
+
+    const planned = atCi();
+    planned.go({ type: "edit", request: "fix the logout bug too" });
+    planned.done("many");
+    planned.done("many", { parts: [{ title: "A", request: "a" }] });
+    const merged = planned.go(planned.pr("merged", "h1"));
+    expect(merged).toMatchObject({ dropChildren: true, newItem: { request: "fix the logout bug too" } });
+  });
+
+  it("does not become a new item once it is built, by a commit or by a result", () => {
+    for (const build of [
+      (w: ReturnType<typeof atCi>) => { w.go(w.pr("pending", "h1")); w.go(w.pr("pending", "h2")); },
+      (w: ReturnType<typeof atCi>) => { w.done("ok"); },
+    ]) {
+      const w = atCi();
+      w.go({ type: "edit", request: "fix the logout bug too" });
+      w.done("one");
+      build(w);
+      expect(w.item).toMatchObject({ node: "ci", owed: false });
+      expect(w.go(w.pr("merged", "h2")).newItem).toBeNull();
+    }
+  });
+
+  it("does not become a new item when the holder says the work already fits and moves on", () => {
     const w = atCi();
-    w.go({ type: "edit", request: "fix the logout bug too" });
-    w.done("one");
-    expect(w.go(w.pr("merged", "h2")).newItem).toBeNull();
+    w.go(w.pr("pass", "h1"));
+    w.go({ type: "edit", request: "the same, in other words" });
+    w.go({ type: "move", step: w.item.open!.id, node: "landing", why: "already done" });
+    expect(w.item).toMatchObject({ node: "landing", edited: false, owed: false });
+    expect(w.go(w.pr("merged", "h1")).newItem).toBeNull();
+  });
+});
+
+describe("a commit that was there before the step opened", () => {
+  const rebuilt = {
+    "an edit": (w: ReturnType<typeof atCi>) => { w.go({ type: "edit", request: "fix the logout bug too" }); w.done("one"); },
+    "a move back": (w: ReturnType<typeof atCi>) => { w.go({ type: "move", step: w.item.open!.id, node: "build", why: "one more thing" }); },
+  };
+  for (const [name, back] of Object.entries(rebuilt)) {
+    it(`does not close the build that ${name} opened; the next commit does`, () => {
+      const w = atCi();
+      back(w);
+      w.go(w.pr("pending", "h1"));
+      expect(w.item).toMatchObject({ node: "build", head: "h1", unseen: false });
+      expect(w.try(w.pr("pass", "h1"))).toEqual({ ok: true, advance: null });
+      expect(w.go(w.pr("pending", "h2")).opened?.node).toBe("ci");
+    });
+  }
+
+  it("still lets the first PR of a build close it when the PR leaves draft without a new commit", () => {
+    const w = atBuild();
+    w.go(w.pr("pending", "h1", { draft: true }));
+    expect(w.item).toMatchObject({ node: "build", pr: PR });
+    expect(w.go(w.pr("pending", "h1")).opened?.node).toBe("ci");
   });
 });
 
@@ -369,7 +439,7 @@ describe("a step's results and observations", () => {
     const w = atCi();
     w.go(w.pr("fail", "h1"));
     w.go(w.pr("pending", "h2"));
-    expect(w.item).toMatchObject({ node: "ci", head: "h1" });
+    expect(w.item).toMatchObject({ node: "ci", head: "h2" });
     const closed = w.go(w.pr("closed", "h2"));
     expect(closed.opened?.node).toBe("triage");
     expect(closed.item).toMatchObject({ pr: null, head: null });
@@ -379,7 +449,8 @@ describe("a step's results and observations", () => {
       expect(w.try(w.pr(verdict, "h1"))).toEqual({ ok: false, reason: "w1 is linked to PR 8, not 7" });
     }
     w.done("one");
-    expect(w.go(w.pr("pending", "k1", { pr: 8 })).opened?.node).toBe("ci");
+    w.go(w.pr("pending", "k1", { pr: 8 }));
+    expect(w.go(w.pr("pending", "k2", { pr: 8 })).opened?.node).toBe("ci");
   });
 
   it("only unlinks the PR when it closes while a build is open", () => {
@@ -387,7 +458,7 @@ describe("a step's results and observations", () => {
     w.go(w.pr("pending", "h1"));
     w.go(w.pr("fail", "h1"));
     const closed = w.go(w.pr("closed", "h1"));
-    expect(closed).toMatchObject({ closed: null, opened: null, item: { node: "build", pr: null, head: "h1" } });
+    expect(closed).toMatchObject({ closed: null, opened: null, item: { node: "build", pr: null, head: null, unseen: false } });
   });
 
   it("refuses a result that does not fit the open step", () => {
@@ -521,6 +592,7 @@ describe("any sequence of inputs", () => {
     const flow = deepFreeze(structuredClone(code));
     const nodes = [...Object.keys(code.nodes), "ceo", "nowhere"];
     const parts = [{ title: "A", request: "a", paths: ["src/a"] }, { title: "B", request: "b", paths: ["src"] }];
+    let carried = 0;
     for (let seed = 1; seed <= 2000; seed += 1) {
       const random = generator(seed);
       const pick = <T>(values: readonly T[]): T => values[Math.floor(random() * values.length)]!;
@@ -534,6 +606,7 @@ describe("any sequence of inputs", () => {
         vars: child ? { request: "r0", paths: ["src"] } : { request: "r0" },
       });
       const ids = new Set<string>();
+      let owed: "no" | "unread" | "unbuilt" = "no";
       for (let n = 0; n < 40; n += 1) {
         const open = item.open;
         const step = open && random() < 0.85 ? open.id : `w1.${Math.floor(random() * (item.steps + 2))}`;
@@ -587,8 +660,27 @@ describe("any sequence of inputs", () => {
         }
         if (moved.item.open) expect(moved.item.state).toBe("open");
         if (moved.item.state === "done") expect(moved.item.evidence).toMatch(/\S/);
+        // An edited request is never lost and never done twice: a merge makes a new item exactly while it is owed.
+        const at = before.open?.node;
+        const reads = at === "triage" || at === "plan" || at === "build" || at === "ceo";
+        const outcome = moved.closed?.outcome;
+        if (input.type === "pr" && input.verdict === "merged") {
+          expect(moved.newItem !== null).toBe(owed !== "no");
+          if (moved.newItem) carried += 1;
+          owed = "no";
+        } else {
+          expect(moved.newItem).toBeNull();
+          if (input.type === "edit" && before.open) owed = "unread";
+          else if (input.type === "move" && reads && ["ci", "landing", "end", "joined", "answered"].includes(input.node)) owed = "no";
+          else if (owed !== "no" && moved.closed) {
+            if (input.type === "result" && reads) owed = "unbuilt";
+            if (owed === "unbuilt" && outcome === "ok" && (at === "build" || at === "sync")) owed = "no";
+            if (outcome === "all_done") owed = "no";
+          }
+        }
         item = moved.item;
       }
     }
+    expect(carried).toBeGreaterThan(20);
   });
 });

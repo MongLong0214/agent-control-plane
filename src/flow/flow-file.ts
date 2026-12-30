@@ -1,4 +1,6 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { parse } from "yaml";
 import { z } from "zod";
@@ -138,6 +140,13 @@ export const parseFlow = (text: string): ParsedFlow => {
   return graph.length > 0 ? { ok: false, problems: graph } : { ok: true, flow };
 };
 
+/** The flows this build ships: `dist/flows`, or the repository's `flows` when it runs from source. */
+export const defaultFlowsDir = (): string => {
+  const built = fileURLToPath(new URL("../flows", import.meta.url));
+  return existsSync(built) ? built : fileURLToPath(new URL("../../flows", import.meta.url));
+};
+
+/** Reads and checks a flow file. A brief it names is beside it, or among the shipped ones. */
 export const loadFlow = (path: string): ParsedFlow => {
   let text: string;
   try {
@@ -145,7 +154,12 @@ export const loadFlow = (path: string): ParsedFlow => {
   } catch (error) {
     return { ok: false, problems: [`${path}: ${(error as Error).message}`] };
   }
-  return parseFlow(text);
+  const parsed = parseFlow(text);
+  if (!parsed.ok) return parsed;
+  const missing = Object.entries(parsed.flow.nodes).flatMap(([node, def]) =>
+    def.kind === "task" && ![dirname(path), defaultFlowsDir()].some((dir) => existsSync(join(dir, def.brief)))
+      ? [`${node}: brief ${def.brief} does not exist`] : []);
+  return missing.length > 0 ? { ok: false, problems: missing } : parsed;
 };
 
 const graphProblems = (flow: Flow): string[] => {
@@ -215,6 +229,11 @@ const graphProblems = (flow: Flow): string[] => {
     for (const value of def.in) {
       if (!provided.has(value)) problems.push(`${node}: in names ${value}, which no node sets, no split passes and the engine does not provide`);
     }
+  }
+  const set = new Set(entries.flatMap(([, def]) => (def.kind === "task" ? def.sets ?? [] : [])));
+  for (const [node, def] of entries) {
+    if (def.kind === "split" && !set.has(def.each)) problems.push(`${node}: each names ${def.each}, which no node sets`);
+    if (def.kind === "switch" && !set.has(def.by)) problems.push(`${node}: by names ${def.by}, which no node sets`);
   }
   const start = nodeOf(flow, flow.start)!;
   if (!((start.kind === "task" || start.kind === "wait") && start.in.includes("request"))) {

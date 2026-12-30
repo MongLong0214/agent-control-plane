@@ -1,3 +1,6 @@
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
@@ -115,6 +118,27 @@ describe("a flow file", () => {
       ]);
     expect(problemsOf(flowOf({ w: "{ kind: wait, for: github.checks, in: [pr, request, ci_log, tried], next: { pass: e, fail: a, conflict: a, closed: a } }" })))
       .toEqual([]);
+  });
+
+  it("is refused when a split's each or a switch's by names a value no node sets", () => {
+    const text = readFileSync(shipped, "utf8");
+    expect(problemsOf(text.replace("each: parts", "each: pieces"))).toContain("parts: each names pieces, which no node sets");
+    expect(problemsOf(flowOf({ a: nodes.a.replace("ok: w", "ok: s"), s: "{ kind: switch, by: size, next: { big: w } }" })))
+      .toEqual(["s: by names size, which no node sets"]);
+  });
+
+  it("is refused when it names a brief that is neither beside it nor shipped", () => {
+    const text = readFileSync(shipped, "utf8");
+    const dir = mkdtempSync(join(tmpdir(), "flow-"));
+    try {
+      const path = join(dir, "code.yaml");
+      writeFileSync(path, text);
+      expect(loadFlow(path).ok).toBe(true);
+      writeFileSync(path, text.replace("briefs/plan.md", "briefs/planning.md"));
+      expect(loadFlow(path)).toEqual({ ok: false, problems: ["plan: brief briefs/planning.md does not exist"] });
+    } finally {
+      rmSync(dir, { recursive: true });
+    }
   });
 
   it("is refused when the start node does not read request", () => {
