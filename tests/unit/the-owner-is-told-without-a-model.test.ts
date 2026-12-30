@@ -94,7 +94,7 @@ describe("sending", () => {
     const { runner, sent } = notices(w);
     expect(await runner.run()).toBe(1);
     expect(sent[0]).toContain(`w${done.id} 로그인 버그 — 끝났습니다.`);
-    expect(w.db.all("SELECT state FROM work_effects")).toEqual([{ state: "done" }]);
+    expect(w.db.all("SELECT state FROM work_effects WHERE kind LIKE 'tell_%'")).toEqual([{ state: "done" }]);
   });
 
   it("tries a failed send again after a pause that grows, and reports each reason once", async () => {
@@ -105,7 +105,7 @@ describe("sending", () => {
     await runner.run();
     await runner.run();
     expect(sent).toHaveLength(1);
-    expect(w.db.all("SELECT state FROM work_effects")).toEqual([{ state: "started" }]);
+    expect(w.db.all("SELECT state FROM work_effects WHERE kind LIKE 'tell_%'")).toEqual([{ state: "started" }]);
     w.clock.advance(30_000);
     await runner.run();
     expect(sent).toHaveLength(2);
@@ -117,7 +117,7 @@ describe("sending", () => {
     await runner.run();
     expect(sent).toHaveLength(3);
     expect(problems).toEqual(["a notice to the owner could not be sent and is tried again with a growing pause: hermes send exited 1: no telegram"]);
-    expect(w.db.all("SELECT state FROM work_effects")).toEqual([{ state: "done" }]);
+    expect(w.db.all("SELECT state FROM work_effects WHERE kind LIKE 'tell_%'")).toEqual([{ state: "done" }]);
   });
 
   it("writes tell_late once per item, and sends none for an item that ended first", async () => {

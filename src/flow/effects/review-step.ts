@@ -4,6 +4,7 @@ import { join } from "node:path";
 import type { Db } from "../../db/database.ts";
 import { Role, roleKeyFor } from "../../domain/types.ts";
 import type { EngineEffect, WorkLedger } from "../ledger.ts";
+import { review, type Finding, type ReviewOutcome, type ReviewRecord, type ReviewRequest } from "../review/index.ts";
 import type { EffectHandler, EffectOutcome } from "./runner.ts";
 import { repositoryOf, type EngineGitHub } from "./github.ts";
 
@@ -14,34 +15,15 @@ import { repositoryOf, type EngineGitHub } from "./github.ts";
  * restart, so a reviewer a stop left running is the one the next call finds, never a second one.
  */
 
-// The reviewer's interface, as `src/flow/review/index.ts` declares it.
-export interface ReviewRequest {
-  step: string;
-  repository: { checkout: string; name: string };
-  pr: number;
-  base: string;
-  head: string;
-  request: string;
-  writer: "claude" | "codex" | "unknown";
-  /** Earlier reviews of this item, oldest first. */
-  previous: ReviewRecord[];
-  /** `<state dir>/reviews/<step>`, which survives a restart. */
-  dir: string;
-}
-export interface Finding { title: string; detail: string; repro: { dir: string; command: string } | null; failed: boolean; tail: string | null }
-export interface ReviewRecord { step: string; head: string; base: string; patchId: string; ranReviewer: boolean; findings: Finding[]; verdict: "pass" | "fail" }
-export type ReviewOutcome = { done: true; record: ReviewRecord } | { done: false; why: string };
+export type { Finding, ReviewOutcome, ReviewRecord, ReviewRequest } from "../review/index.ts";
 export type Reviewer = (request: ReviewRequest) => Promise<ReviewOutcome>;
 
-/**
- * The reviewer the daemon calls: `module`'s `review`, by default `src/flow/review/index` beside this build. Loaded when first
- * called, so a build without it still runs every other step, and a review step says why it cannot go on.
- */
+/** The reviewer the daemon calls: `src/flow/review/index`'s, or `module`'s `review` when one is named (a test's). */
 export const loadReviewer = (module?: string): Reviewer => {
-  const own = new URL(`../review/index.${import.meta.url.endsWith(".ts") ? "ts" : "js"}`, import.meta.url).href;
+  if (module === undefined) return review;
   return async (request) => {
-    const loaded = (await import(module ?? own)) as { review?: Reviewer };
-    if (typeof loaded.review !== "function") throw new Error(`${module ?? own} has no review function`);
+    const loaded = (await import(module)) as { review?: Reviewer };
+    if (typeof loaded.review !== "function") throw new Error(`${module} has no review function`);
     return loaded.review(request);
   };
 };

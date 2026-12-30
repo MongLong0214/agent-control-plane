@@ -1,68 +1,151 @@
-import { spawn } from "node:child_process";
-import { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-
-import type { Finding, ReviewOutcome, ReviewRequest } from "../../src/flow/effects/review-step.ts";
-
 /**
- * A reviewer with the interface of `src/flow/review/index.ts`, for tests. It behaves as the real one must across a restart: it
- * runs as a detached process that writes its verdict into the review's directory by rename, and a call that finds that process
- * still running waits for it instead of starting another. What each new reviewer answers comes from the plan file named by
- * `FAKE_REVIEW_PLAN`, in order; each start is appended to `<plan>.started`.
+ * A fake `codex` and `claude` for review tests: `node fake-reviewer.ts <codex|claude> <args…>`, installed as both programs
+ * by `installFakeReviewers`. What the n-th call of each does comes from the plan file named by `FAKE_REVIEWER_PLAN`; every
+ * call is appended to `<plan>.calls` as one JSON line (its arguments, directory, head, prompt and times). It answers in
+ * the shapes the real CLIs print: codex's JSONL events and `-o` file, claude's JSON result. It never reaches a model.
  */
+import { spawnSync } from "node:child_process";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
-export interface ReviewPlan {
-  /** How long a reviewer takes. */
-  ms?: number;
-  /** One per reviewer started, the last one repeating: a verdict with findings, or none. */
-  answers: ({ verdict: "pass" | "fail"; findings?: Finding[] } | { none: string })[];
+export interface FakeTurn {
+  /** The answer as an object, written as JSON. */
+  reply?: unknown;
+  /** The answer as raw text, for answers that do not read. */
+  text?: string;
+  /** Says it has no quota left and exits 1 before any turn. */
+  quota?: boolean;
+  /** Starts a turn and exits with this code without an answer. */
+  crash?: number;
+  /** Starts a turn and kills itself, as a reviewer killed from outside. */
+  killSelf?: boolean;
+  /** Sleeps this long first. */
+  sleepMs?: number;
+  /** Never ends by itself. */
+  hang?: boolean;
+  /** Tries to write each of these files, relative ones in its directory; what happened goes to the call log. */
+  writes?: string[];
+  /** Runs `writes` under the real codex sandbox at this path, with the sandbox settings it was started with. */
+  realCodex?: string;
 }
 
-const alive = (pid: number): boolean => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
+export interface FakePlan {
+  codex?: FakeTurn[];
+  claude?: FakeTurn[];
+}
+
+export interface FakeCall {
+  provider: "codex" | "claude";
+  argv: string[];
+  cwd: string;
+  head: string;
+  prompt: string;
+  tmpdir: string | null;
+  files: string[];
+  writes: Record<string, boolean>;
+  startedAt: number;
+}
+
+const here = fileURLToPath(import.meta.url);
+
+/** Puts `codex` and `claude` programs that run this fake into `bin`. */
+export const installFakeReviewers = (bin: string): void => {
+  mkdirSync(bin, { recursive: true });
+  for (const provider of ["codex", "claude"]) {
+    const path = join(bin, provider);
+    writeFileSync(path, `#!/bin/sh\nexec "${process.execPath}" "${here}" ${provider} "$@"\n`);
+    chmodSync(path, 0o755);
   }
 };
 
-const wait = async (path: string): Promise<void> => {
-  while (!existsSync(path)) await new Promise((resolve) => setTimeout(resolve, 50));
-};
+export const readCalls = (plan: string): FakeCall[] =>
+  existsSync(`${plan}.calls`)
+    ? readFileSync(`${plan}.calls`, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as FakeCall)
+    : [];
 
-export const review = async (request: ReviewRequest): Promise<ReviewOutcome> => {
-  const planPath = process.env["FAKE_REVIEW_PLAN"];
-  if (planPath === undefined) throw new Error("FAKE_REVIEW_PLAN is not set");
-  const result = join(request.dir, "result.json");
-  const pidFile = join(request.dir, "reviewer.pid");
-  if (!existsSync(result)) {
-    const pid = existsSync(pidFile) ? Number(readFileSync(pidFile, "utf8")) : null;
-    if (pid === null || !alive(pid)) {
-      const plan = JSON.parse(readFileSync(planPath, "utf8")) as ReviewPlan;
-      const started = existsSync(`${planPath}.started`) ? readFileSync(`${planPath}.started`, "utf8").split("\n").filter(Boolean).length : 0;
-      const answer = plan.answers[Math.min(started, plan.answers.length - 1)]!;
-      appendFileSync(`${planPath}.started`, `${request.step} ${request.head} previous=${request.previous.length}\n`);
-      const outcome: ReviewOutcome = "none" in answer
-        ? { done: false, why: answer.none }
-        : {
-          done: true,
-          record: {
-            step: request.step, head: request.head, base: request.base, patchId: `patch-${request.head}`, ranReviewer: true,
-            findings: answer.findings ?? [], verdict: answer.verdict,
-          },
-        };
-      const child = spawn(process.execPath, ["-e", `
-        const { writeFileSync, renameSync } = require("node:fs");
-        setTimeout(() => { writeFileSync(process.argv[1] + ".tmp", process.argv[2]); renameSync(process.argv[1] + ".tmp", process.argv[1]); }, Number(process.argv[3]));
-      `, result, JSON.stringify(outcome), String(plan.ms ?? 50)], { detached: true, stdio: "ignore" });
-      child.unref();
-      writeFileSync(pidFile, String(child.pid));
+const main = async (): Promise<void> => {
+  const provider = process.argv[2] as "codex" | "claude";
+  const argv = process.argv.slice(3);
+  const planPath = process.env["FAKE_REVIEWER_PLAN"]!;
+  const plan = JSON.parse(readFileSync(planPath, "utf8")) as FakePlan;
+  const turn = (plan[provider] ?? [])[readCalls(planPath).filter((call) => call.provider === provider).length] ?? {};
+  const startedAt = Date.now();
+  const prompt = readFileSync(0, "utf8");
+  const option = (name: string): string | undefined => {
+    const at = argv.indexOf(name);
+    return at === -1 ? undefined : argv[at + 1];
+  };
+  const head = spawnSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).stdout.trim();
+  const files = spawnSync("git", ["status", "--porcelain", "--ignored", "--untracked-files=all"], { encoding: "utf8" }).stdout
+    .split("\n").filter(Boolean);
+  const writes: Record<string, boolean> = {};
+  for (const target of turn.writes ?? []) {
+    if (turn.realCodex) {
+      const config = argv.flatMap((arg, at) => (arg === "-c" ? ["-c", argv[at + 1]!] : []));
+      const result = spawnSync(turn.realCodex, ["sandbox", ...config, "--", "/bin/sh", "-c", `echo reviewer > '${target}'`], { encoding: "utf8" });
+      writes[target] = result.status === 0;
+    } else {
+      try {
+        writeFileSync(target, "reviewer\n");
+        writes[target] = true;
+      } catch {
+        writes[target] = false;
+      }
     }
   }
-  await wait(result);
-  const outcome = JSON.parse(readFileSync(result, "utf8")) as ReviewOutcome;
-  // No verdict: the next call starts a reviewer again.
-  if (!outcome.done) for (const path of [result, pidFile]) rmSync(path, { force: true });
-  return outcome;
+  const log = (): void => {
+    const call: FakeCall = {
+      provider, argv, cwd: process.cwd(), head, prompt, tmpdir: process.env["TMPDIR"] ?? null, files, writes, startedAt,
+    };
+    appendFileSync(`${planPath}.calls`, `${JSON.stringify(call)}\n`);
+  };
+  // Logged before it waits: a call killed in its sleep was still made.
+  log();
+  if (turn.hang) {
+    setInterval(() => undefined, 1_000);
+    return;
+  }
+  if (turn.sleepMs) await new Promise((resolve) => setTimeout(resolve, turn.sleepMs));
+  const text = turn.text ?? (turn.reply === undefined ? "" : JSON.stringify(turn.reply));
+  const resumed = provider === "codex" ? argv[1] === "resume" : argv.includes("--resume");
+  const session = provider === "codex"
+    ? (resumed ? argv[argv.length - 2]! : `thread-${startedAt}`)
+    : (option("--resume") ?? option("--session-id") ?? "no-session");
+  const say = (value: unknown): void => {
+    process.stdout.write(`${JSON.stringify(value)}\n`);
+  };
+  if (provider === "codex") {
+    say({ type: "thread.started", thread_id: session });
+    if (turn.quota) {
+      say({ type: "error", message: "You've hit your usage limit. Try again later." });
+      process.exit(1);
+    }
+    say({ type: "turn.started" });
+    if (turn.killSelf) process.kill(process.pid, "SIGKILL");
+    if (turn.crash !== undefined) {
+      process.stderr.write("panic: the fake reviewer crashed\n");
+      process.exit(turn.crash);
+    }
+    const last = option("-o");
+    if (last) writeFileSync(last, text);
+    say({ type: "item.completed", item: { id: "item_1", type: "agent_message", text } });
+    say({ type: "turn.completed", usage: { input_tokens: 1000, cached_input_tokens: 200, output_tokens: 50 } });
+    process.exit(0);
+  }
+  if (turn.quota) {
+    say({ type: "result", subtype: "success", is_error: true, result: "Claude AI usage limit reached", session_id: session, num_turns: 0 });
+    process.exit(1);
+  }
+  if (turn.crash !== undefined) {
+    process.stderr.write("panic: the fake reviewer crashed\n");
+    process.exit(turn.crash);
+  }
+  say({
+    type: "result", subtype: "success", is_error: false, result: text, session_id: session, num_turns: 3,
+    usage: { input_tokens: 900, cache_creation_input_tokens: 100, cache_read_input_tokens: 300, output_tokens: 40 },
+  });
+  process.exit(0);
 };
+
+if (process.argv[1] === here) await main();

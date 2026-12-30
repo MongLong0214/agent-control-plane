@@ -11,6 +11,8 @@ import type { Db } from "../db/database.ts";
  *
  *   ci: none          the project has no CI; a pull request with no checks passes
  *   cto: <project id> another project's CTO does this repository's work
+ *   setup: <command>  a shell line a review runs first in each fresh worktree, for example an install
+ *   review_minutes: N how long one review reproduction may run; 10 when absent
  *   clean: [<path>]   ignored paths, relative to the repository, the disk clean-up removes whatever their age
  *   high: [globs]     a pull request that changes a path matching one is reviewed before it merges (`DEFAULT_HIGH` without it)
  *
@@ -21,6 +23,8 @@ import type { Db } from "../db/database.ts";
 export interface WorkSettings {
   ci: "none" | null;
   cto: string | null;
+  setup?: string | null;
+  reviewMinutes?: number | null;
   clean: readonly string[];
   /** The paths whose change makes a pull request `high` risk; null for `DEFAULT_HIGH`. */
   high: readonly string[] | null;
@@ -34,6 +38,8 @@ export const NO_SETTINGS: WorkSettings = Object.freeze({ ci: null, cto: null, cl
 const schema = z.object({
   ci: z.literal("none").optional(),
   cto: z.string().trim().min(1).optional(),
+  setup: z.string().trim().min(1).optional(),
+  review_minutes: z.number().positive().optional(),
   clean: z.array(z.string().trim().min(1)).optional(),
   high: z.array(z.string().trim().min(1)).optional(),
 }).strict();
@@ -97,6 +103,8 @@ export class ProjectSettings {
     const good: WorkSettings = Object.freeze({
       ci: parsed.data.ci ?? null,
       cto: parsed.data.cto ?? null,
+      setup: parsed.data.setup ?? null,
+      reviewMinutes: parsed.data.review_minutes ?? null,
       clean: Object.freeze(parsed.data.clean ?? []),
       high: parsed.data.high === undefined ? null : Object.freeze([...parsed.data.high]),
     });

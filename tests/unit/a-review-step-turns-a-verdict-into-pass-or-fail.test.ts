@@ -10,7 +10,7 @@ import { reviewHandler, type Finding, type Reviewer, type ReviewRecord } from ".
 import { cleanupTempDirs } from "../helpers/fixtures.ts";
 import { engineWorld, toMerge, type EngineWorld } from "../helpers/flow-engine-world.ts";
 import { fakeMergeExec, type MergeGitHub } from "../process/fake-gh-merge.ts";
-import type { ReviewPlan } from "../process/fake-reviewer.ts";
+import type { ReviewPlan } from "../process/fake-review-module.ts";
 
 afterAll(cleanupTempDirs);
 
@@ -149,7 +149,7 @@ describe("the review step", () => {
       import { GhEngineGitHub } from ${JSON.stringify(join(ROOT, "src/flow/effects/github.ts"))};
       import { reviewHandler } from ${JSON.stringify(join(ROOT, "src/flow/effects/review-step.ts"))};
       import { fakeMergeExec } from ${JSON.stringify(join(ROOT, "tests/process/fake-gh-merge.ts"))};
-      import { review } from ${JSON.stringify(join(ROOT, "tests/process/fake-reviewer.ts"))};
+      import { review } from ${JSON.stringify(join(ROOT, "tests/process/fake-review-module.ts"))};
       const [stateDir, ghState] = process.argv.slice(2);
       const db = new Db(join(stateDir, "state.sqlite"));
       const ledger = new WorkLedger({ db, clock: systemClock, audit: new AuditLog(db, systemClock), flows: new FlowSource({ db }) });
@@ -173,7 +173,7 @@ describe("the review step", () => {
     // The next daemon: the same review directory, the reviewer still running.
     world.restart();
     process.env["FAKE_REVIEW_PLAN"] = plan;
-    const { review } = await import("../process/fake-reviewer.ts");
+    const { review } = await import("../process/fake-review-module.ts");
     const github = new GhEngineGitHub(fakeMergeExec(JSON.parse(readFileSync(ghState, "utf8")) as MergeGitHub));
     const runner = world.runner({ review: reviewHandler({ db: world.db, ledger: world.ledger, stateDir: world.stateDir, github, reviewer: review, tellCto: () => {} }) });
     await settle(world, runner, item.id, "review");

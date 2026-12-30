@@ -8,11 +8,11 @@ import { afterAll, afterEach, describe, expect, it } from "vitest";
 
 import { isWithin, LIVE_STATE_ROOT } from "../helpers/live-state-root.ts";
 import type { MergeGitHub, MergePull } from "./fake-gh-merge.ts";
-import type { ReviewPlan } from "./fake-reviewer.ts";
+import type { ReviewPlan } from "./fake-review-module.ts";
 
 /**
  * The whole pass against a real daemon (`agentcpd` main, its own composition) in a temporary state root, with a fake `gh`
- * first on its PATH (`fake-gh-merge.ts`) and a fake reviewer (`fake-reviewer.ts`): an item goes from `work add` to merged and
+ * first on its PATH (`fake-gh-merge.ts`) and a fake reviewer (`fake-review-module.ts`): an item goes from `work add` to merged and
  * done on what that GitHub shows, the engine merging it, and the daemon is killed at each node on the way and in the middle of
  * the merge. A second item changes a high-risk path and is reviewed before it merges. Never the live state root, its sockets,
  * a Buzz relay, a model or the real GitHub.
@@ -109,7 +109,7 @@ const stateRoot = (): Root => {
     USER: "flow-test-owner",
     PATH: `${bin}:${process.env["PATH"] ?? ""}`,
     FAKE_GH_STATE: state,
-    FAKE_REVIEWER: join(ROOT, "tests/process/fake-reviewer.ts"),
+    FAKE_REVIEWER: join(ROOT, "tests/process/fake-review-module.ts"),
     FAKE_REVIEW_PLAN: join(root, "review-plan.json"),
     ACP_MCP_TOKEN: "flow-test-mcp-token",
     ACP_OPERATOR_TOKEN: "flow-test-operator-token",

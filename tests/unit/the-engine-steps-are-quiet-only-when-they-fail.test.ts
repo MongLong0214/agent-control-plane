@@ -27,9 +27,9 @@ const flows = (w: FlowWorld): void => {
     "flow: look",
     "start: make",
     "nodes:",
-    "  make: { kind: task, to: cto, brief: briefs/make.md, in: [request], maybe: [answer, run_log], sets: [draft_file, answer], next: { ok: look, run: go } }",
+    "  make: { kind: task, to: cto, brief: briefs/make.md, in: [request], maybe: [answer, run_log], sets: [draft_file, answer], next: { ok: look, run: go }, max: 3, over: ceo }",
     "  look: { kind: ask, send: draft_file, sets: [approved_file], next: { good: done, change: make } }",
-    "  go:   { kind: run, with: [true], in: [], next: { ok: done, fail: make } }",
+    "  go:   { kind: run, with: [\"true\"], in: [], next: { ok: done, fail: make } }",
     "  done: { kind: end, evidence: answer }",
     "",
   ].join("\n"));
