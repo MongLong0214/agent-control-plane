@@ -152,11 +152,15 @@ describe("D7 a CTO resumed in the same conversation", () => {
     expect(after).not.toContain("INTERRUPTED rebuild all");
   });
 
-  it("is told the same words typed again within ten minutes, once, when the second time came as a queued command and its typed copy", () => {
-    const told = notice([owner(at(BASE, 0), "Stop now"), said(at(BASE, 1), "Stopped A"), owner(at(BASE, 1.5), "Run B"), waiting(at(BASE, 2)),
-      said(at(BASE, 2.5), "Started B"), queued(at(BASE, 2), "Stop now"), owner(at(BASE, 3), "Stop now")]) ?? "";
-    expect(told.match(/Stop now/g)).toHaveLength(1);
-    expect(told).toContain("    Stop now");
+  it("is told the same words typed again within ten minutes, as often as they came after the answer, queued or typed", () => {
+    const before = [owner(at(BASE, 0), "Stop now"), said(at(BASE, 1), "Stopped A"), owner(at(BASE, 1.5), "Run B")];
+    // Again as a queued command alone, the process gone before it answered: the first "Stop now" was answered, this one was not.
+    const queuedOnly = notice([...before, tool(at(BASE, 1.6), "toolu_make", "Bash", { command: "make" }), waiting(at(BASE, 2)), queued(at(BASE, 2), "Stop now")]) ?? "";
+    expect(queuedOnly.match(/Stop now/g)).toHaveLength(1);
+    expect(queuedOnly).toContain(`the owner typed:\n    Stop now`);
+    // Again as a queued command and once more typed: two after the answer, both told rather than one left out.
+    const twice = notice([...before, waiting(at(BASE, 2)), said(at(BASE, 2.5), "Started B"), queued(at(BASE, 2), "Stop now"), owner(at(BASE, 3), "Stop now")]) ?? "";
+    expect(twice.match(/Stop now/g)).toHaveLength(2);
   });
 
   it("is told the same answer to the next question, when the first came typed with its queued copy right after it", () => {

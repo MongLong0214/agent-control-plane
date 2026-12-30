@@ -65,8 +65,6 @@ const NOT_OWNER_WRAPPERS = [
  * as a pasted one is the owner's.
  */
 const LOOKALIKES = ["<cross-session-message", "Another Claude session sent a message", "<channel source="];
-/** A typed copy of a queued message (Claude Code writes both for some) lands within this of it. */
-const SAME_MESSAGE_MS = 10 * 60_000;
 const TASK_RESULT_TOOLS = new Set(["Agent", "Task", "Monitor", "CronCreate", "SendMessage"]);
 /**
  * A foreground command that ran past its timeout, or was moved aside, and runs on as a background job. The output path
@@ -116,12 +114,11 @@ export const parseTranscriptLines = (lines: Iterable<string>, projectId: string)
   const channelSeen = new Set<string>();
   /** Ids made of a time and a line, by how often each came: two identical lines of one millisecond are two entries. */
   const lineIds = new Map<string, number>();
-  /** Whether the last queue operation took in a message the owner typed while a turn ran (an enqueue without text, then its dequeue). */
-  let ownerEnqueued = false;
-  let ownerDequeued = false;
-  /** The owner's rows in file order; a queued command and its typed copy are paired once all are read. */
-  const ownerRows: Array<{ at: string; text: string; id: string; one: string; source: "queued" | "typed"; fromQueue: boolean }> = [];
-  const ownerSaid = (at: string, said: string, source: "queued" | "typed", id: string, human: boolean, fromQueue = false): void => {
+  /**
+   * Each row of the owner is a message of its own, queued or typed: the same words twice are two, and a typed copy of a queued
+   * command, were Claude Code to write one, is shown twice rather than a repeated instruction left out.
+   */
+  const ownerSaid = (at: string, said: string, id: string, human: boolean): void => {
     const one = said.trim();
     // Only the wrappers Claude Code and ACP put around what is not the owner's words, by name: a message that merely begins
     // with a bracket ("[중요] ...") or a paste is the owner's.
@@ -129,7 +126,8 @@ export const parseTranscriptLines = (lines: Iterable<string>, projectId: string)
       || one.startsWith(`You are ${projectId} CTO.`) || one.startsWith(`You are ${projectId}'s CTO`) || one.startsWith("This session is being continued from a previous conversation")
       || (!human && LOOKALIKES.some((start) => one.startsWith(start))) || one.startsWith("ACP handover:")) return;
     // Kept as written, blanks at the ends of lines included.
-    ownerRows.push({ at, text: said, id, one, source, fromQueue });
+    read.owner.push({ at, text: said, id });
+    read.said.push({ at, who: "owner", text: said });
   };
   const notifications = (at: string, said: string): void => {
     for (const note of said.match(/<task-notification>[\s\S]*?<\/task-notification>/g) ?? []) {
@@ -238,8 +236,6 @@ export const parseTranscriptLines = (lines: Iterable<string>, projectId: string)
     }
     if (entry.type === "queue-operation") {
       if (entry.operation === "enqueue" && typeof entry.content === "string") channelMessages(at, entry.content);
-      if (entry.operation === "enqueue") ownerEnqueued = typeof entry.content !== "string" || entry.content === "";
-      ownerDequeued = entry.operation === "dequeue" && ownerEnqueued;
       continue;
     }
     // Queued while a turn ran: the owner's only when its origin says human (a channel or peer message is not the owner).
@@ -249,7 +245,7 @@ export const parseTranscriptLines = (lines: Iterable<string>, projectId: string)
       if (entry.attachment.origin?.kind !== "human" && entry.attachment.origin?.kind !== "peer") notifications(at, said);
       if (entry.attachment.origin?.kind !== "human") channelMessages(at, said);
       if (entry.attachment.origin?.kind === "peer") peerIn(at, said, entry.attachment.origin, entryId);
-      if (entry.attachment.origin?.kind === "human") ownerSaid(at, said, "queued", entryId, true);
+      if (entry.attachment.origin?.kind === "human") ownerSaid(at, said, entryId, true);
       continue;
     }
     if (entry.type !== "user") continue;
@@ -283,34 +279,7 @@ export const parseTranscriptLines = (lines: Iterable<string>, projectId: string)
     // A side chain's entry (a subagent's prompt) is never the owner's, nor takes in what the owner queued.
     if (entry.isSidechain === true) continue;
     const kind = entry.origin?.kind;
-    // Taken in from the queue (its own enqueue and dequeue just before): a message of its own, never a queued one's copy.
-    const fromQueue = ownerDequeued;
-    ownerDequeued = false;
-    if (entry.isMeta !== true && entry.isCompactSummary !== true && (kind === undefined || kind === "human")) ownerSaid(at, typed, "typed", entryId, kind === "human", fromQueue);
-  }
-  // Two rows are one message only when one is the queued copy of the other, and each pairs once: the same words typed twice
-  // are two answers. A typed row right before a queued one, of the same time, is its copy; else its copy follows it: the
-  // nearest after it is taken first, one before it only when none follows, so that one typed earlier is not taken for the
-  // copy of a later one. The first of a pair stands.
-  const pairedRows = new Set<number>();
-  const copies = new Set<number>();
-  for (const [i, row] of ownerRows.entries()) {
-    if (row.source !== "queued" || pairedRows.has(i)) continue;
-    const fits = (j: number): boolean => {
-      const other = ownerRows[j]!;
-      return other.source === "typed" && !other.fromQueue && !pairedRows.has(j) && other.one === row.one && Math.abs(Date.parse(other.at) - Date.parse(row.at)) <= SAME_MESSAGE_MS;
-    };
-    let copy = i > 0 && fits(i - 1) && Date.parse(ownerRows[i - 1]!.at) === Date.parse(row.at) ? i - 1 : -1;
-    for (let j = i + 1; j < ownerRows.length && copy < 0; j += 1) if (fits(j)) copy = j;
-    for (let j = i - 1; j >= 0 && copy < 0; j -= 1) if (fits(j)) copy = j;
-    if (copy < 0) continue;
-    pairedRows.add(i).add(copy);
-    copies.add(Math.max(i, copy));
-  }
-  for (const [i, row] of ownerRows.entries()) {
-    if (copies.has(i)) continue;
-    read.owner.push({ at: row.at, text: row.text, id: row.id });
-    read.said.push({ at: row.at, who: "owner", text: row.text });
+    if (entry.isMeta !== true && entry.isCompactSummary !== true && (kind === undefined || kind === "human")) ownerSaid(at, typed, entryId, kind === "human");
   }
   read.owner.sort((a, b) => a.at.localeCompare(b.at));
   read.said.sort((a, b) => a.at.localeCompare(b.at));

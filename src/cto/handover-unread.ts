@@ -8,8 +8,8 @@ import { type Transcript, parseTranscriptLines, transcriptFileLines } from "./ha
  * session's message or a timer's prompt: each of those comes back by its own way, and none is the owner's typing.
  *
  * Each message of the owner taken in uses up one waiting `enqueue`, the one nearest to it: one lost to a process that ended
- * keeps waiting with its own time, though the owner types again after the restart. A queued command and its typed copy are
- * one message (as in handover-transcript.ts), unless the typed one came by its own dequeue.
+ * keeps waiting with its own time, though the owner types again after the restart. A typed row with a queued command's words,
+ * not taken in by its own dequeue, uses up nothing: it has no wait of its own, and taking one could hide a message nobody read.
  *
  * Runs from source under Node's type stripping (handover-resume.ts, which the host provisioner imports, uses it): erasable
  * syntax and builtins only.
