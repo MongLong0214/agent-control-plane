@@ -930,7 +930,8 @@ export class BuzzChannelRelay {
     const text = neutralizeChannelText(event === undefined ? step?.text ?? JSON.stringify(row.payload ?? null) : event.content);
     const again = row.redelivered;
     // With a transcript the conversation may already hold the text and have acted on it: a notice is shown, never the text.
-    if (confirmed && again !== undefined && event !== undefined) {
+    // A new conversation that took the role over (`historyBefore`) never saw it, so it is shown the text.
+    if (confirmed && again !== undefined && event !== undefined && this.#o.historyBefore === undefined) {
       return {
         content: unansweredNotice(again.firstShownAt, roomOf(event), event.created_at),
         meta: {

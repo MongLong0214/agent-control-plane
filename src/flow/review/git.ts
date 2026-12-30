@@ -58,6 +58,10 @@ const tryGit = (cwd: string, args: string[]): string | null => {
 
 export const hasCommit = (checkout: string, rev: string): boolean => tryGit(checkout, ["cat-file", "-e", `${rev}^{commit}`]) !== null;
 
+/** A file as the commit `rev` has it; null when it has none there. */
+export const fileAt = (checkout: string, rev: string, path: string): string | null =>
+  tryGit(checkout, ["ls-tree", "--name-only", rev, "--", path])?.trim() ? tryGit(checkout, ["show", `${rev}:${path}`]) : null;
+
 /** The head commit in the checkout, fetched from `origin` (by itself, then as the pull request's head) when it is not there. */
 export const ensureHead = (checkout: string, head: string, pr: number): void => {
   if (hasCommit(checkout, head)) return;

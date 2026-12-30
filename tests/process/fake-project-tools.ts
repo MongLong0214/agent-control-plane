@@ -288,7 +288,7 @@ if (verb === "display-message") {
 }
 if (verb === "capture-pane") { try { process.stdout.write(readFileSync(join(dir, "panes", pane.pane) + ".screen", "utf8")); } catch {} process.exit(0); }
 if (verb === "send-keys") { appendFileSync(join(dir, "panes", pane.pane) + ".keys", args.at(-1) + "\\n"); wrote(); process.exit(0); }
-if (verb === "kill-session") { process.kill(pane.pid, "SIGTERM"); process.exit(0); }
+if (verb === "kill-session") { process.kill(-pane.pid, "SIGTERM"); process.exit(0); }
 process.stderr.write("fake tmux: unknown " + args.join(" ") + "\\n");
 process.exit(2);
 `;

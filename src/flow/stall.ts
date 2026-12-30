@@ -5,7 +5,7 @@ import { Role, roleKeyFor } from "../domain/types.ts";
 import { MessageKind } from "../outbox/envelope.ts";
 import type { Outbox } from "../outbox/outbox.ts";
 import { MAX_BRIEF_CHARACTERS, renderStepBrief, renderStepEssentials, type StepBriefInput } from "./brief.ts";
-import type { WorkLedger, WorkStep } from "./ledger.ts";
+import { OWNER_ROLE_KEY, type WorkLedger, type WorkStep } from "./ledger.ts";
 import { currentHolder, type RoleHolder, type StepDelivery } from "./step-delivery.ts";
 import type { SessionActivity } from "./session-activity.ts";
 
@@ -331,11 +331,21 @@ export class StallWatch {
     if (this.#runs?.running(step.id) === true) return null;
     const news = latest(step.startedAt, this.#ledger.headSeenAt(step.itemId), this.#runs?.lastEnd(step.id), step.againAt, this.#problemAt(step.id));
     if (now - news < quietMs) return null;
+    // The engine's own steps: an ask waits for the owner, who answers when he can, so only its due time speaks up; a review,
+    // run or merge is quiet only while its effect keeps failing, and the question says why.
+    if (step.roleKey === OWNER_ROLE_KEY) return null;
+    const failing = this.#db.get<{ why: string | null }>(
+      `SELECT json_extract(input_json, '$.failing') AS why FROM work_effects
+        WHERE step_id = ? AND kind IN ('review','run','merge') AND state IN ('pending','started')`,
+      [step.id],
+    )?.why;
+    if (failing === null) return null;
     const brief = this.#delivery.briefOf(step);
     if (brief === null || brief.kind === "split") return null;
     const roleKey = this.#roleOf(step, brief);
     if (roleKey === null) return null;
-    return { step, brief: brief.input, roleKey, news, quietMs: now - news };
+    const input = failing === undefined ? brief.input : { ...brief.input, problem: { text: `its ${step.node} keeps failing: ${failing}`, nodes: [] } };
+    return { step, brief: input, roleKey, news, quietMs: now - news };
   }
 
   /** Who answers for a step: a task's holder; a wait, or any other node no session holds, its project's CTO, else the CEO. */

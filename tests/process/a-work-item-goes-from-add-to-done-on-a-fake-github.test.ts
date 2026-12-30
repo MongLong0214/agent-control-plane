@@ -7,12 +7,15 @@ import Database from "better-sqlite3";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 
 import { isWithin, LIVE_STATE_ROOT } from "../helpers/live-state-root.ts";
-import type { FakeGitHub, FakePull } from "./fake-gh.ts";
+import type { MergeGitHub, MergePull } from "./fake-gh-merge.ts";
+import type { ReviewPlan } from "./fake-review-module.ts";
 
 /**
  * The whole pass against a real daemon (`agentcpd` main, its own composition) in a temporary state root, with a fake `gh`
- * first on its PATH (`fake-gh.ts`): an item goes from `work add` to done on what that GitHub shows, and the daemon is killed
- * at each node on the way. Never the live state root, its sockets, a Buzz relay or the real GitHub.
+ * first on its PATH (`fake-gh-merge.ts`) and a fake reviewer (`fake-review-module.ts`): an item goes from `work add` to merged and
+ * done on what that GitHub shows, the engine merging it, and the daemon is killed at each node on the way and in the middle of
+ * the merge. A second item changes a high-risk path and is reviewed before it merges. Never the live state root, its sockets,
+ * a Buzz relay, a model or the real GitHub.
  */
 
 const ROOT = fileURLToPath(new URL("../../", import.meta.url));
@@ -42,6 +45,7 @@ const [mode, root] = process.argv.slice(2);
 const stateRoot = join(root, ".agent-control-plane");
 const config = {
   ...defaultConfig(stateRoot),
+  ...(process.env.FAKE_REVIEWER ? { reviewModule: process.env.FAKE_REVIEWER } : {}),
   adapters: [new HeadlessRuntimeDouble(systemClock, "claude"), new StartupAdapter(systemClock, "gpt")],
   ctoPreference: { provider: "claude", model: "scripted-cto", effort: null },
 };
@@ -96,7 +100,7 @@ const stateRoot = (): Root => {
   const bin = join(root, "bin");
   mkdirSync(bin);
   const gh = join(bin, "gh");
-  writeFileSync(gh, `#!/bin/sh\ncd ${JSON.stringify(ROOT)} && exec ${JSON.stringify(process.execPath)} --import tsx ${JSON.stringify(join(ROOT, "tests/process/fake-gh.ts"))} "$@"\n`);
+  writeFileSync(gh, `#!/bin/sh\ncd ${JSON.stringify(ROOT)} && exec ${JSON.stringify(process.execPath)} --import tsx ${JSON.stringify(join(ROOT, "tests/process/fake-gh-merge.ts"))} "$@"\n`);
   chmodSync(gh, 0o755);
   const state = join(root, "gh-state.json");
   const env: NodeJS.ProcessEnv = {
@@ -105,6 +109,8 @@ const stateRoot = (): Root => {
     USER: "flow-test-owner",
     PATH: `${bin}:${process.env["PATH"] ?? ""}`,
     FAKE_GH_STATE: state,
+    FAKE_REVIEWER: join(ROOT, "tests/process/fake-review-module.ts"),
+    FAKE_REVIEW_PLAN: join(root, "review-plan.json"),
     ACP_MCP_TOKEN: "flow-test-mcp-token",
     ACP_OPERATOR_TOKEN: "flow-test-operator-token",
     ACP_OPERATOR_ACTOR: "flow-test-owner",
@@ -175,8 +181,8 @@ const query = <T>(root: string, sql: string, params: unknown[] = []): T[] => {
 };
 
 type ItemRow = { node: string; state: string; pr: number | null; evidence: string | null };
-const item = (root: string): ItemRow | undefined =>
-  query<ItemRow>(root, "SELECT node, state, pr_number AS pr, evidence FROM work_items WHERE id = 1")[0];
+const item = (root: string, id = 1): ItemRow | undefined =>
+  query<ItemRow>(root, "SELECT node, state, pr_number AS pr, evidence FROM work_items WHERE id = ?", [id])[0];
 
 const until = async (what: string, check: () => boolean, detail: () => string, timeoutMs = 60_000): Promise<void> => {
   const deadline = Date.now() + timeoutMs;
@@ -186,12 +192,15 @@ const until = async (what: string, check: () => boolean, detail: () => string, t
   }
 };
 
-const github = (state: string, pulls: FakePull[]): void => {
-  const gh: FakeGitHub = { viewer: "flow-test-owner", repositories: { "acme/widget": pulls }, runs: {} };
+const github = (state: string, pulls: MergePull[], more: Partial<MergeGitHub> = {}): void => {
+  const gh: MergeGitHub = { viewer: "flow-test-owner", repositories: { "acme/widget": pulls }, runs: {}, ...more };
   writeFileSync(state, JSON.stringify(gh));
 };
+const pulls = (state: string): MergePull[] => (JSON.parse(readFileSync(state, "utf8")) as MergeGitHub).repositories["acme/widget"]!;
+const ghCalls = (state: string): string[][] =>
+  existsSync(`${state}.calls`) ? readFileSync(`${state}.calls`, "utf8").trim().split("\n").map((line) => JSON.parse(line) as string[]) : [];
 
-const pr = (more: Partial<FakePull>): FakePull => ({
+const pr = (more: Partial<MergePull>): MergePull => ({
   number: 7, state: "OPEN", isDraft: false, mergeable: "MERGEABLE", headRefOid: "c0ffee1", headRefName: "feat/w1-login", title: "Fix the login bug",
   body: "w1", createdAt: new Date().toISOString(), author: "flow-test-owner", checks: [], ...more,
 });
@@ -202,8 +211,8 @@ const check = (conclusion: string | null) => ({
   detailsUrl: "https://github.com/acme/widget/actions/runs/1/job/1", steps: { totalCount: 4 }, checkSuite: { workflowRun: { databaseId: 1 } },
 });
 
-describe("a work item from add to done on what GitHub shows (PRD §6.6, §8, §13.1)", () => {
-  it("goes triage, build, ci, landing, end, with the daemon killed at each node", { timeout: 600_000 }, async () => {
+describe("a work item from add to done on what GitHub shows (PRD §6.6, §8, §13.1, §13.12)", () => {
+  it("goes triage, build, ci, merge, end, with the daemon killed at each node and in the middle of the merge", { timeout: 600_000 }, async () => {
     const at = stateRoot();
     expect((await run([at.runner, "seed", at.root], at.env)).stdout).toContain("seeded");
     github(at.state, []);
@@ -230,14 +239,14 @@ describe("a work item from add to done on what GitHub shows (PRD §6.6, §8, §1
     expect(item(at.root)).toMatchObject({ pr: 7, state: "open" });
     await daemon.kill();
 
-    // landing: CI passed.
-    github(at.state, [pr({ checks: [check("SUCCESS")] })]);
+    // merge: CI passed and the engine merges; the daemon is killed while gh pr merge runs.
+    github(at.state, [pr({ checks: [check("SUCCESS")] })], { mergeDelayMs: 4_000 });
     daemon = await startDaemon(at);
-    await until("w1 reaching landing", () => item(at.root)?.node === "landing", daemon.output);
+    await until("the merge asked for", () => ghCalls(at.state).some((call) => call[0] === "pr" && call[1] === "merge"), daemon.output);
+    expect(item(at.root)?.node).toBe("merge");
     await daemon.kill();
-
-    // end: the PR merged.
-    github(at.state, [pr({ state: "MERGED", checks: [check("SUCCESS")] })]);
+    // The gh the killed daemon ran merges on GitHub; the next daemon reads that before it does anything.
+    await until("GitHub merging it", () => pulls(at.state)[0]?.state === "MERGED", () => JSON.stringify(ghCalls(at.state)));
     daemon = await startDaemon(at);
     await until("w1 done", () => item(at.root)?.state === "done", daemon.output);
     const stopped = await daemon.stop();
@@ -245,15 +254,59 @@ describe("a work item from add to done on what GitHub shows (PRD §6.6, §8, §1
 
     expect(item(at.root)).toEqual({ node: "end", state: "done", pr: 7, evidence: "pr:7" });
     expect(query<{ node: string; outcome: string | null }>(at.root, "SELECT node, outcome FROM work_steps WHERE item_id = 1 ORDER BY rowid"))
-      .toEqual([{ node: "triage", outcome: "one" }, { node: "build", outcome: "ok" }, { node: "ci", outcome: "pass" }, { node: "landing", outcome: "merged" }]);
-    // Exactly one open step at every node it passed, and one notice for the owner not sent: this root has no hermes.
-    const notice = query<{ kind: string; state: string }>(at.root, "SELECT kind, state FROM work_effects");
-    expect(notice.map((row) => row.kind)).toEqual(["tell_done"]);
-    expect(["pending", "started"]).toContain(notice[0]!.state);
+      .toEqual([{ node: "triage", outcome: "one" }, { node: "build", outcome: "ok" }, { node: "ci", outcome: "pass" }, { node: "merge", outcome: "merged" }]);
+    // The engine's merge, done, and one notice for the owner not sent: this root has no hermes.
+    const effects = query<{ kind: string; state: string }>(at.root, "SELECT kind, state FROM work_effects ORDER BY id");
+    expect(effects.map((row) => row.kind)).toEqual(["merge", "tell_done"]);
+    expect(effects[0]!.state).toBe("done");
+    expect(["pending", "started"]).toContain(effects[1]!.state);
     expect(query<{ step: string }>(at.root, "SELECT json_extract(payload_json, '$.workStep') AS step FROM outbox WHERE kind = 'WORK_STEP' ORDER BY rowid").map((row) => row.step))
       .toEqual(["w1.1", "w1.2"]);
-    const calls = existsSync(`${at.state}.calls`) ? readFileSync(`${at.state}.calls`, "utf8").trim().split("\n").map((line) => JSON.parse(line) as string[]) : [];
-    expect(calls.filter((call) => call[0] === "api" && call[1] === "graphql").length).toBeGreaterThanOrEqual(5);
+    const calls = ghCalls(at.state);
+    expect(calls.filter((call) => call[0] === "pr" && call[1] === "merge")).toEqual([
+      ["pr", "merge", "7", "-R", "acme/widget", "--merge", "--match-head-commit", "c0ffee1", "--subject", "Fix the login bug", "--body", "w1"],
+    ]);
+    expect(pulls(at.state)[0]?.mergedWith).toEqual({ method: "merge", subject: "Fix the login bug", body: "w1" });
     expect(calls.filter((call) => call[0] === "run")).toEqual([]);
+  });
+
+  it("reviews a pull request that changes a high-risk path before it merges it", { timeout: 600_000 }, async () => {
+    const at = stateRoot();
+    expect((await run([at.runner, "seed", at.root], at.env)).stdout).toContain("seeded");
+    writeFileSync(join(at.root, "review-plan.json"), JSON.stringify({
+      answers: [{ verdict: "pass", findings: [{ title: "Index the new column", detail: "lookups by token scan the table", repro: null, failed: false, tail: null }] }],
+    } satisfies ReviewPlan));
+    github(at.state, []);
+    const cliEnv: NodeJS.ProcessEnv = { ...at.env, ACP_STATE_DIR: join(at.root, ".agent-control-plane") };
+    delete cliEnv["ACP_OPERATOR_TOKEN"];
+    const work = (args: string[], input?: string) => run([join(ROOT, "src/cli/agentctl.ts"), "work", ...args], cliEnv, input);
+
+    let daemon = await startDaemon(at);
+    expect((await work(["add", "sessions table", "--project", "work-test", "--request", "-"], "keep sessions in the database\n")).stdout).toContain("open step w1.1");
+    expect((await work(["done", "w1.1", "one"])).stdout).toContain("open step w1.2");
+    await daemon.kill();
+    // The PR is there and green; the daemon reads it when it starts.
+    github(at.state, [pr({ title: "Keep sessions in the database", checks: [check("SUCCESS")], files: ["src/session.ts", "src/db/migrations/0042-sessions.sql"] })]);
+    daemon = await startDaemon(at);
+    await until("w1 done", () => item(at.root)?.state === "done", () => [
+      daemon.output(),
+      JSON.stringify(query(at.root, "SELECT id, node, outcome, note FROM work_steps ORDER BY rowid")),
+      JSON.stringify(query(at.root, "SELECT step_id, kind, state FROM work_effects ORDER BY id")),
+      JSON.stringify(query(at.root, "SELECT evidence_json FROM audit_events WHERE kind = 'WORK_PROBLEM'")),
+      JSON.stringify(ghCalls(at.state).map((call) => call.slice(0, 3))),
+    ].join("\n"), 120_000);
+    await daemon.stop();
+
+    expect(query<{ node: string; outcome: string | null }>(at.root, "SELECT node, outcome FROM work_steps WHERE item_id = 1 ORDER BY rowid")).toEqual([
+      { node: "triage", outcome: "one" }, { node: "build", outcome: "ok" }, { node: "ci", outcome: "pass" }, { node: "merge", outcome: "moved" },
+      { node: "ci", outcome: "pass" }, { node: "review", outcome: "pass" }, { node: "merge", outcome: "merged" },
+    ]);
+    expect(query<{ risk: string }>(at.root, "SELECT json_extract(vars_json, '$.risk') AS risk FROM work_items WHERE id = 1")[0]?.risk).toBe("high");
+    expect(readFileSync(join(at.root, "review-plan.json.started"), "utf8").trim().split("\n")).toEqual(["w1.6 c0ffee1 previous=0"]);
+    expect(query<{ text: string }>(at.root, "SELECT json_extract(input_json, '$.text') AS text FROM work_effects WHERE kind = 'tell_cto'").map((row) => row.text))
+      .toEqual([expect.stringContaining("Index the new column: lookups by token scan the table")]);
+    expect(query<{ text: string }>(at.root, "SELECT json_extract(payload_json, '$.text') AS text FROM outbox WHERE kind = 'CTO_NOTICE'").map((row) => row.text))
+      .toEqual([expect.stringContaining("Index the new column: lookups by token scan the table")]);
+    expect(ghCalls(at.state).filter((call) => call[0] === "pr" && call[1] === "merge")).toHaveLength(1);
   });
 });

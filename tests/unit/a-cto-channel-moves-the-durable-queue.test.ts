@@ -400,6 +400,11 @@ describe("over a real admitted message", () => {
     try {
       for (const id of ["evt-m1", "evt-m2"]) await exchange(s.listener.socketPath, envelope(id, `message ${id}`));
       applyChannelReceipts(channelQueueDepsFor(s.harness.cp), s.roleKey, [emitted("evt-m1")]);
+      // The role's conversation, as a claim records it: only it (or the bound pid) makes a process this CTO's, not the folder.
+      const actor = s.harness.cp.db.get<{ actor_id: string }>("SELECT actor_id FROM assignments WHERE role_key = ? AND status = 'ACTIVE'", [s.roleKey])!.actor_id;
+      s.harness.cp.db.run("INSERT OR IGNORE INTO executor_kinds (executor_kind) VALUES ('claude-cli')");
+      s.harness.cp.db.run(`INSERT INTO actor_target_bindings (target_binding_id, target_actor_id, executor_kind, target_locator, target_locator_digest, bound_at)
+        VALUES ('tb-cto', ?, 'claude-cli', '11111111-1111-4111-8111-111111111111', 'digest-cto', ?)`, [actor, s.harness.clock.nowIso()]);
       s.harness.cp.doctor.useCtoProcessReader(processes(["claude", "--resume", "11111111-1111-4111-8111-111111111111"]));
       expect(await missed()).toEqual([]);
       s.harness.clock.advance(BUZZ_CHANNEL_MISSED_AFTER_MS + 1_000);

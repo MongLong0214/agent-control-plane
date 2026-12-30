@@ -1,0 +1,233 @@
+import { cpSync, existsSync, statSync } from "node:fs";
+import { basename, join } from "node:path";
+
+import type { Db } from "../db/database.ts";
+import { Role, roleKeyFor } from "../domain/types.ts";
+import { currentHolder } from "../flow/step-delivery.ts";
+import { MessageKind } from "../outbox/envelope.ts";
+import type { Outbox } from "../outbox/outbox.ts";
+import { bashJobsUnder } from "../cli/cto-rotation-facts.ts";
+import { roleConversation } from "./handover-notices.ts";
+import { lastWordsOf, subagentInTurn, tailOf } from "./handover-resume.ts";
+import { type Job, type TaskEnd, type Transcript, betweenTurns, endOf, jobsOf, lastSentTo, readTranscriptFile } from "./handover-transcript.ts";
+
+/**
+ * The daemon follows each CTO conversation the role moved away from (`cto_handovers`) by its transcript, never by asking
+ * it (docs/prd/FLOW_ENGINE_PRD.md §9.2 A.5, A.6):
+ *
+ *   - every subagent and background job that was open at the switch, or started after it, and ends later is told to the
+ *     role's holder once, as a `CTO_NOTICE`: which one, what it was for, its result or exit code, its last 2,000
+ *     characters and where its transcript or log is. The notice and the record of having told it are one transaction,
+ *     keyed by the job, so a daemon killed anywhere tells it once after its restart;
+ *   - once nothing of it runs (the transcript and the process tree agree that nothing does), no turn is running, and the
+ *     new CTO has had its one check or an hour has passed since the switch, its exact process (pid with the recorded start)
+ *     gets SIGTERM and its tmux session is closed. Time alone never ends a process that still runs something.
+ */
+
+export interface HandoverRow {
+  conversation: string;
+  project_id: string;
+  next_conversation: string;
+  pid: number | null;
+  start_token: string | null;
+  tmux: string | null;
+  transcript: string;
+  socket: string | null;
+  open_json: string;
+  told_json: string;
+  created_at: string;
+  moved_at: string | null;
+}
+
+export interface FollowerPorts {
+  db: Pick<Db, "get" | "all" | "run" | "tx">;
+  outbox: Pick<Outbox, "enqueue">;
+  now(): number;
+  stateDir: string;
+  startToken(pid: number): string | null;
+  /** Whether the kernel has no such pid. */
+  gone(pid: number): boolean;
+  /** `ps -A -o pid=,ppid=,etime=,command=`, or null when it cannot be read. */
+  ps(): string | null;
+  signal(pid: number, signal: "SIGTERM"): void;
+  tmux(args: readonly string[]): { status: number | null };
+  sleep(ms: number): Promise<void>;
+  report(line: string): void;
+}
+
+/** How long after the switch the old conversation is kept for the new CTO's check, when nothing of it runs. */
+export const CHECK_WAIT_MS = 60 * 60_000;
+const EXIT_WAIT_MS = 15_000;
+
+const list = (json: string): string[] => {
+  try { const value: unknown = JSON.parse(json); return Array.isArray(value) ? value.filter((one): one is string => typeof one === "string") : []; } catch { return []; }
+};
+
+/** The notice key of one end (`<job>@<end time>`) of one old conversation: what makes each end told once. */
+export const noticeKey = (conversation: string, end: string): string => `handover:${conversation}:${end}`;
+
+const copyBeside = (stateDir: string, conversation: string, path: string | null): string | null => {
+  if (path === null || !existsSync(path)) return null;
+  const to = join(stateDir, "handover", conversation, "tasks", basename(path));
+  try { cpSync(path, to, { force: true }); return to; } catch { return null; }
+};
+
+/** The text a job's end is told with. */
+export const endNoticeText = (row: HandoverRow, job: Job, end: TaskEnd | null, copied: string | null): string => {
+  const where = job.transcript ?? end?.outputFile ?? job.outputFile;
+  const last = job.transcript ? lastWordsOf(job.transcript) : where ? tailOf(where, 2_000) : null;
+  const how = end === null ? "ended with the old process, without a notification: what it finished is not known"
+    : `${end.status}${end.exitCode !== null ? ` (exit code ${end.exitCode})` : ""}`;
+  return [
+    `ACP handover: the ${job.kind} ${job.id}${job.taskId ? ` (task ${job.taskId})` : ""} of the previous conversation ${row.conversation} has ended: ${how}.`,
+    `What it was: ${job.label}`,
+    `For: ${job.purpose.replace(/\s+/g, " ").trim().slice(0, 4_000)}`,
+    ...(end?.summary ? [`Summary: ${end.summary}`] : []),
+    ...(end?.result ? [`Result:\n${end.result}`] : []),
+    ...(last ? [`Its last 2,000 characters:\n${last.slice(-2_000)}`] : []),
+    ...(where ? [`Its ${job.transcript ? "transcript" : "log"}: ${where}${copied ? ` (copied to ${copied})` : ""}`] : []),
+    "It ran in the old conversation; it is yours to act on now. Check its real result before redoing any of it.",
+  ].join("\n");
+};
+
+export class HandoverFollower {
+  readonly #ports: FollowerPorts;
+  readonly #read = new Map<string, { mtime: number; size: number; transcript: Transcript }>();
+  readonly #failed = new Map<string, string>();
+
+  constructor(ports: FollowerPorts) {
+    this.#ports = ports;
+  }
+
+  /** One pass over every conversation still finishing. Never throws: one that cannot be followed is reported and tried again. */
+  async pass(): Promise<void> {
+    let rows: HandoverRow[];
+    try {
+      rows = this.#ports.db.all<HandoverRow>("SELECT * FROM cto_handovers WHERE finished_at IS NULL ORDER BY created_at");
+    } catch (error) {
+      if (!/no such table/i.test(String((error as Error).message))) this.#ports.report(`handover: the finishing conversations could not be read: ${(error as Error).message}`);
+      return;
+    }
+    for (const row of rows) {
+      try {
+        await this.#follow(row);
+        this.#failed.delete(row.conversation);
+      } catch (error) {
+        const why = error instanceof Error ? error.message : String(error);
+        if (this.#failed.get(row.conversation) !== why) this.#ports.report(`handover: conversation ${row.conversation} could not be followed and is tried again: ${why}`);
+        this.#failed.set(row.conversation, why);
+      }
+    }
+  }
+
+  #transcript(path: string, projectId: string): Transcript | null {
+    let stat;
+    try { stat = statSync(path); } catch { return null; }
+    const seen = this.#read.get(path);
+    if (seen && seen.mtime === stat.mtimeMs && seen.size === stat.size) return seen.transcript;
+    const transcript = readTranscriptFile(path, projectId);
+    this.#read.set(path, { mtime: stat.mtimeMs, size: stat.size, transcript });
+    return transcript;
+  }
+
+  #alive(row: HandoverRow): boolean {
+    if (row.pid === null) return false;
+    const token = this.#ports.startToken(row.pid);
+    if (token !== null) return token === row.start_token;
+    return !this.#ports.gone(row.pid);
+  }
+
+  async #follow(row: HandoverRow): Promise<void> {
+    const ports = this.#ports;
+    const now = new Date(ports.now()).toISOString();
+    const roleKey = roleKeyFor(Role.PRIMARY_CTO, { projectId: row.project_id });
+    let moved = row.moved_at;
+    if (moved === null) {
+      const holder = roleConversation(ports.db, roleKey);
+      if (holder !== null && holder.toLowerCase() !== row.conversation.toLowerCase()) {
+        ports.db.run("UPDATE cto_handovers SET moved_at = ? WHERE conversation = ? AND moved_at IS NULL", [now, row.conversation]);
+        moved = now;
+      } else {
+        // The switch is under way, or failed with the old conversation still holding the role.
+        if (!this.#alive(row)) this.#finish(row, "the old process ended before the role moved");
+        return;
+      }
+    }
+    const transcript = this.#transcript(row.transcript, row.project_id);
+    const open = new Set(list(row.open_json));
+    const told = new Set(list(row.told_json));
+    const created = Date.parse(row.created_at);
+    // Open at the switch, or set going after it (started, or a subagent resumed): what the follower answers for.
+    const jobs = transcript === null ? [] : jobsOf(transcript, row.transcript)
+      .filter((job) => open.has(job.id) || lastSentTo(transcript, job) >= created);
+    const alive = this.#alive(row);
+    const ends = new Map(jobs.map((job) => [job.id, endOf(transcript!, job, subagentInTurn) ?? null]));
+    for (const job of jobs) {
+      const end = ends.get(job.id) ?? null;
+      // Once per end, not per job: a resumed subagent that ends again is told again. An end the switch already saw is not news.
+      if (end !== null && Date.parse(end.at) < created && !open.has(job.id)) continue;
+      if (end === null && alive) continue;
+      const key = end === null ? `${job.id}@gone` : `${job.id}@${end.at}`;
+      if (told.has(key)) continue;
+      if (!this.#tell(row, roleKey, job, end, told, key)) return;
+    }
+    if (!alive) {
+      this.#closeTmux(row);
+      this.#finish(row, "its process has ended");
+      return;
+    }
+    // What runs, from the transcript and the process tree together: when they disagree, it still runs.
+    const running = jobs.filter((job) => ends.get(job.id) === null);
+    const ps = ports.ps();
+    const shells = ps === null ? null : bashJobsUnder(ps, row.pid!);
+    if (running.length > 0 || shells === null || shells.length > 0) return;
+    if (transcript === null || !betweenTurns(transcript)) return;
+    const checked = row.socket !== null && transcript.peers.some((m) => m.direction === "out" && Date.parse(m.at) >= Date.parse(moved!))
+      && transcript.peers.some((m) => m.direction === "in" && Date.parse(m.at) >= Date.parse(moved!));
+    if (!checked && ports.now() - Date.parse(moved) < CHECK_WAIT_MS) return;
+    await this.#stop(row, checked ? "nothing of it runs and the new CTO has had its check" : "nothing of it runs and an hour has passed since the switch");
+  }
+
+  /** Queues the notice for the role's holder and records it told, in one transaction; false when nobody holds the role now. */
+  #tell(row: HandoverRow, roleKey: string, job: Job, end: TaskEnd | null, told: Set<string>, told1: string): boolean {
+    const ports = this.#ports;
+    const holder = currentHolder(ports.db, roleKey);
+    if (holder === null) return false;
+    const copied = copyBeside(ports.stateDir, row.conversation, job.transcript ?? end?.outputFile ?? job.outputFile);
+    const key = noticeKey(row.conversation, told1);
+    const text = endNoticeText(row, job, end, copied);
+    ports.db.tx(() => {
+      const queued = ports.outbox.enqueue({
+        idempotencyKey: key, roleKey, bindingGeneration: holder.generation, targetSessionId: holder.sessionId, runId: null,
+        kind: MessageKind.CTO_NOTICE, payload: { notice: key, text },
+      });
+      if (!queued.allowed) throw new Error(`the notice of ${job.id} could not be queued: ${queued.message}`);
+      told.add(told1);
+      ports.db.run("UPDATE cto_handovers SET told_json = ? WHERE conversation = ?", [JSON.stringify([...told]), row.conversation]);
+    });
+    return true;
+  }
+
+  /** SIGTERM to exactly the recorded process, read again right before; its exit is waited for a moment, else the next pass sees it. */
+  async #stop(row: HandoverRow, why: string): Promise<void> {
+    const ports = this.#ports;
+    if (row.pid === null || ports.startToken(row.pid) !== row.start_token) return;
+    try { ports.signal(row.pid, "SIGTERM"); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
+    for (const deadline = ports.now() + EXIT_WAIT_MS; ports.now() < deadline && this.#alive(row);) await ports.sleep(250);
+    if (this.#alive(row)) return;
+    this.#closeTmux(row);
+    this.#finish(row, why);
+  }
+
+  #closeTmux(row: HandoverRow): void {
+    if (row.tmux === null) return;
+    // A session ACP renamed or made for this conversation is closed whole; a pane of a shared session only by itself.
+    if (/^%\d+$/.test(row.tmux)) this.#ports.tmux(["kill-pane", "-t", row.tmux]);
+    else this.#ports.tmux(["kill-session", "-t", `=${row.tmux}`]);
+  }
+
+  #finish(row: HandoverRow, why: string): void {
+    this.#ports.db.run("UPDATE cto_handovers SET finished_at = ?, finish_reason = ? WHERE conversation = ? AND finished_at IS NULL",
+      [new Date(this.#ports.now()).toISOString(), why, row.conversation]);
+  }
+}

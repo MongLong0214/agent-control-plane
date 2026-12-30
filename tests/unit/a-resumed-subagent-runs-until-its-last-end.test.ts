@@ -1,0 +1,98 @@
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+import { afterAll, describe, expect, it } from "vitest";
+
+import { resumeNotice, subagentInTurn } from "../../src/cto/handover-resume.ts";
+import { endOf, jobsOf, openJobs, parseTranscript } from "../../src/cto/handover-transcript.ts";
+import { at, backgroundAgent, notification, notified, result, said, tool, transcriptLines, type Entry } from "../helpers/claude-transcript.ts";
+import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
+
+afterAll(cleanupTempDirs);
+
+/**
+ * Work the follower must never take as ended (review of #1650, from live transcripts): a subagent that ended and was sent
+ * on again with SendMessage runs until an end later than that message; a subagent whose own transcript stands inside a
+ * turn runs whatever its parent was notified; a foreground command that ran past its timeout runs on in the background.
+ */
+
+const BASE = Date.parse("2026-12-30T00:00:00Z");
+const AGENT = "a49dd917c7da7a854";
+
+const resume = (minutes: number, id: string, agent: string): Entry[] => [
+  tool(at(BASE, minutes), id, "SendMessage", { to: agent, message: "go on" }),
+  result(at(BASE, minutes), id, JSON.stringify({ success: true, message: `Resuming agent ${agent.slice(0, 7)}`, resumedAgentId: agent, pin: { id: agent, name: agent } })),
+];
+const ended = (minutes: number): Entry => notified(at(BASE, minutes), notification("toolu_agent", AGENT, "completed", 'Agent "Review" finished', "<result>done</result>\n"));
+
+const world = (entries: Entry[], subagentLast?: Entry) => {
+  const dir = tempDir("acp-resumed-");
+  const path = join(dir, "c.jsonl");
+  writeFileSync(path, transcriptLines(entries));
+  if (subagentLast) {
+    mkdirSync(join(dir, "c", "subagents"), { recursive: true });
+    writeFileSync(join(dir, "c", "subagents", `agent-${AGENT}.jsonl`), transcriptLines([subagentLast]));
+  }
+  const read = parseTranscript(transcriptLines(entries), "p");
+  return { path, read, job: () => jobsOf(read, path).find((job) => job.taskId === AGENT)! };
+};
+
+describe("a subagent sent on again", () => {
+  it("that ended and was resumed is running and the only thing open at the switch", () => {
+    const w = world([...backgroundAgent(at(BASE, 0), "toolu_agent", AGENT, "Review", "review it"), ended(5), ...resume(10, "toolu_sm1", AGENT), said(at(BASE, 11), "sent")]);
+    expect(endOf(w.read, w.job())).toBeUndefined();
+    expect(openJobs(w.read, w.path).map((job) => job.taskId)).toEqual([AGENT]);
+  });
+
+  it("resumed twice ends only with the end after the second message, and each end is its own", () => {
+    const entries = [...backgroundAgent(at(BASE, 0), "toolu_agent", AGENT, "Review", "review it"), ended(5), ...resume(10, "toolu_sm1", AGENT), ended(15), ...resume(20, "toolu_sm2", AGENT)];
+    expect(endOf(world(entries).read, world(entries).job())).toBeUndefined();
+    const done = world([...entries, ended(25)]);
+    expect(endOf(done.read, done.job())?.at).toBe(at(BASE, 25));
+  });
+
+  it("addressed while it still runs (its message queued for its next round) is not ended by an earlier notice", () => {
+    const w = world([...backgroundAgent(at(BASE, 0), "toolu_agent", AGENT, "Review", "review it"), ended(5),
+      tool(at(BASE, 6), "toolu_sm", "SendMessage", { to: "reviewer-name", message: "also this" }),
+      result(at(BASE, 6), "toolu_sm", JSON.stringify({ success: true, message: `Message queued for delivery to ${AGENT} at its next tool round.` }))]);
+    expect(endOf(w.read, w.job())).toBeUndefined();
+  });
+
+  it("whose own transcript stands inside a turn runs, whatever its parent was notified", () => {
+    const entries = [...backgroundAgent(at(BASE, 0), "toolu_agent", AGENT, "Review", "review it"), ended(5)];
+    const inTurn = world(entries, tool(at(BASE, 6), "toolu_x", "Bash", { command: "make" }));
+    expect(subagentInTurn(inTurn.job())).toBe(true);
+    expect(endOf(inTurn.read, inTurn.job(), subagentInTurn)).toBeUndefined();
+    const done = world(entries, said(at(BASE, 5), "finished"));
+    expect(endOf(done.read, done.job(), subagentInTurn)?.at).toBe(at(BASE, 5));
+  });
+
+  it("a resumed subagent the previous process left running is in the resume notice", () => {
+    const w = world([...backgroundAgent(at(BASE, 0), "toolu_agent", AGENT, "Review", "review it"), ended(5), ...resume(10, "toolu_sm1", AGENT)]);
+    expect(resumeNotice(w.path, "p")).toContain(`subagent toolu_agent (task ${AGENT}): Review`);
+  });
+});
+
+describe("a command moved to the background", () => {
+  const moved = (text: string): Entry[] => [
+    tool(at(BASE, 0), "toolu_build", "Bash", { command: "pnpm build", description: "Build" }),
+    result(at(BASE, 10), "toolu_build", text),
+  ];
+
+  it("past its timeout, or moved aside while it ran, is a job that runs until its notice", () => {
+    for (const text of [
+      "$ tsc\nCommand did not complete within its 600s timeout and was moved to the background (ID: b71evlrg9). Output is being written to: /tmp/x/tasks/b71evlrg9.output. You will be notified when it completes.",
+      "Command was moved to the background (ID: b71evlrg9) after running for 180s. Output is being written to: /tmp/x/tasks/b71evlrg9.output. You will be notified when it completes.",
+    ]) {
+      const read = parseTranscript(transcriptLines(moved(text)), "p");
+      expect(openJobs(read, "/t/c.jsonl").map((job) => [job.kind, job.taskId, job.outputFile])).toEqual([["bash", "b71evlrg9", "/tmp/x/tasks/b71evlrg9.output"]]);
+      const done = parseTranscript(transcriptLines([...moved(text), notified(at(BASE, 12), notification("toolu_build", "b71evlrg9", "completed", 'Background command "Build" completed (exit code 0)'))]), "p");
+      expect(openJobs(done, "/t/c.jsonl")).toEqual([]);
+    }
+  });
+
+  it("is not read from a command's output that quotes the sentence", () => {
+    const read = parseTranscript(transcriptLines(moved("   3 was moved to the background (ID: b71evlrg9). Output is being written to: /tmp/x/tasks/b71evlrg9.output.")), "p");
+    expect(openJobs(read, "/t/c.jsonl")).toEqual([]);
+  });
+});
