@@ -29,6 +29,8 @@ export interface StepBriefInput {
   step: { id: string; node: string };
   item: { id: number; title: string; projectId: string; flow: string; vars: Record<string, unknown>; pr: number | null; createdAt: string };
   projectName: string;
+  /** Lines under the step's name: the repository and its checkout when not the project's own, a flow that stands in. */
+  where?: readonly string[];
   /** The node's declared values, `in` first; empty for a node the flow no longer has. */
   declared: { in: readonly string[]; maybe: readonly string[] };
   /** The node's outcomes, for the command lines when the brief names none. */
@@ -99,9 +101,10 @@ const spent = (from: string, now: string): string => {
   return days > 0 ? `${days}d ${hours}h` : hours > 0 ? `${hours}h ${rest}m` : `${rest}m`;
 };
 
-const headOf = ({ step, item, projectName }: StepBriefInput): string => [
+const headOf = ({ step, item, projectName, where = [] }: StepBriefInput): string => [
   `[work step ${step.id}] ${item.title}`,
   `project ${projectName} (${item.projectId}) · flow ${item.flow} · node ${step.node}`,
+  ...where,
 ].join("\n");
 
 /** The brief's finishing lines, or the command lines for the node's outcomes when it has none. */

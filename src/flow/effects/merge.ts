@@ -21,7 +21,7 @@ const METHODS: readonly MergeMethod[] = ["merge", "squash", "rebase"];
 export const mergeHandler = ({ db, ledger, settings, github }: {
   db: Pick<Db, "get">;
   ledger: Pick<WorkLedger, "get">;
-  settings: (checkout: string) => WorkSettings;
+  settings: (repositoryId: string) => WorkSettings;
   github: EngineGitHub;
 }): EffectHandler => ({
   async run(effect: EngineEffect, signal: AbortSignal): Promise<EffectOutcome> {
@@ -43,7 +43,7 @@ export const mergeHandler = ({ db, ledger, settings, github }: {
     if (pull.state === "MERGED") return merged(pull);
     if (!effect.stepOpen || !stillOpen()) return { settle: { kept: { skipped: "the step closed before the merge" } } };
     if (pull.mergeable === "CONFLICTING") return result("conflict", `${where} conflicts with ${pull.baseRefName}`, pull.headRefOid);
-    const project = settings(repo.checkout);
+    const project = settings(effect.repositoryId!);
     if (passed !== null && pull.headRefOid !== passed) {
       return result("moved", `${pull.headRefOid} was pushed after ${passed} passed, so it was not merged`, pull.headRefOid);
     }

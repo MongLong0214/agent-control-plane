@@ -105,7 +105,11 @@ export class StepDelivery {
    * What a holder is shown of `step` and the role that holder is asked through: the step's role, or, for a step that cannot
    * go on as it is (`problem`), the project's CTO or the CEO. Null for a step whose item is gone.
    */
-  briefOf(step: WorkStep & { projectId: string }): { roleKey: string | null; problem: boolean; kind: string | null; nodes: string[]; input: StepBriefInput } | null {
+  briefOf(step: WorkStep & { projectId: string }): {
+    roleKey: string | null; problem: boolean; kind: string | null; nodes: string[]; input: StepBriefInput;
+    /** The line a step says when it is the first shown while its repository's own flows are unread (`FlowLookup.unread`). */
+    unread(): string | null;
+  } | null {
     const item = this.#ledger.get(step.itemId);
     if (!item) return null;
     const lookup = this.#flows.flowFor(step.projectId, item.flow, item.repositoryId);
@@ -119,7 +123,9 @@ export class StepDelivery {
       : this.#db.get("SELECT 1 FROM assignments WHERE role_key = ? LIMIT 1", [ctoKey]) ? ctoKey : roleKeyFor(Role.CEO);
     const task = node?.kind === "task" ? node : null;
     const engine = this.#engineVars(item.id);
+    const other = otherRepository(this.#db, item);
     return {
+      unread: () => (lookup.ok ? lookup.unread?.(step.id) ?? null : null),
       roleKey,
       problem: problem !== null,
       kind: node?.kind ?? null,
@@ -128,6 +134,7 @@ export class StepDelivery {
         step: { id: step.id, node: step.node },
         item: { id: item.id, title: item.title, projectId: item.projectId, flow: item.flow, vars: item.vars, pr: item.pr, createdAt: item.createdAt },
         projectName: this.#db.get<{ name: string }>("SELECT name FROM projects WHERE project_id = ?", [item.projectId])?.name ?? item.projectId,
+        where: other === null ? [] : [`repository ${other.name} · checkout ${other.checkout}`],
         declared: { in: task?.in ?? [], maybe: task?.maybe ?? [] },
         outcomes: task === null ? [] : Object.keys(task.next),
         brief: lookup.ok && problem === null ? lookup.brief(step.node)?.text ?? null : null,
@@ -151,7 +158,8 @@ export class StepDelivery {
     if (holder === null || this.#addressed(step.id, holder, problem)) return null;
 
     const item = brief.input.item;
-    const text = renderStepBrief(brief.input);
+    const unread = brief.unread();
+    const text = renderStepBrief(unread === null ? brief.input : { ...brief.input, where: [...(brief.input.where ?? []), unread] });
     const payload = { workStep: step.id, item: `w${item.id}`, project: item.projectId, node: step.node, text };
     const key = workStepKey(step.id, holder.generation, holder.sessionId, problem);
     return this.#db.tx(() => {
@@ -227,6 +235,22 @@ export class StepDelivery {
     });
   }
 }
+
+/**
+ * An item's repository and its checkout when it is not its project's own (the first registered primary one), so whoever
+ * does the work knows where; null otherwise.
+ */
+export const otherRepository = (db: Pick<Db, "get">, item: { projectId: string; repositoryId: string | null }): { name: string; checkout: string } | null => {
+  if (item.repositoryId === null) return null;
+  const own = db.get<{ repository_id: string }>(
+    `SELECT repository_id FROM repositories WHERE project_id = ? AND repository_role = 'primary' AND retired_at IS NULL AND registration = 'REGISTERED'
+      ORDER BY created_at, repository_id LIMIT 1`,
+    [item.projectId],
+  );
+  if (own?.repository_id === item.repositoryId) return null;
+  const row = db.get<{ identity: string; checkout_path: string }>("SELECT identity, checkout_path FROM repositories WHERE repository_id = ?", [item.repositoryId]);
+  return row ? { name: row.identity.replace(/^github:/u, ""), checkout: row.checkout_path } : null;
+};
 
 /** The outcome by which a task hands its PR to ci, or null. */
 const leadsToCi = (flow: Flow, next: Record<string, string>): string | null =>

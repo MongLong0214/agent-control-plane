@@ -993,7 +993,7 @@ export class ControlPlane {
         audit: this.audit,
         ledger: this.work,
         flows: this.flows,
-        settings: (projectId) => this.workSettings.forProject(projectId),
+        settings: (repositoryId) => this.workSettings.forRepository(repositoryId),
         delivery: afterWrite,
         github: config.ghProgram === undefined ? null : new GhGitHub(execGh(config.ghProgram)),
         tips: config.ghProgram === undefined ? null : ghTipReader(execGh(config.ghProgram)),
@@ -1022,7 +1022,7 @@ export class ControlPlane {
       });
       this.issueCloser = new IssueCloser({ ledger: this.work, gh: config.ghProgram === undefined ? null : execGh(config.ghProgram) });
       this.workEffects = createEngineEffects({
-        db: this.db, ledger: this.work, settings: (checkout) => this.workSettings.forCheckout(checkout), stateDir,
+        db: this.db, ledger: this.work, settings: (repositoryId) => this.workSettings.forRepository(repositoryId), stateDir,
         ghProgram: config.ghProgram, hermesProgram: () => this.engineSettings.current().hermes, reviewer: config.reviewModule, outbox: this.outbox,
         afterSettle: (steps) => {
           afterWrite.deliverOpenSteps();

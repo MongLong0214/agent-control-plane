@@ -9,7 +9,7 @@ import type { Db } from "../db/database.ts";
 import type { BoardSource } from "./board-canvas.ts";
 import { OWNER_ROLE_KEY, type WorkItem, type WorkLedger } from "./ledger.ts";
 import type { PrReader } from "./pr-reader.ts";
-import type { StepDelivery } from "./step-delivery.ts";
+import { otherRepository, type StepDelivery } from "./step-delivery.ts";
 import type { WorkRuns } from "./work-runs.ts";
 
 /**
@@ -29,7 +29,7 @@ const issue = z.number().int().positive();
 
 const requests = {
   "work.add": z.object({
-    title: text, project: text, flow: text.optional(), due: text.optional(), request: text.optional(), repo: repo.optional(),
+    title: text, project: text.optional(), flow: text.optional(), due: text.optional(), request: text.optional(), repo: repo.optional(),
     goal: text.optional(), goalDue: text.optional(), issue: issue.optional(), set: z.record(z.string(), z.unknown()).optional(),
   }).strict(),
   "work.plan": z.object({
@@ -123,8 +123,11 @@ export class WorkService {
   #dispatch(method: WorkMethod, p: Record<string, unknown>): Decision<unknown> {
     const handlers: Record<WorkMethod, () => Decision<unknown>> = {
       "work.add": () => {
-        const project = this.#project(p["project"] as string);
-        if (!project.allowed) return project;
+        // A project item's title is the new project's name; the ledger registers a project that is not there yet.
+        const ref = (p["project"] as string | undefined) ?? (p["flow"] === "project" ? p["title"] as string : undefined);
+        if (ref === undefined) return deny(ReasonCode.INVALID_ARGUMENT, "project: work add needs a project");
+        const project = this.#project(ref);
+        if (!project.allowed && !(p["flow"] === "project" && project.reasonCode === ReasonCode.NOT_FOUND)) return project;
         let repositoryId: string | undefined;
         if (p["repo"] !== undefined) {
           const repo = this.#repository(p["repo"] as string);
@@ -132,7 +135,7 @@ export class WorkService {
           repositoryId = repo.value;
         }
         return this.#ledger.add({
-          projectId: project.value,
+          projectId: project.allowed ? project.value : ref,
           title: p["title"] as string,
           request: (p["request"] as string | undefined) ?? (p["title"] as string),
           ...(p["flow"] === undefined ? {} : { flow: p["flow"] as string }),
@@ -234,6 +237,7 @@ export class WorkService {
       pr: item.pr,
       due: item.dueAt,
       updatedAt: item.updatedAt,
+      ...this.#where(item),
     })));
   }
 
@@ -247,6 +251,7 @@ export class WorkService {
     return allow(ReasonCode.OK, {
       item: `w${item.id}`,
       project: item.projectId,
+      ...this.#where(item),
       title: item.title,
       flow: item.flow,
       node: item.node,
@@ -373,6 +378,12 @@ export class WorkService {
     } catch (error) {
       process.stderr.write(`work: the read after a write could not be asked for and the periodic read makes it: ${error instanceof Error ? error.message : String(error)}\n`);
     }
+  }
+
+  /** `repository` and `checkout` for an item of a repository that is not its project's own; nothing otherwise. */
+  #where(item: WorkItem): { repository?: string; checkout?: string } {
+    const other = otherRepository(this.#db, item);
+    return other === null ? {} : { repository: other.name, checkout: other.checkout };
   }
 
   /** A registered GitHub repository by `owner/name`, whichever project it belongs to. */

@@ -90,7 +90,7 @@ const world = async () => {
     const ledger = ledgerFor ? ledgerFor(plain) : plain;
     const delivery = new StepDelivery({ db, clock, outbox: core.outbox, ledger: plain, flows });
     const reader = new PrReader({
-      db, clock, audit, ledger, flows, settings: (id) => settings.forProject(id), delivery, github: new GhGitHub(exec),
+      db, clock, audit, ledger, flows, settings: (id) => settings.forRepository(id), delivery, github: new GhGitHub(exec),
       onProblem: (problem) => problems.push(problem),
     });
     const service = new WorkService({ db, audit, ledger: plain, delivery, reader });

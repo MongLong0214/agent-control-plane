@@ -15,8 +15,8 @@ import { EffectRunner, type EffectHandler } from "./runner.ts";
 export const createEngineEffects = ({ db, ledger, settings, stateDir, ghProgram, hermesProgram, reviewer, github, outbox, afterSettle, more = {} }: {
   db: Db;
   ledger: WorkLedger;
-  /** The work settings of a checkout (`ProjectSettings.forCheckout`). */
-  settings: (checkout: string) => WorkSettings;
+  /** The work settings of a repository, by its id (`ProjectSettings.forRepository`). */
+  settings: (repositoryId: string) => WorkSettings;
   stateDir: string;
   /** No `gh` (and no `github`) merges and reviews nothing: a control plane that is not the daemon's has none to run. */
   ghProgram?: string | undefined;

@@ -6,6 +6,7 @@ import { ReasonCode } from "../core/reason-codes.ts";
 import type { AuditLog } from "../db/audit.ts";
 import type { Db } from "../db/database.ts";
 import { Role, roleKeyFor } from "../domain/types.ts";
+import { registerProjectWithoutRepository } from "../project/project-id.ts";
 import { advance, type Advance, type Input, type ItemState, type Verdict } from "./advance.ts";
 import { nodeOf } from "./flow-file.ts";
 import { ENGINE_VARS_KEY, type FlowLookup } from "./flow-source.ts";
@@ -78,6 +79,7 @@ export interface WorkEffect {
 }
 
 export interface AddInput {
+  /** For the `project` flow, a project of this name is registered without a repository when there is none. */
   projectId: string;
   title: string;
   request: string;
@@ -295,9 +297,8 @@ export class WorkLedger {
       }
       if (input.title.trim() === "") refuse(ReasonCode.INVALID_ARGUMENT, "an item needs a title");
       if (input.request.trim() === "") refuse(ReasonCode.INVALID_ARGUMENT, "an item needs a request");
-      if (!this.#db.get("SELECT 1 FROM projects WHERE project_id = ?", [input.projectId])) {
-        refuse(ReasonCode.NOT_FOUND, `there is no project ${input.projectId}`);
-      }
+      const flowName = input.flow ?? "code";
+      const projectId = this.projectOf(input.projectId, flowName);
       if (input.dueAt !== undefined && Number.isNaN(Date.parse(input.dueAt))) {
         refuse(ReasonCode.INVALID_ARGUMENT, `due ${input.dueAt} is not a time; give an ISO 8601 time`);
       }
@@ -309,17 +310,16 @@ export class WorkLedger {
       if (pr !== undefined && !(Number.isSafeInteger(pr) && pr > 0)) {
         refuse(ReasonCode.INVALID_ARGUMENT, "pr must be a positive integer");
       }
-      const repositoryId = input.repositoryId ?? this.primaryRepository(input.projectId);
+      const repositoryId = input.repositoryId ?? this.primaryRepository(projectId);
       if (input.repositoryId !== undefined && !this.#db.get("SELECT 1 FROM repositories WHERE repository_id = ?", [input.repositoryId])) {
         refuse(ReasonCode.NOT_FOUND, `there is no repository ${input.repositoryId}`);
       }
-      const flowName = input.flow ?? "code";
-      const lookup = this.flowFor(input.projectId, flowName, repositoryId);
+      const lookup = this.flowFor(projectId, flowName, repositoryId);
       // A pull request already made is written down where the engine follows it: at ci, when the flow has one.
       const at = input.at ?? (pr !== undefined && input.set !== undefined && nodeOf(lookup.flow, "ci") ? "ci" : lookup.flow.start);
       if (!nodeOf(lookup.flow, at)) refuse(ReasonCode.INVALID_ARGUMENT, `${at} is not a node of flow ${flowName}`);
       const id = this.insertItem({
-        projectId: input.projectId,
+        projectId,
         splitStep: null,
         flow: flowName,
         at,
@@ -330,7 +330,7 @@ export class WorkLedger {
         declared,
         origin: input.origin ?? null,
         dueAt: input.dueAt === undefined ? null : new Date(input.dueAt).toISOString(),
-        ...this.roadmapFields(input.projectId, input),
+        ...this.roadmapFields(projectId, input),
       });
       this.apply(id, { type: "open" });
       return allow(ReasonCode.OK, this.view(id));
@@ -571,6 +571,22 @@ export class WorkLedger {
       if ((engine["seen"] as Partial<SeenHead> | undefined)?.head === head) return;
       const seen: SeenHead = { head, at: this.#clock.nowIso() };
       this.#db.run("UPDATE work_items SET vars_json = ? WHERE id = ?", [JSON.stringify({ ...vars, [ENGINE_VARS_KEY]: { ...engine, seen } }), id]);
+    });
+  }
+
+  /**
+   * Where an open step that leads to ci starts from, as the reader judged it from commit times (§6.6): `head`, so only
+   * another one ends it, or none, so the next one seen does. No transition; nothing when `step` is not open.
+   */
+  startHead(step: string, head: string | null): void {
+    const id = stepItemOf(step);
+    if (id === null) return;
+    this.#db.tx(() => {
+      const row = this.row(id);
+      if (!row || this.openStepRow(id)?.id !== step) return;
+      const vars = JSON.parse(row.vars_json) as Record<string, unknown>;
+      const engine = (vars[ENGINE_VARS_KEY] ?? {}) as Record<string, unknown>;
+      this.#db.run("UPDATE work_items SET vars_json = ? WHERE id = ?", [JSON.stringify({ ...vars, [ENGINE_VARS_KEY]: { ...engine, head, unseen: false } }), id]);
     });
   }
 
@@ -980,7 +996,8 @@ export class WorkLedger {
       if (stepId === undefined) throw new Error(`w${id} has an effect ${effect.kind} and no step it came from`);
       // What the item's children merged goes with the news of its end, done or dropped.
       const merged = effect.step === undefined ? this.childrenMerged(id) : [];
-      const effectInput = merged.length > 0 ? { ...effect.input, merged } : effect.input;
+      const told = effect.kind === "tell_dropped" && row.flow === "project" ? this.projectLeft(row.project_id, item.vars, effect.input) : effect.input;
+      const effectInput = merged.length > 0 ? { ...told, merged } : told;
       this.#db.run("INSERT INTO work_effects (step_id, kind, input_json, at) VALUES (?, ?, ?, ?)", [
         stepId,
         effect.kind,
@@ -1356,6 +1373,38 @@ export class WorkLedger {
        SELECT pr_number FROM work_items WHERE id IN (SELECT id FROM below) AND state = 'done' AND evidence = 'pr:' || pr_number ORDER BY id`,
       [id],
     ).map((row) => row.pr_number);
+  }
+
+  /** A dropped project item takes nothing down: the owner is told, with the reason, what stays as it was. */
+  private projectLeft(projectId: string, vars: Record<string, unknown>, input: Record<string, unknown>): Record<string, unknown> {
+    const repositories = this.#db.all<{ identity: string; checkout_path: string }>(
+      "SELECT identity, checkout_path FROM repositories WHERE project_id = ? AND retired_at IS NULL ORDER BY created_at", [projectId]);
+    const cto = this.#db.get<{ session_uuid: string; buzz_address: string }>(
+      "SELECT session_uuid, buzz_address FROM canonical_session_entitlements WHERE project_id = ? AND revoked_at IS NULL", [projectId]);
+    const left = [
+      ...repositories.map((one) => `저장소 ${one.identity.replace(/^github:/u, "")} (${one.checkout_path})`),
+      ...(cto ? [`CTO 대화 ${cto.session_uuid}, Buzz 방 ${cto.buzz_address}`] : []),
+    ];
+    const said = typeof input["why"] === "string" && input["why"].trim() !== "" ? [input["why"]] : [];
+    // Before cto create the ledger knows of no repository; one project create made is on GitHub under the file's name.
+    const file = typeof vars["project_file"] === "string" ? ` 프로젝트 파일 ${vars["project_file"]}의 저장소가 GitHub에 있다면 그것도 남아 있습니다.` : "";
+    const what = left.length > 0 ? `남겨 둔 것: ${left.join(", ")}.` : `등록된 저장소와 CTO는 없습니다.${file}`;
+    return { ...input, why: [...said, what].join(" · ") };
+  }
+
+  /**
+   * The item's project. A `project` item comes before its project has a repository, usually before the project: one named
+   * by `ref` that is not there is registered here without a repository, and `cto create` registers the repository later.
+   */
+  private projectOf(ref: string, flow: string): string {
+    if (this.#db.get("SELECT 1 FROM projects WHERE project_id = ?", [ref])) return ref;
+    if (flow !== "project") return refuse(ReasonCode.NOT_FOUND, `there is no project ${ref}`);
+    const named = this.#db.all<{ project_id: string }>("SELECT project_id FROM projects WHERE name = ? AND retired_at IS NULL", [ref]);
+    if (named.length > 1) refuse(ReasonCode.INVALID_ARGUMENT, `${named.length} projects are named ${ref}; give its id`);
+    if (named.length === 1) return named[0]!.project_id;
+    const projectId = registerProjectWithoutRepository(this.#db, ref, this.#clock.nowIso());
+    this.#audit.record({ kind: "PROJECT_REGISTERED", projectId, evidence: { name: ref, repository: null } });
+    return projectId;
   }
 
   private primaryRepository(projectId: string): string | null {
