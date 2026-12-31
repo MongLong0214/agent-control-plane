@@ -172,6 +172,9 @@ export const createCto = async (file: ProjectFile, notes: string, io: CtoCreateI
 
     // The Buzz identity: its key at its path, its public half derived from it, admitted at the relay.
     const identityName = `cto-${projectId}`;
+    // What people read, the room, the profile and the session's name: the repository's name when the id is a made-up one, as
+    // for a project whose title is not Latin.
+    const label = projectId.startsWith("prj_") ? file.name.toLowerCase() : projectId;
     const keyFile = keyFileOf(projectId);
     if (!existsSync(keyFile)) writeWhole(keyFile, `${Buffer.from(generateSecretKey()).toString("hex")}\n`);
     const secret = readFileSync(keyFile, "utf8").trim();
@@ -193,23 +196,23 @@ export const createCto = async (file: ProjectFile, notes: string, io: CtoCreateI
         throw new StepFailed("ACP_BUZZ_ADMISSION_COMMAND is not a JSON list of strings");
       }
       must(run, admission[0]!, [...admission.slice(1), "--pubkey", pubkey, "--role", "member"]);
-      buzz(["users", "set-profile", "--name", identityName]);
+      buzz(["users", "set-profile", "--name", `cto-${label}`]);
       say(`identity: ${identityName} ${pubkey} admitted at the relay`);
 
       // The room: named after the project, found by this key's membership.
       const ours = (): Room[] => {
-        const rooms = buzz(["channels", "search", "--query", projectId, "--exact"]);
+        const rooms = buzz(["channels", "search", "--query", label, "--exact"]);
         if (!Array.isArray(rooms)) throw new StepFailed("buzz channels search did not answer with a list");
-        return (rooms as Room[]).filter((room) => room.name === projectId
+        return (rooms as Room[]).filter((room) => room.name === label
           && (buzz(["channels", "members", "--channel", roomIdOf(room)]) as Member[]).some((member) => member.pubkey === pubkey));
       };
       let rooms = ours();
       if (rooms.length === 0) {
-        buzz(["channels", "create", "--name", projectId, "--type", "stream", "--visibility", "private"]);
+        buzz(["channels", "create", "--name", label, "--type", "stream", "--visibility", "private"]);
         rooms = ours();
-        say(`room: made ${projectId}`);
+        say(`room: made ${label}`);
       }
-      if (rooms.length !== 1) throw new StepFailed(`${identityName} is in ${rooms.length} rooms named ${projectId}: ${rooms.map(roomIdOf).join(", ")}; archive all but one`);
+      if (rooms.length !== 1) throw new StepFailed(`${identityName} is in ${rooms.length} rooms named ${label}: ${rooms.map(roomIdOf).join(", ")}; archive all but one`);
       roomId = roomIdOf(rooms[0]!);
     }
     // The owner and the CEO in the room, on every run: the CEO the ledger names now, so a change of CEO is repaired too.
@@ -380,7 +383,7 @@ export const createCto = async (file: ProjectFile, notes: string, io: CtoCreateI
       launchId = randomUUID();
       const plan: Launcher = {
         tmux: session, cwd: checkout, claude, keyFile, roomId,
-        resume: [first ? "--session-id" : "--resume", uuid, ...ctoModelArgs(), "--name", `${projectId} CTO`, "--remote-control", `${projectId} CTO`,
+        resume: [first ? "--session-id" : "--resume", uuid, ...ctoModelArgs(), "--name", `${label} CTO`, "--remote-control", `${label} CTO`,
           "--messaging-socket-path", join(stateDir, `cc-session-${projectId}.sock`), "--permission-mode", "bypassPermissions", ...(first ? [prompt] : [])],
         launchId,
       };

@@ -263,8 +263,10 @@ issues:
     daemon = await startDaemon(w, killing);
   };
 
-  const added = await work(["add", "widget", "--flow", "project", "--request", "a word counter"]);
+  const added = await work(["add", "단어 세기", "--flow", "project", "--request", "a word counter"]);
   expect(added.stdout, added.stderr).toContain("w1 open at brief");
+  // The item's title is the owner's own words; the file names the repository. One project all the same: the item's.
+  const [{ project_id: project }] = w.query<{ project_id: string }>("SELECT project_id FROM projects") as [{ project_id: string }];
   await restart();
   // The CEO writes the project file.
   const brief = await work(["done", openStep()!, "ok", "--set", `project_file=${w.file}`]);
@@ -276,7 +278,7 @@ issues:
   await restart();
   await until("w1 at base", () => item()?.node === "base", detail, 300_000);
   await restart();
-  const first = (): Array<{ target_session_id: string; step: string }> => w.query("SELECT target_session_id, json_extract(payload_json, '$.workStep') AS step FROM outbox WHERE role_key = 'PRIMARY_CTO:widget' AND kind = 'WORK_STEP'");
+  const first = (): Array<{ target_session_id: string; step: string }> => w.query(`SELECT target_session_id, json_extract(payload_json, '$.workStep') AS step FROM outbox WHERE role_key = 'PRIMARY_CTO:${project}' AND kind = 'WORK_STEP'`);
   await until("the CTO's first step", () => first().length > 0, detail, 120_000);
 
   // One repository, one CTO, one room, the first step told to that CTO, and nothing made twice.
@@ -286,13 +288,13 @@ issues:
   expect(Object.keys(gh.repos)).toEqual(["acme/widget"]);
   const repo = gh.repos["acme/widget"]!;
   expect([repo.labels.length, repo.milestones.length, repo.issues.length, repo.rulesets.length, repo.default_branch]).toEqual([1, 1, 1, 1, "dev"]);
-  expect(w.query("SELECT project_id FROM projects")).toEqual([{ project_id: "widget" }]);
-  const [repository] = w.query<{ repository_id: string }>("SELECT repository_id FROM repositories WHERE project_id = 'widget'");
+  expect(w.query("SELECT project_id FROM projects")).toEqual([{ project_id: project }]);
+  const [repository] = w.query<{ repository_id: string }>(`SELECT repository_id FROM repositories WHERE project_id = '${project}'`);
   expect(w.query("SELECT 1 FROM repositories")).toHaveLength(1);
   expect(item()).toEqual({ node: "base", state: "open", repository_id: repository!.repository_id });
   const bindings = w.query<{ session_uuid: string; buzz_actor_id: string; buzz_address: string }>("SELECT session_uuid, buzz_actor_id, buzz_address FROM canonical_session_entitlements");
   expect(bindings).toHaveLength(1);
-  const cto = w.query<{ session_id: string }>("SELECT session_id FROM assignments WHERE role_key = 'PRIMARY_CTO:widget' AND status = 'ACTIVE'");
+  const cto = w.query<{ session_id: string }>(`SELECT session_id FROM assignments WHERE role_key = 'PRIMARY_CTO:${project}' AND status = 'ACTIVE'`);
   expect(cto).toHaveLength(1);
   const buzz = JSON.parse(readFileSync(join(w.root, "buzz.json"), "utf8")) as { channels: Array<{ channel_id: string; name: string }>; admitted: string[] };
   expect(buzz.channels.filter((one) => one.name === "widget").map((one) => one.channel_id)).toEqual([bindings[0]!.buzz_address]);

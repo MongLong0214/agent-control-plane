@@ -145,7 +145,7 @@ export const runHandler = ({ db, stateDir, liveness = probeSessionLiveness, star
     writeFileSync(markerOf(effect.stepId), JSON.stringify(marker));
     try {
       // Its own PATH, where agentctl, pnpm and the owner's other tools are: not the daemon's short one.
-      await start({ stateDir, socketPath: join(stateDir, "agentcpd.work.sock"), step: effect.stepId, argv, cwd, env: projectEnv(), id });
+      await start({ stateDir, socketPath: join(stateDir, "agentcpd.work.sock"), step: effect.stepId, argv, cwd, env: { ...projectEnv(), ACP_WORK_PROJECT: effect.projectId }, id });
     } catch (error) {
       rmSync(markerOf(effect.stepId), { force: true });
       return { fail: `${argv[0]} could not be started: ${error instanceof Error ? error.message : String(error)}` };
