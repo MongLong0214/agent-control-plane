@@ -46,7 +46,7 @@ const setup = (pull: Partial<MergePull> = {}, more: Partial<MergeGitHub> = {}) =
   return {
     world, gh, calls, runner,
     pull: () => gh.repositories["acme/widget"]![0]!,
-    merges: () => calls.filter((call) => call[0] === "pr" && call[1] === "merge"),
+    merges: () => calls.filter((call) => call[0] === "api" && call[2] === "PUT"),
     beforeEachCall: (hook: ((args: readonly string[]) => void) | null) => { before = hook; },
   };
 };
@@ -54,13 +54,14 @@ const setup = (pull: Partial<MergePull> = {}, more: Partial<MergeGitHub> = {}) =
 const nodes = (world: EngineWorld, id: number) => world.steps(id).map((step) => [step.node, step.outcome]);
 
 describe("the merge step", () => {
-  it("merges the head CI passed, with --match-head-commit and the pull request's own title and body, and reads the result back", async () => {
+  it("merges the head CI passed by one REST request, with its sha and the pull request's own title and body, and reads the result back", async () => {
     const t = setup();
     const item = toMerge(t.world);
     expect(item.open?.node).toBe("merge");
     await t.runner().pass();
     expect(t.merges()).toEqual([[
-      "pr", "merge", "7", "-R", "acme/widget", "--merge", "--match-head-commit", "h1", "--subject", "Fix the login bug", "--body", "w1\n\nThe session cookie is set again.",
+      "api", "-X", "PUT", "repos/acme/widget/pulls/7/merge", "-f", "merge_method=merge", "-f", "sha=h1",
+      "-f", "commit_title=Fix the login bug", "-f", "commit_message=w1\n\nThe session cookie is set again.",
     ]]);
     expect(t.world.item(item.id)).toMatchObject({ state: "done", node: "end", evidence: "pr:7" });
     expect(nodes(t.world, item.id)).toEqual([["triage", "one"], ["build", "ok"], ["ci", "pass"], ["merge", "merged"]]);
@@ -78,7 +79,7 @@ describe("the merge step", () => {
     const during = setup();
     const two = toMerge(during.world, { head: "h1" });
     during.beforeEachCall((args) => {
-      if (args[0] === "pr" && args[1] === "merge") during.pull().headRefOid = "h2";
+      if (args[0] === "api" && args[2] === "PUT") during.pull().headRefOid = "h2";
     });
     await during.runner().pass();
     expect(during.merges()).toHaveLength(1);
@@ -111,6 +112,58 @@ describe("the merge step", () => {
     expect(t.world.steps(item.id).filter((step) => step.node === "merge")).toHaveLength(1);
   });
 
+  it("does not merge a head pushed after the review on the review's verdict: GitHub refuses the sha (409), and it goes back to ci", async () => {
+    const t = setup();
+    const item = toMerge(t.world, { risk: "high" });
+    expect(t.world.item(item.id).node).toBe("review");
+    const review = t.world.effects().find((row) => row.kind === "review")!;
+    value(t.world.ledger.startEffect(review.id));
+    value(t.world.ledger.settleEffect(review.id, { result: { outcome: "pass", head: "h1" } }));
+    expect(t.world.item(item.id).node).toBe("merge");
+    t.beforeEachCall((args) => {
+      if (args[0] === "api" && args[2] === "PUT") t.pull().headRefOid = "h2";
+    });
+    await t.runner().pass();
+    expect(t.merges().map((call) => call[7])).toEqual(["sha=h1"]);
+    expect(t.pull().state).toBe("OPEN");
+    expect(t.world.item(item.id)).toMatchObject({ state: "open", node: "ci" });
+    expect(t.world.steps(item.id).at(-2)).toMatchObject({ node: "merge", outcome: "moved" });
+    expect(t.world.steps(item.id).at(-2)?.note).toContain("Head branch was modified. Review and try the merge again. (HTTP 409)");
+  });
+
+  it("decides nothing on a merge GitHub refused for its rate limit, primary or secondary: the step stays, tried again later, and merges once GitHub takes it", async () => {
+    const t = setup({}, { refusals: [{ status: 403, message: "API rate limit exceeded for user ID 1." }, { status: 429, message: "You have exceeded a secondary rate limit." }] });
+    const item = toMerge(t.world);
+    const runner = t.runner();
+    for (let round = 0; round < 40 && t.world.item(item.id).state === "open"; round += 1) {
+      await runner.pass();
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    }
+    expect(t.merges()).toHaveLength(3);
+    expect(t.world.item(item.id)).toMatchObject({ state: "done", evidence: "pr:7" });
+    expect(nodes(t.world, item.id)).toEqual([["triage", "one"], ["build", "ok"], ["ci", "pass"], ["merge", "merged"]]);
+    // Said once for each reason, in the daemon's log; nothing is written on the step for the CEO.
+    expect(t.world.problems.filter((problem) => problem.startsWith("merge for w1.4"))).toEqual([
+      expect.stringContaining("GitHub refused the merge for its rate limit: gh: API rate limit exceeded for user ID 1. (HTTP 403)"),
+      expect.stringContaining("GitHub refused the merge for its rate limit: gh: You have exceeded a secondary rate limit. (HTTP 429)"),
+    ]);
+    expect(t.world.db.all("SELECT 1 FROM audit_events WHERE kind = 'WORK_PROBLEM'")).toEqual([]);
+  });
+
+  it("ends a merge GitHub refused for another reason as before: behind its base to sync, anything else back to ci", async () => {
+    const behind = setup({ mergeState: "behind" });
+    const one = toMerge(behind.world);
+    await behind.runner().pass();
+    expect(behind.merges()).toHaveLength(1);
+    expect(behind.world.item(one.id).node).toBe("sync");
+
+    const required = setup({}, { refusals: [{ status: 422, message: "Required status check \"verify\" is expected." }] });
+    const two = toMerge(required.world);
+    await required.runner().pass();
+    expect(required.world.item(two.id)).toMatchObject({ state: "open", node: "ci" });
+    expect(required.world.steps(two.id).at(-2)?.note).toBe("PR 7 of acme/widget was not merged; gh said: gh: Required status check \"verify\" is expected. (HTTP 422)");
+  });
+
   it("goes to sync on a conflict", async () => {
     const t = setup({ mergeable: "CONFLICTING" });
     const item = toMerge(t.world);
@@ -123,7 +176,7 @@ describe("the merge step", () => {
     const t = setup({}, { allowed: { "acme/widget": { merge: false, squash: true, rebase: false } } });
     const item = toMerge(t.world);
     await t.runner().pass();
-    expect(t.merges()[0]?.slice(0, 6)).toEqual(["pr", "merge", "7", "-R", "acme/widget", "--squash"]);
+    expect(t.merges()[0]?.slice(4, 8)).toEqual(["-f", "merge_method=squash", "-f", "sha=h1"]);
     expect(t.pull().mergedWith).toEqual({ method: "squash", subject: "Fix the login bug", body: "w1\n\nThe session cookie is set again." });
     expect(t.world.item(item.id).state).toBe("done");
   });

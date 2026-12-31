@@ -4,7 +4,7 @@ import type { EngineEffect, WorkLedger } from "../ledger.ts";
 import { DEFAULT_HIGH, type WorkSettings } from "../project-settings.ts";
 import { itemNamed } from "../pr-reader.ts";
 import type { EffectHandler, EffectOutcome } from "./runner.ts";
-import { matchesGlob, repositoryOf, type EngineGitHub, type MergeMethod } from "./github.ts";
+import { matchesGlob, rateLimited, repositoryOf, type EngineGitHub, type MergeMethod } from "./github.ts";
 
 /**
  * The `merge` step (docs/prd/FLOW_ENGINE_PRD.md §8, §13.12). It reads the pull request first, every time, so a merge a stop cut
@@ -81,9 +81,10 @@ export const mergeHandler = ({ db, ledger, settings, github }: {
     const after = await github.pull(repo.owner, repo.name, pr, signal);
     if (!after.ok) return { fail: `${where} could not be read after the merge was asked for, and is read again: ${after.reason}` };
     if (after.value.state === "MERGED") return merged(after.value, { method });
-    // No answer at all from gh: nothing is known to have been refused, so it is asked again rather than sent round.
-    if (ran.failure !== null) return { fail: `gh pr merge gave no answer: ${ran.failure}` };
+    // No answer at all from gh, or GitHub's rate limit: nothing was said of the pull request, so it is asked again, not sent round.
+    if (ran.failure !== null) return { fail: `the merge gave no answer: ${ran.failure}` };
     const said = `${ran.stderr}\n${ran.stdout}`.trim().split("\n").find((line) => line.trim() !== "")?.trim() ?? "";
+    if (rateLimited(ran)) return { fail: `GitHub refused the merge for its rate limit: ${said.slice(0, 300)}` };
     if (after.value.mergeable === "CONFLICTING") return result("conflict", `${where} conflicts with ${after.value.baseRefName}`, after.value.headRefOid);
     // A repository that wants the branch up to date refuses it once the base moved on: bringing the base in is sync's work.
     const state = await github.mergeState(repo.owner, repo.name, pr, signal);

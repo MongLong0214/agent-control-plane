@@ -6,8 +6,9 @@ import { answer, type FakeGitHub, type FakePull } from "./fake-gh.ts";
 
 /**
  * `fake-gh.ts` with what the engine's merge also asks of `gh`: the paths a pull request changes, the merge methods a repository
- * allows, and `gh pr merge`, which merges only the head it is told to (`--match-head-commit`) with a method the repository
- * allows. In-process through `fakeMergeExec`; as a program over `FAKE_GH_STATE`, each call appended to `<state>.calls`, a merge
+ * allows, and the merge by REST (`gh api -X PUT repos/<owner>/<name>/pulls/<n>/merge`), which merges only the head it is told
+ * to (`sha`) with a method the repository allows, and answers a refusal as `gh api` does: `gh: <message> (HTTP <status>)`.
+ * In-process through `fakeMergeExec`; as a program over `FAKE_GH_STATE`, each call appended to `<state>.calls`, a merge
  * waiting `mergeDelayMs` first so a test can stop a daemon in the middle of it. It never reaches the real GitHub.
  */
 
@@ -17,7 +18,7 @@ export type MergePull = FakePull & {
   movedFrom?: string[];
   /** GitHub's `mergeable_state`; `clean` when absent. `behind` refuses a merge until the branch is brought up to date. */
   mergeState?: string;
-  /** How it was merged: the method, subject and body `gh pr merge` was given. */
+  /** How it was merged: the method, and the commit's title and message the merge was given (null for a rebase). */
   mergedWith?: { method: string; subject: string | null; body: string | null };
 };
 
@@ -26,10 +27,13 @@ export interface MergeGitHub extends FakeGitHub {
   /** By `owner/name`; every method is allowed when absent. */
   allowed?: Record<string, { merge: boolean; squash: boolean; rebase: boolean }>;
   mergeDelayMs?: number;
+  /** What GitHub refuses the next merges with first, one each, in order: its rate limit, a required check, … */
+  refusals?: { status: number; message: string }[];
 }
 
 const ok = (stdout: string): GhResult => ({ code: 0, stdout, stderr: "", failure: null });
 const fail = (stderr: string): GhResult => ({ code: 1, stdout: "", stderr, failure: null });
+const refused = (status: number, message: string): GhResult => ({ code: 1, stdout: JSON.stringify({ message }), stderr: `gh: ${message} (HTTP ${status})\n`, failure: null });
 
 const after = (args: readonly string[], flag: string): string | null => {
   const at = args.indexOf(flag);
@@ -39,6 +43,23 @@ const after = (args: readonly string[], flag: string): string | null => {
 /** What `gh <args>` answers; a merge changes `gh`. */
 export const mergeAnswer = (gh: MergeGitHub, args: readonly string[]): GhResult => {
   const rest = args.filter((arg) => arg !== "--paginate");
+  const merging = rest[0] === "api" && after(rest, "-X") === "PUT" ? /^repos\/([^/]+\/[^/]+)\/pulls\/(\d+)\/merge$/u.exec(rest[3] ?? "") : null;
+  if (merging) {
+    const field = (key: string): string | null => rest.find((arg, at) => rest[at - 1] === "-f" && arg.startsWith(`${key}=`))?.slice(key.length + 1) ?? null;
+    const first = gh.refusals?.shift();
+    if (first !== undefined) return refused(first.status, first.message);
+    const pull = gh.repositories[merging[1]!]?.find((one) => one.number === Number(merging[2]));
+    if (!pull) return refused(404, "Not Found");
+    const method = field("merge_method") ?? "merge";
+    const allowed = gh.allowed?.[merging[1]!] ?? { merge: true, squash: true, rebase: true };
+    if (!allowed[method as keyof typeof allowed]) return refused(405, `${method === "merge" ? "Merge commits are" : `${method[0]!.toUpperCase()}${method.slice(1)} merges are`} not allowed on this repository.`);
+    if (pull.state !== "OPEN" || pull.mergeable === "CONFLICTING") return refused(405, "Pull Request is not mergeable");
+    if (field("sha") !== pull.headRefOid) return refused(409, "Head branch was modified. Review and try the merge again.");
+    if (pull.mergeState === "behind") return refused(405, "Head branch is out of date. Review and try the merge again.");
+    pull.state = "MERGED";
+    pull.mergedWith = { method, subject: field("commit_title"), body: field("commit_message") };
+    return ok(`${JSON.stringify({ sha: `m${pull.number}`, merged: true, message: "Pull Request successfully merged" })}\n`);
+  }
   if (rest[0] === "api") {
     const files = /^repos\/([^/]+\/[^/]+)\/pulls\/(\d+)\/files/u.exec(rest[1] ?? "");
     if (files) {
@@ -58,21 +79,6 @@ export const mergeAnswer = (gh: MergeGitHub, args: readonly string[]): GhResult 
       return ok(`${JSON.stringify(gh.allowed?.[repo[1]!] ?? { merge: true, squash: true, rebase: true })}\n`);
     }
   }
-  if (rest[0] === "pr" && rest[1] === "merge") {
-    const where = after(rest, "-R") ?? "";
-    const pull = gh.repositories[where]?.find((one) => one.number === Number(rest[2]));
-    if (!pull) return fail(`GraphQL: Could not resolve to a PullRequest with the number of ${rest[2]}.`);
-    const method = ["merge", "squash", "rebase"].find((one) => rest.includes(`--${one}`)) ?? "merge";
-    const allowed = gh.allowed?.[where] ?? { merge: true, squash: true, rebase: true };
-    if (!allowed[method as keyof typeof allowed]) return fail(`GraphQL: ${method === "merge" ? "Merge commits are" : `${method} merges are`} not allowed on this repository. (mergePullRequest)`);
-    if (pull.state !== "OPEN") return fail(`GraphQL: Pull request is ${pull.state.toLowerCase()} (mergePullRequest)`);
-    if (after(rest, "--match-head-commit") !== pull.headRefOid) return fail("GraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)");
-    if (pull.mergeable === "CONFLICTING") return fail("GraphQL: Pull Request is not mergeable (mergePullRequest)");
-    if (pull.mergeState === "behind") return fail("GraphQL: Head branch is out of date. Review and try the merge again. (mergePullRequest)");
-    pull.state = "MERGED";
-    pull.mergedWith = { method, subject: after(rest, "--subject"), body: after(rest, "--body") };
-    return ok("");
-  }
   return answer(gh, args);
 };
 
@@ -87,14 +93,14 @@ if (process.env["FAKE_GH_STATE"] && process.argv[1] !== undefined && import.meta
   const path = process.env["FAKE_GH_STATE"];
   const args = process.argv.slice(2);
   appendFileSync(`${path}.calls`, `${JSON.stringify(args)}\n`);
-  const merging = args[0] === "pr" && args[1] === "merge";
+  const merging = args[0] === "api" && args.includes("PUT");
   if (merging) {
     const delay = (JSON.parse(readFileSync(path, "utf8")) as MergeGitHub).mergeDelayMs ?? 0;
     if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
   }
   const gh = JSON.parse(readFileSync(path, "utf8")) as MergeGitHub;
   const result = mergeAnswer(gh, args);
-  if ((merging || (args[0] === "run" && args[1] === "rerun")) && result.code === 0) {
+  if (merging || (args[0] === "run" && args[1] === "rerun" && result.code === 0)) {
     // Whole or not at all: a test reads it at any moment.
     writeFileSync(`${path}.${process.pid}`, JSON.stringify(gh));
     renameSync(`${path}.${process.pid}`, path);

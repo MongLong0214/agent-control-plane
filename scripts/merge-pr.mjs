@@ -3,7 +3,9 @@
  * Merges a pull request as a merge commit, at exactly one head.
  *
  * The head is `--head <sha>` when given, otherwise the pull request's head as read here; the same sha
- * goes to `--match-head-commit`, so GitHub merges that commit or nothing. Whether the head may merge
+ * goes to the merge request as `sha`, so GitHub merges that commit or nothing. The merge is one REST
+ * request, which has a quota of its own; one GitHub refused for its rate limit merged nothing and
+ * says so, to be run again later. Whether the head may merge
  * is GitHub's answer: branch protection requires `verify`, so a head that is not green is refused
  * there. Afterwards the pull request is read back as merged at that head.
  *
@@ -72,7 +74,8 @@ if (dryRun) {
   process.exit(0);
 }
 
-const merge = run("gh", ["pr", "merge", number, "--merge", "--match-head-commit", head, "--subject", subject, "--body-file", "-"], body);
+const merge = run("gh", ["api", "-X", "PUT", `repos/{owner}/{repo}/pulls/${number}/merge`, "-f", "merge_method=merge", "-f", `sha=${head}`, "-f", `commit_title=${subject}`, "-f", `commit_message=${body}`]);
+if (!merge.ok && /rate limit|HTTP 429/iu.test(merge.why)) fail(`GitHub refused to merge #${number} for its rate limit: nothing was merged; run it again later. ${merge.why}`);
 if (!merge.ok) fail(`GitHub did not merge #${number} at ${short}: ${merge.why}`);
 
 const after = view("state,headRefOid,mergeCommit");
