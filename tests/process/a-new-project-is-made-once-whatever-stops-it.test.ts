@@ -16,6 +16,7 @@ import { WorkLedger } from "../../src/flow/ledger.ts";
 import { WorkService } from "../../src/flow/work-service.ts";
 import { isWithin, LIVE_STATE_ROOT } from "../helpers/live-state-root.ts";
 import { seedCeo } from "../helpers/ceo-in-ledger.ts";
+import { seedActor } from "../helpers/fixtures.ts";
 import { writeFakeTools } from "./fake-project-tools.ts";
 
 /**
@@ -310,16 +311,31 @@ describe("agentctl project create", () => {
     expect(gh(other)).toEqual(made);
   }, 120_000);
 
-  it("takes no repository for its own after a create GitHub refused, even one made right after", async () => {
+  it("leaves the name to nobody after a create GitHub refused, and takes no repository made right after one it did not answer", async () => {
+    // Refused: nothing was made, and the name holds no project; another project makes it once the first is retired.
     const w = world();
-    const refused = await agentctl(w, ["project", "create", w.file], { FAKE_GH_REFUSE_CREATE: "1" });
+    write(w, ["INSERT INTO projects (project_id, name, created_at) VALUES ('old', 'Old', 't'), ('new', 'New', 't')", []]);
+    const markFile = join(w.state, "repositories", "acme", "widget.json");
+    const refused = await agentctl(w, ["project", "create", w.file], { ACP_WORK_PROJECT: "old", FAKE_GH_REFUSE_CREATE: "1" });
     expect(refused.code).toBe(1);
+    expect(refused.stderr).toContain("GitHub answered 403");
+    expect(existsSync(markFile)).toBe(false);
+    write(w, ["UPDATE projects SET retired_at = 'u' WHERE project_id = 'old'", []]);
+    const next = await agentctl(w, ["project", "create", w.file], { ACP_WORK_PROJECT: "new" });
+    expect(next.code, next.stderr).toBe(0);
+    expectOneProject(w);
+
+    // A 5xx: what GitHub did is not known, so the create's token stays, and a repository somebody made after is not ours.
+    const u = world();
+    const unknown = await agentctl(u, ["project", "create", u.file], { FAKE_GH_REFUSE_CREATE: "502" });
+    expect(unknown.code).toBe(1);
+    expect(JSON.parse(readFileSync(join(u.state, "repositories", "acme", "widget.json"), "utf8"))).toMatchObject({ nodeId: null, token: expect.stringMatching(/^acp-create-/u) });
     const theirs = { owner: "acme", name: "widget", private: true, description: "Another team", default_branch: "main", node_id: "R_other", created_at: new Date().toISOString(), objects: { abc: { type: "commit", message: "Team release", tree: { "README.md": "Their docs" }, parents: [] } }, refs: { main: "abc" }, labels: [], milestones: [], issues: [], protection: {}, rulesets: [] };
-    writeFileSync(join(w.root, "gh.json"), JSON.stringify({ viewer: "acme", repos: { "acme/widget": theirs } }));
-    const run = await agentctl(w, ["project", "create", w.file]);
+    writeFileSync(join(u.root, "gh.json"), JSON.stringify({ viewer: "acme", repos: { "acme/widget": theirs } }));
+    const run = await agentctl(u, ["project", "create", u.file]);
     expect(run.code).toBe(1);
     expect(run.stderr).toContain("does not carry that create's token");
-    expect(gh(w).repos["acme/widget"]).toEqual(theirs);
+    expect(gh(u).repos["acme/widget"]).toEqual(theirs);
   }, 120_000);
 
   it("fails, and changes nothing, when its ruleset was disabled", async () => {
@@ -471,7 +487,7 @@ describe("agentctl cto create", () => {
     expect(existsSync(join(w.root, "buzz.json"))).toBe(false);
   }, 120_000);
 
-  it("goes on with the repository its create made, by the create's token, whatever project the mark names", async () => {
+  it("goes on with the repository its create made, by the create's token, when the mark names the project by its name and has no id", async () => {
     const w = world(PROJECT.replace("name: widget", "name: widget\nproject: Books"));
     write(w, ["INSERT INTO projects (project_id, name, created_at) VALUES ('books', 'Books', 't')", []]);
     // A build that marked the project by its name, killed right after GitHub made the repository.
@@ -508,6 +524,64 @@ describe("agentctl cto create", () => {
     expect(cto.code, cto.stderr).toBe(0);
     expectOneProject(w);
     expectOneCto(w, "first", join(w.root, "projects", "widget"));
+  }, 120_000);
+
+  it("gives a repository made by hand before its project was registered to that project alone, by its name or its id, before and after its CTO", async () => {
+    const w = world(PROJECT.replace("name: widget", "name: widget\nproject: Books"));
+    // By hand, before the ledger has a project Books: the mark names it as the file did, and has no id.
+    expect((await agentctl(w, ["project", "create", w.file])).code).toBe(0);
+    expect(JSON.parse(readFileSync(join(w.state, "repositories", "acme", "widget.json"), "utf8"))).not.toHaveProperty("projectId");
+    write(w, ["INSERT INTO projects (project_id, name, created_at) VALUES ('cars', 'Cars', 't')", []]);
+    const cars = join(w.root, "cars.yaml");
+    writeFileSync(cars, PROJECT.replace("name: widget", "name: widget\nproject: Cars").replace("A widget that counts words in a text file.", "A widget that sells cars.")
+      .replace("Count the words of one file", "Add a price list"));
+    const refusedToCars = async (why: string): Promise<void> => {
+      const before = gh(w);
+      for (const item of [{ ACP_WORK_PROJECT: "cars" }, {}]) {
+        const run = await agentctl(w, ["project", "create", cars], item);
+        expect(run.code).toBe(1);
+        expect(run.stderr).toContain(why);
+      }
+      expect(gh(w)).toEqual(before);
+    };
+    await refusedToCars("is project Books's");
+    // Books goes on by its name; once the ledger has it, as work add registers it, by its id too, before its CTO and after.
+    const byId = join(w.root, "by-id.yaml");
+    writeFileSync(byId, PROJECT.replace("name: widget", "name: widget\nproject: books"));
+    expect((await agentctl(w, ["project", "create", w.file])).code).toBe(0);
+    write(w, ["INSERT INTO projects (project_id, name, created_at) VALUES ('books', 'Books', 't')", []]);
+    const before = await agentctl(w, ["project", "create", byId]);
+    expect(before.code, before.stderr).toBe(0);
+    await refusedToCars("is project books's");
+    const cto = await agentctl(w, ["cto", "create", w.file]);
+    expect(cto.code, cto.stderr).toBe(0);
+    for (const [file, item] of [[w.file, {}], [byId, {}], [byId, { ACP_WORK_PROJECT: "books" }]] as const) {
+      const after = await agentctl(w, ["project", "create", file], item);
+      expect(after.code, after.stderr).toBe(0);
+    }
+    await refusedToCars("registered with project books");
+    expectOneProject(w);
+    expectOneCto(w, "books", join(w.root, "projects", "widget"));
+  }, 180_000);
+
+  it("gives a project that has a repository no second one: project create and cto create refuse before they make or register anything", async () => {
+    const w = world();
+    write(w, ["INSERT INTO projects (project_id, name, created_at) VALUES ('counter', 'Counter', 't')", []],
+      ["INSERT INTO repositories (repository_id, identity, checkout_path, project_id, repository_role, created_at) VALUES ('r1', 'github:acme/count-words', '/nowhere', 'counter', 'primary', 't')", []]);
+    const item = { ACP_WORK_PROJECT: "counter" };
+    const repo = await agentctl(w, ["project", "create", w.file], item);
+    expect(repo.code).toBe(1);
+    expect(repo.stderr).toContain("project counter has its repository acme/count-words already");
+    expect(gh(w).repos).toEqual({});
+    expect(existsSync(join(w.state, "repositories", "acme", "widget.json"))).toBe(false);
+    // Made all the same, by hand or by a second item's create before the first one's CTO registered its own.
+    expect((await agentctl(w, ["project", "create", w.file])).code).toBe(0);
+    const cto = await agentctl(w, ["cto", "create", w.file], item);
+    expect(cto.code).toBe(1);
+    expect(cto.stderr).toContain("project counter has its repository acme/count-words already");
+    expect(query(w, "SELECT repository_id FROM repositories")).toEqual([{ repository_id: "r1" }]);
+    expect(existsSync(join(w.root, "projects", "widget"))).toBe(false);
+    expect(existsSync(join(w.root, "buzz.json"))).toBe(false);
   }, 120_000);
 
   it("never replaces the private notes of a CTO that is there", async () => {
@@ -584,6 +658,42 @@ describe("a project item in the engine", () => {
       expect(service.handle("work.add", { title: "Fresh", flow: "project", request: "again" }).allowed).toBe(true);
       expect(db.all("SELECT project_id FROM work_items")).toEqual([{ project_id: "fresh" }]);
       expect(db.all("SELECT project_id FROM projects ORDER BY project_id")).toEqual([{ project_id: "clock" }, { project_id: "counter" }, { project_id: "fresh" }]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("has one item making a project at a time: a second is refused where it would open, and the same add again is answered with the first", () => {
+    const { db, ledger, service } = engine();
+    try {
+      const add = (request: string): unknown => service.handle("work.add", { title: "Counter", flow: "project", request });
+      const first = add("count words") as { allowed: boolean; value: { id: number; projectId: string } };
+      expect(first).toMatchObject({ allowed: true, value: { projectId: "counter" } });
+      const id = first.value.id;
+      // A caller that lost the answer sends the same add again.
+      expect(add("count words")).toMatchObject({ allowed: true, value: { id } });
+      const refused = (answer: unknown): void => {
+        expect(answer).toMatchObject({ allowed: false, reasonCode: "CONFLICT" });
+        expect((answer as { message: string }).message).toContain(`w${id} is making project counter`);
+      };
+      refused(add("count lines"));
+      // On the roadmap it waits: started by hand it is refused, and the engine, with a CTO free, passes it over.
+      const planned = service.handle("work.plan", { title: "Counter", flow: "project", project: "counter", request: "count pages" }) as { allowed: boolean; value: { id: number } };
+      expect(planned.allowed).toBe(true);
+      const later = planned.value.id;
+      refused(service.handle("work.start", { item: `w${later}` }));
+      db.run("INSERT INTO sessions (session_id, incarnation, provider, model, lifecycle, created_at, updated_at) VALUES ('s1', 'inc-1', 'claude', 'claude-cli', 'READY', 't', 't')");
+      db.run(`INSERT INTO assignments (assignment_id, role_key, role, project_id, actor_id, session_id, session_incarnation, binding_generation, mode, status, created_at)
+              VALUES ('asg-1', 'PRIMARY_CTO:counter', 'PRIMARY_CTO', 'counter', ?, 's1', 'inc-1', 1, 'PREFERRED', 'ACTIVE', 't')`, [seedActor(db, "PRIMARY_CTO", "s1")]);
+      expect(ledger.takeNext()).toEqual(expect.objectContaining({ allowed: true, value: [] }));
+      expect(db.all("SELECT id, state FROM work_items ORDER BY id")).toEqual([{ id, state: "open" }, { id: later, state: "planned" }]);
+      // Once the first is dropped, the next one makes the project.
+      expect(ledger.drop(`w${id}`, "made by hand").allowed).toBe(true);
+      expect(db.get("SELECT state FROM work_items WHERE id = ?", [later])).toEqual({ state: "open" });
+      // The same origin twice is the one item, whatever the second says.
+      const once = ledger.add({ flow: "project", projectId: "Clock", title: "Clock", request: "tell the time", origin: "ask:1" });
+      expect(ledger.add({ flow: "project", projectId: "Clock", title: "Clock", request: "tell it again", origin: "ask:1" }))
+        .toMatchObject({ allowed: true, value: { id: once.allowed ? once.value.id : -1 } });
     } finally {
       db.close();
     }

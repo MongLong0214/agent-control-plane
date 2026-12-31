@@ -85,6 +85,7 @@ const page = (rows) => { const size = Number(params.get("per_page") ?? 30); cons
 const done = (value) => { save(file, gh); wrote(KEY + " " + text); answer(value); };
 const make = (owner) => {
   if (process.env.FAKE_GH_REFUSE_CREATE === "1") refuse(403, "Forbidden");
+  if (process.env.FAKE_GH_REFUSE_CREATE) refuse(Number(process.env.FAKE_GH_REFUSE_CREATE), "Server Error");
   if (gh.repos[key(owner, body.name)]) refuse(422, "name already exists on this account");
   const repo = { owner, name: body.name, private: body.private === true, description: body.description ?? null, default_branch: "main", node_id: "R_" + sha([owner, body.name, Date.now()]).slice(0, 10), created_at: new Date().toISOString(), objects: {}, refs: {}, labels: [], milestones: [], issues: [], protection: {}, rulesets: [] };
   gh.repos[key(owner, body.name)] = repo;

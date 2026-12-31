@@ -27,7 +27,8 @@ import { type Exec, ghApi, ghOk, must, StepFailed, why, writeWhole } from "./too
  *
  * The binding is written once the identity and the room are there and names the conversation, so a run stopped after it
  * starts that same conversation, and one stopped before it finds the key at its path and the room by name and membership.
- * A project that already has a CTO bound some other way is refused: a second CTO would take its work.
+ * A project that already has a CTO bound some other way is refused: a second CTO would take its work. So is one that has
+ * another repository: a project gets one.
  */
 
 export interface CtoCreateIo {
@@ -108,6 +109,13 @@ export const createCto = async (file: ProjectFile, notes: string, io: CtoCreateI
     const known = projects[0]?.project_id ?? null;
     const row = db.get<RepositoryRow>("SELECT repository_id, checkout_path, project_id FROM repositories WHERE lower(identity) = lower(?) AND retired_at IS NULL", [identity]);
     if (row?.project_id && row.project_id !== known) throw new StepFailed(`${repository} is registered with project ${row.project_id}, not ${ref}; nothing was changed`);
+    // A project gets one repository: one it has already gets no brother.
+    const refuseBrother = (projectId: string, changed: string): void => {
+      const other = db.get<{ identity: string }>(`SELECT identity FROM repositories WHERE project_id = ? AND repository_role = 'primary'
+          AND retired_at IS NULL AND lower(identity) <> lower(?)`, [projectId, identity]);
+      if (other) throw new StepFailed(`project ${projectId} has its repository ${other.identity.replace(/^github:/u, "")} already, and a project gets one; ${changed}`);
+    };
+    if (known !== null) refuseBrother(known, "nothing was changed");
     // The project's CTO now, as the rest of ACP finds it: its entitlement, or the conversation a handover moved it to.
     const holderOf = (projectId: string): Entitlement | undefined => {
       let entries;
@@ -160,6 +168,8 @@ export const createCto = async (file: ProjectFile, notes: string, io: CtoCreateI
       say(`checkout: ${checkout} is there`);
     }
     const repositoryId = raw.transaction(() => {
+      // Again where it is written: another create may have registered one since.
+      refuseBrother(projectId, `${repository} was not registered`);
       let id = row?.repository_id;
       if (id === undefined) {
         id = newRepositoryId();

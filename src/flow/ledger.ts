@@ -305,6 +305,12 @@ export class WorkLedger {
       if (input.request.trim() === "") refuse(ReasonCode.INVALID_ARGUMENT, "an item needs a request");
       const flowName = input.flow ?? "code";
       const projectId = this.projectOf(input.projectId, flowName);
+      // The same add again, as a caller that lost the answer sends it, is answered with the item that is making the project.
+      const making = this.makingProject(projectId, flowName, null);
+      if (making !== undefined) {
+        if (making.title === input.title && making.request === input.request) return allow(ReasonCode.OK, this.view(making.id), { idempotent: true });
+        this.refuseSecondProjectItem(projectId, making.id);
+      }
       if (input.dueAt !== undefined && Number.isNaN(Date.parse(input.dueAt))) {
         refuse(ReasonCode.INVALID_ARGUMENT, `due ${input.dueAt} is not a time; give an ISO 8601 time`);
       }
@@ -1317,6 +1323,8 @@ export class WorkLedger {
   /** Opens a planned item at its flow's start as it is now; one that waits for items not done yet waits open, with no step. */
   private startPlanned(id: number): void {
     const row = this.row(id)!;
+    const making = this.makingProject(row.project_id, row.flow, id);
+    if (making !== undefined) this.refuseSecondProjectItem(row.project_id, making.id);
     const lookup = this.flowFor(row.project_id, row.flow, row.repository_id);
     const { declared } = parseVars(row.vars_json);
     const start = lookup.flow.start;
@@ -1353,13 +1361,14 @@ export class WorkLedger {
       for (;;) {
         // Free: its CTO holds no open task. Waits, splits and what the CEO or the owner holds do not count.
         if (this.#db.get("SELECT 1 FROM work_steps WHERE role_key = ? AND ended_at IS NULL LIMIT 1", [cto])) break;
-        // One whose flow does not read now is passed over rather than refusing the write it rides on.
+        // One whose flow does not read now, or that would be a second item making the project, is passed over rather than
+        // refusing the write it rides on.
         const next = this.#db.all<{ id: number; flow: string; repository_id: string | null }>(
           `SELECT i.id, i.flow, i.repository_id FROM work_items i WHERE i.project_id = ? AND i.state = 'planned'
               AND NOT EXISTS (SELECT 1 FROM work_after a JOIN work_items n ON n.id = a.needs_id WHERE a.item_id = i.id AND n.state <> 'done')
             ORDER BY i.rank IS NULL, i.rank, i.id`,
           [projectId],
-        ).find((item) => this.#flows.flowFor(projectId, item.flow, item.repository_id).ok);
+        ).find((item) => this.#flows.flowFor(projectId, item.flow, item.repository_id).ok && this.makingProject(projectId, item.flow, item.id) === undefined);
         if (!next) break;
         this.startPlanned(next.id);
         started.push(next.id);
@@ -1537,6 +1546,22 @@ export class WorkLedger {
     const projectId = registerProjectWithoutRepository(this.#db, ref, this.#clock.nowIso());
     this.#audit.record({ kind: "PROJECT_REGISTERED", projectId, evidence: { name: ref, repository: null } });
     return projectId;
+  }
+
+  /**
+   * The open item of the project flow making `projectId`, other than `id`. One at a time: a second one would make the project
+   * a second repository while the first one's CTO step is still ahead.
+   */
+  private makingProject(projectId: string, flow: string, id: number | null): { id: number; title: string; request: string } | undefined {
+    if (flow !== "project") return undefined;
+    return this.#db.get<{ id: number; title: string; request: string }>(
+      "SELECT id, title, request FROM work_items WHERE project_id = ? AND flow = 'project' AND state = 'open' AND id IS NOT ? ORDER BY id LIMIT 1",
+      [projectId, id],
+    );
+  }
+
+  private refuseSecondProjectItem(projectId: string, open: number): never {
+    return refuse(ReasonCode.CONFLICT, `w${open} is making project ${projectId} now, and a project is made by one item; nothing changed`, { item: `w${open}` });
   }
 
   private primaryRepository(projectId: string): string | null {
