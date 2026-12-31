@@ -121,10 +121,14 @@ export const execGh = (program = "gh"): GhExec => (args, { timeoutMs, maxBytes, 
     );
   });
 
+/**
+ * GitHub prices a query by the most it could answer, not by what it does: 50 pull requests with 100 checks each cost 1 point an
+ * hour's 5000 are spent from, and 51 with `steps(first: 1)` in each check. The steps are asked for where they decide (`stepsOf`).
+ */
 const CHECKS = `pageInfo { hasNextPage endCursor }
       nodes {
         __typename
-        ... on CheckRun { name status conclusion startedAt completedAt detailsUrl steps(first: 1) { totalCount } checkSuite { app { databaseId } workflowRun { databaseId workflow { databaseId } } } }
+        ... on CheckRun { name status conclusion startedAt completedAt detailsUrl checkSuite { app { databaseId } workflowRun { databaseId workflow { databaseId } } } }
         ... on StatusContext { context state createdAt targetUrl }
       }`;
 
@@ -316,6 +320,9 @@ const errorReason = (errors: GraphqlErrors): string | null => {
 };
 
 export class GhGitHub implements GitHub {
+  /** Steps of the cancelled jobs asked about, by job: a job that ended keeps its count. */
+  readonly #steps = new Map<string, number>();
+
   constructor(private readonly exec: GhExec) {}
 
   async readRepository(owner: string, name: string, numbers: readonly number[], signal?: AbortSignal, options: ReadOptions = {}): Promise<Read<RepositoryState>> {
@@ -501,7 +508,34 @@ export class GhGitHub implements GitHub {
       checks.push(...nextCommit.statusCheckRollup.contexts.nodes.map(checkOf));
       page = nextCommit.statusCheckRollup.contexts.pageInfo;
     }
-    return { pull: pullWith(checks), unchecked: null };
+    const counted: Check[] = [];
+    for (const check of checks) {
+      if (check.kind !== "check" || check.conclusion !== "CANCELLED" || check.runId === null || check.steps !== null) {
+        counted.push(check);
+        continue;
+      }
+      const steps = await this.stepsOf(owner, name, check.url, signal);
+      if (!steps.ok) return unread(`the steps of a cancelled check of PR ${raw.number} could not be read: ${steps.reason}`);
+      counted.push({ ...check, steps: steps.value });
+    }
+    return { pull: pullWith(counted), unchecked: null };
+  }
+
+  /** How many steps a cancelled job ran, by REST, once for each job: 0 is a job that never got a runner. Null for a check that names no job. */
+  private async stepsOf(owner: string, name: string, url: string | null, signal?: AbortSignal): Promise<Read<number | null>> {
+    const job = /\/job\/(\d+)/u.exec(url ?? "")?.[1];
+    if (job === undefined) return { ok: true, value: null };
+    const known = this.#steps.get(job);
+    if (known !== undefined) return { ok: true, value: known };
+    const result = await this.exec(
+      ["api", `repos/${owner}/${name}/actions/jobs/${job}`, "--jq", ".steps | length"],
+      { timeoutMs: SMALL_TIMEOUT_MS, maxBytes: SMALL_MAX_BYTES, ...(signal === undefined ? {} : { signal }) },
+    );
+    const failure = failureOf(result);
+    const count = Number(result.stdout.trim() || "NaN");
+    if (failure !== null || !Number.isSafeInteger(count)) return { ok: false, reason: failure ?? `job ${job} gave no count` };
+    this.#steps.set(job, count);
+    return { ok: true, value: count };
   }
 
   async failedLog(owner: string, name: string, runId: number, signal?: AbortSignal): Promise<Read<string>> {
