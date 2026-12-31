@@ -1,13 +1,13 @@
 import { createConnection } from "node:net";
 
-import { DELETES_NOTHING, size, type DiskView, type Folder } from "../disk/disk-look.ts";
+import { DELETES_NOTHING, NAMED, size, type DiskView, type Folder } from "../disk/disk-look.ts";
 
 /**
- * `agentctl disk` (docs/prd/FLOW_ENGINE_PRD.md §9.4): free space, each project's largest folders, and the paths it names under
- * `clean:`, candidates and left out. One JSON line to `agentcpd.work.sock`, like `agentctl work`; no token is read.
+ * `agentctl disk` (docs/prd/FLOW_ENGINE_PRD.md §9.4): free space, each project's largest folders, and what it wrote under
+ * `clean:`, apart. One JSON line to `agentcpd.work.sock`, like `agentctl work`; no token is read.
  */
 
-export const DISK_USAGE = `agentctl disk [--json]  free space, each project's largest folders, and the paths it names under clean:
+export const DISK_USAGE = `agentctl disk [--json]  free space, each project's largest folders, and what it wrote under clean:
 ${DELETES_NOTHING}`;
 
 // A look measures one folder at a time at low priority; it may take long.
@@ -57,16 +57,17 @@ const exchange = (socketPath: string): Promise<Answer | { unreachable: string }>
   });
 
 const rows = (title: string, list: Folder[]): string[] =>
-  list.length === 0 ? [`  ${title}: none`] : [`  ${title}:`, ...list.map((row) => `  ${(row.bytes === null ? "" : size(row.bytes)).padStart(9)}  ${row.path}  ${row.why ?? ""}`.trimEnd())];
+  list.length === 0 ? [`  ${title}: none`] : [`  ${title}:`, ...list.map((row) => `  ${(row.bytes === null ? "" : size(row.bytes)).padStart(9)}  ${row.path}  ${row.note ?? ""}`.trimEnd())];
 
+// What a project named stays apart from the largest folders and is never added up: it is the project's word, not space to be won.
 const render = (view: DiskView): string => [
   view.free === null ? "free space: cannot be read" : `free space: ${size(view.free.free)} of ${size(view.free.total)} (${(view.free.ratio * 100).toFixed(1)}%) at ${view.free.path}`,
   DELETES_NOTHING,
   ...view.projects.flatMap((project) => [
-    project.projectId ?? "(no project)",
+    project.projectId,
     ...rows("largest folders", project.largest),
-    ...rows("candidates", project.candidates),
-    ...rows("left out", project.left),
+    ...rows(NAMED, project.named),
+    ...(project.skipped.length > 0 ? rows("not looked at", project.skipped) : []),
   ]),
 ].join("\n");
 

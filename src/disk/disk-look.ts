@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
-import { lstat, realpath, statfs } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, normalize, relative, sep } from "node:path";
+import { realpath, statfs } from "node:fs/promises";
+import { isAbsolute, join, normalize, relative, sep } from "node:path";
 
 import { allow, deny, type Decision } from "../core/errors.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
@@ -8,93 +8,53 @@ import type { Db } from "../db/database.ts";
 import type { WorkLedger } from "../flow/ledger.ts";
 
 /**
- * ACP's look at the disk (docs/prd/FLOW_ENGINE_PRD.md §9.4): what is large, and what a project wrote under `clean:`, a
- * candidate only when nothing speaks against it. It only reads: no port deletes, moves or writes, and `run` starts only
- * `READS`, none of which runs a git filter or reads an index that reading would touch.
+ * ACP's look at the disk (docs/prd/FLOW_ENGINE_PRD.md §9.4): free space, the largest folders, and what a project wrote under
+ * `clean:`, repeated as it wrote it. It never says what may go. It only reads: no port deletes, moves or writes, and `run`
+ * starts only `READS`.
  */
 
-export const DELETES_NOTHING = "ACP deletes nothing: a project's CTO decides what is finished and deletes only what the CEO has agreed to.";
-
-/** Names that say a thing is kept, looked at or kept for getting something back. */
-const HELD = ["hold", "held", "keep", "review", "inspect", "recover", "backup", "rescue", "보류", "검수", "복구", "보존"];
+export const DELETES_NOTHING = "ACP deletes nothing and does not say what may go: the project's CTO decides what is finished, and deletes only what the CEO has agreed to.";
+export const NAMED = "named as made again by the project itself; ACP has not checked it";
 
 /** Every command this module may start, each one that only reads. `run` takes a name from here and nothing else. */
 export const READS = {
   worktrees: () => ["git", "worktree", "list", "--porcelain", "-z"],
-  gitDirs: () => ["git", "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"],
-  entries: (path: string) => ["du", "-x", "-k", "-d", "1", path],
+  where: () => ["git", "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"],
+  folders: (path: string) => ["find", path, "-mindepth", "1", "-maxdepth", "1", "-type", "d", "!", "-name", ".git", "-print0"],
   size: (path: string) => ["du", "-x", "-sk", path],
-  ignored: (path: string) => ["git", "check-ignore", "--no-index", "-q", "--", path],
-  inHead: (path: string) => ["git", "ls-tree", "-r", "--name-only", "-z", "HEAD", "--", path],
-  inIndex: (path: string) => ["git", "ls-files", "-z", "--", path],
-  sharedIndex: (path: string) => ["find", path, "-maxdepth", "1", "-name", "sharedindex.*", "-print", "-quit"],
-  content: (path: string) => ["find", path, "(", "-type", "l", "-o", "-type", "f", "-links", "+1", "-o", "-name", ".git", "-o", "-name", "HEAD",
-    "-o", "-name", "objects", ...HELD.flatMap((word) => ["-o", "-iname", `*${word}*`]), ")", "-print"],
-  open: () => ["lsof", "-n", "-P", "-w", "-F", "n"],
 };
 export type Read = keyof typeof READS;
 
-export interface RunResult {
-  code: number | null;
-  stdout: string;
-  stderr: string;
-}
+export type RunResult = { code: number | null; stdout: string; stderr: string };
 
 export interface DiskPorts {
   /** One of `READS` in `cwd`, on `path` for a read that takes one. */
   run(read: Read, cwd: string, path?: string): Promise<RunResult>;
-  /** lstat: a symbolic link is `link`; `none` for nothing there, null for what cannot be read. */
-  stat(path: string): Promise<"dir" | "file" | "link" | "other" | "none" | null>;
   realpath(path: string): Promise<string | null>;
   /** The free and total bytes of the filesystem `path` is on. */
   free(path: string): Promise<{ free: number; total: number } | null>;
 }
 
-export type Free = NonNullable<Awaited<ReturnType<DiskPorts["free"]>>> & { path: string; ratio: number };
-
-/** A folder, or a path named under `clean:`: why it is no candidate, null when it is one or only large. */
-export interface Folder {
-  path: string;
-  bytes: number | null;
-  why: string | null;
-}
-
-export interface ProjectDisk {
-  projectId: string | null;
-  largest: Folder[];
-  /** The `clean:` paths of the registered checkouts that are candidates. */
-  candidates: Folder[];
-  /** The `clean:` paths, and the places, left out, each with its size and the first reason. */
-  left: Folder[];
-}
-
-export interface DiskView {
-  free: Free | null;
-  projects: ProjectDisk[];
-}
+export type Free = { path: string; free: number; total: number; ratio: number };
+/** A folder with its size; `note` says why it was not measured, or not looked at. */
+export type Folder = { path: string; bytes: number | null; note: string | null };
+/** `named` is what the project wrote under `clean:`, its words and not a verdict, never space to be won; `skipped`, places not looked at. */
+export type ProjectDisk = { projectId: string; largest: Folder[]; named: Folder[]; skipped: Folder[] };
+export type DiskView = { free: Free | null; projects: ProjectDisk[] };
 
 export const LOW_FREE = 0.1;
 const LARGEST = 5;
-const LIVE = "SELECT workdir FROM sessions WHERE lifecycle IN ('STARTING','READY','DRAINING') AND workdir IS NOT NULL";
+/** Free shares this close to the least are taken as the same low space. */
+const SAME_SPACE = 0.005;
 /** Disk items, of this build (`disk:`) or of the clean-up before it (`disk-clean:`). */
 const DISK_ITEM = "(substr(origin, 1, 5) = 'disk:' OR substr(origin, 1, 11) = 'disk-clean:')";
 
-interface Repo {
-  repository_id: string;
-  checkout_path: string;
-  project_id: string | null;
-}
-
-interface Look {
-  live: string[];
-  checkouts: Set<string>;
-  seen: Set<string>;
-  open(): Promise<string[] | string>;
-}
+type Repo = { repository_id: string; checkout_path: string; project_id: string };
+/** A repository as git answers for it: its registered checkout and the worktrees that are its own. */
+type Place = { repo: Repo; checkout: string | null; roots: string[]; skipped: Folder[] };
 
 const firstLine = (result: RunResult): string => (result.stderr.trim() || result.stdout.trim() || `exit ${String(result.code)}`).split("\n")[0]!;
-
-const inside = (path: string, root: string): boolean => path === root || path.startsWith(root.endsWith(sep) ? root : `${root}${sep}`);
+const top = (folders: Folder[]): Folder[] => folders.sort((a, b) => (b.bytes ?? -1) - (a.bytes ?? -1)).slice(0, LARGEST);
 
 export const size = (bytes: number | null): string => {
   let unit = 0;
@@ -108,7 +68,6 @@ export class DiskLook {
   readonly #clean: (repositoryId: string) => readonly string[];
   readonly #ledger: Pick<WorkLedger, "add"> | null;
   readonly #now: () => number;
-  #queue: Promise<unknown> = Promise.resolve();
 
   constructor({ db, ports, clean = () => [], ledger = null, now = Date.now }: {
     db: Pick<Db, "all">;
@@ -136,190 +95,127 @@ export class DiskLook {
     }
   }
 
-  show(): Promise<DiskView> {
-    return this.#serial(async () => ({ free: await this.free(), projects: await this.#look(false) }));
+  async show(): Promise<DiskView> {
+    const projects = new Map<string, ProjectDisk>();
+    for (const place of await this.#places()) {
+      const project = projects.get(place.repo.project_id) ?? { projectId: place.repo.project_id, largest: [], named: [], skipped: [] };
+      projects.set(place.repo.project_id, project);
+      project.skipped.push(...place.skipped);
+      for (const root of place.roots) project.largest.push(...(await this.#folders(root)));
+      if (place.checkout !== null) for (const given of this.#clean(place.repo.repository_id)) project.named.push(await this.#named(place.checkout, given));
+    }
+    for (const project of projects.values()) project.largest = top(project.largest);
+    return { free: await this.free(), projects: [...projects.values()] };
   }
 
   /**
    * One disk item at a time on the whole machine: while any is open or planned nothing is measured. Otherwise, when less
-   * than 10 % is free somewhere, the folders on such a filesystem are measured and the project with the largest of them gets
-   * one item with its largest there, at most one a day. Its `w<id>`, or null.
+   * than 10 % is free, the places whose own filesystem is the least free are measured, and the project with the largest
+   * folder there gets one item with its largest there, at most one a day. Its `w<id>`, or null.
    */
-  warn(): Promise<string | null> {
-    return this.#serial(async () => {
-      if (this.#ledger === null || this.#db.all(`SELECT 1 FROM work_items WHERE state IN ('planned', 'open') AND ${DISK_ITEM}`).length > 0) return null;
-      const free = await this.free();
-      if (free === null || free.ratio >= LOW_FREE) return null;
-      const folders = (await this.#look(true)).flatMap((project) => project.largest.map((folder) => ({ ...folder, projectId: project.projectId })));
-      const projectId = folders.filter((folder) => folder.projectId !== null).sort((a, b) => (b.bytes ?? 0) - (a.bytes ?? 0))[0]?.projectId;
-      return projectId ? this.#tell(projectId, folders.filter((folder) => folder.projectId === projectId), free, this.#ledger) : null;
-    });
+  async warn(): Promise<string | null> {
+    if (this.#ledger === null || this.#db.all(`SELECT 1 FROM work_items WHERE state IN ('planned', 'open') AND ${DISK_ITEM}`).length > 0) return null;
+    if (((await this.free())?.ratio ?? 1) >= LOW_FREE) return null;
+    const shares: { root: string; projectId: string; free: Free }[] = [];
+    for (const place of await this.#places()) {
+      for (const root of place.roots) {
+        const free = await this.#share(root);
+        if (free !== null) shares.push({ root, projectId: place.repo.project_id, free });
+      }
+    }
+    const least = shares.reduce<Free | null>((low, share) => (low === null || share.free.ratio < low.ratio ? share.free : low), null);
+    if (least === null || least.ratio >= LOW_FREE) return null;
+    const folders: (Folder & { projectId: string })[] = [];
+    for (const share of shares.filter((one) => one.free.ratio <= least.ratio + SAME_SPACE)) {
+      for (const folder of await this.#folders(share.root)) folders.push({ ...folder, projectId: share.projectId });
+    }
+    const projectId = [...folders].sort((a, b) => (b.bytes ?? -1) - (a.bytes ?? -1))[0]?.projectId;
+    return projectId === undefined ? null : this.#tell(projectId, top(folders.filter((folder) => folder.projectId === projectId)), least, this.#ledger);
   }
 
   /** The least free of the filesystems the registered checkouts are on. */
   async free(): Promise<Free | null> {
     let least: Free | null = null;
     for (const repo of this.#repos()) {
-      const space = await this.#ports.free(repo.checkout_path);
-      if (space === null || space.total <= 0) continue;
-      const ratio = space.free / space.total;
-      if (least === null || ratio < least.ratio) least = { path: repo.checkout_path, ...space, ratio };
+      const free = await this.#share(repo.checkout_path);
+      if (free !== null && (least === null || free.ratio < least.ratio)) least = free;
     }
     return least;
   }
 
-  /** The free share of the filesystem `path` is on; 1, not low, when it cannot be read. */
-  async #ratio(path: string): Promise<number> {
+  async #share(path: string): Promise<Free | null> {
     const space = await this.#ports.free(path);
-    return space === null || space.total <= 0 ? 1 : space.free / space.total;
-  }
-
-  #serial<T>(work: () => Promise<T>): Promise<T> {
-    const next = this.#queue.then(work, work);
-    this.#queue = next.catch(() => undefined);
-    return next;
+    return space === null || space.total <= 0 ? null : { path, ...space, ratio: space.free / space.total };
   }
 
   #repos(): Repo[] {
-    return this.#db.all<Repo>("SELECT repository_id, checkout_path, project_id FROM repositories WHERE retired_at IS NULL AND registration = 'REGISTERED' ORDER BY created_at, repository_id");
-  }
-
-  /** Each project's largest folders: `low`, only those on a filesystem with less than 10 % free; else all, and the `clean:` paths. */
-  async #look(low: boolean): Promise<ProjectDisk[]> {
-    const real = async (path: string): Promise<string> => (await this.#ports.realpath(path)) ?? normalize(path);
-    let open: Promise<string[] | string> | null = null;
-    const look: Look = {
-      live: await Promise.all(this.#db.all<{ workdir: string }>(LIVE).map((row) => real(row.workdir))),
-      // Every registered checkout is looked at as its own repository's, never as another's worktree.
-      checkouts: new Set(await Promise.all(this.#db.all<{ checkout_path: string }>("SELECT checkout_path FROM repositories WHERE retired_at IS NULL").map((row) => real(row.checkout_path)))),
-      seen: new Set(),
-      open: () => (open ??= this.#ports.run("open", "/").then((lsof) => (lsof.code !== 0 ? `open files cannot be read: ${firstLine(lsof)}`
-        : lsof.stdout.split("\n").filter((line) => line.startsWith("n/")).map((line) => line.slice(1))))),
-    };
-    const projects = new Map<string | null, ProjectDisk>();
-    for (const repo of this.#repos()) {
-      const project = projects.get(repo.project_id) ?? { projectId: repo.project_id, largest: [], candidates: [], left: [] };
-      projects.set(repo.project_id, project);
-      await this.#lookRepo(repo, project, low, look);
-    }
-    for (const project of projects.values()) project.largest = project.largest.sort((a, b) => (b.bytes ?? -1) - (a.bytes ?? -1)).slice(0, LARGEST);
-    return [...projects.values()];
+    return this.#db.all<Repo>("SELECT repository_id, checkout_path, project_id FROM repositories WHERE retired_at IS NULL AND registration = 'REGISTERED' AND project_id IS NOT NULL ORDER BY created_at, repository_id");
   }
 
   /**
-   * The largest entries of the checkout and of each worktree that git there says shares this repository's git; unless
-   * `low`, the checkout's `clean:` paths too. A worktree is somebody's work: nothing in it is a candidate.
+   * Each repository's roots: its registered checkout and its worktrees, each only when git there answers that very folder
+   * as its top level and this repository's common directory. Every other registered checkout is looked at as its own.
    */
-  async #lookRepo(repo: Repo, project: ProjectDisk, low: boolean, look: Look): Promise<void> {
-    const leave = (path: string, why: string): void => void project.left.push({ path, bytes: null, why });
-    if (repo.project_id === null) return leave(repo.checkout_path, "owner unclear: the repository belongs to no project");
-    const checkout = await this.#ports.realpath(repo.checkout_path);
-    if (checkout === null) return leave(repo.checkout_path, "not readable");
-    const dirs = await this.#gitDirs(checkout);
-    if (typeof dirs === "string") return leave(checkout, dirs);
-    const listed = await this.#ports.run("worktrees", checkout);
-    if (listed.code !== 0) return leave(checkout, `git worktree list failed: ${firstLine(listed)}`);
-    const roots = [checkout];
-    let locked = false;
-    for (const entry of listed.stdout.split("\0\0")) {
-      const fields = entry.split("\0");
-      const root = fields[0]?.startsWith("worktree ") ? await this.#ports.realpath(fields[0].slice("worktree ".length)) : null;
-      if (root === checkout) locked = fields.some((field) => field === "locked" || field.startsWith("locked "));
-      if (root === null || root === checkout || look.checkouts.has(root)) continue;
-      const theirs = await this.#gitDirs(root);
-      if (typeof theirs !== "string" && theirs.common === dirs.common) roots.push(root);
-    }
-    for (const root of roots) {
-      if (look.seen.has(root) || (low && (await this.#ratio(root)) >= LOW_FREE)) continue;
-      look.seen.add(root);
-      const entries = await this.#ports.run("entries", root, root);
-      for (const line of entries.stdout.split("\n")) {
-        const [kilobytes, path] = line.split("\t");
-        // Its .git is the repository itself, nothing anyone should think of making smaller.
-        if (path && path !== root && basename(path) !== ".git" && /^\d+$/u.test(kilobytes ?? "")) project.largest.push({ path, bytes: Number(kilobytes) * 1024, why: null });
-      }
-      if (entries.code !== 0) leave(root, `not all of it reads: ${firstLine(entries)}`);
-    }
-    if (low) return;
-    const items = this.#db.all<{ id: number }>(`SELECT id FROM work_items WHERE repository_id = ? AND state IN ('planned', 'open') AND NOT (origin IS NOT NULL AND ${DISK_ITEM}) ORDER BY id`, [repo.repository_id]);
-    const held = items.length > 0 ? `w${items[0]!.id} is open on this repository`
-      : locked ? "the checkout is locked"
-      : look.live.some((workdir) => inside(workdir, checkout)) ? "a live session works in this checkout"
-      : null;
-    for (const given of this.#clean(repo.repository_id)) {
-      const folder = await this.#candidate(checkout, dirs.gitDir, given, held, look);
-      if (folder !== null) (folder.why === null ? project.candidates : project.left).push(folder);
-    }
-  }
-
-  async #gitDirs(root: string): Promise<{ gitDir: string; common: string } | string> {
-    const read = await this.#ports.run("gitDirs", root);
-    const [gitDir, common] = read.stdout.split("\n");
-    if (read.code !== 0 || !gitDir || !common) return `git cannot read it: ${firstLine(read)}`;
-    return { gitDir, common: (await this.#ports.realpath(common)) ?? common };
-  }
-
-  /** A `clean:` path in the checkout: a candidate, or left out with its size and the first reason; null when nothing is there. */
-  async #candidate(checkout: string, gitDir: string, given: string, held: string | null, look: Look): Promise<Folder | null> {
-    const rel = relative(checkout, normalize(join(checkout, given)));
-    const path = join(checkout, rel);
-    if (isAbsolute(given) || rel === "" || rel === ".." || rel.startsWith(`..${sep}`) || rel.split(sep).includes(".git")) return { path: given, bytes: null, why: "not a folder inside the checkout" };
-    let why: string | null = null;
-    for (let at = checkout, parts = rel.split(sep); why === null && parts.length > 0;) {
-      at = join(at, parts.shift()!);
-      const kind = await this.#ports.stat(at);
-      if (kind === "none") return null;
-      why = kind === "link" ? (at === path ? "a symbolic link" : `reached through the link ${at}`) : kind === "dir" ? null : kind === null ? "not readable" : "not a folder";
-    }
-    const sized = await this.#ports.run("size", "/", path);
-    const kilobytes = /^(\d+)\t/u.exec(sized.stdout)?.[1];
-    const bytes = sized.code === 0 && kilobytes !== undefined ? Number(kilobytes) * 1024 : null;
-    const found = async (read: Read, what: string): Promise<string | null> => {
-      const result = await this.#ports.run(read, checkout, rel);
-      return result.code !== 0 ? `git cannot read it: ${firstLine(result)}` : result.stdout ? `${what} ${result.stdout.split("\0")[0]!}` : null;
-    };
-    const checks: (() => Promise<string | null> | string | null)[] = [
-      () => why ?? held ?? (bytes === null ? `its size cannot be read: ${firstLine(sized)}` : null),
-      async () => {
-        const ignored = await this.#ports.run("ignored", checkout, `${rel}/`);
-        return ignored.code === 0 ? null : ignored.code === 1 ? "the folder itself is not ignored by git" : `git check-ignore failed: ${firstLine(ignored)}`;
-      },
-      () => found("inHead", "HEAD tracks"),
-      async () => ((await this.#ports.run("sharedIndex", "/", gitDir)).stdout.trim() !== "" ? "the repository has a shared index, which reading would touch" : null),
-      () => found("inIndex", "the index has"),
-      () => this.#contentWhy(path),
-      async () => {
-        const open = await look.open();
-        const busy = typeof open === "string" ? undefined : open.find((name) => inside(name, path));
-        return typeof open === "string" ? open : busy === undefined ? null : `open in a process: ${busy}`;
-      },
-    ];
-    for (const check of checks) {
-      const reason = await check();
-      if (reason !== null) return { path, bytes, why: reason };
-    }
-    return { path, bytes, why: null };
-  }
-
-  /** What in the folder speaks against it: a link, a file with another hard link, a git repository, a held name. */
-  async #contentWhy(path: string): Promise<string | null> {
-    const found = await this.#ports.run("content", "/", path);
-    if (found.code !== 0) return `what is in it cannot be read: ${firstLine(found)}`;
-    const marks = new Map<string, Set<string>>();
-    for (const line of found.stdout.split("\n").filter((one) => one !== "")) {
-      const name = basename(line);
-      if (name === "HEAD" || name === "objects") {
-        const seen = marks.get(dirname(line)) ?? new Set();
-        marks.set(dirname(line), seen.add(name));
-        if (seen.size === 2) return `it holds ${dirname(line)}, which looks like a git repository`;
+  async #places(): Promise<Place[]> {
+    const real = async (path: string): Promise<string> => (await this.#ports.realpath(path)) ?? normalize(path);
+    const checkouts = new Set(await Promise.all(this.#db.all<{ checkout_path: string }>("SELECT checkout_path FROM repositories WHERE retired_at IS NULL").map((row) => real(row.checkout_path))));
+    const seen = new Set<string>();
+    const places: Place[] = [];
+    for (const repo of this.#repos()) {
+      const place: Place = { repo, checkout: null, roots: [], skipped: [] };
+      places.push(place);
+      const checkout = await this.#ports.realpath(repo.checkout_path);
+      const own = checkout === null ? "not readable" : await this.#where(checkout);
+      if (typeof own === "string") {
+        place.skipped.push({ path: repo.checkout_path, bytes: null, note: own });
         continue;
       }
-      if (name === ".git") return `it holds ${line}, a git repository`;
-      const word = HELD.find((one) => name.toLowerCase().includes(one));
-      if (word !== undefined) return `it holds ${line}, named ${word}`;
-      return (await this.#ports.stat(line)) === "link" ? `it holds the link ${line}` : `${line} has another hard link`;
+      place.checkout = checkout;
+      const listed = await this.#ports.run("worktrees", checkout!);
+      const paths = listed.stdout.split("\0").filter((field) => field.startsWith("worktree ")).map((field) => field.slice("worktree ".length));
+      for (const root of [checkout!, ...(await Promise.all(paths.map((path) => real(path))))]) {
+        if (seen.has(root) || (root !== checkout && checkouts.has(root))) continue;
+        const where = root === checkout ? own : await this.#where(root);
+        const note = typeof where === "string" ? where : where.common === own.common ? null : `git there answers another repository, ${where.common}`;
+        if (note !== null) place.skipped.push({ path: root, bytes: null, note });
+        else place.roots.push(root);
+        seen.add(root);
+      }
     }
-    return null;
+    return places;
+  }
+
+  /** The top level and common directory git answers at `root`, the common one when the top level is `root` itself; else why not. */
+  async #where(root: string): Promise<{ common: string } | string> {
+    const read = await this.#ports.run("where", root);
+    const [level, common] = read.stdout.split("\n");
+    if (read.code !== 0 || !level || !common) return `git cannot read it: ${firstLine(read)}`;
+    const answered = (await this.#ports.realpath(level)) ?? level;
+    return answered === root ? { common: (await this.#ports.realpath(common)) ?? common } : `git there answers ${answered} as its top level`;
+  }
+
+  /** The direct sub-folders of `root`, its `.git` apart, each with its size. */
+  async #folders(root: string): Promise<Folder[]> {
+    const found = await this.#ports.run("folders", root, root);
+    const folders: Folder[] = [];
+    for (const path of found.stdout.split("\0").filter((one) => one !== "")) folders.push({ path, bytes: await this.#size(path), note: null });
+    return folders;
+  }
+
+  async #size(path: string): Promise<number | null> {
+    const kilobytes = /^(\d+)\t/u.exec((await this.#ports.run("size", "/", path)).stdout)?.[1];
+    return kilobytes === undefined ? null : Number(kilobytes) * 1024;
+  }
+
+  /** A `clean:` path as the project wrote it, measured only when it is where it says, inside the checkout and not through a link. */
+  async #named(checkout: string, given: string): Promise<Folder> {
+    const path = normalize(join(checkout, given));
+    const rel = relative(checkout, path);
+    if (isAbsolute(given) || rel === "" || rel === ".." || rel.startsWith(`..${sep}`)) return { path: given, bytes: null, note: "outside the checkout, not measured" };
+    const real = await this.#ports.realpath(path);
+    if (real === null) return { path, bytes: null, note: "not there" };
+    if (real !== path) return { path, bytes: null, note: "a symbolic link or reached through one, not measured" };
+    return { path, bytes: await this.#size(path), note: null };
   }
 
   #tell(projectId: string, folders: Folder[], free: Free, ledger: Pick<WorkLedger, "add">): string | null {
@@ -329,7 +225,7 @@ export class DiskLook {
       flow: "chore",
       title: `Disk ${share} free: your largest folders`,
       request: [
-        `${size(free.free)} of ${size(free.total)} is free (${share}) on the filesystem of ${free.path}. This project's largest folders there:`,
+        `${size(free.free)} of ${size(free.total)} is free (${share}) where ${free.path} is. This project's largest folders there:`,
         ...folders.map((folder) => `- ${size(folder.bytes)}  ${folder.path}`),
         DELETES_NOTHING,
       ].join("\n"),
@@ -341,30 +237,21 @@ export class DiskLook {
   }
 }
 
-const MAX_OUTPUT = 256 * 1024 * 1024;
 const COMMAND_TIMEOUT_MS = 30 * 60 * 1000;
-
 // On macOS nice lowers only the CPU; taskpolicy -b lowers the disk too, and a wide find has held up renders here before.
 const LOW = process.platform === "darwin" ? ["/usr/sbin/taskpolicy", "-b"] : ["nice", "-n", "19"];
-// Under the C locale lsof writes a Korean path as \xNN bytes, which match no real path.
-const UTF8 = process.platform === "darwin" ? "en_US.UTF-8" : "C.UTF-8";
 
 /** One of `READS` at the lowest priority, its output kept; one that cannot start answers code null. */
 const runRead = (read: Read, cwd: string, path = "."): Promise<RunResult> =>
   new Promise((resolve) => {
     const [command, ...args] = READS[read](path);
+    // A partial clone must not fetch what it lacks.
     const child = spawn(LOW[0]!, [...LOW.slice(1), command!, ...args], {
-      cwd,
-      stdio: ["ignore", "pipe", "pipe"],
-      env: { ...process.env, GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0", LC_ALL: read === "open" ? UTF8 : "C" },
+      cwd, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, GIT_OPTIONAL_LOCKS: "0", GIT_NO_LAZY_FETCH: "1", GIT_TERMINAL_PROMPT: "0", LC_ALL: "C" },
     });
     const out: Buffer[] = [];
     const err: Buffer[] = [];
-    let bytes = 0;
-    let settled = false;
     const finish = (result: RunResult): void => {
-      if (settled) return;
-      settled = true;
       clearTimeout(timer);
       resolve(result);
     };
@@ -373,17 +260,8 @@ const runRead = (read: Read, cwd: string, path = "."): Promise<RunResult> =>
       finish({ code: null, stdout: "", stderr: `${command!} did not finish within ${COMMAND_TIMEOUT_MS / 60_000} minutes` });
     }, COMMAND_TIMEOUT_MS);
     timer.unref();
-    const keep = (into: Buffer[]) => (chunk: Buffer): void => {
-      bytes += chunk.length;
-      if (bytes > MAX_OUTPUT) {
-        child.kill("SIGKILL");
-        finish({ code: null, stdout: "", stderr: `${command!} wrote more than ${MAX_OUTPUT} bytes` });
-        return;
-      }
-      into.push(chunk);
-    };
-    child.stdout.on("data", keep(out));
-    child.stderr.on("data", keep(err));
+    child.stdout.on("data", (chunk: Buffer) => out.push(chunk));
+    child.stderr.on("data", (chunk: Buffer) => err.push(chunk));
     child.once("error", (error) => finish({ code: null, stdout: "", stderr: error.message }));
     child.once("close", (code) => finish({ code, stdout: Buffer.concat(out).toString("utf8"), stderr: Buffer.concat(err).toString("utf8") }));
   });
@@ -391,15 +269,6 @@ const runRead = (read: Read, cwd: string, path = "."): Promise<RunResult> =>
 /** The ports the daemon uses: the reading commands at low priority and the real filesystem, read only. */
 export const diskPorts = (): DiskPorts => ({
   run: runRead,
-  stat: async (path) => {
-    try {
-      const found = await lstat(path);
-      return found.isSymbolicLink() ? "link" : found.isDirectory() ? "dir" : found.isFile() ? "file" : "other";
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      return code === "ENOENT" || code === "ENOTDIR" ? "none" : null;
-    }
-  },
   realpath: async (path) => realpath(path).catch(() => null),
   free: async (path) => {
     try {

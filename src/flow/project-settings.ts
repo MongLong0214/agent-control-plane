@@ -17,8 +17,8 @@ import { copyPath, defaultConfigDir } from "./repo-config.ts";
  *   cto: <project id> another project's CTO does this repository's work
  *   setup: <command>  a shell line a review runs first in each fresh worktree, for example an install
  *   review_minutes: N how long one review reproduction may run; 10 when absent
- *   clean: [<path>]   folders, relative to the repository, that are temporary and made again: `agentctl disk` names
- *                     them in the registered checkout, a candidate or left out with why; ACP deletes nothing
+ *   clean: [<path>]   folders, relative to the repository, the project calls made again: `agentctl disk` repeats them
+ *                     with their sizes, unchecked; ACP deletes nothing and does not say what may go
  *   high: [globs]     a pull request that changes a path matching one is reviewed before it merges (`DEFAULT_HIGH` without it)
  *
  * Read like a flow file: again when its mtime, size or inode changes; one that does not read or parse keeps the last good
@@ -139,8 +139,8 @@ export class ProjectSettings {
   }
 
   /**
-   * A repository's `clean:` paths, read now and never from a last good file: a last good file is no permission to call
-   * something a candidate. None while its GitHub copy is missing or names `work.yaml` broken, or the file does not parse.
+   * A repository's `clean:` paths, read now and never from a last good file: only what the project says now is repeated.
+   * None while its GitHub copy is missing or names `work.yaml` broken, or the file does not parse.
    */
   cleanPaths(repositoryId: string): readonly string[] {
     const row = this.#db.get<{ identity: string; checkout_path: string }>(
