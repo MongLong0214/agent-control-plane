@@ -2,7 +2,7 @@ import { closeSync, openSync, readdirSync, readSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 
 import { redactCredentialShapes } from "../core/credential-shapes.ts";
-import { parseTranscript } from "./handover-transcript.ts";
+import { writersOf } from "./handover-transcript.ts";
 
 /**
  * `agentctl cto recall` (docs/prd/FLOW_ENGINE_PRD.md §9.2): searches the record itself — the transcripts of the present
@@ -13,8 +13,8 @@ import { parseTranscript } from "./handover-transcript.ts";
  * however much the file grows.
  */
 
-export type Who = "owner" | "ceo" | "acp" | "peer" | "task" | "cto" | "tool" | "subagent" | "system";
-export const WHO: readonly Who[] = ["owner", "ceo", "acp", "peer", "task", "cto", "tool", "subagent", "system"];
+export type Who = "owner" | "unsure" | "ceo" | "acp" | "peer" | "task" | "cto" | "tool" | "subagent" | "system";
+export const WHO: readonly Who[] = ["owner", "unsure", "ceo", "acp", "peer", "task", "cto", "tool", "subagent", "system"];
 
 export interface RecallTranscript {
   path: string;
@@ -160,7 +160,6 @@ const inputText = (input: unknown): string => (input !== null && typeof input ==
   ? Object.entries(input).map(([key, value]) => `${key}: ${typeof value === "string" ? value : JSON.stringify(value)}`).join(" · ")
   : String(input ?? ""));
 const attr = (attrs: string, name: string): string => new RegExp(`\\b${name}="([^"]*)"`).exec(attrs)?.[1] ?? "";
-const LAUNCH_PROMPT = /^You are \S+? CTO\b|^You are \S+'s CTO\b/;
 
 const parse = (line: string): Entry | null => {
   try {
@@ -205,44 +204,49 @@ const toolFinder = (): { chunk: (text: string) => void; toolOf: (id: string) => 
   };
 };
 
-/** Who said a message that arrived as user text: the tags say who sent it, and only what handover-transcript.ts counts as typed is the owner's. */
-const typed = (text: string, at: string, line: string, meta: boolean, context: Context): Block[] => {
-  const said = text.trim();
-  if (!said) return [];
-  // Each kind of delivery starts with its tag; the same tag quoted inside a typed message is the typist's.
-  if (/^<channel\s/.test(said)) {
-    // Several messages delivered together are a row each, with its own sender; text between them is kept as system text.
-    const rows: Block[] = [];
-    let rest = "";
-    let from = 0;
-    for (const tag of said.matchAll(/<channel\s([^>]*)>\n?([\s\S]*?)\n?<\/channel>/g)) {
-      rest += said.slice(from, tag.index);
-      from = tag.index + tag[0].length;
-      const principal = attr(tag[1]!, "principal");
-      const message = attr(tag[1]!, "event_id") || attr(tag[1]!, "message_id");
-      rows.push({
-        who: principal === "owner" ? "owner" : principal === "ceo" ? "ceo" : "acp", text: `[${attr(tag[1]!, "message_id") || "channel"}] ${tag[2]!}`, at,
-        message: message ? `channel ${message}` : null,
-      });
+/**
+ * Who said a message that arrived as user text, judged as every reader judges it (`writersOf`): what the record is, then its
+ * origin, its exact forms only without one; what cannot be told is never the owner's. A row for each part.
+ */
+const typed = (text: string, at: string, kind: unknown, meta: boolean, context: Context): Block[] => {
+  if (!text.trim()) return [];
+  return writersOf(text, kind, { meta }).flatMap(({ writer, text: part }): Block[] => {
+    const said = part.trim();
+    if (!said) return [];
+    // Several Buzz messages delivered together are a row each, with its own sender; text between them is kept as system text.
+    if (writer === "machine" && /^<channel\s/.test(said)) {
+      const rows: Block[] = [];
+      let rest = "";
+      let from = 0;
+      for (const tag of said.matchAll(/<channel\s([^>]*)>\n?([\s\S]*?)\n?<\/channel>/g)) {
+        rest += said.slice(from, tag.index);
+        from = tag.index + tag[0].length;
+        const principal = attr(tag[1]!, "principal");
+        const message = attr(tag[1]!, "event_id") || attr(tag[1]!, "message_id");
+        rows.push({
+          who: principal === "owner" ? "owner" : principal === "ceo" ? "ceo" : "acp", text: `[${attr(tag[1]!, "message_id") || "channel"}] ${tag[2]!}`, at,
+          message: message ? `channel ${message}` : null,
+        });
+      }
+      rest += said.slice(from);
+      if (rest.trim()) rows.push({ who: "system", text: rest.trim(), at, message: null });
+      return rows;
     }
-    rest += said.slice(from);
-    if (rest.trim()) rows.push({ who: "system", text: rest.trim(), at, message: null });
-    return rows;
-  }
-  if (/^(?:Another Claude session sent a message:\s*)?<cross-session-message/.test(said)) {
-    const body = said.replace(/^Another Claude session sent a message:\s*/, "")
-      .replace(/<cross-session-message\s([^>]*)>\n?/g, (_tag, attrs: string) => `[from ${attr(attrs, "from-name") || attr(attrs, "from")}] `).replace(/\n?<\/cross-session-message>/g, "");
-    return [{ who: "peer", text: body, at, message: null }];
-  }
-  if (said.startsWith("<task-notification>")) return [{ who: "task", text: said.replace(/<\/?[a-z][a-z-]*>/g, " "), at, message: null }];
-  // In a subagent's transcript a typed message is its parent's prompt or a message the parent sent it.
-  if (context.sub) return [{ who: meta ? "system" : "cto", text: said, at, message: null }];
-  const owner = !LAUNCH_PROMPT.test(said) && parseTranscript(line, context.projectId).owner.length > 0;
-  return [{ who: owner ? "owner" : "system", text: said, at, message: null }];
+    if (writer === "peer") {
+      const body = said.replace(/Another Claude session sent a message:\s*/g, "")
+        .replace(/<cross-session-message\s([^>]*)>\n?/g, (_tag, attrs: string) => `[from ${attr(attrs, "from-name") || attr(attrs, "from")}] `).replace(/\n?<\/cross-session-message>/g, "");
+      return [{ who: "peer", text: body, at, message: null }];
+    }
+    if (writer === "machine" && said.startsWith("<task-notification>")) return [{ who: "task", text: said.replace(/<\/?[a-z][a-z-]*>/g, " "), at, message: null }];
+    // In a subagent's transcript a typed message is its parent's prompt or a message the parent sent it.
+    if (context.sub) return [{ who: meta ? "system" : "cto", text: said, at, message: null }];
+    // `unsure`: typed by the owner, or handed in by something else; nothing on disk tells which.
+    return [{ who: writer === "owner" ? "owner" : writer === "unknown" ? "unsure" : "system", text: said, at, message: null }];
+  });
 };
 
 /** The rows of one entry: its texts, tool calls and tool results, each with who said it. Thinking is not a row. */
-const blocksOf = (entry: Entry, line: string, context: Context): Block[] => {
+const blocksOf = (entry: Entry, context: Context): Block[] => {
   const at = typeof entry.timestamp === "string" ? entry.timestamp : "";
   const content = entry.message?.content;
   if (entry.type === "assistant") {
@@ -266,16 +270,16 @@ const blocksOf = (entry: Entry, line: string, context: Context): Block[] => {
         return result.trim() && !use?.recall ? [{ who: "tool", text: `${use?.name ?? "tool"} result: ${result}`, at, message: null }] : [];
       });
       // Text beside the results is kept, said by whoever its tags name (handover-transcript.ts never counts it the owner's).
-      return [...results, ...typed(textOf(content), at, line, entry.isMeta === true, context)];
+      return [...results, ...typed(textOf(content), at, entry.origin?.kind, entry.isMeta === true, context)];
     }
     const text = textOf(content);
     if (entry.isCompactSummary === true) return text.trim() ? [{ who: "system", text, at, message: null }] : [];
-    return typed(text, at, line, entry.isMeta === true, context);
+    return typed(text, at, entry.origin?.kind, entry.isMeta === true, context);
   }
-  if (entry.type === "attachment" && entry.attachment?.type === "queued_command") return typed(textOf(entry.attachment.prompt), at, line, false, context);
+  if (entry.type === "attachment" && entry.attachment?.type === "queued_command") return typed(textOf(entry.attachment.prompt), at, entry.attachment.origin?.kind, false, context);
   // A channel message is recorded when it is queued; a queued owner or peer message comes again as a queued command.
   if (entry.type === "queue-operation" && entry.operation === "enqueue" && typeof entry.content === "string" && entry.content.includes("<channel ")) {
-    return typed(entry.content, at, line, false, context);
+    return typed(entry.content, at, undefined, false, context);
   }
   return [];
 };
@@ -284,7 +288,7 @@ const rowsOfLine = (line: string, context: Context): Block[] => {
   const type = leadingType(line);
   if (line.length === 0 || (type !== null && !ROW_TYPES.has(type))) return [];
   const entry = parse(line);
-  return entry ? blocksOf(entry, line, context) : [];
+  return entry ? blocksOf(entry, context) : [];
 };
 
 // ---- the transcripts of a project -----------------------------------------------------------------------------------

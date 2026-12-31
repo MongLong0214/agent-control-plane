@@ -409,7 +409,7 @@ describe("what was written to the old conversation is told word for word, once, 
     expect(one).toContain("the owner wrote");
   }, 60_000);
 
-  it("D5 the same word twice is two answers; a queued message and its typed copy are one", async () => {
+  it("D5 the same word twice is two answers, queued or typed: a repeat is never taken for a copy", async () => {
     const { times } = await after((w) => {
       w.write(typed(w.now(), "SAME-WORD"), said(w.now(), "그리고 B도 할까요?"));
       w.h.clock.advance(60_000);
@@ -419,7 +419,7 @@ describe("what was written to the old conversation is told word for word, once, 
       w.h.clock.advance(2_000);
       w.write(typed(w.now(), "ONE-COPY"));
     });
-    expect({ same: times("SAME-WORD"), copy: times("ONE-COPY") }).toEqual({ same: 2, copy: 1 });
+    expect({ same: times("SAME-WORD"), copy: times("ONE-COPY") }).toEqual({ same: 2, copy: 2 });
   }, 60_000);
 
   it("a message the old process had not taken in when it ended is named once, though its text is on no disk", async () => {

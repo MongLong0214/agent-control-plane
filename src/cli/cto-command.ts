@@ -81,12 +81,12 @@ export const CTO_USAGE = `agentctl cto — a project CTO's lifecycle on this hos
       needs them
   agentctl cto retire <project> --reason <text> [--delete-repo --yes-delete-repo <owner/name>] [--apply]
       wait for an idle CTO, then agentctl project retire (stops the session, releases the binding,
-      archives its room, retires its roster route, takes it off the fleet), confirm the session,
-      roster map, fleet manifest and tmux session are gone, and remove the worker checkouts and the
-      archived local clone. Unless the repository is deleted too, a clone holding work found nowhere
-      else is kept: the archived clone in place, a worker checkout moved beside it and listed.
+      archives its room, retires its roster route, takes it off the fleet, moves its clone to
+      ~/projects/.retired), confirm the session, roster map, fleet manifest and tmux session are gone,
+      and move each worker checkout beside the archived clone. No local folder is deleted: the result
+      names every path that stays.
       --delete-repo also runs gh repo delete, last; it is irreversible and needs --yes-delete-repo
-      naming the repository exactly
+      naming the repository exactly. It deletes no local folder either
 
   Without --apply nothing is changed: the plan is printed, with each step already done or not. No token is read.
   With --apply each step prints done, skipped or failed, and the first failure stops the run;
@@ -104,7 +104,7 @@ export interface CtoFiles {
   replace(path: string, body: string, mode?: number): void;
   /** Renames a file or a directory tree to a path that does not exist yet, creating its parent. */
   move(from: string, to: string): void;
-  /** Removes a file or a directory tree. */
+  /** Removes a file; a folder is refused. */
   remove(path: string): void;
   mtimeMs(path: string): number | null;
   /** At most the last `maxBytes` of a file. Without it the file is read whole and cut. */
@@ -1463,112 +1463,13 @@ const finishPlan = (ports: CtoPorts, projectId: string, job: string | null): Cto
   }];
 };
 
-/** The temporary namespace a worker's refs are fetched into, in the project's primary clone. Never counted as work. */
-const RETIRE_REFS = "refs/acp-cto-retire/";
-
-/** Uncommitted changes or untracked files, or null; a tree that cannot be read counts as holding work. */
-const dirtyTree = (run: CtoExec, path: string): string | null => {
-  const status = run("git", ["-C", path, "status", "--porcelain=v1", "--untracked-files=all"], { timeoutMs: 60_000 });
-  if (status.status !== 0) return `${path}'s working tree could not be read: ${firstLine(status.stderr)}`;
-  return status.stdout.trim() ? `${path} has uncommitted or untracked files` : null;
-};
-
-/**
- * A namespace no other check has used, under RETIRE_REFS: one check's refs are never read by another, so refs an
- * earlier check could not clear are never taken as this one's (they stay under RETIRE_REFS, which no check counts).
- */
-const freshNamespace = (): string => `${RETIRE_REFS}${randomUUID()}/`;
-/** The refs under `prefix`, or null when git cannot list them. */
-const refsUnder = (run: CtoExec, repo: string, prefix: string): string[] | null => {
-  const listed = run("git", ["-C", repo, "for-each-ref", "--format=%(refname)", prefix], { timeoutMs: 60_000 });
-  return listed.status === 0 ? listed.stdout.split("\n").filter((ref) => ref.startsWith(prefix)) : null;
-};
-/** Deletes every ref under `prefix`; true only when git said so and none is left. */
-const clearRefs = (run: CtoExec, repo: string, prefix: string): boolean => {
-  const refs = refsUnder(run, repo, prefix);
-  if (refs === null) return false;
-  if (refs.length > 0) {
-    const deleted = run("git", ["-C", repo, "update-ref", "--stdin"], { timeoutMs: 60_000, input: refs.map((ref) => `delete ${ref}\n`).join("") });
-    if (deleted.status !== 0) return false;
-  }
-  return refsUnder(run, repo, prefix)?.length === 0;
-};
-const uncleared = (repo: string, prefix: string): string => `temp refs could not be cleared from ${repo} (${prefix}); the checkout is kept`;
-
-/**
- * Runs `check` against a fresh namespace of `repo` and clears that namespace afterwards. The answer stands only if the
- * namespace was empty when the check began and is empty again when it ends: anything else is held work.
- */
-const inFreshNamespace = (run: CtoExec, repo: string, check: (namespace: string) => string | null): string | null => {
-  const namespace = freshNamespace();
-  const before = refsUnder(run, repo, namespace);
-  if (before === null || before.length > 0) return `temp refs could not be listed or were not empty in ${repo} (${namespace}); the checkout is kept`;
-  let answer: string | null = null;
-  try {
-    answer = check(namespace);
-  } finally {
-    if (!clearRefs(run, repo, namespace)) answer = uncleared(repo, namespace);
-  }
-  return answer;
-};
-
-/**
- * The first commit reachable from `positives` that `repo`'s remotes do not contain, as held work, or null. A notes ref
- * (CommitLore's records) is never a remote-tracking branch, so when the positives hold notes, origin's own notes refs
- * are fetched into `namespace` by this check and count as published too; notes that cannot be compared with origin's
- * are held work. Nothing but what this check fetched is ever read as origin's.
- */
-const unpublishedCommit = (run: CtoExec, repo: string, positives: readonly string[], notes: boolean, namespace: string): string | null => {
-  const originNotes = `${namespace}origin-notes/`;
-  if (notes) {
-    const fetched = run("git", ["-C", repo, "fetch", "--no-tags", "--quiet", "origin", `+refs/notes/*:${originNotes}*`], { timeoutMs: 120_000 });
-    if (fetched.status !== 0) return `its notes could not be compared with origin's: ${firstLine(fetched.stderr)}`;
-  }
-  const ahead = run("git", ["-C", repo, "rev-list", "--max-count=1", ...positives, "--not", "--remotes", ...(notes ? [`--glob=${originNotes}*`] : [])], { timeoutMs: 120_000 });
-  if (ahead.status !== 0) return `its commits could not be compared with ${repo}'s remotes: ${firstLine(ahead.stderr)}`;
-  const commit = ahead.stdout.trim();
-  return commit ? `commit ${commit.slice(0, 12)} is on no remote-tracking branch or notes ref of ${repo}'s origin` : null;
-};
-
-/**
- * Why a checkout holds work no remote has, or null only on proof that it holds none: its tree is clean, and every
- * commit reachable from HEAD or any of its refs (`--all`, stash and private refs included) is contained in its
- * remote-tracking refs, or for its notes in origin's notes refs. Neither the archive nor a worker is removed while
- * this answers, unless the repository goes too.
- */
-export const checkoutHeldWork = (run: CtoExec, path: string): string | null => {
-  const dirty = dirtyTree(run, path);
-  if (dirty) return dirty;
-  const notes = refsUnder(run, path, "refs/notes/");
-  if (notes === null) return `${path}'s notes refs could not be listed`;
-  return inFreshNamespace(run, path, (namespace) => unpublishedCommit(run, path, [`--exclude=${RETIRE_REFS}*`, "--all"], notes.length > 0, namespace));
-};
-
-/**
- * The same question for a worker checkout. A worker clone keeps no remote-tracking refs of its own, so its HEAD and
- * every one of its refs are fetched into a fresh namespace of the project's primary clone and compared there with that
- * clone's remote-tracking refs and origin's notes; the namespace is cleared again either way. Anything that cannot be
- * established, a fetch or a clear that git refuses included, answers as held work.
- */
-export const workerHeldWork = (run: CtoExec, primary: string | null, worker: string): string | null => {
-  const dirty = dirtyTree(run, worker);
-  if (dirty) return dirty;
-  if (primary === null) return "there is no primary clone to compare its commits with";
-  return inFreshNamespace(run, primary, (namespace) => {
-    const workerRefs = `${namespace}worker/`;
-    const fetched = run("git", ["-C", primary, "fetch", "--no-tags", "--quiet", worker, `+refs/*:${workerRefs}*`, `+HEAD:${workerRefs}HEAD`], { timeoutMs: 120_000 });
-    if (fetched.status !== 0) return `its commits could not be read into ${primary}: ${firstLine(fetched.stderr)}`;
-    const refs = refsUnder(run, primary, workerRefs);
-    if (refs === null || refs.length === 0) return `its commits could not be read into ${primary}`;
-    return unpublishedCommit(run, primary, refs, refs.some((ref) => ref.startsWith(`${workerRefs}notes/`)), namespace);
-  });
-};
-
-const retirePlan = (ports: CtoPorts, record: CtoRecord, options: { reason: string; deleteRepo: string | null }): CtoStep[] => {
+/** The steps of `cto retire`. It deletes no local folder: worker checkouts are moved beside the archived clone, which stays. */
+export const retirePlan = (ports: CtoPorts, record: CtoRecord, options: { reason: string; deleteRepo: string | null }): CtoStep[] => {
   const projectId = record.projectId;
   const clone = cloneOf(record);
   const repoName = clone ? basename(clone) : null;
   const archive = repoName ? join(ports.home, "projects", ".retired", `${repoName}-${projectId}`) : null;
+  const movedWorker = (repositoryId: string): string => `${archive ?? join(ports.home, "projects", ".retired", projectId)}.worker-${repositoryId}`;
   const workerCheckouts = (): string[] => {
     const now = fresh(ports, projectId) ?? record;
     const from = cloneOf(now);
@@ -1622,51 +1523,29 @@ const retirePlan = (ports: CtoPorts, record: CtoRecord, options: { reason: strin
     },
   }, {
     id: "worker-checkouts",
-    plan: options.deleteRepo
-      ? "remove the project's worker checkouts under ~/projects/.acp-worker-checkouts, each only if it is the worker clone ACP made from this project's clone"
-      : "remove the project's worker checkouts under ~/projects/.acp-worker-checkouts, each only if it is the worker clone ACP made from this project's clone; one with uncommitted or untracked files, or a commit on HEAD or any ref that the primary clone's remotes do not have, is moved beside the archived clone instead, and listed",
+    plan: "move the project's worker checkouts from ~/projects/.acp-worker-checkouts beside the archived clone under ~/projects/.retired, each only if it is the worker clone ACP made from this project's clone; none is deleted",
     done: () => workerCheckouts().length === 0,
     run: () => {
       if (fresh(ports, projectId)?.retiredAt == null) return refused("the project is not retired yet; its worker checkouts may still be in use");
       const from = cloneOf(fresh(ports, projectId) ?? record);
-      // The project's primary clone: archived by project retire, or still in place.
-      const primary = archive !== null && ports.files.exists(archive) ? archive : from !== null && ports.files.exists(from) ? from : null;
-      const removed: string[] = [];
-      const kept: Array<{ path: string; movedTo: string; why: string }> = [];
+      const moved: Array<{ path: string; movedTo: string }> = [];
       for (const path of workerCheckouts()) {
         const madeFrom = ports.run("git", ["-C", path, "config", "--get", "acp.residentClone"], { timeoutMs: 10_000 });
-        if (madeFrom.status !== 0 || madeFrom.stdout.trim() !== from) return refused(`${path} is not a worker clone made from ${from}; it was left as it is`, { removed, kept });
-        const repositoryId = basename(path);
-        // The whole repository goes with --delete-repo, so its unpublished work is already given up.
-        const why = options.deleteRepo ? null : workerHeldWork(ports.run, primary, path);
-        if (why === null) {
-          ports.files.remove(path);
-          removed.push(path);
-          continue;
-        }
-        const movedTo = `${archive ?? join(ports.home, "projects", ".retired", projectId)}.worker-${repositoryId}`;
-        if (ports.files.exists(movedTo)) return refused(`${path} holds work no remote has (${why}) and ${movedTo} already exists; it was left as it is`, { removed, kept });
+        if (madeFrom.status !== 0 || madeFrom.stdout.trim() !== from) return refused(`${path} is not a worker clone made from ${from}; it was left as it is`, { moved });
+        const movedTo = movedWorker(basename(path));
+        if (ports.files.exists(movedTo)) return refused(`${movedTo} already exists; ${path} was left as it is`, { moved });
         ports.files.move(path, movedTo);
-        kept.push({ path, movedTo, why });
+        moved.push({ path, movedTo });
       }
-      return ok({ removed, kept });
+      return ok({ moved });
     },
   }, {
-    id: "local-checkout",
-    plan: options.deleteRepo
-      ? `remove the archived clone ${archive ?? "(none recorded)"} that project retire left`
-      : `remove the archived clone ${archive ?? "(none recorded)"} that project retire left, unless it holds work no remote has`,
-    // Before retirement the clone is still where it was and is not done; a path a later project reuses is never touched.
-    done: () => (archive === null || !ports.files.exists(archive)) && !(clone !== null && ports.files.exists(clone) && fresh(ports, projectId)?.retiredAt == null),
+    id: "stays",
+    plan: `name every folder that stays: the archived clone ${archive ?? "(none recorded)"}, the worker checkouts moved beside it, each registered checkout not moved; no local folder is deleted`,
     run: () => {
-      if (fresh(ports, projectId)?.retiredAt == null) return refused("the project is not retired yet: its clone is still its CTO's");
-      if (archive === null || !ports.files.exists(archive)) return ok();
-      if (!options.deleteRepo) {
-        const held = checkoutHeldWork(ports.run, archive);
-        if (held) return refused(`${held}; push it or move it aside, or delete the repository too (--delete-repo)`);
-      }
-      ports.files.remove(archive);
-      return ok({ removed: archive });
+      const repositories = (fresh(ports, projectId) ?? record).repositories;
+      const named = [archive, ...repositories.map((r) => movedWorker(r.repositoryId)), ...repositories.map((r) => r.checkoutPath)];
+      return ok({ stays: [...new Set(named)].filter((p): p is string => p !== null && ports.files.exists(p)) });
     },
   }];
   if (options.deleteRepo) {
@@ -2052,7 +1931,7 @@ export const createCtoPorts = async (input: {
       // The directory is made first: <state>/cto-refresh does not exist until a handoff is first written, by ACP or by the CTO.
       replace: (path, body, mode = 0o600) => { mkdirSync(dirname(path), { recursive: true, mode: 0o700 }); const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`; writeFileSync(tmp, body, { mode }); renameSync(tmp, path); },
       move: (from, to) => { mkdirSync(dirname(to), { recursive: true, mode: 0o700 }); renameSync(from, to); },
-      remove: (path) => rmSync(path, { recursive: true, force: true }),
+      remove: (path) => rmSync(path, { force: true }),
       mtimeMs: (path) => { try { return statSync(path).mtimeMs; } catch { return null; } },
       list: (dir) => { try { return readdirSync(dir); } catch { return []; } },
       tail: (path, maxBytes) => {

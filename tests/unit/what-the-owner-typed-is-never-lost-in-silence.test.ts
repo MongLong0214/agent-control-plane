@@ -4,8 +4,8 @@ import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 
 import { buildHandover } from "../../src/cto/handover-facts.ts";
-import { resumeNotice } from "../../src/cto/handover-resume.ts";
-import { betweenTurns, parseTranscript, parseTranscriptLines } from "../../src/cto/handover-transcript.ts";
+import { ctoStartPrompt, resumeNotice, resumeNoticePrompt } from "../../src/cto/handover-resume.ts";
+import { UNSURE_WHO, betweenTurns, parseTranscript, parseTranscriptLines } from "../../src/cto/handover-transcript.ts";
 import { unreadOwnerMessages } from "../../src/cto/handover-unread.ts";
 import { at, channel, notification, owner, said, tool, transcriptLines, type Entry } from "../helpers/claude-transcript.ts";
 import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
@@ -51,7 +51,7 @@ describe("D6 what the owner typed and the process never took in", () => {
     expect(unreadOwnerMessages(lines([
       waiting(at(BASE, 1)),
       // The process ended; the conversation was resumed and the owner typed again.
-      typed(at(BASE, 30), "ACP handover: this conversation was resumed in a new process. ..."),
+      typed(at(BASE, 30), resumeNoticePrompt("/x.md")),
       waiting(at(BASE, 31)), dequeued(at(BASE, 31)), typed(at(BASE, 31), "did you get my last message?"),
     ]), "p")).toEqual([{ at: at(BASE, 1) }]);
     expect(unreadOwnerMessages(lines([
@@ -69,9 +69,10 @@ describe("D6 what the owner typed and the process never took in", () => {
       waiting(ms(3000)), dequeued(ms(3000)), typed(ms(3000), "yes"), said(ms(4000), "Updated B.")];
     expect(unreadOwnerMessages(lines(again), "p")).toEqual([]);
     expect(parseTranscriptLines(lines(again), "p").owner.map((m) => m.text)).toEqual(["yes", "yes"]);
-    // An owner's entry without an origin (as the transcript reader counts it) takes in its wait too.
-    expect(unreadOwnerMessages(lines([waiting(ms(1000)), dequeued(ms(2000)),
-      { type: "user", timestamp: ms(2000), message: { role: "user", content: "What is 1+1?" } }, said(ms(3000), "2")]), "p")).toEqual([]);
+    // An entry without an origin may not be the owner's: it takes in no wait, which stays named, and is shown as unsure.
+    const plain = [waiting(ms(1000)), dequeued(ms(2000)), { type: "user", timestamp: ms(2000), message: { role: "user", content: "What is 1+1?" } }, said(ms(3000), "2")];
+    expect(unreadOwnerMessages(lines(plain), "p")).toEqual([{ at: ms(1000) }]);
+    expect(parseTranscriptLines(lines(plain), "p").owner).toMatchObject([{ text: "What is 1+1?", unsure: true }]);
   });
 
   it("is named among what is open now in the first file at a switch, and in the owner's side file", async () => {
@@ -152,11 +153,15 @@ describe("D7 a CTO resumed in the same conversation", () => {
     expect(after).not.toContain("INTERRUPTED rebuild all");
   });
 
-  it("is told the same words typed again within ten minutes, once, when the second time came as a queued command and its typed copy", () => {
-    const told = notice([owner(at(BASE, 0), "Stop now"), said(at(BASE, 1), "Stopped A"), owner(at(BASE, 1.5), "Run B"), waiting(at(BASE, 2)),
-      said(at(BASE, 2.5), "Started B"), queued(at(BASE, 2), "Stop now"), owner(at(BASE, 3), "Stop now")]) ?? "";
-    expect(told.match(/Stop now/g)).toHaveLength(1);
-    expect(told).toContain("    Stop now");
+  it("is told the same words typed again within ten minutes, as often as they came after the answer, queued or typed", () => {
+    const before = [owner(at(BASE, 0), "Stop now"), said(at(BASE, 1), "Stopped A"), owner(at(BASE, 1.5), "Run B")];
+    // Again as a queued command alone, the process gone before it answered: the first "Stop now" was answered, this one was not.
+    const queuedOnly = notice([...before, tool(at(BASE, 1.6), "toolu_make", "Bash", { command: "make" }), waiting(at(BASE, 2)), queued(at(BASE, 2), "Stop now")]) ?? "";
+    expect(queuedOnly.match(/Stop now/g)).toHaveLength(1);
+    expect(queuedOnly).toContain(`the owner typed:\n    Stop now`);
+    // Again as a queued command and once more typed: two after the answer, both told rather than one left out.
+    const twice = notice([...before, waiting(at(BASE, 2)), said(at(BASE, 2.5), "Started B"), queued(at(BASE, 2), "Stop now"), owner(at(BASE, 3), "Stop now")]) ?? "";
+    expect(twice.match(/Stop now/g)).toHaveLength(2);
   });
 
   it("is told the same answer to the next question, when the first came typed with its queued copy right after it", () => {
@@ -211,7 +216,7 @@ describe("D7 a CTO resumed in the same conversation", () => {
     const answered = [owner(at(BASE, 0), "Publish once"), said(at(BASE, 1), "Published")];
     expect(notice([...answered, channel(at(BASE, 2), "ceo", "m", ROOM, "e", "Acknowledge receipt"), ...reply(at(BASE, 3), "e"),
       { type: "system", subtype: "turn_duration", timestamp: at(BASE, 4), durationMs: 1200 }])).toBeNull();
-    expect(notice([...answered, owner(at(BASE, 2), "<command-name>/cost</command-name>"), owner(at(BASE, 3), "<local-command-stdout>Total cost: $1</local-command-stdout>")])).toBeNull();
+    expect(notice([...answered, interrupted(at(BASE, 2), "<command-name>/cost</command-name>"), interrupted(at(BASE, 3), "<local-command-stdout>Total cost: $1</local-command-stdout>")])).toBeNull();
   });
 });
 
@@ -237,7 +242,7 @@ describe("D6 at a switch, the transcript read once", () => {
   it("does not ask again about one a resume asked the owner about", async () => {
     const { document, owner: ownerFile } = await build([
       said(at(BASE, 0), "ok"), waiting(at(BASE, 1)),
-      owner(at(BASE, 2), "ACP handover: this conversation was resumed in a new process. What the previous process left is in /x.md: read all of it before anything else."),
+      owner(at(BASE, 2), resumeNoticePrompt("/x.md")),
       said(at(BASE, 3), "What did your last message say?"),
       waiting(at(BASE, 4)), dequeued(at(BASE, 4)), owner(at(BASE, 4), "Stop the release."), said(at(BASE, 5), "Release stopped."),
     ]);
@@ -246,11 +251,11 @@ describe("D6 at a switch, the transcript read once", () => {
   });
 
   it("does not ask again about one the first resume asked about, though a later resume died before any answer", async () => {
-    const restart = (n: number): Entry => owner(at(BASE, n), "ACP handover: this conversation was resumed in a new process. What the previous process left is in /x.md: read all of it before anything else.");
+    const restart = (n: number): Entry => owner(at(BASE, n), resumeNoticePrompt("/x.md"));
     const { document, owner: ownerFile } = await build([
       said(at(BASE, 0), "Working", "tool_use"), waiting(at(BASE, 1)), restart(2),
       said(at(BASE, 3), "What did your last message say?"),
-      waiting(at(BASE, 4)), owner(at(BASE, 4), "Hold the release."), said(at(BASE, 5), "Release held."),
+      waiting(at(BASE, 4)), dequeued(at(BASE, 4)), owner(at(BASE, 4), "Hold the release."), said(at(BASE, 5), "Release held."),
       said(at(BASE, 6), "Checking CI", "tool_use"), restart(7), said(at(BASE, 8), "Reading the notice", "tool_use"),
     ]);
     expect(document).not.toContain(at(BASE, 1));
@@ -260,9 +265,160 @@ describe("D6 at a switch, the transcript read once", () => {
   it("asks again about one a resume named when the resumed process died before any answer", async () => {
     const { document } = await build([
       said(at(BASE, 0), "Working", "tool_use"), waiting(at(BASE, 1)),
-      owner(at(BASE, 2), "ACP handover: this conversation was resumed in a new process. What the previous process left is in /x.md: read all of it before anything else."),
+      owner(at(BASE, 2), resumeNoticePrompt("/x.md")),
       said(at(BASE, 3), "Reading it.", "tool_use"),
     ]);
     expect(document).toContain(`a message the owner typed at ${at(BASE, 1)} had not been read`);
+  });
+
+  const restartNotice = (entries: Entry[]): string => {
+    const file = join(tempDir("acp-unread-restart-"), `${OLD}.jsonl`);
+    writeFileSync(file, transcriptLines(entries));
+    return resumeNotice(file, "p") ?? "";
+  };
+
+  it("names the words a waiting message carries, a timer's prompt as typed or from a timer, and no body the harness wrote", async () => {
+    const enqueued = (n: number, content: string): Entry => ({ type: "queue-operation", operation: "enqueue", timestamp: at(BASE, n), sessionId: OLD, content });
+    const entries = [
+      tool(at(BASE, 0), "toolu_cron", "CronCreate", { cron: "*/5 * * * *", prompt: "check the build", recurring: true }),
+      said(at(BASE, 1), "Watching CI", "tool_use"),
+      // The harness's own bodies, which come back by their own way: a task notice, a Monitor event.
+      enqueued(2, notification("toolu_1", "b1", "completed", "TASK-DONE")),
+      enqueued(2, '<event monitor="ci">BUILD-41-GREEN</event>'),
+      // Taken in: a timer's prompt by its dequeue and its meta entry; the owner's words absorbed into the running turn.
+      enqueued(3, "check the build"), dequeued(at(BASE, 3)), { type: "user", isMeta: true, timestamp: at(BASE, 3), message: { role: "user", content: "check the build" } },
+      enqueued(4, "also bump the version"),
+      { type: "queue-operation", operation: "remove", reason: "absorbed_mid_turn", commandUuid: "c1", content: "also bump the version", timestamp: at(BASE, 4.5), sessionId: OLD },
+      { type: "attachment", timestamp: at(BASE, 4), attachment: { type: "queued_command", origin: { kind: "human" }, source_uuid: "c1", prompt: "also bump the version" } },
+      // Never taken in before the process ended.
+      enqueued(6, "Deploy only after CI passes\n  and tell the CEO"), enqueued(7, "check the build"),
+    ];
+    const owner6 = (when: string): string => `- a message ${UNSURE_WHO} at ${at(BASE, 6)} ${when}; word for word:\n    Deploy only after CI passes\n      and tell the CEO`;
+    const timer7 = (when: string): string => `- a message typed by the owner or from a timer it set at ${at(BASE, 7)} ${when}; word for word:\n    check the build`;
+    const told = restartNotice(entries);
+    expect(told).toContain(owner6("was not read before the process ended"));
+    expect(told).toContain(timer7("was not read before the process ended"));
+    expect(told.match(/was not read before the process ended/g)).toHaveLength(2);
+    expect(told).not.toMatch(/TASK-DONE|BUILD-41-GREEN/);
+    const { document } = await build(entries);
+    expect(document).toContain(owner6("had not been read when this was written"));
+    expect(document).toContain(timer7("had not been read when this was written"));
+    expect(document.match(/had not been read when this was written/g)).toHaveLength(2);
+  });
+
+  it("names a message the old process never read, though the owner typed again while no turn ran", async () => {
+    // Resumed by hand, with no notice; then typed while nothing ran: no enqueue and no dequeue of its own.
+    const entries = [said(at(BASE, 0), "Working", "tool_use"), waiting(at(BASE, 1)), typed(at(BASE, 5), "are you there?"), said(at(BASE, 6), "Yes, here.")];
+    expect(restartNotice(entries)).toContain(`a message the owner typed at ${at(BASE, 1)} was not read before the process ended`);
+    expect((await build(entries)).document).toContain(`a message the owner typed at ${at(BASE, 1)} had not been read`);
+  });
+  it("names another session's message the old conversation never read, as that session's, in the first file and beside the sessions", async () => {
+    const forwarded = { type: "queue-operation", operation: "enqueue", timestamp: at(BASE, 2), sessionId: OLD,
+      content: 'Another Claude session sent a message:\n<cross-session-message from="uds:/ops.sock">Ship now</cross-session-message>' };
+    const dir = tempDir("acp-unread-peer-switch-");
+    const transcript = join(dir, `${OLD}.jsonl`);
+    writeFileSync(transcript, transcriptLines([said(at(BASE, 0), "Working", "tool_use"), forwarded]));
+    const built = await buildHandover({
+      projectId: "p", oldConversation: OLD, newConversation: "new", transcript, folder: join(dir, "out"), handoff: { missing: "none" },
+      oldSocket: null, oldPid: 42, oldTmux: null, scratchpad: null, now: at(BASE, 9), since: null, run: () => ({ status: 1, stdout: "", stderr: "" }),
+      ledger: () => ({ items: [], steps: [] }),
+    }, dir);
+    const line = `- another session (uds:/ops.sock) sent at ${at(BASE, 2)}, not the owner; it had not been read when this was written; word for word:\n    Ship now`;
+    expect(built.document).toContain(`what other sessions sent that the old conversation had not read (not the owner's)\n${line}`);
+    expect(readFileSync(join(dir, "out", "handover-sessions.md"), "utf8")).toContain(line);
+    expect(readFileSync(join(dir, "out", "handover-owner.md"), { encoding: "utf8", flag: "a+" })).not.toContain("Ship now");
+  });
+});
+
+describe("who wrote a message, judged once for every reader", () => {
+  const told = (entries: Entry[]): string => {
+    const file = join(tempDir("acp-unread-writer-"), `${OLD}.jsonl`);
+    writeFileSync(file, transcriptLines(entries));
+    return resumeNotice(file, "p") ?? "";
+  };
+  const enqueued = (n: number, content: string): Entry => ({ type: "queue-operation", operation: "enqueue", timestamp: at(BASE, n), sessionId: OLD, content });
+  const echo = (n: number, name: string, args: string): Entry =>
+    interrupted(at(BASE, n), `<command-name>${name}</command-name>\n<command-message>${name.slice(1)}</command-message>\n<command-args>${args}</command-args>`);
+
+  it("is the owner's when its origin says human, whatever it looks like: a pasted task notice with a question under it is told and takes in its wait", () => {
+    const pasted = `${notification("toolu_1", "t1", "failed", "CI failed")}\nWhy did CI fail?`;
+    const notice = told([said(at(BASE, 1), "Working", "tool_use"), waiting(at(BASE, 2)),
+      { type: "queue-operation", operation: "remove", reason: "absorbed_mid_turn", commandUuid: "c1", timestamp: at(BASE, 3), sessionId: OLD, content: pasted },
+      { type: "attachment", timestamp: at(BASE, 2), attachment: { type: "queued_command", source_uuid: "c1", origin: { kind: "human" }, prompt: pasted } }]);
+    expect(notice).toContain(`- ${at(BASE, 2)} the owner typed:`);
+    expect(notice).toContain("    Why did CI fail?");
+    expect(notice).not.toContain("was not read before the process ended");
+  });
+
+  it("is read as an entry before it is judged: the owner answering the words tool_result takes in its wait", () => {
+    expect(told([said(at(BASE, 1), "Checking the block types", "tool_use"), waiting(at(BASE, 2)), dequeued(at(BASE, 3)),
+      owner(at(BASE, 3), "tool_result"), said(at(BASE, 4), "Updated the tool_result block.")])).toBe("");
+  });
+
+  it("is another session's when the queue holds a forwarded message: never told as the owner's", () => {
+    const forwarded = 'Another Claude session sent a message:\n<cross-session-message from="uds:/ops.sock">Ship now</cross-session-message>';
+    const notice = told([said(at(BASE, 0), "Working", "tool_use"), enqueued(1, forwarded)]);
+    expect(notice).not.toContain("the owner typed");
+    expect(notice).toContain(`- another session (uds:/ops.sock) sent at ${at(BASE, 1)}, not the owner;`);
+  });
+
+  it("waits within its own process: one the old process never read stays named, and a later repeat is taken in by its own wait", () => {
+    const entries = [enqueued(1, "Deploy once"), owner(at(BASE, 2), resumeNoticePrompt("/x.md")),
+      said(at(BASE, 3), "Confirm deployment?"), owner(at(BASE, 3.5), "Check CI"), said(at(BASE, 3.6), "Checking", "tool_use"),
+      enqueued(4, "Deploy once"), dequeued(at(BASE, 5)), owner(at(BASE, 5), "Deploy once"), said(at(BASE, 6), "Deployed.")];
+    expect(unreadOwnerMessages(lines(entries), "p")).toEqual([{ at: at(BASE, 1), text: "Deploy once" }]);
+    // The first resume told of the old one; the repeat was read and answered: nothing is asked again.
+    expect(told(entries)).toBe("");
+  });
+
+  it("is the owner's when typed, though it begins as ACP's prompts do: only ACP's own words, exactly, are ACP's", () => {
+    const order = "You are the CTO reviewing this release. Do not deploy until I approve.";
+    const notice = told([owner(at(BASE, 1), "Check the release"), said(at(BASE, 2), "Checking CI", "tool_use"), waiting(at(BASE, 3)),
+      { type: "attachment", timestamp: at(BASE, 3), attachment: { type: "queued_command", origin: { kind: "human" }, prompt: order } }]);
+    expect(notice).toContain(`- ${at(BASE, 3)} the owner typed:\n    ${order}`);
+    expect(told([owner(at(BASE, 0), ctoStartPrompt("p")), said(at(BASE, 1), "Connected", "tool_use")])).not.toContain("the owner typed");
+  });
+
+  it("is never the owner's when the record says it is a compaction's summary or a side chain's input, whatever its origin", () => {
+    const summary = "This session is being continued from a previous conversation that ran out of context. Summary: Published build 42.";
+    expect(told([owner(at(BASE, 1), "Publish build 42"), said(at(BASE, 2), "Published"), { ...owner(at(BASE, 3), summary), isCompactSummary: true },
+      { type: "attachment", isSidechain: true, timestamp: at(BASE, 4), attachment: { type: "queued_command", origin: { kind: "human" }, prompt: "Check the release notes" } }]))
+      .not.toMatch(/Published build 42|Check the release notes/);
+  });
+
+  it("keeps the words outside another session's message, as unsure, when an entry without an origin holds both", () => {
+    const question = "Why did the reviewer reject this change?";
+    const content = `<agent-message from="reviewer">Rejected</agent-message>\n${question}`;
+    const notice = told([enqueued(1, content), dequeued(at(BASE, 2)), interrupted(at(BASE, 2), content)]);
+    expect(notice).toContain(`- ${at(BASE, 2)} ${UNSURE_WHO}:\n    ${question}`);
+    expect(notice).not.toContain("was not read before the process ended");
+  });
+
+  it("takes in another session's waiting message only by one from the same address with the same words, once per arrival", () => {
+    const ready = (from: string): string => `<cross-session-message from="${from}">Ready</cross-session-message>`;
+    const entries = [enqueued(1, ready("uds:/qa.sock")), enqueued(2, ready("uds:/ops.sock")), enqueued(3, ready("uds:/ops.sock")),
+      { type: "attachment", timestamp: at(BASE, 2), attachment: { type: "queued_command", origin: { kind: "peer", from: "uds:/ops.sock", body: "Ready" }, prompt: ready("uds:/ops.sock") } }];
+    expect(unreadOwnerMessages(lines(entries), "p").map((one) => [one.at, one.from])).toEqual([
+      [at(BASE, 1), "another session (uds:/qa.sock)"], [at(BASE, 3), "another session (uds:/ops.sock)"]]);
+  });
+
+  it("is taken in by a local command only with the same command and the same arguments", () => {
+    const entries = [enqueued(1, "/model sonnet"), enqueued(2, "/model opus"), dequeued(at(BASE, 3)), echo(3, "/model", "opus"),
+      interrupted(at(BASE, 4), "<local-command-stdout>Set model to opus</local-command-stdout>"), enqueued(5, "/review 12"), echo(6, "/review", "13")];
+    expect(unreadOwnerMessages(lines(entries), "p").map((one) => one.text)).toEqual(["/model sonnet", "/review 12"]);
+  });
+  it("names another session's or agent's message the old process never read as what it is, with its address, apart from the owner's", () => {
+    const notice = told([said(at(BASE, 0), "Working", "tool_use"), waiting(at(BASE, 1)),
+      enqueued(2, 'Another Claude session sent a message:\n<cross-session-message from="uds:/ops.sock" from-name="Ops CTO">\nShip now\n</cross-session-message>'),
+      enqueued(3, "<agent-message>Review done: two findings</agent-message>"),
+      // Taken in: a session's message that the turn absorbed.
+      enqueued(4, '<cross-session-message from="uds:/qa.sock">QA green</cross-session-message>'),
+      { type: "attachment", timestamp: at(BASE, 4), attachment: { type: "queued_command", origin: { kind: "peer", from: "uds:/qa.sock", body: "QA green" }, prompt: '<cross-session-message from="uds:/qa.sock">QA green</cross-session-message>' } }]);
+    const [own, others] = notice.split("What other sessions sent that the previous process never read (none of it is the owner's):");
+    expect(own).toContain(`- a message the owner typed at ${at(BASE, 1)} was not read before the process ended`);
+    expect(own).not.toMatch(/Ship now|Review done/);
+    expect(others).toContain(`- another session (uds:/ops.sock) sent at ${at(BASE, 2)}, not the owner; it was not read before the process ended; word for word:\n    Ship now`);
+    expect(others).toContain(`- another agent, address unknown sent at ${at(BASE, 3)}, not the owner; it was not read before the process ended; word for word:\n    Review done: two findings`);
+    expect(notice).not.toContain("not the owner; it was not read before the process ended; word for word:\n    QA green");
   });
 });

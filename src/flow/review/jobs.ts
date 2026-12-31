@@ -61,7 +61,7 @@ const alive = (pid: number): boolean => {
 
 export const writeAtomically = (path: string, content: string): void => {
   const temporary = `${path}.${process.pid}.tmp`;
-  writeFileSync(temporary, content);
+  writeFileSync(temporary, content, { mode: 0o600 });
   renameSync(temporary, path);
 };
 

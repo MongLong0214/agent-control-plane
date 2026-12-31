@@ -1,6 +1,8 @@
 import { randomBytes } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
+
+import Database from "better-sqlite3";
 
 import { issueMarker, prdOf, readmeOf, type ProjectFile } from "./project-file.ts";
 import { type Exec, ghApi, ghOk, StepFailed, writeWhole } from "./tools.ts";
@@ -12,11 +14,14 @@ import { type Exec, ghApi, ghOk, StepFailed, writeWhole } from "./tools.ts";
  * labels, milestones and issues, a ruleset forbidding force pushes and deletion of both branches, and the webhook
  * (`agentctl work webhook`) when this Mac's settings name an address for one.
  *
- * Whose repository it is: the one this Mac made for this project. Before the create, a mark is written in the state folder
- * (`repositories/<owner>/<name>.json`: the project, when, and then GitHub's id for what was made); a repository at the name
- * is changed only when that mark names this project and this repository. An empty one somebody reserved, or one another
- * project made, is refused untouched. Nothing is ever forced: a branch that has commits moves only forward, and the
- * visibility of a repository that exists is never changed.
+ * Whose repository it is: the one this Mac's create made. Before the create, a mark is written in the state folder
+ * (`repositories/<owner>/<name>.json`: the project, a one-time token, and then GitHub's id for what was made); a repository
+ * at the name is changed only when it is the one that mark names, by that id or, when the create's answer was lost, by the
+ * token, and is this project's: one whose mark names another project (by its id, or, in a mark without one, by what the file
+ * named), or that the ledger registers with another project, is refused untouched, and so is an empty one somebody reserved.
+ * A project that has another repository in the ledger gets none, and a create GitHub refused leaves the mark as it was.
+ * Nothing is ever forced: a branch that has commits moves only forward, and the visibility of a repository that exists is
+ * never changed.
  */
 
 export interface ProjectCreateIo {
@@ -28,6 +33,10 @@ export interface ProjectCreateIo {
   webhook(repository: string): Promise<{ ok: boolean; detail: string }>;
   /** Whether this Mac's settings name an address for a webhook. */
   webhookAddress(): boolean;
+  /** The project of the engine's project item this runs for, by its id, whatever the file names. */
+  project?: string;
+  /** The ACP database, read for the project and for whom the repository is registered with. */
+  databasePath?: string;
 }
 
 interface Repo {
@@ -41,7 +50,13 @@ interface Repo {
 
 /** What this Mac made at a repository's name, and for which project. */
 interface Mark {
+  /**
+   * The project as the file or the item named it, a name or an id. In a mark without `projectId` it says whose the repository
+   * is: ours only when it names this project, by id or name.
+   */
   project: string;
+  /** The ledger's id of the project it was made for; a mark of an older build has none. Another project's id is not ours. */
+  projectId?: string;
   /**
    * A one-time token the create puts in the repository's description, which the next step replaces with the file's: when
    * the answer to the create never came, a repository at the name carrying it is the one the create made, and no other is.
@@ -79,7 +94,7 @@ export const createProject = async (file: ProjectFile, io: ProjectCreateIo): Pro
   const { run, say } = io;
   const owner = file.owner ?? String((ghOk(run, "GET", "user") as { login: string }).login);
   const repository = `${owner}/${file.name}`;
-  const project = file.project ?? file.name;
+  const project = io.project ?? file.project ?? file.name;
   const markFile = join(io.stateDir, "repositories", owner.toLowerCase(), `${file.name.toLowerCase()}.json`);
   let mark: Mark | null = null;
   try {
@@ -94,19 +109,67 @@ export const createProject = async (file: ProjectFile, io: ProjectCreateIo): Pro
   };
   const wantPrivate = file.visibility === "private";
 
-  // The repository: made, or found with this project's mark.
+  // The project as the ledger knows it: the engine's item's by its id alone, else the one project that answers to the file's,
+  // by id or name. A repository the ledger registers with another project is not touched.
+  let projectId: string | null = io.project ?? null;
+  // What this project answers to: its id and name in the ledger, else what the file named.
+  let names = [project];
+  if (io.databasePath !== undefined && existsSync(io.databasePath)) {
+    const db = new Database(io.databasePath, { readonly: true, fileMustExist: true });
+    try {
+      const ids = (io.project !== undefined
+        ? db.prepare("SELECT project_id, name FROM projects WHERE project_id = ? AND retired_at IS NULL").all(io.project)
+        : db.prepare("SELECT project_id, name FROM projects WHERE (project_id = ? OR name = ?) AND retired_at IS NULL").all(project, project)) as Array<{ project_id: string; name: string }>;
+      if (io.project !== undefined && ids.length === 0) throw new StepFailed(`project ${io.project}, whose item this run is for, is not there or was retired; nothing was changed`);
+      projectId = io.project ?? (ids.length === 1 ? ids[0]!.project_id : null);
+      if (ids.length === 1) names = [ids[0]!.project_id, ids[0]!.name];
+      const holder = db.prepare("SELECT project_id FROM repositories WHERE lower(identity) = lower(?) AND project_id IS NOT NULL AND retired_at IS NULL")
+        .get(`github:${repository}`) as { project_id: string } | undefined;
+      if (holder !== undefined && !(ids.length === 1 && ids[0]!.project_id === holder.project_id)) {
+        throw new StepFailed(`${repository} is registered with project ${holder.project_id}, not ${project}; nothing was changed`);
+      }
+      // A project gets one repository: one it has already gets no brother.
+      const other = projectId === null ? undefined : db.prepare(`SELECT identity FROM repositories WHERE project_id = ? AND repository_role = 'primary'
+          AND retired_at IS NULL AND lower(identity) <> lower(?)`).get(projectId, `github:${repository}`) as { identity: string } | undefined;
+      if (other !== undefined) {
+        throw new StepFailed(`project ${projectId} has its repository ${other.identity.replace(/^github:/u, "")} already, and a project gets one; nothing was changed`);
+      }
+    } finally {
+      db.close();
+    }
+  }
+
+  // A mark of another project: this Mac made the repository at this name for that one. A mark without an id names it as the
+  // file did, by id or name.
+  const held = mark as Mark | null;
+  if (held !== null && (held.projectId !== undefined ? held.projectId !== projectId : !names.includes(held.project))) {
+    throw new StepFailed(`${repository} is project ${held.projectId ?? held.project}'s: this Mac made it for that project, not for ${projectId ?? project}; choose another name, nothing was changed`);
+  }
+  const ofProject = projectId === null ? {} : { projectId };
+
+  // The repository: made, or found with this Mac's mark.
   const found = ghApi(run, "GET", `repos/${repository}`);
   let repo: Repo;
   let own: Mark;
   if (found.status === 404) {
-    // A create of this project whose answer never came keeps its token: a read that still misses the repository it made
-    // must not take away what proves that repository ours.
+    // A create whose answer never came keeps its token: a read that still misses the repository it made must not take away
+    // what proves that repository ours.
     const unsettled = mark as Mark | null;
-    const intent = unsettled !== null && unsettled.project === project && unsettled.nodeId === null && unsettled.token !== undefined
-      ? unsettled : save({ project, token: `acp-create-${randomBytes(8).toString("hex")}`, nodeId: null, first: null });
+    const intent = unsettled !== null && unsettled.nodeId === null && unsettled.token !== undefined
+      ? unsettled : save({ project, ...ofProject, token: `acp-create-${randomBytes(8).toString("hex")}`, nodeId: null, first: null });
     const viewer = file.owner === undefined ? owner : String((ghOk(run, "GET", "user") as { login: string }).login);
     const where = viewer.toLowerCase() === owner.toLowerCase() ? "user/repos" : `orgs/${owner}/repos`;
-    repo = ghOk(run, "POST", where, { name: file.name, description: `${file.description} (${intent.token})`, private: wantPrivate }) as Repo;
+    const made = ghApi(run, "POST", where, { name: file.name, description: `${file.description} (${intent.token})`, private: wantPrivate });
+    if (made.status >= 300) {
+      // A refusal (4xx) made nothing: the mark is put back as it was before this try, and the name holds nobody. With a 5xx,
+      // or no answer at all (ghApi throws), what GitHub did is not known, and the token stays.
+      if (made.status >= 400 && made.status < 500) {
+        if (unsettled === null) rmSync(markFile, { force: true });
+        else save(unsettled);
+      }
+      throw new StepFailed(`gh api POST ${where}: GitHub answered ${made.status}${messageOf(made.body) ? ` (${messageOf(made.body)})` : ""}`);
+    }
+    repo = made.body as Repo;
     own = save({ ...intent, nodeId: repo.node_id });
     say(`repository: made ${repo.full_name}`);
   } else if (found.status >= 300) {
@@ -115,14 +178,14 @@ export const createProject = async (file: ProjectFile, io: ProjectCreateIo): Pro
     repo = found.body as Repo;
     const current = mark as Mark | null;
     // Ours by GitHub's id for what our create made, or, when its answer was lost, by the token only that create wrote.
-    const made = current !== null && current.project === project && (current.nodeId === repo.node_id
+    const made = current !== null && (current.nodeId === repo.node_id
       || (current.nodeId === null && current.token !== undefined && (repo.description ?? "").includes(current.token)));
     if (current === null || !made) {
-      const lost = current !== null && current.project === project && current.nodeId === null
+      const lost = current !== null && current.nodeId === null
         ? ` (a create of this Mac for it got no answer, and this repository does not carry that create's token ${current.token ?? "-"} in its description, so someone else made it)` : "";
-      throw new StepFailed(`${repository} is already there, and this Mac did not make it for project ${project}${current !== null && current.project !== project ? ` (it made it for project ${current.project})` : lost}; choose another name, nothing was changed`);
+      throw new StepFailed(`${repository} is already there, and this Mac did not make it${lost}; choose another name, nothing was changed`);
     }
-    own = current.nodeId === null ? save({ ...current, nodeId: repo.node_id }) : current;
+    own = current.nodeId === null || (current.projectId === undefined && projectId !== null) ? save({ ...current, ...ofProject, nodeId: repo.node_id }) : current;
     say(`repository: ${repo.full_name} is there`);
   }
   if (repo.private !== wantPrivate) {

@@ -2,6 +2,8 @@ import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
+import { withoutCredentials } from "../core/daemon-credentials.ts";
+
 /**
  * Processes for the exam: git without the caller's git or ACP settings, and commands that run detached with their output
  * and exit code in a directory, so that an exam stopped and started again waits for a model run that is still going
@@ -10,10 +12,10 @@ import { join } from "node:path";
 
 export class ExamError extends Error {}
 
-/** This process's environment without what would point git or a child at another repository or at ACP's live state. */
+/** This process's environment without credentials and what would point git or a child at another repository or at ACP's live state. */
 export const cleanEnv = (extra: Record<string, string> = {}): Record<string, string> => {
   const env: Record<string, string> = {};
-  for (const [name, value] of Object.entries(process.env)) {
+  for (const [name, value] of Object.entries(withoutCredentials(process.env))) {
     if (value === undefined || name.startsWith("GIT_") || name.startsWith("ACP_") || name === "CLAUDECODE" || name.startsWith("CLAUDE_CODE_")) continue;
     env[name] = value;
   }
@@ -47,7 +49,7 @@ export const tryGit = (cwd: string, args: string[]): string | null => {
 
 export const writeAtomically = (path: string, text: string): void => {
   const temporary = `${path}.${process.pid}.tmp`;
-  writeFileSync(temporary, text);
+  writeFileSync(temporary, text, { mode: 0o600 });
   renameSync(temporary, path);
 };
 

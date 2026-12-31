@@ -4,6 +4,7 @@ import { closeSync, mkdirSync, openSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { withoutCredentials } from "../core/daemon-credentials.ts";
 import type { ControlPlane } from "../app/control-plane.ts";
 import { type Decision, deny } from "../core/errors.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
@@ -76,7 +77,8 @@ const relaunchCto = (stateDir: string) => (projectId: string): number | null => 
   const out = openSync(log, "a", 0o600);
   try {
     const child = spawn(process.execPath, [fileURLToPath(new URL("../cli/agentctl.js", import.meta.url)), "cto", "relaunch", projectId, "--apply"],
-      { detached: true, stdio: ["ignore", out, out], env: process.env });
+      // It needs no token, and what it starts may outlive the daemon: a tmux server keeps the environment it was started with.
+      { detached: true, stdio: ["ignore", out, out], env: withoutCredentials(process.env) });
     child.unref();
     return child.pid ?? null;
   } finally { closeSync(out); }

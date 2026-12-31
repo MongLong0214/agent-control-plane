@@ -2,8 +2,8 @@ import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, wri
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 
 import { answeredAt, describeJob, lastOf, subagentInTurn, tailOf } from "./handover-resume.ts";
-import { type Job, type Transcript, openJobs, parseTranscriptLines, timersOf, transcriptFileLines } from "./handover-transcript.ts";
-import { readTranscriptWithUnread, unreadOwnerLine } from "./handover-unread.ts";
+import { type Job, type Transcript, UNSURE_WHO, openJobs, parseTranscriptLines, timersOf, transcriptFileLines } from "./handover-transcript.ts";
+import { type UnreadOwnerMessage, readTranscriptWithUnread, unreadOwnerLine } from "./handover-unread.ts";
 
 /**
  * Everything the new CTO reads at a switch (docs/prd/FLOW_ENGINE_PRD.md §9.2 B), put together by machine from the old
@@ -530,6 +530,8 @@ export const RECALL_LINE = "Search the whole record of this role (this conversat
   "`agentctl cto recall --read <conversation>:<row>`.";
 
 const block = (text: string): string => text.split("\n").map((line) => `    ${line}`).join("\n");
+/** A message of the owner as the handover names it; one nothing tells from text handed in says so. */
+const ownerLine = (m: Transcript["owner"][number]): string => `- ${m.at}${m.unsure ? ` ${UNSURE_WHO}` : ""}:\n${block(m.text)}`;
 
 /**
  * The newest entries that fit `budget` characters, shown oldest first, and a line saying how many are not shown and where
@@ -556,7 +558,7 @@ export const buildHandover = async (input: HandoverInput, home: string): Promise
   // What the owner typed while a turn ran and the old conversation had not taken in (only its time is on disk), from the same
   // read as its messages; one an earlier resume asked the owner about is not asked again, once that resume was answered (a
   // process that died before any answer to it never asked): the last resume an answer came after, though a later one died first.
-  let lost: Array<{ at: string }> = [];
+  let lost: UnreadOwnerMessage[] = [];
   try {
     let restart = null as string | null;
     let told = null as string | null;
@@ -595,13 +597,16 @@ export const buildHandover = async (input: HandoverInput, home: string): Promise
   const handoffText = "text" in input.handoff ? input.handoff.text : null;
   const handoffFile = handoffText !== null && handoffText.length > HANDOFF_FIRST_CHARS ? aside("handover-handoff.md", "The old CTO's handoff, whole", [handoffText]) : null;
   const jobsFile = aside("handover-jobs.md", "What still runs in the old conversation, with each one's prompt or command and its last words", open.map((job) => describeJob(job, lastOf(job))));
-  const lostLines = lost.map((one) => unreadOwnerLine(one, false));
+  // Another session's or agent's message the old conversation had not read is told apart from the owner's.
+  const lostOwn = lost.filter((one) => one.from === undefined);
+  const lostLines = lostOwn.map((one) => unreadOwnerLine(one, false));
+  const peerLostLines = lost.filter((one) => one.from !== undefined).map((one) => unreadOwnerLine(one, false));
   const ownerFile = aside("handover-owner.md", "Every message the owner typed in the old conversation, oldest first",
-    [...(read?.owner ?? []).map((m) => ({ at: m.at, line: `- ${m.at}:\n${block(m.text)}` })), ...lost.map((one, n) => ({ at: one.at, line: lostLines[n]! }))]
+    [...(read?.owner ?? []).map((m) => ({ at: m.at, line: ownerLine(m) })), ...lostOwn.map((one, n) => ({ at: one.at, line: lostLines[n]! }))]
       .sort((a, b) => a.at.localeCompare(b.at)).map((one) => one.line));
   const ceoFile = aside("handover-ceo.md", "Every owner and CEO message through Buzz, oldest first, answered or not", people.map(message));
-  aside("handover-sessions.md", "Messages the old conversation exchanged with other sessions (SendMessage)",
-    (read?.peers ?? []).map((m) => `- ${m.at} ${m.direction === "in" ? `from ${m.address}` : `to ${m.address}`}:\n${block(m.text)}`));
+  const sessionsFile = aside("handover-sessions.md", "Messages the old conversation exchanged with other sessions (SendMessage), and those it had not read",
+    [...(read?.peers ?? []).map((m) => `- ${m.at} ${m.direction === "in" ? `from ${m.address}` : `to ${m.address}`}:\n${block(m.text)}`), ...peerLostLines]);
   aside("handover-control-plane.md", "Control-plane messages the old conversation was shown",
     (read?.channel ?? []).filter((m) => m.principal === "acp").map((m) => `- ${m.at} ${m.messageId}:\n${block(m.text)}`));
   const prFile = aside("handover-pull-requests.md", "Every pull request the old conversation touched, as GitHub has it now", prs.lines);
@@ -668,6 +673,7 @@ export const buildHandover = async (input: HandoverInput, home: string): Promise
   part("Open now: owner and CEO messages without an answer", newestThatFit(unanswered.map(message), Math.min(10_000, room()), ceoFile),
     "None: every owner and CEO message it was shown has an answer.");
   if (lostLines.length > 0) part("Open now: what the owner typed that the old conversation had not read", newestThatFit(lostLines, Math.min(2_000, room()), ownerFile), "");
+  if (peerLostLines.length > 0) part("Open now: what other sessions sent that the old conversation had not read (not the owner's)", newestThatFit(peerLostLines, Math.min(2_000, room()), sessionsFile), "");
   part("Open now: items and steps of the project (agentctl work)", typeof ledger === "string"
     ? [`The ledger could not be read; run \`agentctl work list --project ${input.projectId}\`.`]
     : newestThatFit(ledgerLines, Math.min(3_000, room()), ledgerFile), "None open.");
@@ -676,7 +682,7 @@ export const buildHandover = async (input: HandoverInput, home: string): Promise
   const briefs = [...changed.map((one) => checkoutBrief(one, named).join("\n")), ...beside.filter((one) => one.dirty.length > 0 || one.commits > 0).map(besideLine)];
   part("Open now: checkouts with uncommitted or unpushed work", newestThatFit(briefs, Math.min(5_000, room()), gitFile), "None: every checkout it touched is clean and pushed.");
   // Every word the owner typed stands whole and first in what is left; the last turns get what remains after it.
-  const ownerLines = (read?.owner ?? []).map((m) => `- ${m.at}:\n${block(m.text)}`);
+  const ownerLines = (read?.owner ?? []).map(ownerLine);
   const ownerRoom = sizeOfLines(ownerLines) <= room() - Math.min(LAST_TURNS_CHARS, room() / 3) ? sizeOfLines(ownerLines) : Math.max(room() - Math.min(LAST_TURNS_CHARS, room() / 3), 0);
   part("Every message the owner typed in the old conversation", newestThatFit(ownerLines, ownerRoom, ownerFile), "None.");
   const turns = (read?.said ?? []).map((one) => `- ${one.at} ${one.who}:\n${block(one.text.length > 3_000 ? `${one.text.slice(0, 3_000)} [...]` : one.text)}`);

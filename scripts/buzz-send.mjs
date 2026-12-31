@@ -14,9 +14,11 @@
  *   2. The body comes from stdin. There is no argument that takes it — a body passed through
  *      argv is subject to the shell that built it, and a backtick eaten by zsh still produces
  *      exit 0 and an accepted event, so that failure has no form the sender can see.
- *   3. `BUZZ_PRIVATE_KEY` must be set explicitly. Calling the CLI without one lets it fall
- *      back to a configured identity — which has signed messages as the CEO that were not the
- *      CEO's — and the fallback's warning is gated on a TTY, so an agent shell never sees it.
+ *   3. Who signs is said explicitly: by `BUZZ_PRIVATE_KEY`, or by `BUZZ_IDENTITY`, whose key file
+ *      (`~/.hermes/bridge/keys/<identity>.priv`) is read here and given to the CLI alone; a CTO's
+ *      session has only the name. Calling the CLI without a key lets it fall back to a configured
+ *      identity — which has signed messages as the CEO that were not the CEO's — and the fallback's
+ *      warning is gated on a TTY, so an agent shell never sees it.
  *
  * Usage:
  *   node scripts/buzz-send.mjs --channel <id> --to <pubkey> [--to <pubkey>…] \
@@ -27,6 +29,9 @@
  * operator guess.
  */
 import { spawn } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 
 /** Reads repeated `--flag value` pairs; a flag with no value is an error, not an empty string. */
 const readArgs = (argv) => {
@@ -61,6 +66,18 @@ const fail = (message) => {
   process.exit(1);
 };
 
+/** The key the caller named: its own, or the one of the identity it named; null when that cannot be read. */
+const signingKey = () => {
+  const { BUZZ_PRIVATE_KEY: given, BUZZ_IDENTITY: identity } = process.env;
+  if (given) return given;
+  if (!identity || identity.includes("/")) return null;
+  try {
+    return readFileSync(join(homedir(), ".hermes", "bridge", "keys", `${identity}.priv`), "utf8").trim();
+  } catch {
+    return null;
+  }
+};
+
 const main = async () => {
   let args;
   try {
@@ -78,9 +95,10 @@ const main = async () => {
         "it reads. An @name in the body does not count — pass the pubkey.",
     );
   }
-  if (!process.env["BUZZ_PRIVATE_KEY"]) {
+  const key = signingKey();
+  if (!key) {
     fail(
-      "BUZZ_PRIVATE_KEY is not set. Refusing rather than letting the CLI fall back to a " +
+      "neither BUZZ_PRIVATE_KEY nor a BUZZ_IDENTITY with a key file is set. Refusing rather than letting the CLI fall back to a " +
         "configured identity: that fallback has signed messages as the CEO that were not the " +
         "CEO's, and its warning is gated on a TTY an agent shell does not have.",
     );
@@ -101,7 +119,7 @@ const main = async () => {
   ];
 
   const { code, stdout, stderr } = await new Promise((resolve, reject) => {
-    const child = spawn(args.binary, argv, { stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(args.binary, argv, { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, BUZZ_PRIVATE_KEY: key } });
     let out = "";
     let err = "";
     child.stdout.on("data", (c) => (out += c.toString("utf8")));

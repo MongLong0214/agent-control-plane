@@ -10,8 +10,8 @@ import { currentCanonicalCeoBuzzRoute, daemonBuzzSigner } from '../src/outbox/ce
 import { OwnRoleRefused, publishOwnRole } from '../src/buzz/own-role-change.ts';
 import { canonicalJson } from '../src/core/digest.ts';
 import { readProcessStartToken } from '../src/core/process-argv.ts';
-import { channelEmittedBy, confirmChannelStartup, ctoCommandLine, firstPromptFileOf, freshSocketOf, tmuxChannelDriver, trustLaunchFolder } from '../src/runtime/cto-channel-launch.ts';
-import { resumeNotice, resumeNoticeFileOf, resumeNoticePrompt } from '../src/cto/handover-resume.ts';
+import { channelEmittedBy, confirmChannelStartup, ctoCommandLine, firstPromptFileOf, freshSocketOf, residentLauncherScript, tmuxChannelDriver, trustLaunchFolder } from '../src/runtime/cto-channel-launch.ts';
+import { ctoStartPrompt, resumeNotice, resumeNoticeFileOf, resumeNoticePrompt } from '../src/cto/handover-resume.ts';
 import { assertNoOtherCtoProcess, ctoRoleScope, unreadableScopeVerdict } from '../src/cto/one-cto-per-project.ts';
 import { formatHostProvisionerReason, hostProvisionerReason, hostReasonKind, hostRefusalText, recordedResidentExitStatus } from '../src/runtime/host-provisioner-reason.ts';
 const home = process.env.HOME;
@@ -741,7 +741,6 @@ try {
         if (!trust.trusted) throw new ProvisionerRefusal(formatHostProvisionerReason({binary:'claude',operation:'ensure-resident',kind:hostReasonKind.launchFolderNotTrusted}));
         const launch = randomUUID();
         const launcher = join(state,`resident-${a.projectId}.sh`);
-        const quote = v => `'${String(v).replaceAll("'", "'\\''")}'`;
         // Resumed when this conversation ran here before: the recorded resident names it, or its transcript exists. A new
         // conversation `agentctl cto relaunch --fresh` moved the role to starts with the handoff its predecessor left.
         let recorded = null; try {recorded = read(sessionFile).sessionUuid;} catch { /* none recorded yet */ }
@@ -753,15 +752,14 @@ try {
         // What its previous process left unfinished goes to a 0600 file the first message names: argv is readable by any process.
         const noticeText = resumes ? resumeNotice(transcript,a.projectId) : null;
         const notice = noticeText === null ? null : resumeNoticePrompt(resumeNoticeFileOf(state,a.sessionUuid));
-        const prompt = handover ?? notice ?? (resumes ? null : `You are ${a.projectId} CTO. Connect to acp-cto, read role_dispatch_pending, and acknowledge the bootstrap handoff with handoff_ack. The handoff contains the approved genesis bytes and product intent.`);
+        const prompt = handover ?? notice ?? (resumes ? null : ctoStartPrompt(a.projectId));
         // Two processes cannot serve one messaging socket: a conversation that took over has its own.
         const socketPath = tookOverFrom ? freshSocketOf(state,a.projectId,a.sessionUuid) : a.socketPath;
         // The one CTO command line (src/runtime/cto-channel-launch.ts): the standing rule, the channel, the model and effort.
         const args = ctoCommandLine(resolvedBinary('claude'),{runtimeNode,runtimeCli,projectId:a.projectId,keyFile:a.privateKeyFile,roomId:a.roomId,stateDir:state,launchId:launch,...(handover ? {historyBefore:Math.floor(Date.now()/1000)} : {})},[resumes ? '--resume' : '--session-id',a.sessionUuid,'--name',`${a.projectId} CTO`,'--remote-control',`${a.projectId} CTO`,'--messaging-socket-path',socketPath,'--permission-mode','bypassPermissions','--dangerously-skip-permissions',...(prompt === null ? [] : [prompt])]);
-        // ACP_PROJECT_ID: whose work it is, inherited by every subagent, background job and Codex run of the session.
-        atomic(launcher,`#!/bin/sh\nunset ACP_OPERATOR_TOKEN ACP_OPERATOR_TOKEN_FILE ACP_MCP_TOKEN ACP_BUZZ_INGRESS_SECRET GH_TOKEN GITHUB_TOKEN\nexport ACP_STATE_DIR=${quote(state)}\nexport ACP_PROJECT_ID=${quote(a.projectId)}\nBUZZ_PRIVATE_KEY=$(cat ${quote(a.privateKeyFile)}) || exit 1\nexport BUZZ_PRIVATE_KEY\ncd ${quote(a.clonePath)} || exit 1\nexport PATH="$PATH":${quote(join(home,'.local','bin'))}\n${args.map(quote).join(' ')}\n`+
-          // Claude's exit status alone, bound to this launch and renamed into place whole; never its output or environment.
-          `status=$?\numask 077\nrecord=$(mktemp ${quote(`${exitRecord}.XXXXXX`)}) && printf '{"launch":"%s","exitCode":%d}\\n' ${quote(launch)} "$status" > "$record" && mv -f "$record" ${quote(exitRecord)}\nexit "$status"\n`,0o700);
+        // ACP_PROJECT_ID: whose work it is, inherited by every subagent, background job and Codex run of the session. Its Buzz key
+        // is not: the session's `buzz` finds it by BUZZ_IDENTITY, the channel server by the path.
+        atomic(launcher,residentLauncherScript({stateDir:state,projectId:a.projectId,identity:a.identityName,cwd:a.clonePath,userBin:join(home,'.local','bin'),argv:args,launchId:launch,exitRecord}),0o700);
         // One CTO per project, whoever started the other: refuse before any tmux session exists, even when RC is still
         // registering. A process table that cannot be read refuses too. Never kill an unverified pane. This replaces the
         // provisioner's own ps scan for the session id rather than running beside it, so a launch door has one definition of running.

@@ -1,14 +1,16 @@
 import { createConnection } from "node:net";
 
+import { DELETES_NOTHING, NAMED, size, type DiskView, type Folder } from "../disk/disk-look.ts";
+
 /**
- * `agentctl disk` (docs/prd/FLOW_ENGINE_PRD.md §9.4): free space, what the next clean-up would remove and what it skips;
- * `agentctl disk clean` runs it now. One JSON line to `agentcpd.work.sock`, like `agentctl work`; no token is read.
+ * `agentctl disk` (docs/prd/FLOW_ENGINE_PRD.md §9.4): free space, each project's largest folders, and what it wrote under
+ * `clean:`, apart. One JSON line to `agentcpd.work.sock`, like `agentctl work`; no token is read.
  */
 
-export const DISK_USAGE = `agentctl disk [--json]        free space, what the next clean-up would remove, what it skips and why
-agentctl disk clean [--json]  run the clean-up now`;
+export const DISK_USAGE = `agentctl disk [--json]  free space, each project's largest folders, and what it wrote under clean:
+${DELETES_NOTHING}`;
 
-// A run measures and removes one folder at a time at low priority; it may take long.
+// A look measures one folder at a time at low priority; it may take long.
 const DISK_TIMEOUT_MS = 60 * 60 * 1000;
 
 export interface DiskCommandIo {
@@ -24,22 +26,7 @@ interface Answer {
   value?: unknown;
 }
 
-interface Row {
-  path: string;
-  kind?: string;
-  bytes?: number | null;
-  reason?: string;
-}
-
-interface Shown {
-  free: { path: string; free: number; total: number; ratio: number } | null;
-  removals: Row[];
-  skips: Row[];
-  removed?: Row[];
-  asked?: string[];
-}
-
-const exchange = (socketPath: string, method: string): Promise<Answer | { unreachable: string }> =>
+const exchange = (socketPath: string): Promise<Answer | { unreachable: string }> =>
   new Promise((resolve) => {
     const socket = createConnection(socketPath);
     let received = "";
@@ -54,7 +41,7 @@ const exchange = (socketPath: string, method: string): Promise<Answer | { unreac
     const timer = setTimeout(() => finish({ unreachable: `no answer within ${DISK_TIMEOUT_MS / 60_000} minutes` }), DISK_TIMEOUT_MS);
     timer.unref();
     socket.setEncoding("utf8");
-    socket.once("connect", () => socket.write(`${JSON.stringify({ method, params: {} })}\n`));
+    socket.once("connect", () => socket.write(`${JSON.stringify({ method: "disk.show", params: {} })}\n`));
     socket.on("data", (chunk: string) => {
       received += chunk;
       const boundary = received.indexOf("\n");
@@ -69,31 +56,20 @@ const exchange = (socketPath: string, method: string): Promise<Answer | { unreac
     socket.once("close", () => finish({ unreachable: "the socket closed before an answer" }));
   });
 
-const size = (bytes: number | null | undefined): string => {
-  if (bytes === null || bytes === undefined) return "?";
-  const units = ["B", "KB", "MB", "GB", "TB"];
-  let value = bytes;
-  let unit = 0;
-  while (value >= 1024 && unit < units.length - 1) {
-    value /= 1024;
-    unit += 1;
-  }
-  return `${value.toFixed(unit === 0 ? 0 : 1)} ${units[unit]}`;
-};
+const rows = (title: string, list: Folder[]): string[] =>
+  list.length === 0 ? [`  ${title}: none`] : [`  ${title}:`, ...list.map((row) => `  ${(row.bytes === null ? "" : size(row.bytes)).padStart(9)}  ${row.path}  ${row.note ?? ""}`.trimEnd())];
 
-const rows = (title: string, list: Row[], cell: (row: Row) => string): string[] =>
-  list.length === 0 ? [`${title}: nothing`] : [`${title}:`, ...list.map((row) => `  ${cell(row)}  ${row.path}`)];
-
-const render = (shown: Shown, ran: boolean): string => {
-  const free = shown.free === null ? "free space: cannot be read" : `free space: ${size(shown.free.free)} of ${size(shown.free.total)} (${(shown.free.ratio * 100).toFixed(1)}%) at ${shown.free.path}`;
-  const sized = (row: Row): string => `${size(row.bytes).padStart(9)} ${(row.kind ?? "").padEnd(8)}`;
-  return [
-    free,
-    ...(ran ? rows("removed", shown.removed ?? [], sized) : rows("would remove", shown.removals, sized)),
-    ...shown.skips.flatMap((row) => [`skip  ${row.path}`, `      ${row.reason ?? ""}`]),
-    ...(shown.asked && shown.asked.length > 0 ? [`asked the CTOs: ${shown.asked.join(", ")}`] : []),
-  ].join("\n");
-};
+// What a project named stays apart from the largest folders and is never added up: it is the project's word, not space to be won.
+const render = (view: DiskView): string => [
+  view.free === null ? "free space: cannot be read" : `free space: ${size(view.free.free)} of ${size(view.free.total)} (${(view.free.ratio * 100).toFixed(1)}%) at ${view.free.path}`,
+  DELETES_NOTHING,
+  ...view.projects.flatMap((project) => [
+    project.projectId,
+    ...rows("largest folders", project.largest),
+    ...rows(NAMED, project.named),
+    ...(project.skipped.length > 0 ? rows("not looked at", project.skipped) : []),
+  ]),
+].join("\n");
 
 export const runDiskCommand = async (args: readonly string[], io: DiskCommandIo): Promise<number> => {
   const json = args.includes("--json");
@@ -102,12 +78,11 @@ export const runDiskCommand = async (args: readonly string[], io: DiskCommandIo)
     io.stdout.write(`${DISK_USAGE}\n`);
     return 0;
   }
-  if (rest.length > 1 || (rest.length === 1 && rest[0] !== "clean")) {
+  if (rest.length > 0) {
     io.stderr.write(`unknown disk arguments: ${rest.join(" ")}\n\n${DISK_USAGE}\n`);
     return 2;
   }
-  const ran = rest[0] === "clean";
-  const answer = await exchange(io.socketPath, ran ? "disk.clean" : "disk.show");
+  const answer = await exchange(io.socketPath);
   if ("unreachable" in answer) {
     io.stderr.write(`agentcpd is not running or not answering at ${io.socketPath} (${answer.unreachable}); disk commands go through the daemon\n`);
     return 1;
@@ -120,6 +95,6 @@ export const runDiskCommand = async (args: readonly string[], io: DiskCommandIo)
     io.stdout.write(`refused (${answer.reasonCode}): ${answer.message ?? ""}\n`);
     return 1;
   }
-  io.stdout.write(`${render(answer.value as Shown, ran)}\n`);
+  io.stdout.write(`${render(answer.value as DiskView)}\n`);
   return 0;
 };

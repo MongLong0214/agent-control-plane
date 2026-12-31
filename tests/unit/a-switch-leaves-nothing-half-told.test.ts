@@ -273,17 +273,17 @@ describe("V4-4. what is forwarded", () => {
 });
 
 describe("V4-5. the same words twice", () => {
-  it("are two answers when typed twice; a queued row and its typed copy are one", async () => {
+  it("are two answers when typed twice, and when one came queued and one typed", async () => {
     const w = followed(new Date(Date.UTC(2026, 11, 30, 0, 1)).toISOString());
     writeFileSync(w.transcript, transcriptLines([
       { type: "attachment", timestamp: w.minute(2), attachment: { type: "queued_command", origin: { kind: "human" }, prompt: "yes" } },
       owner(w.minute(3), "yes"),
     ]));
     await w.pass();
-    expect(w.texts()).toHaveLength(1);
+    expect(w.texts()).toHaveLength(2);
     appendFileSync(w.transcript, transcriptLines([said(w.minute(4), "Also update B?"), owner(w.minute(5), "yes")]));
     await w.pass();
-    expect(w.texts().filter((text) => text.includes("yes"))).toHaveLength(2);
+    expect(w.texts().filter((text) => text.includes("yes"))).toHaveLength(3);
   });
 
   it("written in the same millisecond are told once each across passes", async () => {
@@ -316,6 +316,17 @@ describe("V4-6. two of one millisecond", () => {
     await w.pass();
     await w.pass();
     expect(w.texts().filter((text) => text.includes(`a message the owner typed at ${w.minute(3)} was not read`))).toHaveLength(2);
+  });
+
+  it("another session's message the old process never read is told as that session's, never as the owner's", async () => {
+    const w = followed(new Date(Date.UTC(2026, 11, 30, 0, 1)).toISOString());
+    writeFileSync(w.transcript, transcriptLines([{ type: "queue-operation", operation: "enqueue", timestamp: w.minute(3),
+      content: 'Another Claude session sent a message:\n<cross-session-message from="uds:/ops.sock">Ship now</cross-session-message>' }]));
+    w.setAlive(false);
+    await w.pass();
+    await w.pass();
+    expect(w.texts()).toEqual([`ACP handover: in the previous conversation ${OTHER_CONVERSATION}, another session (uds:/ops.sock) sent at ${w.minute(3)}, ` +
+      "not the owner; it was not read before the process ended; word for word:\n    Ship now"]);
   });
 });
 

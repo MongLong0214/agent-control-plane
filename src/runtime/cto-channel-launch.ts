@@ -1,6 +1,8 @@
 import { readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
+import { CREDENTIAL_ERE } from "../core/daemon-credentials.ts";
+
 /**
  * How a CTO session ACP starts is given its Buzz channel (`src/cli/buzz-channel.ts`).
  *
@@ -92,6 +94,14 @@ export const ctoCommandLine = (claude: string, channel: ChannelLaunchInput, sess
 const shellQuoted = (text: string): string => `'${text.replaceAll("'", "'\\''")}'`;
 
 /**
+ * The first line of every CTO launcher: no credential in the environment it starts in (a tmux server's, its caller's) reaches
+ * the session, where every subagent, background job, Codex run and command would inherit it. Known by the rule of
+ * src/core/daemon-credentials.ts, whatever its name. A CTO's Buzz key stays in its file: the channel server is given the path
+ * (`--key-file`), and the `buzz` wrapper finds it by BUZZ_IDENTITY.
+ */
+const DROP_CREDENTIALS = `unset -v $(env | sed -n 's/=.*//p' | grep -E '${CREDENTIAL_ERE}')\n`;
+
+/**
  * The script a CTO's tmux window runs, the same for `cto create` and `cto relaunch`: `record` is what a later relaunch reads
  * back, `argv` the line of `ctoCommandLine`.
  *
@@ -110,7 +120,7 @@ export const ctoLauncherScript = (input: {
   const exit = join(input.stateDir, `cto-exit-${input.projectId}.json`);
   // The launch id stands on its own line too: the daemon compares claude's recorded exit with the present launch.
   return `#!/bin/sh\n# cto-launch: ${JSON.stringify(input.record)}\n${input.launchId ? `# launch-id: ${input.launchId}\n` : ""}` +
-    "unset ACP_OPERATOR_TOKEN ACP_OPERATOR_TOKEN_FILE ACP_MCP_TOKEN ACP_BUZZ_INGRESS_SECRET GH_TOKEN GITHUB_TOKEN\n" +
+    DROP_CREDENTIALS +
     `export ACP_PROJECT_ID=${shellQuoted(input.projectId)}\n` +
     (input.configDir === "" ? "unset CLAUDE_CONFIG_DIR\n" : `export CLAUDE_CONFIG_DIR=${shellQuoted(input.configDir)}\n`) +
     (input.exports ?? []).map((line) => `${line}\n`).join("") +
@@ -119,6 +129,19 @@ export const ctoLauncherScript = (input: {
     `printf '{"launch":"%s","exitCode":%d,"at":%d}\\n' ${shellQuoted(input.launchId ?? "unknown")} "$status" "$(date +%s)" > "$record" && ` +
     `mv -f "$record" ${shellQuoted(exit)}\nexit "$status"\n`;
 };
+
+/**
+ * The script a resident CTO's tmux session runs (scripts/host-project-provisioner.mjs, ensure-resident). `identity` names its
+ * Buzz key file (`~/.hermes/bridge/keys/<identity>.priv`) for the `buzz` wrapper; the key itself is never in the script or
+ * the session's environment. Claude's exit status alone is written down, bound to the launch and renamed into place whole.
+ */
+export const residentLauncherScript = (input: {
+  stateDir: string; projectId: string; identity: string; cwd: string; userBin: string; argv: readonly string[]; launchId: string; exitRecord: string;
+}): string =>
+  `#!/bin/sh\n${DROP_CREDENTIALS}export ACP_STATE_DIR=${shellQuoted(input.stateDir)}\nexport ACP_PROJECT_ID=${shellQuoted(input.projectId)}\n` +
+  `export BUZZ_IDENTITY=${shellQuoted(input.identity)}\ncd ${shellQuoted(input.cwd)} || exit 1\nexport PATH="$PATH":${shellQuoted(input.userBin)}\n` +
+  `${input.argv.map(shellQuoted).join(" ")}\nstatus=$?\numask 077\nrecord=$(mktemp ${shellQuoted(`${input.exitRecord}.XXXXXX`)}) && ` +
+  `printf '{"launch":"%s","exitCode":%d}\\n' ${shellQuoted(input.launchId)} "$status" > "$record" && mv -f "$record" ${shellQuoted(input.exitRecord)}\nexit "$status"\n`;
 
 /** The argv fragment that gives a launch its channel. */
 export const channelLaunchArgs = (input: ChannelLaunchInput): string[] => [

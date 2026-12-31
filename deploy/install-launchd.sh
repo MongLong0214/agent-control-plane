@@ -14,6 +14,7 @@ Usage:
   deploy/install-launchd.sh upgrade --app-root PATH [--node PATH] [--keychain-service NAME]
 
 To go back to an earlier generation, upgrade to it: `upgrade --app-root <that generation>`.
+install and upgrade are done by the installer of the generation they name.
 
 The job always uses $HOME/.agent-control-plane because that is agentcpd's configured
 state root. Secrets never go in the plist: store ACP_MCP_TOKEN and ACP_OPERATOR_TOKEN (both required),
@@ -33,6 +34,7 @@ fail() {
   exit 1
 }
 
+arguments=("$@")
 command_name="${1:-}"
 [[ -n "$command_name" ]] || { usage; exit 2; }
 shift || true
@@ -378,7 +380,7 @@ optional_keychain_value() {
   }
   [[ -n "$value" ]] || return 0
   printf -v "$account" '%s' "$value"
-  export "$account"
+  is_credential "$account" || export "${account?}"
 }
 
 # The Buzz relay credential is not stored as its own Keychain item on a host where the Buzz
@@ -418,7 +420,7 @@ buzz_key_from_desktop_secrets() {
     ' 2>/dev/null
   )" || return 0
   [[ -n "$extracted" ]] || return 0
-  export BUZZ_PRIVATE_KEY="$extracted"
+  BUZZ_PRIVATE_KEY="$extracted"
 }
 
 # Clear the entire activation group before any credential lookup can inherit a partial group.
@@ -427,8 +429,24 @@ buzz_key_from_desktop_secrets() {
 # ACP_CANONICAL_CTO_BUZZ_PURPOSE.
 unset ACP_CANONICAL_SESSIONS_JSON ACP_CANONICAL_CTO_PEER_PROTOCOL ACP_CANONICAL_CTO_BUZZ_PURPOSE
 
-export ACP_MCP_TOKEN="$(required_keychain_value ACP_MCP_TOKEN)"
-export ACP_OPERATOR_TOKEN="$(required_keychain_value ACP_OPERATOR_TOKEN)"
+# The credentials among what this launcher reads: the names src/core/daemon-credentials.ts calls credentials, and no other
+# (tests/macos/deploy-launchd.test.ts holds the two to each other). None is ever exported: `ps -E` shows every program of
+# this user the environment a process was started with, for that process's whole life. The daemon is handed them once, on
+# a pipe, at the end of this script. A value of one of these names inherited from launchd is dropped.
+credentials=(ACP_MCP_TOKEN ACP_OPERATOR_TOKEN BUZZ_PRIVATE_KEY ACP_BUZZ_INGRESS_SECRET ACP_HERMES_GATEWAY_API_KEY)
+unset "${credentials[@]}"
+is_credential() {
+  local name
+  for name in "${credentials[@]}"; do
+    if [[ "$name" == "$1" ]]; then return 0; fi
+  done
+  return 1
+}
+
+# shellcheck disable=SC2034 # handed by name, through the list
+ACP_MCP_TOKEN="$(required_keychain_value ACP_MCP_TOKEN)"
+# shellcheck disable=SC2034 # handed by name, through the list
+ACP_OPERATOR_TOKEN="$(required_keychain_value ACP_OPERATOR_TOKEN)"
 # ACP_BUZZ_ADMISSION_COMMAND is the resident host provisioner's Buzz admission argv (a JSON array). It
 # is read here so that an operator's value survives every re-render of this launcher; unset, the
 # provisioner keeps the default written in its own script.
@@ -492,6 +510,18 @@ else
   export ACP_HOST_PROJECT_PROVISIONER="$host_provisioner"
 fi
 
+# The credentials on descriptor 3, as NAME=value and a NUL each. printf is a builtin, so no value is in any program's argv,
+# and a pipe is no file; every start of this script makes a new one. The daemon reads it first of all and closes it
+# (src/core/daemon-credentials.ts). It is opened by an `exec` of its own: with the substitution on the line that starts
+# node, bash 3.2 also leaves the pipe open on a second descriptor, which the daemon would hold for its whole life.
+handed_credentials() {
+  local name
+  for name in "${credentials[@]}"; do
+    if [[ -n "${!name:-}" ]]; then printf '%s=%s\0' "$name" "${!name}"; fi
+  done
+}
+export ACP_DAEMON_CREDENTIALS_FD=3
+exec 3< <(handed_credentials)
 exec "$ACP_NODE_PATH" "$ACP_APP_ROOT/dist/daemon/agentcpd.js"
 EOF
   } > "$temporary"
@@ -724,6 +754,12 @@ publish_agentctl() {
 case "$command_name" in
   install|upgrade)
     resolve_app_root
+    # Before anything is stopped or written: a generation is put in place by its own installer, because the launcher that
+    # installer writes gives the credentials the way that generation's daemon reads them.
+    own_installer="$app_root/deploy/install-launchd.sh"
+    if [[ -f "$own_installer" && "$(cd -P -- "$app_root/deploy" && pwd)" != "$SCRIPT_DIR" ]]; then
+      exec /bin/bash "$own_installer" "${arguments[@]}"
+    fi
     resolve_node
     private_directory "$state_dir"
     # Preflight, before private_directory "$deploy_backups_dir" or any later mutation: a refusal
