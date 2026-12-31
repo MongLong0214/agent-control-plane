@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -12,6 +12,7 @@ import { cleanEnv as examEnv, writeAtomically as examWrite } from "../../src/exa
 import { projectEnv } from "../../src/flow/project-path.ts";
 import { cleanEnv as reviewEnv } from "../../src/flow/review/git.ts";
 import { writeAtomically as reviewWrite } from "../../src/flow/review/jobs.ts";
+import { ExecFileHostProjectProvisioner } from "../../src/runtime/host-project-provisioner.ts";
 
 /**
  * On 2026-12-31 the key that signs in Buzz was found in the environment of every review by another company's model and in
@@ -49,6 +50,29 @@ describe("the daemon's credentials stay with it", () => {
     expect(execFileSync("/bin/sh", ["-c", "echo ${BUZZ_PRIVATE_KEY:-none}"], { env: process.env, encoding: "utf8" }).trim()).toBe("none");
     expect(signingKey()).toBe(KEY);
     expect(new BuzzCliTransport().signer()).toBe(daemonBuzzSigner(KEY));
+  });
+
+  it("gives the signing key to the one host operation that signs with it, and no credential to the others", async () => {
+    for (const name of CREDENTIALS) vi.stubEnv(name, KEY);
+    holdSigningKey();
+    const dir = mkdtempSync(join(tmpdir(), "acp-key-host-"));
+    try {
+      // Stands in for the provisioner: says which variables hold the key, and refuses.
+      const script = join(dir, "host.mjs");
+      writeFileSync(script, `import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(join(dir, "got"))}, Object.keys(process.env).filter((name) => process.env[name] === ${JSON.stringify(KEY)}).join(","));
+process.exit(1);`);
+      const host = new ExecFileHostProjectProvisioner(script, dir, dir);
+      const got = async (...call: Parameters<ExecFileHostProjectProvisioner["invoke"]>): Promise<string> => {
+        await host.invoke(...call).catch(() => undefined);
+        return readFileSync(join(dir, "got"), "utf8");
+      };
+      const project = { projectId: "p1" } as unknown as Parameters<ExecFileHostProjectProvisioner["invoke"]>[1];
+      for (const operation of ["ensure-checkout", "ensure-buzz", "ensure-routing", "ensure-resident", "acknowledge-resident-exit", "observe", "verify-retire", "retire"] as const) expect(await got(operation, project), operation).toBe("");
+      expect(await got("ensure-buzz", { mode: "ceo-route-signer" } as unknown as typeof project)).toBe("BUZZ_PRIVATE_KEY");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("does so at the start of the real daemon", { timeout: 60_000 }, () => {
