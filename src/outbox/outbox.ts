@@ -541,6 +541,10 @@ const instructionHandoverOf = (
     if (!workStepOpen(db, row.payload_json)) return { kind: "SUPERSEDE", reason: "WORK_STEP_CLOSED", runState: null };
     return to === null ? live : { kind: "SUPERSEDE", reason: "WORK_STEP_REISSUED", runState: null };
   }
+  // A notice about a message its holder left open (`$.message`) is that holder's alone: never carried to another.
+  if (row.kind === MessageKind.CTO_NOTICE && to !== null && noticeMessageOf(row.payload_json) !== null) {
+    return { kind: "SUPERSEDE", reason: "MESSAGE_NO_LONGER_OPEN", runState: null };
+  }
   // A notice names no run; it follows the role until a holder is shown it.
   return live;
 };
@@ -563,12 +567,48 @@ const workStepOpen = (db: Pick<Db, "get">, payloadJson: string): boolean => {
   return step !== null && db.get(`SELECT 1 FROM work_steps WHERE id = ? AND ended_at IS NULL`, [step]) !== undefined;
 };
 
+/** The owner's or CEO's message a `CTO_NOTICE` is about (`$.message`), or null. */
+const noticeMessageOf = (payloadJson: string): string | null => {
+  const message = (readPayload(payloadJson) as { message?: unknown } | null)?.message;
+  return typeof message === "string" ? message : null;
+};
+
 /**
- * Whether a `CTO_NOTICE` about pull requests (`$.pulls`, `{ repository, number }`) still has one to tell of: a pull request
- * that has no item yet. A notice about none is always needed.
+ * Whether the owner's or CEO's Buzz message `message` is still left open by the holder `role`, `generation`, `session` (SQL
+ * expressions, in this order): SENT to that session under that ACTIVE binding of its role's current holder, shown after both the
+ * binding and the session's runtime began (one shown to an earlier holder or runtime is the handover's or the runtime's start
+ * notice's to tell of), and its turn's claim holding no `repliedAt`, `noReplyAt` or `settledAt`. The one test for asking a CTO
+ * about such a message (`StallWatch`) and for whether that notice is still true when it is shown (`noticeStillNeeded`).
  */
-export const noticeStillNeeded = (db: Pick<Db, "get">, payloadJson: string): boolean => {
-  const pulls = (readPayload(payloadJson) as { pulls?: unknown } | null)?.pulls;
+export const leftOpenSql = (message: string, role: string, generation: string, session: string): string => `EXISTS (
+    SELECT 1 FROM outbox m
+      JOIN assignments a ON a.role_key = m.role_key AND a.binding_generation = m.binding_generation AND a.status = 'ACTIVE'
+      ${HOLDER_ACTOR_JOIN}
+      JOIN sessions s ON s.session_id = ${CURRENT_HOLDER_SESSION}
+      JOIN inbound_messages i ON i.channel = json_extract(m.payload_json, '$.sourceChannel') AND i.nonce = json_extract(m.payload_json, '$.sourceNonce')
+     WHERE m.message_id = ${message} AND m.role_key = ${role} AND m.binding_generation = ${generation} AND m.target_session_id = ${session}
+       AND m.status = 'SENT' AND m.kind IN ('${MessageKind.OWNER_MESSAGE}','${MessageKind.PEER_MESSAGE}') AND json_valid(m.payload_json)
+       AND s.session_id = m.target_session_id AND s.lifecycle IN ('READY','DRAINING')
+       AND COALESCE(m.sent_at, m.created_at) >= a.created_at AND COALESCE(m.sent_at, m.created_at) >= s.created_at
+       AND i.channel = 'buzz' AND json_valid(i.turn_claim_json) AND json_extract(i.turn_claim_json, '$.turnRequestId') = m.message_id
+       AND json_extract(i.turn_claim_json, '$.repliedAt') IS NULL
+       AND json_extract(i.turn_claim_json, '$.noReplyAt') IS NULL
+       AND json_extract(i.turn_claim_json, '$.settledAt') IS NULL
+  )`;
+
+/**
+ * Whether a `CTO_NOTICE` is still true: one about pull requests (`$.pulls`, `{ repository, number }`) while one has no item
+ * yet, and one about a message its holder left open (`$.message`) while that holder still does (`leftOpenSql`). A notice about
+ * neither is always needed.
+ */
+export const noticeStillNeeded = (
+  db: Pick<Db, "get">,
+  notice: { payload_json: string; role_key: string; binding_generation: number; target_session_id: string },
+): boolean => {
+  const message = noticeMessageOf(notice.payload_json);
+  if (message !== null && db.get(`SELECT 1 WHERE ${leftOpenSql("?", "?", "?", "?")}`,
+    [message, notice.role_key, notice.binding_generation, notice.target_session_id]) === undefined) return false;
+  const pulls = (readPayload(notice.payload_json) as { pulls?: unknown } | null)?.pulls;
   if (!Array.isArray(pulls) || pulls.length === 0) return true;
   return pulls.some((pull: { repository?: unknown; number?: unknown }) =>
     db.get("SELECT 1 FROM work_items WHERE repository_id = ? AND pr_number = ?", [pull.repository, pull.number]) === undefined);
@@ -2303,15 +2343,36 @@ export class Outbox {
         return row.idempotency_key.startsWith("work-ask:") && workStepWaiting(this.db, row.payload_json, this.clock.nowIso()) &&
           supersedeInstruction(this.db, this.audit, row, { reason: "WORK_STEP_WAITING", runState: null }, null, "STEP_CLOSED");
       }).map((row) => row.message_id);
-      // A notice about pull requests that all got their items before it was shown is not shown either.
+      // A notice about pull requests that all got their items, or about a message its holder no longer leaves open, before it was
+      // shown is not shown either.
       withdrawn.push(...this.db.all<RawOutbox>(
         `SELECT o.* FROM outbox o
           WHERE o.status IN ('PENDING','IN_FLIGHT') AND o.kind = '${MessageKind.CTO_NOTICE}'
-            AND (CASE WHEN json_valid(o.payload_json) THEN json_type(o.payload_json, '$.pulls') END) = 'array'
+            AND ((CASE WHEN json_valid(o.payload_json) THEN json_type(o.payload_json, '$.pulls') END) = 'array'
+              OR (CASE WHEN json_valid(o.payload_json) THEN json_type(o.payload_json, '$.message') END) = 'text')
           ORDER BY o.created_at, o.rowid`,
-      ).filter((row) => !noticeStillNeeded(this.db, row.payload_json) &&
-        supersedeInstruction(this.db, this.audit, row, { reason: "NOTICE_WRITTEN_DOWN", runState: null }, null, "STEP_CLOSED"))
+      ).filter((row) => !noticeStillNeeded(this.db, row) && supersedeInstruction(this.db, this.audit, row,
+        { reason: noticeMessageOf(row.payload_json) === null ? "NOTICE_WRITTEN_DOWN" : "MESSAGE_NO_LONGER_OPEN", runState: null }, null, "STEP_CLOSED"))
         .map((row) => row.message_id));
+      if (withdrawn.length > 0) {
+        this.db.afterCommit(() => {
+          for (const messageId of withdrawn) for (const listener of this.#withdrawalListeners) listener(messageId);
+        });
+      }
+      return withdrawn;
+    });
+  }
+
+  /**
+   * The named `CTO_NOTICE` rows still queued, withdrawn because their holder began a turn before they were shown
+   * (HOLDER_IN_TURN): what queued them queues them again once the turn ends. A send under way is aborted. The ids withdrawn.
+   */
+  withdrawNoticesInTurn(messageIds: readonly string[]): string[] {
+    return this.db.tx(() => {
+      const withdrawn = messageIds.filter((messageId) => {
+        const row = this.db.get<RawOutbox>(`SELECT * FROM outbox WHERE message_id = ? AND kind = '${MessageKind.CTO_NOTICE}' AND status = 'PENDING'`, [messageId]);
+        return row !== undefined && supersedeInstruction(this.db, this.audit, row, { reason: "HOLDER_IN_TURN", runState: null }, null, "STEP_CLOSED");
+      });
       if (withdrawn.length > 0) {
         this.db.afterCommit(() => {
           for (const messageId of withdrawn) for (const listener of this.#withdrawalListeners) listener(messageId);
@@ -2791,7 +2852,8 @@ export class Outbox {
 type InstructionHandoverPath = "RUNTIME_MOVE" | "TAKEOVER" | "REVOKE" | "ADOPTION" | "SESSION_STOPPED" | "FENCE" | "STEP_CLOSED" | "RUNS_REMOVED";
 
 /** Why a handover superseded an in-band instruction rather than carrying it (ACP-R1-01). */
-type InstructionSupersession = "WORK_STEP_CLOSED" | "WORK_STEP_REISSUED" | "WORK_STEP_WAITING" | "NOTICE_WRITTEN_DOWN" | "RUNS_REMOVED";
+type InstructionSupersession =
+  "WORK_STEP_CLOSED" | "WORK_STEP_REISSUED" | "WORK_STEP_WAITING" | "NOTICE_WRITTEN_DOWN" | "MESSAGE_NO_LONGER_OPEN" | "HOLDER_IN_TURN" | "RUNS_REMOVED";
 
 /** `Outbox.#instructionHandover`'s answer for one row. */
 type InstructionHandover =

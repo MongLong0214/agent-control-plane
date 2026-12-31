@@ -4,7 +4,7 @@ import type { Db } from "../db/database.ts";
 import { Role, roleKeyFor } from "../domain/types.ts";
 import { buzzMessageEventId } from "../ingress/buzz-message.ts";
 import { MessageKind } from "../outbox/envelope.ts";
-import type { Outbox } from "../outbox/outbox.ts";
+import { leftOpenSql, type Outbox } from "../outbox/outbox.ts";
 import { fold, shortTime } from "./board.ts";
 import { MAX_BRIEF_CHARACTERS, renderStepBrief, renderStepEssentials, type StepBriefInput } from "./brief.ts";
 import { OWNER_ROLE_KEY, type WorkLedger, type WorkStep } from "./ledger.ts";
@@ -271,37 +271,37 @@ export class StallWatch {
   }
 
   /**
-   * An owner's or CEO's Buzz message a CTO was shown at least 10 minutes ago under its binding now, whose turn is still open
-   * (no `repliedAt`, `noReplyAt` or `settledAt`), while that CTO's turn has ended (`idle`): the CTO is told once, by a
-   * `CTO_NOTICE` keyed by the message, which message it is and how to close it. Nothing is closed here and the message is not
-   * sent again. A message shown to an earlier holder is the handover's to tell of, not this.
+   * An owner's or CEO's Buzz message a CTO left open (`leftOpenSql`), shown to it at least 10 minutes ago, while that CTO's turn
+   * has ended (`idle`): the CTO is told once, by a `CTO_NOTICE` naming the message (`$.message`), which message it is and how to
+   * close it. Nothing is closed here and the message is not sent again. The notice is shown only while it is still true
+   * (`noticeStillNeeded`), and one not shown yet whose holder began a turn meanwhile is withdrawn and queued again once the
+   * turn ends; one withdrawn before it was shown counts as never sent.
    */
   #askLeftOpen(now: number, activityOf: (roleKey: string) => SessionActivity): void {
-    const rows = this.#db.all<{
-      message_id: string; kind: string; role_key: string; generation: number; session: string; project: string;
-      nonce: string; received_at: string; admitted: string | null;
-    }>(
-      `SELECT o.message_id, o.kind, o.role_key, o.binding_generation AS generation, o.target_session_id AS session, a.project_id AS project,
-              i.nonce, i.received_at, i.payload_json AS admitted
+    try {
+      const inTurn = this.#db.all<{ message_id: string; role_key: string }>(
+        "SELECT message_id, role_key FROM outbox WHERE idempotency_key >= ? AND idempotency_key < ? AND status = 'PENDING'",
+        [LEFT_OPEN, after(LEFT_OPEN)],
+      ).filter((row) => activityOf(row.role_key) === "running").map((row) => row.message_id);
+      if (inTurn.length > 0) this.#outbox.withdrawNoticesInTurn(inTurn);
+      this.#failed.delete("left-open");
+    } catch (error) {
+      this.#once("left-open", `notices about open messages could not be withdrawn from a turn, which is tried again on the next tick: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    const rows = this.#db.all<{ message_id: string; kind: string; role_key: string; project: string; nonce: string; received_at: string; admitted: string | null }>(
+      `SELECT o.message_id, o.kind, o.role_key, a.project_id AS project, i.nonce, i.received_at, i.payload_json AS admitted
          FROM assignments a
          JOIN outbox o ON o.role_key = a.role_key AND o.binding_generation = a.binding_generation AND o.status = 'SENT'
          JOIN inbound_messages i ON i.channel = json_extract(o.payload_json, '$.sourceChannel') AND i.nonce = json_extract(o.payload_json, '$.sourceNonce')
-        WHERE a.role = 'PRIMARY_CTO' AND a.status = 'ACTIVE' AND a.project_id IS NOT NULL
-          AND o.kind IN ('${MessageKind.OWNER_MESSAGE}','${MessageKind.PEER_MESSAGE}') AND json_valid(o.payload_json)
-          AND COALESCE(o.sent_at, o.created_at) >= a.created_at AND COALESCE(o.sent_at, o.created_at) <= ?
-          AND i.channel = 'buzz' AND json_valid(i.turn_claim_json)
-          AND json_extract(i.turn_claim_json, '$.turnRequestId') = o.message_id
-          AND json_extract(i.turn_claim_json, '$.repliedAt') IS NULL
-          AND json_extract(i.turn_claim_json, '$.noReplyAt') IS NULL
-          AND json_extract(i.turn_claim_json, '$.settledAt') IS NULL
-          AND NOT EXISTS (SELECT 1 FROM outbox n WHERE n.idempotency_key = ? || o.message_id)
+        WHERE a.role = 'PRIMARY_CTO' AND a.status = 'ACTIVE' AND a.project_id IS NOT NULL AND COALESCE(o.sent_at, o.created_at) <= ?
+          AND ${leftOpenSql("o.message_id", "o.role_key", "o.binding_generation", "o.target_session_id")}
+          AND NOT EXISTS (SELECT 1 FROM outbox n WHERE n.idempotency_key >= ? || o.message_id || ':' AND n.idempotency_key < ? || o.message_id || ';'
+                            AND n.status NOT IN ${UNSENT})
         ORDER BY o.created_at, o.rowid`,
-      [new Date(now - LEFT_OPEN_MS).toISOString(), LEFT_OPEN],
+      [new Date(now - LEFT_OPEN_MS).toISOString(), LEFT_OPEN, LEFT_OPEN],
     );
     for (const row of rows) {
       try {
-        const holder = currentHolder(this.#db, row.role_key);
-        if (holder === null || holder.generation !== row.generation || holder.sessionId !== row.session) continue;
         if (activityOf(row.role_key) !== "idle") continue;
         const eventId = buzzMessageEventId(row.nonce);
         const admitted = readJson(row.admitted);
@@ -317,7 +317,9 @@ export class StallWatch {
           `- 처음 ${QUOTE_CHARACTERS}자: ${quote === "" ? "(읽을 수 없음)" : quote}`,
           "요청한 일을 아직 하지 않았다면 하고 reply로 답하세요. 답이 필요 없는 메시지면 acknowledge로 닫으세요. 이 알림은 한 번만 갑니다.",
         ].join("\n");
-        queueCtoNotice(this.#db, this.#outbox, row.project, () => `${LEFT_OPEN}${row.message_id}`, { text, message: row.message_id, event: eventId });
+        const count = this.#db.get<{ n: number }>("SELECT COUNT(*) AS n FROM outbox WHERE idempotency_key >= ? AND idempotency_key < ?",
+          [`${LEFT_OPEN}${row.message_id}:`, `${LEFT_OPEN}${row.message_id};`])!.n;
+        queueCtoNotice(this.#db, this.#outbox, row.project, () => `${LEFT_OPEN}${row.message_id}:${count}`, { text, message: row.message_id, event: eventId });
         this.#failed.delete(`left-open:${row.message_id}`);
       } catch (error) {
         this.#once(`left-open:${row.message_id}`, `the CTO could not be told of the open message ${row.message_id}, which is tried again on the next tick: ${error instanceof Error ? error.message : String(error)}`);
