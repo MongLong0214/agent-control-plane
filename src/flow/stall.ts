@@ -2,8 +2,10 @@ import { enqueueCeoNotice } from "../ceo/ceo-incident-notices.ts";
 import type { Clock } from "../core/clock.ts";
 import type { Db } from "../db/database.ts";
 import { Role, roleKeyFor } from "../domain/types.ts";
+import { buzzMessageEventId } from "../ingress/buzz-message.ts";
 import { MessageKind } from "../outbox/envelope.ts";
 import type { Outbox } from "../outbox/outbox.ts";
+import { fold, shortTime } from "./board.ts";
 import { MAX_BRIEF_CHARACTERS, renderStepBrief, renderStepEssentials, type StepBriefInput } from "./brief.ts";
 import { OWNER_ROLE_KEY, type WorkLedger, type WorkStep } from "./ledger.ts";
 import { queueCtoNotice } from "./cto-notice.ts";
@@ -126,6 +128,22 @@ interface Runs {
 
 /** The key prefix of the notice to a CTO whose item lost its pull request to another (`WORK_PR_TAKEN`). */
 const TAKEN = "work-pr-taken:";
+/** The key prefix of the notice to a CTO that was shown an owner's or CEO's message and left it open, with the message's id. */
+const LEFT_OPEN = "buzz-left-open:";
+/** How long a shown message may stay open before its CTO, its turn ended, is asked about it. */
+const LEFT_OPEN_MS = 10 * MINUTE;
+/** How much of the message the notice quotes. */
+const QUOTE_CHARACTERS = 200;
+
+/** A JSON object read from a column, or an empty one. */
+const readJson = (text: string | null): Record<string, unknown> => {
+  try {
+    const value = text === null ? null : (JSON.parse(text) as unknown);
+    return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+};
 
 export class StallWatch {
   readonly #db: Db;
@@ -248,7 +266,63 @@ export class StallWatch {
       const id = this.#tellCeo(ceo, forCeo, now);
       if (id !== null) result.ceo.push(id);
     }
+    this.#askLeftOpen(now, activityOf);
     return result;
+  }
+
+  /**
+   * An owner's or CEO's Buzz message a CTO was shown at least 10 minutes ago under its binding now, whose turn is still open
+   * (no `repliedAt`, `noReplyAt` or `settledAt`), while that CTO's turn has ended (`idle`): the CTO is told once, by a
+   * `CTO_NOTICE` keyed by the message, which message it is and how to close it. Nothing is closed here and the message is not
+   * sent again. A message shown to an earlier holder is the handover's to tell of, not this.
+   */
+  #askLeftOpen(now: number, activityOf: (roleKey: string) => SessionActivity): void {
+    const rows = this.#db.all<{
+      message_id: string; kind: string; role_key: string; generation: number; session: string; project: string;
+      nonce: string; received_at: string; admitted: string | null;
+    }>(
+      `SELECT o.message_id, o.kind, o.role_key, o.binding_generation AS generation, o.target_session_id AS session, a.project_id AS project,
+              i.nonce, i.received_at, i.payload_json AS admitted
+         FROM assignments a
+         JOIN outbox o ON o.role_key = a.role_key AND o.binding_generation = a.binding_generation AND o.status = 'SENT'
+         JOIN inbound_messages i ON i.channel = json_extract(o.payload_json, '$.sourceChannel') AND i.nonce = json_extract(o.payload_json, '$.sourceNonce')
+        WHERE a.role = 'PRIMARY_CTO' AND a.status = 'ACTIVE' AND a.project_id IS NOT NULL
+          AND o.kind IN ('${MessageKind.OWNER_MESSAGE}','${MessageKind.PEER_MESSAGE}') AND json_valid(o.payload_json)
+          AND COALESCE(o.sent_at, o.created_at) >= a.created_at AND COALESCE(o.sent_at, o.created_at) <= ?
+          AND i.channel = 'buzz' AND json_valid(i.turn_claim_json)
+          AND json_extract(i.turn_claim_json, '$.turnRequestId') = o.message_id
+          AND json_extract(i.turn_claim_json, '$.repliedAt') IS NULL
+          AND json_extract(i.turn_claim_json, '$.noReplyAt') IS NULL
+          AND json_extract(i.turn_claim_json, '$.settledAt') IS NULL
+          AND NOT EXISTS (SELECT 1 FROM outbox n WHERE n.idempotency_key = ? || o.message_id)
+        ORDER BY o.created_at, o.rowid`,
+      [new Date(now - LEFT_OPEN_MS).toISOString(), LEFT_OPEN],
+    );
+    for (const row of rows) {
+      try {
+        const holder = currentHolder(this.#db, row.role_key);
+        if (holder === null || holder.generation !== row.generation || holder.sessionId !== row.session) continue;
+        if (activityOf(row.role_key) !== "idle") continue;
+        const eventId = buzzMessageEventId(row.nonce);
+        const admitted = readJson(row.admitted);
+        const said = typeof admitted["text"] === "string" ? admitted["text"]
+          : readJson(this.#db.get<{ payload_json: string }>("SELECT payload_json FROM buzz_events WHERE event_id = ?", [eventId])?.payload_json ?? null)["content"];
+        const words = fold(typeof said === "string" ? said : "");
+        const quote = words.length > QUOTE_CHARACTERS ? `${words.slice(0, QUOTE_CHARACTERS)}…` : words;
+        const from = row.kind === MessageKind.OWNER_MESSAGE ? "소유자" : "CEO";
+        const room = typeof admitted["conversation"] === "string" ? admitted["conversation"] : "?";
+        const text = [
+          `[buzz 열린 메시지] ${from}의 메시지를 보고 ${spent(now - Date.parse(row.received_at))}이 지났지만 reply도 acknowledge도 없어 아직 열려 있습니다.`,
+          `- ${from}, ${shortTime(row.received_at)}, 방 ${room}, event_id ${eventId}`,
+          `- 처음 ${QUOTE_CHARACTERS}자: ${quote === "" ? "(읽을 수 없음)" : quote}`,
+          "요청한 일을 아직 하지 않았다면 하고 reply로 답하세요. 답이 필요 없는 메시지면 acknowledge로 닫으세요. 이 알림은 한 번만 갑니다.",
+        ].join("\n");
+        queueCtoNotice(this.#db, this.#outbox, row.project, () => `${LEFT_OPEN}${row.message_id}`, { text, message: row.message_id, event: eventId });
+        this.#failed.delete(`left-open:${row.message_id}`);
+      } catch (error) {
+        this.#once(`left-open:${row.message_id}`, `the CTO could not be told of the open message ${row.message_id}, which is tried again on the next tick: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
   }
 
   /**
