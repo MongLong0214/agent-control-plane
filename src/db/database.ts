@@ -28,8 +28,10 @@ import {
   assertIntegrity,
   backupDatabase,
   backupOpenDatabaseSync,
+  isSameBackupFile,
   nextBackupPath,
   pruneAutomaticBackups,
+  removeBackupName,
   restoreMigrationBackup,
   type DatabaseBackup,
 } from "./backup.ts";
@@ -571,7 +573,11 @@ export class Db {
     assertMigrationLedgerAt(this.#raw, SCHEMA_VERSION);
   }
 
-  /** `approved` is the approval's image, validated a moment ago: when the snapshot has its bytes, it is the snapshot. */
+  /**
+   * Runs under the migration lock. `backup` is the migration's own recovery point, at its own name, until it has
+   * migrated: a link to the approval's image when that has the database's bytes now, else a snapshot of its own. The
+   * receipt names the approval's image when the recovery point is that very file, and the link then goes at the end.
+   */
   private migrate(filename: string, fromVersion: number, approved: DatabaseBackup): void {
     const migrations = migrationChainFrom(fromVersion);
     const backup = backupOpenDatabaseSync(
@@ -580,14 +586,15 @@ export class Db {
       nextBackupPath(this.file, `pre-migration-v${fromVersion}`),
       approved,
     );
+    const receipt = isSameBackupFile(backup, approved) ? approved : backup;
     try {
       for (const migration of migrations) {
-        this.applyMigration(migration, migration.fromVersion === fromVersion ? backup : null);
+        this.applyMigration(migration, migration.fromVersion === fromVersion ? receipt : null);
         this.options.afterMigration?.(migration);
       }
       assertLoadBearingInvariants(this.#raw);
       assertMigrationLedgerAt(this.#raw, SCHEMA_VERSION);
-      pruneAutomaticBackups(this.file, this.options.backupRetention ?? DEFAULT_BACKUP_RETENTION);
+      pruneAutomaticBackups(this.file, this.options.backupRetention ?? DEFAULT_BACKUP_RETENTION, backup.path);
     } catch (error) {
       const migrationError = error instanceof Error ? error.message : String(error);
       if (this.#raw.open) this.#raw.close();
@@ -611,6 +618,7 @@ export class Db {
         { fromVersion, backupPath: backup.path, migrationError },
       );
     }
+    if (receipt !== backup && isSameBackupFile(backup, approved)) removeBackupName(backup);
   }
 
   private applyMigration(migration: SchemaMigration, backup: DatabaseBackup | null): void {
