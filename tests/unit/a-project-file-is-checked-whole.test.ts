@@ -162,7 +162,9 @@ nodes:
     expect(db.all("SELECT project_id, repository_id, node FROM work_items")).toEqual([{ project_id: "widget", repository_id: null, node: "brief" }]);
     expect(db.all("SELECT role_key FROM work_steps")).toEqual([{ role_key: "CEO" }]);
     expect(db.all("SELECT kind FROM audit_events WHERE kind = 'PROJECT_REGISTERED'")).toHaveLength(1);
-    // A second item for the same name lives on the same project.
+    // One item at a time makes a project; once it is dropped, a second one for the same name lives on the same project.
+    expect(service.handle("work.add", { title: "widget", flow: "project", request: "again" })).toMatchObject({ allowed: false, reasonCode: "CONFLICT" });
+    expect(service.handle("work.drop", { item: "w1", why: "another way" }).allowed).toBe(true);
     expect(service.handle("work.add", { title: "widget", flow: "project", request: "again" }).allowed).toBe(true);
     expect(db.all("SELECT project_id FROM projects")).toHaveLength(1);
     // Any other flow still needs a project that is there.
