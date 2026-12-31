@@ -133,9 +133,18 @@ export const answer = (gh: FakeGitHub, args: readonly string[]): GhResult => {
   const [first, second] = args;
   if (first === "api" && second === "graphql") {
     const query = option(args, "query") ?? "";
-    // Only what is asked for is answered: no steps without `steps(`.
-    const pulls = gh.repositories[`${option(args, "owner")}/${option(args, "name")}`]?.map((pull) => query.includes("steps(") || pull.checks === null ? pull
-      : { ...pull, checks: pull.checks.map((check) => ({ ...(check as Record<string, unknown>), steps: undefined })) });
+    // As GitHub answers: a check has an id, and its steps are answered by that id alone.
+    const repo = `${option(args, "owner")}/${option(args, "name")}`;
+    const pulls = gh.repositories[repo]?.map((pull) => (pull.checks === null ? pull
+      : { ...pull, checks: pull.checks.map((check, at) => ({ ...(check as Record<string, unknown>), id: `${repo}/${pull.number}/${at}`, steps: undefined })) }));
+    const ids = /nodes\(ids: (\[[^\]]*\])\)/u.exec(query)?.[1];
+    if (ids !== undefined) {
+      const stepsOf = (id: string): unknown => {
+        const [, number, at] = /\/(\d+)\/(\d+)$/u.exec(id) ?? [];
+        return (gh.repositories[repo]?.find((one) => one.number === Number(number))?.checks?.[Number(at)] as { steps?: unknown } | undefined)?.steps ?? null;
+      };
+      return ok({ data: { repository: { id: repo }, nodes: (JSON.parse(ids) as string[]).map((id) => ({ id, steps: stepsOf(id) })) } });
+    }
     if (pulls === undefined) {
       return fail(1, "gh: Could not resolve to a Repository", JSON.stringify({ data: { repository: null }, errors: [{ type: "NOT_FOUND", path: ["repository"], message: "Could not resolve to a Repository" }] }));
     }

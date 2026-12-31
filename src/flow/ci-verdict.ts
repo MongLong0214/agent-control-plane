@@ -24,6 +24,8 @@ export interface CheckRun {
   /** The app that made the check: two CI apps may each have a check of the same name. */
   appId?: number | null;
   url: string | null;
+  /** GitHub's id for the check run itself. */
+  id?: string;
 }
 
 /** A commit status, set through the statuses API. */
@@ -115,6 +117,13 @@ const classOf = (check: Check): Class => {
 const gathers = (check: CheckRun, cancelled: readonly CheckRun[]): boolean =>
   check.runId !== null && check.startedAt !== null &&
   cancelled.some((other) => other.runId === check.runId && other.completedAt !== null && Date.parse(check.startedAt!) >= Date.parse(other.completedAt));
+
+/** The cancelled jobs a verdict hangs on whose steps were not read: did one never get a runner? None when anything else decides. */
+export const uncounted = (pr: PullRequest): CheckRun[] => {
+  const reading = pr.checks === null ? null : ciVerdict({ ...pr, mergeable: pr.mergeable === "UNKNOWN" ? "MERGEABLE" : pr.mergeable });
+  return reading?.verdict !== "pending" ? []
+    : latest(pr.checks!).flatMap((check) => (check.kind === "check" && classOf(check) === "cancelled" && check.runId !== null && check.steps === null ? [check] : []));
+};
 
 export const ciVerdict = (pr: PullRequest, options: { ciNone?: boolean } = {}): CiReading => {
   const reading = (verdict: Verdict, failed: FailedCheck[] = [], unstarted: number[] = []): CiReading => ({ verdict, failed, unstarted });

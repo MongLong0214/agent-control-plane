@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 
 import { z } from "zod";
 
-import type { Check, PullRequest } from "./ci-verdict.ts";
+import { uncounted, type Check, type PullRequest } from "./ci-verdict.ts";
 
 /**
  * What the flow engine reads of GitHub, through the owner's `gh` (docs/prd/FLOW_ENGINE_PRD.md §8, §9; ADR-0013 retires the
@@ -92,6 +92,7 @@ const MERGED_PULLS = 100;
 const MAX_CHECK_PAGES = 20;
 const MAX_MERGED_PAGES = 20;
 const BLOBS_PER_QUERY = 100;
+const STEPS_PER_QUERY = 100;
 const REASON_CHARACTERS = 300;
 
 /** Runs `program` by `execFile`. */
@@ -123,19 +124,19 @@ export const execGh = (program = "gh"): GhExec => (args, { timeoutMs, maxBytes, 
 
 /**
  * GitHub prices a query by the most it could answer, not by what it does: 50 pull requests with 100 checks each cost 1 point of
- * the 5000 an hour, and 51 with `steps(first: 1)` in each check. So the list goes without, and the few pull requests where a
- * step count decides are read once more with it, all in one query, a point each (`#withSteps`).
+ * the 5000 an hour, and 51 with `steps(first: 1)` in each check. So the steps are asked for apart, by the check's id, and only
+ * for a cancelled job a verdict hangs on (`#countSteps`): a point for a hundred.
  */
-const checksOf = (steps: boolean): string => `pageInfo { hasNextPage endCursor }
+const CHECKS = `pageInfo { hasNextPage endCursor }
       nodes {
         __typename
-        ... on CheckRun { name status conclusion startedAt completedAt detailsUrl ${steps ? "steps(first: 1) { totalCount } " : ""}checkSuite { app { databaseId } workflowRun { databaseId workflow { databaseId } } } }
+        ... on CheckRun { id name status conclusion startedAt completedAt detailsUrl checkSuite { app { databaseId } workflowRun { databaseId workflow { databaseId } } } }
         ... on StatusContext { context state createdAt targetUrl }
       }`;
 
-const pullFragment = (steps: boolean): string => `fragment pull on PullRequest {
+const PULL = `fragment pull on PullRequest {
   number state isDraft mergeable headRefOid headRefName baseRefName title body createdAt mergedAt author { login }
-  commits(last: 1) { nodes { commit { oid committedDate statusCheckRollup { contexts(first: 100) { ${checksOf(steps)} } } } } }
+  commits(last: 1) { nodes { commit { oid committedDate statusCheckRollup { contexts(first: 100) { ${CHECKS} } } } } }
 }`;
 
 /** A merged pull request needs no checks: its verdict is `merged` whatever they say. */
@@ -159,14 +160,12 @@ export const repositoryQuery = (numbers: readonly number[], options: { merged?: 
 ${options.merged === true ? `    ${mergedConnection(false)}\n` : ""}${options.config === true ? `    ${CONFIG}\n` : ""}${numbers.map((number) => `    pr${number}: pullRequest(number: ${number}) { ...pull }`).join("\n")}
   }
 }
-${pullFragment(false)}${options.merged === true ? `\n${MERGED}` : ""}`;
+${PULL}${options.merged === true ? `\n${MERGED}` : ""}`;
 
-const stepsQuery = (numbers: readonly number[]): string => `query($owner: String!, $name: String!) {
-  repository(owner: $owner, name: $name) {
-${numbers.map((number) => `    pr${number}: pullRequest(number: ${number}) { ...pull }`).join("\n")}
-  }
-}
-${pullFragment(true)}`;
+const stepsQuery = (ids: readonly string[]): string => `query($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) { id }
+  nodes(ids: ${JSON.stringify(ids)}) { ... on CheckRun { id steps(first: 1) { totalCount } } }
+}`;
 
 const mergedPageQuery = `query($owner: String!, $name: String!, $after: String!) {
   repository(owner: $owner, name: $name) { ${mergedConnection(true)} }
@@ -187,12 +186,13 @@ ${oids.map((oid, at) => `    b${at}: object(oid: "${oid}") { ... on Blob { text 
 
 const checksPageQuery = (number: number): string => `query($owner: String!, $name: String!, $after: String!) {
   repository(owner: $owner, name: $name) {
-    pullRequest(number: ${number}) { headRefOid commits(last: 1) { nodes { commit { oid statusCheckRollup { contexts(first: 100, after: $after) { ${checksOf(true)} } } } } } }
+    pullRequest(number: ${number}) { headRefOid commits(last: 1) { nodes { commit { oid statusCheckRollup { contexts(first: 100, after: $after) { ${CHECKS} } } } } } }
   }
 }`;
 
 const checkRun = z.object({
   __typename: z.literal("CheckRun"),
+  id: z.string().optional(),
   name: z.string(),
   status: z.string(),
   conclusion: z.string().nullable(),
@@ -248,7 +248,7 @@ const repositoryAnswer = z.object({
     repository: z.object({ open: z.object({ nodes: z.array(pull) }), merged: mergedPage.optional(), config: configTree }).catchall(pull.nullable()),
   }),
 });
-const stepsAnswer = z.object({ data: z.object({ repository: z.record(z.string(), pull.nullable()) }) });
+const stepsAnswer = z.object({ data: z.object({ nodes: z.array(z.object({ id: z.string(), steps: z.object({ totalCount: z.number().int() }).nullable() }).nullable()) }) });
 const pageAnswer = z.object({
   data: z.object({ repository: z.object({ pullRequest: z.object({ headRefOid: z.string(), commits }) }) }),
 });
@@ -296,6 +296,7 @@ const checkOf = (node: RawCheck): Check =>
       workflowId: node.checkSuite?.workflowRun?.workflow?.databaseId ?? null,
       appId: node.checkSuite?.app?.databaseId ?? null,
       url: node.detailsUrl ?? null,
+      ...(node.id === undefined ? {} : { id: node.id }),
     }
     : { kind: "status", context: node.context, state: node.state, createdAt: node.createdAt, url: node.targetUrl ?? null };
 
@@ -368,7 +369,6 @@ export class GhGitHub implements GitHub {
         return { ok: false, reason: `pr${number} answered PR ${one.number}` };
       } else raws.push(one);
     }
-    await this.#withSteps(owner, name, raws, signal);
     let merged: RawPull[] = [];
     let mergedComplete = true;
     let mergedResume: string | null = null;
@@ -385,6 +385,7 @@ export class GhGitHub implements GitHub {
       pulls.set(raw.number, read.pull);
       if (read.unchecked !== null) unchecked.set(raw.number, read.unchecked);
     }
+    await this.#countSteps(owner, name, pulls, unchecked, signal);
     return {
       ok: true,
       value: {
@@ -432,18 +433,25 @@ export class GhGitHub implements GitHub {
   }
 
   /**
-   * Reads the open pull requests among `raws` that have a workflow's cancelled check once more, with the steps of each check: a
-   * job that ran none never got a runner. Without an answer they stay as read, and a cancelled check without a count waits.
+   * Fills in how many steps the cancelled jobs ran that a verdict hangs on: one that ran none never got a runner. Nothing else of
+   * what was read changes. A job without an answer waits as cancelled, and `unchecked` says why.
    */
-  async #withSteps(owner: string, name: string, raws: RawPull[], signal?: AbortSignal): Promise<void> {
-    const cancelled = (raw: RawPull): boolean => raw.state === "OPEN" && (raw.commits?.nodes[0]?.commit.statusCheckRollup?.contexts.nodes ?? [])
-      .some((node) => node.__typename === "CheckRun" && node.conclusion === "CANCELLED" && node.checkSuite?.workflowRun != null);
-    const numbers = [...new Set(raws.filter(cancelled).map((raw) => raw.number))];
-    if (numbers.length === 0) return;
-    const answer = answerOf(await this.#graphql(owner, name, stepsQuery(numbers), [], signal));
-    const parsed = answer.ok ? stepsAnswer.safeParse(answer.json) : null;
-    if (!parsed?.success) return;
-    for (const [at, raw] of raws.entries()) raws[at] = parsed.data.data.repository[`pr${raw.number}`] ?? raw;
+  async #countSteps(owner: string, name: string, pulls: Map<number, PullRequest>, unchecked: Map<number, string>, signal?: AbortSignal): Promise<void> {
+    const waiting = [...pulls.values()].map((pull) => ({ pull, ids: uncounted(pull).flatMap((check) => check.id ?? []) })).filter(({ ids }) => ids.length > 0);
+    const ids = waiting.flatMap((one) => one.ids);
+    const steps = new Map<string, number>();
+    let why = "GitHub gave no count";
+    for (let from = 0; from < ids.length; from += STEPS_PER_QUERY) {
+      const result = await this.#graphql(owner, name, stepsQuery(ids.slice(from, from + STEPS_PER_QUERY)), [], signal);
+      const answer = answerOf(result);
+      const parsed = answer.ok ? stepsAnswer.safeParse(answer.json) : null;
+      if (parsed?.success) for (const node of parsed.data.data.nodes) if (node?.steps) steps.set(node.id, node.steps.totalCount);
+      if (!parsed?.success || result.code !== 0) why = answer.ok ? (failureOf(result) ?? "the answer is not what was asked for") : answer.reason;
+    }
+    for (const { pull, ids: asked } of waiting) {
+      pull.checks = pull.checks!.map((check) => (check.kind === "check" && check.id !== undefined && asked.includes(check.id) ? { ...check, steps: steps.get(check.id) ?? null } : check));
+      if (asked.some((id) => !steps.has(id))) unchecked.set(pull.number, `whether a cancelled check of PR ${pull.number} ever got a runner could not be read: ${why}`);
+    }
   }
 
   #graphql(owner: string, name: string, query: string, more: readonly string[], signal?: AbortSignal): Promise<GhResult> {

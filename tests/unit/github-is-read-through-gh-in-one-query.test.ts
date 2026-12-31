@@ -35,24 +35,29 @@ describe("the steps of a cancelled check", () => {
   const cancelled = (steps: number) => ({ ...job(`cancelled ${steps}`), conclusion: "CANCELLED", steps: { totalCount: steps } });
   const counts = (pull: PullRequest): (number | null)[] => pull.checks!.map((check) => check.kind === "check" ? check.steps : null);
 
-  it("are read in one more query, for the open pull requests that have one alone", async () => {
+  it("are asked for by its id, in one more query, where a verdict hangs on it alone", async () => {
     const calls: string[][] = [];
-    const gh: FakeGitHub = { viewer: "owner", repositories: { "acme/one": [pullOf(3, { checks: [job("green"), cancelled(0)] }), pullOf(4, { checks: [job("green")] }),
-      pullOf(5, { checks: [cancelled(7)] }), pullOf(6, { checks: null }), pullOf(9, { state: "CLOSED", checks: [cancelled(0)] })] }, runs: {} };
+    const failed = { ...job("lint"), conclusion: "FAILURE" };
+    const gh: FakeGitHub = { viewer: "owner", repositories: { "acme/one": [pullOf(3, { checks: [job("green"), cancelled(0)] }), pullOf(4, { checks: [cancelled(0), failed] }),
+      pullOf(5, { checks: [...Array.from({ length: 120 }, (_, at) => job(`shard ${at}`)), cancelled(7)] }), pullOf(9, { state: "CLOSED", checks: [cancelled(0)] })] }, runs: {} };
     const read = await new GhGitHub(fakeExec(gh, calls)).readRepository("acme", "one", [9]);
     if (!read.ok) throw new Error(read.reason);
-    expect([3, 4, 5, 9].map((number) => counts(read.value.pulls.get(number)!))).toEqual([[3, 0], [null], [7], [null]]);
-    expect(calls).toHaveLength(2);
-    const second = calls[1]!.find((arg) => arg.startsWith("query="))!;
-    expect(second.match(/pr\d+: pullRequest/gu)).toEqual(["pr3: pullRequest", "pr5: pullRequest"]);
+    expect(counts(read.value.pulls.get(3)!)).toEqual([null, 0]);
+    expect(counts(read.value.pulls.get(4)!)).toEqual([null, null]);
+    expect(counts(read.value.pulls.get(5)!).at(-1)).toBe(7);
+    const asked = calls.flat().filter((arg) => arg.includes("steps("));
+    expect(asked).toHaveLength(1);
+    expect(asked[0]).toContain('nodes(ids: ["acme/one/3/1","acme/one/5/120"])');
+    expect(read.value.unchecked.size).toBe(0);
   });
 
-  it("stay unknown when that query fails, and nothing else of the read is lost", async () => {
+  it("stay unknown when they cannot be read, which is said, and nothing else of the read is lost", async () => {
     const gh: FakeGitHub = { viewer: "owner", repositories: { "acme/one": [pullOf(3, { checks: [job("green"), cancelled(0)] }), pullOf(4, { checks: [job("green")] })] }, runs: {} };
     const real = fakeExec(gh, []);
     const read = await new GhGitHub((args, options) => args.some((arg) => arg.includes("steps(")) ? Promise.resolve({ code: 1, stdout: "", stderr: "gh: HTTP 502", failure: null }) : real(args, options))
       .readRepository("acme", "one", []);
     expect(read.ok && [3, 4].map((number) => counts(read.value.pulls.get(number)!))).toEqual([[null, null], [null]]);
+    expect(read.ok && [...read.value.unchecked]).toEqual([[3, expect.stringMatching(/ever got a runner could not be read: .*HTTP 502/u)]]);
   });
 });
 
