@@ -1124,7 +1124,7 @@ export class WorkLedger {
     const item = moved.item;
     const id = item.id;
 
-    if (item.pr !== null && item.pr !== before.pr) this.claimPr(item.pr, row.repository_id, row.project_id, id);
+    if (item.pr !== null && item.pr !== before.pr && this.claimPr(item.pr, row.repository_id, row.project_id, id)) item.vars["risk"] = "high";
 
     if (input.type === "drop") {
       // Every drop, a cascaded one and one of an item with no open step included, says why where it can be read again.
@@ -1312,7 +1312,7 @@ export class WorkLedger {
     planned?: boolean;
   }): number {
     const now = this.#clock.nowIso();
-    if (fields.pr !== null) this.claimPr(fields.pr, fields.repositoryId, fields.projectId, null);
+    const high = fields.pr !== null && this.claimPr(fields.pr, fields.repositoryId, fields.projectId, null);
     const written = this.#db.run(
       `INSERT INTO work_items (project_id, split_step, flow, node, title, request, repository_id, pr_number, vars_json, origin,
                                due_at, created_at, updated_at, goal_id, issue_number, state)
@@ -1326,7 +1326,7 @@ export class WorkLedger {
         fields.request,
         fields.repositoryId,
         fields.pr,
-        JSON.stringify({ ...fields.declared, [ENGINE_VARS_KEY]: freshEngine(fields.at) }),
+        JSON.stringify({ ...fields.declared, ...(high ? { risk: "high" } : {}), [ENGINE_VARS_KEY]: freshEngine(fields.at) }),
         fields.origin,
         fields.dueAt,
         now,
@@ -1477,23 +1477,25 @@ export class WorkLedger {
 
   /**
    * One pull request belongs to one item. A dropped item gives its own up to the item that goes on with it. An open item the
-   * engine made from the pull request by itself (`pr:` origin) gives it up to an item that names it as its result: that item
-   * is dropped, and the owner is not told of a drop nobody asked for.
+   * engine made from the pull request by itself (`pr:` origin) gives it up to an item that names it as its result, or to one
+   * `work add` makes for it (`by` null): that item is dropped, and the owner is not told of a drop nobody asked for. Answers
+   * whether the item it was taken from had `risk: high`, which the taker keeps: a high risk never sinks.
    */
-  private claimPr(pr: number, repositoryId: string | null, projectId: string, by: number | null): void {
-    const other = this.#db.get<{ id: number; state: string; origin: string | null }>(
-      `SELECT id, state, origin FROM work_items WHERE pr_number = ? AND id IS NOT ?
+  private claimPr(pr: number, repositoryId: string | null, projectId: string, by: number | null): boolean {
+    const other = this.#db.get<{ id: number; state: string; origin: string | null; risk: unknown }>(
+      `SELECT id, state, origin, json_extract(vars_json, '$.risk') AS risk FROM work_items WHERE pr_number = ? AND id IS NOT ?
           AND (repository_id = ? OR (? IS NULL AND repository_id IS NULL AND project_id = ?))`,
       [pr, by, repositoryId, repositoryId, projectId],
     );
-    if (!other) return;
-    if (other.state === "open" && by !== null && other.origin?.startsWith("pr:")) {
+    if (!other) return false;
+    if (other.state === "open" && other.origin?.startsWith("pr:")) {
+      const taker = by === null ? "a new item" : `w${by}`;
       if (this.touched(other.id)) {
         // Somebody worked on it: it keeps its request, parts and followers and goes on without the PR; its CTO is told.
-        this.#audit.record({ kind: "WORK_PR_TAKEN", projectId, evidence: { item: `w${other.id}`, by: `w${by}`, pr } });
-        this.change(other.id, projectId, `w${other.id}의 PR #${pr}을 w${by}가 가져갔습니다`);
+        this.#audit.record({ kind: "WORK_PR_TAKEN", projectId, evidence: { item: `w${other.id}`, by: taker, pr } });
+        this.change(other.id, projectId, `w${other.id}의 PR #${pr}을 ${taker}가 가져갔습니다`);
       } else {
-        this.apply(other.id, { type: "drop", why: `w${by} took over its PR ${pr}` });
+        this.apply(other.id, { type: "drop", why: `${taker} took over its PR ${pr}` });
         this.#db.run(
           `UPDATE work_effects SET state = 'cancelled'
             WHERE kind = 'tell_dropped' AND state = 'pending' AND step_id IN (SELECT id FROM work_steps WHERE item_id = ?)`,
@@ -1504,6 +1506,7 @@ export class WorkLedger {
       refuse(ReasonCode.CONFLICT, `PR ${pr} is already w${other.id}'s; one PR belongs to one item`, { item: `w${other.id}` });
     }
     this.#db.run("UPDATE work_items SET pr_number = NULL WHERE id = ?", [other.id]);
+    return other.risk === "high";
   }
 
   /**
