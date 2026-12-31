@@ -25,6 +25,6 @@ const verdicts = (view) => JSON.stringify(view).match(/"(candidates|left|why)":|
 const view = await new DiskLook({db:core.db,ports:diskPorts(),clean}).show();
 const project = view.projects[0];
 // Named (`named` since #1703, `left` before), and not measured through the link.
-const row = (project.named ?? project.left).find(f=>f.path===join(repo,"shared/renders"));
+const row = (project.named ?? project.left).find(f=>f.path.endsWith("/shared/renders"));
 assert.ok(row && (row.bytes ?? 0) < 262144, JSON.stringify(row));
 assert.deepEqual(verdicts(view),[]);

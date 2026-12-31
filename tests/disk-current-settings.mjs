@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { Server } from "node:net";
 import { Duplex } from "node:stream";
 import { join } from "node:path";
-import { writeFileSync } from "node:fs";
+import { realpathSync, writeFileSync } from "node:fs";
 import child from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import { makeRepo, tempDir, writeFiles, cleanupTempDirs } from "./helpers/fixtures.ts";
@@ -36,8 +36,8 @@ async function candidates() {
     socket.push('{"method":"disk.show","params":{}}\n');
   });
   assert.equal(reply.allowed, true);
-  // What the project named, `named` since #1703 (`candidates` before): only what its settings say now.
-  return reply.value.projects.flatMap(p => (p.named ?? p.candidates).map(c => c.path));
+  // What the project named, `named` since #1703 (`candidates` before): only what its settings say now; compared by real path.
+  return reply.value.projects.flatMap(p => (p.named ?? p.candidates).map(c => realpathSync(c.path)));
 }
 await main({ config: { ...defaultConfig(home), ghProgram: "/usr/bin/false" }, waitForShutdown: async (_, {cp}) => {
   const repo = makeRepo({".gitignore": "cache/\n"});
@@ -45,7 +45,7 @@ await main({ config: { ...defaultConfig(home), ghProgram: "/usr/bin/false" }, wa
   writeFiles(repo, { [file]: "clean: [cache]\n", "cache/data": "x" });
   cp.db.run("INSERT INTO projects(project_id,name,created_at) VALUES ('p','p','2026-12-31')");
   cp.db.run("INSERT INTO repositories(repository_id,identity,project_id,checkout_path,created_at) VALUES ('r','local:test/p','p',?,'2026-12-31')", [repo]);
-  assert.deepEqual(await candidates(), [join(repo, "cache")]);
+  assert.deepEqual(await candidates(), [realpathSync(join(repo, "cache"))]);
   writeFiles(repo, { [file]: "clean: [\n" });
   const brokenLocal = await candidates();
   cp.db.run("UPDATE repositories SET identity = 'github:test/repo' WHERE repository_id='r'");
