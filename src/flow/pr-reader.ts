@@ -62,6 +62,9 @@ const ROUNDS = 6;
 /** GitHub works `mergeable` out after a read: a pull request where only that stands before `pass` is read again. */
 const MERGEABLE_READS = 3;
 const MERGEABLE_PAUSE_MS = 5_000;
+/** A pull request number given this recently may name one GitHub does not show yet: a 404 is asked again after a pause. */
+const RECENT_MS = 60_000;
+const MISSING_PAUSE_MS = 10_000;
 
 /**
  * The item a pull request names: `w<number>` as a whole word in its branch, else the one number its body names on a line
@@ -687,7 +690,7 @@ export class PrReader {
         }
         if (!pull) {
           // GitHub says no such pull request is in this repository: the number was wrong, and whoever gave it is told so.
-          if (item.pr === number && pass.state.missing.includes(number)) {
+          if (item.pr === number && pass.state.missing.includes(number) && await this.#notThere(pass, id, number)) {
             const back = this.#ledger.prMissing(id, number, pass.where);
             if (!back.allowed) this.#report(key, `w${id}'s PR ${number} is not in ${pass.where}, and w${id} could not go back: ${back.message}`);
             else pass.moved = true;
@@ -727,6 +730,23 @@ export class PrReader {
       this.#report(key, `w${id} could not be observed, and is observed again at the next pass: ${messageOf(error)}`);
       return false;
     }
+  }
+
+  /**
+   * Whether a pull request the read did not find is really not there: GraphQL can lag a few seconds behind a pull request just
+   * made. Only a 404 by REST counts, asked once more after a pause when the number was given less than a minute ago; any other
+   * answer, or none, leaves the item waiting for the next pass.
+   */
+  async #notThere(pass: Pass, id: number, number: number): Promise<boolean> {
+    const given = this.#ledger.prGiven(id, number);
+    const asks = given !== null && this.#clock.now().getTime() - Date.parse(given.endedAt) < RECENT_MS ? 2 : 1;
+    for (let ask = 0; ask < asks; ask += 1) {
+      if (ask > 0) await this.#pause(MISSING_PAUSE_MS, this.#abort.signal);
+      if (this.#stopped) return false;
+      const there = await this.#github!.pullThere(pass.repo.owner, pass.repo.name, number, this.#abort.signal);
+      if (!there.ok || there.value) return false;
+    }
+    return !this.#stopped;
   }
 
   /** The flow node of an item's open step; undefined with none, or when its flow does not read. */

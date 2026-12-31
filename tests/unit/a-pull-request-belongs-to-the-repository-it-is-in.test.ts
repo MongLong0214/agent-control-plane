@@ -43,6 +43,12 @@ describe("2: an item opened without a repository for a project with two", () => 
     expect(w.rows(`work-step:${w.item(added.id).open!.id}:`)[0]!.payload.text).toContain("repository acme/second");
 
     expect(value(w.service.handle("work.add", { title: "other", project: "p2" }))).toMatchObject({ repositoryId: "r2", repository: "acme/other" });
+
+    // An item whose flow has no pull request is not asked for a repository.
+    const chore = value(w.service.handle("work.add", { title: "tidy", project: "p1", flow: "chore" })) as Added;
+    expect(chore).toMatchObject({ repositoryId: null, repository: null });
+    expect(chore).not.toHaveProperty("repositories");
+    expect(w.rows(`work-step:${chore.open!.id}:`)[0]!.payload.text).not.toContain("repository not named yet");
   });
 });
 

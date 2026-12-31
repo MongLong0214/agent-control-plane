@@ -6,8 +6,8 @@ import type { GhExec, GhResult } from "../../src/flow/github-state.ts";
 
 /**
  * A GitHub held in memory, answering the `gh` calls the flow engine makes with the shapes the real one answers: the GraphQL
- * repository query (aliases `pr<number>`, NOT_FOUND for a number that names nothing, checks paged), a workflow run, its
- * failed log and a rerun. In-process through `fakeExec`; as a program, `gh` on a daemon's PATH, over a state file named by
+ * repository query (aliases `pr<number>`, NOT_FOUND for a number that names nothing, checks paged), a pull request by REST
+ * (404 for none), a workflow run, its failed log and a rerun. In-process through `fakeExec`; as a program, `gh` on a daemon's PATH, over a state file named by
  * `FAKE_GH_STATE`, each call appended as a JSON line to `<state>.calls`. It never reaches the real GitHub.
  */
 
@@ -173,6 +173,11 @@ export const answer = (gh: FakeGitHub, args: readonly string[]): GhResult => {
   if (first === "api" && /^repos\/[^/]+\/[^/]+\/actions\/runs\/\d+$/u.test(second ?? "")) {
     const run = gh.runs[second!.split("/").pop()!];
     return run ? ok({ id: Number(second!.split("/").pop()), run_attempt: run.attempt, status: run.status, head_sha: run.headSha }) : fail(1, "gh: Not Found (HTTP 404)");
+  }
+  const rest = /^repos\/([^/]+\/[^/]+)\/pulls\/(\d+)$/u.exec(second ?? "");
+  if (first === "api" && rest) {
+    const pull = gh.repositories[rest[1]!]?.find((one) => one.number === Number(rest[2]));
+    return pull ? { code: 0, stdout: `${pull.number}\n`, stderr: "", failure: null } : fail(1, "gh: Not Found (HTTP 404)");
   }
   if (first === "run" && second === "view" && args.includes("--log-failed")) {
     const run = gh.runs[args[2]!];

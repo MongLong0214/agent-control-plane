@@ -77,6 +77,8 @@ export interface GitHub {
   run(owner: string, name: string, runId: number, signal?: AbortSignal): Promise<Read<RunState>>;
   /** `gh run rerun <run> --failed`. */
   rerunFailed(owner: string, name: string, runId: number, signal?: AbortSignal): Promise<Read<null>>;
+  /** Whether the pull request is there, by REST: false only for a 404; any other failure is no answer. */
+  pullThere(owner: string, name: string, number: number, signal?: AbortSignal): Promise<Read<boolean>>;
 }
 
 const QUERY_TIMEOUT_MS = 60_000;
@@ -534,5 +536,15 @@ export class GhGitHub implements GitHub {
     );
     const failure = failureOf(result);
     return failure === null ? { ok: true, value: null } : { ok: false, reason: failure };
+  }
+
+  async pullThere(owner: string, name: string, number: number, signal?: AbortSignal): Promise<Read<boolean>> {
+    const result = await this.exec(
+      ["api", `repos/${owner}/${name}/pulls/${number}`, "--jq", ".number"],
+      { timeoutMs: SMALL_TIMEOUT_MS, maxBytes: SMALL_MAX_BYTES, ...(signal === undefined ? {} : { signal }) },
+    );
+    const failure = failureOf(result);
+    if (failure === null) return { ok: true, value: true };
+    return result.failure === null && /\(HTTP 404\)/u.test(result.stderr) ? { ok: true, value: false } : { ok: false, reason: failure };
   }
 }

@@ -308,18 +308,17 @@ describe("10: tell_merged", () => {
 });
 
 describe("11: counts and logs", () => {
-  it("counts the reads that miss a pull request anew when it is linked again", async () => {
+  it("sends each item back at the read that misses its pull request, whatever an earlier item with that number did", async () => {
     const w = await flowWorld();
     const first = value(w.ledger.add({ projectId: "p1", title: "a", request: "a", at: "ci", pr: 7 }));
-    await w.pass();
     await w.pass();
     expect(w.item(first.id)).toMatchObject({ node: "triage", pr: null });
     w.pull(7, { isDraft: true, headRefName: "topic" });
     await w.pass();
     const second = value(w.ledger.add({ projectId: "p1", title: "b", request: "b", at: "ci", pr: 7 }));
-    w.gh.repositories["acme/widget"] = [];
     await w.pass();
     expect(w.item(second.id)).toMatchObject({ node: "ci", pr: 7 });
+    w.gh.repositories["acme/widget"] = [];
     await w.pass();
     expect(w.item(second.id)).toMatchObject({ node: "triage", pr: null });
   });

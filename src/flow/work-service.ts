@@ -152,10 +152,10 @@ export class WorkService {
         });
         if (!added.allowed) return added;
         // The repository it took, named; with none taken among several, the ones its first step asks the CTO to choose from.
-        const all = this.#ledger.repositoriesOf(added.value.projectId);
+        const choices = this.#ledger.repositoryChoices(added.value);
         const repository = added.value.repositoryId === null ? null
           : this.#db.get<{ identity: string }>("SELECT identity FROM repositories WHERE repository_id = ?", [added.value.repositoryId])?.identity.replace(/^github:/u, "") ?? null;
-        return allow(ReasonCode.OK, { ...added.value, repository, ...(repository === null && all.length > 1 ? { repositories: all.map((one) => one.name) } : {}) });
+        return allow(ReasonCode.OK, { ...added.value, repository, ...(choices.length > 0 ? { repositories: choices } : {}) });
       },
       "work.plan": () => this.#plan(p),
       "work.start": () => this.#ledger.start(p["item"] as string),

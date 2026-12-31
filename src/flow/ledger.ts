@@ -548,13 +548,19 @@ export class WorkLedger {
   prMissing(item: ItemRef, pr: number, where: string): Decision<WorkItem> {
     return this.write(() => {
       const id = this.itemOf(item);
-      const gave = this.#db.get<{ node: string }>(
-        "SELECT node FROM work_steps WHERE item_id = ? AND json_extract(output_json, '$.pr') = ? ORDER BY rowid DESC LIMIT 1",
-        [id, pr],
-      );
-      this.apply(id, { type: "missing", pr, back: gave?.node ?? null, why: `#${pr} is not in ${where}: give it as --set pr=<owner/name>#${pr} or its URL` });
+      const back = this.prGiven(id, pr)?.node ?? null;
+      this.apply(id, { type: "missing", pr, back, why: `#${pr} is not in ${where}: give it as --set pr=<owner/name>#${pr} or its URL` });
       return allow(ReasonCode.OK, this.view(id));
     });
+  }
+
+  /** The step whose result gave the item `pr`: its node and when it ended; null when none did. */
+  prGiven(item: number, pr: number): { node: string; endedAt: string } | null {
+    const row = this.#db.get<{ node: string; ended_at: string }>(
+      "SELECT node, ended_at FROM work_steps WHERE item_id = ? AND json_extract(output_json, '$.pr') = ? ORDER BY rowid DESC LIMIT 1",
+      [item, pr],
+    );
+    return row ? { node: row.node, endedAt: row.ended_at } : null;
   }
 
   /** Whether `observePr` with this observation would close the item's open step. Writes nothing. */
@@ -1565,8 +1571,21 @@ export class WorkLedger {
     return all.length === 1 ? all[0]!.id : null;
   }
 
+  /**
+   * The repositories the CTO is asked to choose from for an item of none: its project's, when it has several and the item's
+   * flow waits for, reviews or merges a pull request. None for an item that needs no repository.
+   */
+  repositoryChoices(item: Pick<WorkItem, "projectId" | "flow" | "repositoryId">): string[] {
+    if (item.repositoryId !== null) return [];
+    const all = this.repositoriesOf(item.projectId);
+    if (all.length < 2) return [];
+    const lookup = this.#flows.flowFor(item.projectId, item.flow, null);
+    const takesPr = lookup.ok && Object.values(lookup.flow.nodes).some((node) => node.kind === "wait" || node.kind === "review" || node.kind === "merge");
+    return takesPr ? all.map((one) => one.name) : [];
+  }
+
   /** The project's registered primary repositories, `owner/name` for a GitHub one, the first registered first. */
-  repositoriesOf(projectId: string): { id: string; name: string }[] {
+  private repositoriesOf(projectId: string): { id: string; name: string }[] {
     return this.#db.all<{ repository_id: string; identity: string }>(
       `SELECT repository_id, identity FROM repositories
         WHERE project_id = ? AND repository_role = 'primary' AND retired_at IS NULL AND registration = 'REGISTERED'

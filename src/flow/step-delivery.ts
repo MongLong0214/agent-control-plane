@@ -127,7 +127,7 @@ export class StepDelivery {
     const task = node?.kind === "task" ? node : null;
     const engine = this.#engineVars(item.id);
     const other = otherRepository(this.#db, item);
-    const choices = item.repositoryId === null ? this.#ledger.repositoriesOf(item.projectId).map((one) => one.name) : [];
+    const choices = this.#ledger.repositoryChoices(item);
     // How the item came here when the engine sent it back on what GitHub said of its pull request.
     const last = this.#db.get<{ id: string; node: string; outcome: string | null; note: string | null }>(
       "SELECT id, node, outcome, note FROM work_steps WHERE item_id = ? AND ended_at IS NOT NULL ORDER BY rowid DESC LIMIT 1",
@@ -135,10 +135,11 @@ export class StepDelivery {
     );
     const where = [
       ...(other === null ? [] : [`repository ${other.name} · checkout ${other.checkout}`]),
-      ...(choices.length > 1
+      ...(choices.length > 0
         ? [`repository not named yet: ${choices.join(", ")}; name it with the outcome: agentctl work done ${step.id} <outcome> --set repo=<owner/name>, or give the PR as --set pr=<owner/name>#<number>`]
         : []),
-      ...(last?.note && (last.outcome === "closed" || last.outcome === "missing") ? [`${last.note} (${last.id} ${last.node})`] : []),
+      // Said while it holds: a pull request found since is the item's.
+      ...(last?.note && item.pr === null && (last.outcome === "closed" || last.outcome === "missing") ? [`${last.note} (${last.id} ${last.node})`] : []),
     ];
     return {
       unread: () => (lookup.ok ? lookup.unread?.(step.id) ?? null : null),

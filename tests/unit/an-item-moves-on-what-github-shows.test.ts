@@ -91,7 +91,7 @@ const world = async () => {
     const delivery = new StepDelivery({ db, clock, outbox: core.outbox, ledger: plain, flows });
     const reader = new PrReader({
       db, clock, audit, ledger, flows, settings: (id) => settings.forRepository(id), delivery, github: new GhGitHub(exec),
-      onProblem: (problem) => problems.push(problem),
+      pause: async () => undefined, onProblem: (problem) => problems.push(problem),
     });
     const service = new WorkService({ db, audit, ledger: plain, delivery, reader });
     return { ledger: plain, reader, service, delivery };
@@ -262,6 +262,29 @@ describe("observing (PRD §13.2, §13.7)", () => {
     await w.pass();
     expect(w.item(item.id)).toMatchObject({ node: "triage", pr: null });
     expect(shown(w.item(item.id).open!.id).input.where).toContain(`PR #7 was closed (${w.steps(item.id).at(-2)!.id} ci)`);
+  });
+
+  it("does not send back a pull request just made that GitHub shows only a moment later", async () => {
+    const w = await world();
+    const item = w.atBuild();
+    w.pull(98, { headRefName: "plain" });
+    value(w.ledger.done(item.open!.id, "ok", { set: { pr: 98 } }));
+    // The first GraphQL read and the first REST read do not show it yet.
+    let lagging = 2;
+    w.setOverride((args) => {
+      if (lagging === 0 || !(args.some((arg) => arg.includes("pullRequest(number: 98)")) || args[1] === "repos/acme/widget/pulls/98")) return undefined;
+      lagging -= 1;
+      const list = w.gh.repositories["acme/widget"]!;
+      const kept = list.splice(0);
+      try {
+        return answer(w.gh, args);
+      } finally {
+        list.push(...kept);
+      }
+    });
+    await w.pass();
+    expect(w.item(item.id)).toMatchObject({ node: "ci", pr: 98 });
+    expect(w.count("api repos/acme/widget/pulls/98")).toBe(2);
   });
 });
 
