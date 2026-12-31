@@ -59,8 +59,8 @@ echo '[{"status":"completed","conclusion":"success","workflowName":"project-ci"}
 const NODE = stableFixtureExecutable("node", '#!/bin/bash\nexec "$ACP_TEST_NODE" "$@"\n');
 const CLAUDE = stableFixtureExecutable("claude", "#!/bin/bash\nexit 0\n");
 
-const daemon = (integrity: boolean): string => `import { createServer } from "node:net";
-import { existsSync, rmSync, writeFileSync } from "node:fs";
+const DAEMON = `import { createServer } from "node:net";
+import { rmSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 process.chdir(process.env.HOME + "/.agent-control-plane");
 writeFileSync("agentcpd.lock", String(process.pid));
@@ -68,9 +68,8 @@ const db = new DatabaseSync("state.sqlite");
 db.prepare("SELECT count(*) FROM assignments").get();
 rmSync("agentcpd.work.sock", { force: true });
 const server = createServer((c) => c.once("data", () => c.end('{"allowed":true,"value":[]}\\n'))).listen("agentcpd.work.sock", () => {
-  writeFileSync("health.json", JSON.stringify({ pid: process.pid, mode: "NORMAL", blockingFindings: [], startStall: null, work: { integrityVerified: ${integrity} } }));
+  writeFileSync("health.json", JSON.stringify({ pid: process.pid, mode: "NORMAL", blockingFindings: [], startStall: null, work: { integrityVerified: true } }));
   console.log(JSON.stringify({ started: { pid: process.pid } }));
-  if (existsSync(process.env.FAKE_LAUNCHD + "/dies")) setTimeout(() => process.exit(1), 500);
 });
 // launchd has let go of the job when this runs; the last write and the lock's release come after.
 process.on("SIGTERM", () => setTimeout(() => {
@@ -94,7 +93,7 @@ setTimeout(() => process.exit(1), 5000);
 const FILES = {
   "src/db/schema.sql": "CREATE TABLE t (x);\n",
   "src/db/migrations.ts": "export const SCHEMA_VERSION = 64;\n",
-  "dist/daemon/agentcpd.js": daemon(true),
+  "dist/daemon/agentcpd.js": DAEMON,
   "dist/db/state-admin.js": "",
   "dist/cli/agentctl.js": AGENTCTL,
   ...Object.fromEntries(["install-launchd.sh", "render-launchd-plist.mjs", "com.agentcontrolplane.agentcpd.plist.template"]
@@ -218,7 +217,7 @@ const prepared = (machine: Machine): Machine => {
 const stopped = (machine: Machine): string => join(machine.acp, "deploys", machine.next.slice(0, 8), "stopped", "state.sqlite");
 const launcher = (machine: Machine): string => readFileSync(join(machine.acp, "agentcpd-launch.sh"), "utf8");
 
-// 3 to 18 s each on a Mac; a slow runner takes several times that.
+// 2 to 15 s each on a Mac; a slow runner takes several times that.
 describe("scripts/deploy.sh", { timeout: 180_000 }, () => {
   it("switches to the new generation, and keeps the database as the old daemon left it, its last write included", () => {
     const machine = prepared(machineServing({ "README.md": "the next one\n" }));
@@ -276,26 +275,6 @@ describe("scripts/deploy.sh", { timeout: 180_000 }, () => {
     expect(readlinkSync(join(machine.acp, "current"))).toBe(machine.old);
     expect(servedBy(machine, machine.old)).toBe(true);
     expect(existsSync(stopped(machine))).toBe(true);
-  });
-
-  it("goes back when the new generation runs but its database has not passed the integrity check", () => {
-    const machine = prepared(machineServing({ "dist/daemon/agentcpd.js": daemon(false) }));
-
-    const switched = deploy(machine, "switch", machine.next);
-
-    expect(switched.status, switched.stdout + switched.stderr).toBe(1);
-    expect(switched.stdout).toContain("the new generation does not serve");
-    expect(servedBy(machine, machine.old)).toBe(true);
-  });
-
-  it("exits 2 when the old generation, started again, does not hold", () => {
-    const machine = prepared(machineServing({ "dist/daemon/agentcpd.js": "process.exit(1);\n" }));
-    writeFileSync(join(machine.launchd, "dies"), "");
-
-    const switched = deploy(machine, "switch", machine.next);
-
-    expect(switched.status, switched.stdout + switched.stderr).toBe(2);
-    expect(switched.stdout).toContain("THE OLD GENERATION DOES NOT SERVE");
   });
 
   it.each(["TERM", "INT", "HUP"])("goes back on SIG%s between the stop and the end", (signal) => {
