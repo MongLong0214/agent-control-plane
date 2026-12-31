@@ -11,7 +11,7 @@ import { OwnRoleRefused, publishOwnRole } from '../src/buzz/own-role-change.ts';
 import { canonicalJson } from '../src/core/digest.ts';
 import { readProcessStartToken } from '../src/core/process-argv.ts';
 import { channelEmittedBy, confirmChannelStartup, ctoCommandLine, firstPromptFileOf, freshSocketOf, residentLauncherScript, tmuxChannelDriver, trustLaunchFolder } from '../src/runtime/cto-channel-launch.ts';
-import { resumeNotice, resumeNoticeFileOf, resumeNoticePrompt } from '../src/cto/handover-resume.ts';
+import { ctoStartPrompt, resumeNotice, resumeNoticeFileOf, resumeNoticePrompt } from '../src/cto/handover-resume.ts';
 import { assertNoOtherCtoProcess, ctoRoleScope, unreadableScopeVerdict } from '../src/cto/one-cto-per-project.ts';
 import { formatHostProvisionerReason, hostProvisionerReason, hostReasonKind, hostRefusalText, recordedResidentExitStatus } from '../src/runtime/host-provisioner-reason.ts';
 const home = process.env.HOME;
@@ -752,7 +752,7 @@ try {
         // What its previous process left unfinished goes to a 0600 file the first message names: argv is readable by any process.
         const noticeText = resumes ? resumeNotice(transcript,a.projectId) : null;
         const notice = noticeText === null ? null : resumeNoticePrompt(resumeNoticeFileOf(state,a.sessionUuid));
-        const prompt = handover ?? notice ?? (resumes ? null : `You are ${a.projectId} CTO. Connect to acp-cto, read role_dispatch_pending, and acknowledge the bootstrap handoff with handoff_ack. The handoff contains the approved genesis bytes and product intent.`);
+        const prompt = handover ?? notice ?? (resumes ? null : ctoStartPrompt(a.projectId));
         // Two processes cannot serve one messaging socket: a conversation that took over has its own.
         const socketPath = tookOverFrom ? freshSocketOf(state,a.projectId,a.sessionUuid) : a.socketPath;
         // The one CTO command line (src/runtime/cto-channel-launch.ts): the standing rule, the channel, the model and effort.
