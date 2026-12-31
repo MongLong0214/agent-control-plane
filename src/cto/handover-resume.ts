@@ -84,10 +84,7 @@ export const lastOf = (job: Job): string | null =>
  * never carries its text (prompts, commands and output that may be private), as at a switch.
  */
 export const resumeNoticeFileOf = (stateDir: string, conversation: string): string => join(stateDir, "resume", `${conversation}.md`);
-/** The first message of a resumed conversation whose notice stands in `file`. It begins as the notice does, so a later resume knows it. */
-export const resumeNoticePrompt = (file: string): string =>
-  `ACP handover: this conversation was resumed in a new process. What the previous process left unfinished (its subagents and ` +
-  `background jobs, with their last words, and messages of the owner and the CEO without an answer) is in ${file}: read all of it before anything else.`;
+export { ctoStartPrompt, resumeNoticePrompt } from "./handover-transcript.ts";
 
 /**
  * The time of a transcript line that ends what came before it, else null: a text of the main conversation that ended its turn

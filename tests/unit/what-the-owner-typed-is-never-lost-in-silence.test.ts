@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 
 import { buildHandover } from "../../src/cto/handover-facts.ts";
-import { resumeNotice } from "../../src/cto/handover-resume.ts";
+import { ctoStartPrompt, resumeNotice, resumeNoticePrompt } from "../../src/cto/handover-resume.ts";
 import { UNSURE_WHO, betweenTurns, parseTranscript, parseTranscriptLines } from "../../src/cto/handover-transcript.ts";
 import { unreadOwnerMessages } from "../../src/cto/handover-unread.ts";
 import { at, channel, notification, owner, said, tool, transcriptLines, type Entry } from "../helpers/claude-transcript.ts";
@@ -51,7 +51,7 @@ describe("D6 what the owner typed and the process never took in", () => {
     expect(unreadOwnerMessages(lines([
       waiting(at(BASE, 1)),
       // The process ended; the conversation was resumed and the owner typed again.
-      typed(at(BASE, 30), "ACP handover: this conversation was resumed in a new process. ..."),
+      typed(at(BASE, 30), resumeNoticePrompt("/x.md")),
       waiting(at(BASE, 31)), dequeued(at(BASE, 31)), typed(at(BASE, 31), "did you get my last message?"),
     ]), "p")).toEqual([{ at: at(BASE, 1) }]);
     expect(unreadOwnerMessages(lines([
@@ -242,7 +242,7 @@ describe("D6 at a switch, the transcript read once", () => {
   it("does not ask again about one a resume asked the owner about", async () => {
     const { document, owner: ownerFile } = await build([
       said(at(BASE, 0), "ok"), waiting(at(BASE, 1)),
-      owner(at(BASE, 2), "ACP handover: this conversation was resumed in a new process. What the previous process left is in /x.md: read all of it before anything else."),
+      owner(at(BASE, 2), resumeNoticePrompt("/x.md")),
       said(at(BASE, 3), "What did your last message say?"),
       waiting(at(BASE, 4)), dequeued(at(BASE, 4)), owner(at(BASE, 4), "Stop the release."), said(at(BASE, 5), "Release stopped."),
     ]);
@@ -251,7 +251,7 @@ describe("D6 at a switch, the transcript read once", () => {
   });
 
   it("does not ask again about one the first resume asked about, though a later resume died before any answer", async () => {
-    const restart = (n: number): Entry => owner(at(BASE, n), "ACP handover: this conversation was resumed in a new process. What the previous process left is in /x.md: read all of it before anything else.");
+    const restart = (n: number): Entry => owner(at(BASE, n), resumeNoticePrompt("/x.md"));
     const { document, owner: ownerFile } = await build([
       said(at(BASE, 0), "Working", "tool_use"), waiting(at(BASE, 1)), restart(2),
       said(at(BASE, 3), "What did your last message say?"),
@@ -265,7 +265,7 @@ describe("D6 at a switch, the transcript read once", () => {
   it("asks again about one a resume named when the resumed process died before any answer", async () => {
     const { document } = await build([
       said(at(BASE, 0), "Working", "tool_use"), waiting(at(BASE, 1)),
-      owner(at(BASE, 2), "ACP handover: this conversation was resumed in a new process. What the previous process left is in /x.md: read all of it before anything else."),
+      owner(at(BASE, 2), resumeNoticePrompt("/x.md")),
       said(at(BASE, 3), "Reading it.", "tool_use"),
     ]);
     expect(document).toContain(`a message the owner typed at ${at(BASE, 1)} had not been read`);
@@ -363,12 +363,43 @@ describe("who wrote a message, judged once for every reader", () => {
   });
 
   it("waits within its own process: one the old process never read stays named, and a later repeat is taken in by its own wait", () => {
-    const entries = [enqueued(1, "Deploy once"), owner(at(BASE, 2), "ACP handover: this conversation was resumed in a new process. What the previous process left is in /x.md: read all of it before anything else."),
+    const entries = [enqueued(1, "Deploy once"), owner(at(BASE, 2), resumeNoticePrompt("/x.md")),
       said(at(BASE, 3), "Confirm deployment?"), owner(at(BASE, 3.5), "Check CI"), said(at(BASE, 3.6), "Checking", "tool_use"),
       enqueued(4, "Deploy once"), dequeued(at(BASE, 5)), owner(at(BASE, 5), "Deploy once"), said(at(BASE, 6), "Deployed.")];
     expect(unreadOwnerMessages(lines(entries), "p")).toEqual([{ at: at(BASE, 1), text: "Deploy once" }]);
     // The first resume told of the old one; the repeat was read and answered: nothing is asked again.
     expect(told(entries)).toBe("");
+  });
+
+  it("is the owner's when typed, though it begins as ACP's prompts do: only ACP's own words, exactly, are ACP's", () => {
+    const order = "You are the CTO reviewing this release. Do not deploy until I approve.";
+    const notice = told([owner(at(BASE, 1), "Check the release"), said(at(BASE, 2), "Checking CI", "tool_use"), waiting(at(BASE, 3)),
+      { type: "attachment", timestamp: at(BASE, 3), attachment: { type: "queued_command", origin: { kind: "human" }, prompt: order } }]);
+    expect(notice).toContain(`- ${at(BASE, 3)} the owner typed:\n    ${order}`);
+    expect(told([owner(at(BASE, 0), ctoStartPrompt("p")), said(at(BASE, 1), "Connected", "tool_use")])).not.toContain("the owner typed");
+  });
+
+  it("is never the owner's when the record says it is a compaction's summary or a side chain's input, whatever its origin", () => {
+    const summary = "This session is being continued from a previous conversation that ran out of context. Summary: Published build 42.";
+    expect(told([owner(at(BASE, 1), "Publish build 42"), said(at(BASE, 2), "Published"), { ...owner(at(BASE, 3), summary), isCompactSummary: true },
+      { type: "attachment", isSidechain: true, timestamp: at(BASE, 4), attachment: { type: "queued_command", origin: { kind: "human" }, prompt: "Check the release notes" } }]))
+      .not.toMatch(/Published build 42|Check the release notes/);
+  });
+
+  it("keeps the words outside another session's message, as unsure, when an entry without an origin holds both", () => {
+    const question = "Why did the reviewer reject this change?";
+    const content = `<agent-message from="reviewer">Rejected</agent-message>\n${question}`;
+    const notice = told([enqueued(1, content), dequeued(at(BASE, 2)), interrupted(at(BASE, 2), content)]);
+    expect(notice).toContain(`- ${at(BASE, 2)} ${UNSURE_WHO}:\n    ${question}`);
+    expect(notice).not.toContain("was not read before the process ended");
+  });
+
+  it("takes in another session's waiting message only by one from the same address with the same words, once per arrival", () => {
+    const ready = (from: string): string => `<cross-session-message from="${from}">Ready</cross-session-message>`;
+    const entries = [enqueued(1, ready("uds:/qa.sock")), enqueued(2, ready("uds:/ops.sock")), enqueued(3, ready("uds:/ops.sock")),
+      { type: "attachment", timestamp: at(BASE, 2), attachment: { type: "queued_command", origin: { kind: "peer", from: "uds:/ops.sock", body: "Ready" }, prompt: ready("uds:/ops.sock") } }];
+    expect(unreadOwnerMessages(lines(entries), "p").map((one) => [one.at, one.from])).toEqual([
+      [at(BASE, 1), "another session (uds:/qa.sock)"], [at(BASE, 3), "another session (uds:/ops.sock)"]]);
   });
 
   it("is taken in by a local command only with the same command and the same arguments", () => {

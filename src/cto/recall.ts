@@ -2,7 +2,7 @@ import { closeSync, openSync, readdirSync, readSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 
 import { redactCredentialShapes } from "../core/credential-shapes.ts";
-import { writerOf } from "./handover-transcript.ts";
+import { writersOf } from "./handover-transcript.ts";
 
 /**
  * `agentctl cto recall` (docs/prd/FLOW_ENGINE_PRD.md §9.2): searches the record itself — the transcripts of the present
@@ -205,43 +205,44 @@ const toolFinder = (): { chunk: (text: string) => void; toolOf: (id: string) => 
 };
 
 /**
- * Who said a message that arrived as user text, judged as every reader judges it (`writerOf`): its origin first, its tags only
- * without one; what cannot be told is never the owner's.
+ * Who said a message that arrived as user text, judged as every reader judges it (`writersOf`): what the record is, then its
+ * origin, its exact forms only without one; what cannot be told is never the owner's. A row for each part.
  */
 const typed = (text: string, at: string, kind: unknown, meta: boolean, context: Context): Block[] => {
-  const said = text.trim();
-  if (!said) return [];
-  const writer = writerOf(said, kind, { meta });
-  // Several Buzz messages delivered together are a row each; a channel tag the owner pastes is the owner's words.
-  if (writer === "machine" && /^<channel\s/.test(said)) {
-    // Several messages delivered together are a row each, with its own sender; text between them is kept as system text.
-    const rows: Block[] = [];
-    let rest = "";
-    let from = 0;
-    for (const tag of said.matchAll(/<channel\s([^>]*)>\n?([\s\S]*?)\n?<\/channel>/g)) {
-      rest += said.slice(from, tag.index);
-      from = tag.index + tag[0].length;
-      const principal = attr(tag[1]!, "principal");
-      const message = attr(tag[1]!, "event_id") || attr(tag[1]!, "message_id");
-      rows.push({
-        who: principal === "owner" ? "owner" : principal === "ceo" ? "ceo" : "acp", text: `[${attr(tag[1]!, "message_id") || "channel"}] ${tag[2]!}`, at,
-        message: message ? `channel ${message}` : null,
-      });
+  if (!text.trim()) return [];
+  return writersOf(text, kind, { meta }).flatMap(({ writer, text: part }): Block[] => {
+    const said = part.trim();
+    if (!said) return [];
+    // Several Buzz messages delivered together are a row each, with its own sender; text between them is kept as system text.
+    if (writer === "machine" && /^<channel\s/.test(said)) {
+      const rows: Block[] = [];
+      let rest = "";
+      let from = 0;
+      for (const tag of said.matchAll(/<channel\s([^>]*)>\n?([\s\S]*?)\n?<\/channel>/g)) {
+        rest += said.slice(from, tag.index);
+        from = tag.index + tag[0].length;
+        const principal = attr(tag[1]!, "principal");
+        const message = attr(tag[1]!, "event_id") || attr(tag[1]!, "message_id");
+        rows.push({
+          who: principal === "owner" ? "owner" : principal === "ceo" ? "ceo" : "acp", text: `[${attr(tag[1]!, "message_id") || "channel"}] ${tag[2]!}`, at,
+          message: message ? `channel ${message}` : null,
+        });
+      }
+      rest += said.slice(from);
+      if (rest.trim()) rows.push({ who: "system", text: rest.trim(), at, message: null });
+      return rows;
     }
-    rest += said.slice(from);
-    if (rest.trim()) rows.push({ who: "system", text: rest.trim(), at, message: null });
-    return rows;
-  }
-  if (writer === "peer") {
-    const body = said.replace(/^Another Claude session sent a message:\s*/, "")
-      .replace(/<cross-session-message\s([^>]*)>\n?/g, (_tag, attrs: string) => `[from ${attr(attrs, "from-name") || attr(attrs, "from")}] `).replace(/\n?<\/cross-session-message>/g, "");
-    return [{ who: "peer", text: body, at, message: null }];
-  }
-  if (writer === "machine" && said.startsWith("<task-notification>")) return [{ who: "task", text: said.replace(/<\/?[a-z][a-z-]*>/g, " "), at, message: null }];
-  // In a subagent's transcript a typed message is its parent's prompt or a message the parent sent it.
-  if (context.sub) return [{ who: meta ? "system" : "cto", text: said, at, message: null }];
-  // `unsure`: typed by the owner, or handed in by something else; nothing on disk tells which.
-  return [{ who: writer === "owner" ? "owner" : writer === "unknown" ? "unsure" : "system", text: said, at, message: null }];
+    if (writer === "peer") {
+      const body = said.replace(/Another Claude session sent a message:\s*/g, "")
+        .replace(/<cross-session-message\s([^>]*)>\n?/g, (_tag, attrs: string) => `[from ${attr(attrs, "from-name") || attr(attrs, "from")}] `).replace(/\n?<\/cross-session-message>/g, "");
+      return [{ who: "peer", text: body, at, message: null }];
+    }
+    if (writer === "machine" && said.startsWith("<task-notification>")) return [{ who: "task", text: said.replace(/<\/?[a-z][a-z-]*>/g, " "), at, message: null }];
+    // In a subagent's transcript a typed message is its parent's prompt or a message the parent sent it.
+    if (context.sub) return [{ who: meta ? "system" : "cto", text: said, at, message: null }];
+    // `unsure`: typed by the owner, or handed in by something else; nothing on disk tells which.
+    return [{ who: writer === "owner" ? "owner" : writer === "unknown" ? "unsure" : "system", text: said, at, message: null }];
+  });
 };
 
 /** The rows of one entry: its texts, tool calls and tool results, each with who said it. Thinking is not a row. */

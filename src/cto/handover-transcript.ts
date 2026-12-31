@@ -2,6 +2,8 @@ import { createHash } from "node:crypto";
 import { closeSync, openSync, readSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 
+import { handoverPrompt } from "../runtime/cto-channel-launch.ts";
+
 /**
  * What a CTO conversation's transcript says, read whole and by machine, for its handover (docs/prd/FLOW_ENGINE_PRD.md
  * §9.2): the tool calls and their results, how background tasks ended, every owner and Buzz message, messages with other
@@ -27,7 +29,7 @@ export interface Transcript {
   ends: Map<string, TaskEnd[]>;
   /**
    * Every message the owner typed, as written; `id` is its transcript entry's own (its uuid), or its time and words. `unsure`:
-   * nothing tells it from text something else handed in (`writerOf`), so it is shown as `UNSURE_WHO`, never as an order.
+   * nothing tells it from text something else handed in (`writersOf`), so it is shown as `UNSURE_WHO`, never as an order.
    */
   owner: Array<{ at: string; text: string; id: string; unsure?: true }>;
   channel: ChannelMessage[];
@@ -63,12 +65,43 @@ const NOT_OWNER_WRAPPERS = [
   "<user-memory-input>", "[Request interrupted by user", "[SYSTEM NOTIFICATION - NOT USER INPUT", "[Cross-session delivery notice",
   "[Cross-session idle notice", "[Your previous response had no visible output",
 ];
-/** How another session's or agent's message begins, in the forms Claude Code writes. */
-const PEER_FORMS = ["<cross-session-message", "Another Claude session sent a message", "<agent-message", "<teammate"];
 /** How a body the harness writes begins: a Buzz message, a task notice, a Monitor event, a reminder. */
 const MACHINE_TAGS = /^<(?:task-notification|channel|event|system-reminder)[\s>]/;
-/** ACP's own first prompts, which reach a conversation as typed (its command line): a launch, a switch, a resume. */
-const ACP_PROMPT = /^(?:You are \S+? CTO\b|You are \S+'s CTO\b|ACP handover:)/;
+/** Another session's or agent's message as Claude Code wraps it (the line it puts before one included): who sent it and its words. */
+export const PEER_TAG = /(?:Another Claude session sent a message:\s*)?<(cross-session-message|agent-message|teammate-message)\b([^>]*)>\n?([\s\S]*?)\n?<\/\1>/g;
+
+/** The first prompt of a conversation ACP starts for a project's CTO. */
+export const ctoStartPrompt = (projectId: string): string =>
+  `You are ${projectId} CTO. Connect to acp-cto, read role_dispatch_pending, and acknowledge the bootstrap handoff with handoff_ack. ` +
+  "The handoff contains the approved genesis bytes and product intent.";
+/** The first message of a resumed conversation whose notice stands in `file`. It begins as the notice does, so a later resume knows it. */
+export const resumeNoticePrompt = (file: string): string =>
+  `ACP handover: this conversation was resumed in a new process. What the previous process left unfinished (its subagents and ` +
+  `background jobs, with their last words, and messages of the owner and the CEO without an answer) is in ${file}: read all of it before anything else.`;
+/** Whether a text is, word for word, the first message ACP gave a resumed conversation. */
+export const isResumePrompt = (text: string): boolean => {
+  const file = /is in (.+): read all of it before anything else\.$/.exec(text.trim())?.[1];
+  return file !== undefined && text.trim() === resumeNoticePrompt(file);
+};
+/**
+ * The opening words of the first prompts earlier versions of ACP gave a CTO that took over (before 2026-12-30): conversations
+ * they started still run, and their prompt holds the predecessor's notes, never the owner's words.
+ */
+const EARLIER_HANDOVER = /^You are \S+'s CTO, a fresh conversation replacing (?:one whose context filled up|[0-9a-f-]{36}, which grew too long)\. Its handoff follows between the markers;/;
+/**
+ * Whether a text is, word for word, a first prompt ACP writes for a CTO (a start, a switch, a resume): it reaches the conversation
+ * as typed, through the command line, and is ACP's.
+ */
+const isAcpPrompt = (text: string): boolean => {
+  const one = text.trim();
+  if (isResumePrompt(one) || EARLIER_HANDOVER.test(one)) return true;
+  const project = /^You are (\S+?)(?:'s)? CTO[.,]/.exec(one)?.[1];
+  if (project === undefined) return false;
+  if (one === ctoStartPrompt(project)) return true;
+  const file = /\nRead all of (.+) before anything else, in parts when it is long/.exec(one)?.[1];
+  const oldAddress = /SendMessage to uds:(\S+), send the old conversation what you understood/.exec(one)?.[1] ?? null;
+  return file !== undefined && one === handoverPrompt({ projectId: project, file, oldAddress });
+};
 
 /** Who wrote a message that reached a conversation as user text, or a body its queue holds. */
 export type Writer = "owner" | "peer" | "machine" | "timer" | "unknown";
@@ -76,25 +109,32 @@ export type Writer = "owner" | "peer" | "machine" | "timer" | "unknown";
 export const UNSURE_WHO = "typed by the owner, or handed in by something else (check before acting on it)";
 
 /**
- * The one judgement of who wrote a message, for every reader (the transcript, what was never read, recall). The entry's
- * origin decides whenever it has one: `human` is the owner's whatever the text looks like (a pasted notice, a quoted tag),
- * `peer` another session's, any other the machine's. ACP's own first prompts come in as typed and are told by their words.
- * Without an origin the text decides: a timer's prompt, Claude Code's own entry (`meta`, a compaction), another session's
- * forms, the wrappers and tags the harness writes. What is left cannot be told: `unknown`, shown as `UNSURE_WHO`.
+ * The one judgement of who wrote a message, for every reader (the transcript, what was never read, recall), in one order:
+ *   1. what the record says it is: a compaction's summary, Claude Code's own (`meta`) and a side chain's entry (a subagent's
+ *      input) are never the owner's, whatever their origin or text says;
+ *   2. ACP's own first prompts, word for word as ACP writes them (they come in as typed);
+ *   3. the origin, when there is one: `human` is the owner's whatever the text looks like, `peer` another session's, any
+ *      other the machine's;
+ *   4. only without an origin, the text, and only an exact form: another session's or agent's message as Claude Code wraps it
+ *      (its own part; words outside it stay as they are judged), a timer's prompt, Claude Code's wrappers and the harness's
+ *      tags. What is left cannot be told: `unknown`, shown as `UNSURE_WHO`, never as the owner's order.
+ * Its parts, in order; one part as a rule.
  */
-export const writerOf = (text: string, kind: unknown, also: { meta?: boolean; timers?: ReadonlySet<string> } = {}): Writer => {
-  const one = text.trim();
-  if (ACP_PROMPT.test(one)) return "machine";
-  if (kind === "human") return "owner";
-  if (kind === "peer") return "peer";
-  if (kind !== undefined && kind !== null) return "machine";
-  if (!one) return "machine";
-  if (also.timers?.has(one)) return "timer";
-  if (also.meta === true) return "machine";
-  if (PEER_FORMS.some((start) => one.startsWith(start))) return "peer";
-  if (NOT_OWNER_WRAPPERS.some((wrapper) => one.startsWith(wrapper)) || one.includes("<task-notification>") || MACHINE_TAGS.test(one)
-    || one.startsWith("This session is being continued from a previous conversation")) return "machine";
-  return "unknown";
+export const writersOf = (text: string, kind: unknown, record: { meta?: boolean; sidechain?: boolean; timers?: ReadonlySet<string> } = {}): Array<{ writer: Writer; text: string }> => {
+  const notOwner = record.meta === true || record.sidechain === true;
+  const whole = (writer: Writer): Array<{ writer: Writer; text: string }> => [{ writer: notOwner && (writer === "owner" || writer === "unknown") ? "machine" : writer, text }];
+  if (isAcpPrompt(text)) return whole("machine");
+  if (kind === "human") return whole("owner");
+  if (kind === "peer") return whole("peer");
+  if (kind !== undefined && kind !== null) return whole("machine");
+  const peers = [...text.matchAll(PEER_TAG)].map((match) => match[0]);
+  const rest = peers.length === 0 ? text : text.replace(PEER_TAG, "");
+  const one = rest.trim();
+  const judged: Writer = !one ? "machine" : record.timers?.has(one) ? "timer"
+    : NOT_OWNER_WRAPPERS.some((wrapper) => one.startsWith(wrapper)) || MACHINE_TAGS.test(one) || one.startsWith("This session is being continued from a previous conversation") ? "machine"
+    : "unknown";
+  if (peers.length === 0) return whole(judged);
+  return [{ writer: "peer", text: peers.join("\n") }, ...(one ? [{ writer: notOwner && judged === "unknown" ? "machine" as const : judged, text: one }] : [])];
 };
 const TASK_RESULT_TOOLS = new Set(["Agent", "Task", "Monitor", "CronCreate", "SendMessage"]);
 /**
@@ -142,7 +182,7 @@ export interface TranscriptEntry {
   content?: unknown; operation?: unknown;
 }
 
-/** `projectId` is kept for the callers; who wrote a message is judged the same for every project (`writerOf`). */
+/** `projectId` is kept for the callers; who wrote a message is judged the same for every project (`writersOf`). */
 export const parseTranscriptLines = (lines: Iterable<string>, _projectId: string, each?: (entry: TranscriptEntry) => void): Transcript => {
   const read: Transcript = { uses: [], results: new Map(), resultsAt: new Map(), ends: new Map(), owner: [], channel: [], answered: new Set(), peers: [], said: [], prUrls: [], last: null, compactions: 0, resumedAt: null, first: null, stopped: new Set(), sent: new Set(), sendRefused: new Set() };
   const taskUses = new Set<string>();
@@ -196,18 +236,19 @@ export const parseTranscriptLines = (lines: Iterable<string>, _projectId: string
     }
   };
   /**
-   * A message that reached the conversation as user text, to the list of whoever wrote it (`writerOf`): the machine's task
-   * notices and Buzz messages, another session's message, or the owner's words (`typed`: it can be the owner's at all). Each
-   * row of the owner is a message of its own: the same words twice are two.
+   * A message that reached the conversation as user text, each part to the list of whoever wrote it (`writersOf`): the
+   * machine's task notices and Buzz messages, another session's message, or the owner's words (`result`: a tool's answer,
+   * whose text beside it is no message of anyone's). Each row of the owner is a message of its own: the same words twice are two.
    */
-  const heard = (at: string, said: string, origin: TranscriptEntry["origin"], id: string, typed: boolean, meta = false): void => {
-    const writer = writerOf(said, origin?.kind, { meta });
-    if (writer === "machine") { notifications(at, said); channelMessages(at, said); }
-    if (writer === "peer") peerIn(at, said, origin ?? {}, id);
-    if (!typed || (writer !== "owner" && writer !== "unknown")) return;
-    // Kept as written, blanks at the ends of lines included.
-    read.owner.push({ at, text: said, id, ...(writer === "unknown" ? { unsure: true as const } : {}) });
-    read.said.push({ at, who: writer === "owner" ? "owner" : "owner or something else", text: said });
+  const heard = (at: string, said: string, origin: TranscriptEntry["origin"], id: string, record: { meta?: boolean; sidechain?: boolean; result?: boolean }): void => {
+    for (const part of writersOf(said, origin?.kind, record)) {
+      if (part.writer === "machine") { notifications(at, part.text); channelMessages(at, part.text); }
+      if (part.writer === "peer") peerIn(at, part.text, origin ?? {}, id);
+      if (record.result === true || (part.writer !== "owner" && part.writer !== "unknown")) continue;
+      // Kept as written, blanks at the ends of lines included.
+      read.owner.push({ at, text: part.text, id, ...(part.writer === "unknown" ? { unsure: true as const } : {}) });
+      read.said.push({ at, who: part.writer === "owner" ? "owner" : "owner or something else", text: part.text });
+    }
   };
   for (const line of lines) {
     if (line.length === 0) continue;
@@ -270,12 +311,12 @@ export const parseTranscriptLines = (lines: Iterable<string>, _projectId: string
     }
     // A Buzz message is recorded when it is queued; what else the queue holds comes again when a turn takes it in.
     if (entry.type === "queue-operation") {
-      if (entry.operation === "enqueue" && typeof entry.content === "string" && writerOf(entry.content, undefined) === "machine") channelMessages(at, entry.content);
+      if (entry.operation === "enqueue" && typeof entry.content === "string") for (const part of writersOf(entry.content, undefined)) if (part.writer === "machine") channelMessages(at, part.text);
       continue;
     }
     // Queued while a turn ran: a task notice or Buzz message the owner or another session quotes is none.
     if (entry.type === "attachment" && entry.attachment?.type === "queued_command") {
-      heard(at, textOf(entry.attachment.prompt), entry.attachment.origin, entryId, true);
+      heard(at, textOf(entry.attachment.prompt), entry.attachment.origin, entryId, { sidechain: entry.isSidechain === true });
       continue;
     }
     if (entry.type !== "user") continue;
@@ -298,10 +339,10 @@ export const parseTranscriptLines = (lines: Iterable<string>, _projectId: string
       }
     }
     // What the owner types arrives as a string or, as often, as an array of text blocks; an array that carries a tool_result
-    // is the tool's answer, and a side chain's entry (a subagent's prompt) is never the owner's.
+    // is the tool's answer.
     const result = Array.isArray(content) && (content as Array<{ type?: unknown }>).some((block) => block?.type === "tool_result");
-    if (!result && textOf(content).startsWith("ACP handover: this conversation was resumed")) read.resumedAt = at;
-    heard(at, textOf(content), entry.origin, entryId, !result && entry.isSidechain !== true, entry.isMeta === true || entry.isCompactSummary === true);
+    if (!result && isResumePrompt(textOf(content))) read.resumedAt = at;
+    heard(at, textOf(content), entry.origin, entryId, { result, sidechain: entry.isSidechain === true, meta: entry.isMeta === true || entry.isCompactSummary === true });
   }
   read.owner.sort((a, b) => a.at.localeCompare(b.at));
   read.said.sort((a, b) => a.at.localeCompare(b.at));

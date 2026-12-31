@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 
 import { runRecallCommand } from "../../src/cli/recall-command.ts";
+import { ctoStartPrompt } from "../../src/cto/handover-resume.ts";
 import { ANSWER_MAX } from "../../src/cto/recall.ts";
 import { Db } from "../../src/db/database.ts";
 import { at, channel, compaction, notification, notified, owner, result, said, tool, transcriptLines, type Entry } from "../helpers/claude-transcript.ts";
@@ -69,7 +70,8 @@ describe("agentctl cto recall", () => {
     const w = world();
     const t = (m: number): string => at(BASE, m);
     write(join(w.folder, `${PRESENT}.jsonl`), [
-      owner(t(0), "You are proj CTO. zebra launch prompt"),
+      // ACP's start prompt, word for word: typed in through the command line, and ACP's.
+      owner(t(0), ctoStartPrompt("zebra")),
       owner(t(1), "the owner typed zebra one"),
       { type: "user", timestamp: t(2), message: { role: "user", content: [{ type: "text", text: "the owner typed zebra two" }] } },
       { type: "attachment", timestamp: t(3), attachment: { type: "queued_command", prompt: [{ type: "text", text: "queued zebra three" }], origin: { kind: "human" } } },
