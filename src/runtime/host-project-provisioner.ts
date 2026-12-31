@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { z } from 'zod';
 import { join } from 'node:path';
-import { signingKey, withoutCredentials } from '../core/daemon-credentials.ts';
+import { credential, withoutCredentials } from '../core/daemon-credentials.ts';
 import type { CanonicalCeoBuzzRoute } from '../outbox/ceo-buzz-signer.ts';
 import { ctoRefusalOfStderr } from '../cto/one-cto-per-project.ts';
 import { formatHostProvisionerReason, readHostProvisionerReason, type HostProvisionerReason } from './host-provisioner-reason.ts';
@@ -92,7 +92,7 @@ export class ExecFileHostProjectProvisioner implements HostProjectProvisioner {
       const child = execFile(process.execPath, [this.script], { timeout: this.timeoutMs, maxBuffer: 2_000_000,
         // Only the CEO's rooms are signed with the daemon's key. Every other operation goes without: one that starts a tmux
         // server would leave the key in every window that server ever opens.
-        env: { ...withoutCredentials(process.env), ...('mode' in allocation ? { BUZZ_PRIVATE_KEY: signingKey() } : {}), HOME: this.home, ACP_STATE_DIR: this.stateDir, ACP_HOST_DATABASE_PATH: this.databasePath }, killSignal: 'SIGKILL' }, (error, stdout, stderr) => {
+        env: { ...withoutCredentials(process.env), ...('mode' in allocation ? { BUZZ_PRIVATE_KEY: credential('BUZZ_PRIVATE_KEY') } : {}), HOME: this.home, ACP_STATE_DIR: this.stateDir, ACP_HOST_DATABASE_PATH: this.databasePath }, killSignal: 'SIGKILL' }, (error, stdout, stderr) => {
         if (error) {
           if ('mode' in allocation) {
             try {

@@ -1,22 +1,26 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
   chmodSync,
   cpSync,
   existsSync,
+  linkSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
   readdirSync,
   readFileSync,
   readlinkSync,
   realpathSync,
+  rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { afterAll, describe, expect, it } from "vitest";
 
+import { isCredential } from "../../src/core/daemon-credentials.ts";
 import { boundedExecFileSync, boundedSpawnSync } from "../helpers/bounded-sync-child.ts";
 import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
 import { stableFixtureBinDir, stableFixtureExecutable, stableFixtureLink } from "../helpers/stable-fixture-executable.ts";
@@ -262,6 +266,18 @@ if [[ "$target" == *"/acp-provider-cli"* ]]; then
   exec "$ACP_REAL_NODE" "$@"
 fi
 if [[ "$target" == *"agentcpd.js" ]]; then
+  # What the real daemon does first (src/core/daemon-credentials.ts): the credentials handed on the descriptor become its own.
+  # Which ones arrived there, and which names it was started with, go to a file of their own when a row asks.
+  handed=""
+  if [[ -n "\${ACP_DAEMON_CREDENTIALS_FD:-}" ]]; then
+    while IFS= read -r -d '' entry; do
+      printf -v "\${entry%%=*}" '%s' "\${entry#*=}"
+      handed="$handed \${entry%%=*}"
+    done <&"$ACP_DAEMON_CREDENTIALS_FD"
+  fi
+  if [[ -n "\${ACP_LAUNCHER_CREDENTIALS_LOG:-}" ]]; then
+    printf '%s\\n%s\\n' "$handed" "$(compgen -e | tr '\\n' ' ')" > "$ACP_LAUNCHER_CREDENTIALS_LOG"
+  fi
   started_of() {
     local candidate="\${1:-}"
     [[ -n "$candidate" ]] || { printf 'unpinned'; return 0; }
@@ -888,6 +904,106 @@ exec /bin/cp "$@"
     expect(retiredTelegram.slice(0, 4)).toEqual(["", "", "", ""]);
   });
 
+  it("hands the daemon, on its descriptor, exactly the accounts daemon-credentials.ts calls credentials, and exports none", () => {
+    const harness = makeHarness();
+    expect(installWithPins(harness).status).toBe(0);
+    // Every account the launcher reads answers, so each one it knows is seen.
+    const log = join(harness.home, "launcher-credentials.log");
+    Object.assign(harness.env, {
+      ACP_FAKE_BUZZ_BINARY_ITEM: "1",
+      ACP_FAKE_BUZZ_ADMISSION_COMMAND_ITEM: '["/usr/bin/true"]',
+      ACP_CANONICAL_KEYCHAIN_ACCOUNTS: CANONICAL_ACTIVATION_VARIABLES.join(","),
+      ACP_HERMES_KEYCHAIN_ACCOUNTS: HERMES_ADOPTION_VARIABLES.join(","),
+      ACP_LAUNCHER_CREDENTIALS_LOG: log,
+    });
+    const launched = runGeneratedLauncher(harness);
+    expect(launched.status, launched.stderr).toBe(0);
+
+    const names = (line: string | undefined): string[] => (line ?? "").split(" ").filter(Boolean).sort();
+    const [handed, exported] = readFileSync(log, "utf8").split("\n");
+    const read = [...new Set(readFileSync(harness.securityLog, "utf8").split("\n").map((line) => / -a (\S+)$/.exec(line)?.[1] ?? ""))];
+    const list = /^credentials=\(([^)]*)\)$/m.exec(readFileSync(launcherPath(harness), "utf8"))?.[1];
+    expect(names(handed)).toEqual(read.filter(isCredential).sort());
+    expect(names(list)).toEqual(names(handed));
+    expect(names(exported).filter(isCredential)).toEqual([]);
+  });
+
+  it("starts the real daemon holding every credential, none in what `ps -E` shows or in its environment; what it starts has neither them nor the descriptor", async () => {
+    const harness = makeHarness();
+    // Short: the daemon's sockets go under this HOME.
+    const home = mkdtempSync(join("/tmp", "acp-fd-"));
+    harness.env["HOME"] = home;
+    const appRoot = makeDisposableAppRoot();
+    // This generation's interpreter is the real one, linked rather than copied: no new executable for syspolicyd.
+    const node = join(appRoot, "dist", "bin", "node");
+    mkdirSync(dirname(node), { recursive: true });
+    rmSync(node, { force: true });
+    linkSync(process.execPath, node);
+    const secrets: Record<string, string> = {
+      ACP_MCP_TOKEN: "fake-mcp-token-6b1f0d", ACP_OPERATOR_TOKEN: "fake-operator-token-93ae27", BUZZ_PRIVATE_KEY: "11".repeat(32),
+      ACP_BUZZ_INGRESS_SECRET: "fake-ingress-secret-0123456789abcdef", ACP_HERMES_GATEWAY_API_KEY: "fake-gateway-key-58c4e1",
+    };
+    const answers = { ...secrets, ACP_BUZZ_ALLOWED_ACTORS: "startup-actor", ACP_BUZZ_BINARY: "/usr/bin/false", ACP_OPERATOR_ACTOR: "startup-owner" };
+    const security = join(home, "security.bash");
+    writeFileSync(security, `security() {\n  case "$6" in\n${Object.entries(answers).map(([name, value]) => `    ${name}) printf '%s\\n' '${value}' ;;\n`).join("")}    *) return 44 ;;\n  esac\n}\n`, { mode: 0o600 });
+    // Loaded before the daemon's own code; reports once the daemon says it has started.
+    const report = join(home, "report.json");
+    const probe = join(home, "probe.mjs");
+    const module = (path: string): string => JSON.stringify(pathToFileURL(join(appRoot, "dist", path)).href);
+    writeFileSync(probe, `import { writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+const write = process.stdout.write.bind(process.stdout);
+let started = false;
+process.stdout.write = (text, ...rest) => {
+  if (!started && String(text).includes('"started"')) { started = true; setImmediate(() => void report()); }
+  return write(text, ...rest);
+};
+const report = async () => {
+  const { credential } = await import(${module("core/daemon-credentials.js")});
+  // Started with no environment of its own: it inherits the daemon's.
+  const child = spawnSync("/bin/sh", ["-c", "env; for n in 3 4 5 6 7 8 9; do [ -e /dev/fd/$n ] && echo open-descriptor-$n; done; exit 0"], { encoding: "utf8" });
+  const held = Object.fromEntries(${JSON.stringify(Object.keys(secrets))}.map((name) => [name, credential(name)]));
+  writeFileSync(${JSON.stringify(report)}, JSON.stringify({ env: process.env, held, child: child.stdout }));
+};
+`);
+    try {
+      const installed = runInstaller(installer, ["install", "--app-root", appRoot, "--node", node, "--keychain-service", "test-service", "--no-start"], harness);
+      expect(installed.status, installed.stderr).toBe(0);
+      const daemon = spawn("bash", [launcherPath({ ...harness, home })], {
+        env: { ...harness.env, USER: "startup-owner", BASH_ENV: security, NODE_OPTIONS: `--import=${pathToFileURL(probe).href}` },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let stderr = "";
+      daemon.stderr.on("data", (chunk: Buffer) => { stderr += chunk.toString(); });
+      const exited = new Promise((resolve) => daemon.once("exit", resolve));
+      const running = (): boolean => daemon.exitCode === null && daemon.signalCode === null;
+      try {
+        for (let waited = 0; !existsSync(report) && running() && waited < 60_000; waited += 200) {
+          await new Promise((resolve) => setTimeout(resolve, 200));
+        }
+        expect(existsSync(report), stderr.slice(-2000)).toBe(true);
+        const shown = spawnSync("/bin/ps", ["-Eww", "-o", "command=", "-p", String(daemon.pid)], { encoding: "utf8" }).stdout;
+        const seen = JSON.parse(readFileSync(report, "utf8")) as { env: Record<string, string>; held: Record<string, string>; child: string };
+
+        // What every program of this user can read: the environment it was started with, and no credential in it.
+        expect(shown).toContain("ACP_DAEMON_CREDENTIALS_FD=3");
+        for (const value of Object.values(secrets)) expect(shown).not.toContain(value);
+        // What the daemon has: every one, in its memory, and none in its own environment.
+        expect(seen.held).toEqual(secrets);
+        for (const value of Object.values(secrets)) expect(Object.values(seen.env)).not.toContain(value);
+        // What a program it starts with no environment of its own has: none of them, and no descriptor beyond its three.
+        expect(seen.child).toContain(`HOME=${home}`);
+        for (const value of Object.values(secrets)) expect(seen.child).not.toContain(value);
+        expect(seen.child).not.toContain("open-descriptor-");
+      } finally {
+        if (running()) daemon.kill("SIGTERM");
+        await exited;
+      }
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, 120_000);
+
   it("#785 pins each provider CLI absolutely and puts no provider directory on the daemon's PATH", () => {
     const harness = makeHarness();
     // Two providers in two directories. The launcher pins the daemon's PATH to a fixed set, so a
@@ -1000,6 +1116,23 @@ exec /bin/cp "$@"
       runInstaller(installer, ["upgrade", "--app-root", secondRoot, "--node", harness.node], harness).status,
     ).toBe(0);
     expect(readlinkSync(link), "current was not repointed after upgrade").toBe(secondRoot);
+  });
+
+  it("leaves a generation that has its own installer to that installer, before anything is stopped or written", () => {
+    const harness = makeHarness();
+    expect(runInstaller(installer, ["install", "--app-root", root, "--node", harness.node], harness).status).toBe(0);
+    const launcher = readFileSync(launcherPath(harness), "utf8");
+    writeFileSync(harness.launchLog, "");
+    const earlier = makeDisposableAppRoot();
+    writeFileSync(join(earlier, "deploy", "install-launchd.sh"), 'echo "the earlier one: $*"\n');
+
+    const args = ["upgrade", "--app-root", earlier, "--node", harness.node, "--no-start"];
+    const handed = runInstaller(installer, args, harness);
+
+    expect(handed.status, handed.stderr).toBe(0);
+    expect(handed.stdout).toBe(`the earlier one: ${args.join(" ")}\n`);
+    expect(readFileSync(launcherPath(harness), "utf8")).toBe(launcher);
+    expect(readFileSync(harness.launchLog, "utf8")).toBe("");
   });
 
   it("puts an agentctl that runs the current generation on the owner's PATH, and leaves a foreign one alone", () => {

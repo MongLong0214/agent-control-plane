@@ -12,8 +12,13 @@ import { runWorkCommand } from "./work-command.ts";
  * `agentctl project create <file>` and `agentctl cto create <file>` (docs/prd/FLOW_ENGINE_PRD.md §6.4, §12): the two `run`
  * steps of the project flow, and commands anyone may run by hand. No token. One line per part on stdout; a refusal or a
  * failed part on stderr and exit 1, and running the same command again goes on from there. A file that cannot be used
- * exits 2 and names every mistake.
+ * exits 2 and names every mistake. Run by the engine for an item of the project flow, ACP_WORK_PROJECT is that item's project
+ * by its id, which both commands make whatever the file names: `work add --flow project "<name>"` registered it under the
+ * item's title. One not there, or retired, makes nothing.
  */
+
+/** The project of the engine's item a run is for. */
+const itemProject = (): { project?: string } => (process.env["ACP_WORK_PROJECT"] ? { project: process.env["ACP_WORK_PROJECT"] } : {});
 
 export interface ProjectCommandIo {
   databasePath: string;
@@ -49,6 +54,8 @@ export const runProjectCreate = async (args: readonly string[], io: ProjectComma
       run: exec,
       say: (line) => io.stdout.write(`${line}\n`),
       stateDir,
+      databasePath: io.databasePath,
+      ...itemProject(),
       webhookAddress: () => {
         try {
           const settings = JSON.parse(readFileSync(join(stateDir, "settings.json"), "utf8")) as { webhook?: { url?: unknown } };
@@ -84,6 +91,7 @@ export const runCtoCreate = async (args: readonly string[], io: ProjectCommandIo
       stateDir: dirname(io.databasePath),
       databasePath: io.databasePath,
       env: process.env,
+      ...itemProject(),
     });
     return 0;
   } catch (error) {

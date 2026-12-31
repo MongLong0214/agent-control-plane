@@ -20,7 +20,7 @@ export const projectFileSchema = z.object({
   name: z.string().regex(/^[A-Za-z0-9._-]{1,100}$/u, "a repository name: letters, digits, '.', '_' or '-'").refine((name) => name !== "." && name !== "..", "not . or .."),
   /** The GitHub account; the one `gh` is signed in as when absent. */
   owner: z.string().regex(/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/u, "a GitHub account name").optional(),
-  /** The ACP project, by id or name; `name` when absent. */
+  /** The ACP project, by id or name; `name` when absent. The engine's project item names its own instead. */
   project: text.optional(),
   visibility: z.enum(["private", "public"]),
   description: text,

@@ -233,7 +233,7 @@ export class HandoverFollower {
     const built = Date.parse(row.created_at);
     const own = `uds:${freshSocketOf(this.#ports.stateDir, row.project_id, row.next_conversation)}`;
     const written = [
-      ...transcript.owner.map((m) => ({ at: m.at, who: "the owner", text: m.text, id: m.id })),
+      ...transcript.owner.map((m) => ({ at: m.at, who: m.unsure ? "the owner, or something else handing text in (check before acting on it)," : "the owner", text: m.text, id: m.id })),
       ...transcript.peers.filter((m) => m.direction === "in" && m.address !== own)
         .map((m) => ({ at: m.at, who: `another session (${m.address})`, text: m.text, id: m.id ?? `${m.at}:${m.address}:${m.text}` })),
     ].filter((m) => Date.parse(m.at) > built).sort((a, b) => a.at.localeCompare(b.at));

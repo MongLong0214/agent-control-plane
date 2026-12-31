@@ -27,7 +27,8 @@ import { type Exec, ghApi, ghOk, must, StepFailed, why, writeWhole } from "./too
  *
  * The binding is written once the identity and the room are there and names the conversation, so a run stopped after it
  * starts that same conversation, and one stopped before it finds the key at its path and the room by name and membership.
- * A project that already has a CTO bound some other way is refused: a second CTO would take its work.
+ * A project that already has a CTO bound some other way is refused: a second CTO would take its work. So is one that has
+ * another repository: a project gets one.
  */
 
 export interface CtoCreateIo {
@@ -37,6 +38,8 @@ export interface CtoCreateIo {
   stateDir: string;
   databasePath: string;
   env: NodeJS.ProcessEnv;
+  /** The project of the engine's project item this runs for, by its id, whatever the file names: its CTO is the one made. */
+  project?: string;
 }
 
 interface Entitlement { session_uuid: string; buzz_actor_id: string; buzz_address: string }
@@ -96,12 +99,23 @@ export const createCto = async (file: ProjectFile, notes: string, io: CtoCreateI
     const identity = `github:${repository}`;
 
     // The project, by id or name, and everything that refuses: all of it before anything is registered or made.
-    const ref = file.project ?? file.name;
-    const projects = db.all<{ project_id: string }>("SELECT project_id FROM projects WHERE (project_id = ? OR name = ?) AND retired_at IS NULL", [ref, ref]);
+    const ref = io.project ?? file.project ?? file.name;
+    // The engine's item names its project by id, and only as that: one not there, or retired meanwhile, makes nothing.
+    const projects = io.project !== undefined
+      ? db.all<{ project_id: string }>("SELECT project_id FROM projects WHERE project_id = ? AND retired_at IS NULL", [io.project])
+      : db.all<{ project_id: string }>("SELECT project_id FROM projects WHERE (project_id = ? OR name = ?) AND retired_at IS NULL", [ref, ref]);
+    if (io.project !== undefined && projects.length === 0) throw new StepFailed(`project ${io.project}, whose item this run is for, is not there or was retired; nothing was changed`);
     if (projects.length > 1) throw new StepFailed(`${projects.length} projects answer to ${ref}: ${projects.map((one) => one.project_id).join(", ")}; name one by its id in project:`);
     const known = projects[0]?.project_id ?? null;
     const row = db.get<RepositoryRow>("SELECT repository_id, checkout_path, project_id FROM repositories WHERE lower(identity) = lower(?) AND retired_at IS NULL", [identity]);
     if (row?.project_id && row.project_id !== known) throw new StepFailed(`${repository} is registered with project ${row.project_id}, not ${ref}; nothing was changed`);
+    // A project gets one repository: one it has already gets no brother.
+    const refuseBrother = (projectId: string, changed: string): void => {
+      const other = db.get<{ identity: string }>(`SELECT identity FROM repositories WHERE project_id = ? AND repository_role = 'primary'
+          AND retired_at IS NULL AND lower(identity) <> lower(?)`, [projectId, identity]);
+      if (other) throw new StepFailed(`project ${projectId} has its repository ${other.identity.replace(/^github:/u, "")} already, and a project gets one; ${changed}`);
+    };
+    if (known !== null) refuseBrother(known, "nothing was changed");
     // The project's CTO now, as the rest of ACP finds it: its entitlement, or the conversation a handover moved it to.
     const holderOf = (projectId: string): Entitlement | undefined => {
       let entries;
@@ -154,6 +168,8 @@ export const createCto = async (file: ProjectFile, notes: string, io: CtoCreateI
       say(`checkout: ${checkout} is there`);
     }
     const repositoryId = raw.transaction(() => {
+      // Again where it is written: another create may have registered one since.
+      refuseBrother(projectId, `${repository} was not registered`);
       let id = row?.repository_id;
       if (id === undefined) {
         id = newRepositoryId();
@@ -170,6 +186,9 @@ export const createCto = async (file: ProjectFile, notes: string, io: CtoCreateI
 
     // The Buzz identity: its key at its path, its public half derived from it, admitted at the relay.
     const identityName = `cto-${projectId}`;
+    // What people read, the room, the profile and the session's name: the repository's name when the id is a made-up one, as
+    // for a project whose title is not Latin.
+    const label = projectId.startsWith("prj_") ? file.name.toLowerCase() : projectId;
     const keyFile = keyFileOf(projectId);
     if (!existsSync(keyFile)) writeWhole(keyFile, `${Buffer.from(generateSecretKey()).toString("hex")}\n`);
     const secret = readFileSync(keyFile, "utf8").trim();
@@ -191,23 +210,25 @@ export const createCto = async (file: ProjectFile, notes: string, io: CtoCreateI
         throw new StepFailed("ACP_BUZZ_ADMISSION_COMMAND is not a JSON list of strings");
       }
       must(run, admission[0]!, [...admission.slice(1), "--pubkey", pubkey, "--role", "member"]);
-      buzz(["users", "set-profile", "--name", identityName]);
+      buzz(["users", "set-profile", "--name", `cto-${label}`]);
       say(`identity: ${identityName} ${pubkey} admitted at the relay`);
 
-      // The room: named after the project, found by this key's membership.
-      const ours = (): Room[] => {
-        const rooms = buzz(["channels", "search", "--query", projectId, "--exact"]);
+      // The room: found by its name and this key's membership. One this key already holds under the project's id, as rooms
+      // were named before, is the one; else one named after the repository.
+      const ours = (name: string): Room[] => {
+        const rooms = buzz(["channels", "search", "--query", name, "--exact"]);
         if (!Array.isArray(rooms)) throw new StepFailed("buzz channels search did not answer with a list");
-        return (rooms as Room[]).filter((room) => room.name === projectId
+        return (rooms as Room[]).filter((room) => room.name === name
           && (buzz(["channels", "members", "--channel", roomIdOf(room)]) as Member[]).some((member) => member.pubkey === pubkey));
       };
-      let rooms = ours();
+      let rooms = ours(projectId);
+      if (rooms.length === 0 && label !== projectId) rooms = ours(label);
       if (rooms.length === 0) {
-        buzz(["channels", "create", "--name", projectId, "--type", "stream", "--visibility", "private"]);
-        rooms = ours();
-        say(`room: made ${projectId}`);
+        buzz(["channels", "create", "--name", label, "--type", "stream", "--visibility", "private"]);
+        rooms = ours(label);
+        say(`room: made ${label}`);
       }
-      if (rooms.length !== 1) throw new StepFailed(`${identityName} is in ${rooms.length} rooms named ${projectId}: ${rooms.map(roomIdOf).join(", ")}; archive all but one`);
+      if (rooms.length !== 1) throw new StepFailed(`${identityName} is in ${rooms.length} rooms named ${label}: ${rooms.map(roomIdOf).join(", ")}; archive all but one`);
       roomId = roomIdOf(rooms[0]!);
     }
     // The owner and the CEO in the room, on every run: the CEO the ledger names now, so a change of CEO is repaired too.
@@ -284,9 +305,13 @@ export const createCto = async (file: ProjectFile, notes: string, io: CtoCreateI
       say(`done: ${projectId}'s CTO`);
     };
 
-    // The notes for the new CTO alone.
+    // The notes for the new CTO alone. Once a CTO is there they are its own, and never replaced.
     const notesFile = join(stateDir, "projects", projectId, "private-notes.md");
-    if (notes !== "" && (!existsSync(notesFile) || readFileSync(notesFile, "utf8") !== `${notes}\n`)) writeWhole(notesFile, `${notes}\n`);
+    const heldNotes = existsSync(notesFile) ? readFileSync(notesFile, "utf8") : null;
+    if (notes !== "" && heldNotes !== `${notes}\n`) {
+      if (heldNotes !== null && entitlement) throw new StepFailed(`${projectId}'s CTO has other notes in ${notesFile}, and they are never replaced; they were left as they are`);
+      writeWhole(notesFile, `${notes}\n`);
+    }
 
     // The binding: the conversation that is this project's CTO, its identity and its room.
     if (!entitlement) {
@@ -378,7 +403,7 @@ export const createCto = async (file: ProjectFile, notes: string, io: CtoCreateI
       launchId = randomUUID();
       const plan: Launcher = {
         tmux: session, cwd: checkout, claude, keyFile, roomId,
-        resume: [first ? "--session-id" : "--resume", uuid, ...ctoModelArgs(), "--name", `${projectId} CTO`, "--remote-control", `${projectId} CTO`,
+        resume: [first ? "--session-id" : "--resume", uuid, ...ctoModelArgs(), "--name", `${label} CTO`, "--remote-control", `${label} CTO`,
           "--messaging-socket-path", join(stateDir, `cc-session-${projectId}.sock`), "--permission-mode", "bypassPermissions", ...(first ? [prompt] : [])],
         launchId,
       };
