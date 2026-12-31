@@ -6,7 +6,7 @@ import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 
 import { captureRollbackPointSync, nextBackupPath } from "../../src/db/backup.ts";
 import { Db, SCHEMA_VERSION } from "../../src/db/database.ts";
-import { MIGRATION_APPROVAL_FORMAT, approveMigration, migrationPlanFrom } from "../../src/db/migration-approval.ts";
+import { MIGRATION_APPROVAL_FORMAT, approveMigration, migrationPlanFrom, type MigrationApproval } from "../../src/db/migration-approval.ts";
 import { MIGRATIONS, V64_DROPPED_TABLES, installMigrationLedger } from "../../src/db/migrations.ts";
 import { targetIdentityOf } from "../../src/db/target-identity.ts";
 import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
@@ -406,7 +406,7 @@ describe("schema v64", () => {
     const approved = captureRollbackPointSync(path, nextBackupPath(path, "manual"));
     utimesSync(approved.path, 1, 1);
     utimesSync(captureRollbackPointSync(path, nextBackupPath(path, "manual")).path, 2, 2);
-    const approval = { format: MIGRATION_APPROVAL_FORMAT, target: targetIdentityOf(path), ...migrationPlanFrom(63), approvedBy: "v64 test", approvedAt: NOW, backupPath: approved.path };
+    const approval: MigrationApproval = { format: MIGRATION_APPROVAL_FORMAT, target: targetIdentityOf(path), ...migrationPlanFrom(63), approvedBy: "v64 test", approvedAt: NOW, backupPath: approved.path };
 
     const db = new Db(path, { backupRetention: 1, migrationApproval: approval });
     try {
