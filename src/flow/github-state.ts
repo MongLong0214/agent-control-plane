@@ -75,6 +75,8 @@ export interface GitHub {
   /** `gh run view <run> --log-failed`. */
   failedLog(owner: string, name: string, runId: number, signal?: AbortSignal): Promise<Read<string>>;
   run(owner: string, name: string, runId: number, signal?: AbortSignal): Promise<Read<RunState>>;
+  /** Whether a cancelled job of the run ran no step, so it never got a runner. */
+  neverStarted(owner: string, name: string, runId: number, signal?: AbortSignal): Promise<Read<boolean>>;
   /** `gh run rerun <run> --failed`. */
   rerunFailed(owner: string, name: string, runId: number, signal?: AbortSignal): Promise<Read<null>>;
   /** Whether the pull request is there, by REST: false only for a 404; any other failure is no answer. */
@@ -123,7 +125,7 @@ export const execGh = (program = "gh"): GhExec => (args, { timeoutMs, maxBytes, 
 
 /**
  * GitHub prices a query by the most it could answer, not by what it does: 50 pull requests with 100 checks each cost 1 point an
- * hour's 5000 are spent from, and 51 with `steps(first: 1)` in each check. The steps are asked for where they decide (`stepsOf`).
+ * hour's 5000 are spent from, and 51 with `steps(first: 1)` in each check. The steps are asked for where they decide (`neverStarted`).
  */
 const CHECKS = `pageInfo { hasNextPage endCursor }
       nodes {
@@ -191,7 +193,6 @@ const checkRun = z.object({
   startedAt: z.string().nullable(),
   completedAt: z.string().nullable(),
   detailsUrl: z.string().nullable().optional(),
-  steps: z.object({ totalCount: z.number().int() }).nullable().optional(),
   checkSuite: z.object({
     app: z.object({ databaseId: z.number().int().nullable().optional() }).nullable().optional(),
     workflowRun: z.object({ databaseId: z.number().int(), workflow: z.object({ databaseId: z.number().int() }).nullable().optional() }).nullable().optional(),
@@ -282,7 +283,7 @@ const checkOf = (node: RawCheck): Check =>
       conclusion: node.conclusion,
       startedAt: node.startedAt,
       completedAt: node.completedAt,
-      steps: node.steps?.totalCount ?? null,
+      steps: null,
       runId: node.checkSuite?.workflowRun?.databaseId ?? null,
       workflowId: node.checkSuite?.workflowRun?.workflow?.databaseId ?? null,
       appId: node.checkSuite?.app?.databaseId ?? null,
@@ -320,9 +321,6 @@ const errorReason = (errors: GraphqlErrors): string | null => {
 };
 
 export class GhGitHub implements GitHub {
-  /** Steps of the cancelled jobs asked about, by job: a job that ended keeps its count. */
-  readonly #steps = new Map<string, number>();
-
   constructor(private readonly exec: GhExec) {}
 
   async readRepository(owner: string, name: string, numbers: readonly number[], signal?: AbortSignal, options: ReadOptions = {}): Promise<Read<RepositoryState>> {
@@ -508,34 +506,7 @@ export class GhGitHub implements GitHub {
       checks.push(...nextCommit.statusCheckRollup.contexts.nodes.map(checkOf));
       page = nextCommit.statusCheckRollup.contexts.pageInfo;
     }
-    const counted: Check[] = [];
-    for (const check of checks) {
-      if (check.kind !== "check" || check.conclusion !== "CANCELLED" || check.runId === null || check.steps !== null) {
-        counted.push(check);
-        continue;
-      }
-      const steps = await this.stepsOf(owner, name, check.url, signal);
-      if (!steps.ok) return unread(`the steps of a cancelled check of PR ${raw.number} could not be read: ${steps.reason}`);
-      counted.push({ ...check, steps: steps.value });
-    }
-    return { pull: pullWith(counted), unchecked: null };
-  }
-
-  /** How many steps a cancelled job ran, by REST, once for each job: 0 is a job that never got a runner. Null for a check that names no job. */
-  private async stepsOf(owner: string, name: string, url: string | null, signal?: AbortSignal): Promise<Read<number | null>> {
-    const job = /\/job\/(\d+)/u.exec(url ?? "")?.[1];
-    if (job === undefined) return { ok: true, value: null };
-    const known = this.#steps.get(job);
-    if (known !== undefined) return { ok: true, value: known };
-    const result = await this.exec(
-      ["api", `repos/${owner}/${name}/actions/jobs/${job}`, "--jq", ".steps | length"],
-      { timeoutMs: SMALL_TIMEOUT_MS, maxBytes: SMALL_MAX_BYTES, ...(signal === undefined ? {} : { signal }) },
-    );
-    const failure = failureOf(result);
-    const count = Number(result.stdout.trim() || "NaN");
-    if (failure !== null || !Number.isSafeInteger(count)) return { ok: false, reason: failure ?? `job ${job} gave no count` };
-    this.#steps.set(job, count);
-    return { ok: true, value: count };
+    return { pull: pullWith(checks), unchecked: null };
   }
 
   async failedLog(owner: string, name: string, runId: number, signal?: AbortSignal): Promise<Read<string>> {
@@ -561,6 +532,15 @@ export class GhGitHub implements GitHub {
       /* answered below */
     }
     return { ok: false, reason: `run ${runId} did not read as a workflow run` };
+  }
+
+  async neverStarted(owner: string, name: string, runId: number, signal?: AbortSignal): Promise<Read<boolean>> {
+    const result = await this.exec(
+      ["api", "--paginate", `repos/${owner}/${name}/actions/runs/${runId}/jobs?per_page=100`, "--jq", '.jobs[] | select(.conclusion == "cancelled" and .steps == []) | .id'],
+      { timeoutMs: SMALL_TIMEOUT_MS, maxBytes: SMALL_MAX_BYTES, ...(signal === undefined ? {} : { signal }) },
+    );
+    const failure = failureOf(result);
+    return failure === null ? { ok: true, value: result.stdout.trim() !== "" } : { ok: false, reason: failure };
   }
 
   async rerunFailed(owner: string, name: string, runId: number, signal?: AbortSignal): Promise<Read<null>> {

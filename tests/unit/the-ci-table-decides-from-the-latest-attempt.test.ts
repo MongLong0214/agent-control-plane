@@ -78,11 +78,11 @@ describe("the CI table (PRD §8): rows top to bottom", () => {
     expect(reading.failed[0]).toMatchObject({ runId: 51088013579, url: expect.stringMatching(/^https:\/\/github\.com\/MongLong0214\/agent-control-plane\/actions\/runs\/51088013579\/job\/\d+$/u) });
   });
 
-  it("a job that never got a runner is unstarted, and the job that gathered after it is no failure (run 52646150835 attempt 1)", async () => {
+  it("a cancelled job waits, its run named to be asked whether it ever got a runner, and the job that gathered after it is no failure (run 52646150835 attempt 1)", async () => {
     const reading = ciVerdict(await fromFixture("run-52646150835-attempt-1"));
-    expect(reading).toEqual({ verdict: "unstarted", failed: [], unstarted: [52646150835] });
+    expect(reading).toEqual({ verdict: "pending", failed: [], unstarted: [], uncounted: [52646150835] });
     // Three shards that got no runner, and verify after them: one run to start again.
-    expect(ciVerdict(await fromFixture("unstarted-shards-f875b820"))).toEqual({ verdict: "unstarted", failed: [], unstarted: [51082141165] });
+    expect(ciVerdict(await fromFixture("unstarted-shards-f875b820"))).toEqual({ verdict: "pending", failed: [], unstarted: [], uncounted: [51082141165] });
   });
 
   it("running, queued, cancelled, none yet, unread or an unknown mergeability is pending", async () => {
@@ -122,17 +122,20 @@ describe("the CI table: what counts", () => {
     expect((await verdictOf([status("ext", "PENDING")])).verdict).toBe("pending");
   });
 
-  it("a job that never got a runner is a workflow job cancelled with no step; one that failed before it was cancelled still fails", async () => {
+  it("a run is named to be asked only while a cancelled job of a workflow decides: a failure, or a later attempt that passed, decides first", async () => {
     const run = 77;
     const cancelled = job("vitest", "CANCELLED", { steps: 0, run, startedAt: "2026-12-30T00:01:00Z", completedAt: "2026-12-30T00:10:00Z" });
     const gatherer = job("verify", "FAILURE", { run, startedAt: "2026-12-30T00:10:05Z" });
-    expect((await verdictOf([cancelled, gatherer])).verdict).toBe("unstarted");
+    expect(await verdictOf([cancelled, gatherer])).toEqual({ verdict: "pending", failed: [], unstarted: [], uncounted: [77] });
+    const again = job("vitest", "SUCCESS", { run: 80, startedAt: "2026-12-30T00:20:00Z" });
+    expect(await verdictOf([cancelled, again])).toEqual({ verdict: "pass", failed: [], unstarted: [] });
     const before = job("lint", "FAILURE", { run, startedAt: "2026-12-30T00:02:00Z", completedAt: "2026-12-30T00:03:00Z" });
-    expect((await verdictOf([cancelled, before])).verdict).toBe("fail");
+    expect(await verdictOf([cancelled, before])).toMatchObject({ verdict: "fail" });
+    expect((await verdictOf([cancelled, before])).uncounted).toBeUndefined();
     // A failure in another run is not gathered by this one's cancellation.
     expect((await verdictOf([cancelled, job("verify", "FAILURE", { run: 78, startedAt: "2026-12-30T00:10:05Z" })])).verdict).toBe("fail");
     // A check no workflow made has no steps to count: cancelled, it waits.
-    expect((await verdictOf([job("app", "CANCELLED", { steps: 0, run: null })])).verdict).toBe("pending");
+    expect(await verdictOf([job("app", "CANCELLED", { steps: 0, run: null })])).toEqual({ verdict: "pending", failed: [], unstarted: [] });
   });
 
   it("a cancelled run is no failure: what gathered after a job cancelled midway waits (§13.7)", async () => {
@@ -168,7 +171,7 @@ describe("the CI table: what counts", () => {
       conclusion: "CANCELLED",
       startedAt: "2026-12-30T00:29:36Z",
       completedAt: "2026-12-30T00:44:37Z",
-      steps: 0,
+      steps: null,
       runId: 52646150835, workflowId: null, appId: null,
       url: "https://github.com/MongLong0214/agent-control-plane/actions/runs/52646150835/job/162919956047",
     });

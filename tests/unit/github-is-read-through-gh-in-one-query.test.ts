@@ -30,31 +30,15 @@ const scripted = (results: GhResult[], calls: (readonly string[])[] = []): GhExe
   return results.shift() ?? { code: 1, stdout: "", stderr: "no more answers", failure: null };
 };
 
-describe("the steps of a cancelled check", () => {
-  const cancelled = (id: number) => ({ ...job(`job ${id}`), conclusion: "CANCELLED", steps: undefined, detailsUrl: `https://github.com/acme/one/actions/runs/5/job/${id}` });
-
-  it("are asked for by REST, for a cancelled job alone and once, and decide whether it ever got a runner", async () => {
-    const asked: string[] = [];
-    const gh: FakeGitHub = { viewer: "owner", repositories: { "acme/one": [pullOf(3, { checks: [job("green"), cancelled(7), cancelled(8)] })] }, runs: {} };
-    const read = fakeExec(gh, []);
-    const github = new GhGitHub(async (args, options) => {
-      if (!String(args[1]).includes("/actions/jobs/")) return read(args, options);
-      asked.push(String(args[1]));
-      return { code: 0, stdout: args[1]!.endsWith("/7") ? "0\n" : "4\n", stderr: "", failure: null };
-    });
-    for (let pass = 0; pass < 2; pass += 1) {
-      const state = await github.readRepository("acme", "one", []);
-      expect(state.ok && state.value.pulls.get(3)!.checks!.map((check) => check.kind === "check" ? check.steps : null)).toEqual([3, 0, 4]);
-    }
-    expect(asked).toEqual(["repos/acme/one/actions/jobs/7", "repos/acme/one/actions/jobs/8"]);
-  });
-
-  it("leave the checks unread, not cancelled, when they cannot be read", async () => {
-    const gh: FakeGitHub = { viewer: "owner", repositories: { "acme/one": [pullOf(3, { checks: [cancelled(7)] })] }, runs: {} };
-    const read = fakeExec(gh, []);
-    const state = await new GhGitHub(async (args, options) => String(args[1]).includes("/actions/jobs/")
-      ? { code: 1, stdout: "", stderr: "gh: Server Error (HTTP 502)", failure: null } : read(args, options)).readRepository("acme", "one", []);
-    expect(state.ok && state.value.pulls.get(3)!.checks).toBeNull();
+describe("whether a cancelled job ever got a runner", () => {
+  it("is asked of the run by REST: only a cancelled job whose steps are there and none counts", async () => {
+    const calls: (readonly string[])[] = [];
+    const github = new GhGitHub(scripted([{ code: 0, stdout: "81\n", stderr: "", failure: null }, { code: 0, stdout: "", stderr: "", failure: null },
+      { code: 1, stdout: "", stderr: "gh: Not Found (HTTP 404)", failure: null }], calls));
+    expect(await github.neverStarted("acme", "one", 5)).toEqual({ ok: true, value: true });
+    expect(await github.neverStarted("acme", "one", 6)).toEqual({ ok: true, value: false });
+    expect(await github.neverStarted("acme", "one", 7)).toMatchObject({ ok: false });
+    expect(calls[0]).toEqual(["api", "--paginate", "repos/acme/one/actions/runs/5/jobs?per_page=100", "--jq", '.jobs[] | select(.conclusion == "cancelled" and .steps == []) | .id']);
   });
 });
 

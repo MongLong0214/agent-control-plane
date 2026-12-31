@@ -174,6 +174,14 @@ export const answer = (gh: FakeGitHub, args: readonly string[]): GhResult => {
     const run = gh.runs[second!.split("/").pop()!];
     return run ? ok({ id: Number(second!.split("/").pop()), run_attempt: run.attempt, status: run.status, head_sha: run.headSha }) : fail(1, "gh: Not Found (HTTP 404)");
   }
+  // The jobs of a run, from the checks the pull requests carry: `--jq` keeps the ids of the cancelled ones that ran no step.
+  const jobs = /^repos\/([^/]+\/[^/]+)\/actions\/runs\/(\d+)\/jobs/u.exec(args.find((arg) => arg.startsWith("repos/")) ?? "");
+  if (first === "api" && jobs) {
+    type Job = { conclusion?: string | null; steps?: { totalCount: number } | null; checkSuite?: { workflowRun?: { databaseId?: number } | null } | null };
+    const never = (gh.repositories[jobs[1]!] ?? []).flatMap((pull) => pull.checks as Job[])
+      .filter((one) => one.checkSuite?.workflowRun?.databaseId === Number(jobs[2]) && one.conclusion === "CANCELLED" && one.steps?.totalCount === 0);
+    return { code: 0, stdout: never.map((_, at) => `${at + 1}\n`).join(""), stderr: "", failure: null };
+  }
   const rest = /^repos\/([^/]+\/[^/]+)\/pulls\/(\d+)$/u.exec(second ?? "");
   if (first === "api" && rest) {
     const pull = gh.repositories[rest[1]!]?.find((one) => one.number === Number(rest[2]));

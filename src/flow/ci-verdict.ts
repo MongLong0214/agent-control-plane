@@ -70,6 +70,8 @@ export interface CiReading {
   failed: FailedCheck[];
   /** The workflow runs with a job that never got a runner. */
   unstarted: number[];
+  /** While nothing else decides: the runs with a cancelled job whose steps were not read. Whether it ever got a runner is to be asked. */
+  uncounted?: number[];
 }
 
 const FAILED = new Set(["FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED"]);
@@ -136,6 +138,8 @@ export const ciVerdict = (pr: PullRequest, options: { ciNone?: boolean } = {}): 
 
   if (checks === null) return reading("pending");
   if (checks.length === 0 && !options.ciNone) return reading("pending");
+  const uncounted = [...new Set(cancelled.flatMap((check) => (check.runId !== null && check.steps === null ? [check.runId] : [])))];
+  if (uncounted.length > 0) return { ...reading("pending"), uncounted };
   if (classed.some(({ cls }) => cls !== "good")) return reading("pending");
   if (pr.mergeable === "UNKNOWN") return reading("pending");
   return reading("pass");
