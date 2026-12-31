@@ -125,8 +125,11 @@ export const OWNER_ROLE_KEY = "OWNER";
 /** The effects the engine carries out itself (`effects/runner.ts`), each the work of its step; the owner's notices are carried out elsewhere. */
 export const ENGINE_EFFECT_KINDS = ["ask_owner", "run", "merge", "review"] as const;
 const ENGINE_EFFECT_SQL = ENGINE_EFFECT_KINDS.map((kind) => `'${kind}'`).join(", ");
-/** What the engine also tells of a step after it closed: the opinions of a passed review (`tell_cto`). */
-export const ENGINE_NOTICE_KINDS = ["tell_cto"] as const;
+/**
+ * What the engine also tells of a step after it closed: the opinions of a passed review (`tell_cto`), and a pull request that
+ * names the item and could not be linked to it (`tell_pr`).
+ */
+export const ENGINE_NOTICE_KINDS = ["tell_cto", "tell_pr"] as const;
 
 /** An engine effect still to finish, with what its runner needs to know of its step and item. */
 export interface EngineEffect extends WorkEffect {
@@ -320,7 +323,7 @@ export class WorkLedger {
       if (input.repositoryId !== undefined && !this.#db.get("SELECT 1 FROM repositories WHERE repository_id = ?", [input.repositoryId])) {
         refuse(ReasonCode.NOT_FOUND, `there is no repository ${input.repositoryId}`);
       }
-      this.placePr(projectId, repositoryId, pr, "the item");
+      this.placePr(projectId, repositoryId, pr, "the item", input.issue);
       const lookup = this.flowFor(projectId, flowName, repositoryId);
       // Only an ask sets what the owner approved: an item is not added with it.
       const approval = approvalIn(lookup.flow, declared);
@@ -362,6 +365,7 @@ export class WorkLedger {
       if (input.repositoryId !== undefined && !this.#db.get("SELECT 1 FROM repositories WHERE repository_id = ?", [input.repositoryId])) {
         refuse(ReasonCode.NOT_FOUND, `there is no repository ${input.repositoryId}`);
       }
+      this.placePr(input.projectId, repositoryId, undefined, "the item", input.issue);
       const flowName = input.flow ?? "code";
       const lookup = this.flowFor(input.projectId, flowName, repositoryId);
       const after = (input.after ?? []).map((ref) => this.sameProject(ref, input.projectId, "--after"));
@@ -457,9 +461,8 @@ export class WorkLedger {
       const asked = this.askOf(step);
       if (asked !== null && asked.sentAt === undefined) refuse(ReasonCode.CONFLICT, `${step} was not sent yet: nothing answers a question that is not sent`);
       if (asked !== null && outcome === "good" && input.type === "result") input.set = { ...input.set, [asked.sets]: asked.copy };
-      if (more.repositoryId !== undefined) this.moveInto(id, more.repositoryId);
-      this.placePr(row.project_id, this.row(id)!.repository_id, more.set?.["pr"], `w${id}`);
-      this.apply(id, input);
+      if (more.repositoryId === undefined) this.placePr(row.project_id, row.repository_id, more.set?.["pr"], `w${id}`);
+      this.apply(id, input, more.repositoryId);
       return allow(ReasonCode.OK, this.view(id));
     });
   }
@@ -534,33 +537,63 @@ export class WorkLedger {
     });
   }
 
-  /** What GitHub shows of the item's pull request now; `into`, the repository of the pull request it is linked to now. */
+  /** What GitHub shows of the item's pull request now; `into`, the repository of a pull request linked to an item of none. */
   observePr(item: ItemRef, observation: PrObservation, into?: string): Decision<WorkItem> {
     return this.write(() => {
       const id = this.itemOf(item);
-      if (into !== undefined) this.moveInto(id, into);
-      this.apply(id, { type: "pr", ...observation });
+      this.apply(id, { type: "pr", ...observation }, into);
       return allow(ReasonCode.OK, this.view(id));
     });
   }
 
-  /** The item's pull request is not in `where`, its repository: back to the step that gave the number, which is told so. */
+  /**
+   * The item's pull request is not in `where`, its repository: back to the step that gave the number, which is told so. It
+   * keeps the number: seen at a later read, the pull request is that step's result.
+   */
   prMissing(item: ItemRef, pr: number, where: string): Decision<WorkItem> {
     return this.write(() => {
       const id = this.itemOf(item);
-      const back = this.prGiven(id, pr)?.node ?? null;
-      this.apply(id, { type: "missing", pr, back, why: `#${pr} is not in ${where}: give it as --set pr=<owner/name>#${pr} or its URL` });
+      this.apply(id, { type: "missing", pr, back: this.prGiven(id, pr).node, why: `#${pr} is not in ${where}: give it as --set pr=<owner/name>#${pr} or its URL` });
       return allow(ReasonCode.OK, this.view(id));
     });
   }
 
-  /** The step whose result gave the item `pr`: its node and when it ended; null when none did. */
-  prGiven(item: number, pr: number): { node: string; endedAt: string } | null {
+  /** Where and when the item was given `pr`: the step whose result gave it, or, with none, the item itself when it was added. */
+  prGiven(item: number, pr: number): { node: string | null; at: string } {
     const row = this.#db.get<{ node: string; ended_at: string }>(
       "SELECT node, ended_at FROM work_steps WHERE item_id = ? AND json_extract(output_json, '$.pr') = ? ORDER BY rowid DESC LIMIT 1",
       [item, pr],
     );
-    return row ? { node: row.node, endedAt: row.ended_at } : null;
+    return row ? { node: row.node, at: row.ended_at } : { node: null, at: this.row(item)?.created_at ?? "" };
+  }
+
+  /**
+   * Whether a pull request taken up by itself is to be reviewed: an item it names, or one that has or ever had it (this
+   * repository and number), open or not, has `risk: high`.
+   */
+  riskHigh(repositoryId: string, pr: number, named: number | null): boolean {
+    return this.#db.get(
+      `SELECT 1 FROM work_items WHERE json_extract(vars_json, '$.risk') = 'high' AND (id = ? OR (repository_id = ? AND (pr_number = ?
+          OR EXISTS (SELECT 1 FROM json_each(vars_json, '$."$".had') WHERE value = ?)))) LIMIT 1`,
+      [named, repositoryId, pr, pr],
+    ) !== undefined;
+  }
+
+  /**
+   * A pull request that names an open item it cannot be linked to (`tell_pr`): the item's CTO and the pull request's are told,
+   * once for that pull request, on the item's latest step.
+   */
+  tellPr(item: number, input: { repository: string; pr: number; projects: string[]; text: string }): void {
+    this.#db.tx(() => {
+      const told = this.#db.get(
+        `SELECT 1 FROM work_effects e JOIN work_steps s ON s.id = e.step_id WHERE s.item_id = ? AND e.kind = 'tell_pr'
+            AND e.state <> 'cancelled' AND json_extract(e.input_json, '$.repository') = ? AND json_extract(e.input_json, '$.pr') = ?`,
+        [item, input.repository, input.pr],
+      );
+      const last = this.#db.get<{ id: string }>("SELECT id FROM work_steps WHERE item_id = ? ORDER BY rowid DESC LIMIT 1", [item]);
+      if (told || !last) return;
+      this.#db.run("INSERT OR IGNORE INTO work_effects (step_id, kind, input_json, at) VALUES (?, 'tell_pr', ?, ?)", [last.id, JSON.stringify(input), this.#clock.nowIso()]);
+    });
   }
 
   /** Whether `observePr` with this observation would close the item's open step. Writes nothing. */
@@ -1046,15 +1079,36 @@ export class WorkLedger {
     }
   }
 
-  /** Runs one input through `advance` for one item and writes what it returns, with what that sets off. */
-  private apply(id: number, input: Input): void {
+  /** Runs one input through `advance` for one item and writes what it returns, with what that sets off; `into`, its repository. */
+  private apply(id: number, input: Input, into?: string): void {
     const row = this.row(id)!;
     if (row.state === "planned") refuse(ReasonCode.CONFLICT, `w${id} is planned and has not started; agentctl work start w${id}`, { item: `w${id}` });
+    const placed = into === undefined || into === row.repository_id ? row.repository_id : this.placeIn(row, into, input);
     const lookup = this.flowFor(row.project_id, row.flow, row.repository_id);
     const before = this.state(row);
     const result = advance(lookup.flow, before, input);
     if (!result.ok) refuse(ReasonCode.CONFLICT, result.reason, { item: `w${id}` });
-    else if (result.advance) this.record(row, before, lookup, input, result.advance);
+    else if (result.advance) this.record({ ...row, repository_id: placed }, before, lookup, input, result.advance);
+  }
+
+  /**
+   * The repository an item of none is tied to now, with its pull request in the same write. An item's repository is set
+   * once: a pull request of another repository is not this item's, and one of another project's repository never is.
+   */
+  private placeIn(row: ItemRow, repositoryId: string, input: Input): string {
+    const name = (id: string | null): string => (id === null ? "" : this.#db.get<{ identity: string }>("SELECT identity FROM repositories WHERE repository_id = ?", [id])?.identity.replace(/^github:/u, "") ?? id);
+    const repo = this.#db.get<{ project_id: string | null }>("SELECT project_id FROM repositories WHERE repository_id = ? AND retired_at IS NULL", [repositoryId]);
+    if (!repo) return refuse(ReasonCode.NOT_FOUND, `there is no repository ${repositoryId}`);
+    if (repo.project_id !== row.project_id) return refuse(ReasonCode.CONFLICT, `${name(repositoryId)} is not a repository of w${row.id}'s project ${row.project_id}`, { item: `w${row.id}` });
+    if (row.repository_id !== null) {
+      const pr = input.type === "result" ? input.set?.["pr"] : input.type === "pr" ? input.pr : undefined;
+      const risk = (JSON.parse(row.vars_json) as Record<string, unknown>)["risk"] === "high" ? " --set risk=high" : "";
+      return refuse(ReasonCode.CONFLICT, pr === undefined ? `w${row.id} is of ${name(row.repository_id)}, and an item's repository is set once`
+        : `w${row.id} is of ${name(row.repository_id)}: #${String(pr)} is in ${name(repositoryId)}; ` +
+          `agentctl work add "<title>" --project ${row.project_id} --repo ${name(repositoryId)} --set pr=${String(pr)}${risk} makes the item for it`, { item: `w${row.id}` });
+    }
+    this.change(row.id, row.project_id, `w${row.id} 저장소: ${name(repositoryId)}`);
+    return repositoryId;
   }
 
   private record(row: ItemRow, before: ItemState, lookup: Extract<FlowLookup, { ok: true }>, input: Input, moved: Advance): void {
@@ -1086,10 +1140,13 @@ export class WorkLedger {
       );
     }
 
+    // The pull requests it ever had, so one taken up by itself later takes its risk over.
+    const engine = parseVars(row.vars_json).engine;
+    const had = before.pr !== null && item.pr !== before.pr ? { had: [...new Set([...(Array.isArray(engine["had"]) ? engine["had"] as number[] : []), before.pr])] } : {};
     this.#db.run(
-      `UPDATE work_items SET node = ?, state = ?, evidence = ?, pr_number = ?, request = ?, vars_json = ?, updated_at = ?
+      `UPDATE work_items SET repository_id = ?, node = ?, state = ?, evidence = ?, pr_number = ?, request = ?, vars_json = ?, updated_at = ?
         WHERE id = ?`,
-      [item.node, item.state, item.evidence, item.pr, String(item.vars["request"] ?? row.request), varsJson(item, parseVars(row.vars_json).engine), now, id],
+      [row.repository_id, item.node, item.state, item.evidence, item.pr, String(item.vars["request"] ?? row.request), varsJson(item, { ...engine, ...had }), now, id],
     );
 
     if (moved.closed) {
@@ -1595,28 +1652,16 @@ export class WorkLedger {
   }
 
   /**
-   * A pull request number given to an item of no repository, in a project with several: it could be in any of them, so it is
-   * not taken. Nothing is refused for a project with one or none.
+   * A pull request or issue number given to an item of no repository, in a project with several: it could be of any of them,
+   * so it is not taken. Nothing is refused for a project with one or none.
    */
-  private placePr(projectId: string, repositoryId: string | null, pr: unknown, item: string): void {
-    if (pr === undefined || repositoryId !== null) return;
-    const all = this.repositoriesOf(projectId);
-    if (all.length > 1) {
-      refuse(ReasonCode.INVALID_ARGUMENT, `${item} has no repository yet, and PR ${String(pr)} could be in any of ${all.map((one) => one.name).join(", ")}: ` +
-        `give it as --set pr=<owner/name>#${String(pr)} or its URL`);
-    }
-  }
-
-  /** Ties an item to another repository of its project: where its pull request is. */
-  private moveInto(id: number, repositoryId: string): void {
-    const row = this.row(id)!;
-    if (row.repository_id === repositoryId) return;
-    const repo = this.#db.get<{ project_id: string | null; identity: string }>("SELECT project_id, identity FROM repositories WHERE repository_id = ? AND retired_at IS NULL", [repositoryId]);
-    if (!repo) return refuse(ReasonCode.NOT_FOUND, `there is no repository ${repositoryId}`);
-    const name = repo.identity.replace(/^github:/u, "");
-    if (repo.project_id !== row.project_id) refuse(ReasonCode.CONFLICT, `${name} is not a repository of w${id}'s project ${row.project_id}`, { item: `w${id}` });
-    this.#db.run("UPDATE work_items SET repository_id = ?, updated_at = ? WHERE id = ?", [repositoryId, this.#clock.nowIso(), id]);
-    this.change(id, row.project_id, `w${id} 저장소: ${name}`);
+  private placePr(projectId: string, repositoryId: string | null, pr: unknown, item: string, issue?: number): void {
+    if ((pr === undefined && issue === undefined) || repositoryId !== null) return;
+    const names = this.repositoriesOf(projectId).map((one) => one.name);
+    if (names.length < 2) return;
+    const all = names.join(", ");
+    if (issue !== undefined) refuse(ReasonCode.INVALID_ARGUMENT, `issue ${issue} could be of any of ${all}: give --repo <owner/name>`);
+    refuse(ReasonCode.INVALID_ARGUMENT, `${item} has no repository yet, and PR ${String(pr)} could be in any of ${all}: give it as --set pr=<owner/name>#${String(pr)} or its URL`);
   }
 
   private state(row: ItemRow): ItemState {

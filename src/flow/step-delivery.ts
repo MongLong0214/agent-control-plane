@@ -138,8 +138,8 @@ export class StepDelivery {
       ...(choices.length > 0
         ? [`repository not named yet: ${choices.join(", ")}; name it with the outcome: agentctl work done ${step.id} <outcome> --set repo=<owner/name>, or give the PR as --set pr=<owner/name>#<number>`]
         : []),
-      // Said while it holds: a pull request found since is the item's.
-      ...(last?.note && item.pr === null && (last.outcome === "closed" || last.outcome === "missing") ? [`${last.note} (${last.id} ${last.node})`] : []),
+      // Said while it holds: the step it went back to is open, and after a close no pull request was found since.
+      ...(last?.note && (last.outcome === "missing" || (last.outcome === "closed" && item.pr === null)) ? [`${last.note} (${last.id} ${last.node})`] : []),
     ];
     return {
       unread: () => (lookup.ok ? lookup.unread?.(step.id) ?? null : null),

@@ -46,7 +46,7 @@ export type Input =
   | { type: "result"; step: string; outcome: string; set?: Record<string, unknown>; note?: string; engine?: boolean; head?: string }
   /** `failed` names the checks that failed, kept on the closed step so later rounds can say how this one ended. */
   | { type: "pr"; pr: number; head: string; draft: boolean; verdict: Verdict; log?: string; failed?: readonly string[] }
-  /** The item's pull request is not in its repository: back to `back`, the node of the step that gave the number, saying `why`. */
+  /** The item's pull request is not in its repository: back to `back`, where the number was given, saying `why`; the number stays. */
   | { type: "missing"; pr: number; back: string | null; why: string }
   | { type: "children"; outcome: "all_done" | "any_dropped"; evidence?: string }
   | { type: "move"; step: string; node: string; why?: string }
@@ -115,13 +115,11 @@ class Transition {
       case "pr":
         return this.pr(input);
       case "missing":
-        if (this.item.pr !== input.pr) return NOTHING;
-        this.item.pr = null;
-        this.item.head = null;
-        this.item.unseen = false;
+        if (this.item.pr !== input.pr || !this.item.open) return NOTHING;
         this.close("missing", input.why);
-        // Not another round of the step it goes back to: only the number was wrong.
-        if (this.closed) this.enterOrCeo(input.back ?? closedTarget(this.flow, this.item.passedCi ?? null), undefined, true);
+        // Not another round of the step it goes back to: only the number was wrong. It keeps the number, and no head was there
+        // (""), so the pull request seen at a later read is that step's result.
+        this.enterOrCeo(input.back ?? closedTarget(this.flow, this.item.passedCi ?? null), "", true);
         return this.done();
       case "children":
         return this.children(input);

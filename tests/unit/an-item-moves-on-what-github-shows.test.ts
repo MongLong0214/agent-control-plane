@@ -158,13 +158,15 @@ describe("linking a pull request to the item it names", () => {
     expect(w.item(hasOne.id).pr).toBe(20);
     // A body that names two items is of neither.
     expect(w.item(waiting.id).pr).toBeNull();
-    // A PR that names no item it can be linked to is followed all the same, as an item of its own; not one that names an
-    // open item, which is linked once that item's own PR closes.
+    // A PR that names no open item is followed all the same, as an item of its own; not one that names an open item, which is
+    // linked once that item's own PR closes, or, of another repository or project, is told of and left alone.
     const items = w.ledger.list();
-    for (const number of [12, 13, 15, 16, 17]) {
+    for (const number of [13, 15, 16, 17]) {
       expect(items.find((item) => item.pr === number), `PR ${number}`).toMatchObject({ origin: `pr:acme/widget#${number}`, node: "ci" });
     }
     expect(items.find((item) => item.pr === 14)).toBeUndefined();
+    expect(items.find((item) => item.pr === 12)).toBeUndefined();
+    expect(w.db.all("SELECT e.kind FROM work_effects e JOIN work_steps s ON s.id = e.step_id WHERE s.item_id = ? AND e.kind = 'tell_pr'", [elsewhere.id])).toHaveLength(1);
   });
 });
 
@@ -245,23 +247,26 @@ describe("observing (PRD §13.2, §13.7)", () => {
     expect(w.count("run view")).toBe(0);
   });
 
-  it("sends an item whose PR is not in its repository back to the step that gave the number, saying so; a PR closed is said too", async () => {
+  it("sends an item whose PR is not in its repository back to the step that gave the number, saying so, keeping it; a PR closed is said too", async () => {
     const w = await world();
     const item = w.atBuild();
     value(w.ledger.done(item.open!.id, "ok", { set: { pr: 99 } }));
     expect(w.item(item.id).node).toBe("ci");
     await w.pass();
-    expect(w.item(item.id)).toMatchObject({ node: "build", pr: null });
+    expect(w.item(item.id)).toMatchObject({ node: "build", pr: 99 });
     const shown = (step: string) => w.delivery.briefOf({ ...w.item(item.id).open!, projectId: "p1", id: step })!;
     const back = w.item(item.id).open!;
     expect(shown(back.id).input.where).toContain("#99 is not in acme/widget: give it as --set pr=<owner/name>#99 or its URL (w1.3 ci)");
 
-    w.pull(7, { headRefName: `feat/w${item.id}` });
-    value(w.ledger.done(back.id, "ok", { set: { pr: 7 } }));
-    w.pull(7, { state: "CLOSED" });
+    // Seen at a later read, made before the step it went back to opened, it is that step's result.
+    w.pull(99, { headRefName: "late", committedDate: "2026-12-30T00:00:00Z" });
+    await w.pass();
+    expect(w.item(item.id)).toMatchObject({ node: "ci", pr: 99 });
+
+    w.pull(99, { state: "CLOSED" });
     await w.pass();
     expect(w.item(item.id)).toMatchObject({ node: "triage", pr: null });
-    expect(shown(w.item(item.id).open!.id).input.where).toContain(`PR #7 was closed (${w.steps(item.id).at(-2)!.id} ci)`);
+    expect(shown(w.item(item.id).open!.id).input.where).toContain(`PR #99 was closed (${w.steps(item.id).at(-2)!.id} ci)`);
   });
 
   it("does not send back a pull request just made that GitHub shows only a moment later", async () => {

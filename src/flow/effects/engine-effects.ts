@@ -49,7 +49,7 @@ export const createEngineEffects = ({ db, ledger, settings, stateDir, ghProgram,
       }),
       ...(hermesProgram === undefined ? {} : { ask_owner: askHandler({ stateDir, hermes: hermesProgram, ledger }) }),
       run: runHandler({ db, stateDir }),
-      ...(outbox === undefined ? {} : { tell_cto: tellCtoHandler({ db, outbox }) }),
+      ...(outbox === undefined ? {} : { tell_cto: tellCtoHandler({ db, outbox }), tell_pr: tellCtoHandler({ db, outbox }) }),
       ...more,
     },
   });
