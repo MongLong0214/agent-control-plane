@@ -30,9 +30,10 @@ const twoRepositories = async () => {
 type Added = WorkItem & { repository: string | null; repositories?: string[] };
 type World = Awaited<ReturnType<typeof flowWorld>>;
 
-const toldOf = (w: World, item: number) =>
-  w.db.all<{ input_json: string }>("SELECT e.input_json FROM work_effects e JOIN work_steps s ON s.id = e.step_id WHERE s.item_id = ? AND e.kind = 'tell_pr'", [item])
-    .map((row) => JSON.parse(row.input_json) as { repository: string; pr: number; projects: string[]; text: string });
+/** A repository's pull requests off the book, as the board shows them and tells the CTO of them. */
+const offBook = (w: World, repositoryId: string) =>
+  JSON.parse(w.db.get<{ pulls_json: string }>("SELECT pulls_json FROM work_unlinked_prs WHERE repository_id = ?", [repositoryId])?.pulls_json ?? "[]") as
+    { number: number; why?: string; high?: boolean }[];
 const byItself = (w: World) => w.ledger.list().filter((one) => one.origin?.startsWith("pr:"));
 
 describe("2: an item opened without a repository for a project with two", () => {
@@ -79,9 +80,15 @@ describe("1: a pull request number names its repository, and an item's repositor
 
     const next = value(w.service.handle("work.add", { title: "more", project: "p1", set: { pr: "acme/second#1704" } })) as Added;
     expect(next).toMatchObject({ repositoryId: "r3", pr: 1704, node: "ci", repository: "acme/second" });
+    // work add cannot name a repository and a pull request of another one: there is no item to keep it on, and none is made.
+    const items = w.ledger.list().length;
+    for (const more of [{ repo: "acme/widget", set: { pr: "acme/second#5" } }, { set: { repo: "acme/widget", pr: "acme/second#5" } }, { repo: "acme/widget", set: { repo: "acme/second" } }]) {
+      expect(w.service.handle("work.add", { title: "mixed", project: "p1", ...more })).toMatchObject({ allowed: false });
+    }
+    expect(w.ledger.list()).toHaveLength(items);
   });
 
-  it("refuses a pull request of another repository for an item that has one, nothing changed, and names the command that makes its item", async () => {
+  it("refuses a pull request of another repository for an item that has one, keeps it as given, and that PR taken up by itself is reviewed", async () => {
     const w = await twoRepositories();
     const item = value(w.service.handle("work.add", { title: "disk", project: "p1", repo: "acme/widget" })) as WorkItem;
     const build = (value(w.service.handle("work.done", { step: item.open!.id, outcome: "one", set: { risk: "high" } })) as WorkItem).open!;
@@ -90,6 +97,10 @@ describe("1: a pull request number names its repository, and an item's repositor
     expect(refused.allowed ? "" : refused.message).toContain(`w${item.id} is of acme/widget: #1703 is in acme/second; agentctl work add "<title>" --project p1 --repo acme/second --set pr=1703 --set risk=high makes the item for it`);
     expect(w.service.handle("work.done", { step: build.id, outcome: "ok", set: { repo: "acme/second" } })).toMatchObject({ allowed: false });
     expect(w.item(item.id)).toMatchObject({ repositoryId: "r1", pr: null, node: "build", open: { id: build.id } });
+    // Whatever the CTO does next, the pull request it was given, taken up by itself, has the item's risk.
+    w.pull(1703, { headRefName: "plain", checks: GREEN }, "acme/second");
+    await w.pass("acme/second");
+    expect(byItself(w).map((one) => [one.repositoryId, one.pr, one.node])).toEqual([["r3", 1703, "review"]]);
   });
 });
 
@@ -112,7 +123,7 @@ describe("3: a PR that names an open item belongs to it, or to nothing", () => {
     expect(w.ledger.list()).toHaveLength(1);
   });
 
-  it("the incident: a bare number of the other repository, and the PR named the item: nothing is made or merged, the item goes back keeping it, both told once", async () => {
+  it("the incident: a bare number of the other repository, and the PR named the item: nothing is made or merged, the item goes back keeping it, the PR is off the book saying why", async () => {
     const w = await twoRepositories();
     const item = value(w.service.handle("work.add", { title: "disk", project: "p1", repo: "acme/widget" })) as WorkItem;
     value(w.service.handle("work.done", { step: item.open!.id, outcome: "one", set: { risk: "high" } }));
@@ -125,11 +136,7 @@ describe("3: a PR that names an open item belongs to it, or to nothing", () => {
 
     expect(w.ledger.list()).toHaveLength(1);
     expect(w.item(item.id)).toMatchObject({ state: "open", repositoryId: "r1", pr: 1703, node: "build", vars: { risk: "high" } });
-    const told = toldOf(w, item.id);
-    expect(told).toHaveLength(1);
-    expect(told[0]).toMatchObject({ repository: "r3", pr: 1703, projects: ["p1"] });
-    expect(told[0]!.text).toContain(`PR #1703 of acme/second names w${item.id}, which is of acme/widget: it is not taken up and nothing merges`);
-    expect(told[0]!.text).toContain("--repo acme/second --set pr=1703 --set risk=high");
+    expect(offBook(w, "r3")).toEqual([{ number: 1703, title: "PR 1703", draft: false, why: `names w${item.id}, which is of acme/widget, so it is not followed`, high: true }]);
   });
 
   it("taken up by itself, a PR takes risk over from the item it names that is done, and from one that ever had it", async () => {
@@ -183,6 +190,17 @@ describe("the second review's findings", () => {
     expect(w.item(item.id)).toMatchObject({ repositoryId: "r1", pr: 7, node: "review" });
   });
 
+  it("4b: a refused result's PR, and the high risk it asked for, stay with the item: taken up by itself, that PR is reviewed", async () => {
+    const w = await twoRepositories();
+    const item = value(w.ledger.add({ projectId: "p1", repositoryId: "r1", title: "fix", request: "fix" }));
+    const build = value(w.ledger.done(item.open!.id, "one")).open!.id;
+    expect(w.service.handle("work.done", { step: build, outcome: "ok", set: { pr: "acme/second#7", risk: "high" } })).toMatchObject({ allowed: false });
+    expect(w.item(item.id)).toMatchObject({ repositoryId: "r1", pr: null, node: "build", open: { id: build }, vars: { risk: "high" } });
+    w.pull(7, { checks: GREEN }, "acme/second");
+    await w.pass("acme/second");
+    expect(byItself(w).map((one) => [one.repositoryId, one.pr, one.node])).toEqual([["r3", 7, "review"]]);
+  });
+
   it("4: what a read found is thrown away when the item changed while GitHub was asked", async () => {
     const w = await twoRepositories();
     const item = value(w.service.handle("work.add", { title: "disk", project: "p1" })) as WorkItem;
@@ -220,10 +238,10 @@ describe("the second review's findings", () => {
     value(w.ledger.done(item.open!.id, "one", { set: { risk: "high" } }));
     w.pull(4, { headRefName: `try/w${item.id}` });
     await w.pass();
+    expect(offBook(w, "r1").map((pull) => pull.why)).toEqual([`names w${item.id}, which is of acme/other, so it is not followed`]);
     w.pull(4, { state: "MERGED", mergedAt: w.clock.nowIso() });
     await w.pass();
     expect(w.ledger.list().map((one) => [one.id, one.repositoryId, one.state])).toEqual([[item.id, "r2", "open"]]);
-    expect(toldOf(w, item.id)).toHaveLength(1);
     w.pull(7, { body: `w${item.id}`, checks: GREEN }, "acme/other");
     await w.pass("acme/other");
     expect(w.ledger.list().map((one) => [one.repositoryId, one.pr, one.node])).toEqual([["r2", 7, "review"]]);

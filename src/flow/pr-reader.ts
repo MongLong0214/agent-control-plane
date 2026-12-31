@@ -951,10 +951,10 @@ export class PrReader {
    * A ready pull request by the owner's account, linked to no item, dropped ones included, and opened after the engine first
    * read the repository, becomes an item at `ci`, once: its origin names it. Closed and opened again, it is followed again
    * by that item. One that names an item that is finished or does not exist becomes one too, or nobody would follow it, with
-   * `risk: high` when that item, or one that has or ever had this pull request, has it. Never one that names an open item,
-   * whatever repository or project either has: it is linked once that item has no other pull request, or, when it cannot be
-   * (`linkable`), both CTOs are told and nothing is made. Nor one that names a dropped item of this repository: dropped work
-   * does not come back by itself.
+   * `risk: high` when that item, or one that has, ever had or was given this pull request, has it. Never one that names an
+   * open item, whatever repository or project either has: it is linked once that item has no other pull request, or, when it
+   * cannot be (`linkable`), it stays off the book, saying why (`#keepUnlinked`). Nor one that names a dropped item of this
+   * repository: dropped work does not come back by itself.
    */
   async #adopt(pass: Pass, attachedAt: string): Promise<void> {
     for (const number of pass.state.open) {
@@ -968,8 +968,7 @@ export class PrReader {
         const named = itemNamed(pull);
         const item = named === null ? null : this.#ledger.get(named);
         if (item?.state === "open") {
-          if (!linkable(pass, item)) this.#tellNamed(pass, item, number);
-          else if (item.pr !== null && item.pr !== number) this.#ledger.noteNamedPr(item.id, number);
+          if (linkable(pass, item) && item.pr !== null && item.pr !== number) this.#ledger.noteNamedPr(item.id, number);
           continue;
         }
         if (item?.state === "dropped" && item.repositoryId === pass.repo.repositoryId) {
@@ -1002,20 +1001,6 @@ export class PrReader {
     }
   }
 
-  /** A pull request that names an open item it cannot be linked to: the item's CTO and the pull request's are told, once. */
-  #tellNamed(pass: Pass, item: WorkItem, number: number): void {
-    const of = item.repositoryId === null ? `project ${item.projectId}`
-      : this.#db.get<{ identity: string }>("SELECT identity FROM repositories WHERE repository_id = ?", [item.repositoryId])?.identity.replace(/^github:/u, "") ?? item.repositoryId;
-    const projectId = pass.settings.cto ?? pass.repo.projectId;
-    const risk = item.vars["risk"] === "high" ? " --set risk=high" : "";
-    this.#ledger.tellPr(item.id, {
-      repository: pass.repo.repositoryId,
-      pr: number,
-      projects: [...new Set([item.projectId, projectId])],
-      text: `[work] PR #${number} of ${pass.where} names w${item.id}, which is of ${of}: it is not taken up and nothing merges; ` +
-        `agentctl work add "<title>" --project ${projectId} --repo ${pass.where} --set pr=${number}${risk} makes the item for it`,
-    });
-  }
 
   /** A dropped item's pull request merged after the drop: one notice to the owner. Merged before it, there is nothing to tell. */
   #tell(pass: Pass): void {
@@ -1042,8 +1027,9 @@ export class PrReader {
 
   /**
    * The owner's open pull requests no item is linked to, drafts and those from before the engine included, as this read left
-   * them: the board's "off the book" (§9.1), kept so a restart does not show it empty. `readAt` is when the read began from
-   * which merged pull requests need not be read again.
+   * them: the board's "off the book" (§9.1), kept so a restart does not show it empty. One that names an open item it cannot be
+   * linked to says which and why (`why`), and whether that item is to be reviewed (`high`). `readAt` is when the read began
+   * from which merged pull requests need not be read again.
    */
   #keepUnlinked(pass: Pass, readAt: string): void {
     const key = `unlinked:${pass.repo.repositoryId}`;
@@ -1053,7 +1039,16 @@ export class PrReader {
         return pull ? [pull] : [];
       })
         .filter((pull) => pull.author !== null && pull.author === pass.state.viewer && !this.#ledger.itemForPr(pass.repo.repositoryId, pull.number))
-        .map((pull) => ({ number: pull.number, title: pull.title, draft: pull.isDraft }));
+        .map((pull) => {
+          const named = itemNamed(pull);
+          const item = named === null ? null : this.#ledger.get(named);
+          const of = item === null || item.state !== "open" || linkable(pass, item) ? null : item.repositoryId === null ? `project ${item.projectId}`
+            : this.#db.get<{ identity: string }>("SELECT identity FROM repositories WHERE repository_id = ?", [item.repositoryId])?.identity.replace(/^github:/u, "") ?? item.repositoryId;
+          return {
+            number: pull.number, title: pull.title, draft: pull.isDraft,
+            ...(of === null ? {} : { why: `names w${item!.id}, which is of ${of}, so it is not followed`, ...(this.#ledger.riskHigh(pass.repo.repositoryId, pull.number, item!.id) ? { high: true } : {}) }),
+          };
+        });
       this.#db.run(
         `INSERT INTO work_unlinked_prs (repository_id, project_id, pulls_json, read_at) VALUES (?, ?, ?, ?)
          ON CONFLICT (repository_id) DO UPDATE SET project_id = excluded.project_id, pulls_json = excluded.pulls_json, read_at = excluded.read_at`,

@@ -166,7 +166,8 @@ describe("linking a pull request to the item it names", () => {
     }
     expect(items.find((item) => item.pr === 14)).toBeUndefined();
     expect(items.find((item) => item.pr === 12)).toBeUndefined();
-    expect(w.db.all("SELECT e.kind FROM work_effects e JOIN work_steps s ON s.id = e.step_id WHERE s.item_id = ? AND e.kind = 'tell_pr'", [elsewhere.id])).toHaveLength(1);
+    const offBook = JSON.parse(w.db.get<{ pulls_json: string }>("SELECT pulls_json FROM work_unlinked_prs WHERE repository_id = 'r1'")!.pulls_json) as { number: number; why?: string }[];
+    expect(offBook.find((pull) => pull.number === 12)?.why).toBe(`names w${elsewhere.id}, which is of acme/other, so it is not followed`);
   });
 });
 

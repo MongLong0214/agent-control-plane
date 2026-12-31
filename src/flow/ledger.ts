@@ -125,11 +125,8 @@ export const OWNER_ROLE_KEY = "OWNER";
 /** The effects the engine carries out itself (`effects/runner.ts`), each the work of its step; the owner's notices are carried out elsewhere. */
 export const ENGINE_EFFECT_KINDS = ["ask_owner", "run", "merge", "review"] as const;
 const ENGINE_EFFECT_SQL = ENGINE_EFFECT_KINDS.map((kind) => `'${kind}'`).join(", ");
-/**
- * What the engine also tells of a step after it closed: the opinions of a passed review (`tell_cto`), and a pull request that
- * names the item and could not be linked to it (`tell_pr`).
- */
-export const ENGINE_NOTICE_KINDS = ["tell_cto", "tell_pr"] as const;
+/** What the engine also tells of a step after it closed: the opinions of a passed review (`tell_cto`). */
+export const ENGINE_NOTICE_KINDS = ["tell_cto"] as const;
 
 /** An engine effect still to finish, with what its runner needs to know of its step and item. */
 export interface EngineEffect extends WorkEffect {
@@ -431,9 +428,19 @@ export class WorkLedger {
 
   /**
    * The holder's result for an open step. A result for a step that is no longer open changes nothing and is recorded.
-   * `repositoryId` ties the item to that repository of its project first: the one its pull request is in.
+   * `repositoryId` ties the item to that repository of its project first: the one its pull request is in. A pull request of
+   * another repository is refused, and kept as given to the item in a write of its own, so its risk goes with it (`riskHigh`).
    */
   done(step: string, outcome: string, more: { set?: Record<string, unknown>; note?: string; repositoryId?: string } = {}): Decision<WorkItem> {
+    const answer = this.doneOnce(step, outcome, more);
+    const id = stepItemOf(step);
+    if (!answer.allowed && typeof answer.evidence["given"] === "string" && id !== null && !this.#db.inTransaction) {
+      this.noteHad(id, answer.evidence["given"], more.set?.["risk"] === "high");
+    }
+    return answer;
+  }
+
+  private doneOnce(step: string, outcome: string, more: { set?: Record<string, unknown>; note?: string; repositoryId?: string }): Decision<WorkItem> {
     return this.write(() => {
       const id = this.itemOfStep(step);
       const input: Input = {
@@ -568,31 +575,31 @@ export class WorkLedger {
   }
 
   /**
-   * Whether a pull request taken up by itself is to be reviewed: an item it names, or one that has or ever had it (this
-   * repository and number), open or not, has `risk: high`.
+   * Whether a pull request taken up by itself is to be reviewed: an item it names, or one that has it, ever had it or was given
+   * it (`<repository>#<number>` in its engine's `had`), open or not, has `risk: high`.
    */
   riskHigh(repositoryId: string, pr: number, named: number | null): boolean {
     return this.#db.get(
-      `SELECT 1 FROM work_items WHERE json_extract(vars_json, '$.risk') = 'high' AND (id = ? OR (repository_id = ? AND (pr_number = ?
-          OR EXISTS (SELECT 1 FROM json_each(vars_json, '$."$".had') WHERE value = ?)))) LIMIT 1`,
-      [named, repositoryId, pr, pr],
+      `SELECT 1 FROM work_items WHERE json_extract(vars_json, '$.risk') = 'high' AND (id = ? OR (repository_id = ? AND pr_number = ?)
+          OR EXISTS (SELECT 1 FROM json_each(vars_json, '$."$".had') WHERE value = ?)) LIMIT 1`,
+      [named, repositoryId, pr, `${repositoryId}#${pr}`],
     ) !== undefined;
   }
 
   /**
-   * A pull request that names an open item it cannot be linked to (`tell_pr`): the item's CTO and the pull request's are told,
-   * once for that pull request, on the item's latest step.
+   * Keeps `<repository>#<number>` among the pull requests the item had or was given (its engine's `had`), and a high risk the
+   * refused result asked for: a high risk never sinks, and the pull request taken up by itself takes it over (`riskHigh`).
    */
-  tellPr(item: number, input: { repository: string; pr: number; projects: string[]; text: string }): void {
+  private noteHad(id: number, pull: string, high: boolean): void {
     this.#db.tx(() => {
-      const told = this.#db.get(
-        `SELECT 1 FROM work_effects e JOIN work_steps s ON s.id = e.step_id WHERE s.item_id = ? AND e.kind = 'tell_pr'
-            AND e.state <> 'cancelled' AND json_extract(e.input_json, '$.repository') = ? AND json_extract(e.input_json, '$.pr') = ?`,
-        [item, input.repository, input.pr],
-      );
-      const last = this.#db.get<{ id: string }>("SELECT id FROM work_steps WHERE item_id = ? ORDER BY rowid DESC LIMIT 1", [item]);
-      if (told || !last) return;
-      this.#db.run("INSERT OR IGNORE INTO work_effects (step_id, kind, input_json, at) VALUES (?, 'tell_pr', ?, ?)", [last.id, JSON.stringify(input), this.#clock.nowIso()]);
+      const row = this.row(id);
+      if (!row) return;
+      const vars = JSON.parse(row.vars_json) as Record<string, unknown>;
+      const engine = (vars[ENGINE_VARS_KEY] ?? {}) as Record<string, unknown>;
+      const had = Array.isArray(engine["had"]) ? (engine["had"] as string[]) : [];
+      if (had.includes(pull) && (!high || vars["risk"] === "high")) return;
+      const next = { ...vars, ...(high ? { risk: "high" } : {}), [ENGINE_VARS_KEY]: { ...engine, had: [...new Set([...had, pull])] } };
+      this.#db.run("UPDATE work_items SET vars_json = ? WHERE id = ?", [JSON.stringify(next), id]);
     });
   }
 
@@ -1105,7 +1112,8 @@ export class WorkLedger {
       const risk = (JSON.parse(row.vars_json) as Record<string, unknown>)["risk"] === "high" ? " --set risk=high" : "";
       return refuse(ReasonCode.CONFLICT, pr === undefined ? `w${row.id} is of ${name(row.repository_id)}, and an item's repository is set once`
         : `w${row.id} is of ${name(row.repository_id)}: #${String(pr)} is in ${name(repositoryId)}; ` +
-          `agentctl work add "<title>" --project ${row.project_id} --repo ${name(repositoryId)} --set pr=${String(pr)}${risk} makes the item for it`, { item: `w${row.id}` });
+          `agentctl work add "<title>" --project ${row.project_id} --repo ${name(repositoryId)} --set pr=${String(pr)}${risk} makes the item for it`,
+      { item: `w${row.id}`, ...(pr === undefined ? {} : { given: `${repositoryId}#${String(pr)}` }) });
     }
     this.change(row.id, row.project_id, `w${row.id} 저장소: ${name(repositoryId)}`);
     return repositoryId;
@@ -1140,9 +1148,10 @@ export class WorkLedger {
       );
     }
 
-    // The pull requests it ever had, so one taken up by itself later takes its risk over.
+    // The pull requests it ever had, so one taken up by itself later takes its risk over (`riskHigh`).
     const engine = parseVars(row.vars_json).engine;
-    const had = before.pr !== null && item.pr !== before.pr ? { had: [...new Set([...(Array.isArray(engine["had"]) ? engine["had"] as number[] : []), before.pr])] } : {};
+    const gone = `${row.repository_id ?? ""}#${before.pr}`;
+    const had = before.pr !== null && item.pr !== before.pr ? { had: [...new Set([...(Array.isArray(engine["had"]) ? engine["had"] as string[] : []), gone])] } : {};
     this.#db.run(
       `UPDATE work_items SET repository_id = ?, node = ?, state = ?, evidence = ?, pr_number = ?, request = ?, vars_json = ?, updated_at = ?
         WHERE id = ?`,
