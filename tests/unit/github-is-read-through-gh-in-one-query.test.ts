@@ -30,6 +30,34 @@ const scripted = (results: GhResult[], calls: (readonly string[])[] = []): GhExe
   return results.shift() ?? { code: 1, stdout: "", stderr: "no more answers", failure: null };
 };
 
+describe("the steps of a cancelled check", () => {
+  const cancelled = (id: number) => ({ ...job(`job ${id}`), conclusion: "CANCELLED", steps: undefined, detailsUrl: `https://github.com/acme/one/actions/runs/5/job/${id}` });
+
+  it("are asked for by REST, for a cancelled job alone and once, and decide whether it ever got a runner", async () => {
+    const asked: string[] = [];
+    const gh: FakeGitHub = { viewer: "owner", repositories: { "acme/one": [pullOf(3, { checks: [job("green"), cancelled(7), cancelled(8)] })] }, runs: {} };
+    const read = fakeExec(gh, []);
+    const github = new GhGitHub(async (args, options) => {
+      if (!String(args[1]).includes("/actions/jobs/")) return read(args, options);
+      asked.push(String(args[1]));
+      return { code: 0, stdout: args[1]!.endsWith("/7") ? "0\n" : "4\n", stderr: "", failure: null };
+    });
+    for (let pass = 0; pass < 2; pass += 1) {
+      const state = await github.readRepository("acme", "one", []);
+      expect(state.ok && state.value.pulls.get(3)!.checks!.map((check) => check.kind === "check" ? check.steps : null)).toEqual([3, 0, 4]);
+    }
+    expect(asked).toEqual(["repos/acme/one/actions/jobs/7", "repos/acme/one/actions/jobs/8"]);
+  });
+
+  it("leave the checks unread, not cancelled, when they cannot be read", async () => {
+    const gh: FakeGitHub = { viewer: "owner", repositories: { "acme/one": [pullOf(3, { checks: [cancelled(7)] })] }, runs: {} };
+    const read = fakeExec(gh, []);
+    const state = await new GhGitHub(async (args, options) => String(args[1]).includes("/actions/jobs/")
+      ? { code: 1, stdout: "", stderr: "gh: Server Error (HTTP 502)", failure: null } : read(args, options)).readRepository("acme", "one", []);
+    expect(state.ok && state.value.pulls.get(3)!.checks).toBeNull();
+  });
+});
+
 describe("the repository query", () => {
   it("asks once, with an argument list and no shell, for the open pull requests and every number asked for", async () => {
     const calls: (readonly string[])[] = [];
@@ -45,11 +73,13 @@ describe("the repository query", () => {
     expect(query).toBe(`query=${repositoryQuery([3, 9])}`);
     for (const field of ["pullRequests(states: OPEN, first: 50, orderBy: { field: UPDATED_AT, direction: DESC })", "pr3: pullRequest(number: 3)",
       "pr9: pullRequest(number: 9)", "viewer { login }", "isDraft", "mergeable", "headRefOid", "headRefName", "baseRefName", "body", "createdAt",
-      "author { login }", "commits(last: 1)", "contexts(first: 100)", "steps(first: 1) { totalCount }", "checkSuite { app { databaseId } workflowRun { databaseId workflow { databaseId } } }",
+      "author { login }", "commits(last: 1)", "contexts(first: 100)", "checkSuite { app { databaseId } workflowRun { databaseId workflow { databaseId } } }",
       "mergedAt", "commit { oid committedDate",
       "... on StatusContext { context state createdAt"]) {
       expect(query, field).toContain(field);
     }
+    // GitHub prices a query by the most it could answer: a connection inside each check makes a read 51 points of 5000 an hour.
+    expect(query.slice(query.indexOf("contexts(first: 100)"))).not.toContain("steps(");
     if (read.ok) {
       expect(read.value.open).toEqual([3]);
       expect([...read.value.pulls.keys()].sort()).toEqual([3, 9]);
