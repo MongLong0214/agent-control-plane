@@ -35,10 +35,10 @@ changed() { # <commit> : the lines of source that differ between it and what is 
     awk '/^diff /{ body = 0; next } /^@@/{ body = 1; next } body && /^[+-].*[^[:space:]]/ && !/^[+-][[:space:]]*$/{ n++ } END { print n + 0 }'
 }
 head=$(git rev-parse -q --verify HEAD || echo "$empty")
-amends() { # the git above this hook was told so; when that cannot be read, the author's time says enough
+amends() { # the git above this hook was told so; in a sandbox without ps, something staged beyond HEAD says so
   at=$PPID
   for _ in 1 2 3 4; do
-    said=$(ps -o ppid=,args= -p "$at" 2>/dev/null) || return 0
+    said=$(ps -o ppid=,args= -p "$at" 2>/dev/null) || { ! git diff --cached --quiet HEAD --; return; }
     case $said in *git*commit*--amend*) return 0 ;; *git*commit*-*) case $said in *commit-msg*) ;; *) return 1 ;; esac ;; esac
     at=$(echo "$said" | awk '{ print $1; exit }')
   done

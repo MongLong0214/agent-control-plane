@@ -103,6 +103,22 @@ describe("scripts/commitlore-gate.sh", () => {
     expect(git(["log", "-1", "--format=%B"]).stdout).toContain("Warn: ids start at one");
   });
 
+  it("tells an amended commit from an empty one made in the same second, where ps may not be used too", () => {
+    const { git, write, commit } = checkout();
+    const bin = tempDir("acp-gate-bin-");
+    writeFileSync(join(bin, "ps"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    for (const env of [WHY, { ...WHY, PATH: `${bin}:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin` }]) {
+      const at = { GIT_AUTHOR_DATE: "2027-01-01T00:00:00Z" };
+      write("src/a.ts", rows(30));
+      expect(commit("rows\n\nWarn: ids start at one", { ...env, ...at }, ["--allow-empty"]).status).toBe(0);
+      expect(commit("release", { ...env, ...at }, ["--allow-empty"]).status).toBe(0);
+      git(["reset", "-q", "--hard", "HEAD^"]);
+      write("src/a.ts", rows(31));
+      expect(commit("rows", env, ["--amend"]).status).toBe(1);
+      git(["update-ref", "-d", "HEAD"]);
+    }
+  });
+
   it("asks nothing of a merge, or of a person's own commit", () => {
     const { git, write, commit } = checkout();
     write("src/a.ts", rows(200));
