@@ -580,7 +580,9 @@ export class BuzzAdapter {
     if (projectId === null) return null;
     const name = this.db.get<{ name: string | null }>(`SELECT name FROM projects WHERE project_id = ?`, [projectId])?.name ?? projectId;
     const projectRoom = this.#ctoRoomOf(projectId);
-    const notification = typeof payload["notification"] === "string" ? payload["notification"] : "CEO notification";
+    // In the one form the CEO's side knows an ACP notice by, `[<project>] <A-Z and underscores>.`; a work step has no `notification`.
+    const notification = typeof payload["notification"] === "string" ? payload["notification"]
+      : typeof payload["workStep"] === "string" ? MessageKind.WORK_STEP : MessageKind.CEO_NOTIFICATION;
     return `[${name}] ${notification}.${projectRoom ? ` Project room ${projectRoom}.` : ""}`;
   }
 
