@@ -32,7 +32,7 @@ echo '{"pid":101,"mode":"NORMAL","work":{"integrityVerified":true,"readyAt":"202
 printf '%s\n' ACP_KEYCHAIN_SERVICE=s ACP_BUZZ_KEYCHAIN_SERVICE=b ACP_BUZZ_KEYCHAIN_ACCOUNT=a ACP_BUZZ_KEYCHAIN_IDENTITY=i > "$acp/agentcpd-launch.sh"
 # The old generation's agentctl is answered through the work socket for as long as the fake job has a PID.
 mkdir -p "$old/dist/cli"
-echo 'process.exit(require("node:fs").readFileSync(process.env.acp + "/pid", "utf8").trim() ? 0 : 1)' > "$old/dist/cli/agentctl.js"
+echo 'import { readFileSync } from "node:fs"; process.exit(readFileSync(process.env.acp + "/pid", "utf8").trim() ? 0 : 1);' > "$old/dist/cli/agentctl.js"
 ps() { echo "$(readlink "$acp/current")/dist/bin/node"; }
 gh() { echo '[{"workflowName":"project-ci","status":"completed","conclusion":"success"}]'; }
 echo 101 > "$acp/pid"
