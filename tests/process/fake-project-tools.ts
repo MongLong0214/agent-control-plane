@@ -11,7 +11,9 @@ import { CHANNEL_REGISTERED_LINE, DEV_CHANNELS_WARNING } from "../../src/runtime
  *
  * Each call that changes something is listed in FAKE_WRITES. With FAKE_KILL_SEEN, a call that changes something and was
  * not made before (same program, arguments and body) does its change and then SIGKILLs its caller: run again and again,
- * a command is stopped once right after each one of its outward steps.
+ * a command is stopped once right after each one of its outward steps. With FAKE_KILL_RUN=1 as well, what is killed is the
+ * whole process group of the engine's run (`work-runs.ts` supervise) the call is made under, as when the Mac goes down;
+ * a call made under no such run kills nothing.
  */
 
 const ROOT = fileURLToPath(new URL("../../", import.meta.url));
@@ -19,17 +21,29 @@ const ROOT = fileURLToPath(new URL("../../", import.meta.url));
 const PRELUDE = `
 import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { execFileSync as psOf } from "node:child_process";
 const load = (file, empty) => { try { return JSON.parse(readFileSync(file, "utf8")); } catch { return empty; } };
 const save = (file, value) => writeFileSync(file, JSON.stringify(value, null, 2));
 const KEY = process.argv.slice(1).join(" ");
+/** The engine run's supervisor this call is made under: the leader of its process group. */
+const supervisor = () => {
+  for (let pid = process.ppid; pid > 1;) {
+    const [ppid = "0", ...command] = psOf("ps", ["-o", "ppid=,command=", "-p", String(pid)], { encoding: "utf8" }).trim().split(/\\s+/);
+    if (command.includes("supervise") && command.some((part) => part.endsWith("work-runs.ts"))) return pid;
+    pid = Number(ppid);
+  }
+  return null;
+};
 const wrote = (key = KEY) => {
   const file = process.env.FAKE_WRITES;
   if (file) appendFileSync(file, key + "\\n");
   const seen = process.env.FAKE_KILL_SEEN;
   if (!seen) return;
   if (existsSync(seen) && readFileSync(seen, "utf8").split("\\n").includes(key)) return;
+  const group = process.env.FAKE_KILL_RUN === "1" ? supervisor() : process.ppid;
+  if (group === null) return;
   appendFileSync(seen, key + "\\n");
-  process.kill(process.ppid, "SIGKILL");
+  process.kill(process.env.FAKE_KILL_RUN === "1" ? -group : group, "SIGKILL");
 };
 const option = (args, name) => { const at = args.indexOf(name); return at === -1 ? undefined : args[at + 1]; };
 `;
@@ -71,6 +85,7 @@ const page = (rows) => { const size = Number(params.get("per_page") ?? 30); cons
 const done = (value) => { save(file, gh); wrote(KEY + " " + text); answer(value); };
 const make = (owner) => {
   if (process.env.FAKE_GH_REFUSE_CREATE === "1") refuse(403, "Forbidden");
+  if (process.env.FAKE_GH_REFUSE_CREATE) refuse(Number(process.env.FAKE_GH_REFUSE_CREATE), "Server Error");
   if (gh.repos[key(owner, body.name)]) refuse(422, "name already exists on this account");
   const repo = { owner, name: body.name, private: body.private === true, description: body.description ?? null, default_branch: "main", node_id: "R_" + sha([owner, body.name, Date.now()]).slice(0, 10), created_at: new Date().toISOString(), objects: {}, refs: {}, labels: [], milestones: [], issues: [], protection: {}, rulesets: [] };
   gh.repos[key(owner, body.name)] = repo;

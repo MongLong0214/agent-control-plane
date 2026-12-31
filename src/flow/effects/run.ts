@@ -143,9 +143,11 @@ export const runHandler = ({ db, stateDir, liveness = probeSessionLiveness, star
     const id = workRunId(effect.stepId);
     const marker = { at: Date.now(), starts: again === null ? 1 : (asked(effect.stepId)?.starts ?? 1) + 1, why: again, id };
     writeFileSync(markerOf(effect.stepId), JSON.stringify(marker));
+    // A run of the project flow makes the item's own project, whatever the file names (`project create`, `cto create`): its id.
+    const item = db.get<{ flow: string }>("SELECT flow FROM work_items WHERE id = ?", [effect.itemId])?.flow === "project" ? { ACP_WORK_PROJECT: effect.projectId } : {};
     try {
       // Its own PATH, where agentctl, pnpm and the owner's other tools are: not the daemon's short one.
-      await start({ stateDir, socketPath: join(stateDir, "agentcpd.work.sock"), step: effect.stepId, argv, cwd, env: projectEnv(), id });
+      await start({ stateDir, socketPath: join(stateDir, "agentcpd.work.sock"), step: effect.stepId, argv, cwd, env: { ...projectEnv(), ...item }, id });
     } catch (error) {
       rmSync(markerOf(effect.stepId), { force: true });
       return { fail: `${argv[0]} could not be started: ${error instanceof Error ? error.message : String(error)}` };
