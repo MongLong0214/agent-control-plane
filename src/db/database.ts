@@ -28,8 +28,10 @@ import {
   assertIntegrity,
   backupDatabase,
   backupOpenDatabaseSync,
+  isSameBackupFile,
   nextBackupPath,
   pruneAutomaticBackups,
+  removeBackupName,
   restoreMigrationBackup,
   type DatabaseBackup,
 } from "./backup.ts";
@@ -405,7 +407,7 @@ export class Db {
     //
     // A fresh database (version 0) and a database already at this build's version both
     // returned above, so nothing that does not migrate reaches this.
-    const approval = assertMigrationApproved(
+    const { approval, image } = assertMigrationApproved(
       this.file,
       targetIdentityOf(this.file),
       migrationPlanFrom(version),
@@ -488,7 +490,7 @@ export class Db {
           { expected: version, found: current, file: this.file },
         );
       }
-      this.migrate(filename, version);
+      this.migrate(filename, version, image);
     });
     this.appliedMigrationApproval = approval;
     this.migrationApprovalRetirement = retireMigrationApproval(
@@ -571,21 +573,28 @@ export class Db {
     assertMigrationLedgerAt(this.#raw, SCHEMA_VERSION);
   }
 
-  private migrate(filename: string, fromVersion: number): void {
+  /**
+   * Runs under the migration lock. `backup` is the migration's own recovery point, at its own name, until it has
+   * migrated: a link to the approval's image when that has the database's bytes now, else a snapshot of its own. The
+   * receipt names the approval's image when the recovery point is that very file, and the link then goes at the end.
+   */
+  private migrate(filename: string, fromVersion: number, approved: DatabaseBackup): void {
     const migrations = migrationChainFrom(fromVersion);
     const backup = backupOpenDatabaseSync(
       this.#raw,
       this.file,
       nextBackupPath(this.file, `pre-migration-v${fromVersion}`),
+      approved,
     );
+    const receipt = isSameBackupFile(backup, approved) ? approved : backup;
     try {
       for (const migration of migrations) {
-        this.applyMigration(migration, migration.fromVersion === fromVersion ? backup : null);
+        this.applyMigration(migration, migration.fromVersion === fromVersion ? receipt : null);
         this.options.afterMigration?.(migration);
       }
       assertLoadBearingInvariants(this.#raw);
       assertMigrationLedgerAt(this.#raw, SCHEMA_VERSION);
-      pruneAutomaticBackups(this.file, this.options.backupRetention ?? DEFAULT_BACKUP_RETENTION);
+      pruneAutomaticBackups(this.file, this.options.backupRetention ?? DEFAULT_BACKUP_RETENTION, backup.path);
     } catch (error) {
       const migrationError = error instanceof Error ? error.message : String(error);
       if (this.#raw.open) this.#raw.close();
@@ -609,6 +618,7 @@ export class Db {
         { fromVersion, backupPath: backup.path, migrationError },
       );
     }
+    if (receipt !== backup && isSameBackupFile(backup, approved)) removeBackupName(backup);
   }
 
   private applyMigration(migration: SchemaMigration, backup: DatabaseBackup | null): void {

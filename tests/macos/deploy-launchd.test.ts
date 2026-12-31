@@ -679,7 +679,8 @@ describe("launchd deployment artifact", () => {
     expect(restarted.status, restarted.stderr).not.toBe(0);
     expect(restarted.stderr).toContain(`launchd job ${label} is not running after start`);
     expect(existsSync(harness.loaded)).toBe(true);
-  });
+    // 30 to 47 s on GitHub's macOS runners: the default 60 s is too close.
+  }, 180_000);
 
   it.each(["restart", "install", "upgrade"])("recovers a late bootout during %s without completing the requested operation", (command) => {
     const harness = makeHarness();

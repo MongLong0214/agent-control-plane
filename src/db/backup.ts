@@ -13,6 +13,7 @@ import {
   readdirSync,
   readSync,
   renameSync,
+  statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -146,13 +147,38 @@ const publishStagedBackup = (staged: string, destination: string): void => {
   unlinkSync(staged);
 };
 
+/** Whether `destination` is now a second name of the regular file at `path`. */
+const linked = (path: string, destination: string): boolean => {
+  try {
+    if (!lstatSync(path).isFile()) return false;
+    linkSync(path, destination);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+/** Whether two backups are one file under two names with one checksum: a link and the image it was made to. */
+export const isSameBackupFile = (left: DatabaseBackup, right: DatabaseBackup): boolean => {
+  try {
+    const [a, b] = [statSync(left.path), statSync(right.path)];
+    return left.path !== right.path && a.dev === b.dev && a.ino === b.ino && left.sha256 === right.sha256;
+  } catch {
+    return false;
+  }
+};
+
+/** Removes a backup's name and its manifest; the file itself stays for as long as another name holds it. */
+export const removeBackupName = (backup: DatabaseBackup): void => removePartialBackup(backup.path);
+
 const writeManifest = (
   backupPath: string,
   version: number,
   source: TargetIdentity,
+  known?: string,
 ): DatabaseBackup => {
   assertPrivatePath(backupPath, "file");
-  const sha256 = hashFile(backupPath);
+  const sha256 = known ?? hashFile(backupPath);
   const manifestPath = backupManifestPath(backupPath);
   const manifest: BackupManifest = {
     format: "agent-control-plane.sqlite-backup/v1",
@@ -179,11 +205,17 @@ const removePartialBackup = (path: string): void => {
   }
 };
 
-/** A synchronous online snapshot used before a constructor-owned migration begins. */
+/**
+ * A synchronous online snapshot used before a constructor-owned migration begins. `approved` is the
+ * approval's image: when the file at its path, read through a hard link made at `destination`, has
+ * the snapshot's bytes, that link is the snapshot and no second copy is kept. The link holds the
+ * image for as long as `destination` exists, whatever happens to the approval's name.
+ */
 export const backupOpenDatabaseSync = (
   raw: Database.Database,
   sourcePath: string,
   destination: string,
+  approved?: DatabaseBackup,
 ): DatabaseBackup => {
   assertPrivateDatabaseFiles(sourcePath);
   assertUnusedBackupDestination(destination);
@@ -194,9 +226,20 @@ export const backupOpenDatabaseSync = (
     // synchronous so Db's constructor can make a recovery point before changing schema.
     raw.exec(`VACUUM INTO '${staged.replaceAll("'", "''")}'`);
     chmodSync(staged, PRIVATE_FILE_MODE);
+    const source = targetIdentityOf(sourcePath);
+    const sha256 = hashFile(staged);
+    if (approved !== undefined && linked(approved.path, destination)) {
+      published = true;
+      if (hashFile(destination) === sha256) {
+        unlinkSync(staged);
+        return writeManifest(destination, schemaVersion(raw), source, sha256);
+      }
+      unlinkSync(destination);
+      published = false;
+    }
     publishStagedBackup(staged, destination);
     published = true;
-    return writeManifest(destination, schemaVersion(raw), targetIdentityOf(sourcePath));
+    return writeManifest(destination, schemaVersion(raw), source, sha256);
   } catch (error) {
     removePartialBackup(staged);
     if (published) removePartialBackup(destination);
@@ -579,14 +622,18 @@ export const restoreMigrationBackup = (
     options,
   );
 
-/** Keeps generated automatic backups bounded without touching operator-named snapshots. */
-export const pruneAutomaticBackups = (databasePath: string, retention = DEFAULT_BACKUP_RETENTION): void => {
+/**
+ * Keeps generated automatic backups bounded without touching operator-named snapshots. `keep` is a
+ * backup that stays whatever its age, under every name its file has.
+ */
+export const pruneAutomaticBackups = (databasePath: string, retention = DEFAULT_BACKUP_RETENTION, keep?: string): void => {
   if (!Number.isInteger(retention) || retention < 1) {
     throw acpError(ReasonCode.INVALID_ARGUMENT, "backup retention must be a positive integer", { retention });
   }
   const directory = defaultBackupDirectory(databasePath);
   if (!existsSync(directory)) return;
   assertPrivatePath(directory, "directory");
+  const kept = keep === undefined ? undefined : statSync(keep, { throwIfNoEntry: false });
   // Generated names are the authority boundary, and exact names below prevent an
   // operator's explicitly named snapshot from becoming retention collateral.
   const generated = readdirSync(directory)
@@ -594,7 +641,8 @@ export const pruneAutomaticBackups = (databasePath: string, retention = DEFAULT_
     .map((entry) => join(directory, entry))
     .filter((path) => {
       try {
-        return lstatSync(path).isFile() && !lstatSync(path).isSymbolicLink();
+        const stat = lstatSync(path);
+        return stat.isFile() && !stat.isSymbolicLink() && !(stat.dev === kept?.dev && stat.ino === kept.ino);
       } catch {
         return false;
       }
