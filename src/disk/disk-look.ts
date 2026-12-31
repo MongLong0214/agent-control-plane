@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { lstat, realpath, stat, statfs } from "node:fs/promises";
+import { lstat, realpath, statfs } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, normalize, relative, sep } from "node:path";
 
 import { allow, deny, type Decision } from "../core/errors.ts";
@@ -46,8 +46,8 @@ export interface DiskPorts {
   /** lstat: a symbolic link is `link`; `none` for nothing there, null for what cannot be read. */
   stat(path: string): Promise<"dir" | "file" | "link" | "other" | "none" | null>;
   realpath(path: string): Promise<string | null>;
-  /** The free and total bytes of the filesystem `path` is on, and its device. */
-  free(path: string): Promise<{ free: number; total: number; device: number } | null>;
+  /** The free and total bytes of the filesystem `path` is on. */
+  free(path: string): Promise<{ free: number; total: number } | null>;
 }
 
 export type Free = NonNullable<Awaited<ReturnType<DiskPorts["free"]>>> & { path: string; ratio: number };
@@ -137,20 +137,20 @@ export class DiskLook {
   }
 
   show(): Promise<DiskView> {
-    return this.#serial(async () => ({ free: await this.free(), projects: await this.#look(null) }));
+    return this.#serial(async () => ({ free: await this.free(), projects: await this.#look(false) }));
   }
 
   /**
    * One disk item at a time on the whole machine: while any is open or planned nothing is measured. Otherwise, when less
-   * than 10 % is free, the folders on that filesystem are measured and the project with the largest of them gets one item
-   * with its largest there, at most one a day. Its `w<id>`, or null.
+   * than 10 % is free somewhere, the folders on such a filesystem are measured and the project with the largest of them gets
+   * one item with its largest there, at most one a day. Its `w<id>`, or null.
    */
   warn(): Promise<string | null> {
     return this.#serial(async () => {
       if (this.#ledger === null || this.#db.all(`SELECT 1 FROM work_items WHERE state IN ('planned', 'open') AND ${DISK_ITEM}`).length > 0) return null;
       const free = await this.free();
       if (free === null || free.ratio >= LOW_FREE) return null;
-      const folders = (await this.#look(free.device)).flatMap((project) => project.largest.map((folder) => ({ ...folder, projectId: project.projectId })));
+      const folders = (await this.#look(true)).flatMap((project) => project.largest.map((folder) => ({ ...folder, projectId: project.projectId })));
       const projectId = folders.filter((folder) => folder.projectId !== null).sort((a, b) => (b.bytes ?? 0) - (a.bytes ?? 0))[0]?.projectId;
       return projectId ? this.#tell(projectId, folders.filter((folder) => folder.projectId === projectId), free, this.#ledger) : null;
     });
@@ -168,6 +168,12 @@ export class DiskLook {
     return least;
   }
 
+  /** The free share of the filesystem `path` is on; 1, not low, when it cannot be read. */
+  async #ratio(path: string): Promise<number> {
+    const space = await this.#ports.free(path);
+    return space === null || space.total <= 0 ? 1 : space.free / space.total;
+  }
+
   #serial<T>(work: () => Promise<T>): Promise<T> {
     const next = this.#queue.then(work, work);
     this.#queue = next.catch(() => undefined);
@@ -178,8 +184,8 @@ export class DiskLook {
     return this.#db.all<Repo>("SELECT repository_id, checkout_path, project_id FROM repositories WHERE retired_at IS NULL AND registration = 'REGISTERED' ORDER BY created_at, repository_id");
   }
 
-  /** Each project's largest folders, on `device` only when it is given; with no device, the `clean:` paths as well. */
-  async #look(device: number | null): Promise<ProjectDisk[]> {
+  /** Each project's largest folders: `low`, only those on a filesystem with less than 10 % free; else all, and the `clean:` paths. */
+  async #look(low: boolean): Promise<ProjectDisk[]> {
     const real = async (path: string): Promise<string> => (await this.#ports.realpath(path)) ?? normalize(path);
     let open: Promise<string[] | string> | null = null;
     const look: Look = {
@@ -194,17 +200,17 @@ export class DiskLook {
     for (const repo of this.#repos()) {
       const project = projects.get(repo.project_id) ?? { projectId: repo.project_id, largest: [], candidates: [], left: [] };
       projects.set(repo.project_id, project);
-      await this.#lookRepo(repo, project, device, look);
+      await this.#lookRepo(repo, project, low, look);
     }
     for (const project of projects.values()) project.largest = project.largest.sort((a, b) => (b.bytes ?? -1) - (a.bytes ?? -1)).slice(0, LARGEST);
     return [...projects.values()];
   }
 
   /**
-   * The largest entries of the checkout and of each worktree that git there says shares this repository's git; with no
-   * device, the checkout's `clean:` paths. A worktree is somebody's work: nothing in it is a candidate.
+   * The largest entries of the checkout and of each worktree that git there says shares this repository's git; unless
+   * `low`, the checkout's `clean:` paths too. A worktree is somebody's work: nothing in it is a candidate.
    */
-  async #lookRepo(repo: Repo, project: ProjectDisk, device: number | null, look: Look): Promise<void> {
+  async #lookRepo(repo: Repo, project: ProjectDisk, low: boolean, look: Look): Promise<void> {
     const leave = (path: string, why: string): void => void project.left.push({ path, bytes: null, why });
     if (repo.project_id === null) return leave(repo.checkout_path, "owner unclear: the repository belongs to no project");
     const checkout = await this.#ports.realpath(repo.checkout_path);
@@ -224,16 +230,17 @@ export class DiskLook {
       if (typeof theirs !== "string" && theirs.common === dirs.common) roots.push(root);
     }
     for (const root of roots) {
-      if (look.seen.has(root) || (device !== null && (await this.#ports.free(root))?.device !== device)) continue;
+      if (look.seen.has(root) || (low && (await this.#ratio(root)) >= LOW_FREE)) continue;
       look.seen.add(root);
       const entries = await this.#ports.run("entries", root, root);
       for (const line of entries.stdout.split("\n")) {
         const [kilobytes, path] = line.split("\t");
-        if (path && path !== root && /^\d+$/u.test(kilobytes ?? "")) project.largest.push({ path, bytes: Number(kilobytes) * 1024, why: null });
+        // Its .git is the repository itself, nothing anyone should think of making smaller.
+        if (path && path !== root && basename(path) !== ".git" && /^\d+$/u.test(kilobytes ?? "")) project.largest.push({ path, bytes: Number(kilobytes) * 1024, why: null });
       }
       if (entries.code !== 0) leave(root, `not all of it reads: ${firstLine(entries)}`);
     }
-    if (device !== null) return;
+    if (low) return;
     const items = this.#db.all<{ id: number }>(`SELECT id FROM work_items WHERE repository_id = ? AND state IN ('planned', 'open') AND NOT (origin IS NOT NULL AND ${DISK_ITEM}) ORDER BY id`, [repo.repository_id]);
     const held = items.length > 0 ? `w${items[0]!.id} is open on this repository`
       : locked ? "the checkout is locked"
@@ -396,8 +403,8 @@ export const diskPorts = (): DiskPorts => ({
   realpath: async (path) => realpath(path).catch(() => null),
   free: async (path) => {
     try {
-      const [space, at] = await Promise.all([statfs(path), stat(path)]);
-      return { free: space.bavail * space.bsize, total: space.blocks * space.bsize, device: at.dev };
+      const space = await statfs(path);
+      return { free: space.bavail * space.bsize, total: space.blocks * space.bsize };
     } catch {
       return null;
     }

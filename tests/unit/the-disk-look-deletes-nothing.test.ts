@@ -26,8 +26,8 @@ afterEach(() => {
 
 const HOUR = 60 * 60 * 1000;
 const NOW = "2026-12-31T00:00:00.000Z";
-/** Less than 10 % free, every path on one device. */
-const low = { free: async () => ({ free: 5, total: 100, device: 1 }) };
+/** Less than 10 % free everywhere. */
+const low = { free: async () => ({ free: 5, total: 100 }) };
 
 /** Every path under `root`, with its kind, bytes, mtime and link target: what a deletion or a write would change. */
 const snapshot = (root: string): Record<string, string> => {
@@ -157,7 +157,7 @@ describe("ACP's disk module only looks", () => {
 
     // With half the disk free, warn reads free space and starts no command.
     w.commands.length = 0;
-    expect(await w.made({ free: async () => ({ free: 50, total: 100, device: 1 }) }).warn()).toBeNull();
+    expect(await w.made({ free: async () => ({ free: 50, total: 100 }) }).warn()).toBeNull();
     expect(w.commands).toEqual([]);
 
     // A restart: made again and started as the daemon does, with less than 10 % free: one item.
@@ -288,7 +288,7 @@ describe("ACP's disk module only looks", () => {
     const w = world(full);
     w.db.run("INSERT INTO projects (project_id, name, created_at) VALUES ('p2', 'p2', ?)", [NOW]);
     w.db.run("INSERT INTO repositories (repository_id, identity, checkout_path, project_id, repository_role, created_at) VALUES ('r2', 'local:test/two', ?, 'p2', 'primary', ?)", [roomy, NOW]);
-    const volumes = { free: async (path: string) => (path.startsWith(full) ? { free: 5, total: 100, device: 1 } : { free: 70, total: 100, device: 2 }) };
+    const volumes = { free: async (path: string) => (path.startsWith(full) ? { free: 5, total: 100 } : { free: 70, total: 100 }) };
     // A warning of the clean-up before this build is still open: nothing is measured, nothing written.
     const old = w.ledger.add({ projectId: "p2", flow: "chore", title: "old", request: "old", origin: "disk-clean:p2:2026-12-30T00:00:00.000Z" });
     expect(await w.made(volumes).warn()).toBeNull();
@@ -297,6 +297,9 @@ describe("ACP's disk module only looks", () => {
     const id = await w.made(volumes).warn();
     expect(w.ledger.get(id!)).toMatchObject({ projectId: "p1" });
     expect(w.ledger.get(id!)!.request).not.toContain(roomy);
+    // The repository's own .git is never named as a folder to look at for space.
+    expect(w.ledger.get(id!)!.request).toContain(`${full}/cache`);
+    expect(w.ledger.get(id!)!.request).not.toContain(".git");
   });
 
   it("can start only reading commands and holds no way to delete, move or write", () => {
@@ -324,7 +327,7 @@ describe("ACP's disk module only looks", () => {
       const imports = [...source.matchAll(/^import (?:type )?\{([^}]*)\} from "([^"]+)";$/gmu)];
       expect(imports.length, name).toBe(source.match(/\bfrom "/gu)?.length ?? 0);
       const node = imports.filter((found) => found[2]!.startsWith("node:")).map((found) => `${found[2]!} ${found[1]!.trim()}`);
-      expect(node.every((line) => ["node:child_process spawn", "node:fs/promises lstat, realpath, stat, statfs", "node:path basename, dirname, isAbsolute, join, normalize, relative, sep"].includes(line)), node.join("\n")).toBe(true);
+      expect(node.every((line) => ["node:child_process spawn", "node:fs/promises lstat, realpath, statfs", "node:path basename, dirname, isAbsolute, join, normalize, relative, sep"].includes(line)), node.join("\n")).toBe(true);
       expect(source.match(/\bspawn\(/gu)?.length ?? 0, name).toBeLessThanOrEqual(1);
     }
   });
@@ -347,7 +350,7 @@ describe("the disk look's timer", () => {
         free: async () => {
           const ratio = ratios[Math.min(checks, ratios.length - 1)]!;
           checks += 1;
-          return { path: "/", free: ratio * 1000, total: 1000, device: 1, ratio };
+          return { path: "/", free: ratio * 1000, total: 1000, ratio };
         },
       }, { checkMs: 10 * 60 * 1000, now: () => clock });
       const after = [] as number[];
