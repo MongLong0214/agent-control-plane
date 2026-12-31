@@ -27,20 +27,29 @@ unset ACP_STATE_DIR ACP_RESOLVED_CLAUDE_BINARY ACP_RESOLVED_BUZZ_BINARY ACP_RESO
 say() { echo "[$(date '+%H:%M:%S')] $*"; }
 livepid() { launchctl print "gui/$(id -u)/$SVC" 2>/dev/null | awk '/^[[:space:]]*pid =/ {print $3; exit}'; }
 health() { jq -c '{pid, mode, blocking: (.blockingFindings | length), stall: (.startStall != null), integrity: .work.integrityVerified}' "$ACP/health.json" 2>/dev/null; }
-# serves <generation>: current names it, launchd runs its node, health.json is that process's with nothing held and a
-# database that passed its full integrity check, and its own agentctl gets an answer through the work socket. Prints the pid.
+# serves <generation> <deadline>: current names it, launchd runs its node, health.json is that process's with nothing
+# held and a database that passed its full integrity check, and its own agentctl gets an answer through the work socket
+# before the deadline (`date +%s`); that agentctl, when it is still out at the deadline, is ended. Prints the pid.
 serves() {
-  local p
+  local p c
   [ "$(readlink "$ACP/current")" = "$1" ] && p=$(livepid) && [ -n "$p" ] \
     && [ "$(ps -o command= -p "$p" | awk '{print $1}')" = "$1/dist/bin/node" ] \
     && jq -e --argjson p "$p" '.pid == $p and .mode == "NORMAL" and (.blockingFindings | length) == 0 and .startStall == null and .work.integrityVerified == true' "$ACP/health.json" > /dev/null 2>&1 \
-    && "$1/dist/bin/node" "$1/dist/cli/agentctl.js" work list > /dev/null 2>&1 && echo "$p"
+    || return 1
+  "$1/dist/bin/node" "$1/dist/cli/agentctl.js" work list > /dev/null 2>&1 & c=$!
+  while kill -0 "$c" 2> /dev/null; do
+    if [ "$(date +%s)" -ge "$2" ]; then kill -KILL "$c" 2> /dev/null; break; fi
+    sleep 1
+  done
+  { wait "$c"; } 2> /dev/null && echo "$p"
 }
-# holds <generation>: it serves within 90 s, and a minute later still does, as the same process.
+# holds <generation>: it serves within 90 s by the clock, and a minute later still does, as the same process. The tries
+# are two seconds apart, at most 45 of them.
 holds() {
-  local p=
-  for _ in $(seq 1 45); do p=$(serves "$1") && break; sleep 2; done
-  [ -n "$p" ] && sleep 60 && [ "$(serves "$1")" = "$p" ]
+  local p= d
+  d=$(($(date +%s) + 90))
+  for _ in $(seq 1 45); do p=$(serves "$1" "$d") && break; [ "$(date +%s)" -lt "$d" ] || break; sleep 2; done
+  [ -n "$p" ] && sleep 60 && [ "$(serves "$1" $(($(date +%s) + 90)))" = "$p" ]
 }
 
 OLD=$(readlink "$ACP/current"); PID=$(livepid)
@@ -97,8 +106,12 @@ setting() { local line; line=$(grep -m1 -E "^$1=" "$ACP/agentcpd-launch.sh" 2>/d
 for v in ACP_KEYCHAIN_SERVICE ACP_BUZZ_KEYCHAIN_SERVICE ACP_BUZZ_KEYCHAIN_ACCOUNT ACP_BUZZ_KEYCHAIN_IDENTITY; do
   b=$(setting "$v") || { echo "$ACP/agentcpd-launch.sh does not say $v; nothing was stopped"; exit 1; }; export "$v=$b"
 done
-# The CLIs it pinned are found first, so the installer pins the same files again.
-PINS=; for v in ACP_RESOLVED_CLAUDE_BINARY ACP_RESOLVED_CODEX_BINARY ACP_RESOLVED_BUZZ_BINARY; do if b=$(setting "$v"); then PINS=${b%/*}:$PINS; fi; done
+# The CLIs it pinned, so that the installer pins the same files again: it pins the first file of each name on PATH, so
+# each pinned file's folder goes in front of every other folder that has a file of that name.
+first() { (PATH=$PINS$PATH; command -v "$1"); }
+set --; for v in ACP_RESOLVED_CLAUDE_BINARY ACP_RESOLVED_CODEX_BINARY ACP_RESOLVED_BUZZ_BINARY; do if b=$(setting "$v") && [ -x "$b" ]; then set -- "$@" "$b"; fi; done
+PINS=; for _ in "$@"; do for b in "$@"; do [ "$(first "${b##*/}")" = "$b" ] || PINS=${b%/*}:$PINS; done; done
+for b in "$@"; do [ "$(first "${b##*/}")" = "$b" ] || { echo "no order of folders finds the pinned $b first; nothing was stopped"; exit 1; }; done
 installer() { local g=$1; shift; PATH=$PINS$PATH bash "$g/deploy/install-launchd.sh" "$@"; }
 PENDING=$(sqlite3 -readonly "$DB" "SELECT group_concat(project_id) FROM canonical_entitlement_transfers WHERE claimed_at IS NULL AND revoked_at IS NULL")
 [ -z "$PENDING" ] || { echo "a CTO switch is under way: $PENDING; nothing was stopped"; exit 1; }
@@ -107,26 +120,32 @@ state > "$KEEP/before.txt"
 OUT_BYTES=$(stat -f %z "$ACP/agentcpd.out.log"); ERR_BYTES=$(stat -f %z "$ACP/agentcpd.err.log")
 STOPPED=
 back() { # <why>
-  trap - ERR; trap '' TERM INT HUP
+  trap '' TERM INT HUP; set +e
   [ -n "$STOPPED" ] || { echo "$1; nothing was stopped"; exit 1; }
   say "BACK TO ${OLDSHA:0:8}: $1"
-  if ! { installer "$OLD" upgrade --app-root "$OLD" --node "$OLDNODE" --keychain-service "$ACP_KEYCHAIN_SERVICE" && holds "$OLD"; }; then
-    echo "THE OLD GENERATION DOES NOT SERVE: $(health). Escalate."; exit 2
-  fi
+  # Whether it serves is what is said, whatever the installer answered: one that fails after it started the old job again
+  # has still started it.
+  installer "$OLD" upgrade --app-root "$OLD" --node "$OLDNODE" --keychain-service "$ACP_KEYCHAIN_SERVICE"
+  holds "$OLD" || { echo "THE OLD GENERATION DOES NOT SERVE: $(health). Escalate."; exit 2; }
   say "serving again: ${OLDSHA:0:8}, pid $(livepid), $(health)"; exit 1
 }
-trap 'back "unexpected error at line $LINENO"' ERR
 trap 'back "stopped by SIGTERM"' TERM; trap 'back "stopped by SIGINT"' INT; trap 'back "stopped by SIGHUP"' HUP
+# From here on a failure ends nothing by itself (an error in a function never reaches a trap): each step names its way
+# back, and the script ends in back (1 or 2) or at the end (0).
+set +e
 T0=$(date +%s); say "WINDOW OPENS"; STOPPED=1
-installer "$OLD" stop
+installer "$OLD" stop || back "the old daemon did not stop as asked"
 # The upgrade waits until the old daemon has let go of agentcpd.lock, its last write made; only then is its database copied.
 installer "$GEN" upgrade --app-root "$GEN" --node "$NODE" --keychain-service "$ACP_KEYCHAIN_SERVICE" --no-start || back "the new generation could not be installed"
-mkdir -m 700 "$KEEP/stopped"
-for f in state.sqlite state.sqlite-wal state.sqlite-shm; do if [ -e "$ACP/$f" ]; then cp -c "$ACP/$f" "$KEEP/stopped/$f"; chmod 600 "$KEEP/stopped/$f"; fi; done
+mkdir -m 700 "$KEEP/stopped" || back "$KEEP/stopped could not be made"
+for f in state.sqlite state.sqlite-wal state.sqlite-shm; do
+  if [ -e "$ACP/$f" ]; then { cp -c "$ACP/$f" "$KEEP/stopped/$f" && chmod 600 "$KEEP/stopped/$f"; } || back "$f could not be copied"; fi
+done
 installer "$GEN" start || back "the new daemon did not start: $(tail -c "+$((ERR_BYTES + 1))" "$ACP/agentcpd.err.log" | tail -5)"
 holds "$GEN" || back "the new generation does not serve: $(health)"
-trap - ERR TERM INT HUP; set +e
+# It serves: what follows only reports, and nothing stops it.
+trap '' TERM INT HUP
 say "SERVING for a minute; the daemon was down about $(($(date +%s) - T0 - 60)) s: $(health)"
 echo "bindings, items and messages that changed:"; state | diff "$KEEP/before.txt" - && echo "(none)"
 echo "log since the start:"; tail -c "+$((OUT_BYTES + 1))" "$ACP/agentcpd.out.log" | tail -20; tail -c "+$((ERR_BYTES + 1))" "$ACP/agentcpd.err.log" | tail -10
-say "DEPLOYED $S. The database from before: $KEEP/stopped"
+say "DEPLOYED $S. The database from before: $KEEP/stopped"; exit 0

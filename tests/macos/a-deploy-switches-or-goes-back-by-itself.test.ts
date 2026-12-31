@@ -1,6 +1,6 @@
 import Database from "better-sqlite3";
 import { existsSync, mkdirSync, readFileSync, readlinkSync, realpathSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { afterAll, afterEach, describe, expect, it } from "vitest";
@@ -8,7 +8,7 @@ import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { Db } from "../../src/db/database.ts";
 import { boundedSpawnSync } from "../helpers/bounded-sync-child.ts";
 import { cleanupTempDirs, commitAll, gitSync, makeRepo, tempDir, writeFiles } from "../helpers/fixtures.ts";
-import { stableFixtureBinDir, stableFixtureExecutable } from "../helpers/stable-fixture-executable.ts";
+import { stableFixtureBinDir, stableFixtureExecutable, stableFixtureLink } from "../helpers/stable-fixture-executable.ts";
 
 /**
  * scripts/deploy.sh with the real deploy/install-launchd.sh, against a stand-in launchd and Keychain. The generations
@@ -39,7 +39,8 @@ case "$1" in
   kickstart) [ -e "$d/loaded" ] || exit 113; if [ "$2" = -k ] && alive; then kill "$(cat "$d/pid")"; fi; alive || run ;;
   bootout)
     rm -f "$d/loaded"; if alive; then kill "$(cat "$d/pid")"; fi; rm -f "$d/pid"
-    if [ -n "\${FAKE_SIGNAL_ON_BOOTOUT:-}" ] && [ ! -e "$d/signalled" ]; then touch "$d/signalled"; kill -"$FAKE_SIGNAL_ON_BOOTOUT" "$DEPLOY_PID"; fi ;;
+    if [ -n "\${FAKE_SIGNAL_ON_BOOTOUT:-}" ] && [ ! -e "$d/signalled" ]; then touch "$d/signalled"; kill -"$FAKE_SIGNAL_ON_BOOTOUT" "$DEPLOY_PID"; fi
+    if [ -n "\${FAKE_BOOTOUT_FAILS:-}" ]; then echo "bootout lost its answer after the job was unregistered" >&2; exit 5; fi ;;
 esac
 `,
   security: `#!/bin/bash
@@ -48,6 +49,11 @@ esac
   // A fiftieth of each wait: the minute's check takes 1.2 s.
   sleep: `#!/bin/bash
 exec /bin/sleep "$(awk -v s="$1" 'BEGIN { printf "%.3f", s / 50 }')"
+`,
+  // The clock runs fifty times as fast, as the waits are a fiftieth: a 90-second deadline comes after 1.8 s.
+  date: `#!/bin/bash
+if [ "$*" = +%s ]; then exec /usr/bin/perl -MTime::HiRes=time -e 'printf "%d\\n", time() * 50'; fi
+exec /bin/date "$@"
 `,
   pnpm: `#!/bin/bash
 if [ "$1" = build ] && [ -n "\${FAKE_BUILD_FAILS:-}" ]; then echo "copying flows failed"; exit 1; fi
@@ -81,13 +87,21 @@ process.on("SIGTERM", () => setTimeout(() => {
 }, 150));
 `;
 
+// A generation named in FAKE_WORK_HANGS gets no answer and waits for ever, its pid in $HOME/hung.
 const AGENTCTL = `import { connect } from "node:net";
-process.chdir(process.env.HOME + "/.agent-control-plane");
-const c = connect("agentcpd.work.sock");
-c.on("connect", () => c.write('{"method":"work.list","params":{}}\\n'));
-c.on("data", (d) => process.exit(JSON.parse(String(d)).allowed ? 0 : 1));
-c.on("error", () => process.exit(1));
-setTimeout(() => process.exit(1), 5000);
+import { appendFileSync } from "node:fs";
+const generation = /\\/generation-([0-9a-f]{8})\\//.exec(import.meta.url)?.[1];
+if ((process.env.FAKE_WORK_HANGS ?? "").split(" ").includes(generation)) {
+  appendFileSync(process.env.HOME + "/hung", process.pid + "\\n");
+  setInterval(() => {}, 60000);
+} else {
+  process.chdir(process.env.HOME + "/.agent-control-plane");
+  const c = connect("agentcpd.work.sock");
+  c.on("connect", () => c.write('{"method":"work.list","params":{}}\\n'));
+  c.on("data", (d) => process.exit(JSON.parse(String(d)).allowed ? 0 : 1));
+  c.on("error", () => process.exit(1));
+  setTimeout(() => process.exit(1), 5000);
+}
 `;
 
 const FILES = {
@@ -108,6 +122,8 @@ interface Machine {
   old: string;
   next: string;
   env: NodeJS.ProcessEnv;
+  /** Where the installer it was installed with found its CLIs: in front of its PATH. */
+  cli: string;
 }
 
 const machines: Machine[] = [];
@@ -136,8 +152,8 @@ const generation = (machine: Machine, sha: string): string => join(machine.acp, 
 
 const installer = (machine: Machine, gen: string, ...args: string[]): void => {
   const result = boundedSpawnSync("/bin/bash", [join(gen, "deploy", "install-launchd.sh"), ...args, "--app-root", gen, "--keychain-service", SERVICE], {
-    // As it was installed: the Buzz Keychain from the environment, the claude CLI found on PATH.
-    env: { ...machine.env, PATH: `${dirname(CLAUDE)}:${machine.env["PATH"]}`, ACP_BUZZ_KEYCHAIN_SERVICE: "acp-test-buzz" },
+    // As it was installed: the Buzz Keychain from the environment, the CLIs found on PATH.
+    env: { ...machine.env, PATH: `${machine.cli}:${machine.env["PATH"]}`, ACP_BUZZ_KEYCHAIN_SERVICE: "acp-test-buzz" },
     encoding: "utf8",
   });
   expect(result.status, result.stderr).toBe(0);
@@ -159,8 +175,11 @@ const servedBy = (machine: Machine, gen: string): boolean => {
     (JSON.parse(readFileSync(join(machine.acp, "health.json"), "utf8")) as { pid: number }).pid === pid;
 };
 
-/** A machine whose job serves the first commit of a repository, installed by its own installer; `change` is the next commit. */
-const machineServing = (change: Record<string, string>): Machine => {
+/**
+ * A machine whose job serves the first commit of a repository, installed by its own installer with `cli` in front of
+ * PATH; `change` is the next commit.
+ */
+const machineServing = (change: Record<string, string>, cli = dirname(CLAUDE)): Machine => {
   const upstream = makeRepo(FILES, "main");
   const oldSha = gitSync(upstream, ["rev-parse", "HEAD"]);
   writeFiles(upstream, change);
@@ -189,7 +208,7 @@ const machineServing = (change: Record<string, string>): Machine => {
   // The installer acts on launchd's job of this name: it must only ever reach the stand-ins.
   const resolved = boundedSpawnSync("/bin/bash", ["-c", "command -v launchctl security sleep"], { env, encoding: "utf8" }).stdout.trim().split("\n");
   expect(resolved).toEqual(["launchctl", "security", "sleep"].map((name) => join(FAKES, name)));
-  const machine: Machine = { acp, source, upstream, launchd, next, old: "", env };
+  const machine: Machine = { acp, source, upstream, launchd, next, old: "", env, cli };
   machines.push(machine);
   new Db(join(acp, "state.sqlite")).close();
   const raw = new Database(join(acp, "state.sqlite"));
@@ -291,6 +310,64 @@ describe("scripts/deploy.sh", { timeout: 180_000 }, () => {
     expect(switched.status, switched.stdout + switched.stderr).toBe(1);
     expect(switched.stdout).toContain(`stopped by SIG${signal}`);
     expect(servedBy(machine, machine.old)).toBe(true);
+  });
+
+  it("goes back by itself when the stop fails after launchd has let go of the job", () => {
+    const machine = prepared(machineServing({ "README.md": "the next one\n" }));
+
+    const switched = deploy(machine, "switch", machine.next, { FAKE_BOOTOUT_FAILS: "1" });
+
+    expect(switched.status, switched.stdout + switched.stderr).toBe(1);
+    expect(switched.stdout).toContain("BACK TO");
+    expect(servedBy(machine, machine.old)).toBe(true);
+  });
+
+  it.each([
+    ["the new generation's", 1, "serving again"],
+    ["both generations'", 2, "THE OLD GENERATION DOES NOT SERVE"],
+  ] as const)("ends %s work call that is still out when 90 s have passed by the clock, and exits %i", (_, status, said) => {
+    const machine = prepared(machineServing({ "README.md": "the next one\n" }));
+    const hung = join(machine.env["HOME"]!, "hung");
+    const generations = [machine.next.slice(0, 8), ...(status === 2 ? [basename(machine.old).slice("generation-".length)] : [])];
+    const alive = (pid: number): boolean => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const calls = (): number[] => existsSync(hung) ? readFileSync(hung, "utf8").trim().split("\n").map(Number) : [];
+    try {
+      const switched = deploy(machine, "switch", machine.next, { FAKE_WORK_HANGS: generations.join(" ") });
+
+      expect(switched.status, switched.stdout + switched.stderr).toBe(status);
+      expect(switched.stdout).toContain("BACK TO");
+      expect(switched.stdout).toContain(said);
+      expect(calls().length).toBeGreaterThanOrEqual(status);
+      expect(calls().filter(alive)).toEqual([]);
+    } finally {
+      // Only the calls this test made, by the pid each recorded.
+      for (const pid of calls().filter(alive)) process.kill(pid, "SIGKILL");
+    }
+  });
+
+  it.each(["switches", "goes back"])("keeps the CLIs the job pinned when it %s, though another folder of the pins has one of the same name", (way) => {
+    const clis = realpathSync(tempDir("acp-deploy-clis-"));
+    for (const path of ["custom/claude", "shared/claude", "shared/codex"]) {
+      mkdirSync(dirname(join(clis, path)), { recursive: true });
+      stableFixtureLink(join(clis, path), "#!/bin/bash\nexit 0\n");
+    }
+    const change: Record<string, string> = way === "switches" ? { "README.md": "the next one\n" } : { "dist/daemon/agentcpd.js": "process.exit(1);\n" };
+    const machine = prepared(machineServing(change, `${clis}/custom:${clis}/shared`));
+    const pins = (): string[] => launcher(machine).match(/^ACP_RESOLVED_\w+_BINARY=.*$/gm) ?? [];
+    const installed = [`ACP_RESOLVED_CLAUDE_BINARY=${clis}/custom/claude`, `ACP_RESOLVED_CODEX_BINARY=${clis}/shared/codex`];
+    expect(pins()).toEqual(installed);
+
+    const switched = deploy(machine, "switch", machine.next);
+
+    expect(switched.status, switched.stdout + switched.stderr).toBe(way === "switches" ? 0 : 1);
+    expect(pins()).toEqual(installed);
   });
 
   it("takes up only a generation whose build finished", () => {
