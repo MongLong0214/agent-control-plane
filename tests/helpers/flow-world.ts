@@ -100,7 +100,7 @@ export const flowWorld = async (options: { configDir?: boolean } = {}) => {
   const make = () => {
     const flows = new FlowSource({ db, configDir, onProblem: () => undefined });
     const workSettings = new ProjectSettings({ db, configDir, onProblem: (problem) => problems.push(problem) });
-    const ledger = new WorkLedger({ db, clock, audit, flows, settings: (id) => workSettings.forRepository(id) });
+    const ledger = new WorkLedger({ db, clock, audit, flows });
     const delivery = new StepDelivery({ db, clock, outbox: core.outbox, ledger, flows });
     const reader = new PrReader({
       db, clock, audit, ledger, flows, settings: (id) => workSettings.forRepository(id), delivery, github: new GhGitHub(exec),

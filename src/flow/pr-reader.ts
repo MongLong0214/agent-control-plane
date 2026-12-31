@@ -14,7 +14,7 @@ import { defaultFlowsDir, nodeOf, parseFlow, type Flow } from "./flow-file.ts";
 import { ENGINE_VARS_KEY, flowProblems } from "./flow-source.ts";
 import type { ConfigEntry, GhExec, GitHub, Read, RepositoryState } from "./github-state.ts";
 import type { Flows, PrObservation, WorkItem, WorkLedger } from "./ledger.ts";
-import { projectsOfRepository, settingsProblem, type WorkSettings } from "./project-settings.ts";
+import { settingsProblem, type WorkSettings } from "./project-settings.ts";
 import { defaultConfigDir, syncCopy, type BrokenFile } from "./repo-config.ts";
 
 /**
@@ -216,12 +216,9 @@ const messageOf = (error: unknown): string => (error instanceof Error ? error.me
 /** Whole seconds: GitHub gives commit and merge times to the second. */
 const second = (iso: string): number => Math.floor(Date.parse(iso) / 1000);
 
-/** The projects the repository read is of: its own and the one its settings name (`projectsOfRepository`). */
-const projectsOf = (pass: Pick<Pass, "repo" | "settings">): string[] => projectsOfRepository(pass.repo.projectId, () => pass.settings);
-
-/** An item a pull request of this repository can be linked to: one of this repository, or one of none of a project it is of. */
+/** An item a pull request of this repository can be linked to: one of this repository, or one of none of its project. */
 const linkable = (pass: Pass, item: WorkItem): boolean =>
-  item.repositoryId === pass.repo.repositoryId || (item.repositoryId === null && projectsOf(pass).includes(item.projectId));
+  item.repositoryId === pass.repo.repositoryId || (item.repositoryId === null && item.projectId === pass.repo.projectId);
 
 /** What an observation of an open item depends on: its repository, its pull request and its open step. */
 const stateKey = (repositoryId: string | null, pr: number | null, step: string | null): string => `${repositoryId ?? ""}|${pr ?? ""}|${step ?? ""}`;
@@ -474,12 +471,12 @@ export class PrReader {
         [repositoryId, new Date(this.#clock.now().getTime() - DROPPED_WINDOW_MS).toISOString()],
       );
       lastRead = this.#db.get<{ read_at: string }>("SELECT read_at FROM work_unlinked_prs WHERE repository_id = ?", [repositoryId])?.read_at ?? null;
-      since = this.#mergedSince(repo, projectsOf(pass), lastRead);
-      // This repository's open items and the ones of none of its projects, any of which a pull request read here can be linked to.
+      since = this.#mergedSince(repo, lastRead);
+      // This repository's open items and its project's of none, any of which a pull request read here can be linked to.
       for (const row of this.#db.all<{ id: number; repository_id: string | null; pr_number: number | null; step: string | null }>(
         `SELECT i.id, i.repository_id, i.pr_number, s.id AS step FROM work_items i LEFT JOIN work_steps s ON s.item_id = i.id AND s.ended_at IS NULL
-          WHERE i.state = 'open' AND (i.repository_id = ? OR (i.repository_id IS NULL AND i.project_id IN (SELECT value FROM json_each(?))))`,
-        [repositoryId, JSON.stringify(projectsOf(pass))],
+          WHERE i.state = 'open' AND (i.repository_id = ? OR (i.repository_id IS NULL AND i.project_id = ?))`,
+        [repositoryId, repo.projectId],
       )) pass.atRead.set(row.id, stateKey(row.repository_id, row.pr_number, row.step));
       readStart = this.#clock.nowIso();
     } catch (error) {
@@ -534,14 +531,14 @@ export class PrReader {
 
   /**
    * From when merged pull requests are read: since the last good read began, and not before the oldest open item with no
-   * pull request was made (of this repository, or of none of one of its `projects`), each less the clocks' skew; null when no
-   * open item could be linked to one.
+   * pull request was made (of this repository, or of none of its project), each less the clocks' skew; null when no open
+   * item could be linked to one.
    */
-  #mergedSince(repo: RepositoryToRead, projects: string[], lastRead: string | null): string | null {
+  #mergedSince(repo: RepositoryToRead, lastRead: string | null): string | null {
     const oldest = this.#db.get<{ at: string | null }>(
       `SELECT MIN(created_at) AS at FROM work_items WHERE state = 'open' AND pr_number IS NULL
-          AND (repository_id = ? OR (repository_id IS NULL AND project_id IN (SELECT value FROM json_each(?))))`,
-      [repo.repositoryId, JSON.stringify(projects)],
+          AND (repository_id = ? OR (repository_id IS NULL AND project_id = ?))`,
+      [repo.repositoryId, repo.projectId],
     )?.at;
     if (typeof oldest !== "string") return null;
     const from = Math.max(Date.parse(oldest), lastRead === null ? Number.NEGATIVE_INFINITY : Date.parse(lastRead));

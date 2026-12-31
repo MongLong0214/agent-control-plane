@@ -77,21 +77,6 @@ export const parseSettings = (text: string): Parsed => {
   };
 };
 
-/**
- * The projects a repository is of: the one it is registered with, and the one its settings name (`cto:`), whose CTO does its
- * work. Settings that cannot be read now: as registered. The one judgement of a project's repositories, for adding an item,
- * placing it and linking a pull request to it.
- */
-export const projectsOfRepository = (registered: string | null, settings: () => WorkSettings | null): string[] => {
-  let named: string | null;
-  try {
-    named = settings()?.cto ?? null;
-  } catch {
-    named = null;
-  }
-  return [registered, named].filter((project, at, all): project is string => project !== null && all.indexOf(project) === at);
-};
-
 /** Why a `work.yaml` text does not read, or null: also checked before a copy from GitHub keeps it. */
 export const settingsProblem = (text: string): string | null => {
   const parsed = parseSettings(text);
