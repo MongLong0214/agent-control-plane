@@ -87,6 +87,35 @@ describe("1: a pull request number names its repository, and an item's repositor
     }
     expect(w.ledger.list()).toHaveLength(items);
   });
+
+  it("refuses a pull request of another repository for an item that has one, keeps it as given, and that PR taken up by itself is reviewed", async () => {
+    const w = await twoRepositories();
+    const item = value(w.service.handle("work.add", { title: "disk", project: "p1", repo: "acme/widget" })) as WorkItem;
+    const build = (value(w.service.handle("work.done", { step: item.open!.id, outcome: "one", set: { risk: "high" } })) as WorkItem).open!;
+    const refused = w.service.handle("work.done", { step: build.id, outcome: "ok", set: { pr: "acme/second#1703" } });
+    expect(refused).toMatchObject({ allowed: false });
+    expect(refused.allowed ? "" : refused.message).toContain(`w${item.id} is of acme/widget: #1703 is in acme/second; agentctl work add "<title>" --project p1 --repo acme/second --set pr=1703 --set risk=high makes the item for it`);
+    expect(w.service.handle("work.done", { step: build.id, outcome: "ok", set: { repo: "acme/second" } })).toMatchObject({ allowed: false });
+    expect(w.item(item.id)).toMatchObject({ repositoryId: "r1", pr: null, node: "build", open: { id: build.id } });
+    // Whatever the CTO does next, the pull request it was given, taken up by itself, has the item's risk.
+    w.pull(1703, { headRefName: "plain", checks: GREEN }, "acme/second");
+    await w.pass("acme/second");
+    expect(byItself(w).map((one) => [one.repositoryId, one.pr, one.node])).toEqual([["r3", 1703, "review"]]);
+  });
+
+  it("makes the item the refusal names, also when the engine has taken that pull request up by itself, and keeps its high risk", async () => {
+    const w = await twoRepositories();
+    const item = value(w.service.handle("work.add", { title: "disk", project: "p1", repo: "acme/widget" })) as WorkItem;
+    const build = (value(w.service.handle("work.done", { step: item.open!.id, outcome: "one", set: { risk: "high" } })) as WorkItem).open!;
+    expect(w.service.handle("work.done", { step: build.id, outcome: "ok", set: { pr: "acme/second#7" } })).toMatchObject({ allowed: false });
+    w.pull(7, { headRefName: "plain", checks: GREEN }, "acme/second");
+    await w.pass("acme/second");
+    const [taken] = byItself(w);
+    const made = value(w.service.handle("work.add", { title: "other", project: "p1", repo: "acme/second", set: { pr: 7 } })) as WorkItem;
+    await w.pass("acme/second");
+    expect(w.item(taken!.id).state).toBe("dropped");
+    expect(w.item(made.id)).toMatchObject({ repositoryId: "r3", pr: 7, node: "review", vars: { risk: "high" } });
+  });
 });
 
 describe("3: a PR that names an open item belongs to it, or to nothing", () => {
@@ -157,8 +186,54 @@ describe("the second review's findings", () => {
     expect(w.ledger.list().map((one) => [one.pr, one.node])).toEqual([[7, "review"]]);
   });
 
-  it("4: what a read found is thrown away when the item was moved while a 404 was being confirmed", async () => {
+  it("2, 3, 4: no step's result moves an item to another repository, nor replaces its pull request with another repository's", async () => {
     const w = await twoRepositories();
+    const item = value(w.service.handle("work.add", { title: "disk", project: "p1" })) as WorkItem;
+    value(w.ledger.done(item.open!.id, "one", { set: { risk: "high" } }));
+    w.pull(7, { isDraft: true, headRefName: `fix/w${item.id}` });
+    await w.pass();
+    expect(w.item(item.id)).toMatchObject({ repositoryId: "r1", pr: 7 });
+    w.pull(7, { state: "MERGED", mergedAt: w.clock.nowIso() }, "acme/second");
+    const build = w.item(item.id).open!.id;
+    for (const set of [{ repo: "acme/second" }, { pr: "acme/second#7" }, { pr: "acme/second#8", risk: "high" }]) {
+      expect(w.service.handle("work.done", { step: build, outcome: "ok", set })).toMatchObject({ allowed: false });
+    }
+    await w.pass("acme/second");
+    w.pull(7, { isDraft: false, checks: GREEN });
+    await w.pass();
+    expect(w.item(item.id)).toMatchObject({ repositoryId: "r1", pr: 7, node: "review" });
+  });
+
+  it("4b: a refused result's PR, and the high risk it asked for, stay with the item: taken up by itself, that PR is reviewed", async () => {
+    const w = await twoRepositories();
+    const item = value(w.ledger.add({ projectId: "p1", repositoryId: "r1", title: "fix", request: "fix" }));
+    const build = value(w.ledger.done(item.open!.id, "one")).open!.id;
+    expect(w.service.handle("work.done", { step: build, outcome: "ok", set: { pr: "acme/second#7", risk: "high" } })).toMatchObject({ allowed: false });
+    expect(w.item(item.id)).toMatchObject({ repositoryId: "r1", pr: null, node: "build", open: { id: build }, vars: { risk: "high" } });
+    w.pull(7, { checks: GREEN }, "acme/second");
+    await w.pass("acme/second");
+    expect(byItself(w).map((one) => [one.repositoryId, one.pr, one.node])).toEqual([["r3", 7, "review"]]);
+  });
+
+  it("4: what a read found is thrown away when the item changed while GitHub was asked", async () => {
+    const w = await twoRepositories();
+    const item = value(w.service.handle("work.add", { title: "disk", project: "p1" })) as WorkItem;
+    value(w.ledger.done(item.open!.id, "one"));
+    w.pull(7, { headRefName: `test/w${item.id}`, checks: GREEN, mergeable: "UNKNOWN" });
+    w.pull(7, { checks: GREEN, headRefOid: "other" }, "acme/second");
+    let reads = 0;
+    w.setOverride((args) => {
+      if (args[1] === "graphql" && args.includes("name=widget") && ++reads === 2) {
+        value(w.service.handle("work.done", { step: w.item(item.id).open!.id, outcome: "ok", set: { pr: "acme/second#7", risk: "high" } }));
+        w.pull(7, { mergeable: "MERGEABLE" });
+      }
+      return undefined;
+    });
+    await w.pass();
+    w.setOverride(null);
+    await w.pass("acme/second");
+    expect(w.ledger.list().map((one) => [one.id, one.repositoryId, one.node])).toEqual([[item.id, "r3", "review"]]);
+
     // Moved by its CTO while a 404 was being confirmed: the step it is at now is not the wait the read was about.
     const other = value(w.ledger.add({ projectId: "p1", repositoryId: "r1", title: "other", request: "other" }));
     value(w.ledger.done(value(w.ledger.done(other.open!.id, "one")).open!.id, "ok", { set: { pr: 99 } }));
