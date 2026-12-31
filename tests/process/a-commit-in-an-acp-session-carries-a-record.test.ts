@@ -58,11 +58,20 @@ describe("scripts/commitlore-gate.sh", () => {
     expect(commit("src/a.ts", 21, "change a\n\nRuled-out: a flag | two ways to say one thing").status).toBe(0);
   });
 
-  it("asks nothing of a small change, of tests and documents, of a merge, or of a person's own commit", () => {
+  it("takes a reason in place of a record for a small change, tests and documents, and nothing without either", () => {
+    const { commit } = checkout();
+    const why = { ACP_PROJECT_ID: "p", COMMITLORE_NO_RECORD: "nothing the diff does not show" };
+    const silent = commit("src/a.ts", 20, "small");
+    expect(silent.status).toBe(1);
+    expect(silent.stderr).toContain("COMMITLORE_NO_RECORD=");
+    expect(commit("src/a.ts", 20, "small", why).status).toBe(0);
+    expect(commit("tests/a.test.ts", 200, "tests", why).status).toBe(0);
+    expect(commit("docs/a.md", 200, "documents", why).status).toBe(0);
+  });
+
+  it("asks nothing of a merge, or of a person's own commit", () => {
     const { commit, run } = checkout();
-    expect(commit("src/a.ts", 20, "small").status).toBe(0);
-    expect(commit("tests/a.test.ts", 200, "tests").status).toBe(0);
-    expect(commit("docs/a.md", 200, "documents").status).toBe(0);
+    expect(commit("src/a.ts", 200, "first", {}).status).toBe(0);
     expect(commit("src/b.ts", 200, "by hand", {}).status).toBe(0);
     run("git", ["checkout", "-q", "-b", "side", "HEAD~1"]);
     expect(commit("src/c.ts", 200, "side\n\nWarn: kept").status).toBe(0);
@@ -73,7 +82,7 @@ describe("scripts/commitlore-gate.sh", () => {
   it("keeps the hook that was there, and is put in place again without doubling anything", () => {
     const { commit, install, repo } = checkout('#!/bin/sh\necho x >> "$(git rev-parse --git-dir)/called"\n');
     expect(install().status).toBe(0);
-    expect(commit("src/a.ts", 1, "small").status).toBe(0);
+    expect(commit("src/a.ts", 1, "small\n\nWarn: kept").status).toBe(0);
     expect(readFileSync(join(repo, ".git/called"), "utf8")).toBe("x\n");
     expect(existsSync(join(repo, ".git/hooks/commit-msg.acp-chained"))).toBe(true);
   });
