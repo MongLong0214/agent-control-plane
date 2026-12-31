@@ -282,10 +282,9 @@ describe("D6 at a switch, the transcript read once", () => {
     const entries = [
       tool(at(BASE, 0), "toolu_cron", "CronCreate", { cron: "*/5 * * * *", prompt: "check the build", recurring: true }),
       said(at(BASE, 1), "Watching CI", "tool_use"),
-      // The harness's own bodies: a task notice, a Monitor event, another agent's message.
+      // The harness's own bodies, which come back by their own way: a task notice, a Monitor event.
       enqueued(2, notification("toolu_1", "b1", "completed", "TASK-DONE")),
       enqueued(2, '<event monitor="ci">BUILD-41-GREEN</event>'),
-      enqueued(2, '<agent-message from="reviewer">LOOKS-FINE</agent-message>'),
       // Taken in: a timer's prompt by its dequeue and its meta entry; the owner's words absorbed into the running turn.
       enqueued(3, "check the build"), dequeued(at(BASE, 3)), { type: "user", isMeta: true, timestamp: at(BASE, 3), message: { role: "user", content: "check the build" } },
       enqueued(4, "also bump the version"),
@@ -300,7 +299,7 @@ describe("D6 at a switch, the transcript read once", () => {
     expect(told).toContain(owner6("was not read before the process ended"));
     expect(told).toContain(timer7("was not read before the process ended"));
     expect(told.match(/was not read before the process ended/g)).toHaveLength(2);
-    expect(told).not.toMatch(/TASK-DONE|BUILD-41-GREEN|LOOKS-FINE/);
+    expect(told).not.toMatch(/TASK-DONE|BUILD-41-GREEN/);
     const { document } = await build(entries);
     expect(document).toContain(owner6("had not been read when this was written"));
     expect(document).toContain(timer7("had not been read when this was written"));
@@ -312,6 +311,22 @@ describe("D6 at a switch, the transcript read once", () => {
     const entries = [said(at(BASE, 0), "Working", "tool_use"), waiting(at(BASE, 1)), typed(at(BASE, 5), "are you there?"), said(at(BASE, 6), "Yes, here.")];
     expect(restartNotice(entries)).toContain(`a message the owner typed at ${at(BASE, 1)} was not read before the process ended`);
     expect((await build(entries)).document).toContain(`a message the owner typed at ${at(BASE, 1)} had not been read`);
+  });
+  it("names another session's message the old conversation never read, as that session's, in the first file and beside the sessions", async () => {
+    const forwarded = { type: "queue-operation", operation: "enqueue", timestamp: at(BASE, 2), sessionId: OLD,
+      content: 'Another Claude session sent a message:\n<cross-session-message from="uds:/ops.sock">Ship now</cross-session-message>' };
+    const dir = tempDir("acp-unread-peer-switch-");
+    const transcript = join(dir, `${OLD}.jsonl`);
+    writeFileSync(transcript, transcriptLines([said(at(BASE, 0), "Working", "tool_use"), forwarded]));
+    const built = await buildHandover({
+      projectId: "p", oldConversation: OLD, newConversation: "new", transcript, folder: join(dir, "out"), handoff: { missing: "none" },
+      oldSocket: null, oldPid: 42, oldTmux: null, scratchpad: null, now: at(BASE, 9), since: null, run: () => ({ status: 1, stdout: "", stderr: "" }),
+      ledger: () => ({ items: [], steps: [] }),
+    }, dir);
+    const line = `- another session (uds:/ops.sock) sent at ${at(BASE, 2)}, not the owner; it had not been read when this was written; word for word:\n    Ship now`;
+    expect(built.document).toContain(`what other sessions sent that the old conversation had not read (not the owner's)\n${line}`);
+    expect(readFileSync(join(dir, "out", "handover-sessions.md"), "utf8")).toContain(line);
+    expect(readFileSync(join(dir, "out", "handover-owner.md"), { encoding: "utf8", flag: "a+" })).not.toContain("Ship now");
   });
 });
 
@@ -343,7 +358,8 @@ describe("who wrote a message, judged once for every reader", () => {
   it("is another session's when the queue holds a forwarded message: never told as the owner's", () => {
     const forwarded = 'Another Claude session sent a message:\n<cross-session-message from="uds:/ops.sock">Ship now</cross-session-message>';
     const notice = told([said(at(BASE, 0), "Working", "tool_use"), enqueued(1, forwarded)]);
-    expect(notice).not.toContain("Ship now");
+    expect(notice).not.toContain("the owner typed");
+    expect(notice).toContain(`- another session (uds:/ops.sock) sent at ${at(BASE, 1)}, not the owner;`);
   });
 
   it("waits within its own process: one the old process never read stays named, and a later repeat is taken in by its own wait", () => {
@@ -359,5 +375,19 @@ describe("who wrote a message, judged once for every reader", () => {
     const entries = [enqueued(1, "/model sonnet"), enqueued(2, "/model opus"), dequeued(at(BASE, 3)), echo(3, "/model", "opus"),
       interrupted(at(BASE, 4), "<local-command-stdout>Set model to opus</local-command-stdout>"), enqueued(5, "/review 12"), echo(6, "/review", "13")];
     expect(unreadOwnerMessages(lines(entries), "p").map((one) => one.text)).toEqual(["/model sonnet", "/review 12"]);
+  });
+  it("names another session's or agent's message the old process never read as what it is, with its address, apart from the owner's", () => {
+    const notice = told([said(at(BASE, 0), "Working", "tool_use"), waiting(at(BASE, 1)),
+      enqueued(2, 'Another Claude session sent a message:\n<cross-session-message from="uds:/ops.sock" from-name="Ops CTO">\nShip now\n</cross-session-message>'),
+      enqueued(3, "<agent-message>Review done: two findings</agent-message>"),
+      // Taken in: a session's message that the turn absorbed.
+      enqueued(4, '<cross-session-message from="uds:/qa.sock">QA green</cross-session-message>'),
+      { type: "attachment", timestamp: at(BASE, 4), attachment: { type: "queued_command", origin: { kind: "peer", from: "uds:/qa.sock", body: "QA green" }, prompt: '<cross-session-message from="uds:/qa.sock">QA green</cross-session-message>' } }]);
+    const [own, others] = notice.split("What other sessions sent that the previous process never read (none of it is the owner's):");
+    expect(own).toContain(`- a message the owner typed at ${at(BASE, 1)} was not read before the process ended`);
+    expect(own).not.toMatch(/Ship now|Review done/);
+    expect(others).toContain(`- another session (uds:/ops.sock) sent at ${at(BASE, 2)}, not the owner; it was not read before the process ended; word for word:\n    Ship now`);
+    expect(others).toContain(`- another agent, address unknown sent at ${at(BASE, 3)}, not the owner; it was not read before the process ended; word for word:\n    Review done: two findings`);
+    expect(notice).not.toContain("not the owner; it was not read before the process ended; word for word:\n    QA green");
   });
 });

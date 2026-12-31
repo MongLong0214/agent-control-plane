@@ -133,6 +133,9 @@ export const resumeNotice = (transcriptPath: string, projectId: string, since: n
   const buzz = read.channel.filter((m) => (m.principal === "owner" || m.principal === "ceo") && m.eventId && !read.answered.has(m.eventId));
   // What the owner typed that the previous process never read, since an earlier resume told of the ones before it.
   const lost = unread.filter((one) => told === null || Date.parse(one.at) > told);
+  // Another session's or agent's message is told as what it is, apart from the owner's.
+  const lostOwn = lost.filter((one) => one.from === undefined);
+  const lostPeers = lost.filter((one) => one.from !== undefined);
   const midTurn = read.last !== null && !betweenTurns(read);
   if (!midTurn && open.length === 0 && typed.length === 0 && buzz.length === 0 && lost.length === 0) return null;
   const indented = (text: string): string => text.split("\n").map((line) => `    ${line}`).join("\n");
@@ -151,7 +154,8 @@ export const resumeNotice = (transcriptPath: string, projectId: string, since: n
       ...typed.map((m) => `- ${m.at} ${m.unsure ? UNSURE_WHO : "the owner typed"}:\n${indented(m.text)}`),
       ...buzz.map((m) => `- ${m.at} ${m.principal} on Buzz (room ${m.room}, event ${m.eventId}):\n${indented(m.text)}`),
     ]),
-    ...(lost.length === 0 ? [] : ["What the owner typed that the previous process never read:", ...lost.map((one) => unreadOwnerLine(one, true))]),
+    ...(lostOwn.length === 0 ? [] : ["What the owner typed that the previous process never read:", ...lostOwn.map((one) => unreadOwnerLine(one, true))]),
+    ...(lostPeers.length === 0 ? [] : ["What other sessions sent that the previous process never read (none of it is the owner's):", ...lostPeers.map((one) => unreadOwnerLine(one, true))]),
     `Transcript of this conversation: ${transcriptPath}`,
   ].join("\n");
 };

@@ -317,6 +317,17 @@ describe("V4-6. two of one millisecond", () => {
     await w.pass();
     expect(w.texts().filter((text) => text.includes(`a message the owner typed at ${w.minute(3)} was not read`))).toHaveLength(2);
   });
+
+  it("another session's message the old process never read is told as that session's, never as the owner's", async () => {
+    const w = followed(new Date(Date.UTC(2026, 11, 30, 0, 1)).toISOString());
+    writeFileSync(w.transcript, transcriptLines([{ type: "queue-operation", operation: "enqueue", timestamp: w.minute(3),
+      content: 'Another Claude session sent a message:\n<cross-session-message from="uds:/ops.sock">Ship now</cross-session-message>' }]));
+    w.setAlive(false);
+    await w.pass();
+    await w.pass();
+    expect(w.texts()).toEqual([`ACP handover: in the previous conversation ${OTHER_CONVERSATION}, another session (uds:/ops.sock) sent at ${w.minute(3)}, ` +
+      "not the owner; it was not read before the process ended; word for word:\n    Ship now"]);
+  });
 });
 
 describe("V4-3. a switch that failed to start", () => {

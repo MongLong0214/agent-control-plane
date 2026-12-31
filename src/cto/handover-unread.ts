@@ -6,14 +6,15 @@ import { type Transcript, type TranscriptEntry, UNSURE_WHO, parseTranscriptLines
  * entry after a `dequeue`, or as a queued command in the turn that runs. A process that ends in between takes the text with
  * it; only the time is on disk, and that must be said.
  *
- * A body the queue holds is judged as every message is (`writerOf`): the machine's or another session's comes back by its own
- * way; any other waits until an entry carries the same text (its typed entry, its queued command, the echo of the same local
- * command with the same arguments), and is named word for word: as a timer's prompt or typed, or as `UNSURE_WHO`, since a
- * body carries no origin.
+ * A body the queue holds is judged as every message is (`writerOf`): a task notice or a Buzz message comes back by its own way.
+ * Another session's or agent's message waits until an entry carries its words, and is named as what it is, with the address
+ * its body names, never among the owner's. Any other body waits until an entry carries the same text (its typed entry, its
+ * queued command, the echo of the same local command with the same arguments), and is named word for word: as a timer's
+ * prompt or typed, or as `UNSURE_WHO`, since a body carries no origin.
  *
  * A waiting message without its text is used up only by what really takes it in through the input box (origin `human`): a
- * queued command, or a typed entry after a `dequeue` made while it waited, the nearest wait to it. A message typed while no turn runs has no
- * wait of its own and uses up none. Waits belong to a process: at a restart notice the old process's waits are closed, named
+ * queued command, or a typed entry after a `dequeue` made while it waited, the nearest wait to it. A message typed while no
+ * turn runs has no wait of its own and uses up none. Waits belong to a process: at a restart notice the old process's waits are closed, named
  * as unread, and nothing later takes them in.
  *
  * Runs from source under Node's type stripping (handover-resume.ts, which the host provisioner imports, uses it): erasable
@@ -24,15 +25,32 @@ const TYPED_SLACK_MS = 1_000;
 /** A local command's echo (`/model opus`): its name and its arguments. */
 const COMMAND = /^\s*<command-name>(\/[^<\s]+)<\/command-name>(?:[\s\S]*?<command-args>([\s\S]*?)<\/command-args>)?/;
 const RESUMED = "ACP handover: this conversation was resumed";
+/** Another session's or agent's message, as Claude Code wraps it: who sent it and its words. */
+const PEER_MESSAGE = /<(cross-session-message|agent-message)\b([^>]*)>\n?([\s\S]*?)\n?<\/\1>/g;
 
-/** `text`: what the queue holds of it, when it holds any; `timer`: the text is also the prompt of a timer the conversation set. */
-export interface UnreadOwnerMessage { at: string; text?: string; timer?: boolean }
+/**
+ * `text`: what the queue holds of it, when it holds any; `timer`: the text is also the prompt of a timer the conversation set;
+ * `from`: another session or agent sent it ("another session (uds:…)", or "…, address unknown"), so it is no message of the owner.
+ */
+export interface UnreadOwnerMessage { at: string; text?: string; timer?: boolean; from?: string }
+
+/** The messages another session's or agent's body holds, each with who sent it; one that names none, whole. */
+const peerMessages = (body: string): Array<{ from: string; text: string }> => {
+  const found = [...body.matchAll(PEER_MESSAGE)].map((match) => {
+    const who = match[1] === "agent-message" ? "another agent" : "another session";
+    const address = /\bfrom="([^"]*)"/.exec(match[2]!)?.[1];
+    return { from: address ? `${who} (${address})` : `${who}, address unknown`, text: match[3]! };
+  });
+  return found.length > 0 ? found : [{ from: "another session, address unknown", text: body }];
+};
 
 /** Takes the entries a transcript reader parses, one at a time, holding only what waits. */
 const unreadReader = (): { entry(entry: TranscriptEntry): void; unread(): UnreadOwnerMessage[] } => {
   const waiting: Array<{ at: string; text: string | null }> = [];
+  /** Messages of other sessions and agents waiting, by their words. */
+  const peers: Array<{ at: string; from: string; text: string }> = [];
   /** The waits of processes that ended: named, never taken in. */
-  const closed: Array<{ at: string; text: string | null }> = [];
+  const closed: Array<{ at: string; text: string | null; from?: string }> = [];
   const timers = new Set<string>();
   /** Dequeues made while a message without its text waited, not yet used up by a typed entry of the owner. */
   let dequeues = 0;
@@ -54,6 +72,14 @@ const unreadReader = (): { entry(entry: TranscriptEntry): void; unread(): Unread
     if (i >= 0) waiting.splice(i, 1);
     return i >= 0;
   };
+  /** Takes in the waiting messages of other sessions whose words an entry carries: in its own tags, its origin's body, or whole. */
+  const peersTaken = (said: string, origin: TranscriptEntry["origin"]): void => {
+    const words = [said, ...[...said.matchAll(PEER_MESSAGE)].map((match) => match[3]!), ...(typeof origin?.body === "string" ? [origin.body] : [])].map((one) => one.trim());
+    for (const one of words) {
+      const i = peers.findIndex((peer) => peer.text.trim() === one);
+      if (i >= 0) peers.splice(i, 1);
+    }
+  };
   return {
     entry(entry: TranscriptEntry): void {
       if (entry.isSidechain === true) return;
@@ -67,21 +93,24 @@ const unreadReader = (): { entry(entry: TranscriptEntry): void; unread(): Unread
       if (entry.type === "queue-operation") {
         const body = typeof entry.content === "string" ? entry.content : "";
         if (entry.operation === "enqueue" && body.trim() === "") waiting.push({ at, text: null });
-        else if (entry.operation === "enqueue" && !["machine", "peer"].includes(writerOf(body, undefined))) waiting.push({ at, text: body });
+        else if (entry.operation === "enqueue" && writerOf(body, undefined) === "peer") peers.push(...peerMessages(body).map((one) => ({ at, ...one })));
+        else if (entry.operation === "enqueue" && writerOf(body, undefined) !== "machine") waiting.push({ at, text: body });
         if (entry.operation === "dequeue" && textless() > dequeues) dequeues += 1;
         return;
       }
       if (entry.type === "attachment" && entry.attachment?.type === "queued_command") {
         const said = textOf(entry.attachment.prompt);
+        peersTaken(said, entry.attachment.origin);
         if (!carried(said.trim()) && entry.attachment.origin?.kind === "human") take(Date.parse(at));
         return;
       }
       const content = entry.message?.content;
       if (entry.type !== "user" || (Array.isArray(content) && (content as Array<{ type?: unknown }>).some((block) => block?.type === "tool_result"))) return;
       const said = textOf(content).trim();
+      peersTaken(said, entry.origin);
       // A new process: the old one's waits are closed, and what is typed from now on takes none of them.
       if (said.startsWith(RESUMED)) {
-        closed.push(...waiting.splice(0));
+        closed.push(...waiting.splice(0), ...peers.splice(0));
         dequeues = 0;
         return;
       }
@@ -101,8 +130,11 @@ const unreadReader = (): { entry(entry: TranscriptEntry): void; unread(): Unread
         take(Date.parse(at));
       }
     },
-    unread: () => [...closed, ...waiting].sort((a, b) => a.at.localeCompare(b.at))
-      .map((one) => (one.text === null ? { at: one.at } : { at: one.at, text: one.text, ...(timers.has(one.text.trim()) ? { timer: true } : {}) })),
+    unread: () => ([...closed, ...waiting, ...peers] as Array<{ at: string; text: string | null; from?: string }>).sort((a, b) => a.at.localeCompare(b.at)).map((one): UnreadOwnerMessage => {
+      if (one.text === null) return { at: one.at };
+      if (one.from !== undefined) return { at: one.at, text: one.text, from: one.from };
+      return { at: one.at, text: one.text, ...(timers.has(one.text.trim()) ? { timer: true } : {}) };
+    }),
   };
 };
 
@@ -131,6 +163,9 @@ export const readTranscriptWithUnread = (path: string, projectId: string, each?:
 /** The line that names one, for the new CTO, a resumed one, or the owner: its words when the queue held them. */
 export const unreadOwnerLine = (message: UnreadOwnerMessage, ended: boolean): string => {
   const when = ended ? "was not read before the process ended" : "had not been read when this was written";
+  if (message.from !== undefined) {
+    return `- ${message.from} sent at ${message.at}, not the owner; it ${when}; word for word:\n${message.text!.split("\n").map((line) => `    ${line}`).join("\n")}`;
+  }
   if (message.text === undefined) return `- a message the owner typed at ${message.at} ${when}; its text is on no disk: ask the owner what it said`;
   return `- a message ${message.timer ? "typed by the owner or from a timer it set" : UNSURE_WHO} at ${message.at} ${when}; word for word:\n` +
     message.text.split("\n").map((line) => `    ${line}`).join("\n");
