@@ -47,6 +47,7 @@ import { usableCanonicalSessions } from "../buzz/canonical-session-entries.ts";
 import { reportSkippedConfigEntries, type SkippedConfigEntry } from "../buzz/config-entries.ts";
 import type { OwnerIdentity } from "../ceo/owner-authority.ts";
 import { type Decision, allow, deny, isAcpError } from "../core/errors.ts";
+import { holdSigningKey } from "../core/daemon-credentials.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
 import { recordMigrationRefusal } from "../db/migration-approval.ts";
 import { BuzzActorIngress, IngressGuard, type IngressPolicy } from "../ingress/ingress-guard.ts";
@@ -95,7 +96,7 @@ import {
 } from "../buzz/buzz-daemon.ts";
 import { channelQueueDepsFor } from "../ingress/owner-message-ledger.ts";
 import { isLoadMethod } from "../load/load-service.ts";
-import { DiskClean, diskPorts } from "../disk/disk-clean.ts";
+import { DiskLook, diskPorts, startDiskLook } from "../disk/disk-look.ts";
 
 /** The exit status of a stop that could not confirm every worker git process group finished. */
 const STOP_INCOMPLETE_EXIT_CODE = 75;
@@ -1238,7 +1239,7 @@ export const startWorkSocket = async (
   cp: Pick<ControlPlane, "workService" | "stepDelivery" | "bindings"> & Partial<Pick<ControlPlane, "loadService">>,
   stateDir: string,
   daemon: { lock: { held(): boolean } },
-  options: { requestTimeoutMs?: number; disk?: Pick<DiskClean, "handle">; cto?: CtoWorkMethods } = {},
+  options: { requestTimeoutMs?: number; disk?: Pick<DiskLook, "handle">; cto?: CtoWorkMethods } = {},
 ): Promise<LocalWorkListener> => {
   const socketPath = join(stateDir, "agentcpd.work.sock");
   const timeoutMs = options.requestTimeoutMs ?? DEFAULT_MCP_HANDSHAKE_TIMEOUT_MS;
@@ -1268,7 +1269,7 @@ export const startWorkSocket = async (
         if (!daemon.lock.held()) return finish(deny(ReasonCode.DAEMON_LOCK_LOST, "daemon lock is not held for work requests", {}));
         const request = typeof value === "object" && value !== null ? (value as { method?: unknown; params?: unknown }) : {};
         if (options.disk && typeof request.method === "string" && request.method.startsWith("disk.")) {
-          // A clean-up run takes as long as it takes; the request deadline is for the request arriving.
+          // A look takes as long as it takes; the request deadline is for the request arriving.
           clearTimeout(timer);
           return void options.disk.handle(request.method, request.params).then(finish, (error: unknown) =>
             finish(deny(ReasonCode.INTERNAL_ERROR, "disk request failed", { error: error instanceof Error ? error.message : String(error) })));
@@ -2438,6 +2439,7 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
       "Buzz transport requires ACP_BUZZ_INGRESS_SECRET and ACP_BUZZ_ALLOWED_ACTORS for authenticated actor binding",
     );
   }
+  holdSigningKey();
   const mcpToken = process.env["ACP_MCP_TOKEN"];
   if (!mcpToken) throw new Error("ACP_MCP_TOKEN is required for authenticated local MCP sockets");
   const operatorToken = process.env["ACP_OPERATOR_TOKEN"]?.trim();
@@ -2687,6 +2689,7 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
   let operator: LocalOperatorListener | null = null;
   let work: LocalWorkListener | null = null;
   let handovers: { stop(): void } | null = null;
+  let diskLook: { stop(): void } | null = null;
   let canonicalSelfClaim: CanonicalSelfClaimListener | null = null;
   let adoptedCeoTools: CanonicalSelfClaimListener | null = null;
   let hermesAutoAdoptionTimer: NodeJS.Timeout | null = null;
@@ -2715,6 +2718,7 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
           await operator?.close();
           await work?.close();
           handovers?.stop();
+          diskLook?.stop();
           await canonicalSelfClaim?.close();
           await adoptedCeoTools?.close();
           await listeners?.close();
@@ -2913,13 +2917,11 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
     }
     listeners = await startDaemonMcpListeners(cp, stateDir, mcpToken);
     // After the wake port exists, so a step a request queues rings its holder's window at once.
-    // `agentctl disk` shows what a clean-up would remove; nothing starts one (`CLEAN_IS_OFF`).
-    const disk = new DiskClean({
-      db: cp.db, ports: diskPorts(stateDir), clean: (repositoryId) => cp.workSettings.cleanPaths(repositoryId),
-      gh: cp.config.ghProgram ?? null, ledger: cp.work,
-    });
+    // `agentctl disk` and the low-space item to a CTO; the disk module only reads (src/disk/disk-look.ts).
+    const disk = new DiskLook({ db: cp.db, ports: diskPorts(), clean: (repositoryId) => cp.workSettings.cleanPaths(repositoryId), ledger: cp.work });
     work = await startWorkSocket(cp, stateDir, daemon, { disk, cto: ctoWorkMethods(cp, daemon, operatorActor) });
     process.stdout.write("work socket started\n");
+    diskLook = startDiskLook(disk);
     handovers = startHandoverFollower(cp, stateDir);
     // #1037 — only where the canonical claim is configured: reattaching is that claim's sequel.
     if (canonicalSessions !== null) {

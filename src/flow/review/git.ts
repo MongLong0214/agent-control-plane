@@ -5,6 +5,7 @@ import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 
+import { withoutCredentials } from "../../core/daemon-credentials.ts";
 import { projectPath } from "../project-path.ts";
 
 /**
@@ -21,10 +22,10 @@ const PLAIN = [
   "-c", "diff.relative=false", "-c", "color.ui=false",
 ];
 
-/** The daemon's environment without what would point git or a child at another repository or at ACP's live state. */
+/** The daemon's environment without its credentials and what would point git or a child at another repository or at ACP's live state. */
 export const cleanEnv = (extra: Record<string, string> = {}): Record<string, string> => {
   const env: Record<string, string> = {};
-  for (const [name, value] of Object.entries(process.env)) {
+  for (const [name, value] of Object.entries(withoutCredentials(process.env))) {
     if (value === undefined || name.startsWith("GIT_") || name.startsWith("ACP_")) continue;
     env[name] = value;
   }
