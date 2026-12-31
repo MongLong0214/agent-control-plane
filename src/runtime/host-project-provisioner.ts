@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { z } from 'zod';
 import { join } from 'node:path';
+import { signingKey } from '../core/daemon-credentials.ts';
 import type { CanonicalCeoBuzzRoute } from '../outbox/ceo-buzz-signer.ts';
 import { ctoRefusalOfStderr } from '../cto/one-cto-per-project.ts';
 import { formatHostProvisionerReason, readHostProvisionerReason, type HostProvisionerReason } from './host-provisioner-reason.ts';
@@ -89,7 +90,8 @@ export class ExecFileHostProjectProvisioner implements HostProjectProvisioner {
     if ('mode' in allocation && operation !== 'ensure-buzz') return Promise.reject(new Error('CEO signer allocation requires ensure-buzz'));
     return new Promise((resolve, reject) => {
       const child = execFile(process.execPath, [this.script], { timeout: this.timeoutMs, maxBuffer: 2_000_000,
-        env: { ...process.env, HOME: this.home, ACP_STATE_DIR: this.stateDir, ACP_HOST_DATABASE_PATH: this.databasePath }, killSignal: 'SIGKILL' }, (error, stdout, stderr) => {
+        // It signs a room's roles with the daemon's key: one of the two programs that get it, with the buzz CLI.
+        env: { ...process.env, BUZZ_PRIVATE_KEY: signingKey(), HOME: this.home, ACP_STATE_DIR: this.stateDir, ACP_HOST_DATABASE_PATH: this.databasePath }, killSignal: 'SIGKILL' }, (error, stdout, stderr) => {
         if (error) {
           if ('mode' in allocation) {
             try {

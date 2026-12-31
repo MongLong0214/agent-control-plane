@@ -6,6 +6,7 @@ import { currentCanonicalCeoBuzzRoute, daemonBuzzSigner, isBuzzRecipientRefusal,
 import { MessageKind } from "../outbox/envelope.ts";
 
 import type { Clock } from "../core/clock.ts";
+import { signingKey } from "../core/daemon-credentials.ts";
 import { type Decision, acpError, allow, deny, isAcpError } from "../core/errors.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
 import type { AuditLog } from "../db/audit.ts";
@@ -144,8 +145,8 @@ const purposeSubject = (purpose: string): string | null => {
 /**
  * Real transport over the `buzz` CLI.
  *
- * The relay credential lives in the daemon's environment and is never forwarded to an
- * agent session or a verification subprocess (§33.3).
+ * The relay credential is held in the daemon's memory (`daemon-credentials.ts`) and is given to
+ * the `buzz` CLI alone, never to an agent session or a verification subprocess (§33.3).
  *
  * Every argv here is pinned by `tests/unit/buzz-cli-surface.test.ts` against the surface
  * the installed CLI actually exposes. The previous implementation passed `--json` to
@@ -155,7 +156,7 @@ const purposeSubject = (purpose: string): string | null => {
  */
 export class BuzzCliTransport implements BuzzTransport {
   // Pin the same credential for readback and send, including across an awaited roster read.
-  private readonly signingKey = process.env["BUZZ_PRIVATE_KEY"];
+  private readonly signingKey = signingKey();
   #environment(): NodeJS.ProcessEnv { return { ...process.env, BUZZ_PRIVATE_KEY: this.signingKey ?? "" }; }
 
   signer(): string | null {
