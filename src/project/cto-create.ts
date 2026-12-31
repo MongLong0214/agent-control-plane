@@ -37,7 +37,7 @@ export interface CtoCreateIo {
   stateDir: string;
   databasePath: string;
   env: NodeJS.ProcessEnv;
-  /** The project of the engine's project item this runs for, whatever the file names: its CTO is the one made. */
+  /** The project of the engine's project item this runs for, by its id, whatever the file names: its CTO is the one made. */
   project?: string;
 }
 
@@ -99,7 +99,11 @@ export const createCto = async (file: ProjectFile, notes: string, io: CtoCreateI
 
     // The project, by id or name, and everything that refuses: all of it before anything is registered or made.
     const ref = io.project ?? file.project ?? file.name;
-    const projects = db.all<{ project_id: string }>("SELECT project_id FROM projects WHERE (project_id = ? OR name = ?) AND retired_at IS NULL", [ref, ref]);
+    // The engine's item names its project by id, and only as that: one not there, or retired meanwhile, makes nothing.
+    const projects = io.project !== undefined
+      ? db.all<{ project_id: string }>("SELECT project_id FROM projects WHERE project_id = ? AND retired_at IS NULL", [io.project])
+      : db.all<{ project_id: string }>("SELECT project_id FROM projects WHERE (project_id = ? OR name = ?) AND retired_at IS NULL", [ref, ref]);
+    if (io.project !== undefined && projects.length === 0) throw new StepFailed(`project ${io.project}, whose item this run is for, is not there or was retired; nothing was changed`);
     if (projects.length > 1) throw new StepFailed(`${projects.length} projects answer to ${ref}: ${projects.map((one) => one.project_id).join(", ")}; name one by its id in project:`);
     const known = projects[0]?.project_id ?? null;
     const row = db.get<RepositoryRow>("SELECT repository_id, checkout_path, project_id FROM repositories WHERE lower(identity) = lower(?) AND retired_at IS NULL", [identity]);
@@ -199,17 +203,19 @@ export const createCto = async (file: ProjectFile, notes: string, io: CtoCreateI
       buzz(["users", "set-profile", "--name", `cto-${label}`]);
       say(`identity: ${identityName} ${pubkey} admitted at the relay`);
 
-      // The room: named after the project, found by this key's membership.
-      const ours = (): Room[] => {
-        const rooms = buzz(["channels", "search", "--query", label, "--exact"]);
+      // The room: found by its name and this key's membership. One this key already holds under the project's id, as rooms
+      // were named before, is the one; else one named after the repository.
+      const ours = (name: string): Room[] => {
+        const rooms = buzz(["channels", "search", "--query", name, "--exact"]);
         if (!Array.isArray(rooms)) throw new StepFailed("buzz channels search did not answer with a list");
-        return (rooms as Room[]).filter((room) => room.name === label
+        return (rooms as Room[]).filter((room) => room.name === name
           && (buzz(["channels", "members", "--channel", roomIdOf(room)]) as Member[]).some((member) => member.pubkey === pubkey));
       };
-      let rooms = ours();
+      let rooms = ours(projectId);
+      if (rooms.length === 0 && label !== projectId) rooms = ours(label);
       if (rooms.length === 0) {
         buzz(["channels", "create", "--name", label, "--type", "stream", "--visibility", "private"]);
-        rooms = ours();
+        rooms = ours(label);
         say(`room: made ${label}`);
       }
       if (rooms.length !== 1) throw new StepFailed(`${identityName} is in ${rooms.length} rooms named ${label}: ${rooms.map(roomIdOf).join(", ")}; archive all but one`);
@@ -289,9 +295,13 @@ export const createCto = async (file: ProjectFile, notes: string, io: CtoCreateI
       say(`done: ${projectId}'s CTO`);
     };
 
-    // The notes for the new CTO alone.
+    // The notes for the new CTO alone. Once a CTO is there they are its own, and never replaced.
     const notesFile = join(stateDir, "projects", projectId, "private-notes.md");
-    if (notes !== "" && (!existsSync(notesFile) || readFileSync(notesFile, "utf8") !== `${notes}\n`)) writeWhole(notesFile, `${notes}\n`);
+    const heldNotes = existsSync(notesFile) ? readFileSync(notesFile, "utf8") : null;
+    if (notes !== "" && heldNotes !== `${notes}\n`) {
+      if (heldNotes !== null && entitlement) throw new StepFailed(`${projectId}'s CTO has other notes in ${notesFile}, and they are never replaced; they were left as they are`);
+      writeWhole(notesFile, `${notes}\n`);
+    }
 
     // The binding: the conversation that is this project's CTO, its identity and its room.
     if (!entitlement) {

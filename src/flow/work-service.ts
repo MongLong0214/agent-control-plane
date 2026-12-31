@@ -128,6 +128,12 @@ export class WorkService {
         if (ref === undefined) return deny(ReasonCode.INVALID_ARGUMENT, "project: work add needs a project");
         const project = this.#project(ref, p["flow"] === "project");
         if (!project.allowed && !(p["flow"] === "project" && project.reasonCode === ReasonCode.NOT_FOUND)) return project;
+        // A new project is not made in one that is there: only one an earlier try registered, with no repository or CTO yet.
+        if (p["flow"] === "project" && project.allowed && (this.#db.get("SELECT 1 FROM repositories WHERE project_id = ? AND retired_at IS NULL", [project.value])
+          || this.#db.get("SELECT 1 FROM canonical_session_entitlements WHERE project_id = ?", [project.value])
+          || this.#db.get("SELECT 1 FROM assignments WHERE role_key = ? AND status = 'ACTIVE'", [`PRIMARY_CTO:${project.value}`]))) {
+          return deny(ReasonCode.CONFLICT, `project ${ref} (${project.value}) is there already, with a repository or a CTO: give the new project another title, or add work to this one with work add --project ${project.value}`);
+        }
         let repositoryId: string | undefined;
         if (p["repo"] !== undefined) {
           const repo = this.#repository(p["repo"] as string);
