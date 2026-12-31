@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, describe, expect, expectTypeOf, it, vi } from "vitest";
 
@@ -172,51 +172,31 @@ describe("ACP's disk module only looks", () => {
     expect({ files: snapshot(parent), worktrees: gitSync(checkout, ["worktree", "list", "--porcelain"]) }).toEqual(before);
   });
 
-  it("looks at a registered place only where git answers it as its own, and repeats what the project wrote, unchecked", async () => {
+  // A reused worktree path, a registered folder inside another repository, a link on the way to a named path and settings that
+  // do not read are the reproductions tests/disk-ownership.mjs, disk-checkout-root.mjs, disk-link-scan.mjs, disk-current-settings.mjs.
+  it("repeats what the project wrote, unchecked, and names a worktree's folders as they are", async () => {
     const checkout = realpathSync(makeRepo({ ".gitignore": "cache/\n" }));
-    const other = realpathSync(tempDir("acp-disk-other-"));
-    writeFiles(other, { "renders/clip": "x".repeat(262_144) });
     writeFiles(checkout, {
-      ".agent-control-plane/work.yaml": "clean: [cache, shared/renders, link, ../elsewhere, missing]\n",
+      ".agent-control-plane/work.yaml": "clean: [cache, link, ../elsewhere, missing]\n",
       "cache/data": "made again\n", "art\t2026/file": "x\n", "frames\nold/file": "y\n",
     });
-    symlinkSync(other, join(checkout, "shared"));
     symlinkSync(join(checkout, "cache"), join(checkout, "link"));
-    const beside = realpathSync(tempDir("acp-disk-beside-"));
-    // A worktree is looked at; one whose path another repository took is not, and that is said.
-    const worktree = join(beside, "wt");
+    const worktree = join(realpathSync(tempDir("acp-disk-beside-")), "wt");
     gitSync(checkout, ["worktree", "add", "-q", "--detach", worktree]);
     writeFiles(worktree, { "cache/data": "x".repeat(1_000_000) });
-    const job = join(beside, "job");
-    gitSync(checkout, ["worktree", "add", "-q", "--detach", job]);
-    renameSync(job, `${job}-moved`);
-    gitSync(beside, ["init", "-q", job]);
-    writeFiles(job, { "cache/only.blend": "x".repeat(2_000_000) });
-    // A registered folder that lost its git and lies inside another repository.
-    const outer = realpathSync(makeRepo({ ".gitignore": "lost/\n", "personal/archive": "another project's\n" }));
-    writeFiles(outer, { "lost/cache/data": "x\n" });
 
     const w = world(checkout);
-    w.register("r2", join(outer, "lost"), "p2");
-    const view = await w.made().show();
-    const shown = project(view);
+    const shown = project(await w.made().show());
     expect(shown.named).toEqual([
       { path: join(checkout, "cache"), bytes: expect.any(Number) as unknown, note: null },
-      { path: join(checkout, "shared/renders"), bytes: null, note: LINKED },
       { path: join(checkout, "link"), bytes: null, note: LINKED },
       { path: "../elsewhere", bytes: null, note: "outside the checkout, not measured" },
       { path: join(checkout, "missing"), bytes: null, note: "not there" },
     ]);
-    expect(w.commands.filter((command) => command.includes(other) || command.includes("shared"))).toEqual([]);
     // Names as they are, tab and line break included; no .git, no link.
     expect(shown.largest.map((folder) => folder.path).sort()).toEqual(
       [".agent-control-plane", "art\t2026", "cache", "frames\nold"].map((name) => join(checkout, name)).concat(join(worktree, "cache")).sort());
-    expect(shown.skipped).toEqual([{ path: job, bytes: null, note: expect.stringContaining("git there answers another repository") as unknown }]);
-    expect(project(view, "p2")).toEqual({ projectId: "p2", largest: [], named: [], skipped: [{ path: join(outer, "lost"), bytes: null, note: `git there answers ${outer} as its top level` }] });
-
-    // Only what the settings say now: a work.yaml that does not parse names nothing.
-    writeFileSync(join(checkout, ".agent-control-plane/work.yaml"), "clean: [\n");
-    expect(project(await w.made().show()).named).toEqual([]);
+    expect(shown.skipped).toEqual([]);
   });
 
   it("warns once about the least free space, about the folders there only, and not while any disk item is open", async () => {
