@@ -105,7 +105,8 @@ const DROP_CREDENTIALS = `unset -v $(env | sed -n 's/=.*//p' | grep -E '${CREDEN
  * In the session's checkout, before claude: CommitLore's hooks, and the gate that lets no commit of source pass without a record
  * (scripts/commitlore-gate.sh). The launch goes on whatever becomes of it.
  */
-const commitGate = (stateDir: string): string => `/bin/sh ${shellQuoted(join(stateDir, "current", "scripts", "commitlore-gate.sh"))} install . </dev/null || true\n`;
+const commitGate = (stateDir: string, cwd: string): string =>
+  `/bin/sh ${shellQuoted(join(stateDir, "current", "scripts", "commitlore-gate.sh"))} install ${shellQuoted(cwd)} </dev/null || true\n`;
 
 /**
  * The script a CTO's tmux window runs, the same for `cto create` and `cto relaunch`: `record` is what a later relaunch reads
@@ -130,7 +131,7 @@ export const ctoLauncherScript = (input: {
     `export ACP_PROJECT_ID=${shellQuoted(input.projectId)}\n` +
     (input.configDir === "" ? "unset CLAUDE_CONFIG_DIR\n" : `export CLAUDE_CONFIG_DIR=${shellQuoted(input.configDir)}\n`) +
     (input.exports ?? []).map((line) => `${line}\n`).join("") +
-    `cd ${shellQuoted(input.cwd)} || exit 1\n${commitGate(input.stateDir)}${input.argv.map(shellQuoted).join(" ")}\n` +
+    `${commitGate(input.stateDir, input.cwd)}cd ${shellQuoted(input.cwd)} || exit 1\n${input.argv.map(shellQuoted).join(" ")}\n` +
     `status=$?\numask 077\nrecord=$(mktemp ${shellQuoted(`${exit}.XXXXXX`)}) && ` +
     `printf '{"launch":"%s","exitCode":%d,"at":%d}\\n' ${shellQuoted(input.launchId ?? "unknown")} "$status" "$(date +%s)" > "$record" && ` +
     `mv -f "$record" ${shellQuoted(exit)}\nexit "$status"\n`;
@@ -145,8 +146,8 @@ export const residentLauncherScript = (input: {
   stateDir: string; projectId: string; identity: string; cwd: string; userBin: string; argv: readonly string[]; launchId: string; exitRecord: string;
 }): string =>
   `#!/bin/sh\n${DROP_CREDENTIALS}export ACP_STATE_DIR=${shellQuoted(input.stateDir)}\nexport ACP_PROJECT_ID=${shellQuoted(input.projectId)}\n` +
-  `export BUZZ_IDENTITY=${shellQuoted(input.identity)}\ncd ${shellQuoted(input.cwd)} || exit 1\nexport PATH="$PATH":${shellQuoted(input.userBin)}\n` +
-  `${commitGate(input.stateDir)}${input.argv.map(shellQuoted).join(" ")}\nstatus=$?\numask 077\nrecord=$(mktemp ${shellQuoted(`${input.exitRecord}.XXXXXX`)}) && ` +
+  `export BUZZ_IDENTITY=${shellQuoted(input.identity)}\n${commitGate(input.stateDir, input.cwd)}cd ${shellQuoted(input.cwd)} || exit 1\nexport PATH="$PATH":${shellQuoted(input.userBin)}\n` +
+  `${input.argv.map(shellQuoted).join(" ")}\nstatus=$?\numask 077\nrecord=$(mktemp ${shellQuoted(`${input.exitRecord}.XXXXXX`)}) && ` +
   `printf '{"launch":"%s","exitCode":%d}\\n' ${shellQuoted(input.launchId)} "$status" > "$record" && mv -f "$record" ${shellQuoted(input.exitRecord)}\nexit "$status"\n`;
 
 /** The argv fragment that gives a launch its channel. */

@@ -18,6 +18,7 @@ MARK=acp:commitlore-gate
 if [ "${1:-}" = install ]; then
   self=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
   cd "${2:-.}" && hooks=$(git rev-parse --path-format=absolute --git-path hooks 2>/dev/null) || exit 0
+  PATH=$PATH:$HOME/.local/bin # a launch's PATH may lack it
   command -v commitlore >/dev/null 2>&1 || { echo "commitlore is not on PATH: no gate in $PWD" >&2; exit 0; }
   # Only .git is written: nothing in the working tree, no registration, no policy.
   grep -qs commitlore "$hooks/prepare-commit-msg" || commitlore init --mcp-scope none --no-agent-hooks --no-unattended >/dev/null 2>&1
