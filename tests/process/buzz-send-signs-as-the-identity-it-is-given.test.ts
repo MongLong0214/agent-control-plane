@@ -18,6 +18,7 @@ const send = (env: NodeJS.ProcessEnv): { status: number | null; stderr: string; 
   const keys = join(home, ".hermes", "bridge", "keys");
   mkdirSync(keys, { recursive: true });
   writeFileSync(join(keys, "cto-p.priv"), "key-of-cto-p\n");
+  writeFileSync(join(keys, "cto-p.v2.priv"), "key-of-cto-p.v2\n");
   const buzz = join(home, "buzz");
   const log = join(home, "signed-with");
   writeFileSync(buzz, `#!/bin/sh\ncat >/dev/null\nprintf %s "$BUZZ_PRIVATE_KEY" > "${log}"\necho '{"event_id":"e","mention_pubkeys":["${RECIPIENT}"]}'\n`, { mode: 0o700 });
@@ -29,6 +30,7 @@ const send = (env: NodeJS.ProcessEnv): { status: number | null; stderr: string; 
 describe("scripts/buzz-send.mjs", () => {
   it("signs with the key file of the identity a CTO's session names, or with the key it is given", () => {
     expect(send({ BUZZ_IDENTITY: "cto-p" })).toMatchObject({ status: 0, signedWith: "key-of-cto-p" });
+    expect(send({ BUZZ_IDENTITY: "cto-p.v2" })).toMatchObject({ status: 0, signedWith: "key-of-cto-p.v2" });
     expect(send({ BUZZ_IDENTITY: "cto-p", BUZZ_PRIVATE_KEY: "given" })).toMatchObject({ status: 0, signedWith: "given" });
   });
 

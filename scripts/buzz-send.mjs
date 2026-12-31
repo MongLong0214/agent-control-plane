@@ -70,7 +70,7 @@ const fail = (message) => {
 const signingKey = () => {
   const { BUZZ_PRIVATE_KEY: given, BUZZ_IDENTITY: identity } = process.env;
   if (given) return given;
-  if (!identity || !/^[\w-]+$/u.test(identity)) return null;
+  if (!identity || identity.includes("/")) return null;
   try {
     return readFileSync(join(homedir(), ".hermes", "bridge", "keys", `${identity}.priv`), "utf8").trim();
   } catch {
