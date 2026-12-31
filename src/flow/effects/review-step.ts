@@ -34,7 +34,7 @@ export const findingsText = (findings: readonly Finding[]): string | null => {
   const opinions = findings.filter((finding) => !finding.failed);
   const blocks = [
     ...(failed.length > 0 ? [[
-      "failed — each of these fails now; fix it and add the reproduction to the PR as a test:",
+      "failed — each of these fails now; fix it and add the reproduction to the PR as a test, at its own path (the next review runs the PR's file there in place of the old one):",
       ...failed.map((finding, at) => [
         `${at + 1}. ${finding.title}`,
         `   ${finding.detail}`,
