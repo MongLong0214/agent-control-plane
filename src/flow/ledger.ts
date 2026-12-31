@@ -643,7 +643,7 @@ export class WorkLedger {
       const engine = (vars[ENGINE_VARS_KEY] ?? {}) as Record<string, unknown>;
       const was = engine["seen"] as Partial<SeenHead> | undefined;
       if (was?.head === head && was.pull === pull) return;
-      const seen: SeenHead = { pull, head, at: this.#clock.nowIso() };
+      const seen: SeenHead = { pull, head, at: was?.head === head && was.at !== undefined ? was.at : this.#clock.nowIso() };
       this.#db.run("UPDATE work_items SET vars_json = ? WHERE id = ?", [JSON.stringify({ ...vars, [ENGINE_VARS_KEY]: { ...engine, seen } }), id]);
     });
   }
