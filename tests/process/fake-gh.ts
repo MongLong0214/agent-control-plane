@@ -133,7 +133,18 @@ export const answer = (gh: FakeGitHub, args: readonly string[]): GhResult => {
   const [first, second] = args;
   if (first === "api" && second === "graphql") {
     const query = option(args, "query") ?? "";
-    const pulls = gh.repositories[`${option(args, "owner")}/${option(args, "name")}`];
+    // As GitHub answers: a check has an id, and its steps are answered by that id alone.
+    const repo = `${option(args, "owner")}/${option(args, "name")}`;
+    const pulls = gh.repositories[repo]?.map((pull) => (pull.checks === null ? pull
+      : { ...pull, checks: pull.checks.map((check, at) => ({ ...(check as Record<string, unknown>), id: `${repo}/${pull.number}/${at}`, steps: undefined })) }));
+    const ids = /nodes\(ids: (\[[^\]]*\])\)/u.exec(query)?.[1];
+    if (ids !== undefined) {
+      const stepsOf = (id: string): unknown => {
+        const [, number, at] = /\/(\d+)\/(\d+)$/u.exec(id) ?? [];
+        return (gh.repositories[repo]?.find((one) => one.number === Number(number))?.checks?.[Number(at)] as { steps?: unknown } | undefined)?.steps ?? null;
+      };
+      return ok({ data: { repository: { id: repo }, nodes: (JSON.parse(ids) as string[]).map((id) => ({ id, steps: stepsOf(id) })) } });
+    }
     if (pulls === undefined) {
       return fail(1, "gh: Could not resolve to a Repository", JSON.stringify({ data: { repository: null }, errors: [{ type: "NOT_FOUND", path: ["repository"], message: "Could not resolve to a Repository" }] }));
     }
@@ -157,7 +168,7 @@ export const answer = (gh: FakeGitHub, args: readonly string[]): GhResult => {
       return ok({ data: { repository: { pullRequest: { headRefOid: pull.headRefOid, commits: { nodes: [{ commit: { oid: pull.commitOid ?? pull.headRefOid, statusCheckRollup: { contexts: contextsOf(gh, pull, after) } } }] } } } } });
     }
     const repository: Record<string, unknown> = {
-      open: { nodes: pulls.filter((pull) => pull.state === "OPEN").map((pull) => pullNode(gh, pull)) },
+      ...(query.includes("open: pullRequests") ? { open: { nodes: pulls.filter((pull) => pull.state === "OPEN").map((pull) => pullNode(gh, pull)) } } : {}),
       ...(query.includes("merged: pullRequests") ? { merged: mergedOf(gh, pulls, undefined) } : {}),
       ...(query.includes("config: object") ? { config: configTreeOf(files) } : {}),
     };
