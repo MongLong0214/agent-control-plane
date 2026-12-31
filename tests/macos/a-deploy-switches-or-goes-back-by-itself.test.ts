@@ -1,5 +1,6 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, readlinkSync, symlinkSync } from "node:fs";
-import { join } from "node:path";
+import Database from "better-sqlite3";
+import { existsSync, mkdirSync, readFileSync, readlinkSync, realpathSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { afterAll, afterEach, describe, expect, it } from "vitest";
@@ -7,91 +8,106 @@ import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { Db } from "../../src/db/database.ts";
 import { boundedSpawnSync } from "../helpers/bounded-sync-child.ts";
 import { cleanupTempDirs, commitAll, gitSync, makeRepo, tempDir, writeFiles } from "../helpers/fixtures.ts";
-import { stableFixtureBinDir } from "../helpers/stable-fixture-executable.ts";
+import { stableFixtureBinDir, stableFixtureExecutable } from "../helpers/stable-fixture-executable.ts";
 
 /**
- * scripts/deploy.sh against a stand-in launchd: one job, run from the generation the state folder's `current`
- * names. The generations are real `git archive` builds of a small repository whose daemon writes health.json and
- * listens on the work socket, and whose installer has the commands the script uses.
+ * scripts/deploy.sh with the real deploy/install-launchd.sh, against a stand-in launchd and Keychain. The generations
+ * are `git archive` builds of a small repository whose daemon holds the database and agentcpd.lock, makes its last
+ * write after launchd has let go of it, writes health.json and answers on the work socket.
  */
 
 afterAll(cleanupTempDirs);
 
-const script = fileURLToPath(new URL("../../scripts/deploy.sh", import.meta.url));
+const root = fileURLToPath(new URL("../..", import.meta.url));
+const script = join(root, "scripts", "deploy.sh");
+const SERVICE = "acp-test-service";
 
 const FAKES = stableFixtureBinDir({
+  // One job: loaded while $FAKE_LAUNCHD/loaded exists; it runs the generation the launcher names, as that generation's node.
   launchctl: `#!/bin/bash
 set -euo pipefail
-acp="$HOME/.agent-control-plane"; pidfile="$FAKE_LAUNCHD/pid"
-alive() { [ -s "$pidfile" ] && kill -0 "$(cat "$pidfile")" 2>/dev/null; }
+acp="$HOME/.agent-control-plane"; d="$FAKE_LAUNCHD"
+alive() { [ -s "$d/pid" ] && kill -0 "$(cat "$d/pid")" 2>/dev/null; }
+run() {
+  app=$(sed -n 's/^ACP_APP_ROOT=//p' "$acp/agentcpd-launch.sh")
+  (exec -a "$app/dist/bin/node" "$ACP_TEST_NODE" "$app/dist/daemon/agentcpd.js" </dev/null >>"$acp/agentcpd.out.log" 2>>"$acp/agentcpd.err.log") &
+  echo $! > "$d/pid"
+}
 case "$1" in
-  print) if alive; then echo "	pid = $(cat "$pidfile")"; fi ;;
-  kickstart)
-    alive && exit 0
-    gen="$(readlink "$acp/current")"
-    "$gen/dist/bin/node" "$gen/dist/daemon/agentcpd.js" </dev/null >>"$acp/agentcpd.out.log" 2>>"$acp/agentcpd.err.log" &
-    echo $! > "$pidfile" ;;
+  print) [ -e "$d/loaded" ] || exit 113; echo "state = running"; if alive; then echo "	pid = $(cat "$d/pid")"; fi ;;
+  bootstrap) touch "$d/loaded" ;;
+  kickstart) [ -e "$d/loaded" ] || exit 113; if [ "$2" = -k ] && alive; then kill "$(cat "$d/pid")"; fi; alive || run ;;
   bootout)
-    if alive; then pid="$(cat "$pidfile")"; kill "$pid"; while kill -0 "$pid" 2>/dev/null; do /bin/sleep 0.05; done; fi
-    rm -f "$pidfile" ;;
+    rm -f "$d/loaded"; if alive; then kill "$(cat "$d/pid")"; fi; rm -f "$d/pid"
+    if [ -n "\${FAKE_SIGNAL_ON_BOOTOUT:-}" ] && [ ! -e "$d/signalled" ]; then touch "$d/signalled"; kill -"$FAKE_SIGNAL_ON_BOOTOUT" "$DEPLOY_PID"; fi ;;
 esac
 `,
-  // A hundredth of each wait: the minute's check takes 0.6 s.
-  sleep: `#!/bin/bash
-exec /bin/sleep "$(awk -v s="$1" 'BEGIN { printf "%.3f", s / 100 }')"
+  security: `#!/bin/bash
+[ "$1" = find-generic-password ] && [ "$4" = "$ACP_TEST_KEYCHAIN" ] && echo "secret-$6" || exit 44
 `,
-  pnpm: "#!/bin/bash\nexit 0\n",
+  // A fiftieth of each wait: the minute's check takes 1.2 s.
+  sleep: `#!/bin/bash
+exec /bin/sleep "$(awk -v s="$1" 'BEGIN { printf "%.3f", s / 50 }')"
+`,
+  pnpm: `#!/bin/bash
+if [ "$1" = build ] && [ -n "\${FAKE_BUILD_FAILS:-}" ]; then echo "copying flows failed"; exit 1; fi
+`,
   gh: `#!/bin/bash
 echo '[{"status":"completed","conclusion":"success","workflowName":"project-ci"}]'
 `,
 });
+const NODE = stableFixtureExecutable("node", '#!/bin/bash\nexec "$ACP_TEST_NODE" "$@"\n');
+const CLAUDE = stableFixtureExecutable("claude", "#!/bin/bash\nexit 0\n");
 
-const INSTALLER = `#!/bin/bash
-set -euo pipefail
-case "$(command -v launchctl)" in /bin/*|/usr/bin/*|"") echo "the stand-in launchctl is not first on PATH" >&2; exit 3 ;; esac
-acp="$HOME/.agent-control-plane"; job="gui/$(id -u)/com.agentcontrolplane.agentcpd"
-command=$1; shift; root=; node=; start=1
-while [ $# -gt 0 ]; do case $1 in --app-root) root=$2; shift 2 ;; --node) node=$2; shift 2 ;; --no-start) start=0; shift ;; *) exit 2 ;; esac; done
-started() {
-  for _ in $(seq 1 200); do
-    pid=$(launchctl print "$job" | awk '/pid =/ { print $3 }')
-    [ -n "$pid" ] || return 1
-    [ "$(jq -r .pid "$acp/health.json" 2>/dev/null)" = "$pid" ] && return 0
-    /bin/sleep 0.05
-  done
-  return 1
-}
-case $command in
-  stop) launchctl bootout "$job" ;;
-  start) launchctl kickstart "$job"; started ;;
-  upgrade)
-    launchctl bootout "$job"
-    mkdir -p "$root/dist/bin"; ln -sfn "$node" "$root/dist/bin/node"; ln -sfn "$root" "$acp/current"
-    if [ "$start" = 1 ]; then launchctl kickstart "$job"; started; fi ;;
-esac
-`;
-
-/** Holds the database open, as the daemon does, so its WAL sidecars are there while it runs. */
-const DAEMON = `import { createServer } from "node:net";
-import { rmSync, writeFileSync } from "node:fs";
+const daemon = (integrity: boolean): string => `import { createServer } from "node:net";
+import { existsSync, rmSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 process.chdir(process.env.HOME + "/.agent-control-plane");
+writeFileSync("agentcpd.lock", String(process.pid));
 const db = new DatabaseSync("state.sqlite");
 db.prepare("SELECT count(*) FROM assignments").get();
 rmSync("agentcpd.work.sock", { force: true });
-const server = createServer().listen("agentcpd.work.sock", () => {
-  writeFileSync("health.json", JSON.stringify({ pid: process.pid, mode: "NORMAL", blockingFindings: [] }));
-  console.log(JSON.stringify({ started: { from: import.meta.url } }));
+const server = createServer((c) => c.once("data", () => c.end('{"allowed":true,"value":[]}\\n'))).listen("agentcpd.work.sock", () => {
+  writeFileSync("health.json", JSON.stringify({ pid: process.pid, mode: "NORMAL", blockingFindings: [], startStall: null, work: { integrityVerified: ${integrity} } }));
+  console.log(JSON.stringify({ started: { pid: process.pid } }));
+  if (existsSync(process.env.FAKE_LAUNCHD + "/dies")) setTimeout(() => process.exit(1), 500);
 });
-process.on("SIGTERM", () => server.close(() => { db.close(); process.exit(0); }));
+// launchd has let go of the job when this runs; the last write and the lock's release come after.
+process.on("SIGTERM", () => setTimeout(() => {
+  db.prepare("INSERT INTO stops (pid) VALUES (?)").run(process.pid);
+  db.close();
+  server.close();
+  rmSync("agentcpd.lock");
+  process.exit(0);
+}, 150));
 `;
 
+const AGENTCTL = `import { connect } from "node:net";
+process.chdir(process.env.HOME + "/.agent-control-plane");
+const c = connect("agentcpd.work.sock");
+c.on("connect", () => c.write('{"method":"work.list","params":{}}\\n'));
+c.on("data", (d) => process.exit(JSON.parse(String(d)).allowed ? 0 : 1));
+c.on("error", () => process.exit(1));
+setTimeout(() => process.exit(1), 5000);
+`;
+
+const FILES = {
+  "src/db/schema.sql": "CREATE TABLE t (x);\n",
+  "src/db/migrations.ts": "export const SCHEMA_VERSION = 64;\n",
+  "dist/daemon/agentcpd.js": daemon(true),
+  "dist/db/state-admin.js": "",
+  "dist/cli/agentctl.js": AGENTCTL,
+  ...Object.fromEntries(["install-launchd.sh", "render-launchd-plist.mjs", "com.agentcontrolplane.agentcpd.plist.template"]
+    .map((name) => [`deploy/${name}`, readFileSync(join(root, "deploy", name), "utf8")])),
+};
+
 interface Machine {
-  home: string;
   acp: string;
   source: string;
+  upstream: string;
   launchd: string;
   old: string;
+  next: string;
   env: NodeJS.ProcessEnv;
 }
 
@@ -119,74 +135,94 @@ afterEach(() => {
 
 const generation = (machine: Machine, sha: string): string => join(machine.acp, "runtime", `generation-${sha.slice(0, 8)}`);
 
-const launchctl = (machine: Machine, ...args: string[]): void => {
-  const result = boundedSpawnSync(join(FAKES, "launchctl"), args, { env: machine.env, encoding: "utf8" });
+const installer = (machine: Machine, gen: string, ...args: string[]): void => {
+  const result = boundedSpawnSync("/bin/bash", [join(gen, "deploy", "install-launchd.sh"), ...args, "--app-root", gen, "--keychain-service", SERVICE], {
+    // As it was installed: the Buzz Keychain from the environment, the claude CLI found on PATH.
+    env: { ...machine.env, PATH: `${dirname(CLAUDE)}:${machine.env["PATH"]}`, ACP_BUZZ_KEYCHAIN_SERVICE: "acp-test-buzz" },
+    encoding: "utf8",
+  });
   expect(result.status, result.stderr).toBe(0);
 };
 
-/** A machine serving the first commit of a repository whose next commit is `change`. */
-const machineServing = (change: Record<string, string>): Machine & { next: string } => {
-  const upstream = makeRepo({
-    "src/db/schema.sql": "CREATE TABLE t (x);\n",
-    "src/db/migrations.ts": "export const SCHEMA_VERSION = 64;\n",
-    "deploy/install-launchd.sh": INSTALLER,
-    "dist/daemon/agentcpd.js": DAEMON,
-    "dist/db/state-admin.js": "",
-    "dist/cli/agentctl.js": "",
-  }, "main");
+const archive = (machine: Machine, sha: string): string => {
+  const gen = generation(machine, sha);
+  mkdirSync(gen, { recursive: true });
+  boundedSpawnSync("/bin/bash", ["-c", `git -C "$1" archive "$2" | tar -x -C "$3"`, "-", machine.source, sha, gen], { encoding: "utf8" });
+  return gen;
+};
+
+/** The daemon launchd runs is the given generation's node, and health.json is that process's. */
+const servedBy = (machine: Machine, gen: string): boolean => {
+  const pid = livePid(machine);
+  if (pid === null || !existsSync(join(machine.acp, "health.json"))) return false;
+  const command = boundedSpawnSync("/bin/ps", ["-o", "command=", "-p", String(pid)], { encoding: "utf8" }).stdout.trim();
+  return command.startsWith(`${gen}/dist/bin/node `) &&
+    (JSON.parse(readFileSync(join(machine.acp, "health.json"), "utf8")) as { pid: number }).pid === pid;
+};
+
+/** A machine whose job serves the first commit of a repository, installed by its own installer; `change` is the next commit. */
+const machineServing = (change: Record<string, string>): Machine => {
+  const upstream = makeRepo(FILES, "main");
   const oldSha = gitSync(upstream, ["rev-parse", "HEAD"]);
   writeFiles(upstream, change);
   const next = commitAll(upstream, "next");
-  const home = tempDir("acp-deploy-home-");
-  const source = join(tempDir("acp-deploy-source-"), "checkout");
+  const home = realpathSync(tempDir("acp-deploy-home-"));
+  const source = join(realpathSync(tempDir("acp-deploy-source-")), "checkout");
   gitSync(home, ["clone", "-q", upstream, source]);
   const acp = join(home, ".agent-control-plane");
   mkdirSync(acp, { mode: 0o700 });
-  chmodSync(acp, 0o700);
   const launchd = tempDir("acp-deploy-launchd-");
-  const machine = {
-    home, acp, source, launchd, next, old: "",
-    env: {
-      ...process.env,
-      HOME: home,
-      PATH: `${FAKES}:${process.env["PATH"]}`,
-      FAKE_LAUNCHD: launchd,
-      ACP_DEPLOY_SOURCE: source,
-      ACP_DEPLOY_KEEP: undefined,
-      ACP_NODE_PATH: process.execPath,
-    },
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    HOME: home,
+    // No CLI of this machine is found: the installer pins only the stand-in claude, when its directory is on PATH.
+    PATH: `${FAKES}:/usr/bin:/bin:/usr/sbin:/sbin`,
+    FAKE_LAUNCHD: launchd,
+    ACP_TEST_NODE: process.execPath,
+    ACP_TEST_KEYCHAIN: SERVICE,
+    ACP_DEPLOY_SOURCE: source,
+    ACP_DEPLOY_KEEP: undefined,
+    ACP_NODE_PATH: undefined,
+    ACP_BUZZ_KEYCHAIN_SERVICE: undefined,
+    ACP_BUZZ_KEYCHAIN_ACCOUNT: undefined,
+    ACP_BUZZ_KEYCHAIN_IDENTITY: undefined,
   };
+  // The installer acts on launchd's job of this name: it must only ever reach the stand-ins.
+  const resolved = boundedSpawnSync("/bin/bash", ["-c", "command -v launchctl security sleep"], { env, encoding: "utf8" }).stdout.trim().split("\n");
+  expect(resolved).toEqual(["launchctl", "security", "sleep"].map((name) => join(FAKES, name)));
+  const machine: Machine = { acp, source, upstream, launchd, next, old: "", env };
   machines.push(machine);
-  machine.old = generation(machine, oldSha);
-  mkdirSync(join(machine.old, "dist", "bin"), { recursive: true });
-  boundedSpawnSync("/bin/bash", ["-c", `git -C "$1" archive "$2" | tar -x -C "$3"`, "-", source, oldSha, machine.old], { encoding: "utf8" });
-  symlinkSync(process.execPath, join(machine.old, "dist", "bin", "node"));
-  symlinkSync(machine.old, join(acp, "current"));
   new Db(join(acp, "state.sqlite")).close();
-  launchctl(machine, "kickstart", `gui/${process.getuid!()}/com.agentcontrolplane.agentcpd`);
-  for (let i = 0; i < 200 && !servedBy(machine, machine.old); i++) boundedSpawnSync("/bin/sleep", ["0.05"]);
+  const raw = new Database(join(acp, "state.sqlite"));
+  raw.exec("CREATE TABLE stops (pid INTEGER)");
+  raw.close();
+  machine.old = archive(machine, oldSha);
+  installer(machine, machine.old, "install", "--node", NODE);
   expect(servedBy(machine, machine.old)).toBe(true);
   return machine;
 };
 
-/** The daemon launchd runs is the given generation's, and health.json is that process's. */
-const servedBy = (machine: Machine, generationRoot: string): boolean => {
-  const pid = livePid(machine);
-  if (pid === null || !existsSync(join(machine.acp, "health.json"))) return false;
-  const command = boundedSpawnSync("/bin/ps", ["-o", "command=", "-p", String(pid)], { encoding: "utf8" }).stdout.trim();
-  return command.startsWith(`${generationRoot}/dist/bin/node `) &&
-    (JSON.parse(readFileSync(join(machine.acp, "health.json"), "utf8")) as { pid: number }).pid === pid;
+const deploy = (machine: Machine, mode: "prepare" | "switch", sha: string, env: NodeJS.ProcessEnv = {}) =>
+  boundedSpawnSync("/bin/bash", ["-c", 'export DEPLOY_PID=$$; exec /bin/bash "$0" "$1" "$2"', script, mode, sha], {
+    env: { ...machine.env, ...env },
+    encoding: "utf8",
+    timeout: 150_000,
+  });
+
+const prepared = (machine: Machine): Machine => {
+  const result = deploy(machine, "prepare", machine.next);
+  expect(result.status, result.stdout + result.stderr).toBe(0);
+  return machine;
 };
 
-const deploy = (machine: Machine, mode: "prepare" | "switch", sha: string) =>
-  boundedSpawnSync("/bin/bash", [script, mode, sha], { env: machine.env, encoding: "utf8", timeout: 50_000 });
+const stopped = (machine: Machine): string => join(machine.acp, "deploys", machine.next.slice(0, 8), "stopped", "state.sqlite");
+const launcher = (machine: Machine): string => readFileSync(join(machine.acp, "agentcpd-launch.sh"), "utf8");
 
-describe("scripts/deploy.sh", () => {
-  it("prepares and switches to the new generation, and keeps the stopped database", () => {
-    const machine = machineServing({ "README.md": "the next one\n" });
-    const prepared = deploy(machine, "prepare", machine.next);
-    expect(prepared.status, prepared.stdout + prepared.stderr).toBe(0);
-    expect(servedBy(machine, machine.old)).toBe(true);
+// 3 to 18 s each on a Mac; a slow runner takes several times that.
+describe("scripts/deploy.sh", { timeout: 180_000 }, () => {
+  it("switches to the new generation, and keeps the database as the old daemon left it, its last write included", () => {
+    const machine = prepared(machineServing({ "README.md": "the next one\n" }));
+    const oldPid = livePid(machine);
 
     const switched = deploy(machine, "switch", machine.next);
 
@@ -194,12 +230,43 @@ describe("scripts/deploy.sh", () => {
     expect(switched.stdout).toContain(`DEPLOYED ${machine.next.slice(0, 8)}`);
     expect(readlinkSync(join(machine.acp, "current"))).toBe(generation(machine, machine.next));
     expect(servedBy(machine, generation(machine, machine.next))).toBe(true);
-    expect(existsSync(join(machine.acp, "deploys", machine.next.slice(0, 8), "stopped", "state.sqlite"))).toBe(true);
+    const copy = new Database(stopped(machine), { readonly: true });
+    try {
+      expect(copy.prepare("SELECT pid FROM stops").all()).toEqual([{ pid: oldPid }]);
+    } finally {
+      copy.close();
+    }
+  });
+
+  it("installs the new generation with the job's own settings: its Keychain service, its Buzz Keychain, its pinned CLIs", () => {
+    const machine = prepared(machineServing({ "README.md": "the next one\n" }));
+    const before = launcher(machine);
+
+    const switched = deploy(machine, "switch", machine.next);
+
+    expect(switched.status, switched.stdout + switched.stderr).toBe(0);
+    const after = launcher(machine);
+    for (const line of [`ACP_KEYCHAIN_SERVICE=${SERVICE}`, "ACP_BUZZ_KEYCHAIN_SERVICE=acp-test-buzz", `ACP_RESOLVED_CLAUDE_BINARY=${CLAUDE}`]) {
+      expect(before).toContain(line);
+      expect(after).toContain(line);
+    }
+  });
+
+  it("refuses before anything stops when the job's launcher does not say how it is set up", () => {
+    const machine = prepared(machineServing({ "README.md": "the next one\n" }));
+    const path = join(machine.acp, "agentcpd-launch.sh");
+    writeFileSync(path, launcher(machine).replace(/^ACP_KEYCHAIN_SERVICE=.*\n/m, ""));
+    const before = livePid(machine);
+
+    const switched = deploy(machine, "switch", machine.next);
+
+    expect(switched.status).toBe(1);
+    expect(switched.stdout).toContain("does not say ACP_KEYCHAIN_SERVICE; nothing was stopped");
+    expect(livePid(machine)).toBe(before);
   });
 
   it("starts the old generation again by itself when the new one does not start", () => {
-    const machine = machineServing({ "dist/daemon/agentcpd.js": 'console.error("the new build does not start"); process.exit(1);\n' });
-    expect(deploy(machine, "prepare", machine.next).status).toBe(0);
+    const machine = prepared(machineServing({ "dist/daemon/agentcpd.js": 'console.error("the new build does not start"); process.exit(1);\n' }));
 
     const switched = deploy(machine, "switch", machine.next);
 
@@ -208,19 +275,77 @@ describe("scripts/deploy.sh", () => {
     expect(switched.stdout).toContain("the new build does not start");
     expect(readlinkSync(join(machine.acp, "current"))).toBe(machine.old);
     expect(servedBy(machine, machine.old)).toBe(true);
-    expect(existsSync(join(machine.acp, "deploys", machine.next.slice(0, 8), "stopped", "state.sqlite"))).toBe(true);
+    expect(existsSync(stopped(machine))).toBe(true);
+  });
+
+  it("goes back when the new generation runs but its database has not passed the integrity check", () => {
+    const machine = prepared(machineServing({ "dist/daemon/agentcpd.js": daemon(false) }));
+
+    const switched = deploy(machine, "switch", machine.next);
+
+    expect(switched.status, switched.stdout + switched.stderr).toBe(1);
+    expect(switched.stdout).toContain("the new generation does not serve");
+    expect(servedBy(machine, machine.old)).toBe(true);
+  });
+
+  it("exits 2 when the old generation, started again, does not hold", () => {
+    const machine = prepared(machineServing({ "dist/daemon/agentcpd.js": "process.exit(1);\n" }));
+    writeFileSync(join(machine.launchd, "dies"), "");
+
+    const switched = deploy(machine, "switch", machine.next);
+
+    expect(switched.status, switched.stdout + switched.stderr).toBe(2);
+    expect(switched.stdout).toContain("THE OLD GENERATION DOES NOT SERVE");
+  });
+
+  it.each(["TERM", "INT", "HUP"])("goes back on SIG%s between the stop and the end", (signal) => {
+    const machine = prepared(machineServing({ "README.md": "the next one\n" }));
+
+    const switched = deploy(machine, "switch", machine.next, { FAKE_SIGNAL_ON_BOOTOUT: signal });
+
+    expect(switched.status, switched.stdout + switched.stderr).toBe(1);
+    expect(switched.stdout).toContain(`stopped by SIG${signal}`);
+    expect(servedBy(machine, machine.old)).toBe(true);
+  });
+
+  it("takes up only a generation whose build finished", () => {
+    const machine = machineServing({ "README.md": "the next one\n" });
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const result = deploy(machine, "prepare", machine.next, { FAKE_BUILD_FAILS: "1" });
+      expect(result.status, result.stdout).toBe(1);
+      expect(result.stdout).toContain("the build failed");
+    }
+    expect(existsSync(generation(machine, machine.next))).toBe(false);
+  });
+
+  it("refuses a switch prepared while another generation served, before anything stops", () => {
+    const machine = prepared(machineServing({ "README.md": "the next one\n" }));
+    // Another update went out in between.
+    writeFiles(machine.upstream, { "README.md": "another one\n" });
+    const other = commitAll(machine.upstream, "another");
+    gitSync(machine.source, ["fetch", "-q", "origin"]);
+    const serving = archive(machine, other);
+    installer(machine, serving, "upgrade", "--node", NODE);
+    const before = livePid(machine);
+
+    const switched = deploy(machine, "switch", machine.next);
+
+    expect(switched.status).toBe(1);
+    expect(switched.stdout).toContain("was not prepared while");
+    expect(livePid(machine)).toBe(before);
+    expect(servedBy(machine, serving)).toBe(true);
   });
 
   it("refuses a change of the database's structure before anything stops", () => {
     const machine = machineServing({ "src/db/schema.sql": "CREATE TABLE t (x, y);\n" });
     const before = livePid(machine);
 
-    const prepared = deploy(machine, "prepare", machine.next);
+    const result = deploy(machine, "prepare", machine.next);
 
-    expect(prepared.status).toBe(1);
-    expect(prepared.stdout).toContain("the database's structure changed");
+    expect(result.status).toBe(1);
+    expect(result.stdout).toContain("the database's structure changed");
     expect(livePid(machine)).toBe(before);
-    expect(servedBy(machine, machine.old)).toBe(true);
     expect(existsSync(generation(machine, machine.next))).toBe(false);
   });
 });
