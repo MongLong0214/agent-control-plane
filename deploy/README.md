@@ -288,6 +288,7 @@ checkout keeps blocking startup until the checkout is restored.
 
 To go back to an earlier generation, `upgrade --app-root <that generation>`; when the database moved
 past what that generation opens, put back the copy of the stopped database the deployment kept first.
+Any generation's installer will do: it hands over to the installer of the generation it is given, which writes the launcher that daemon expects.
 
 `uninstall` removes only the LaunchAgent plist and launcher. It intentionally leaves the
 database and backups intact.

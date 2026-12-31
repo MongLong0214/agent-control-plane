@@ -6,7 +6,7 @@ import { currentCanonicalCeoBuzzRoute, daemonBuzzSigner, isBuzzRecipientRefusal,
 import { MessageKind } from "../outbox/envelope.ts";
 
 import type { Clock } from "../core/clock.ts";
-import { signingKey } from "../core/daemon-credentials.ts";
+import { credential } from "../core/daemon-credentials.ts";
 import { type Decision, acpError, allow, deny, isAcpError } from "../core/errors.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
 import type { AuditLog } from "../db/audit.ts";
@@ -156,7 +156,7 @@ const purposeSubject = (purpose: string): string | null => {
  */
 export class BuzzCliTransport implements BuzzTransport {
   // Pin the same credential for readback and send, including across an awaited roster read.
-  private readonly signingKey = signingKey();
+  private readonly signingKey = credential("BUZZ_PRIVATE_KEY");
   #environment(): NodeJS.ProcessEnv { return { ...process.env, BUZZ_PRIVATE_KEY: this.signingKey ?? "" }; }
 
   signer(): string | null {
