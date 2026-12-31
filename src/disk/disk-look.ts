@@ -51,7 +51,7 @@ const DISK_ITEM = "(substr(origin, 1, 5) = 'disk:' OR substr(origin, 1, 11) = 'd
 
 type Repo = { repository_id: string; checkout_path: string; project_id: string };
 /** A repository as git answers for it: its registered checkout and the worktrees that are its own. */
-type Place = { repo: Repo; checkout: string | null; roots: string[]; skipped: Folder[] };
+type Place = { repo: Repo; checkout: { path: string; real: string } | null; roots: string[]; skipped: Folder[] };
 
 const firstLine = (result: RunResult): string => (result.stderr.trim() || result.stdout.trim() || `exit ${String(result.code)}`).split("\n")[0]!;
 const top = (folders: Folder[]): Folder[] => folders.sort((a, b) => (b.bytes ?? -1) - (a.bytes ?? -1)).slice(0, LARGEST);
@@ -157,41 +157,42 @@ export class DiskLook {
    * as its top level and this repository's common directory. Every other registered checkout is looked at as its own.
    */
   async #places(): Promise<Place[]> {
-    const real = async (path: string): Promise<string> => (await this.#ports.realpath(path)) ?? normalize(path);
-    const checkouts = new Set(await Promise.all(this.#db.all<{ checkout_path: string }>("SELECT checkout_path FROM repositories WHERE retired_at IS NULL").map((row) => real(row.checkout_path))));
+    const checkouts = new Set(await Promise.all(this.#db.all<{ checkout_path: string }>("SELECT checkout_path FROM repositories WHERE retired_at IS NULL")
+      .map(async (row) => (await this.#ports.realpath(row.checkout_path)) ?? row.checkout_path)));
     const seen = new Set<string>();
     const places: Place[] = [];
     for (const repo of this.#repos()) {
       const place: Place = { repo, checkout: null, roots: [], skipped: [] };
       places.push(place);
-      const checkout = await this.#ports.realpath(repo.checkout_path);
-      const own = checkout === null ? "not readable" : await this.#where(checkout);
+      const real = await this.#ports.realpath(repo.checkout_path);
+      const own = real === null ? "not readable" : await this.#where(repo.checkout_path, real);
       if (typeof own === "string") {
         place.skipped.push({ path: repo.checkout_path, bytes: null, note: own });
         continue;
       }
-      place.checkout = checkout;
-      const listed = await this.#ports.run("worktrees", checkout!);
-      const paths = listed.stdout.split("\0").filter((field) => field.startsWith("worktree ")).map((field) => field.slice("worktree ".length));
-      for (const root of [checkout!, ...(await Promise.all(paths.map((path) => real(path))))]) {
-        if (seen.has(root) || (root !== checkout && checkouts.has(root))) continue;
-        const where = root === checkout ? own : await this.#where(root);
+      place.checkout = { path: repo.checkout_path, real: real! };
+      // Paths as they were registered or as git keeps them; compared by their real paths.
+      const listed = await this.#ports.run("worktrees", repo.checkout_path);
+      for (const root of [repo.checkout_path, ...listed.stdout.split("\0").filter((field) => field.startsWith("worktree ")).map((field) => field.slice(9))]) {
+        const at = root === repo.checkout_path ? real! : await this.#ports.realpath(root);
+        if (at === null || seen.has(at) || (at !== real && checkouts.has(at))) continue;
+        seen.add(at);
+        const where = at === real ? own : await this.#where(root, at);
         const note = typeof where === "string" ? where : where.common === own.common ? null : `git there answers another repository, ${where.common}`;
         if (note !== null) place.skipped.push({ path: root, bytes: null, note });
         else place.roots.push(root);
-        seen.add(root);
       }
     }
     return places;
   }
 
-  /** The top level and common directory git answers at `root`, the common one when the top level is `root` itself; else why not. */
-  async #where(root: string): Promise<{ common: string } | string> {
+  /** The common directory git answers at `root` when it answers `real`, root's real path, as its top level; else why not. */
+  async #where(root: string, real: string): Promise<{ common: string } | string> {
     const read = await this.#ports.run("where", root);
     const [level, common] = read.stdout.split("\n");
     if (read.code !== 0 || !level || !common) return `git cannot read it: ${firstLine(read)}`;
     const answered = (await this.#ports.realpath(level)) ?? level;
-    return answered === root ? { common: (await this.#ports.realpath(common)) ?? common } : `git there answers ${answered} as its top level`;
+    return answered === real ? { common: (await this.#ports.realpath(common)) ?? common } : `git there answers ${answered} as its top level`;
   }
 
   /** The direct sub-folders of `root`, its `.git` apart, each with its size. */
@@ -208,13 +209,13 @@ export class DiskLook {
   }
 
   /** A `clean:` path as the project wrote it, measured only when it is where it says, inside the checkout and not through a link. */
-  async #named(checkout: string, given: string): Promise<Folder> {
-    const path = normalize(join(checkout, given));
-    const rel = relative(checkout, path);
+  async #named(checkout: { path: string; real: string }, given: string): Promise<Folder> {
+    const path = normalize(join(checkout.path, given));
+    const rel = relative(checkout.path, path);
     if (isAbsolute(given) || rel === "" || rel === ".." || rel.startsWith(`..${sep}`)) return { path: given, bytes: null, note: "outside the checkout, not measured" };
     const real = await this.#ports.realpath(path);
     if (real === null) return { path, bytes: null, note: "not there" };
-    if (real !== path) return { path, bytes: null, note: "a symbolic link or reached through one, not measured" };
+    if (real !== join(checkout.real, rel)) return { path, bytes: null, note: "a symbolic link or reached through one, not measured" };
     return { path, bytes: await this.#size(path), note: null };
   }
 
