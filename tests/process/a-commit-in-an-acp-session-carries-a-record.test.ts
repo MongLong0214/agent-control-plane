@@ -1,4 +1,4 @@
-import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -42,10 +42,25 @@ describe("scripts/commitlore-gate.sh", () => {
     const refused = commit("rows", WHY);
     expect(refused.status).toBe(1);
     expect(refused.stderr).toContain("changes 21 lines of source and carries no record");
-    for (const empty of ["Warn:", "Warn:   ", "Record-Id: r-123456789abc"]) expect(commit(`rows\n\n${empty}`, WHY).status, empty).toBe(1);
+    for (const none of ["rows\n\nWarn:", "rows\n\nWarn:   ", "rows\n\nRecord-Id: r-123456789abc", "Warn: before a deletion", "rows\n\nIt prints\nWarn: low disk",
+      "rows\n\nWarn: low disk\n\nis what it prints"]) expect(commit(none, WHY).status, none).toBe(1);
     expect(git(["rev-parse", "--verify", "-q", "HEAD"]).status).toBe(1);
     // The record stands where CommitLore wrote it, whatever paragraph follows.
     expect(commit("rows\n\nWarn: ids start at one\nRecord-Id: r-123456789abc\n\nCo-authored-by: A <a@example.invalid>").status).toBe(0);
+    write("src/b.ts", rows(21));
+    expect(commit("more\n\nWarn:\n  ids start at one").status).toBe(0);
+  });
+
+  it("counts source whatever .gitattributes says of showing it, and what is committed while a rebase stands still", () => {
+    const { dir, git, write, commit } = checkout();
+    write(".gitattributes", "src/** -diff\n");
+    expect(commit("attributes", WHY).status).toBe(0);
+    write("src/a.ts", rows(30));
+    expect(commit("rows", WHY).status).toBe(1);
+    git(["reset", "-q", "--hard"]);
+    mkdirSync(join(dir, ".git", "rebase-merge"));
+    write("src/a.ts", rows(30));
+    expect(commit("rows", WHY).status).toBe(1);
   });
 
   it("takes a reason in place of a record for a small change, tests and documents, and nothing without either", () => {
@@ -79,6 +94,12 @@ describe("scripts/commitlore-gate.sh", () => {
     write("src/a.ts", rows(30));
     expect(commit("rows\n\nWarn: ids start at one").status).toBe(0);
     expect(commit("number the rows", WHY, ["--amend"]).status).toBe(1);
+    write("src/a.ts", rows(31));
+    expect(commit("number the rows", WHY, ["--amend"]).status).toBe(1);
+    git(["reset", "-q", "--hard"]);
+    // Time passes: an empty commit is no amended one.
+    expect(commit("again", { ...WHY, GIT_AUTHOR_DATE: "2027-01-01T00:00:00Z" }, ["--allow-empty"]).status).toBe(0);
+    git(["reset", "-q", "--hard", "HEAD^"]);
     expect(git(["log", "-1", "--format=%B"]).stdout).toContain("Warn: ids start at one");
   });
 
@@ -97,38 +118,55 @@ describe("scripts/commitlore-gate.sh", () => {
 });
 
 describe("a new project's checkout", () => {
-  /** What CommitLore's `init` puts into .git, as far as the gate meets it: its commit-msg hook calls the chained one first. */
-  const fake = (dir: string, body: string): string => {
-    const file = join(dir, "commitlore");
+  /** What CommitLore's `init` puts where git's hooks are: it keeps a commit-msg hook it finds and calls it first. */
+  const INIT = `[ "$1" = init ] || exit 2
+h=$(git rev-parse --git-path hooks)
+[ ! -e "$h/commit-msg" ] || mv "$h/commit-msg" "$h/commit-msg.commitlore-chained"
+printf '#!/bin/sh\\n' > "$h/prepare-commit-msg"
+printf '#!/bin/sh\\n"\${0%%/*}/commit-msg.commitlore-chained" "$@" || exit $?\\n' > "$h/commit-msg"
+chmod 755 "$h/prepare-commit-msg" "$h/commit-msg"; exit 1`;
+  const commitlore = (body: string): string => {
+    const file = join(tempDir("acp-gate-bin-"), "commitlore");
     writeFileSync(file, `#!/bin/sh\n${body}\n`, { mode: 0o755 });
     return file;
   };
-  const INIT = `[ "$1" = init ] || exit 2
-printf '#!/bin/sh\\n' > .git/hooks/prepare-commit-msg
-printf '#!/bin/sh\\n"\${0%%/*}/commit-msg.commitlore-chained" "$@" || exit $?\\n' > .git/hooks/commit-msg
-chmod 755 .git/hooks/prepare-commit-msg .git/hooks/commit-msg; exit 1`;
-
-  it("gets CommitLore's hooks and the gate behind them, once", () => {
-    const { dir, write, commit } = checkout(false);
+  const install = (dir: string, program: string): string => {
     const said: string[] = [];
-    const io = { run: exec, say: (line: string) => void said.push(line) };
-    installCommitGate(dir, fake(tempDir("acp-gate-bin-"), INIT), io);
-    installCommitGate(dir, "/nowhere/commitlore", io);
-    expect(said).toEqual(["commitlore: set up; a commit of source needs a record", "commitlore: a commit-msg hook is there, left as it is"]);
-    write("src/a.ts", rows(21));
-    expect(commit("rows", WHY).status).toBe(1);
-    expect(commit("rows\n\nWarn: ids start at one").status).toBe(0);
+    installCommitGate(dir, program, { run: exec, say: (line) => void said.push(line) });
+    return said.join("\n");
+  };
+
+  it("gets the gate and CommitLore's hooks before it, once, where git keeps this checkout's hooks", () => {
+    for (const path of [null, ".git/custom-hooks"]) {
+      const { dir, git, write, commit } = checkout(false);
+      if (path !== null) { git(["config", "core.hooksPath", path]); }
+      expect(install(dir, commitlore(INIT))).toBe("commitlore: set up; a commit of source needs a record");
+      expect(install(dir, "/nowhere/commitlore")).toBe("commitlore: set up");
+      write("src/a.ts", rows(21));
+      expect(commit("rows", WHY).status).toBe(1);
+      expect(commit("rows\n\nWarn: ids start at one").status).toBe(0);
+    }
   });
 
-  it("goes on without them when CommitLore cannot set them up, which is said, and keeps a hook that is there", () => {
-    const { dir } = checkout(false);
-    const said: string[] = [];
-    const io = { run: exec, say: (line: string) => void said.push(line) };
-    installCommitGate(dir, "/nowhere/commitlore", io);
-    expect(said[0]).toContain("commitlore: not set up (/nowhere/commitlore was not found)");
-    expect(existsSync(join(dir, ".git/hooks/commit-msg.commitlore-chained"))).toBe(false);
+  it("goes on when something fails, which is said, and is finished by the next run", () => {
+    const { dir, write, commit } = checkout(false);
+    expect(install(dir, "/nowhere/commitlore")).toContain("CommitLore's hooks, which write it in, are not there (/nowhere/commitlore was not found)");
+    write("src/a.ts", rows(21));
+    expect(commit("rows", WHY).status).toBe(1);
+    expect(install(dir, commitlore(INIT))).toBe("commitlore: set up; a commit of source needs a record");
+    const other = checkout(false);
+    rmSync(join(other.dir, ".git", "hooks"), { recursive: true });
+    writeFileSync(join(other.dir, ".git", "hooks"), "");
+    expect(install(other.dir, commitlore(INIT))).toContain("commitlore: not set up (");
+  });
+
+  it("leaves a hook that is there, and hooks that others may share", () => {
+    const { dir, git } = checkout(false);
     writeFileSync(join(dir, ".git/hooks/commit-msg"), "#!/bin/sh\n# theirs\n");
-    installCommitGate(dir, fake(tempDir("acp-gate-bin-"), INIT), io);
+    expect(install(dir, commitlore(INIT))).toBe("commitlore: a commit-msg hook is there, left as it is");
     expect(readFileSync(join(dir, ".git/hooks/commit-msg"), "utf8")).toContain("# theirs");
+    git(["config", "core.hooksPath", ".githooks"]);
+    expect(install(dir, commitlore(INIT))).toContain("which others may share");
+    expect(existsSync(join(dir, ".githooks"))).toBe(false);
   });
 });
