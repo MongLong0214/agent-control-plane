@@ -277,6 +277,12 @@ describe("scripts/deploy.sh", { timeout: 180_000 }, () => {
     expect(existsSync(stopped(machine))).toBe(true);
   });
 
+  it("goes back from a database that failed its integrity check, and exits 2 when the old generation does not hold", () => {
+    const run = boundedSpawnSync("/bin/bash", ["tests/macos/deploy-readiness.sh"], { cwd: root, encoding: "utf8", timeout: 120_000 });
+
+    expect(run.status, run.stdout + run.stderr).toBe(0);
+  });
+
   it.each(["TERM", "INT", "HUP"])("goes back on SIG%s between the stop and the end", (signal) => {
     const machine = prepared(machineServing({ "README.md": "the next one\n" }));
 
