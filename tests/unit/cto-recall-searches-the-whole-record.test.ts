@@ -96,7 +96,8 @@ describe("agentctl cto recall", () => {
     const who = (line: number): string | undefined => found.find((row) => row.id === `11111111:${line}`)?.who;
     expect(who(1)).toBe("system");
     expect(who(2)).toBe("owner");
-    expect(who(3)).toBe("owner");
+    // Without an origin nothing tells the owner's words from text something else handed in.
+    expect(who(3)).toBe("unsure");
     expect(who(4)).toBe("owner");
     expect(who(5)).toBeUndefined(); // the same message shown again
     expect(who(6)).toBe("ceo");
@@ -121,7 +122,7 @@ describe("agentctl cto recall", () => {
     expect(found[0]!.id).toBe("11111111:17");
 
     const narrowed = rows((await recall(w, ["zebra", "--who", "owner,ceo"])).out);
-    expect(narrowed.map((row) => row.who).sort()).toEqual(["ceo", "owner", "owner", "owner", "owner"]);
+    expect(narrowed.map((row) => row.who).sort()).toEqual(["ceo", "owner", "owner", "owner"]);
   });
 
   it("finds a predecessor's subagent through cto_handovers and reads its row; the project's folder adds the conversations before any record", async () => {

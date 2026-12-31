@@ -5,7 +5,7 @@ import { afterAll, describe, expect, it } from "vitest";
 
 import { buildHandover } from "../../src/cto/handover-facts.ts";
 import { resumeNotice } from "../../src/cto/handover-resume.ts";
-import { betweenTurns, parseTranscript, parseTranscriptLines } from "../../src/cto/handover-transcript.ts";
+import { UNSURE_WHO, betweenTurns, parseTranscript, parseTranscriptLines } from "../../src/cto/handover-transcript.ts";
 import { unreadOwnerMessages } from "../../src/cto/handover-unread.ts";
 import { at, channel, notification, owner, said, tool, transcriptLines, type Entry } from "../helpers/claude-transcript.ts";
 import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
@@ -69,9 +69,10 @@ describe("D6 what the owner typed and the process never took in", () => {
       waiting(ms(3000)), dequeued(ms(3000)), typed(ms(3000), "yes"), said(ms(4000), "Updated B.")];
     expect(unreadOwnerMessages(lines(again), "p")).toEqual([]);
     expect(parseTranscriptLines(lines(again), "p").owner.map((m) => m.text)).toEqual(["yes", "yes"]);
-    // An owner's entry without an origin (as the transcript reader counts it) takes in its wait too.
-    expect(unreadOwnerMessages(lines([waiting(ms(1000)), dequeued(ms(2000)),
-      { type: "user", timestamp: ms(2000), message: { role: "user", content: "What is 1+1?" } }, said(ms(3000), "2")]), "p")).toEqual([]);
+    // An entry without an origin may not be the owner's: it takes in no wait, which stays named, and is shown as unsure.
+    const plain = [waiting(ms(1000)), dequeued(ms(2000)), { type: "user", timestamp: ms(2000), message: { role: "user", content: "What is 1+1?" } }, said(ms(3000), "2")];
+    expect(unreadOwnerMessages(lines(plain), "p")).toEqual([{ at: ms(1000) }]);
+    expect(parseTranscriptLines(lines(plain), "p").owner).toMatchObject([{ text: "What is 1+1?", unsure: true }]);
   });
 
   it("is named among what is open now in the first file at a switch, and in the owner's side file", async () => {
@@ -215,7 +216,7 @@ describe("D7 a CTO resumed in the same conversation", () => {
     const answered = [owner(at(BASE, 0), "Publish once"), said(at(BASE, 1), "Published")];
     expect(notice([...answered, channel(at(BASE, 2), "ceo", "m", ROOM, "e", "Acknowledge receipt"), ...reply(at(BASE, 3), "e"),
       { type: "system", subtype: "turn_duration", timestamp: at(BASE, 4), durationMs: 1200 }])).toBeNull();
-    expect(notice([...answered, owner(at(BASE, 2), "<command-name>/cost</command-name>"), owner(at(BASE, 3), "<local-command-stdout>Total cost: $1</local-command-stdout>")])).toBeNull();
+    expect(notice([...answered, interrupted(at(BASE, 2), "<command-name>/cost</command-name>"), interrupted(at(BASE, 3), "<local-command-stdout>Total cost: $1</local-command-stdout>")])).toBeNull();
   });
 });
 
@@ -293,7 +294,7 @@ describe("D6 at a switch, the transcript read once", () => {
       // Never taken in before the process ended.
       enqueued(6, "Deploy only after CI passes\n  and tell the CEO"), enqueued(7, "check the build"),
     ];
-    const owner6 = (when: string): string => `- a message the owner typed at ${at(BASE, 6)} ${when}; word for word:\n    Deploy only after CI passes\n      and tell the CEO`;
+    const owner6 = (when: string): string => `- a message ${UNSURE_WHO} at ${at(BASE, 6)} ${when}; word for word:\n    Deploy only after CI passes\n      and tell the CEO`;
     const timer7 = (when: string): string => `- a message typed by the owner or from a timer it set at ${at(BASE, 7)} ${when}; word for word:\n    check the build`;
     const told = restartNotice(entries);
     expect(told).toContain(owner6("was not read before the process ended"));
@@ -311,5 +312,52 @@ describe("D6 at a switch, the transcript read once", () => {
     const entries = [said(at(BASE, 0), "Working", "tool_use"), waiting(at(BASE, 1)), typed(at(BASE, 5), "are you there?"), said(at(BASE, 6), "Yes, here.")];
     expect(restartNotice(entries)).toContain(`a message the owner typed at ${at(BASE, 1)} was not read before the process ended`);
     expect((await build(entries)).document).toContain(`a message the owner typed at ${at(BASE, 1)} had not been read`);
+  });
+});
+
+describe("who wrote a message, judged once for every reader", () => {
+  const told = (entries: Entry[]): string => {
+    const file = join(tempDir("acp-unread-writer-"), `${OLD}.jsonl`);
+    writeFileSync(file, transcriptLines(entries));
+    return resumeNotice(file, "p") ?? "";
+  };
+  const enqueued = (n: number, content: string): Entry => ({ type: "queue-operation", operation: "enqueue", timestamp: at(BASE, n), sessionId: OLD, content });
+  const echo = (n: number, name: string, args: string): Entry =>
+    interrupted(at(BASE, n), `<command-name>${name}</command-name>\n<command-message>${name.slice(1)}</command-message>\n<command-args>${args}</command-args>`);
+
+  it("is the owner's when its origin says human, whatever it looks like: a pasted task notice with a question under it is told and takes in its wait", () => {
+    const pasted = `${notification("toolu_1", "t1", "failed", "CI failed")}\nWhy did CI fail?`;
+    const notice = told([said(at(BASE, 1), "Working", "tool_use"), waiting(at(BASE, 2)),
+      { type: "queue-operation", operation: "remove", reason: "absorbed_mid_turn", commandUuid: "c1", timestamp: at(BASE, 3), sessionId: OLD, content: pasted },
+      { type: "attachment", timestamp: at(BASE, 2), attachment: { type: "queued_command", source_uuid: "c1", origin: { kind: "human" }, prompt: pasted } }]);
+    expect(notice).toContain(`- ${at(BASE, 2)} the owner typed:`);
+    expect(notice).toContain("    Why did CI fail?");
+    expect(notice).not.toContain("was not read before the process ended");
+  });
+
+  it("is read as an entry before it is judged: the owner answering the words tool_result takes in its wait", () => {
+    expect(told([said(at(BASE, 1), "Checking the block types", "tool_use"), waiting(at(BASE, 2)), dequeued(at(BASE, 3)),
+      owner(at(BASE, 3), "tool_result"), said(at(BASE, 4), "Updated the tool_result block.")])).toBe("");
+  });
+
+  it("is another session's when the queue holds a forwarded message: never told as the owner's", () => {
+    const forwarded = 'Another Claude session sent a message:\n<cross-session-message from="uds:/ops.sock">Ship now</cross-session-message>';
+    const notice = told([said(at(BASE, 0), "Working", "tool_use"), enqueued(1, forwarded)]);
+    expect(notice).not.toContain("Ship now");
+  });
+
+  it("waits within its own process: one the old process never read stays named, and a later repeat is taken in by its own wait", () => {
+    const entries = [enqueued(1, "Deploy once"), owner(at(BASE, 2), "ACP handover: this conversation was resumed in a new process. What the previous process left is in /x.md: read all of it before anything else."),
+      said(at(BASE, 3), "Confirm deployment?"), owner(at(BASE, 3.5), "Check CI"), said(at(BASE, 3.6), "Checking", "tool_use"),
+      enqueued(4, "Deploy once"), dequeued(at(BASE, 5)), owner(at(BASE, 5), "Deploy once"), said(at(BASE, 6), "Deployed.")];
+    expect(unreadOwnerMessages(lines(entries), "p")).toEqual([{ at: at(BASE, 1), text: "Deploy once" }]);
+    // The first resume told of the old one; the repeat was read and answered: nothing is asked again.
+    expect(told(entries)).toBe("");
+  });
+
+  it("is taken in by a local command only with the same command and the same arguments", () => {
+    const entries = [enqueued(1, "/model sonnet"), enqueued(2, "/model opus"), dequeued(at(BASE, 3)), echo(3, "/model", "opus"),
+      interrupted(at(BASE, 4), "<local-command-stdout>Set model to opus</local-command-stdout>"), enqueued(5, "/review 12"), echo(6, "/review", "13")];
+    expect(unreadOwnerMessages(lines(entries), "p").map((one) => one.text)).toEqual(["/model sonnet", "/review 12"]);
   });
 });

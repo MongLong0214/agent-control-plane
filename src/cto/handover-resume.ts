@@ -1,7 +1,7 @@
 import { closeSync, fstatSync, openSync, readSync } from "node:fs";
 import { join } from "node:path";
 
-import { type Job, type Transcript, betweenTurns, openJobs, parseTranscriptLines } from "./handover-transcript.ts";
+import { type Job, type Transcript, UNSURE_WHO, betweenTurns, openJobs, parseTranscriptLines } from "./handover-transcript.ts";
 import { type UnreadOwnerMessage, readTranscriptWithUnread, unreadOwnerLine } from "./handover-unread.ts";
 
 /**
@@ -148,7 +148,7 @@ export const resumeNotice = (transcriptPath: string, projectId: string, since: n
     ]),
     ...(typed.length + buzz.length === 0 ? [] : [
       "These messages of the owner and the CEO have no answer yet; answer them now (a Buzz message with the reply tool, its room and event as given):",
-      ...typed.map((m) => `- ${m.at} the owner typed:\n${indented(m.text)}`),
+      ...typed.map((m) => `- ${m.at} ${m.unsure ? UNSURE_WHO : "the owner typed"}:\n${indented(m.text)}`),
       ...buzz.map((m) => `- ${m.at} ${m.principal} on Buzz (room ${m.room}, event ${m.eventId}):\n${indented(m.text)}`),
     ]),
     ...(lost.length === 0 ? [] : ["What the owner typed that the previous process never read:", ...lost.map((one) => unreadOwnerLine(one, true))]),
