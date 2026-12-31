@@ -75,8 +75,6 @@ export interface GitHub {
   /** `gh run view <run> --log-failed`. */
   failedLog(owner: string, name: string, runId: number, signal?: AbortSignal): Promise<Read<string>>;
   run(owner: string, name: string, runId: number, signal?: AbortSignal): Promise<Read<RunState>>;
-  /** Whether a cancelled job of the run ran no step, so it never got a runner. */
-  neverStarted(owner: string, name: string, runId: number, signal?: AbortSignal): Promise<Read<boolean>>;
   /** `gh run rerun <run> --failed`. */
   rerunFailed(owner: string, name: string, runId: number, signal?: AbortSignal): Promise<Read<null>>;
   /** Whether the pull request is there, by REST: false only for a 404; any other failure is no answer. */
@@ -124,19 +122,20 @@ export const execGh = (program = "gh"): GhExec => (args, { timeoutMs, maxBytes, 
   });
 
 /**
- * GitHub prices a query by the most it could answer, not by what it does: 50 pull requests with 100 checks each cost 1 point an
- * hour's 5000 are spent from, and 51 with `steps(first: 1)` in each check. The steps are asked for where they decide (`neverStarted`).
+ * GitHub prices a query by the most it could answer, not by what it does: 50 pull requests with 100 checks each cost 1 point of
+ * the 5000 an hour, and 51 with `steps(first: 1)` in each check. So the list goes without, and the few pull requests where a
+ * step count decides are read once more with it, all in one query, a point each (`#withSteps`).
  */
-const CHECKS = `pageInfo { hasNextPage endCursor }
+const checksOf = (steps: boolean): string => `pageInfo { hasNextPage endCursor }
       nodes {
         __typename
-        ... on CheckRun { name status conclusion startedAt completedAt detailsUrl checkSuite { app { databaseId } workflowRun { databaseId workflow { databaseId } } } }
+        ... on CheckRun { name status conclusion startedAt completedAt detailsUrl ${steps ? "steps(first: 1) { totalCount } " : ""}checkSuite { app { databaseId } workflowRun { databaseId workflow { databaseId } } } }
         ... on StatusContext { context state createdAt targetUrl }
       }`;
 
-const PULL = `fragment pull on PullRequest {
+const pullFragment = (steps: boolean): string => `fragment pull on PullRequest {
   number state isDraft mergeable headRefOid headRefName baseRefName title body createdAt mergedAt author { login }
-  commits(last: 1) { nodes { commit { oid committedDate statusCheckRollup { contexts(first: 100) { ${CHECKS} } } } } }
+  commits(last: 1) { nodes { commit { oid committedDate statusCheckRollup { contexts(first: 100) { ${checksOf(steps)} } } } } }
 }`;
 
 /** A merged pull request needs no checks: its verdict is `merged` whatever they say. */
@@ -160,7 +159,14 @@ export const repositoryQuery = (numbers: readonly number[], options: { merged?: 
 ${options.merged === true ? `    ${mergedConnection(false)}\n` : ""}${options.config === true ? `    ${CONFIG}\n` : ""}${numbers.map((number) => `    pr${number}: pullRequest(number: ${number}) { ...pull }`).join("\n")}
   }
 }
-${PULL}${options.merged === true ? `\n${MERGED}` : ""}`;
+${pullFragment(false)}${options.merged === true ? `\n${MERGED}` : ""}`;
+
+const stepsQuery = (numbers: readonly number[]): string => `query($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) {
+${numbers.map((number) => `    pr${number}: pullRequest(number: ${number}) { ...pull }`).join("\n")}
+  }
+}
+${pullFragment(true)}`;
 
 const mergedPageQuery = `query($owner: String!, $name: String!, $after: String!) {
   repository(owner: $owner, name: $name) { ${mergedConnection(true)} }
@@ -181,7 +187,7 @@ ${oids.map((oid, at) => `    b${at}: object(oid: "${oid}") { ... on Blob { text 
 
 const checksPageQuery = (number: number): string => `query($owner: String!, $name: String!, $after: String!) {
   repository(owner: $owner, name: $name) {
-    pullRequest(number: ${number}) { headRefOid commits(last: 1) { nodes { commit { oid statusCheckRollup { contexts(first: 100, after: $after) { ${CHECKS} } } } } } }
+    pullRequest(number: ${number}) { headRefOid commits(last: 1) { nodes { commit { oid statusCheckRollup { contexts(first: 100, after: $after) { ${checksOf(true)} } } } } } }
   }
 }`;
 
@@ -193,6 +199,7 @@ const checkRun = z.object({
   startedAt: z.string().nullable(),
   completedAt: z.string().nullable(),
   detailsUrl: z.string().nullable().optional(),
+  steps: z.object({ totalCount: z.number().int() }).nullable().optional(),
   checkSuite: z.object({
     app: z.object({ databaseId: z.number().int().nullable().optional() }).nullable().optional(),
     workflowRun: z.object({ databaseId: z.number().int(), workflow: z.object({ databaseId: z.number().int() }).nullable().optional() }).nullable().optional(),
@@ -241,6 +248,7 @@ const repositoryAnswer = z.object({
     repository: z.object({ open: z.object({ nodes: z.array(pull) }), merged: mergedPage.optional(), config: configTree }).catchall(pull.nullable()),
   }),
 });
+const stepsAnswer = z.object({ data: z.object({ repository: z.record(z.string(), pull.nullable()) }) });
 const pageAnswer = z.object({
   data: z.object({ repository: z.object({ pullRequest: z.object({ headRefOid: z.string(), commits }) }) }),
 });
@@ -283,7 +291,7 @@ const checkOf = (node: RawCheck): Check =>
       conclusion: node.conclusion,
       startedAt: node.startedAt,
       completedAt: node.completedAt,
-      steps: null,
+      steps: node.steps?.totalCount ?? null,
       runId: node.checkSuite?.workflowRun?.databaseId ?? null,
       workflowId: node.checkSuite?.workflowRun?.workflow?.databaseId ?? null,
       appId: node.checkSuite?.app?.databaseId ?? null,
@@ -360,6 +368,7 @@ export class GhGitHub implements GitHub {
         return { ok: false, reason: `pr${number} answered PR ${one.number}` };
       } else raws.push(one);
     }
+    await this.#withSteps(owner, name, raws, signal);
     let merged: RawPull[] = [];
     let mergedComplete = true;
     let mergedResume: string | null = null;
@@ -420,6 +429,21 @@ export class GhGitHub implements GitHub {
       }
     }
     return { ok: true, value: texts };
+  }
+
+  /**
+   * Reads the open pull requests among `raws` that have a workflow's cancelled check once more, with the steps of each check: a
+   * job that ran none never got a runner. Without an answer they stay as read, and a cancelled check without a count waits.
+   */
+  async #withSteps(owner: string, name: string, raws: RawPull[], signal?: AbortSignal): Promise<void> {
+    const cancelled = (raw: RawPull): boolean => raw.state === "OPEN" && (raw.commits?.nodes[0]?.commit.statusCheckRollup?.contexts.nodes ?? [])
+      .some((node) => node.__typename === "CheckRun" && node.conclusion === "CANCELLED" && node.checkSuite?.workflowRun != null);
+    const numbers = [...new Set(raws.filter(cancelled).map((raw) => raw.number))];
+    if (numbers.length === 0) return;
+    const answer = answerOf(await this.#graphql(owner, name, stepsQuery(numbers), [], signal));
+    const parsed = answer.ok ? stepsAnswer.safeParse(answer.json) : null;
+    if (!parsed?.success) return;
+    for (const [at, raw] of raws.entries()) raws[at] = parsed.data.data.repository[`pr${raw.number}`] ?? raw;
   }
 
   #graphql(owner: string, name: string, query: string, more: readonly string[], signal?: AbortSignal): Promise<GhResult> {
@@ -532,15 +556,6 @@ export class GhGitHub implements GitHub {
       /* answered below */
     }
     return { ok: false, reason: `run ${runId} did not read as a workflow run` };
-  }
-
-  async neverStarted(owner: string, name: string, runId: number, signal?: AbortSignal): Promise<Read<boolean>> {
-    const result = await this.exec(
-      ["api", "--paginate", `repos/${owner}/${name}/actions/runs/${runId}/jobs?per_page=100`, "--jq", '.jobs[] | select(.conclusion == "cancelled" and .steps == []) | .id'],
-      { timeoutMs: SMALL_TIMEOUT_MS, maxBytes: SMALL_MAX_BYTES, ...(signal === undefined ? {} : { signal }) },
-    );
-    const failure = failureOf(result);
-    return failure === null ? { ok: true, value: result.stdout.trim() !== "" } : { ok: false, reason: failure };
   }
 
   async rerunFailed(owner: string, name: string, runId: number, signal?: AbortSignal): Promise<Read<null>> {

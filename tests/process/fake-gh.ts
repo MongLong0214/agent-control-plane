@@ -133,7 +133,9 @@ export const answer = (gh: FakeGitHub, args: readonly string[]): GhResult => {
   const [first, second] = args;
   if (first === "api" && second === "graphql") {
     const query = option(args, "query") ?? "";
-    const pulls = gh.repositories[`${option(args, "owner")}/${option(args, "name")}`];
+    // Only what is asked for is answered: no steps without `steps(`.
+    const pulls = gh.repositories[`${option(args, "owner")}/${option(args, "name")}`]?.map((pull) => query.includes("steps(") || pull.checks === null ? pull
+      : { ...pull, checks: pull.checks.map((check) => ({ ...(check as Record<string, unknown>), steps: undefined })) });
     if (pulls === undefined) {
       return fail(1, "gh: Could not resolve to a Repository", JSON.stringify({ data: { repository: null }, errors: [{ type: "NOT_FOUND", path: ["repository"], message: "Could not resolve to a Repository" }] }));
     }
@@ -157,7 +159,7 @@ export const answer = (gh: FakeGitHub, args: readonly string[]): GhResult => {
       return ok({ data: { repository: { pullRequest: { headRefOid: pull.headRefOid, commits: { nodes: [{ commit: { oid: pull.commitOid ?? pull.headRefOid, statusCheckRollup: { contexts: contextsOf(gh, pull, after) } } }] } } } } });
     }
     const repository: Record<string, unknown> = {
-      open: { nodes: pulls.filter((pull) => pull.state === "OPEN").map((pull) => pullNode(gh, pull)) },
+      ...(query.includes("open: pullRequests") ? { open: { nodes: pulls.filter((pull) => pull.state === "OPEN").map((pull) => pullNode(gh, pull)) } } : {}),
       ...(query.includes("merged: pullRequests") ? { merged: mergedOf(gh, pulls, undefined) } : {}),
       ...(query.includes("config: object") ? { config: configTreeOf(files) } : {}),
     };
@@ -173,14 +175,6 @@ export const answer = (gh: FakeGitHub, args: readonly string[]): GhResult => {
   if (first === "api" && /^repos\/[^/]+\/[^/]+\/actions\/runs\/\d+$/u.test(second ?? "")) {
     const run = gh.runs[second!.split("/").pop()!];
     return run ? ok({ id: Number(second!.split("/").pop()), run_attempt: run.attempt, status: run.status, head_sha: run.headSha }) : fail(1, "gh: Not Found (HTTP 404)");
-  }
-  // The jobs of a run, from the checks the pull requests carry: `--jq` keeps the ids of the cancelled ones that ran no step.
-  const jobs = /^repos\/([^/]+\/[^/]+)\/actions\/runs\/(\d+)\/jobs/u.exec(args.find((arg) => arg.startsWith("repos/")) ?? "");
-  if (first === "api" && jobs) {
-    type Job = { conclusion?: string | null; steps?: { totalCount: number } | null; checkSuite?: { workflowRun?: { databaseId?: number } | null } | null };
-    const never = (gh.repositories[jobs[1]!] ?? []).flatMap((pull) => pull.checks as Job[])
-      .filter((one) => one.checkSuite?.workflowRun?.databaseId === Number(jobs[2]) && one.conclusion === "CANCELLED" && one.steps?.totalCount === 0);
-    return { code: 0, stdout: never.map((_, at) => `${at + 1}\n`).join(""), stderr: "", failure: null };
   }
   const rest = /^repos\/([^/]+\/[^/]+)\/pulls\/(\d+)$/u.exec(second ?? "");
   if (first === "api" && rest) {

@@ -704,10 +704,9 @@ export class PrReader {
           if (pull.state === "OPEN") this.#ledger.noteHead(id, `${pass.repo.repositoryId}#${number}`, pull.headRefOid);
           const reading = ciVerdict(pull, { ciNone: pass.settings.ci === "none" });
           observation = { pr: number, head: pull.headRefOid, draft: pull.isDraft, verdict: reading.verdict };
-          const uncounted = reading.uncounted ?? [];
-          if ((reading.verdict === "unstarted" || uncounted.length > 0) && !restarted) {
+          if (reading.verdict === "unstarted" && !restarted) {
             restarted = true;
-            await this.#rerun(pass, pull, reading.unstarted, uncounted);
+            await this.#rerun(pass, pull, reading.unstarted);
             if (!this.#unchanged(id, was)) return false;
           }
           const node = this.#openNode(item);
@@ -893,9 +892,9 @@ export class PrReader {
    * of the head now. The attempt is read again right before asking, and an attempt asked for is recorded, so no attempt is
    * asked for twice, across a restart too.
    */
-  async #rerun(pass: Pass, pull: PullRequest, runs: readonly number[], uncounted: readonly number[]): Promise<void> {
+  async #rerun(pass: Pass, pull: PullRequest, runs: readonly number[]): Promise<void> {
     const github = this.#github!;
-    for (const runId of [...runs, ...uncounted]) {
+    for (const runId of runs) {
       if (this.#stopped) return;
       const key = `rerun:${pass.repo.repositoryId}:${runId}`;
       const run = await github.run(pass.repo.owner, pass.repo.name, runId, this.#abort.signal);
@@ -908,13 +907,6 @@ export class PrReader {
       if (headSha !== pull.headRefOid || status !== "completed" || attempt > LAST_RERUN_ATTEMPT || this.#asked(pass.repo.repositoryId, runId, attempt)) {
         this.#clear(key);
         continue;
-      }
-      if (uncounted.includes(runId)) {
-        const never = await github.neverStarted(pass.repo.owner, pass.repo.name, runId, this.#abort.signal);
-        if (this.#stopped) return;
-        if (!never.ok) this.#report(key, `whether a cancelled job of run ${runId} of ${pass.where} ever got a runner could not be read; it is read again at the next pass: ${never.reason}`);
-        else if (!never.value) this.#clear(key);
-        if (!never.ok || !never.value) continue;
       }
       const asked = await github.rerunFailed(pass.repo.owner, pass.repo.name, runId, this.#abort.signal);
       if (!asked.ok) {
