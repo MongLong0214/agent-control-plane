@@ -1,6 +1,6 @@
 import Database from "better-sqlite3";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync, readFileSync, readdirSync, realpathSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 
@@ -334,9 +334,46 @@ describe("schema v64", () => {
     const db = new Db(path);
     try {
       expect(readdirSync(join(dirname(path), "backups")).filter((name) => name.endsWith(".sqlite"))).toEqual([basename(approval.backupPath)]);
-      expect(db.get<{ backup_file: string }>("SELECT backup_file FROM schema_migrations WHERE version = 64")?.backup_file).toBe(realpathSync(approval.backupPath));
+      expect(db.get<{ backup_file: string }>("SELECT backup_file FROM schema_migrations WHERE version = 64")?.backup_file).toBe(approval.backupPath);
     } finally {
       db.close();
+    }
+  });
+
+  it("takes an image of its own at each approval, and the receipt names the image of the approval on file", () => {
+    const path = join(stateDir(), "state.sqlite");
+    buildV63(path);
+    const first = approveMigration(path, "v64 test");
+    const active = approveMigration(path, "v64 test");
+    expect(active.backupPath).not.toBe(first.backupPath);
+    expect(existsSync(active.backupPath)).toBe(true);
+    const db = new Db(path);
+    try {
+      expect(db.get<{ backup_file: string }>("SELECT backup_file FROM schema_migrations WHERE version = 64")?.backup_file).toBe(active.backupPath);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("rolls back with the image of the approval on file, whatever an earlier image beside it says", () => {
+    const path = join(stateDir(), "state.sqlite");
+    buildV63(path);
+    // An earlier approval's image of the same bytes lies beside the active one, and its manifest names another version.
+    const earlier = approveMigration(path, "v64 test");
+    const backups = join(dirname(path), "backups");
+    renameSync(backups, `${backups}-aside`);
+    approveMigration(path, "v64 test");
+    for (const suffix of ["", ".manifest.json"]) renameSync(join(`${backups}-aside`, basename(earlier.backupPath) + suffix), earlier.backupPath + suffix);
+    const manifest = `${earlier.backupPath}.manifest.json`;
+    writeFileSync(manifest, JSON.stringify({ ...JSON.parse(readFileSync(manifest, "utf8")) as object, schemaVersion: 62 }));
+
+    expect(() => new Db(path, { afterMigration: () => { throw new Error("fault after the commit"); } }))
+      .toThrow(/migration failed; the original database was restored/);
+    const raw = new Database(path, { readonly: true });
+    try {
+      expect(raw.pragma("user_version", { simple: true })).toBe(63);
+    } finally {
+      raw.close();
     }
   });
 

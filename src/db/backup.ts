@@ -181,39 +181,15 @@ const removePartialBackup = (path: string): void => {
 };
 
 /**
- * The approved-migration image in `directory` with exactly these bytes, of this same database, or
- * null. Its own bytes are hashed, so it is chosen for what it holds, not for what its manifest says.
- */
-const approvedImageOf = (
-  directory: string,
-  databaseFile: string,
-  sha256: string,
-  source: TargetIdentity,
-): DatabaseBackup | null => {
-  const approved = new RegExp(`^${escapeRegex(databaseFile)}-approved-migration-\\d+-[a-f0-9-]+\\.sqlite$`, "i");
-  for (const name of readdirSync(directory).filter((entry) => approved.test(entry))) {
-    const path = join(directory, name);
-    try {
-      const manifest = readManifest(path);
-      if (manifest.databaseSha256 === sha256 && manifest.source !== undefined && isSameTarget(manifest.source, source) && hashFile(path) === sha256) {
-        return { path, manifestPath: backupManifestPath(path), sha256, schemaVersion: manifest.schemaVersion };
-      }
-    } catch {
-      /* not an image this can vouch for */
-    }
-  }
-  return null;
-};
-
-/**
- * A synchronous online snapshot used before a constructor-owned migration begins. When the folder
- * already holds the approved image of this database with the same bytes (the approval was taken and
- * nothing wrote since), that image is the snapshot and no second copy is kept.
+ * A synchronous online snapshot used before a constructor-owned migration begins. `approved` is the
+ * approval's image, validated a moment ago by the caller: when the snapshot has its bytes and its
+ * version (nothing wrote since the approval), that image is the snapshot and no second copy is kept.
  */
 export const backupOpenDatabaseSync = (
   raw: Database.Database,
   sourcePath: string,
   destination: string,
+  approved?: DatabaseBackup,
 ): DatabaseBackup => {
   assertPrivateDatabaseFiles(sourcePath);
   assertUnusedBackupDestination(destination);
@@ -226,8 +202,7 @@ export const backupOpenDatabaseSync = (
     chmodSync(staged, PRIVATE_FILE_MODE);
     const source = targetIdentityOf(sourcePath);
     const sha256 = hashFile(staged);
-    const approved = approvedImageOf(dirname(destination), basename(sourcePath), sha256, source);
-    if (approved !== null) {
+    if (approved?.sha256 === sha256 && approved.schemaVersion === schemaVersion(raw)) {
       unlinkSync(staged);
       return approved;
     }

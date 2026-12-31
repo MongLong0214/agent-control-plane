@@ -32,7 +32,7 @@ import { dirname, join } from "node:path";
 
 import { acpError } from "../core/errors.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
-import { assertRollbackPointAt, captureRollbackPointSync } from "./backup.ts";
+import { assertRollbackPointAt, captureRollbackPointSync, type DatabaseBackup } from "./backup.ts";
 import { SCHEMA_VERSION, migrationChainFrom } from "./migrations.ts";
 import { PRIVATE_FILE_MODE, assertPrivatePath, ensurePrivateDirectory } from "./state-preflight.ts";
 import {
@@ -171,7 +171,7 @@ export const readRetiredMigrationApprovals = (
 
 /**
  * The enforcement point. Throws unless an approval names this exact plan and its recovery
- * point validates.
+ * point validates; returns the approval and that validated image.
  *
  * `supplied` is the programmatic seam a tool or fixture uses to approve without a file; it is
  * held to the identical checks, so it is a different way to deliver an approval rather than a
@@ -182,7 +182,7 @@ export const assertMigrationApproved = (
   opened: TargetIdentity,
   plan: MigrationPlan,
   supplied: MigrationApproval | null,
-): MigrationApproval => {
+): { approval: MigrationApproval; image: DatabaseBackup } => {
   const approvalPath = migrationApprovalPath(databasePath);
   const approval = supplied ?? readMigrationApproval(databasePath);
   if (approval === null) {
@@ -236,8 +236,7 @@ export const assertMigrationApproved = (
       },
     );
   }
-  assertRollbackPointAt(approval.backupPath, plan.fromVersion, approval.target);
-  return approval;
+  return { approval, image: assertRollbackPointAt(approval.backupPath, plan.fromVersion, approval.target) };
 };
 
 /** Whether a spent approval was filed away, and why not when it was not. */

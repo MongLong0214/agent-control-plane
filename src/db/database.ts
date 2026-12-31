@@ -405,7 +405,7 @@ export class Db {
     //
     // A fresh database (version 0) and a database already at this build's version both
     // returned above, so nothing that does not migrate reaches this.
-    const approval = assertMigrationApproved(
+    const { approval, image } = assertMigrationApproved(
       this.file,
       targetIdentityOf(this.file),
       migrationPlanFrom(version),
@@ -488,7 +488,7 @@ export class Db {
           { expected: version, found: current, file: this.file },
         );
       }
-      this.migrate(filename, version);
+      this.migrate(filename, version, image);
     });
     this.appliedMigrationApproval = approval;
     this.migrationApprovalRetirement = retireMigrationApproval(
@@ -571,12 +571,14 @@ export class Db {
     assertMigrationLedgerAt(this.#raw, SCHEMA_VERSION);
   }
 
-  private migrate(filename: string, fromVersion: number): void {
+  /** `approved` is the approval's image, validated a moment ago: when the snapshot has its bytes, it is the snapshot. */
+  private migrate(filename: string, fromVersion: number, approved: DatabaseBackup): void {
     const migrations = migrationChainFrom(fromVersion);
     const backup = backupOpenDatabaseSync(
       this.#raw,
       this.file,
       nextBackupPath(this.file, `pre-migration-v${fromVersion}`),
+      approved,
     );
     try {
       for (const migration of migrations) {
