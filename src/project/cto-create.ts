@@ -16,6 +16,7 @@ import {
 import type { ProjectFile } from "./project-file.ts";
 import { readCeoRecord } from "../session/ceo-buzz-identity.ts";
 import { registerProjectWithoutRepository, type Rows } from "./project-id.ts";
+import { installCommitGate } from "./commit-gate.ts";
 import { type Exec, ghApi, ghOk, must, StepFailed, why, writeWhole } from "./tools.ts";
 
 /**
@@ -167,6 +168,7 @@ export const createCto = async (file: ProjectFile, notes: string, io: CtoCreateI
     } else {
       say(`checkout: ${checkout} is there`);
     }
+    installCommitGate(checkout, binaryOf(env, "commitlore") ?? "commitlore", { run, say });
     const repositoryId = raw.transaction(() => {
       // Again where it is written: another create may have registered one since.
       refuseBrother(projectId, `${repository} was not registered`);
