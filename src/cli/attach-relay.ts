@@ -1,3 +1,4 @@
+import { credential } from "../core/daemon-credentials.ts";
 import { MAX_MCP_LINE_BYTES } from "../core/mcp-limits.ts";
 import { BUZZ_CHANNEL_SERVER, CHANNEL_DEV_FLAG } from "../runtime/cto-channel-launch.ts";
 import { execFileSync } from "node:child_process";
@@ -659,7 +660,7 @@ const KEYCHAIN_TIMEOUT_MS = 10_000;
  * and a nullish default carries neither an unwatched decision nor a debt.
  */
 const resolveMcpToken = (timeoutMs: number = KEYCHAIN_TIMEOUT_MS): string | null => {
-  const fromEnv = process.env["ACP_MCP_TOKEN"] ?? "";
+  const fromEnv = credential("ACP_MCP_TOKEN") ?? "";
   if (fromEnv.length > 0) return fromEnv;
   const service = process.env["ACP_KEYCHAIN_SERVICE"] ?? "com.agentcontrolplane.agentcpd";
   try {

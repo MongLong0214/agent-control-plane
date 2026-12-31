@@ -1,5 +1,6 @@
 import { main } from "../../src/daemon/agentcpd.ts";
 import { ControlPlane, defaultConfig } from "../../src/app/control-plane.ts";
+import { credential } from "../../src/core/daemon-credentials.ts";
 import { isAcpError } from "../../src/core/errors.ts";
 import { Role, SessionLifecycle, roleKeyFor } from "../../src/domain/types.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
@@ -194,7 +195,7 @@ try {
           {
             ...message,
             signature: ingressSignature(
-              process.env["ACP_BUZZ_INGRESS_SECRET"] ?? "",
+              credential("ACP_BUZZ_INGRESS_SECRET") ?? "",
               buzzMessageSigningRequest(message),
             ),
           },
