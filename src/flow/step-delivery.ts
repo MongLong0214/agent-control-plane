@@ -83,8 +83,7 @@ export class StepDelivery {
     this.#flows = flows;
   }
 
-  /** `quiet`: the item whose holder, this session, edited its request; the step it renewed is recorded for it, not sent. */
-  deliverOpenSteps(quiet?: { itemId: number; sessionId: string }): DeliveryPass {
+  deliverOpenSteps(): DeliveryPass {
     const withdrawn = this.#outbox.withdrawClosedWorkSteps();
     const enqueued: string[] = [];
     // A suspended project's steps wait: nothing new is queued for them until it is resumed.
@@ -93,7 +92,7 @@ export class StepDelivery {
       if (suspended.has(step.projectId)) continue;
       // One step that cannot be read or queued must not hold back the steps of every other project.
       try {
-        const queued = this.#deliver(step, quiet?.itemId === step.itemId ? quiet.sessionId : null);
+        const queued = this.#deliver(step);
         if (queued !== null) enqueued.push(queued);
         this.#failed.delete(step.id);
       } catch (error) {
@@ -153,7 +152,7 @@ export class StepDelivery {
   }
 
   /** Queues `step` for its role's holder if no row of it names that holder; the message id, or null when nothing was queued. */
-  #deliver(step: WorkStep & { projectId: string }, quietFor: string | null): string | null {
+  #deliver(step: WorkStep & { projectId: string }): string | null {
     const brief = this.briefOf(step);
     if (brief === null || brief.roleKey === null) return null;
     const { roleKey, problem } = brief;
@@ -180,13 +179,7 @@ export class StepDelivery {
           kind: MessageKind.WORK_STEP,
           payload,
         });
-      if (!queued.allowed) return null;
-      // Settled in this transaction, before anything can send it or wake for it; a refusal leaves it to be sent.
-      if (quietFor === holder.sessionId) {
-        const incarnation = this.#db.get<{ incarnation: string }>("SELECT incarnation FROM sessions WHERE session_id = ?", [holder.sessionId])?.incarnation;
-        this.#outbox.acknowledge(queued.value.messageId, holder.sessionId, holder.generation, incarnation);
-      }
-      return queued.value.messageId;
+      return queued.allowed ? queued.value.messageId : null;
     });
   }
 

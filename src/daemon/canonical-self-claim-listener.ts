@@ -89,7 +89,7 @@ const rawFd = (socket: Socket): number | null => {
   return handle && typeof handle.fd === "number" ? handle.fd : null;
 };
 
-export const derivePeerCredentialsFromSocket = (socket: Socket): PeerCredentials | null => {
+const derivePeerCredentialsFromSocket = (socket: Socket): PeerCredentials | null => {
   const fd = rawFd(socket);
   return fd === null ? null : getPeerCredentials(fd);
 };

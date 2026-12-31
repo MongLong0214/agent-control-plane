@@ -231,25 +231,6 @@ describe("an open step is shown once to each holder (PRD §13.8)", () => {
     }
   });
 
-  it("does not tell the holder again of a step its own edit renewed, and tells it of an edit by anyone else", () => {
-    const { f, step } = start();
-    const ceo = bindCeo(f.h);
-    const decide = value(f.h.cp.work.add({ projectId: PROJECT, title: "a decision", request: "decide a", flow: "decide" }));
-    f.h.cp.stepDelivery.deliverOpenSteps();
-    const edit = (item: string, request: string, by: string | null): void =>
-      void value(f.h.cp.workService.handle("work.edit", { item, request }, (sessionId) => sessionId === by));
-    const open = (item: number): string => f.h.cp.work.get(item)!.open!.id;
-    for (const [item, holder, kind] of [[1, f.sessionId, MessageKind.WORK_STEP], [decide.id, ceo, MessageKind.CEO_NOTIFICATION]] as const) {
-      edit(`w${item}`, `asked again of w${item}`, holder);
-      const renewed = rows(f, open(item));
-      expect(renewed.map((row) => [row.kind, row.status, row.session])).toEqual([[kind, "ACKED", holder]]);
-      expect(JSON.stringify(value(f.h.cp.workService.handle("work.show", { item: `w${item}` })))).toContain(`asked again of w${item}`);
-      edit(`w${item}`, `asked a third time of w${item}`, null);
-      expect(rows(f, open(item)).map((row) => [row.kind, row.status, row.session])).toEqual([[kind, "PENDING", holder]]);
-    }
-    expect(open(1)).not.toBe(step);
-  });
-
   it("gives two passes over two handles one row", () => {
     const { f, step } = start();
     const other = restarted(f);

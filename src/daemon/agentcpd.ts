@@ -67,7 +67,6 @@ import type { SingleInstanceLock } from "../db/single-instance.ts";
 import { refuseStartBeforeOpening, takeStartLock } from "./start-gate.ts";
 import { executeCanonicalSelfClaimOperator } from "./canonical-self-claim-operator.ts";
 import {
-  derivePeerCredentialsFromSocket,
   startAdoptedCeoToolListener,
   startCanonicalCtoToolListener,
   startCanonicalSelfClaimListener,
@@ -78,7 +77,7 @@ import {
   type CanonicalCtoAdmission,
   type CanonicalCtoReattach,
 } from "../registry/canonical-cto-reattach.ts";
-import { admitRuntimeLineage, defaultProcessLineageReader, recordedStartIsLive } from "../session/runtime-lineage.ts";
+import { recordedStartIsLive } from "../session/runtime-lineage.ts";
 import { readOneJsonLineRequest } from "./local-socket-framing.ts";
 import type { BuzzMessageIngressOptions, LocalBuzzMessageIngress } from "../buzz/buzz-daemon.ts";
 import {
@@ -1237,7 +1236,7 @@ export interface LocalWorkListener {
  * the same commands. It also delivers the open steps again after every committed switch of a role's holder.
  */
 export const startWorkSocket = async (
-  cp: Pick<ControlPlane, "workService" | "stepDelivery" | "bindings"> & Partial<Pick<ControlPlane, "loadService" | "sessions">>,
+  cp: Pick<ControlPlane, "workService" | "stepDelivery" | "bindings"> & Partial<Pick<ControlPlane, "loadService">>,
   stateDir: string,
   daemon: { lock: { held(): boolean } },
   options: { requestTimeoutMs?: number; disk?: Pick<DiskClean, "handle">; cto?: CtoWorkMethods } = {},
@@ -1282,14 +1281,7 @@ export const startWorkSocket = async (
             cto.then(finish, (error: unknown) => finish(deny(ReasonCode.INTERNAL_ERROR, "cto request failed", { error: error instanceof Error ? error.message : String(error) })));
             return;
           }
-          // Who edits is known by the process the kernel names on the socket, descended from a session's own process.
-          const { sessions } = cp;
-          const peer = request.method === "work.edit" && sessions ? derivePeerCredentialsFromSocket(socket) : null;
-          const caller = peer === null || !sessions ? undefined : (sessionId: string): boolean => {
-            const session = sessions.get(sessionId);
-            return session !== null && admitRuntimeLineage(peer.peerPid, session, defaultProcessLineageReader, sessions).allowed;
-          };
-          finish(cp.loadService && isLoadMethod(request.method) ? cp.loadService.handle(request.method, request.params) : cp.workService.handle(request.method, request.params, caller));
+          finish(cp.loadService && isLoadMethod(request.method) ? cp.loadService.handle(request.method, request.params) : cp.workService.handle(request.method, request.params));
         } catch (error) {
           finish(deny(ReasonCode.INTERNAL_ERROR, "work request failed", { error: error instanceof Error ? error.message : String(error) }));
         }

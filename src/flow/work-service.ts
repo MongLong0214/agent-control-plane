@@ -9,7 +9,7 @@ import type { Db } from "../db/database.ts";
 import type { BoardSource } from "./board-canvas.ts";
 import { OWNER_ROLE_KEY, type WorkItem, type WorkLedger } from "./ledger.ts";
 import type { PrReader } from "./pr-reader.ts";
-import { currentHolder, otherRepository, type StepDelivery } from "./step-delivery.ts";
+import { otherRepository, type StepDelivery } from "./step-delivery.ts";
 import type { WorkRuns } from "./work-runs.ts";
 
 /**
@@ -101,8 +101,7 @@ export class WorkService {
     this.#board = board;
   }
 
-  /** `caller`: whether the request comes from inside this session's process; absent when the peer cannot be told. */
-  handle(method: unknown, params: unknown, caller?: (sessionId: string) => boolean): Decision<unknown> {
+  handle(method: unknown, params: unknown): Decision<unknown> {
     if (typeof method !== "string" || !Object.hasOwn(requests, method)) {
       return deny(ReasonCode.INVALID_ARGUMENT, `unknown work method ${String(method)}; one of ${WORK_METHODS.join(", ")}`);
     }
@@ -113,10 +112,9 @@ export class WorkService {
     }
     const writes = !["work.list", "work.show", "work.run", "work.ran", "work.board", "work.brief"].includes(method);
     const before = writes ? this.#openStepIds() : null;
-    const quiet = method === "work.edit" && caller ? this.#heldBy((parsed.data as { item: string }).item, caller) : undefined;
     const answer = this.#dispatch(method as WorkMethod, parsed.data as Record<string, unknown>);
     if (answer.allowed && before !== null) {
-      this.#deliver(quiet);
+      this.#deliver();
       this.#opened(before);
     }
     return answer;
@@ -359,17 +357,10 @@ export class WorkService {
     return allow(ReasonCode.OK, { step, item: `w${row.item_id}` });
   }
 
-  /** The item and the holder of its open step, when the caller is that holder: its own edit does not ring it again. */
-  #heldBy(ref: string, caller: (sessionId: string) => boolean): { itemId: number; sessionId: string } | undefined {
-    const open = this.#ledger.get(ref)?.open;
-    const holder = open?.roleKey ? currentHolder(this.#db, open.roleKey) : null;
-    return open && holder && caller(holder.sessionId) ? { itemId: open.itemId, sessionId: holder.sessionId } : undefined;
-  }
-
   /** The answer is already committed; a delivery that fails is the next pass's to do, and never the caller's error. */
-  #deliver(quiet?: { itemId: number; sessionId: string }): void {
+  #deliver(): void {
     try {
-      this.#delivery.deliverOpenSteps(quiet);
+      this.#delivery.deliverOpenSteps();
     } catch (error) {
       process.stderr.write(`work: the delivery pass after a write failed and is retried on the next pass: ${error instanceof Error ? error.message : String(error)}\n`);
     }
