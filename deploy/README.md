@@ -199,7 +199,8 @@ registered without a running daemon, they exit nonzero; inspect `agentctl daemon
 `upgrade` saves the rendered plist and launcher under
 `~/.agent-control-plane/deploy-backups/`, stops the running job, renders the new release, and
 starts it. On the next open, the database takes a consistent pre-migration backup before any
-ordered schema step runs.
+ordered schema step runs; when it has the same bytes as the approval's image, that image is the
+backup and no second copy is kept.
 
 ```bash
 deploy/install-launchd.sh upgrade --app-root /absolute/release --node /absolute/node
@@ -289,6 +290,25 @@ checkout keeps blocking startup until the checkout is restored.
 To go back to an earlier generation, `upgrade --app-root <that generation>`; when the database moved
 past what that generation opens, put back the copy of the stopped database the deployment kept first.
 Any generation's installer will do: it hands over to the installer of the generation it is given, which writes the launcher that daemon expects.
+
+**A code-only update** to a commit of main is `scripts/deploy.sh`, run from a checkout of this repository:
+
+```bash
+scripts/deploy.sh prepare <full sha>   # stops nothing: builds ~/.agent-control-plane/runtime/generation-<sha8>, waits for main's checks
+scripts/deploy.sh switch <full sha>    # stops, keeps the stopped database, starts the new generation, watches it a minute
+```
+
+`prepare` refuses a commit that changes `src/db/schema.sql` or `SCHEMA_VERSION`, and opens a copy of the live database
+with the new build when `src/db` changed; a generation that exists is one whose build finished. `switch` refuses
+before anything stops when another generation serves than the one `prepare` saw, or when the launcher does not say the
+job's Keychain settings; the new generation is installed with those settings and the CLIs the job pinned. The database
+is copied once the old daemon has released `agentcpd.lock`. A generation serves when launchd runs its node, health.json
+is that process's with nothing held and the full integrity check passed, and its own `agentctl work list` is answered.
+When the new one does not serve within 90 s and still a minute later, or anything fails or a TERM, INT or HUP arrives,
+`switch` starts the old one again on the database as it is and exits 1; exit 2 means the old one does not serve either.
+The build log and the stopped database stay in `~/.agent-control-plane/deploys/<sha8>` (`ACP_DEPLOY_KEEP`); the
+checkout is `ACP_DEPLOY_SOURCE` when it is not this one, and the node `ACP_NODE_PATH` when it is not the one the daemon
+runs on now. Going back always takes the node the old generation ran on.
 
 `uninstall` removes only the LaunchAgent plist and launcher. It intentionally leaves the
 database and backups intact.

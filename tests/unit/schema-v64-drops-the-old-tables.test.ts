@@ -1,12 +1,14 @@
 import Database from "better-sqlite3";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 
+import { captureRollbackPointSync, nextBackupPath } from "../../src/db/backup.ts";
 import { Db, SCHEMA_VERSION } from "../../src/db/database.ts";
-import { approveMigration } from "../../src/db/migration-approval.ts";
+import { MIGRATION_APPROVAL_FORMAT, approveMigration, migrationPlanFrom, type MigrationApproval } from "../../src/db/migration-approval.ts";
 import { MIGRATIONS, V64_DROPPED_TABLES, installMigrationLedger } from "../../src/db/migrations.ts";
+import { targetIdentityOf } from "../../src/db/target-identity.ts";
 import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
 
 afterAll(cleanupTempDirs);
@@ -325,6 +327,95 @@ describe("schema v64", () => {
     new Db(path).close();
     expect(contents(path)).toEqual(once);
     expect(objects(path)).toEqual(shape);
+  });
+
+  it("keeps one image of the v63 database: the approved one, which the migration's receipt names", () => {
+    const path = join(stateDir(), "state.sqlite");
+    buildV63(path);
+    const approval = approveMigration(path, "v64 test");
+    const db = new Db(path);
+    try {
+      expect(readdirSync(join(dirname(path), "backups")).filter((name) => name.endsWith(".sqlite"))).toEqual([basename(approval.backupPath)]);
+      expect(db.get<{ backup_file: string }>("SELECT backup_file FROM schema_migrations WHERE version = 64")?.backup_file).toBe(approval.backupPath);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("takes an image of its own at each approval, and the receipt names the image of the approval on file", () => {
+    const path = join(stateDir(), "state.sqlite");
+    buildV63(path);
+    const first = approveMigration(path, "v64 test");
+    const active = approveMigration(path, "v64 test");
+    expect(active.backupPath).not.toBe(first.backupPath);
+    expect(existsSync(active.backupPath)).toBe(true);
+    const db = new Db(path);
+    try {
+      expect(db.get<{ backup_file: string }>("SELECT backup_file FROM schema_migrations WHERE version = 64")?.backup_file).toBe(active.backupPath);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("rolls back with the image of the approval on file, whatever an earlier image beside it says", () => {
+    const path = join(stateDir(), "state.sqlite");
+    buildV63(path);
+    // An earlier approval's image of the same bytes lies beside the active one, and its manifest names another version.
+    const earlier = approveMigration(path, "v64 test");
+    const backups = join(dirname(path), "backups");
+    renameSync(backups, `${backups}-aside`);
+    approveMigration(path, "v64 test");
+    for (const suffix of ["", ".manifest.json"]) renameSync(join(`${backups}-aside`, basename(earlier.backupPath) + suffix), earlier.backupPath + suffix);
+    const manifest = `${earlier.backupPath}.manifest.json`;
+    writeFileSync(manifest, JSON.stringify({ ...JSON.parse(readFileSync(manifest, "utf8")) as object, schemaVersion: 62 }));
+
+    expect(() => new Db(path, { afterMigration: () => { throw new Error("fault after the commit"); } }))
+      .toThrow(/migration failed; the original database was restored/);
+    const raw = new Database(path, { readonly: true });
+    try {
+      expect(raw.pragma("user_version", { simple: true })).toBe(63);
+    } finally {
+      raw.close();
+    }
+  });
+
+  it.each(["before it takes the lock", "while it migrates"])("rolls back when the approval's image goes %s", (when) => {
+    const path = join(stateDir(), "state.sqlite");
+    buildV63(path);
+    const approval = approveMigration(path, "v64 test");
+    const remove = (): void => unlinkSync(approval.backupPath);
+
+    expect(() => new Db(path, {
+      ...(when === "before it takes the lock" ? { beforeMigrationExclusivity: remove } : {}),
+      afterMigration: () => {
+        if (when === "while it migrates") remove();
+        throw new Error("fault after the commit");
+      },
+    })).toThrow(/migration failed; the original database was restored/);
+    const raw = new Database(path, { readonly: true });
+    try {
+      expect(raw.pragma("user_version", { simple: true })).toBe(63);
+    } finally {
+      raw.close();
+    }
+  });
+
+  it("keeps the image its receipt names through its own pruning, when the approval names a generated snapshot", () => {
+    const path = join(stateDir(), "state.sqlite");
+    buildV63(path);
+    const approved = captureRollbackPointSync(path, nextBackupPath(path, "manual"));
+    utimesSync(approved.path, 1, 1);
+    utimesSync(captureRollbackPointSync(path, nextBackupPath(path, "manual")).path, 2, 2);
+    const approval: MigrationApproval = { format: MIGRATION_APPROVAL_FORMAT, target: targetIdentityOf(path), ...migrationPlanFrom(63), approvedBy: "v64 test", approvedAt: NOW, backupPath: approved.path };
+
+    const db = new Db(path, { backupRetention: 1, migrationApproval: approval });
+    try {
+      const receipt = db.get<{ backup_file: string }>("SELECT backup_file FROM schema_migrations WHERE version = 64")?.backup_file;
+      expect(receipt).toBe(approved.path);
+      expect(existsSync(approved.path)).toBe(true);
+    } finally {
+      db.close();
+    }
   });
 
   it("leaves the v63 database as it was when it fails after its last statement", () => {
