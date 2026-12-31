@@ -1118,6 +1118,23 @@ const report = async () => {
     expect(readlinkSync(link), "current was not repointed after upgrade").toBe(secondRoot);
   });
 
+  it("leaves a generation that has its own installer to that installer, before anything is stopped or written", () => {
+    const harness = makeHarness();
+    expect(runInstaller(installer, ["install", "--app-root", root, "--node", harness.node], harness).status).toBe(0);
+    const launcher = readFileSync(launcherPath(harness), "utf8");
+    writeFileSync(harness.launchLog, "");
+    const earlier = makeDisposableAppRoot();
+    writeFileSync(join(earlier, "deploy", "install-launchd.sh"), 'echo "the earlier one: $*"\n');
+
+    const args = ["upgrade", "--app-root", earlier, "--node", harness.node, "--no-start"];
+    const handed = runInstaller(installer, args, harness);
+
+    expect(handed.status, handed.stderr).toBe(0);
+    expect(handed.stdout).toBe(`the earlier one: ${args.join(" ")}\n`);
+    expect(readFileSync(launcherPath(harness), "utf8")).toBe(launcher);
+    expect(readFileSync(harness.launchLog, "utf8")).toBe("");
+  });
+
   it("puts an agentctl that runs the current generation on the owner's PATH, and leaves a foreign one alone", () => {
     const harness = makeHarness();
     const root = makeDisposableAppRoot();

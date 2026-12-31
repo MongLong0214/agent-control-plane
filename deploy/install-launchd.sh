@@ -13,8 +13,8 @@ Usage:
   deploy/install-launchd.sh start | stop | restart | status | uninstall
   deploy/install-launchd.sh upgrade --app-root PATH [--node PATH] [--keychain-service NAME]
 
-To go back to an earlier generation, upgrade to it with its own installer:
-`<that generation>/deploy/install-launchd.sh upgrade --app-root <that generation>`.
+To go back to an earlier generation, upgrade to it: `upgrade --app-root <that generation>`.
+install and upgrade are done by the installer of the generation they name.
 
 The job always uses $HOME/.agent-control-plane because that is agentcpd's configured
 state root. Secrets never go in the plist: store ACP_MCP_TOKEN and ACP_OPERATOR_TOKEN (both required),
@@ -34,6 +34,7 @@ fail() {
   exit 1
 }
 
+arguments=("$@")
 command_name="${1:-}"
 [[ -n "$command_name" ]] || { usage; exit 2; }
 shift || true
@@ -753,6 +754,12 @@ publish_agentctl() {
 case "$command_name" in
   install|upgrade)
     resolve_app_root
+    # Before anything is stopped or written: a generation is put in place by its own installer, because the launcher that
+    # installer writes gives the credentials the way that generation's daemon reads them.
+    own_installer="$app_root/deploy/install-launchd.sh"
+    if [[ -f "$own_installer" && "$(cd -P -- "$app_root/deploy" && pwd)" != "$SCRIPT_DIR" ]]; then
+      exec /bin/bash "$own_installer" "${arguments[@]}"
+    fi
     resolve_node
     private_directory "$state_dir"
     # Preflight, before private_directory "$deploy_backups_dir" or any later mutation: a refusal
