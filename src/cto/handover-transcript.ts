@@ -50,7 +50,7 @@ export interface Transcript {
   sendRefused: Set<string>;
 }
 
-const textOf = (content: unknown): string => (typeof content === "string" ? content
+export const textOf = (content: unknown): string => (typeof content === "string" ? content
   : Array.isArray(content) ? content.map((block: { type?: unknown; text?: unknown }) => (block?.type === "text" && typeof block.text === "string" ? block.text : "")).join("\n") : "");
 
 /** What Claude Code and ACP wrap around text that is not the owner's own words: a command's echo, its output, a notice. */

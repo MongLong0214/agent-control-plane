@@ -254,7 +254,7 @@ describe("D6 at a switch, the transcript read once", () => {
     const { document, owner: ownerFile } = await build([
       said(at(BASE, 0), "Working", "tool_use"), waiting(at(BASE, 1)), restart(2),
       said(at(BASE, 3), "What did your last message say?"),
-      waiting(at(BASE, 4)), owner(at(BASE, 4), "Hold the release."), said(at(BASE, 5), "Release held."),
+      waiting(at(BASE, 4)), dequeued(at(BASE, 4)), owner(at(BASE, 4), "Hold the release."), said(at(BASE, 5), "Release held."),
       said(at(BASE, 6), "Checking CI", "tool_use"), restart(7), said(at(BASE, 8), "Reading the notice", "tool_use"),
     ]);
     expect(document).not.toContain(at(BASE, 1));
@@ -268,5 +268,48 @@ describe("D6 at a switch, the transcript read once", () => {
       said(at(BASE, 3), "Reading it.", "tool_use"),
     ]);
     expect(document).toContain(`a message the owner typed at ${at(BASE, 1)} had not been read`);
+  });
+
+  const restartNotice = (entries: Entry[]): string => {
+    const file = join(tempDir("acp-unread-restart-"), `${OLD}.jsonl`);
+    writeFileSync(file, transcriptLines(entries));
+    return resumeNotice(file, "p") ?? "";
+  };
+
+  it("names the words a waiting message carries, a timer's prompt as typed or from a timer, and no body the harness wrote", async () => {
+    const enqueued = (n: number, content: string): Entry => ({ type: "queue-operation", operation: "enqueue", timestamp: at(BASE, n), sessionId: OLD, content });
+    const entries = [
+      tool(at(BASE, 0), "toolu_cron", "CronCreate", { cron: "*/5 * * * *", prompt: "check the build", recurring: true }),
+      said(at(BASE, 1), "Watching CI", "tool_use"),
+      // The harness's own bodies: a task notice, a Monitor event, another agent's message.
+      enqueued(2, notification("toolu_1", "b1", "completed", "TASK-DONE")),
+      enqueued(2, '<event monitor="ci">BUILD-41-GREEN</event>'),
+      enqueued(2, '<agent-message from="reviewer">LOOKS-FINE</agent-message>'),
+      // Taken in: a timer's prompt by its dequeue and its meta entry; the owner's words absorbed into the running turn.
+      enqueued(3, "check the build"), dequeued(at(BASE, 3)), { type: "user", isMeta: true, timestamp: at(BASE, 3), message: { role: "user", content: "check the build" } },
+      enqueued(4, "also bump the version"),
+      { type: "queue-operation", operation: "remove", reason: "absorbed_mid_turn", commandUuid: "c1", content: "also bump the version", timestamp: at(BASE, 4.5), sessionId: OLD },
+      { type: "attachment", timestamp: at(BASE, 4), attachment: { type: "queued_command", origin: { kind: "human" }, source_uuid: "c1", prompt: "also bump the version" } },
+      // Never taken in before the process ended.
+      enqueued(6, "Deploy only after CI passes\n  and tell the CEO"), enqueued(7, "check the build"),
+    ];
+    const owner6 = (when: string): string => `- a message the owner typed at ${at(BASE, 6)} ${when}; word for word:\n    Deploy only after CI passes\n      and tell the CEO`;
+    const timer7 = (when: string): string => `- a message typed by the owner or from a timer it set at ${at(BASE, 7)} ${when}; word for word:\n    check the build`;
+    const told = restartNotice(entries);
+    expect(told).toContain(owner6("was not read before the process ended"));
+    expect(told).toContain(timer7("was not read before the process ended"));
+    expect(told.match(/was not read before the process ended/g)).toHaveLength(2);
+    expect(told).not.toMatch(/TASK-DONE|BUILD-41-GREEN|LOOKS-FINE/);
+    const { document } = await build(entries);
+    expect(document).toContain(owner6("had not been read when this was written"));
+    expect(document).toContain(timer7("had not been read when this was written"));
+    expect(document.match(/had not been read when this was written/g)).toHaveLength(2);
+  });
+
+  it("names a message the old process never read, though the owner typed again while no turn ran", async () => {
+    // Resumed by hand, with no notice; then typed while nothing ran: no enqueue and no dequeue of its own.
+    const entries = [said(at(BASE, 0), "Working", "tool_use"), waiting(at(BASE, 1)), typed(at(BASE, 5), "are you there?"), said(at(BASE, 6), "Yes, here.")];
+    expect(restartNotice(entries)).toContain(`a message the owner typed at ${at(BASE, 1)} was not read before the process ended`);
+    expect((await build(entries)).document).toContain(`a message the owner typed at ${at(BASE, 1)} had not been read`);
   });
 });

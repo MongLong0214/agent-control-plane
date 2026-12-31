@@ -1,72 +1,114 @@
-import { type Transcript, parseTranscriptLines, transcriptFileLines } from "./handover-transcript.ts";
+import { type Transcript, parseTranscriptLines, textOf, transcriptFileLines } from "./handover-transcript.ts";
 
 /**
  * What the owner typed that a conversation never took in. Claude Code (2.1.323) records a message typed while a turn runs
- * as an `enqueue` queue operation without its text, and writes the text only when a turn takes the message in: as a typed
- * entry, or as a queued command in the turn that runs. A process that ends in between takes the text with it; only the time
- * is on disk, and that must be said. An `enqueue` that carries its text is a channel message, a task notification, another
- * session's message or a timer's prompt: each of those comes back by its own way, and none is the owner's typing.
+ * as an `enqueue` queue operation, mostly without its text, and writes the text when a turn takes the message in: as a typed
+ * entry after a `dequeue`, or as a queued command in the turn that runs. A process that ends in between takes the text with
+ * it; only the time is on disk, and that must be said.
  *
- * Each message of the owner taken in uses up one waiting `enqueue`, the one nearest to it: one lost to a process that ended
- * keeps waiting with its own time, though the owner types again after the restart. A typed row with a queued command's words,
- * not taken in by its own dequeue, uses up nothing: it has no wait of its own, and taking one could hide a message nobody read.
+ * An `enqueue` that carries its text is the machine's when the text begins with a tag the harness writes (a channel message,
+ * a task notification, another session's or agent's message, a Monitor event): each comes back by its own way. Any other text
+ * is the owner's words, or the prompt of a timer the conversation set (told as typed or from a timer), and waits until an
+ * entry carries the same text (its typed entry, its queued command, a local command's echo).
+ *
+ * A waiting message without its text is used up only by what really takes it in: a queued command of the owner, or a typed
+ * entry of the owner after a `dequeue` made while it waited, the nearest wait to it. A message typed while no turn runs has no
+ * wait of its own and uses up none: a wait whose taking cannot be told stays and is named.
  *
  * Runs from source under Node's type stripping (handover-resume.ts, which the host provisioner imports, uses it): erasable
  * syntax and builtins only.
  */
 
-const SAME_MESSAGE_MS = 10 * 60_000;
 const TYPED_SLACK_MS = 1_000;
+/** How a body the harness itself puts in the queue begins. */
+const MACHINE = /^\s*<(?:task-notification|channel|cross-session-message|event|agent-message|system-reminder|teammate[\w-]*)[\s>]/;
+/** A local command's echo (`/usage`), which takes in the queued command that ran it. */
+const COMMAND = /^\s*<command-name>(\/[^<\s]+)<\/command-name>(?:[\s\S]*?<command-args>([\s\S]*?)<\/command-args>)?/;
+const RESUMED = "ACP handover: this conversation was resumed";
 
-export interface UnreadOwnerMessage { at: string }
+/** `text`: what the queue holds of it, when it holds any; `timer`: the text is also the prompt of a timer the conversation set. */
+export interface UnreadOwnerMessage { at: string; text?: string; timer?: boolean }
 
-/**
- * Whether a line can be the owner's or a waiting message: the owner's words carry the origin `human`, or no origin at all
- * (what the transcript reader counts as the owner's too); a tool's output is neither, and an entry of a side chain (a
- * subagent's prompt) is never the owner's.
- */
-const mayCount = (line: string): boolean => !line.includes('"isSidechain":true') && (line.includes('"queue-operation"') || line.includes('"human"')
-  || (line.includes('"type":"user"') && !line.includes('"origin"') && !line.includes('"tool_result"')));
+/** Whether a line can wait, take a wait in, or name a timer: a tool's output does none of that, nor an entry of a side chain. */
+const mayCount = (line: string): boolean => !line.includes('"isSidechain":true') && (line.includes('"queue-operation"') || line.includes('"queued_command"')
+  || (line.includes('"type":"user"') && !line.includes('"tool_result"')) || line.includes('"name":"CronCreate"') || line.includes('"name":"ScheduleWakeup"'));
 
-export const unreadOwnerMessages = (lines: Iterable<string>, projectId: string): UnreadOwnerMessage[] => {
-  const waiting: string[] = [];
-  const queued: Array<{ at: number; text: string; paired: boolean }> = [];
-  /** Whether the last queue operation took a waiting message of the owner in as a new turn: the typed entry after it is its own. */
-  let enqueued = false;
-  let dequeued = false;
-  for (const line of lines) {
-    if (!mayCount(line)) continue;
-    if (line.includes('"queue-operation"')) {
-      let entry: { type?: unknown; operation?: unknown; content?: unknown; timestamp?: unknown };
-      try { entry = JSON.parse(line) as typeof entry; } catch { continue; }
-      if (entry?.type !== "queue-operation") continue;
-      const owners = entry.operation === "enqueue" && (typeof entry.content !== "string" || entry.content === "");
-      if (owners && typeof entry.timestamp === "string") waiting.push(entry.timestamp);
-      if (entry.operation === "enqueue") enqueued = owners;
-      dequeued = entry.operation === "dequeue" && enqueued;
-      continue;
-    }
-    const fromQueue = dequeued;
-    dequeued = false;
-    const said = parseTranscriptLines([line], projectId).owner[0];
-    if (said === undefined) continue;
-    const at = Date.parse(said.at);
-    if (line.includes('"queued_command"')) queued.push({ at, text: said.text, paired: false });
-    else if (!fromQueue) {
-      // A typed copy of a queued command; one taken in by its own dequeue is a message of its own, though its words are the same.
-      const copy = queued.find((one) => !one.paired && one.text === said.text && Math.abs(one.at - at) <= SAME_MESSAGE_MS);
-      if (copy) { copy.paired = true; continue; }
-    }
-    // The waiting one nearest to it is this message's, the newer of two as near. A queued command carries the time it was
-    // typed, which can stand a millisecond before its own queue operation; a message typed a moment later waits on.
+/** Reads lines one at a time, holding only what waits. */
+const unreadReader = (projectId: string): { line(line: string): void; unread(): UnreadOwnerMessage[] } => {
+  const waiting: Array<{ at: string; text: string | null }> = [];
+  const timers = new Set<string>();
+  /** Dequeues made while a message without its text waited, not yet used up by a typed entry of the owner. */
+  let dequeues = 0;
+  const textless = (): number => waiting.filter((one) => one.text === null).length;
+  const take = (at: number): void => {
+    // The nearest wait without its text, the newer of two as near. A queued command carries the time it was typed, which can
+    // stand a millisecond before its own queue operation; a message typed a moment later waits on.
     let nearest = -1;
     for (const [i, one] of waiting.entries()) {
-      const distance = Math.abs(Date.parse(one) - at);
-      if (Date.parse(one) <= at + TYPED_SLACK_MS && (nearest < 0 || distance <= Math.abs(Date.parse(waiting[nearest]!) - at))) nearest = i;
+      if (one.text !== null || Date.parse(one.at) > at + TYPED_SLACK_MS) continue;
+      if (nearest < 0 || Math.abs(Date.parse(one.at) - at) <= Math.abs(Date.parse(waiting[nearest]!.at) - at)) nearest = i;
     }
     if (nearest >= 0) waiting.splice(nearest, 1);
-  }
-  return waiting.map((at) => ({ at }));
+    dequeues = Math.min(dequeues, textless());
+  };
+  /** Takes in the wait whose text this is; whether there was one. */
+  const carried = (said: string): boolean => {
+    const i = waiting.findIndex((one) => one.text !== null && one.text.trim() === said);
+    if (i >= 0) waiting.splice(i, 1);
+    return i >= 0;
+  };
+  return {
+    line(line: string): void {
+      if (!mayCount(line)) return;
+      let entry: {
+        type?: unknown; timestamp?: unknown; operation?: unknown; content?: unknown; isMeta?: unknown;
+        origin?: { kind?: unknown }; attachment?: { type?: unknown; prompt?: unknown; origin?: { kind?: unknown } };
+        message?: { content?: unknown };
+      };
+      try { entry = JSON.parse(line) as typeof entry; } catch { return; }
+      if (entry === null || typeof entry !== "object") return;
+      const at = typeof entry.timestamp === "string" ? entry.timestamp : "";
+      if (entry.type === "assistant") {
+        for (const block of Array.isArray(entry.message?.content) ? entry.message.content as Array<{ type?: unknown; name?: unknown; input?: { prompt?: unknown } }> : []) {
+          if (block?.type === "tool_use" && (block.name === "CronCreate" || block.name === "ScheduleWakeup") && typeof block.input?.prompt === "string") timers.add(block.input.prompt.trim());
+        }
+        return;
+      }
+      if (entry.type === "queue-operation") {
+        const body = typeof entry.content === "string" ? entry.content : "";
+        if (entry.operation === "enqueue" && !MACHINE.test(body)) waiting.push({ at, text: body.trim() === "" ? null : body });
+        if (entry.operation === "dequeue" && textless() > dequeues) dequeues += 1;
+        return;
+      }
+      if (entry.type === "attachment" && entry.attachment?.type === "queued_command") {
+        if (!carried(textOf(entry.attachment.prompt).trim()) && entry.attachment.origin?.kind === "human") take(Date.parse(at));
+        return;
+      }
+      if (entry.type !== "user") return;
+      const said = textOf(entry.message?.content).trim();
+      // A new process: what the old one dequeued and never took in is not taken in by what is typed now.
+      if (said.startsWith(RESUMED)) { dequeues = 0; return; }
+      const command = COMMAND.exec(said);
+      if (command) {
+        const run = `${command[1]} ${command[2] ?? ""}`.trim();
+        const i = waiting.findIndex((one) => one.text !== null && (one.text.trim() === run || one.text.trim().split(/\s/)[0] === command[1]));
+        if (i >= 0) waiting.splice(i, 1);
+        return;
+      }
+      if (carried(said)) return;
+      if (dequeues > 0 && parseTranscriptLines([line], projectId).owner.length > 0) {
+        dequeues -= 1;
+        take(Date.parse(at));
+      }
+    },
+    unread: () => waiting.map((one) => (one.text === null ? { at: one.at } : { at: one.at, text: one.text, ...(timers.has(one.text.trim()) ? { timer: true } : {}) })),
+  };
+};
+
+export const unreadOwnerMessages = (lines: Iterable<string>, projectId: string): UnreadOwnerMessage[] => {
+  const reader = unreadReader(projectId);
+  for (const line of lines) reader.line(line);
+  return reader.unread();
 };
 
 /**
@@ -74,20 +116,22 @@ export const unreadOwnerMessages = (lines: Iterable<string>, projectId: string):
  * nothing written between two reads falls out of both or stands in both. `each` sees every line as it goes by.
  */
 export const readTranscriptWithUnread = (path: string, projectId: string, each?: (line: string) => void): { read: Transcript; unread: UnreadOwnerMessage[] } => {
-  const kept: string[] = [];
+  const unread = unreadReader(projectId);
   function* lines(): Generator<string> {
     for (const line of transcriptFileLines(path)) {
-      // Only these can be the owner's or a waiting message, as unreadOwnerMessages reads them: the rest is not held.
-      if (mayCount(line)) kept.push(line);
+      unread.line(line);
       each?.(line);
       yield line;
     }
   }
   const read = parseTranscriptLines(lines(), projectId);
-  return { read, unread: unreadOwnerMessages(kept, projectId) };
+  return { read, unread: unread.unread() };
 };
 
-/** The line that names one, for the new CTO, a resumed one, or the owner. */
-export const unreadOwnerLine = (message: UnreadOwnerMessage, ended: boolean): string =>
-  `- a message the owner typed at ${message.at} ${ended ? "was not read before the process ended" : "had not been read when this was written"}; ` +
-  "its text is on no disk: ask the owner what it said";
+/** The line that names one, for the new CTO, a resumed one, or the owner: its words when the queue held them. */
+export const unreadOwnerLine = (message: UnreadOwnerMessage, ended: boolean): string => {
+  const when = ended ? "was not read before the process ended" : "had not been read when this was written";
+  if (message.text === undefined) return `- a message the owner typed at ${message.at} ${when}; its text is on no disk: ask the owner what it said`;
+  return `- a message ${message.timer ? "typed by the owner or from a timer it set" : "the owner typed"} at ${message.at} ${when}; word for word:\n` +
+    message.text.split("\n").map((line) => `    ${line}`).join("\n");
+};
