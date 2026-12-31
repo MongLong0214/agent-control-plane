@@ -12,6 +12,7 @@ import { advance, approvalIn, type Advance, type Input, type ItemState, type Ver
 import { nodeOf } from "./flow-file.ts";
 import { ENGINE_VARS_KEY, type FlowLookup } from "./flow-source.ts";
 import { fold, holderKorean, nodeKorean } from "./board.ts";
+import { projectsOfRepository, type WorkSettings } from "./project-settings.ts";
 import { closeIssueInput, rankBetween, RANK_GAP } from "./roadmap.ts";
 
 /** What the ledger needs of `FlowSource`. */
@@ -285,13 +286,19 @@ export class WorkLedger {
   readonly #audit: AuditLog;
   readonly #flows: Flows;
   readonly #holder: Holder;
+  readonly #settings: ((repositoryId: string) => WorkSettings) | null;
 
-  constructor({ db, clock, audit, flows, holder = () => null }: { db: Db; clock: Clock; audit: AuditLog; flows: Flows; holder?: Holder }) {
+  constructor({ db, clock, audit, flows, holder = () => null, settings = null }: {
+    db: Db; clock: Clock; audit: AuditLog; flows: Flows; holder?: Holder;
+    /** A repository's settings, whose `cto:` makes it that project's too (`projectsOfRepository`); none: as registered. */
+    settings?: ((repositoryId: string) => WorkSettings) | null;
+  }) {
     this.#db = db;
     this.#clock = clock;
     this.#audit = audit;
     this.#flows = flows;
     this.#holder = holder;
+    this.#settings = settings;
   }
 
   // ---- writing ----------------------------------------------------------------------------------------------------
@@ -1113,7 +1120,7 @@ export class WorkLedger {
     const name = (id: string | null): string => (id === null ? "" : this.#db.get<{ identity: string }>("SELECT identity FROM repositories WHERE repository_id = ?", [id])?.identity.replace(/^github:/u, "") ?? id);
     const repo = this.#db.get<{ project_id: string | null }>("SELECT project_id FROM repositories WHERE repository_id = ? AND retired_at IS NULL", [repositoryId]);
     if (!repo) return refuse(ReasonCode.NOT_FOUND, `there is no repository ${repositoryId}`);
-    if (repo.project_id !== row.project_id) return refuse(ReasonCode.CONFLICT, `${name(repositoryId)} is not a repository of w${row.id}'s project ${row.project_id}`, { item: `w${row.id}` });
+    if (!this.projectsOf(repositoryId, repo.project_id).includes(row.project_id)) return refuse(ReasonCode.CONFLICT, `${name(repositoryId)} is not a repository of w${row.id}'s project ${row.project_id}`, { item: `w${row.id}` });
     if (row.repository_id !== null) {
       const pr = input.type === "result" ? input.set?.["pr"] : input.type === "pr" ? input.pr : undefined;
       const risk = [(JSON.parse(row.vars_json) as Record<string, unknown>)["risk"], input.type === "result" ? input.set?.["risk"] : null].includes("high") ? " --set risk=high" : "";
@@ -1678,14 +1685,22 @@ export class WorkLedger {
     return takesPr ? all.map((one) => one.name) : [];
   }
 
-  /** The project's registered primary repositories, `owner/name` for a GitHub one, the first registered first. */
+  /**
+   * The project's repositories (`projectsOfRepository`): the registered primary ones registered with it or whose settings name
+   * it, `owner/name` for a GitHub one, the first registered first.
+   */
   private repositoriesOf(projectId: string): { id: string; name: string }[] {
-    return this.#db.all<{ repository_id: string; identity: string }>(
-      `SELECT repository_id, identity FROM repositories
-        WHERE project_id = ? AND repository_role = 'primary' AND retired_at IS NULL AND registration = 'REGISTERED'
+    return this.#db.all<{ repository_id: string; identity: string; project_id: string | null }>(
+      `SELECT repository_id, identity, project_id FROM repositories
+        WHERE repository_role = 'primary' AND retired_at IS NULL AND registration = 'REGISTERED'
         ORDER BY created_at, repository_id`,
-      [projectId],
-    ).map((row) => ({ id: row.repository_id, name: row.identity.replace(/^github:/u, "") }));
+    ).filter((row) => this.projectsOf(row.repository_id, row.project_id).includes(projectId))
+      .map((row) => ({ id: row.repository_id, name: row.identity.replace(/^github:/u, "") }));
+  }
+
+  /** The projects a repository is of: registered with, or named by its settings. */
+  private projectsOf(repositoryId: string, registered: string | null): string[] {
+    return projectsOfRepository(registered, () => this.#settings?.(repositoryId) ?? null);
   }
 
   /**

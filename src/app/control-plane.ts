@@ -134,6 +134,7 @@ export class ControlPlane {
         clock: this.clock,
         audit: this.audit,
         flows: this.flows,
+        settings: (repositoryId) => this.workSettings.forRepository(repositoryId),
         holder: (roleKey) => {
           const holder = currentHolder(this.db, roleKey);
           return holder === null ? null : { model: holder.model, effort: holder.effort };
