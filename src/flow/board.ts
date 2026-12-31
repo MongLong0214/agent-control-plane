@@ -64,11 +64,8 @@ export interface BoardRows {
   /** Every unfinished item, and the newest finished ones. */
   items: BoardRowItem[];
   goals: { name: string; dueAt: string | null; done: number; total: number }[];
-  /**
-   * The owner's open pull requests no item is linked to, as the pull request reader last read them; `why`, for one that names
-   * an open item it cannot be linked to, and `high` when it is to be reviewed.
-   */
-  unlinked: { repository: string; github: string; number: number; title: string; draft: boolean; why?: string; high?: boolean }[];
+  /** The owner's open pull requests no item is linked to, as the pull request reader last read them; `why`, for one that names an open item it cannot be linked to. */
+  unlinked: { repository: string; github: string; number: number; title: string; draft: boolean; why?: string }[];
   /** Since when the CTO's session has been working with no open step; null when it is not. */
   workingOffBook: string | null;
 }
@@ -103,7 +100,7 @@ export interface Board {
   goals: { name: string; due: string | null; late: boolean; done: number; total: number }[];
   columns: { key: ColumnKey; name: string; items: BoardItem[] }[];
   offBook: {
-    pulls: { repository: string; github: string; number: number; title: string; draft: boolean; url: string; why?: string; high?: boolean }[];
+    pulls: { repository: string; github: string; number: number; title: string; draft: boolean; url: string; why?: string }[];
     session: { since: string } | null;
   };
 }

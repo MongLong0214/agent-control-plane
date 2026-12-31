@@ -1,7 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { GhEngineGitHub } from "../../src/flow/effects/github.ts";
+import { mergeHandler } from "../../src/flow/effects/merge.ts";
+import { EffectRunner } from "../../src/flow/effects/runner.ts";
+import { ProjectSettings } from "../../src/flow/project-settings.ts";
 import { cleanupTempDirs } from "../helpers/fixtures.ts";
 import { GREEN, flowWorld, value } from "../helpers/flow-world.ts";
+import { fakeMergeExec } from "../process/fake-gh-merge.ts";
 
 const setup = async () => {
   const w = await flowWorld();
@@ -50,10 +55,20 @@ test("a 404 for the old repository cannot clear the replacement", async t => {
   await w.pass();
   await w.pass("acme/other");
   assert.equal(refused!.allowed, false);
-  // The 404 cleared nothing, and the high-risk other#7 is reviewed, also once made the way the refusal says.
-  const open = () => w.ledger.list().filter(i => i.state !== "dropped").map(i => [i.repositoryId, i.pr, i.node]);
-  assert.deepEqual(open(), [["r1", 7, "build"], ["r2", 7, "review"]]);
+  // The 404 cleared nothing, and the high-risk other#7 is reviewed, also once made the way the refusal says. The design asks
+  // at the merge whether it is reviewed first, so what counts is that it is reviewed before it merges: the engine's merge step,
+  // run once, and the read after it.
+  const project = new ProjectSettings({ db: w.db, configDir: null });
+  const merge = mergeHandler({ db: w.db, ledger: w.ledger, settings: id => project.forRepository(id), github: new GhEngineGitHub(fakeMergeExec(w.gh)) });
+  const runner = new EffectRunner({ ledger: w.ledger, handlers: { merge, review: { run: async () => ({ wait: {} }) } } });
+  const open = async () => {
+    await runner.pass();
+    await w.pass("acme/other");
+    assert.equal(w.gh.repositories["acme/other"]!.find(p => p.number === 7)!.state, "OPEN");
+    return w.ledger.list().filter(i => i.state !== "dropped").map(i => [i.repositoryId, i.pr, i.node]);
+  };
+  assert.deepEqual(await open(), [["r1", 7, "build"], ["r2", 7, "review"]]);
   value(w.service.handle("work.add", { title: "other", project: "p1", repo: "acme/other", set: { pr: 7, risk: "high" } }));
   await w.pass("acme/other");
-  assert.deepEqual(open(), [["r1", 7, "build"], ["r2", 7, "review"]]);
+  assert.deepEqual(await open(), [["r1", 7, "build"], ["r2", 7, "review"]]);
 });

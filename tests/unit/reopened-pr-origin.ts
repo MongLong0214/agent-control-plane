@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
+import { GhEngineGitHub } from "../../src/flow/effects/github.ts";
+import { mergeHandler } from "../../src/flow/effects/merge.ts";
+import { EffectRunner } from "../../src/flow/effects/runner.ts";
+import { ProjectSettings } from "../../src/flow/project-settings.ts";
 import { cleanupTempDirs } from "../helpers/fixtures.ts";
 import { GREEN, flowWorld, value } from "../helpers/flow-world.ts";
+import { fakeMergeExec } from "../process/fake-gh-merge.ts";
 
 const w = await flowWorld();
 try {
@@ -19,19 +24,31 @@ try {
   // The high-risk other#7 never reaches merge without a review: taken up by itself, after the first one is reopened, made
   // the way the refusal says, and after a restart.
   const otherSeven = () => w.ledger.list().filter(i => i.repositoryId === "r2" && i.pr === 7 && i.state !== "dropped");
-  const reviewed = () => assert.deepEqual(otherSeven().map(i => [i.pr, i.node, i.vars["risk"]]), [[7, "review", "high"]]);
+  // The design asks at the merge whether it is reviewed first, so what counts is that it is reviewed before it merges: the
+  // engine's merge step, run once, and the read after it.
+  const project = new ProjectSettings({ db: w.db, configDir: null });
+  const merge = mergeHandler({ db: w.db, ledger: w.ledger, settings: id => project.forRepository(id), github: new GhEngineGitHub(fakeMergeExec(w.gh)) });
+  const runner = new EffectRunner({ ledger: w.ledger, handlers: { merge, review: { run: async () => ({ wait: {} }) } } });
+  let reader = w.reader;
+  const reviewed = async () => {
+    await runner.pass();
+    await reader.readNow("acme/other");
+    assert.deepEqual(otherSeven().map(i => [i.pr, i.node, i.vars["risk"]]), [[7, "review", "high"]]);
+    assert.equal(w.gh.repositories["acme/other"]!.find(p => p.number === 7)!.state, "OPEN");
+  };
   await w.pass("acme/other");
   w.pull(7, { state: "OPEN", checks: GREEN });
   await w.pass();
   w.pull(7, { checks: GREEN }, "acme/other");
   await w.pass("acme/other");
-  reviewed();
+  await reviewed();
   value(w.service.handle("work.add", { title: "other", project: "p1", repo: "acme/other", set: { pr: 7, risk: "high" } }));
   await w.pass("acme/other");
-  reviewed();
+  await reviewed();
   await w.reader.stop();
-  await w.make().reader.start();
-  reviewed();
+  reader = w.make().reader;
+  await reader.start();
+  await reviewed();
   assert.equal(w.ledger.list().some(i => i.repositoryId === "r2" && i.state === "done"), false);
 } finally {
   cleanupTempDirs();

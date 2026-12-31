@@ -62,8 +62,7 @@ const ROUNDS = 6;
 /** GitHub works `mergeable` out after a read: a pull request where only that stands before `pass` is read again. */
 const MERGEABLE_READS = 3;
 const MERGEABLE_PAUSE_MS = 5_000;
-/** A pull request number given this recently may name one GitHub does not show yet: a 404 is asked again after a pause. */
-const RECENT_MS = 60_000;
+/** GitHub may not show a pull request just made yet: a 404 is asked again after this pause. */
 const MISSING_PAUSE_MS = 10_000;
 
 /**
@@ -637,8 +636,8 @@ export class PrReader {
   /**
    * A pull request of the owner's, open or merged since the last read, linked to no item or to a dropped one, whose
    * `w<number>` names an open item with no PR of this repository, or of none of its project (which then gets this one), is
-   * linked to it (§3, §8). A merged one only when it merged after the item was made. A stranger's, or one whose author cannot
-   * be read, is left alone.
+   * linked to it (§3, §8); one that names no open item, to the open item with no PR that had it last (`itemThatHad`). A merged
+   * one only when it merged after the item was made. A stranger's, or one whose author cannot be read, is left alone.
    */
   async #link(pass: Pass): Promise<void> {
     for (const number of new Set([...pass.state.open, ...pass.state.merged, ...pass.named])) {
@@ -650,8 +649,8 @@ export class PrReader {
         const holder = this.#ledger.itemForPr(pass.repo.repositoryId, number);
         if (holder && holder.state !== "dropped") continue;
         const named = itemNamed(pull);
-        if (named === null) continue;
-        const item = this.#ledger.get(named);
+        const own = named === null ? null : this.#ledger.get(named);
+        const item = own?.state === "open" ? own : this.#ledger.itemThatHad(pass.repo.repositoryId, number);
         if (!item || item.state !== "open" || !linkable(pass, item) || item.pr !== null || item.id === holder?.id) continue;
         // Merged before the item was made, it is not the item's work: GitHub gives the time to the second, so that is all compared.
         if (pull.state === "MERGED" && typeof pull.mergedAt === "string" && second(pull.mergedAt) < second(item.createdAt)) continue;
@@ -678,8 +677,8 @@ export class PrReader {
   /**
    * Observes one item's pull request, again while the observation moves it: an item that moved into a wait sees the state
    * just read, so CI that finished during the build does not stop it there (§13.2). `linking` is the number to link it to;
-   * `was`, the item as the read found it (`stateOf`). Answers whether it was observed, nothing refused, failed or let go
-   * because the item changed while GitHub was asked (`#unchanged`).
+   * `was`, the item as the read found it (`stateOf`). Answers whether it was observed: not when anything was refused or
+   * failed, nor when the item changed since the read began or while GitHub was asked (`#unchanged`).
    */
   async #observe(pass: Pass, id: number, linking: number | null, was = pass.atRead.get(id) ?? null): Promise<boolean> {
     pass.observed.add(id);
@@ -689,7 +688,8 @@ export class PrReader {
       let settled = false;
       for (let round = 0; round < ROUNDS && !this.#stopped; round += 1) {
         const item = this.#ledger.get(id);
-        if (!item || item.state !== "open" || stateOf(item) !== was) break;
+        if (stateOf(item) !== was) return false;
+        if (item?.state !== "open") break;
         const number = item.pr ?? (round === 0 ? linking : null);
         if (number === null) break;
         let pull = pass.state.pulls.get(number);
@@ -698,36 +698,38 @@ export class PrReader {
           pull = await this.#settleMergeable(pass, pull);
           if (!this.#unchanged(id, was)) return false;
         }
-        const node = this.#openNode(item);
-        if (!pull) {
-          // GitHub says no such pull request is in this repository: the engine's own wait or review for it goes back to where the
-          // number was given, which is told so; the item keeps the number.
-          if (item.pr === number && pass.state.missing.includes(number) && (node?.kind === "wait" || node?.kind === "review")
-            && await this.#notThere(pass, id, number, was)) {
+        let observation: PrObservation;
+        if (pull) {
+          // A new head on an open pull request is news of the step (§9): the time it was first seen is kept.
+          if (pull.state === "OPEN") this.#ledger.noteHead(id, `${pass.repo.repositoryId}#${number}`, pull.headRefOid);
+          const reading = ciVerdict(pull, { ciNone: pass.settings.ci === "none" });
+          observation = { pr: number, head: pull.headRefOid, draft: pull.isDraft, verdict: reading.verdict };
+          if (reading.verdict === "unstarted" && !restarted) {
+            restarted = true;
+            await this.#rerun(pass, pull, reading.unstarted);
+            if (!this.#unchanged(id, was)) return false;
+          }
+          const node = this.#openNode(item);
+          if (node?.kind === "task" && reading.verdict === "merged") this.#keepOwed(item, pull);
+          else if (node?.kind === "task" && reading.verdict !== "closed" && !this.#judgeHead(pass, item, pull)) break;
+          // The log is fetched only when a wait closes on the failure: that is where it is kept.
+          if (reading.verdict === "fail" && node?.kind === "wait" && this.#ledger.wouldMove(id, observation)) {
+            observation.log = await this.#log(pass, reading.failed);
+            observation.failed = reading.failed.map((check) => check.name);
+          }
+          if (!this.#unchanged(id, was)) return false;
+        } else {
+          // GitHub says no such pull request is in this repository, and has never shown it for the item: the engine's own wait or
+          // review for it goes back to where the number was given, which is told so; the item keeps the number.
+          const kind = this.#openNode(item)?.kind;
+          if (item.pr === number && pass.state.missing.includes(number) && (kind === "wait" || kind === "review")
+            && this.#engine(id).seen?.pull !== `${pass.repo.repositoryId}#${number}` && await this.#notThere(pass, id, number, was)) {
             const back = this.#ledger.prMissing(id, number, pass.where);
             if (!back.allowed) this.#report(key, `w${id}'s PR ${number} is not in ${pass.where}, and w${id} could not go back: ${back.message}`);
             else pass.moved = true;
           }
           break;
         }
-        // A new head on an open pull request is news of the step (§9): the time it was first seen is kept.
-        if (pull.state === "OPEN") this.#ledger.noteHead(id, pull.headRefOid);
-        const reading = ciVerdict(pull, { ciNone: pass.settings.ci === "none" });
-        const observation: PrObservation = { pr: number, head: pull.headRefOid, draft: pull.isDraft, verdict: reading.verdict };
-        if (reading.verdict === "unstarted" && !restarted) {
-          restarted = true;
-          await this.#rerun(pass, pull, reading.unstarted);
-          if (!this.#unchanged(id, was)) return false;
-        }
-        if (node?.kind === "task" && reading.verdict === "merged") this.#keepOwed(item, pull);
-        else if (node?.kind === "task" && reading.verdict !== "closed" && !this.#judgeHead(pass, item, pull)) break;
-        // The log is fetched only when a wait closes on the failure: that is where it is kept.
-        if (reading.verdict === "fail" && node?.kind === "wait" && this.#ledger.wouldMove(id, observation)) {
-          observation.log = await this.#log(pass, reading.failed);
-          observation.failed = reading.failed.map((check) => check.name);
-          if (!this.#unchanged(id, was)) return false;
-        }
-        if (this.#stopped) return true;
         const before = `${item.state}:${item.open?.id ?? ""}`;
         // An item of none gets this repository with its pull request.
         const observed = this.#ledger.observePr(id, observation, item.repositoryId === null ? pass.repo.repositoryId : undefined);
@@ -749,12 +751,11 @@ export class PrReader {
 
   /**
    * Whether a pull request the read did not find is really not there: GraphQL can lag a few seconds behind a pull request just
-   * made. Only a 404 by REST counts, asked once more after a pause when the number was given less than a minute ago (by a
-   * step's result, or by `work add`); any other answer, none, or an item that changed meanwhile leaves it for the next pass.
+   * made. Only a 404 by REST counts, asked twice with a pause between; any other answer, none, or an item that changed
+   * meanwhile leaves it for the next pass.
    */
   async #notThere(pass: Pass, id: number, number: number, was: string | null): Promise<boolean> {
-    const asks = this.#clock.now().getTime() - Date.parse(this.#ledger.prGiven(id, number).at) < RECENT_MS ? 2 : 1;
-    for (let ask = 0; ask < asks; ask += 1) {
+    for (let ask = 0; ask < 2; ask += 1) {
       if (ask > 0) await this.#pause(MISSING_PAUSE_MS, this.#abort.signal);
       if (!this.#unchanged(id, was)) return false;
       const there = await this.#github!.pullThere(pass.repo.owner, pass.repo.name, number, this.#abort.signal);
@@ -811,7 +812,7 @@ export class PrReader {
     return true;
   }
 
-  #engine(id: number): { head?: unknown; unseen?: unknown; edited?: unknown; owed?: unknown } {
+  #engine(id: number): { head?: unknown; unseen?: unknown; edited?: unknown; owed?: unknown; seen?: { pull?: unknown } } {
     const row = this.#db.get<{ vars_json: string }>("SELECT vars_json FROM work_items WHERE id = ?", [id]);
     const engine = row ? (JSON.parse(row.vars_json) as Record<string, unknown>)[ENGINE_VARS_KEY] : undefined;
     return typeof engine === "object" && engine !== null ? engine : {};
@@ -949,12 +950,10 @@ export class PrReader {
 
   /**
    * A ready pull request by the owner's account, linked to no item, dropped ones included, and opened after the engine first
-   * read the repository, becomes an item at `ci`, once: its origin names it. Closed and opened again, it is followed again
-   * by that item. One that names an item that is finished or does not exist becomes one too, or nobody would follow it, with
-   * `risk: high` when that item, or one that has, ever had or was given this pull request, has it. Never one that names an
-   * open item, whatever repository or project either has: it is linked once that item has no other pull request, or, when it
-   * cannot be (`linkable`), it stays off the book, saying why (`#keepUnlinked`). Nor one that names a dropped item of this
-   * repository: dropped work does not come back by itself.
+   * read the repository, becomes an item at `ci`, once: its origin names it. One that names an item that is finished or does
+   * not exist becomes one too, or nobody would follow it. Never one that names an open or dropped item, whatever repository or
+   * project either has: dropped work does not come back by itself, and an open item's is linked once it has no other pull
+   * request, or, when it cannot be (`linkable`), stays off the book, saying why (`#keepUnlinked`).
    */
   async #adopt(pass: Pass, attachedAt: string): Promise<void> {
     for (const number of pass.state.open) {
@@ -967,14 +966,16 @@ export class PrReader {
         if (this.#ledger.itemForPr(pass.repo.repositoryId, number)) continue;
         const named = itemNamed(pull);
         const item = named === null ? null : this.#ledger.get(named);
+        if (item?.state === "dropped") {
+          this.#report(key, `PR ${number} of ${pass.where} names w${item.id}, which was dropped, and is not followed; agentctl work add takes it up again`);
+          continue;
+        }
         if (item?.state === "open") {
           if (linkable(pass, item) && item.pr !== null && item.pr !== number) this.#ledger.noteNamedPr(item.id, number);
           continue;
         }
-        if (item?.state === "dropped" && item.repositoryId === pass.repo.repositoryId) {
-          this.#report(key, `PR ${number} of ${pass.where} names w${item.id}, which was dropped, and is not followed; agentctl work add takes it up again`);
-          continue;
-        }
+        // One an open item had is that item's to follow again (`#link`).
+        if (this.#ledger.itemThatHad(pass.repo.repositoryId, number)) continue;
         const added = this.#ledger.add({
           projectId: pass.settings.cto ?? pass.repo.projectId,
           title: pull.title,
@@ -983,15 +984,13 @@ export class PrReader {
           repositoryId: pass.repo.repositoryId,
           pr: number,
           origin: `pr:${pass.where}#${number}`,
-          ...(this.#ledger.riskHigh(pass.repo.repositoryId, number, item?.id ?? null) ? { set: { risk: "high" } } : {}),
         });
         if (!added.allowed) {
           this.#report(key, `PR ${number} of ${pass.where} could not become an item, which is tried again at the next pass: ${added.message}`);
           continue;
         }
         this.#clear(key);
-        // Made now, or the one made before whose PR closed and opened again: it follows the PR (again).
-        if (added.value.state === "open" && (added.value.pr === number || added.value.pr === null)) {
+        if (added.value.state === "open" && added.value.pr === number) {
           pass.moved = true;
           await this.#observe(pass, added.value.id, number, stateOf(added.value));
         }
@@ -1000,7 +999,6 @@ export class PrReader {
       }
     }
   }
-
 
   /** A dropped item's pull request merged after the drop: one notice to the owner. Merged before it, there is nothing to tell. */
   #tell(pass: Pass): void {
@@ -1028,8 +1026,7 @@ export class PrReader {
   /**
    * The owner's open pull requests no item is linked to, drafts and those from before the engine included, as this read left
    * them: the board's "off the book" (§9.1), kept so a restart does not show it empty. One that names an open item it cannot be
-   * linked to says which and why (`why`), and whether that item is to be reviewed (`high`). `readAt` is when the read began
-   * from which merged pull requests need not be read again.
+   * linked to says which and why (`why`). `readAt` is when the read began from which merged pull requests need not be read again.
    */
   #keepUnlinked(pass: Pass, readAt: string): void {
     const key = `unlinked:${pass.repo.repositoryId}`;
@@ -1044,10 +1041,7 @@ export class PrReader {
           const item = named === null ? null : this.#ledger.get(named);
           const of = item === null || item.state !== "open" || linkable(pass, item) ? null : item.repositoryId === null ? `project ${item.projectId}`
             : this.#db.get<{ identity: string }>("SELECT identity FROM repositories WHERE repository_id = ?", [item.repositoryId])?.identity.replace(/^github:/u, "") ?? item.repositoryId;
-          return {
-            number: pull.number, title: pull.title, draft: pull.isDraft,
-            ...(of === null ? {} : { why: `names w${item!.id}, which is of ${of}, so it is not followed`, ...(this.#ledger.riskHigh(pass.repo.repositoryId, pull.number, item!.id) ? { high: true } : {}) }),
-          };
+          return { number: pull.number, title: pull.title, draft: pull.isDraft, ...(of === null ? {} : { why: `names w${item!.id}, which is of ${of}, so it is not followed` }) };
         });
       this.#db.run(
         `INSERT INTO work_unlinked_prs (repository_id, project_id, pulls_json, read_at) VALUES (?, ?, ?, ?)

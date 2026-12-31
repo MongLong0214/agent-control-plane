@@ -234,8 +234,9 @@ const parseVars = (json: string): { declared: Record<string, unknown>; engine: P
   return { declared, engine: (engine ?? {}) as Partial<EngineVars> & Record<string, unknown> };
 };
 
-/** The head of an item's pull request the reader last saw open, and when it first saw it: news of the step (§9). */
+/** The head of an item's pull request `pull` (`<repository>#<number>`) the reader last saw open, and when it first saw it (§9). */
 interface SeenHead {
+  pull: string;
   head: string;
   at: string;
 }
@@ -432,16 +433,7 @@ export class WorkLedger {
    * another repository is refused, and kept as given to the item in a write of its own, so its risk goes with it (`riskHigh`).
    */
   done(step: string, outcome: string, more: { set?: Record<string, unknown>; note?: string; repositoryId?: string } = {}): Decision<WorkItem> {
-    const answer = this.doneOnce(step, outcome, more);
-    const id = stepItemOf(step);
-    if (!answer.allowed && typeof answer.evidence["given"] === "string" && id !== null && !this.#db.inTransaction) {
-      this.noteHad(id, answer.evidence["given"], more.set?.["risk"] === "high");
-    }
-    return answer;
-  }
-
-  private doneOnce(step: string, outcome: string, more: { set?: Record<string, unknown>; note?: string; repositoryId?: string }): Decision<WorkItem> {
-    return this.write(() => {
+    const answer = this.write<WorkItem>(() => {
       const id = this.itemOfStep(step);
       const input: Input = {
         type: "result",
@@ -472,6 +464,9 @@ export class WorkLedger {
       this.apply(id, input, more.repositoryId);
       return allow(ReasonCode.OK, this.view(id));
     });
+    const given = answer.allowed ? undefined : answer.evidence["given"];
+    if (typeof given === "string" && !this.#db.inTransaction) this.noteHad(stepItemOf(step)!, given, more.set?.["risk"] === "high");
+    return answer;
   }
 
   /** Nobody is asked about the open step until `until`, a time in the future. */
@@ -554,29 +549,24 @@ export class WorkLedger {
   }
 
   /**
-   * The item's pull request is not in `where`, its repository: back to the step that gave the number, which is told so. It
-   * keeps the number: seen at a later read, the pull request is that step's result.
+   * The item's pull request is not in `where`, its repository: back to the step whose result gave the number (none: it was
+   * given when the item was added), which is told so. It keeps the number: seen at a later read, it is that step's result.
    */
   prMissing(item: ItemRef, pr: number, where: string): Decision<WorkItem> {
     return this.write(() => {
       const id = this.itemOf(item);
-      this.apply(id, { type: "missing", pr, back: this.prGiven(id, pr).node, why: `#${pr} is not in ${where}: give it as --set pr=<owner/name>#${pr} or its URL` });
+      const back = this.#db.get<{ node: string }>(
+        "SELECT node FROM work_steps WHERE item_id = ? AND json_extract(output_json, '$.pr') = ? ORDER BY rowid DESC LIMIT 1",
+        [id, pr],
+      )?.node ?? null;
+      this.apply(id, { type: "missing", pr, back, why: `#${pr} is not in ${where}: give it as --set pr=<owner/name>#${pr} or its URL` });
       return allow(ReasonCode.OK, this.view(id));
     });
   }
 
-  /** Where and when the item was given `pr`: the step whose result gave it, or, with none, the item itself when it was added. */
-  prGiven(item: number, pr: number): { node: string | null; at: string } {
-    const row = this.#db.get<{ node: string; ended_at: string }>(
-      "SELECT node, ended_at FROM work_steps WHERE item_id = ? AND json_extract(output_json, '$.pr') = ? ORDER BY rowid DESC LIMIT 1",
-      [item, pr],
-    );
-    return row ? { node: row.node, at: row.ended_at } : { node: null, at: this.row(item)?.created_at ?? "" };
-  }
-
   /**
-   * Whether a pull request taken up by itself is to be reviewed: an item it names, or one that has it, ever had it or was given
-   * it (`<repository>#<number>` in its engine's `had`), open or not, has `risk: high`.
+   * Whether a pull request is reviewed before it merges, which its merge asks: an item it names, or one that has it, ever had
+   * it or was given it (`<repository>#<number>` in its engine's `had`), open or not, has `risk: high`.
    */
   riskHigh(repositoryId: string, pr: number, named: number | null): boolean {
     return this.#db.get(
@@ -588,7 +578,7 @@ export class WorkLedger {
 
   /**
    * Keeps `<repository>#<number>` among the pull requests the item had or was given (its engine's `had`), and a high risk the
-   * refused result asked for: a high risk never sinks, and the pull request taken up by itself takes it over (`riskHigh`).
+   * refused result asked for: a high risk never sinks, and the merge of that pull request asks for it (`riskHigh`).
    */
   private noteHad(id: number, pull: string, high: boolean): void {
     this.#db.tx(() => {
@@ -636,8 +626,8 @@ export class WorkLedger {
     });
   }
 
-  /** Keeps the head the reader sees on an item's open pull request, with the time it first saw it. No transition. */
-  noteHead(item: ItemRef, head: string): void {
+  /** Keeps the head the reader sees on an item's open pull request `pull`, with the time it first saw it. No transition. */
+  noteHead(item: ItemRef, pull: string, head: string): void {
     const id = itemIdOf(item);
     if (id === null || head === "") return;
     this.#db.tx(() => {
@@ -645,8 +635,9 @@ export class WorkLedger {
       if (!row) return;
       const vars = JSON.parse(row.vars_json) as Record<string, unknown>;
       const engine = (vars[ENGINE_VARS_KEY] ?? {}) as Record<string, unknown>;
-      if ((engine["seen"] as Partial<SeenHead> | undefined)?.head === head) return;
-      const seen: SeenHead = { head, at: this.#clock.nowIso() };
+      const was = engine["seen"] as Partial<SeenHead> | undefined;
+      if (was?.head === head && was.pull === pull) return;
+      const seen: SeenHead = { pull, head, at: this.#clock.nowIso() };
       this.#db.run("UPDATE work_items SET vars_json = ? WHERE id = ?", [JSON.stringify({ ...vars, [ENGINE_VARS_KEY]: { ...engine, seen } }), id]);
     });
   }
@@ -1064,6 +1055,16 @@ export class WorkLedger {
     return row ? this.view(row.id) : null;
   }
 
+  /** The open item of the repository, with no pull request now, that had this one last (`had`). */
+  itemThatHad(repositoryId: string, pr: number): WorkItem | null {
+    const row = this.#db.get<{ id: number }>(
+      `SELECT id FROM work_items WHERE repository_id = ? AND state = 'open' AND pr_number IS NULL
+          AND EXISTS (SELECT 1 FROM json_each(vars_json, '$."$".had') WHERE value = ?) ORDER BY updated_at DESC, id DESC LIMIT 1`,
+      [repositoryId, `${repositoryId}#${pr}`],
+    );
+    return row ? this.view(row.id) : null;
+  }
+
   // ---- the transition ---------------------------------------------------------------------------------------------
 
   /** One transaction. A refusal anywhere in it, cascades included, rolls all of it back and is answered as a denial. */
@@ -1091,7 +1092,7 @@ export class WorkLedger {
     const row = this.row(id)!;
     if (row.state === "planned") refuse(ReasonCode.CONFLICT, `w${id} is planned and has not started; agentctl work start w${id}`, { item: `w${id}` });
     const placed = into === undefined || into === row.repository_id ? row.repository_id : this.placeIn(row, into, input);
-    const lookup = this.flowFor(row.project_id, row.flow, row.repository_id);
+    const lookup = this.flowFor(row.project_id, row.flow, placed);
     const before = this.state(row);
     const result = advance(lookup.flow, before, input);
     if (!result.ok) refuse(ReasonCode.CONFLICT, result.reason, { item: `w${id}` });
@@ -1109,7 +1110,7 @@ export class WorkLedger {
     if (repo.project_id !== row.project_id) return refuse(ReasonCode.CONFLICT, `${name(repositoryId)} is not a repository of w${row.id}'s project ${row.project_id}`, { item: `w${row.id}` });
     if (row.repository_id !== null) {
       const pr = input.type === "result" ? input.set?.["pr"] : input.type === "pr" ? input.pr : undefined;
-      const risk = (JSON.parse(row.vars_json) as Record<string, unknown>)["risk"] === "high" ? " --set risk=high" : "";
+      const risk = [(JSON.parse(row.vars_json) as Record<string, unknown>)["risk"], input.type === "result" ? input.set?.["risk"] : null].includes("high") ? " --set risk=high" : "";
       return refuse(ReasonCode.CONFLICT, pr === undefined ? `w${row.id} is of ${name(row.repository_id)}, and an item's repository is set once`
         : `w${row.id} is of ${name(row.repository_id)}: #${String(pr)} is in ${name(repositoryId)}; ` +
           `agentctl work add "<title>" --project ${row.project_id} --repo ${name(repositoryId)} --set pr=${String(pr)}${risk} makes the item for it`,
@@ -1124,7 +1125,7 @@ export class WorkLedger {
     const item = moved.item;
     const id = item.id;
 
-    if (item.pr !== null && item.pr !== before.pr && this.claimPr(item.pr, row.repository_id, row.project_id, id)) item.vars["risk"] = "high";
+    if (item.pr !== null && item.pr !== before.pr) this.claimPr(item.pr, row.repository_id, row.project_id, id);
 
     if (input.type === "drop") {
       // Every drop, a cascaded one and one of an item with no open step included, says why where it can be read again.
@@ -1148,15 +1149,13 @@ export class WorkLedger {
       );
     }
 
-    // The pull requests it ever had, so one taken up by itself later takes its risk over (`riskHigh`).
-    const engine = parseVars(row.vars_json).engine;
-    const gone = `${row.repository_id ?? ""}#${before.pr}`;
-    const had = before.pr !== null && item.pr !== before.pr ? { had: [...new Set([...(Array.isArray(engine["had"]) ? engine["had"] as string[] : []), gone])] } : {};
     this.#db.run(
       `UPDATE work_items SET repository_id = ?, node = ?, state = ?, evidence = ?, pr_number = ?, request = ?, vars_json = ?, updated_at = ?
         WHERE id = ?`,
-      [row.repository_id, item.node, item.state, item.evidence, item.pr, String(item.vars["request"] ?? row.request), varsJson(item, { ...engine, ...had }), now, id],
+      [row.repository_id, item.node, item.state, item.evidence, item.pr, String(item.vars["request"] ?? row.request), varsJson(item, parseVars(row.vars_json).engine), now, id],
     );
+    // The pull requests it ever had, which a merge of one asks of (`riskHigh`).
+    if (before.pr !== null && item.pr !== before.pr) this.noteHad(id, `${row.repository_id ?? ""}#${before.pr}`, false);
 
     if (moved.closed) {
       const output = input.type === "result" && input.set !== undefined ? JSON.stringify(input.set) : null;
@@ -1312,7 +1311,7 @@ export class WorkLedger {
     planned?: boolean;
   }): number {
     const now = this.#clock.nowIso();
-    const high = fields.pr !== null && this.claimPr(fields.pr, fields.repositoryId, fields.projectId, null);
+    if (fields.pr !== null) this.claimPr(fields.pr, fields.repositoryId, fields.projectId, null);
     const written = this.#db.run(
       `INSERT INTO work_items (project_id, split_step, flow, node, title, request, repository_id, pr_number, vars_json, origin,
                                due_at, created_at, updated_at, goal_id, issue_number, state)
@@ -1326,7 +1325,7 @@ export class WorkLedger {
         fields.request,
         fields.repositoryId,
         fields.pr,
-        JSON.stringify({ ...fields.declared, ...(high ? { risk: "high" } : {}), [ENGINE_VARS_KEY]: freshEngine(fields.at) }),
+        JSON.stringify({ ...fields.declared, [ENGINE_VARS_KEY]: freshEngine(fields.at) }),
         fields.origin,
         fields.dueAt,
         now,
@@ -1478,16 +1477,16 @@ export class WorkLedger {
   /**
    * One pull request belongs to one item. A dropped item gives its own up to the item that goes on with it. An open item the
    * engine made from the pull request by itself (`pr:` origin) gives it up to an item that names it as its result, or to one
-   * `work add` makes for it (`by` null): that item is dropped, and the owner is not told of a drop nobody asked for. Answers
-   * whether the item it was taken from had `risk: high`, which the taker keeps: a high risk never sinks.
+   * `work add` makes for it (`by` null): that item is dropped, and the owner is not told of a drop nobody asked for. The item
+   * it was taken from keeps it among those it had (`riskHigh`).
    */
-  private claimPr(pr: number, repositoryId: string | null, projectId: string, by: number | null): boolean {
-    const other = this.#db.get<{ id: number; state: string; origin: string | null; risk: unknown }>(
-      `SELECT id, state, origin, json_extract(vars_json, '$.risk') AS risk FROM work_items WHERE pr_number = ? AND id IS NOT ?
+  private claimPr(pr: number, repositoryId: string | null, projectId: string, by: number | null): void {
+    const other = this.#db.get<{ id: number; state: string; origin: string | null }>(
+      `SELECT id, state, origin FROM work_items WHERE pr_number = ? AND id IS NOT ?
           AND (repository_id = ? OR (? IS NULL AND repository_id IS NULL AND project_id = ?))`,
       [pr, by, repositoryId, repositoryId, projectId],
     );
-    if (!other) return false;
+    if (!other) return;
     if (other.state === "open" && other.origin?.startsWith("pr:")) {
       const taker = by === null ? "a new item" : `w${by}`;
       if (this.touched(other.id)) {
@@ -1505,20 +1504,21 @@ export class WorkLedger {
     } else if (other.state !== "dropped") {
       refuse(ReasonCode.CONFLICT, `PR ${pr} is already w${other.id}'s; one PR belongs to one item`, { item: `w${other.id}` });
     }
+    this.noteHad(other.id, `${repositoryId ?? ""}#${pr}`, false);
     this.#db.run("UPDATE work_items SET pr_number = NULL WHERE id = ?", [other.id]);
-    return other.risk === "high";
   }
 
   /**
-   * Whether anybody worked on an item: a result, a move or an edit closed one of its steps, it was split into parts, or another
-   * item comes after it.
+   * Whether anybody worked on an item: a result or an edit closed one of its steps, somebody moved it (not the engine sending it
+   * back to ci), it was split into parts, or another item comes after it.
    */
   private touched(id: number): boolean {
     return this.#db.get(
-      `SELECT 1 WHERE EXISTS (SELECT 1 FROM work_steps WHERE item_id = ? AND ended_at IS NOT NULL AND (role_key IS NOT NULL OR outcome IN ('edited','moved')))
+      `SELECT 1 WHERE EXISTS (SELECT 1 FROM work_steps WHERE item_id = ? AND ended_at IS NOT NULL AND (role_key IS NOT NULL OR outcome = 'edited'))
+          OR EXISTS (SELECT 1 FROM audit_events WHERE kind = 'WORK_MOVED' AND json_extract(evidence_json, '$.item') = ?)
           OR EXISTS (SELECT 1 FROM work_after WHERE needs_id = ?)
           OR EXISTS (SELECT 1 FROM work_items c JOIN work_steps s ON s.id = c.split_step WHERE s.item_id = ?)`,
-      [id, id, id],
+      [id, `w${id}`, id, id],
     ) !== undefined;
   }
 

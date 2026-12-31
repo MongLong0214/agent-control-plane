@@ -1,9 +1,18 @@
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
 import { afterAll, describe, expect, it } from "vitest";
 
+import { GhEngineGitHub } from "../../src/flow/effects/github.ts";
+import { mergeHandler } from "../../src/flow/effects/merge.ts";
+import { EffectRunner } from "../../src/flow/effects/runner.ts";
+import { defaultFlowsDir } from "../../src/flow/flow-file.ts";
 import type { WorkItem } from "../../src/flow/ledger.ts";
+import { ProjectSettings } from "../../src/flow/project-settings.ts";
 import { cleanupTempDirs, tempDir } from "../helpers/fixtures.ts";
 import { GREEN, MINUTE, NOW, flowWorld, value } from "../helpers/flow-world.ts";
 import { answer } from "../process/fake-gh.ts";
+import { fakeMergeExec } from "../process/fake-gh-merge.ts";
 
 afterAll(cleanupTempDirs);
 
@@ -35,6 +44,18 @@ const offBook = (w: World, repositoryId: string) =>
   JSON.parse(w.db.get<{ pulls_json: string }>("SELECT pulls_json FROM work_unlinked_prs WHERE repository_id = ?", [repositoryId])?.pulls_json ?? "[]") as
     { number: number; why?: string; high?: boolean }[];
 const byItself = (w: World) => w.ledger.list().filter((one) => one.origin?.startsWith("pr:"));
+
+/**
+ * The engine's merge steps, run once, and the repository read after them. Whether a pull request is reviewed first is asked at
+ * the merge: one that is goes back through ci to its review, and is not merged.
+ */
+const mergeSteps = async (w: World, repo = "acme/widget", reader = w.reader) => {
+  const settings = new ProjectSettings({ db: w.db, configDir: null });
+  const merge = mergeHandler({ db: w.db, ledger: w.ledger, settings: (id) => settings.forRepository(id), github: new GhEngineGitHub(fakeMergeExec(w.gh)) });
+  await new EffectRunner({ ledger: w.ledger, handlers: { merge, review: { run: async () => ({ wait: {} }) } } }).pass();
+  await reader.readNow(repo);
+};
+const stateOf = (w: World, number: number, repo = "acme/widget") => w.gh.repositories[repo]!.find((pull) => pull.number === number)!.state;
 
 describe("2: an item opened without a repository for a project with two", () => {
   it("is made without one, says so, its first step asks for it, and the outcome names it; a project with one has it named", async () => {
@@ -88,7 +109,7 @@ describe("1: a pull request number names its repository, and an item's repositor
     expect(w.ledger.list()).toHaveLength(items);
   });
 
-  it("refuses a pull request of another repository for an item that has one, keeps it as given, and that PR taken up by itself is reviewed", async () => {
+  it("refuses a pull request of another repository for an item that has one, keeps it as given, and that PR taken up by itself is reviewed before it merges", async () => {
     const w = await twoRepositories();
     const item = value(w.service.handle("work.add", { title: "disk", project: "p1", repo: "acme/widget" })) as WorkItem;
     const build = (value(w.service.handle("work.done", { step: item.open!.id, outcome: "one", set: { risk: "high" } })) as WorkItem).open!;
@@ -100,10 +121,12 @@ describe("1: a pull request number names its repository, and an item's repositor
     // Whatever the CTO does next, the pull request it was given, taken up by itself, has the item's risk.
     w.pull(1703, { headRefName: "plain", checks: GREEN }, "acme/second");
     await w.pass("acme/second");
+    await mergeSteps(w, "acme/second");
     expect(byItself(w).map((one) => [one.repositoryId, one.pr, one.node])).toEqual([["r3", 1703, "review"]]);
+    expect(stateOf(w, 1703, "acme/second")).toBe("OPEN");
   });
 
-  it("makes the item the refusal names, also when the engine has taken that pull request up by itself, and keeps its high risk", async () => {
+  it("makes the item the refusal names, also when the engine has taken that pull request up by itself, and it is reviewed before it merges", async () => {
     const w = await twoRepositories();
     const item = value(w.service.handle("work.add", { title: "disk", project: "p1", repo: "acme/widget" })) as WorkItem;
     const build = (value(w.service.handle("work.done", { step: item.open!.id, outcome: "one", set: { risk: "high" } })) as WorkItem).open!;
@@ -113,8 +136,10 @@ describe("1: a pull request number names its repository, and an item's repositor
     const [taken] = byItself(w);
     const made = value(w.service.handle("work.add", { title: "other", project: "p1", repo: "acme/second", set: { pr: 7 } })) as WorkItem;
     await w.pass("acme/second");
+    await mergeSteps(w, "acme/second");
     expect(w.item(taken!.id).state).toBe("dropped");
     expect(w.item(made.id)).toMatchObject({ repositoryId: "r3", pr: 7, node: "review", vars: { risk: "high" } });
+    expect(stateOf(w, 7, "acme/second")).toBe("OPEN");
   });
 });
 
@@ -150,10 +175,10 @@ describe("3: a PR that names an open item belongs to it, or to nothing", () => {
 
     expect(w.ledger.list()).toHaveLength(1);
     expect(w.item(item.id)).toMatchObject({ state: "open", repositoryId: "r1", pr: 1703, node: "build", vars: { risk: "high" } });
-    expect(offBook(w, "r3")).toEqual([{ number: 1703, title: "PR 1703", draft: false, why: `names w${item.id}, which is of acme/widget, so it is not followed`, high: true }]);
+    expect(offBook(w, "r3")).toEqual([{ number: 1703, title: "PR 1703", draft: false, why: `names w${item.id}, which is of acme/widget, so it is not followed` }]);
   });
 
-  it("taken up by itself, a PR takes risk over from the item it names that is done, and from one that ever had it", async () => {
+  it("closed and opened again, a PR is followed again by the item that had it; taken up by itself, one naming a high-risk item that is done is reviewed before it merges", async () => {
     const w = await flowWorld();
     const had = w.atBuild("had it");
     w.pull(7, { headRefName: "plain" });
@@ -163,13 +188,17 @@ describe("3: a PR that names an open item belongs to it, or to nothing", () => {
     expect(w.item(had.id)).toMatchObject({ pr: null, node: "triage" });
     w.pull(7, { state: "OPEN", headRefName: "plain" });
     await w.pass();
-    expect(byItself(w).find((one) => one.pr === 7)).toMatchObject({ vars: { risk: "high" } });
+    expect(byItself(w)).toEqual([]);
+    expect(w.item(had.id)).toMatchObject({ pr: 7, node: "triage" });
 
     const done = value(w.ledger.add({ projectId: "p1", title: "asked", request: "?", set: { risk: "high" } }));
     value(w.ledger.done(done.open!.id, "answered", { set: { answer: "yes" } }));
-    w.pull(8, { headRefName: `feat/w${done.id}-more` });
+    w.pull(8, { headRefName: `feat/w${done.id}-more`, checks: GREEN });
     await w.pass();
-    expect(byItself(w).find((one) => one.pr === 8)).toMatchObject({ vars: { risk: "high" } });
+    expect(byItself(w).map((one) => [one.pr, one.node])).toEqual([[8, "merge"]]);
+    await mergeSteps(w);
+    expect(byItself(w).map((one) => [one.pr, one.node, one.vars["risk"]])).toEqual([[8, "review", "high"]]);
+    expect(stateOf(w, 8)).toBe("OPEN");
   });
 });
 
@@ -212,7 +241,9 @@ describe("the second review's findings", () => {
     expect(w.item(item.id)).toMatchObject({ repositoryId: "r1", pr: null, node: "build", open: { id: build }, vars: { risk: "high" } });
     w.pull(7, { checks: GREEN }, "acme/second");
     await w.pass("acme/second");
+    await mergeSteps(w, "acme/second");
     expect(byItself(w).map((one) => [one.repositoryId, one.pr, one.node])).toEqual([["r3", 7, "review"]]);
+    expect(stateOf(w, 7, "acme/second")).toBe("OPEN");
   });
 
   it("4: what a read found is thrown away when the item changed while GitHub was asked", async () => {
@@ -284,5 +315,141 @@ describe("the second review's findings", () => {
     const restarted = w.make();
     await restarted.reader.start();
     expect(w.item(item.id)).toMatchObject({ state: "done", repositoryId: "r1", evidence: "pr:7" });
+  });
+});
+
+describe("the third review's findings", () => {
+  it("1: a PR another item took over is not merged for the item it was taken from: its merge step ends, with no error and nothing tried again", async () => {
+    const w = await flowWorld();
+    const pull = w.pull(7, { checks: GREEN });
+    await w.pass();
+    const [first] = byItself(w);
+    expect(first).toMatchObject({ pr: 7, node: "merge" });
+    // Somebody waits for it, so it is kept when its PR is taken over.
+    value(w.ledger.plan({ projectId: "p1", title: "next", request: "next", after: [first!.id] }));
+    const taker = value(w.service.handle("work.add", { project: "p1", title: "sensitive", set: { pr: 7, risk: "high" } })) as WorkItem;
+    await w.pass();
+    await mergeSteps(w);
+    expect(pull.state).toBe("OPEN");
+    expect(w.item(first!.id)).toMatchObject({ state: "open", pr: null });
+    expect(w.item(first!.id).node).not.toBe("merge");
+    expect(w.ledger.engineEffects().filter((effect) => effect.kind === "merge")).toEqual([]);
+    expect(w.item(taker.id)).toMatchObject({ pr: 7, node: "review" });
+  });
+
+  it("1b: an item made by itself that the merge sent back to be reviewed is still given up to work add, which takes its PR over", async () => {
+    const w = await twoRepositories();
+    const item = value(w.ledger.add({ projectId: "p1", repositoryId: "r1", title: "fix", request: "fix" }));
+    const build = value(w.ledger.done(item.open!.id, "one")).open!.id;
+    expect(w.service.handle("work.done", { step: build, outcome: "ok", set: { pr: "acme/second#7", risk: "high" } })).toMatchObject({ allowed: false });
+    w.pull(7, { checks: GREEN }, "acme/second");
+    await w.pass("acme/second");
+    await mergeSteps(w, "acme/second");
+    const [taken] = byItself(w);
+    expect(taken).toMatchObject({ pr: 7, node: "review" });
+    const made = value(w.service.handle("work.add", { title: "other", project: "p1", repo: "acme/second", set: { pr: 7, risk: "high" } })) as WorkItem;
+    expect(w.item(taken!.id).state).toBe("dropped");
+    expect(w.item(made.id)).toMatchObject({ pr: 7, node: "ci" });
+  });
+
+  it("2: a high-risk item's PR of another repository is reviewed before it merges whatever the order: taken up before the refusal, after it, or made as the refusal says, and after a restart", async () => {
+    for (const route of ["before", "after", "as told"]) {
+      const w = await twoRepositories();
+      const item = value(w.ledger.add({ projectId: "p1", repositoryId: "r1", title: "fix", request: "fix" }));
+      const build = value(w.ledger.done(item.open!.id, "one")).open!.id;
+      w.pull(7, {}, "acme/second");
+      if (route === "before") await w.pass("acme/second");
+      const refused = w.service.handle("work.done", { step: build, outcome: "ok", set: { pr: "acme/second#7", risk: "high" } });
+      if (route === "as told") value(w.service.handle("work.add", { project: "p1", title: "fix", repo: "acme/second", set: { pr: 7 } }));
+      await w.pass("acme/second");
+      await w.reader.stop();
+      w.pull(7, { checks: GREEN }, "acme/second");
+      const again = w.make();
+      await again.reader.start();
+      await mergeSteps(w, "acme/second", again.reader);
+      const owners = w.ledger.list().filter((one) => one.repositoryId === "r3" && one.pr === 7 && one.state === "open");
+      expect(owners.map((one) => [one.node, one.vars["risk"]]), route).toEqual([["review", "high"]]);
+      expect(stateOf(w, 7, "acme/second"), route).toBe("OPEN");
+      // What the CTO is told names the high risk the refused result asked for.
+      expect(refused.allowed ? "" : refused.message).toContain("--repo acme/second --set pr=7 --set risk=high makes the item for it");
+    }
+  });
+
+  it("3: a PR that names a dropped item of no repository is not taken up by itself", async () => {
+    const w = await twoRepositories();
+    const item = value(w.service.handle("work.add", { title: "disk", project: "p1" })) as WorkItem;
+    value(w.ledger.done(item.open!.id, "one"));
+    value(w.ledger.drop(item.id, "cancelled"));
+    w.pull(7, { headRefName: `fix/w${item.id}`, checks: GREEN });
+    await w.pass();
+    expect(w.ledger.list().map((one) => [one.id, one.state])).toEqual([[item.id, "dropped"]]);
+    expect(w.problems.join("\n")).toContain(`PR 7 of acme/widget names w${item.id}, which was dropped, and is not followed`);
+  });
+
+  it("4: an item of no repository linked to a PR of the second repository goes on by that repository's flow", async () => {
+    const w = await flowWorld();
+    w.db.run("UPDATE repositories SET project_id = 'p1' WHERE repository_id = 'r2'");
+    const code = readFileSync(join(defaultFlowsDir(), "code.yaml"), "utf8");
+    for (const [repo, yaml] of [["r1", code.replace(/\bci\b/gu, "checks")], ["r2", code.replace("low: merge", "low: review")]] as const) {
+      mkdirSync(join(w.checkouts[repo]!, ".agent-control-plane", "flows"), { recursive: true });
+      writeFileSync(join(w.checkouts[repo]!, ".agent-control-plane", "flows", "code.yaml"), yaml);
+    }
+    const item = w.atBuild();
+    w.pull(7, { checks: GREEN, headRefName: `fix/w${item.id}` }, "acme/other");
+    await w.pass("acme/other");
+    expect(w.item(item.id)).toMatchObject({ repositoryId: "r2", pr: 7, node: "review" });
+  });
+
+  it("5: a 404 for a PR GitHub showed before for the item leaves it where it is, and it goes on once the PR reads again", async () => {
+    const w = await flowWorld();
+    const shown = w.pull(7);
+    const item = value(w.service.handle("work.add", { project: "p1", title: "disk", set: { pr: 7, risk: "high" } })) as WorkItem;
+    await w.pass();
+    w.clock.advance(2 * MINUTE);
+    w.gh.repositories["acme/widget"] = [];
+    await w.pass();
+    expect(w.item(item.id)).toMatchObject({ pr: 7, node: "ci" });
+    w.pull(7, { ...shown, checks: GREEN });
+    await w.pass();
+    expect(w.item(item.id)).toMatchObject({ pr: 7, node: "review" });
+  });
+
+  it("6: a PR that merged while the item's step changed during the read is found at the next read", async () => {
+    const w = await flowWorld();
+    const item = w.add();
+    w.clock.advance(MINUTE);
+    w.pull(7, { state: "MERGED", mergedAt: w.clock.nowIso(), headRefName: `fix/w${item.id}` });
+    w.clock.advance(10 * MINUTE);
+    let changed = false;
+    w.setOverride((args) => {
+      if (!changed && args[1] === "graphql" && args.includes("name=widget")) {
+        changed = true;
+        value(w.ledger.done(item.open!.id, "one"));
+      }
+      return undefined;
+    });
+    await w.pass();
+    expect(w.item(item.id).state).toBe("open");
+    await w.pass();
+    expect(w.item(item.id)).toMatchObject({ state: "done", evidence: "pr:7" });
+  });
+
+  it("7: a PR taken over by work add, closed and opened again is followed again by the item that took it, also one that names a finished item", async () => {
+    const w = await flowWorld();
+    const done = value(w.ledger.add({ projectId: "p1", title: "asked", request: "?" }));
+    value(w.ledger.done(done.open!.id, "answered", { set: { answer: "yes" } }));
+    for (const [number, branch] of [[7, "plain"], [8, `feat/w${done.id}-more`]] as const) {
+      w.pull(number, { headRefName: branch });
+      await w.pass();
+      const first = byItself(w).find((one) => one.pr === number)!;
+      const taker = value(w.service.handle("work.add", { project: "p1", title: "disk", set: { pr: number, risk: "high" } })) as WorkItem;
+      expect(w.item(first.id).state).toBe("dropped");
+      w.pull(number, { state: "CLOSED" });
+      await w.pass();
+      expect(w.item(taker.id)).toMatchObject({ pr: null, node: "triage" });
+      w.pull(number, { state: "OPEN", checks: GREEN });
+      await w.pass();
+      expect(w.ledger.list().filter((one) => one.pr === number && one.state === "open").map((one) => one.id)).toEqual([taker.id]);
+    }
   });
 });
