@@ -477,10 +477,37 @@ describe("agentctl cto create", () => {
     // A build that marked the project by its name, killed right after GitHub made the repository.
     const killed = await agentctl(w, ["project", "create", w.file], { FAKE_KILL_SEEN: join(w.root, "killed") });
     expect(killed.signal).toBe("SIGKILL");
-    expect(JSON.parse(readFileSync(join(w.state, "repositories", "acme", "widget.json"), "utf8"))).toMatchObject({ project: "Books", nodeId: null });
+    // As the previous build wrote it: the project by its name, and no id.
+    const markFile = join(w.state, "repositories", "acme", "widget.json");
+    const { projectId: _id, ...older } = JSON.parse(readFileSync(markFile, "utf8")) as Record<string, unknown>;
+    expect(older).toMatchObject({ project: "Books", nodeId: null });
+    writeFileSync(markFile, JSON.stringify(older));
     const again = await agentctl(w, ["project", "create", w.file], { ACP_WORK_PROJECT: "books" });
     expect(again.code, again.stderr).toBe(0);
     expectOneProject(w);
+  }, 120_000);
+
+  it("refuses the repository of another project item that chose the same name, between that one's create and its CTO", async () => {
+    const w = world();
+    write(w, ["INSERT INTO projects (project_id, name, created_at) VALUES ('first', '첫째', 't'), ('second', '둘째', 't')", []]);
+    const first = { ACP_WORK_PROJECT: "first" };
+    expect((await agentctl(w, ["project", "create", w.file], first)).code).toBe(0);
+    const markFile = join(w.state, "repositories", "acme", "widget.json");
+    expect(JSON.parse(readFileSync(markFile, "utf8"))).toMatchObject({ projectId: "first" });
+    const before = { gh: gh(w), mark: readFileSync(markFile, "utf8") };
+    const secondFile = join(w.root, "second.yaml");
+    writeFileSync(secondFile, PROJECT.replace("A widget that counts words in a text file.", "A widget that counts lines.").replace("Count the words of one file", "Count the lines of one file"));
+    for (const second of [{ ACP_WORK_PROJECT: "second" }, {}]) {
+      const run = await agentctl(w, ["project", "create", secondFile], second);
+      expect(run.code).toBe(1);
+      expect(run.stderr).toContain("is project first's");
+    }
+    expect({ gh: gh(w), mark: readFileSync(markFile, "utf8") }).toEqual(before);
+    // The first goes on to its end.
+    const cto = await agentctl(w, ["cto", "create", w.file], first);
+    expect(cto.code, cto.stderr).toBe(0);
+    expectOneProject(w);
+    expectOneCto(w, "first", join(w.root, "projects", "widget"));
   }, 120_000);
 
   it("never replaces the private notes of a CTO that is there", async () => {
