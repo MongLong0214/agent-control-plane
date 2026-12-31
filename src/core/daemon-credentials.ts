@@ -4,16 +4,12 @@
  * read and print. On 2026-12-31 the key that signs in Buzz was found handed to every review and written into its files.
  */
 
-/** Read by the daemon alone; `withoutCredentials` takes them out of what a child gets. */
-const DAEMON_ONLY = [
-  "BUZZ_PRIVATE_KEY", "ACP_OPERATOR_TOKEN", "ACP_OPERATOR_TOKEN_FILE", "ACP_MCP_TOKEN", "ACP_BUZZ_INGRESS_SECRET", "GH_TOKEN", "GITHUB_TOKEN",
-];
+/** Known by how it is named, not by a list: the list of them lacked two. ACP's own, Buzz's and GitHub's. */
+const CREDENTIAL = /^(?:ACP_\w*(?:TOKEN|SECRET|API_KEY|PRIVATE_KEY|PASSWORD)\w*|BUZZ_PRIVATE_KEY|GH_TOKEN|GITHUB_TOKEN)$/u;
 
-export const withoutCredentials = (env: NodeJS.ProcessEnv): NodeJS.ProcessEnv => {
-  const given: NodeJS.ProcessEnv = { ...env };
-  for (const name of DAEMON_ONLY) delete given[name];
-  return given;
-};
+/** The environment for a program the daemon starts and does not hand a credential on purpose. */
+export const withoutCredentials = (env: NodeJS.ProcessEnv): NodeJS.ProcessEnv =>
+  Object.fromEntries(Object.entries(env).filter(([name]) => !CREDENTIAL.test(name)));
 
 let held: string | undefined;
 

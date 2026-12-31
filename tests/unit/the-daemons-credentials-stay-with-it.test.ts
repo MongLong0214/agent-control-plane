@@ -19,7 +19,10 @@ import { writeAtomically as reviewWrite } from "../../src/flow/review/jobs.ts";
  */
 
 const KEY = "11".repeat(32);
-const CREDENTIALS = ["BUZZ_PRIVATE_KEY", "ACP_OPERATOR_TOKEN", "ACP_OPERATOR_TOKEN_FILE", "ACP_MCP_TOKEN", "ACP_BUZZ_INGRESS_SECRET", "GH_TOKEN", "GITHUB_TOKEN"];
+const CREDENTIALS = [
+  "BUZZ_PRIVATE_KEY", "ACP_OPERATOR_TOKEN", "ACP_OPERATOR_TOKEN_FILE", "ACP_MCP_TOKEN", "ACP_BUZZ_INGRESS_SECRET", "ACP_HERMES_GATEWAY_API_KEY",
+  "ACP_TELEGRAM_BOT_TOKEN", "ACP_TELEGRAM_EXTERNAL_SECRET", "GH_TOKEN", "GITHUB_TOKEN",
+];
 
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -30,8 +33,12 @@ describe("the daemon's credentials stay with it", () => {
   it("gives none to a project's command, a review or an exam", () => {
     for (const name of CREDENTIALS) vi.stubEnv(name, KEY);
     vi.stubEnv("HOME", "/home/someone");
-    for (const env of [projectEnv(), reviewEnv(), examEnv()]) {
+    vi.stubEnv("ACP_STATE_DIR", "/state");
+    const command = projectEnv();
+    for (const env of [command, reviewEnv(), examEnv()]) {
       expect(env["HOME"]).toBe("/home/someone");
+      // What says where things are is no credential.
+      if (env === command) expect(env["ACP_STATE_DIR"]).toBe("/state");
       expect(Object.values(env)).not.toContain(KEY);
     }
   });
