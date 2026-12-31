@@ -142,8 +142,8 @@ export class ControlPlane {
       this.stepDelivery = new StepDelivery({ db: this.db, clock: this.clock, outbox: this.outbox, ledger: this.work, flows: this.flows });
       // After a write the owner's notice and a problem's message it made go out at once, not at the next tick.
       const afterWrite = {
-        deliverOpenSteps: () => {
-          const pass = this.stepDelivery.deliverOpenSteps();
+        deliverOpenSteps: (...quiet: Parameters<StepDelivery["deliverOpenSteps"]>) => {
+          const pass = this.stepDelivery.deliverOpenSteps(...quiet);
           try {
             this.stall.tellProblems();
           } catch {
