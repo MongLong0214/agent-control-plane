@@ -157,7 +157,7 @@ describe("4. timers", () => {
 });
 
 describe("5. owner messages", () => {
-  it("that begin with a bracket or a paste are kept, and the same word typed twice is two messages; a queued copy is one", () => {
+  it("that begin with a bracket or a paste are kept, and the same word typed twice is two messages, queued or typed", () => {
     const read = parseTranscriptLines([
       owner(at(BASE, 0), "[중요] 배포 멈춰"),
       owner(at(BASE, 1), "<pasted_content id=\"1\">Error: x</pasted_content id=\"1\"> 이거 고쳐"),
@@ -166,10 +166,11 @@ describe("5. owner messages", () => {
       owner(at(BASE, 4), "고쳐"),
       { type: "attachment", timestamp: at(BASE, 5), attachment: { type: "queued_command", origin: { kind: "human" }, prompt: "그리고 테스트도" } },
       owner(at(BASE, 6), "그리고 테스트도"),
-      owner(at(BASE, 7), "<command-name>/clear</command-name>"),
-      owner(at(BASE, 8), "[Request interrupted by user]"),
+      // Claude Code's own entries, without an origin.
+      { type: "user", timestamp: at(BASE, 7), message: { role: "user", content: "<command-name>/clear</command-name>" } },
+      { type: "user", timestamp: at(BASE, 8), message: { role: "user", content: [{ type: "text", text: "[Request interrupted by user]" }] } },
     ].map((entry) => JSON.stringify(entry)), "p");
-    expect(read.owner.map((m) => m.text)).toEqual(["[중요] 배포 멈춰", "<pasted_content id=\"1\">Error: x</pasted_content id=\"1\"> 이거 고쳐", "고쳐", "고쳐", "그리고 테스트도"]);
+    expect(read.owner.map((m) => m.text)).toEqual(["[중요] 배포 멈춰", "<pasted_content id=\"1\">Error: x</pasted_content id=\"1\"> 이거 고쳐", "고쳐", "고쳐", "그리고 테스트도", "그리고 테스트도"]);
   });
 });
 
