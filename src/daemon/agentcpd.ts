@@ -47,6 +47,7 @@ import { usableCanonicalSessions } from "../buzz/canonical-session-entries.ts";
 import { reportSkippedConfigEntries, type SkippedConfigEntry } from "../buzz/config-entries.ts";
 import type { OwnerIdentity } from "../ceo/owner-authority.ts";
 import { type Decision, allow, deny, isAcpError } from "../core/errors.ts";
+import { holdSigningKey } from "../core/daemon-credentials.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
 import { recordMigrationRefusal } from "../db/migration-approval.ts";
 import { BuzzActorIngress, IngressGuard, type IngressPolicy } from "../ingress/ingress-guard.ts";
@@ -2438,6 +2439,7 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
       "Buzz transport requires ACP_BUZZ_INGRESS_SECRET and ACP_BUZZ_ALLOWED_ACTORS for authenticated actor binding",
     );
   }
+  holdSigningKey();
   const mcpToken = process.env["ACP_MCP_TOKEN"];
   if (!mcpToken) throw new Error("ACP_MCP_TOKEN is required for authenticated local MCP sockets");
   const operatorToken = process.env["ACP_OPERATOR_TOKEN"]?.trim();
