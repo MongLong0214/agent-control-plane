@@ -64,8 +64,8 @@ export interface BoardRows {
   /** Every unfinished item, and the newest finished ones. */
   items: BoardRowItem[];
   goals: { name: string; dueAt: string | null; done: number; total: number }[];
-  /** The owner's open pull requests no item is linked to, as the pull request reader last read them. */
-  unlinked: { repository: string; github: string; number: number; title: string; draft: boolean }[];
+  /** The owner's open pull requests no item is linked to, as the pull request reader last read them; `why`, for one that names an open item it cannot be linked to. */
+  unlinked: { repository: string; github: string; number: number; title: string; draft: boolean; why?: string }[];
   /** Since when the CTO's session has been working with no open step; null when it is not. */
   workingOffBook: string | null;
 }
@@ -100,7 +100,7 @@ export interface Board {
   goals: { name: string; due: string | null; late: boolean; done: number; total: number }[];
   columns: { key: ColumnKey; name: string; items: BoardItem[] }[];
   offBook: {
-    pulls: { repository: string; github: string; number: number; title: string; draft: boolean; url: string }[];
+    pulls: { repository: string; github: string; number: number; title: string; draft: boolean; url: string; why?: string }[];
     session: { since: string } | null;
   };
 }
@@ -224,7 +224,7 @@ export const itemLine = (item: BoardItem, links = true): string => [
 ].join(" · ");
 
 const offBookLines = (board: Board): string[] => [
-  ...board.offBook.pulls.map((pull) => `- PR #${pull.number} ${fold(pull.title)}${pull.draft ? " (초안)" : ""} · ${pull.github} · ${pull.url}`),
+  ...board.offBook.pulls.map((pull) => `- PR #${pull.number} ${fold(pull.title)}${pull.draft ? " (초안)" : ""} · ${pull.github} · ${pull.url}${pull.why ? ` · ${pull.why}` : ""}`),
   ...(board.offBook.session ? [`- CTO 세션이 열린 step 없이 일하는 중 · ${shortTime(board.offBook.session.since)}부터`] : []),
 ];
 

@@ -91,7 +91,7 @@ const world = async () => {
     const delivery = new StepDelivery({ db, clock, outbox: core.outbox, ledger: plain, flows });
     const reader = new PrReader({
       db, clock, audit, ledger, flows, settings: (id) => settings.forRepository(id), delivery, github: new GhGitHub(exec),
-      onProblem: (problem) => problems.push(problem),
+      pause: async () => undefined, onProblem: (problem) => problems.push(problem),
     });
     const service = new WorkService({ db, audit, ledger: plain, delivery, reader });
     return { ledger: plain, reader, service, delivery };
@@ -158,13 +158,16 @@ describe("linking a pull request to the item it names", () => {
     expect(w.item(hasOne.id).pr).toBe(20);
     // A body that names two items is of neither.
     expect(w.item(waiting.id).pr).toBeNull();
-    // A PR that names no item it can be linked to is followed all the same, as an item of its own; not one that names an
-    // open item, which is linked once that item's own PR closes.
+    // A PR that names no open item is followed all the same, as an item of its own; not one that names an open item, which is
+    // linked once that item's own PR closes, or, of another repository or project, is told of and left alone.
     const items = w.ledger.list();
-    for (const number of [12, 13, 15, 16, 17]) {
+    for (const number of [13, 15, 16, 17]) {
       expect(items.find((item) => item.pr === number), `PR ${number}`).toMatchObject({ origin: `pr:acme/widget#${number}`, node: "ci" });
     }
     expect(items.find((item) => item.pr === 14)).toBeUndefined();
+    expect(items.find((item) => item.pr === 12)).toBeUndefined();
+    const offBook = JSON.parse(w.db.get<{ pulls_json: string }>("SELECT pulls_json FROM work_unlinked_prs WHERE repository_id = 'r1'")!.pulls_json) as { number: number; why?: string }[];
+    expect(offBook.find((pull) => pull.number === 12)?.why).toBe(`names w${elsewhere.id}, which is of acme/other, so it is not followed`);
   });
 });
 
@@ -245,16 +248,49 @@ describe("observing (PRD §13.2, §13.7)", () => {
     expect(w.count("run view")).toBe(0);
   });
 
-  it("closes a pull request that two reads in a row cannot find", async () => {
+  it("sends an item whose PR is not in its repository back to the step that gave the number, saying so, keeping it; a PR closed is said too", async () => {
     const w = await world();
     const item = w.atBuild();
     value(w.ledger.done(item.open!.id, "ok", { set: { pr: 99 } }));
     expect(w.item(item.id).node).toBe("ci");
     await w.pass();
+    expect(w.item(item.id)).toMatchObject({ node: "build", pr: 99 });
+    const shown = (step: string) => w.delivery.briefOf({ ...w.item(item.id).open!, projectId: "p1", id: step })!;
+    const back = w.item(item.id).open!;
+    expect(shown(back.id).input.where).toContain("#99 is not in acme/widget: give it as --set pr=<owner/name>#99 or its URL (w1.3 ci)");
+
+    // Seen at a later read, made before the step it went back to opened, it is that step's result.
+    w.pull(99, { headRefName: "late", committedDate: "2026-12-30T00:00:00Z" });
+    await w.pass();
     expect(w.item(item.id)).toMatchObject({ node: "ci", pr: 99 });
+
+    w.pull(99, { state: "CLOSED" });
     await w.pass();
     expect(w.item(item.id)).toMatchObject({ node: "triage", pr: null });
-    expect(w.steps(item.id).at(-2)).toMatchObject({ node: "ci", outcome: "closed" });
+    expect(shown(w.item(item.id).open!.id).input.where).toContain(`PR #99 was closed (${w.steps(item.id).at(-2)!.id} ci)`);
+  });
+
+  it("does not send back a pull request just made that GitHub shows only a moment later", async () => {
+    const w = await world();
+    const item = w.atBuild();
+    w.pull(98, { headRefName: "plain" });
+    value(w.ledger.done(item.open!.id, "ok", { set: { pr: 98 } }));
+    // The first GraphQL read and the first REST read do not show it yet.
+    let lagging = 2;
+    w.setOverride((args) => {
+      if (lagging === 0 || !(args.some((arg) => arg.includes("pullRequest(number: 98)")) || args[1] === "repos/acme/widget/pulls/98")) return undefined;
+      lagging -= 1;
+      const list = w.gh.repositories["acme/widget"]!;
+      const kept = list.splice(0);
+      try {
+        return answer(w.gh, args);
+      } finally {
+        list.push(...kept);
+      }
+    });
+    await w.pass();
+    expect(w.item(item.id)).toMatchObject({ node: "ci", pr: 98 });
+    expect(w.count("api repos/acme/widget/pulls/98")).toBe(2);
   });
 });
 

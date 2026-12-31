@@ -358,7 +358,7 @@ const columnsOf = (board: Board): Record<string, string[]> => ({
   [OFF_BOOK]: [...board.offBook.pulls.map((pull) => `#${pull.number}`), ...(board.offBook.session ? ["session"] : [])],
 });
 
-const unlinked = (h: Harness, pulls: { number: number; title: string; draft: boolean }[]): void => {
+const unlinked = (h: Harness, pulls: { number: number; title: string; draft: boolean; why?: string }[]): void => {
   h.db.run(
     `INSERT INTO work_unlinked_prs (repository_id, project_id, pulls_json, read_at) VALUES ('r1', 'p1', ?, ?)
      ON CONFLICT (repository_id) DO UPDATE SET pulls_json = excluded.pulls_json, read_at = excluded.read_at`,
@@ -560,6 +560,15 @@ describe("the board (PRD §13.18)", () => {
     h.clock.advance(61_000);
     await h.runner.pass();
     expect(read(h.canvas.content ?? "").columns[OFF_BOOK]).toEqual([]);
+  });
+
+  it("says which item a pull request off the book names and why it is not followed", async () => {
+    const h = harness();
+    const why = "names w9, which is of acme/two, so it is not followed";
+    unlinked(h, [{ number: 43, title: "the disk", draft: false, why }]);
+    await h.runner.pass();
+    expect(h.told().map((one) => one.text)).toEqual([expect.stringContaining(`- PR #43 the disk (acme/one), ${why}: agentctl work add 'the disk' --project 'p1' --repo acme/one --set pr=43`)]);
+    expect(boardText(h.source.board("p1"))).toContain(`· ${why}`);
   });
 
   it("writes nothing to Buzz for an unchanged board over a day, and at most twice for ten changes in a minute", async () => {

@@ -2,8 +2,9 @@ import type { Db } from "../../db/database.ts";
 import { ciVerdict, type PullRequest } from "../ci-verdict.ts";
 import type { EngineEffect, WorkLedger } from "../ledger.ts";
 import { DEFAULT_HIGH, type WorkSettings } from "../project-settings.ts";
+import { itemNamed } from "../pr-reader.ts";
 import type { EffectHandler, EffectOutcome } from "./runner.ts";
-import { matchesGlob, repositoryOf, type EngineGitHub, type MergeMethod } from "./github.ts";
+import { matchesGlob, rateLimited, repositoryOf, type EngineGitHub, type MergeMethod } from "./github.ts";
 
 /**
  * The `merge` step (docs/prd/FLOW_ENGINE_PRD.md §8, §13.12). It reads the pull request first, every time, so a merge a stop cut
@@ -12,15 +13,16 @@ import { matchesGlob, repositoryOf, type EngineGitHub, type MergeMethod } from "
  * afterwards, never from what `gh` said: merged; conflicting → `conflict`; anything else → `moved`, back to `ci`. While GitHub has
  * not worked out whether it can merge (UNKNOWN), it is read again a few seconds later.
  *
- * A pull request that changes a path of the repository's `high` list and is not `high` yet becomes `high` here and goes back
- * through `ci` to its review: the engine raises risk by itself and never lowers it.
+ * Right before the merge, whatever happened before: a pull request the item no longer has is not merged. One that is not
+ * `high` yet becomes `high` and goes back through `ci` to its review when it changes a path of the repository's `high` list,
+ * or when an item that has, had or was given it, or that it names, is (`riskHigh`): the engine never lowers risk.
  */
 
 const METHODS: readonly MergeMethod[] = ["merge", "squash", "rebase"];
 
 export const mergeHandler = ({ db, ledger, settings, github }: {
   db: Pick<Db, "get">;
-  ledger: Pick<WorkLedger, "get">;
+  ledger: Pick<WorkLedger, "get" | "riskHigh">;
   settings: (repositoryId: string) => WorkSettings;
   github: EngineGitHub;
 }): EffectHandler => ({
@@ -40,7 +42,7 @@ export const mergeHandler = ({ db, ledger, settings, github }: {
     const read = await github.pull(repo.owner, repo.name, pr, signal);
     if (!read.ok) return { fail: `${where} could not be read: ${read.reason}` };
     const pull = read.value;
-    if (pull.state === "MERGED") return merged(pull);
+    if (pull.state === "MERGED" && ledger.get(effect.itemId)?.pr === pr) return merged(pull);
     if (!effect.stepOpen || !stillOpen()) return { settle: { kept: { skipped: "the step closed before the merge" } } };
     if (pull.mergeable === "CONFLICTING") return result("conflict", `${where} conflicts with ${pull.baseRefName}`, pull.headRefOid);
     const project = settings(effect.repositoryId!);
@@ -68,14 +70,21 @@ export const mergeHandler = ({ db, ledger, settings, github }: {
     const method = METHODS.find((one) => allowed.value[one]);
     if (method === undefined) return { fail: `${repo.owner}/${repo.name} allows no merge method` };
     if (!stillOpen()) return { settle: { kept: { skipped: "the step closed before the merge" } } };
+    // With nothing awaited before the merge. The effect's repository is the item's, which is set once.
+    const item = ledger.get(effect.itemId)!;
+    if (item.pr !== pr) return result("moved", `${where} is no longer w${item.id}'s, so it was not merged`, pull.headRefOid);
+    if (item.vars["risk"] !== "high" && ledger.riskHigh(effect.repositoryId!, pr, itemNamed(pull))) {
+      return result("moved", `an item that has, had or was given ${where}, or that it names, is high-risk, so it is reviewed before it merges`, pull.headRefOid, { risk: "high" });
+    }
 
     const ran = await github.merge(repo.owner, repo.name, pr, method, pull.headRefOid, { title: pull.title, body: pull.body }, signal);
     const after = await github.pull(repo.owner, repo.name, pr, signal);
     if (!after.ok) return { fail: `${where} could not be read after the merge was asked for, and is read again: ${after.reason}` };
     if (after.value.state === "MERGED") return merged(after.value, { method });
-    // No answer at all from gh: nothing is known to have been refused, so it is asked again rather than sent round.
-    if (ran.failure !== null) return { fail: `gh pr merge gave no answer: ${ran.failure}` };
+    // No answer at all from gh, or GitHub's rate limit: nothing was said of the pull request, so it is asked again, not sent round.
+    if (ran.failure !== null) return { fail: `the merge gave no answer: ${ran.failure}` };
     const said = `${ran.stderr}\n${ran.stdout}`.trim().split("\n").find((line) => line.trim() !== "")?.trim() ?? "";
+    if (rateLimited(ran)) return { fail: `GitHub refused the merge for its rate limit: ${said.slice(0, 300)}` };
     if (after.value.mergeable === "CONFLICTING") return result("conflict", `${where} conflicts with ${after.value.baseRefName}`, after.value.headRefOid);
     // A repository that wants the branch up to date refuses it once the base moved on: bringing the base in is sync's work.
     const state = await github.mergeState(repo.owner, repo.name, pr, signal);

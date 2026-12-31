@@ -227,10 +227,10 @@ describe("a work item from add to done on what GitHub shows (PRD §6.6, §8, §1
     expect(item(at.root)).toMatchObject({ pr: 7, state: "open" });
     await daemon.kill();
 
-    // merge: CI passed and the engine merges; the daemon is killed while gh pr merge runs.
+    // merge: CI passed and the engine merges; the daemon is killed while the merge request runs.
     github(at.state, [pr({ checks: [check("SUCCESS")] })], { mergeDelayMs: 4_000 });
     daemon = await startDaemon(at);
-    await until("the merge asked for", () => ghCalls(at.state).some((call) => call[0] === "pr" && call[1] === "merge"), daemon.output);
+    await until("the merge asked for", () => ghCalls(at.state).some((call) => call[0] === "api" && call[2] === "PUT"), daemon.output);
     expect(item(at.root)?.node).toBe("merge");
     await daemon.kill();
     // The gh the killed daemon ran merges on GitHub; the next daemon reads that before it does anything.
@@ -251,8 +251,8 @@ describe("a work item from add to done on what GitHub shows (PRD §6.6, §8, §1
     expect(query<{ step: string }>(at.root, "SELECT json_extract(payload_json, '$.workStep') AS step FROM outbox WHERE kind = 'WORK_STEP' ORDER BY rowid").map((row) => row.step))
       .toEqual(["w1.1", "w1.2"]);
     const calls = ghCalls(at.state);
-    expect(calls.filter((call) => call[0] === "pr" && call[1] === "merge")).toEqual([
-      ["pr", "merge", "7", "-R", "acme/widget", "--merge", "--match-head-commit", "c0ffee1", "--subject", "Fix the login bug", "--body", "w1"],
+    expect(calls.filter((call) => call[0] === "api" && call[2] === "PUT")).toEqual([
+      ["api", "-X", "PUT", "repos/acme/widget/pulls/7/merge", "-f", "merge_method=merge", "-f", "sha=c0ffee1", "-f", "commit_title=Fix the login bug", "-f", "commit_message=w1"],
     ]);
     expect(pulls(at.state)[0]?.mergedWith).toEqual({ method: "merge", subject: "Fix the login bug", body: "w1" });
     expect(calls.filter((call) => call[0] === "run")).toEqual([]);
@@ -295,6 +295,6 @@ describe("a work item from add to done on what GitHub shows (PRD §6.6, §8, §1
       .toEqual([expect.stringContaining("Index the new column: lookups by token scan the table")]);
     expect(query<{ text: string }>(at.root, "SELECT json_extract(payload_json, '$.text') AS text FROM outbox WHERE kind = 'CTO_NOTICE'").map((row) => row.text))
       .toEqual([expect.stringContaining("Index the new column: lookups by token scan the table")]);
-    expect(ghCalls(at.state).filter((call) => call[0] === "pr" && call[1] === "merge")).toHaveLength(1);
+    expect(ghCalls(at.state).filter((call) => call[0] === "api" && call[2] === "PUT")).toHaveLength(1);
   });
 });

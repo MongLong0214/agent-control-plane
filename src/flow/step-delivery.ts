@@ -127,6 +127,20 @@ export class StepDelivery {
     const task = node?.kind === "task" ? node : null;
     const engine = this.#engineVars(item.id);
     const other = otherRepository(this.#db, item);
+    const choices = this.#ledger.repositoryChoices(item);
+    // How the item came here when the engine sent it back on what GitHub said of its pull request.
+    const last = this.#db.get<{ id: string; node: string; outcome: string | null; note: string | null }>(
+      "SELECT id, node, outcome, note FROM work_steps WHERE item_id = ? AND ended_at IS NOT NULL ORDER BY rowid DESC LIMIT 1",
+      [item.id],
+    );
+    const where = [
+      ...(other === null ? [] : [`repository ${other.name} · checkout ${other.checkout}`]),
+      ...(choices.length > 0
+        ? [`repository not named yet: ${choices.join(", ")}; name it with the outcome: agentctl work done ${step.id} <outcome> --set repo=<owner/name>, or give the PR as --set pr=<owner/name>#<number>`]
+        : []),
+      // Said while it holds: the step it went back to is open, and after a close no pull request was found since.
+      ...(last?.note && (last.outcome === "missing" || (last.outcome === "closed" && item.pr === null)) ? [`${last.note} (${last.id} ${last.node})`] : []),
+    ];
     return {
       unread: () => (lookup.ok ? lookup.unread?.(step.id) ?? null : null),
       roleKey,
@@ -137,7 +151,7 @@ export class StepDelivery {
         step: { id: step.id, node: step.node },
         item: { id: item.id, title: item.title, projectId: item.projectId, flow: item.flow, vars: item.vars, pr: item.pr, createdAt: item.createdAt },
         projectName: this.#db.get<{ name: string }>("SELECT name FROM projects WHERE project_id = ?", [item.projectId])?.name ?? item.projectId,
-        where: other === null ? [] : [`repository ${other.name} · checkout ${other.checkout}`],
+        where,
         declared: { in: task?.in ?? [], maybe: task?.maybe ?? [] },
         outcomes: task === null ? [] : Object.keys(task.next),
         brief: lookup.ok && problem === null ? lookup.brief(step.node)?.text ?? null : null,
@@ -267,17 +281,16 @@ export class StepDelivery {
 }
 
 /**
- * An item's repository and its checkout when it is not its project's own (the first registered primary one), so whoever
- * does the work knows where; null otherwise.
+ * An item's repository and its checkout unless it is its project's only primary one, so whoever does the work knows where;
+ * null otherwise.
  */
-export const otherRepository = (db: Pick<Db, "get">, item: { projectId: string; repositoryId: string | null }): { name: string; checkout: string } | null => {
+export const otherRepository = (db: Pick<Db, "all" | "get">, item: { projectId: string; repositoryId: string | null }): { name: string; checkout: string } | null => {
   if (item.repositoryId === null) return null;
-  const own = db.get<{ repository_id: string }>(
-    `SELECT repository_id FROM repositories WHERE project_id = ? AND repository_role = 'primary' AND retired_at IS NULL AND registration = 'REGISTERED'
-      ORDER BY created_at, repository_id LIMIT 1`,
+  const own = db.all<{ repository_id: string }>(
+    "SELECT repository_id FROM repositories WHERE project_id = ? AND repository_role = 'primary' AND retired_at IS NULL AND registration = 'REGISTERED'",
     [item.projectId],
   );
-  if (own?.repository_id === item.repositoryId) return null;
+  if (own.length === 1 && own[0]!.repository_id === item.repositoryId) return null;
   const row = db.get<{ identity: string; checkout_path: string }>("SELECT identity, checkout_path FROM repositories WHERE repository_id = ?", [item.repositoryId]);
   return row ? { name: row.identity.replace(/^github:/u, ""), checkout: row.checkout_path } : null;
 };

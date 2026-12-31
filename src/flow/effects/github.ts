@@ -16,7 +16,7 @@ export interface EngineGitHub {
   methods(owner: string, name: string, signal?: AbortSignal): Promise<Read<Record<MergeMethod, boolean>>>;
   /** GitHub's `mergeable_state` of the pull request: `behind` where the base moved on and the branch must be brought up to date. */
   mergeState(owner: string, name: string, pr: number, signal?: AbortSignal): Promise<Read<string>>;
-  /** `gh pr merge`; what it says is kept for a person, the result is read from the pull request. */
+  /** The merge by REST, at `head` (`sha`); what it says is kept for a person, the result is read from the pull request. */
   merge(owner: string, name: string, pr: number, method: MergeMethod, head: string, message: { title: string; body: string }, signal?: AbortSignal): Promise<GhResult>;
 }
 
@@ -77,12 +77,15 @@ export class GhEngineGitHub implements EngineGitHub {
 
   merge(owner: string, name: string, pr: number, method: MergeMethod, head: string, message: { title: string; body: string }, signal?: AbortSignal): Promise<GhResult> {
     return this.#exec([
-      "pr", "merge", String(pr), "-R", `${owner}/${name}`, `--${method}`, "--match-head-commit", head,
+      "api", "-X", "PUT", `repos/${owner}/${name}/pulls/${pr}/merge`, "-f", `merge_method=${method}`, "-f", `sha=${head}`,
       // A rebase makes no commit of its own to carry a message.
-      ...(method === "rebase" ? [] : ["--subject", message.title, "--body", message.body]),
+      ...(method === "rebase" ? [] : ["-f", `commit_title=${message.title}`, "-f", `commit_message=${message.body}`]),
     ], withSignal(MERGE, signal));
   }
 }
+
+/** Whether GitHub refused for its rate limit, primary or secondary: an answer that says nothing of the pull request. */
+export const rateLimited = (result: GhResult): boolean => /rate limit|HTTP 429/iu.test(`${result.stderr}\n${result.stdout}`);
 
 /** The item's repository on GitHub and its checkout; null for one with no GitHub remote. */
 export const repositoryOf = (db: Pick<Db, "get">, repositoryId: string | null): { owner: string; name: string; checkout: string } | null => {

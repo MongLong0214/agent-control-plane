@@ -46,6 +46,8 @@ export type Input =
   | { type: "result"; step: string; outcome: string; set?: Record<string, unknown>; note?: string; engine?: boolean; head?: string }
   /** `failed` names the checks that failed, kept on the closed step so later rounds can say how this one ended. */
   | { type: "pr"; pr: number; head: string; draft: boolean; verdict: Verdict; log?: string; failed?: readonly string[] }
+  /** The item's pull request is not in its repository: back to `back`, where the number was given, saying `why`; the number stays. */
+  | { type: "missing"; pr: number; back: string | null; why: string }
   | { type: "children"; outcome: "all_done" | "any_dropped"; evidence?: string }
   | { type: "move"; step: string; node: string; why?: string }
   | { type: "edit"; request: string }
@@ -112,6 +114,13 @@ class Transition {
         return this.move(input);
       case "pr":
         return this.pr(input);
+      case "missing":
+        if (this.item.pr !== input.pr || !this.item.open) return NOTHING;
+        this.close("missing", input.why);
+        // Not another round of the step it goes back to: only the number was wrong. It keeps the number, and no head was there
+        // (""), so the pull request seen at a later read is that step's result.
+        this.enterOrCeo(input.back ?? closedTarget(this.flow, this.item.passedCi ?? null), "", true);
+        return this.done();
       case "children":
         return this.children(input);
       case "edit":
@@ -279,14 +288,15 @@ class Transition {
         }
         if (outcome === "pass" && node.for === "github.checks") item.passedCi = item.open!.node;
         // The failed checks' names outlive the next ci_log: the rounds after it are told what failed in this one.
-        this.close(outcome, outcome === "fail" && input.failed !== undefined && input.failed.length > 0 ? `failed: ${[...new Set(input.failed)].join(", ")}` : null);
+        this.close(outcome, outcome === "fail" && input.failed !== undefined && input.failed.length > 0 ? `failed: ${[...new Set(input.failed)].join(", ")}`
+          : outcome === "closed" ? `PR #${input.pr} was closed` : null);
         this.enterOrCeo(node.next[outcome]!, input.head);
         return this.done();
       }
     } else if (input.verdict === "closed" && (node?.kind === "merge" || node?.kind === "review")) {
       // Closed while it was to be merged or reviewed: where the ci it passed sends a closed one.
       item.pr = null;
-      this.close("closed", null);
+      this.close("closed", `PR #${input.pr} was closed`);
       this.enterOrCeo(closedTarget(this.flow, item.passedCi ?? null));
       return this.done();
     } else if (input.verdict === "closed") {
@@ -365,9 +375,9 @@ class Transition {
   }
 
   /** An observation cannot be refused: what it cannot enter goes to ceo, with the reason on the closed step. */
-  private enterOrCeo(target: string, head?: string): void {
+  private enterOrCeo(target: string, head?: string, move = false): void {
     const visits = { ...this.item.visits };
-    const problem = this.enter(target, { head });
+    const problem = this.enter(target, { head, move });
     if (problem === null) return;
     this.item.visits = visits;
     this.startStep("ceo", CEO, head);

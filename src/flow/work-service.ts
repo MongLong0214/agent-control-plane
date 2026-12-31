@@ -140,7 +140,13 @@ export class WorkService {
           if (!repo.allowed) return repo;
           repositoryId = repo.value;
         }
-        return this.#ledger.add({
+        const given = this.#placed(p["set"] as Record<string, unknown> | undefined);
+        if (!given.allowed) return given;
+        if (repositoryId !== undefined && given.value.repositoryId !== undefined && repositoryId !== given.value.repositoryId) {
+          return deny(ReasonCode.INVALID_ARGUMENT, `--repo ${String(p["repo"])} and --set pr name different repositories`);
+        }
+        repositoryId ??= given.value.repositoryId;
+        const added = this.#ledger.add({
           projectId: project.allowed ? project.value : ref,
           title: p["title"] as string,
           request: (p["request"] as string | undefined) ?? (p["title"] as string),
@@ -148,8 +154,14 @@ export class WorkService {
           ...(p["due"] === undefined ? {} : { dueAt: p["due"] as string }),
           ...(repositoryId === undefined ? {} : { repositoryId }),
           ...this.#roadmapOptions(p),
-          ...(p["set"] === undefined ? {} : { set: p["set"] as Record<string, unknown> }),
+          ...(given.value.set === undefined ? {} : { set: given.value.set }),
         });
+        if (!added.allowed) return added;
+        // The repository it took, named; with none taken among several, the ones its first step asks the CTO to choose from.
+        const choices = this.#ledger.repositoryChoices(added.value);
+        const repository = added.value.repositoryId === null ? null
+          : this.#db.get<{ identity: string }>("SELECT identity FROM repositories WHERE repository_id = ?", [added.value.repositoryId])?.identity.replace(/^github:/u, "") ?? null;
+        return allow(ReasonCode.OK, { ...added.value, repository, ...(choices.length > 0 ? { repositories: choices } : {}) });
       },
       "work.plan": () => this.#plan(p),
       "work.start": () => this.#ledger.start(p["item"] as string),
@@ -297,7 +309,35 @@ export class WorkService {
         if (early !== null) return deny(ReasonCode.CONFLICT, `${step}: ${early}; nothing changed`, { step });
       }
     }
-    return this.#ledger.done(step, outcome, { ...(set === undefined ? {} : { set }), ...(note === undefined ? {} : { note }) });
+    const given = this.#placed(set);
+    if (!given.allowed) return given;
+    return this.#ledger.done(step, outcome, {
+      ...(given.value.set === undefined ? {} : { set: given.value.set }),
+      ...(note === undefined ? {} : { note }),
+      ...(given.value.repositoryId === undefined ? {} : { repositoryId: given.value.repositoryId }),
+    });
+  }
+
+  /**
+   * The repository `--set` names, taken out of it: `repo=<owner/name>`, or a pull request given as `<owner/name>#<number>` or
+   * its URL, which leaves the number. A bare number names none: the item's own.
+   */
+  #placed(set: Record<string, unknown> | undefined): Decision<{ set?: Record<string, unknown>; repositoryId?: string }> {
+    if (set === undefined) return allow(ReasonCode.OK, {});
+    const { repo: named, ...rest } = set;
+    let name = named;
+    if (typeof rest["pr"] === "string") {
+      const pr = /^([^/\s#]+\/[^/\s#]+)#(\d+)$/u.exec(rest["pr"]) ?? /^https:\/\/github\.com\/([^/\s]+\/[^/\s]+)\/pull\/(\d+)(?:[/?#]\S*)?$/u.exec(rest["pr"]);
+      if (!pr) return deny(ReasonCode.INVALID_ARGUMENT, `pr ${rest["pr"]} is a number, <owner/name>#<number> or the pull request's URL`);
+      if (name !== undefined && String(name).toLowerCase() !== pr[1]!.toLowerCase()) return deny(ReasonCode.INVALID_ARGUMENT, `repo ${String(name)} and pr ${rest["pr"]} name different repositories`);
+      name = pr[1];
+      rest["pr"] = Number(pr[2]);
+    }
+    if (name === undefined) return allow(ReasonCode.OK, { set });
+    if (typeof name !== "string") return deny(ReasonCode.INVALID_ARGUMENT, "repo is a repository named owner/name");
+    const repository = this.#repository(name);
+    if (!repository.allowed) return repository;
+    return allow(ReasonCode.OK, { ...(Object.keys(rest).length === 0 ? {} : { set: rest }), repositoryId: repository.value });
   }
 
   /**

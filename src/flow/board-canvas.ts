@@ -164,9 +164,9 @@ export class BoardSource {
     ).flatMap((row) => {
       const at = githubOf(row.repository_id);
       if (at === null) return [];
-      return (JSON.parse(row.pulls_json) as { number: number; title: string; draft: boolean }[])
+      return (JSON.parse(row.pulls_json) as { number: number; title: string; draft: boolean; why?: string }[])
         .filter((pull) => !this.#db.get("SELECT 1 FROM work_items WHERE repository_id = ? AND pr_number = ?", [row.repository_id, pull.number]))
-        .map((pull) => ({ repository: row.repository_id, github: at, number: pull.number, title: pull.title, draft: pull.draft }));
+        .map((pull) => ({ repository: row.repository_id, github: at, number: pull.number, title: pull.title, draft: pull.draft, ...(pull.why === undefined ? {} : { why: pull.why }) }));
     });
     const working = this.workingWithoutStep(projectId);
     return {
@@ -466,7 +466,7 @@ export class BoardRunner {
     const head = `[work off the book] ${name}: 장부에 없는 일이 보입니다. 보드는 장부에서 그려지므로, 장부에 적어 주세요.`;
     const notices: OffBookNotice[] = [
       ...pulls.map((pull) => ({
-        text: `${head}\n- PR #${pull.number} ${fold(pull.title)} (${pull.github}): agentctl work add ${shellWord(fold(pull.title))} --project ${shellWord(projectId)} --repo ${pull.github} --set pr=${pull.number}${mergeNote(pull)}`,
+        text: `${head}\n- PR #${pull.number} ${fold(pull.title)} (${pull.github})${pull.why ? `, ${pull.why}` : ""}: agentctl work add ${shellWord(fold(pull.title))} --project ${shellWord(projectId)} --repo ${pull.github} --set pr=${pull.number}${mergeNote(pull)}`,
         pulls: [{ repository: pull.repository, number: pull.number }],
         stretch: null,
       })),

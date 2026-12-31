@@ -25,6 +25,7 @@ agentctl work show w12 [--full]
 agentctl work edit w12 --request -|<text>
 agentctl work drop w12 [--why "<one line>"]
 agentctl work done w12.3 <outcome> [--set key=value]... [--note "<one line>"] [--written <time the owner wrote it>]
+  --set pr= takes 12, owner/name#12 or the PR's URL, which ties the item to that repository; --set repo=owner/name names it
 agentctl work answer good|change --written <time the owner wrote it> [--note "<the owner's words>"]
 agentctl work wait w12.3 --until <time> [--note "<what it waits for>"]
 agentctl work move w12.3 <node> [--why "<one line>"]
@@ -170,9 +171,13 @@ const summary = (value: Row): string => {
   if (value["recorded"] === true) return `recorded on ${str(value["step"])}`;
   const open = value["open"] as Row | null | undefined;
   const already = value["already"] as Row | undefined;
+  const choices = value["repositories"];
   return [
     ...(already ? [`${str(already["step"])} was already closed with ${str(already["outcome"])} at ${str(already["endedAt"])}`] : []),
     `w${str(value["id"])} ${str(value["state"])} at ${str(value["node"])}${open ? `, open step ${str(open["id"])}` : ""}`,
+    // What `add` took: the repository, or the ones its first step asks to choose from.
+    ...(typeof value["repository"] === "string" ? [`repository ${value["repository"]}`]
+      : Array.isArray(choices) ? [`repository not named yet: ${choices.join(", ")}; its first step asks which`] : []),
   ].join("\n");
 };
 
