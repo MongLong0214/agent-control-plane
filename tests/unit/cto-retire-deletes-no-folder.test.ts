@@ -47,7 +47,13 @@ describe("cto retire deletes no local folder", () => {
       mkdirSync(dirname(archive), { recursive: true });
       renameSync(clone, archive);
 
-      const record = { projectId: "p1", retiredAt: "2026-12-31T00:00:00.000Z", repositories: [{ repositoryId: "r1", identity: "github:owner/fixture", checkoutPath: clone }], resident: null } as unknown as CtoRecord;
+      // A second repository's checkout, which project retire does not move.
+      const extra = join(home, "projects", "extra");
+      mkdirSync(extra);
+      const record = { projectId: "p1", retiredAt: "2026-12-31T00:00:00.000Z", resident: null, repositories: [
+        { repositoryId: "r1", identity: "github:owner/fixture", checkoutPath: clone },
+        { repositoryId: "r2", identity: "github:owner/extra", checkoutPath: extra },
+      ] } as unknown as CtoRecord;
       const lines: Record<string, unknown>[] = [];
       const ports = {
         home,
@@ -72,7 +78,7 @@ describe("cto retire deletes no local folder", () => {
       expect(files(movedTo)).toEqual(before);
       expect(existsSync(join(archive, ".gitignore"))).toBe(true);
       expect(lines).toContainEqual({ step: "worker-checkouts", result: "done", detail: { moved: [{ path: worker, movedTo }] } });
-      expect(lines).toContainEqual({ step: "stays", result: "done", detail: { stays: [archive, movedTo] } });
+      expect(lines).toContainEqual({ step: "stays", result: "done", detail: { stays: [archive, movedTo, extra] } });
     });
   }
 });

@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { lstat, realpath, statfs } from "node:fs/promises";
+import { lstat, realpath, stat, statfs } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, normalize, relative, sep } from "node:path";
 
 import { allow, deny, type Decision } from "../core/errors.ts";
@@ -8,20 +8,28 @@ import type { Db } from "../db/database.ts";
 import type { WorkLedger } from "../flow/ledger.ts";
 
 /**
- * ACP's look at the disk (docs/prd/FLOW_ENGINE_PRD.md §9.4): free space, each project's largest folders, and the paths a
- * project names under `clean:` in `.agent-control-plane/work.yaml` as temporary and made again. It only reads: its ports
- * have no way to delete, move or write, and `run` starts only the commands in `READS`.
+ * ACP's look at the disk (docs/prd/FLOW_ENGINE_PRD.md §9.4): what is large, and what a project wrote under `clean:`, a
+ * candidate only when nothing speaks against it. It only reads: no port deletes, moves or writes, and `run` starts only
+ * `READS`, none of which runs a git filter or reads an index that reading would touch.
  */
 
 export const DELETES_NOTHING = "ACP deletes nothing: a project's CTO decides what is finished and deletes only what the CEO has agreed to.";
 
+/** Names that say a thing is kept, looked at or kept for getting something back. */
+const HELD = ["hold", "held", "keep", "review", "inspect", "recover", "backup", "rescue", "보류", "검수", "복구", "보존"];
+
 /** Every command this module may start, each one that only reads. `run` takes a name from here and nothing else. */
 export const READS = {
   worktrees: () => ["git", "worktree", "list", "--porcelain", "-z"],
-  untracked: () => ["git", "status", "--porcelain=v1", "-z", "--ignored=matching", "--untracked-files=normal"],
-  own: (path: string) => ["git", "ls-files", "-z", "-t", "--cached", "--others", "--exclude-standard", "--", path],
-  repository: (path: string) => ["find", path, "-name", ".git", "-print", "-quit"],
-  size: (path: string) => ["du", "-sk", path],
+  gitDirs: () => ["git", "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"],
+  entries: (path: string) => ["du", "-x", "-k", "-d", "1", path],
+  size: (path: string) => ["du", "-x", "-sk", path],
+  ignored: (path: string) => ["git", "check-ignore", "--no-index", "-q", "--", path],
+  inHead: (path: string) => ["git", "ls-tree", "-r", "--name-only", "-z", "HEAD", "--", path],
+  inIndex: (path: string) => ["git", "ls-files", "-z", "--", path],
+  sharedIndex: (path: string) => ["find", path, "-maxdepth", "1", "-name", "sharedindex.*", "-print", "-quit"],
+  content: (path: string) => ["find", path, "(", "-type", "l", "-o", "-type", "f", "-links", "+1", "-o", "-name", ".git", "-o", "-name", "HEAD",
+    "-o", "-name", "objects", ...HELD.flatMap((word) => ["-o", "-iname", `*${word}*`]), ")", "-print"],
   open: () => ["lsof", "-n", "-P", "-w", "-F", "n"],
 };
 export type Read = keyof typeof READS;
@@ -38,17 +46,13 @@ export interface DiskPorts {
   /** lstat: a symbolic link is `link`; `none` for nothing there, null for what cannot be read. */
   stat(path: string): Promise<"dir" | "file" | "link" | "other" | "none" | null>;
   realpath(path: string): Promise<string | null>;
-  free(path: string): Promise<{ free: number; total: number } | null>;
+  /** The free and total bytes of the filesystem `path` is on, and its device. */
+  free(path: string): Promise<{ free: number; total: number; device: number } | null>;
 }
 
-export interface Free {
-  path: string;
-  free: number;
-  total: number;
-  ratio: number;
-}
+export type Free = NonNullable<Awaited<ReturnType<DiskPorts["free"]>>> & { path: string; ratio: number };
 
-/** A folder, or a path named under `clean:`: why it is no candidate, null when it is one. */
+/** A folder, or a path named under `clean:`: why it is no candidate, null when it is one or only large. */
 export interface Folder {
   path: string;
   bytes: number | null;
@@ -58,9 +62,9 @@ export interface Folder {
 export interface ProjectDisk {
   projectId: string | null;
   largest: Folder[];
-  /** The `clean:` paths that are candidates. */
+  /** The `clean:` paths of the registered checkouts that are candidates. */
   candidates: Folder[];
-  /** The `clean:` paths, and the places, left out, each with why. */
+  /** The `clean:` paths, and the places, left out, each with its size and the first reason. */
   left: Folder[];
 }
 
@@ -71,10 +75,9 @@ export interface DiskView {
 
 export const LOW_FREE = 0.1;
 const LARGEST = 5;
-const NOT_NAMED = "not named under clean:";
 const LIVE = "SELECT workdir FROM sessions WHERE lifecycle IN ('STARTING','READY','DRAINING') AND workdir IS NOT NULL";
-/** A name that says the path is kept, looked at or kept for getting something back. */
-const HELD = /hold|held|keep|review|inspect|recover|backup|rescue|보류|검수|복구|보존/iu;
+/** Disk items, of this build (`disk:`) or of the clean-up before it (`disk-clean:`). */
+const DISK_ITEM = "(substr(origin, 1, 5) = 'disk:' OR substr(origin, 1, 11) = 'disk-clean:')";
 
 interface Repo {
   repository_id: string;
@@ -82,17 +85,10 @@ interface Repo {
   project_id: string | null;
 }
 
-interface Tree {
-  path: string;
-  branch: string | null;
-  locked: boolean;
-}
-
 interface Look {
   live: string[];
   checkouts: Set<string>;
   seen: Set<string>;
-  items: { id: number; project_id: string; text: string }[];
   open(): Promise<string[] | string>;
 }
 
@@ -100,28 +96,10 @@ const firstLine = (result: RunResult): string => (result.stderr.trim() || result
 
 const inside = (path: string, root: string): boolean => path === root || path.startsWith(root.endsWith(sep) ? root : `${root}${sep}`);
 
-const parseWorktrees = (out: string): Tree[] => {
-  const trees: Tree[] = [];
-  for (const line of out.split("\0")) {
-    if (line.startsWith("worktree ")) trees.push({ path: line.slice("worktree ".length), branch: null, locked: false });
-    const tree = trees.at(-1);
-    if (!tree) continue;
-    if (line.startsWith("branch ")) tree.branch = line.slice("branch ".length).replace(/^refs\/heads\//u, "");
-    else if (line === "locked" || line.startsWith("locked ")) tree.locked = true;
-  }
-  return trees;
-};
-
 export const size = (bytes: number | null): string => {
-  if (bytes === null) return "?";
-  const units = ["B", "KB", "MB", "GB", "TB"];
-  let value = bytes;
   let unit = 0;
-  while (value >= 1024 && unit < units.length - 1) {
-    value /= 1024;
-    unit += 1;
-  }
-  return `${value.toFixed(unit === 0 ? 0 : 1)} ${units[unit]}`;
+  while (bytes !== null && bytes >= 1024 ** (unit + 1) && unit < 4) unit += 1;
+  return bytes === null ? "?" : `${(bytes / 1024 ** unit).toFixed(unit === 0 ? 0 : 1)} ${["B", "KB", "MB", "GB", "TB"][unit]!}`;
 };
 
 export class DiskLook {
@@ -129,24 +107,21 @@ export class DiskLook {
   readonly #ports: DiskPorts;
   readonly #clean: (repositoryId: string) => readonly string[];
   readonly #ledger: Pick<WorkLedger, "add"> | null;
-  readonly #onProblem: (problem: string) => void;
   readonly #now: () => number;
   #queue: Promise<unknown> = Promise.resolve();
 
-  constructor({ db, ports, clean = () => [], ledger = null, onProblem = (problem) => process.stderr.write(`disk: ${problem}\n`), now = Date.now }: {
+  constructor({ db, ports, clean = () => [], ledger = null, now = Date.now }: {
     db: Pick<Db, "all">;
     ports: DiskPorts;
-    /** A repository's `clean:` paths as its settings read now; none while they do not read. */
+    /** A repository's `clean:` paths as its settings read now; none while they do not. */
     clean?: (repositoryId: string) => readonly string[];
     ledger?: Pick<WorkLedger, "add"> | null;
-    onProblem?: (problem: string) => void;
     now?: () => number;
   }) {
     this.#db = db;
     this.#ports = ports;
     this.#clean = clean;
     this.#ledger = ledger;
-    this.#onProblem = onProblem;
     this.#now = now;
   }
 
@@ -162,17 +137,22 @@ export class DiskLook {
   }
 
   show(): Promise<DiskView> {
-    return this.#serial(() => this.#look());
+    return this.#serial(async () => ({ free: await this.free(), projects: await this.#look(null) }));
   }
 
   /**
-   * Only when less than 10 % is free: a look, then one item for the CTO of the project whose largest folders take the most,
-   * with their paths and sizes. None while that project has a disk item open or planned, and at most one a day. Its `w<id>`.
+   * One disk item at a time on the whole machine: while any is open or planned nothing is measured. Otherwise, when less
+   * than 10 % is free, the folders on that filesystem are measured and the project with the largest of them gets one item
+   * with its largest there, at most one a day. Its `w<id>`, or null.
    */
   warn(): Promise<string | null> {
     return this.#serial(async () => {
+      if (this.#ledger === null || this.#db.all(`SELECT 1 FROM work_items WHERE state IN ('planned', 'open') AND ${DISK_ITEM}`).length > 0) return null;
       const free = await this.free();
-      return free === null || free.ratio >= LOW_FREE || this.#ledger === null ? null : this.#tell(await this.#look(), free, this.#ledger);
+      if (free === null || free.ratio >= LOW_FREE) return null;
+      const folders = (await this.#look(free.device)).flatMap((project) => project.largest.map((folder) => ({ ...folder, projectId: project.projectId })));
+      const projectId = folders.filter((folder) => folder.projectId !== null).sort((a, b) => (b.bytes ?? 0) - (a.bytes ?? 0))[0]?.projectId;
+      return projectId ? this.#tell(projectId, folders.filter((folder) => folder.projectId === projectId), free, this.#ledger) : null;
     });
   }
 
@@ -195,12 +175,11 @@ export class DiskLook {
   }
 
   #repos(): Repo[] {
-    return this.#db.all<Repo>(
-      "SELECT repository_id, checkout_path, project_id FROM repositories WHERE retired_at IS NULL AND registration = 'REGISTERED' ORDER BY created_at, repository_id",
-    );
+    return this.#db.all<Repo>("SELECT repository_id, checkout_path, project_id FROM repositories WHERE retired_at IS NULL AND registration = 'REGISTERED' ORDER BY created_at, repository_id");
   }
 
-  async #look(): Promise<DiskView> {
+  /** Each project's largest folders, on `device` only when it is given; with no device, the `clean:` paths as well. */
+  async #look(device: number | null): Promise<ProjectDisk[]> {
     const real = async (path: string): Promise<string> => (await this.#ports.realpath(path)) ?? normalize(path);
     let open: Promise<string[] | string> | null = null;
     const look: Look = {
@@ -208,141 +187,149 @@ export class DiskLook {
       // Every registered checkout is looked at as its own repository's, never as another's worktree.
       checkouts: new Set(await Promise.all(this.#db.all<{ checkout_path: string }>("SELECT checkout_path FROM repositories WHERE retired_at IS NULL").map((row) => real(row.checkout_path)))),
       seen: new Set(),
-      items: this.#db.all<Look["items"][number]>("SELECT id, project_id, title || ' ' || request AS text FROM work_items WHERE state IN ('planned', 'open')"),
-      open: () => (open ??= this.#openFiles()),
+      open: () => (open ??= this.#ports.run("open", "/").then((lsof) => (lsof.code !== 0 ? `open files cannot be read: ${firstLine(lsof)}`
+        : lsof.stdout.split("\n").filter((line) => line.startsWith("n/")).map((line) => line.slice(1))))),
     };
     const projects = new Map<string | null, ProjectDisk>();
     for (const repo of this.#repos()) {
       const project = projects.get(repo.project_id) ?? { projectId: repo.project_id, largest: [], candidates: [], left: [] };
       projects.set(repo.project_id, project);
-      await this.#lookRepo(repo, project, look);
+      await this.#lookRepo(repo, project, device, look);
     }
-    for (const project of projects.values()) {
-      const named = new Map([...project.candidates, ...project.left].map((folder) => [folder.path, folder.why]));
-      project.largest = project.largest.sort((a, b) => (b.bytes ?? -1) - (a.bytes ?? -1)).slice(0, LARGEST)
-        .map((folder) => ({ ...folder, why: named.has(folder.path) ? named.get(folder.path)! : NOT_NAMED }));
-    }
-    return { free: await this.free(), projects: [...projects.values()] };
+    for (const project of projects.values()) project.largest = project.largest.sort((a, b) => (b.bytes ?? -1) - (a.bytes ?? -1)).slice(0, LARGEST);
+    return [...projects.values()];
   }
 
-  /** The checkout and each worktree of one repository: the folders git does not track, with sizes, and the `clean:` paths. */
-  async #lookRepo(repo: Repo, project: ProjectDisk, look: Look): Promise<void> {
+  /**
+   * The largest entries of the checkout and of each worktree that git there says shares this repository's git; with no
+   * device, the checkout's `clean:` paths. A worktree is somebody's work: nothing in it is a candidate.
+   */
+  async #lookRepo(repo: Repo, project: ProjectDisk, device: number | null, look: Look): Promise<void> {
     const leave = (path: string, why: string): void => void project.left.push({ path, bytes: null, why });
     if (repo.project_id === null) return leave(repo.checkout_path, "owner unclear: the repository belongs to no project");
     const checkout = await this.#ports.realpath(repo.checkout_path);
     if (checkout === null) return leave(repo.checkout_path, "not readable");
+    const dirs = await this.#gitDirs(checkout);
+    if (typeof dirs === "string") return leave(checkout, dirs);
     const listed = await this.#ports.run("worktrees", checkout);
     if (listed.code !== 0) return leave(checkout, `git worktree list failed: ${firstLine(listed)}`);
-    const trees = new Map<string, Tree>();
-    for (const tree of parseWorktrees(listed.stdout)) {
-      const root = await this.#ports.realpath(tree.path);
-      if (root !== null && (root === checkout || !look.checkouts.has(root))) trees.set(root, tree);
+    const roots = [checkout];
+    let locked = false;
+    for (const entry of listed.stdout.split("\0\0")) {
+      const fields = entry.split("\0");
+      const root = fields[0]?.startsWith("worktree ") ? await this.#ports.realpath(fields[0].slice("worktree ".length)) : null;
+      if (root === checkout) locked = fields.some((field) => field === "locked" || field.startsWith("locked "));
+      if (root === null || root === checkout || look.checkouts.has(root)) continue;
+      const theirs = await this.#gitDirs(root);
+      if (typeof theirs !== "string" && theirs.common === dirs.common) roots.push(root);
     }
-    const clean = this.#clean(repo.repository_id);
-    for (const root of new Set([checkout, ...trees.keys()])) {
-      if (look.seen.has(root)) continue;
+    for (const root of roots) {
+      if (look.seen.has(root) || (device !== null && (await this.#ports.free(root))?.device !== device)) continue;
       look.seen.add(root);
-      const status = await this.#ports.run("untracked", root);
-      if (status.code !== 0) leave(root, `git status failed: ${firstLine(status)}`);
-      for (const entry of status.code === 0 ? status.stdout.split("\0") : []) {
-        if (!/^(\?\?|!!) .+\/$/u.test(entry)) continue;
-        const path = join(root, entry.slice(3, -1));
-        const sized = await this.#size(path);
-        project.largest.push({ path, bytes: typeof sized === "number" ? sized : null, why: null });
+      const entries = await this.#ports.run("entries", root, root);
+      for (const line of entries.stdout.split("\n")) {
+        const [kilobytes, path] = line.split("\t");
+        if (path && path !== root && /^\d+$/u.test(kilobytes ?? "")) project.largest.push({ path, bytes: Number(kilobytes) * 1024, why: null });
       }
-      for (const given of clean) {
-        const folder = await this.#candidate(repo.project_id, root, root === checkout ? null : trees.get(root) ?? null, given, look);
-        if (folder !== null) (folder.why === null ? project.candidates : project.left).push(folder);
-      }
+      if (entries.code !== 0) leave(root, `not all of it reads: ${firstLine(entries)}`);
+    }
+    if (device !== null) return;
+    const items = this.#db.all<{ id: number }>(`SELECT id FROM work_items WHERE repository_id = ? AND state IN ('planned', 'open') AND NOT (origin IS NOT NULL AND ${DISK_ITEM}) ORDER BY id`, [repo.repository_id]);
+    const held = items.length > 0 ? `w${items[0]!.id} is open on this repository`
+      : locked ? "the checkout is locked"
+      : look.live.some((workdir) => inside(workdir, checkout)) ? "a live session works in this checkout"
+      : null;
+    for (const given of this.#clean(repo.repository_id)) {
+      const folder = await this.#candidate(checkout, dirs.gitDir, given, held, look);
+      if (folder !== null) (folder.why === null ? project.candidates : project.left).push(folder);
     }
   }
 
-  /**
-   * A `clean:` path under `root`, a candidate or left out with why; null when nothing is there. `tree` is the worktree it is
-   * in, null for the checkout. Whatever cannot be told leaves it out.
-   */
-  async #candidate(projectId: string, root: string, tree: Tree | null, given: string, look: Look): Promise<Folder | null> {
-    const rel = relative(root, normalize(join(root, given)));
-    const path = join(root, rel);
-    const out = (why: string): Folder => ({ path: isAbsolute(given) ? given : path, bytes: null, why });
-    if (isAbsolute(given) || rel === "" || rel === ".." || rel.startsWith(`..${sep}`)) return out("outside the repository");
-    if (rel.split(sep).includes(".git")) return out("in git's own folder");
-    let at = root;
-    for (const part of rel.split(sep)) {
-      at = join(at, part);
+  async #gitDirs(root: string): Promise<{ gitDir: string; common: string } | string> {
+    const read = await this.#ports.run("gitDirs", root);
+    const [gitDir, common] = read.stdout.split("\n");
+    if (read.code !== 0 || !gitDir || !common) return `git cannot read it: ${firstLine(read)}`;
+    return { gitDir, common: (await this.#ports.realpath(common)) ?? common };
+  }
+
+  /** A `clean:` path in the checkout: a candidate, or left out with its size and the first reason; null when nothing is there. */
+  async #candidate(checkout: string, gitDir: string, given: string, held: string | null, look: Look): Promise<Folder | null> {
+    const rel = relative(checkout, normalize(join(checkout, given)));
+    const path = join(checkout, rel);
+    if (isAbsolute(given) || rel === "" || rel === ".." || rel.startsWith(`..${sep}`) || rel.split(sep).includes(".git")) return { path: given, bytes: null, why: "not a folder inside the checkout" };
+    let why: string | null = null;
+    for (let at = checkout, parts = rel.split(sep); why === null && parts.length > 0;) {
+      at = join(at, parts.shift()!);
       const kind = await this.#ports.stat(at);
       if (kind === "none") return null;
-      if (kind === null) return out("not readable");
-      if (kind === "link") return out(at === path ? "a symbolic link" : `reached through the symbolic link ${at}`);
-      if (at !== path && (await this.#ports.stat(join(at, ".git"))) !== "none") return out(`owner unclear: it is inside ${at}, a git repository of its own`);
+      why = kind === "link" ? (at === path ? "a symbolic link" : `reached through the link ${at}`) : kind === "dir" ? null : kind === null ? "not readable" : "not a folder";
     }
-    const held = this.#heldWhy(projectId, path, root, tree, look);
-    if (held !== null) return out(held);
-    const own = await this.#ports.run("own", root, rel);
-    if (own.code !== 0) return out(`git cannot tell whether it tracks it: ${firstLine(own)}`);
-    const first = own.stdout.split("\0")[0];
-    if (first) return out(first.startsWith("? ") ? `not ignored by git: ${first.slice(2)}` : `tracked by git: ${first.slice(2)}`);
-    const repository = await this.#ports.run("repository", root, path);
-    if (repository.code !== 0) return out(`not readable: ${firstLine(repository)}`);
-    if (repository.stdout.trim() !== "") return out(`owner unclear: it holds ${dirname(repository.stdout.trim().split("\n")[0]!)}, a git repository of its own`);
-    const bytes = await this.#size(path);
-    if (typeof bytes === "string") return out(bytes);
-    const open = await look.open();
-    if (typeof open === "string") return out(open);
-    const busy = open.find((name) => inside(name, path));
-    return busy === undefined ? { path, bytes, why: null } : out(`open in a process: ${busy}`);
+    const sized = await this.#ports.run("size", "/", path);
+    const kilobytes = /^(\d+)\t/u.exec(sized.stdout)?.[1];
+    const bytes = sized.code === 0 && kilobytes !== undefined ? Number(kilobytes) * 1024 : null;
+    const found = async (read: Read, what: string): Promise<string | null> => {
+      const result = await this.#ports.run(read, checkout, rel);
+      return result.code !== 0 ? `git cannot read it: ${firstLine(result)}` : result.stdout ? `${what} ${result.stdout.split("\0")[0]!}` : null;
+    };
+    const checks: (() => Promise<string | null> | string | null)[] = [
+      () => why ?? held ?? (bytes === null ? `its size cannot be read: ${firstLine(sized)}` : null),
+      async () => {
+        const ignored = await this.#ports.run("ignored", checkout, `${rel}/`);
+        return ignored.code === 0 ? null : ignored.code === 1 ? "the folder itself is not ignored by git" : `git check-ignore failed: ${firstLine(ignored)}`;
+      },
+      () => found("inHead", "HEAD tracks"),
+      async () => ((await this.#ports.run("sharedIndex", "/", gitDir)).stdout.trim() !== "" ? "the repository has a shared index, which reading would touch" : null),
+      () => found("inIndex", "the index has"),
+      () => this.#contentWhy(path),
+      async () => {
+        const open = await look.open();
+        const busy = typeof open === "string" ? undefined : open.find((name) => inside(name, path));
+        return typeof open === "string" ? open : busy === undefined ? null : `open in a process: ${busy}`;
+      },
+    ];
+    for (const check of checks) {
+      const reason = await check();
+      if (reason !== null) return { path, bytes, why: reason };
+    }
+    return { path, bytes, why: null };
   }
 
-  /** Why a path is held: its worktree is locked, a name says so, a live item names it, or a live session works there. */
-  #heldWhy(projectId: string, path: string, root: string, tree: Tree | null, look: Look): string | null {
-    if (tree?.locked) return "held: the worktree is locked";
-    const names = [relative(root, path), ...(tree === null ? [] : [basename(root), tree.branch ?? ""])];
-    const word = names.map((name) => HELD.exec(name)?.[0]).find((found) => found !== undefined);
-    if (word !== undefined) return `held: its name says ${word}`;
-    const ids = names.flatMap((name) => [...name.matchAll(/\bw(\d+)\b/gu)].map((match) => Number(match[1])));
-    const item = look.items.find((one) => one.project_id === projectId && (ids.includes(one.id) || one.text.includes(path) || (tree !== null && one.text.includes(root))));
-    if (item !== undefined) return `held: item w${item.id} names it`;
-    if (look.live.some((workdir) => inside(workdir, path) || (tree !== null && inside(workdir, root)))) return "a live session works in it";
+  /** What in the folder speaks against it: a link, a file with another hard link, a git repository, a held name. */
+  async #contentWhy(path: string): Promise<string | null> {
+    const found = await this.#ports.run("content", "/", path);
+    if (found.code !== 0) return `what is in it cannot be read: ${firstLine(found)}`;
+    const marks = new Map<string, Set<string>>();
+    for (const line of found.stdout.split("\n").filter((one) => one !== "")) {
+      const name = basename(line);
+      if (name === "HEAD" || name === "objects") {
+        const seen = marks.get(dirname(line)) ?? new Set();
+        marks.set(dirname(line), seen.add(name));
+        if (seen.size === 2) return `it holds ${dirname(line)}, which looks like a git repository`;
+        continue;
+      }
+      if (name === ".git") return `it holds ${line}, a git repository`;
+      const word = HELD.find((one) => name.toLowerCase().includes(one));
+      if (word !== undefined) return `it holds ${line}, named ${word}`;
+      return (await this.#ports.stat(line)) === "link" ? `it holds the link ${line}` : `${line} has another hard link`;
+    }
     return null;
   }
 
-  /** Every open file and working directory, or why they cannot be read. */
-  async #openFiles(): Promise<string[] | string> {
-    const lsof = await this.#ports.run("open", "/");
-    if (lsof.code !== 0) return `open files cannot be read: ${firstLine(lsof)}`;
-    return lsof.stdout.split("\n").filter((line) => line.startsWith("n/")).map((line) => line.slice(1));
-  }
-
-  /** The bytes at `path`, or why they cannot be read. */
-  async #size(path: string): Promise<number | string> {
-    const result = await this.#ports.run("size", "/", path);
-    const kilobytes = Number(/^(\d+)/u.exec(result.stdout)?.[1] ?? NaN);
-    return result.code === 0 && Number.isSafeInteger(kilobytes) ? kilobytes * 1024 : `not readable: ${firstLine(result)}`;
-  }
-
-  #tell(view: DiskView, free: Free, ledger: Pick<WorkLedger, "add">): string | null {
-    const total = (project: ProjectDisk): number => project.largest.reduce((sum, folder) => sum + (folder.bytes ?? 0), 0);
-    const project = view.projects.filter((one) => one.projectId !== null && one.largest.length > 0).sort((a, b) => total(b) - total(a))[0];
-    if (project === undefined) return null;
-    const prefix = `disk:${project.projectId!}:`;
-    if (this.#db.all("SELECT 1 FROM work_items WHERE state IN ('planned', 'open') AND substr(origin, 1, length(?)) = ?", [prefix, prefix]).length > 0) return null;
+  #tell(projectId: string, folders: Folder[], free: Free, ledger: Pick<WorkLedger, "add">): string | null {
     const share = `${(free.ratio * 100).toFixed(1)}%`;
     const added = ledger.add({
-      projectId: project.projectId!,
+      projectId,
       flow: "chore",
       title: `Disk ${share} free: your largest folders`,
       request: [
-        `${size(free.free)} of ${size(free.total)} is free (${share}). This project's largest folders:`,
-        ...project.largest.map((folder) => `- ${size(folder.bytes)}  ${folder.path}`),
+        `${size(free.free)} of ${size(free.total)} is free (${share}) on the filesystem of ${free.path}. This project's largest folders there:`,
+        ...folders.map((folder) => `- ${size(folder.bytes)}  ${folder.path}`),
         DELETES_NOTHING,
       ].join("\n"),
       // One a day: the ledger answers a second add with today's origin with the item already made.
-      origin: `${prefix}${new Date(this.#now()).toISOString().slice(0, 10)}`,
+      origin: `disk:${projectId}:${new Date(this.#now()).toISOString().slice(0, 10)}`,
     });
-    if (!added.allowed) {
-      this.#onProblem(`the item for project ${project.projectId!} could not be added: ${added.message}`);
-      return null;
-    }
+    if (!added.allowed) throw new Error(`the item for project ${projectId} could not be added: ${added.message}`);
     return added.evidence["idempotent"] === true ? null : `w${added.value.id}`;
   }
 }
@@ -399,8 +386,8 @@ export const diskPorts = (): DiskPorts => ({
   run: runRead,
   stat: async (path) => {
     try {
-      const stat = await lstat(path);
-      return stat.isSymbolicLink() ? "link" : stat.isDirectory() ? "dir" : stat.isFile() ? "file" : "other";
+      const found = await lstat(path);
+      return found.isSymbolicLink() ? "link" : found.isDirectory() ? "dir" : found.isFile() ? "file" : "other";
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       return code === "ENOENT" || code === "ENOTDIR" ? "none" : null;
@@ -409,8 +396,8 @@ export const diskPorts = (): DiskPorts => ({
   realpath: async (path) => realpath(path).catch(() => null),
   free: async (path) => {
     try {
-      const stat = await statfs(path);
-      return { free: stat.bavail * stat.bsize, total: stat.blocks * stat.bsize };
+      const [space, at] = await Promise.all([statfs(path), stat(path)]);
+      return { free: space.bavail * space.bsize, total: space.blocks * space.bsize, device: at.dev };
     } catch {
       return null;
     }

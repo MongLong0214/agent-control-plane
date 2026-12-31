@@ -17,8 +17,8 @@ import { copyPath, defaultConfigDir } from "./repo-config.ts";
  *   cto: <project id> another project's CTO does this repository's work
  *   setup: <command>  a shell line a review runs first in each fresh worktree, for example an install
  *   review_minutes: N how long one review reproduction may run; 10 when absent
- *   clean: [<path>]   paths, relative to the repository, that are temporary and made again: `agentctl disk` shows them
- *                     as candidates for the project's CTO to delete; ACP deletes nothing
+ *   clean: [<path>]   folders, relative to the repository, that are temporary and made again: `agentctl disk` names
+ *                     them in the registered checkout, a candidate or left out with why; ACP deletes nothing
  *   high: [globs]     a pull request that changes a path matching one is reviewed before it merges (`DEFAULT_HIGH` without it)
  *
  * Read like a flow file: again when its mtime, size or inode changes; one that does not read or parse keeps the last good
@@ -136,6 +136,27 @@ export class ProjectSettings {
 
   forCheckout(checkout: string): WorkSettings {
     return this.#read(join(checkout, ".agent-control-plane", "work.yaml"));
+  }
+
+  /**
+   * A repository's `clean:` paths, read now and never from a last good file: a last good file is no permission to call
+   * something a candidate. None while its GitHub copy is missing or names `work.yaml` broken, or the file does not parse.
+   */
+  cleanPaths(repositoryId: string): readonly string[] {
+    const row = this.#db.get<{ identity: string; checkout_path: string }>(
+      "SELECT identity, checkout_path FROM repositories WHERE repository_id = ? AND retired_at IS NULL",
+      [repositoryId],
+    );
+    if (!row) return [];
+    const github = this.#configDir !== null && parseGitHubIdentity(row.identity) !== null;
+    const dir = github ? copyPath(this.#configDir!, repositoryId) : join(row.checkout_path, ".agent-control-plane");
+    try {
+      if (github && (JSON.parse(readFileSync(join(dir, "ids.json"), "utf8")) as { broken?: Record<string, unknown> }).broken?.["work.yaml"] !== undefined) return [];
+      const parsed = parseSettings(readFileSync(join(dir, "work.yaml"), "utf8"));
+      return parsed.ok ? parsed.settings.clean : [];
+    } catch {
+      return [];
+    }
   }
 
   #read(path: string): WorkSettings {

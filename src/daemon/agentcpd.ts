@@ -2916,7 +2916,7 @@ export const main = async (options: AgentcpdMainOptions = {}): Promise<void> => 
     listeners = await startDaemonMcpListeners(cp, stateDir, mcpToken);
     // After the wake port exists, so a step a request queues rings its holder's window at once.
     // `agentctl disk` and the low-space item to a CTO; the disk module only reads (src/disk/disk-look.ts).
-    const disk = new DiskLook({ db: cp.db, ports: diskPorts(), clean: (repositoryId) => cp.workSettings.forRepository(repositoryId).clean, ledger: cp.work });
+    const disk = new DiskLook({ db: cp.db, ports: diskPorts(), clean: (repositoryId) => cp.workSettings.cleanPaths(repositoryId), ledger: cp.work });
     work = await startWorkSocket(cp, stateDir, daemon, { disk, cto: ctoWorkMethods(cp, daemon, operatorActor) });
     process.stdout.write("work socket started\n");
     diskLook = startDiskLook(disk);

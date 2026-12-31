@@ -1541,8 +1541,12 @@ export const retirePlan = (ports: CtoPorts, record: CtoRecord, options: { reason
     },
   }, {
     id: "stays",
-    plan: `keep the archived clone ${archive ?? "(none recorded)"} and the worker checkouts moved beside it: no local folder is deleted`,
-    run: () => ok({ stays: [archive, ...(fresh(ports, projectId) ?? record).repositories.map((r) => movedWorker(r.repositoryId))].filter((p): p is string => p !== null && ports.files.exists(p)) }),
+    plan: `name every folder that stays: the archived clone ${archive ?? "(none recorded)"}, the worker checkouts moved beside it, each registered checkout not moved; no local folder is deleted`,
+    run: () => {
+      const repositories = (fresh(ports, projectId) ?? record).repositories;
+      const named = [archive, ...repositories.map((r) => movedWorker(r.repositoryId)), ...repositories.map((r) => r.checkoutPath)];
+      return ok({ stays: [...new Set(named)].filter((p): p is string => p !== null && ports.files.exists(p)) });
+    },
   }];
   if (options.deleteRepo) {
     const repo = options.deleteRepo;

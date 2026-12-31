@@ -56,15 +56,15 @@ const exchange = (socketPath: string): Promise<Answer | { unreachable: string }>
     socket.once("close", () => finish({ unreachable: "the socket closed before an answer" }));
   });
 
-const rows = (title: string, list: Folder[], candidate = ""): string[] =>
-  list.length === 0 ? [`  ${title}: none`] : [`  ${title}:`, ...list.map((row) => `  ${(row.bytes === null ? "" : size(row.bytes)).padStart(9)}  ${row.path}  ${row.why ?? candidate}`.trimEnd())];
+const rows = (title: string, list: Folder[]): string[] =>
+  list.length === 0 ? [`  ${title}: none`] : [`  ${title}:`, ...list.map((row) => `  ${(row.bytes === null ? "" : size(row.bytes)).padStart(9)}  ${row.path}  ${row.why ?? ""}`.trimEnd())];
 
 const render = (view: DiskView): string => [
   view.free === null ? "free space: cannot be read" : `free space: ${size(view.free.free)} of ${size(view.free.total)} (${(view.free.ratio * 100).toFixed(1)}%) at ${view.free.path}`,
   DELETES_NOTHING,
   ...view.projects.flatMap((project) => [
     project.projectId ?? "(no project)",
-    ...rows("largest folders", project.largest, "a candidate"),
+    ...rows("largest folders", project.largest),
     ...rows("candidates", project.candidates),
     ...rows("left out", project.left),
   ]),
