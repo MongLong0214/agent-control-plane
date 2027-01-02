@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { globSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -55,4 +55,12 @@ it("reads beside a running daemon, and never writes", () => {
   const offline = openForReading(file);
   expect(() => offline.prepare("DELETE FROM projects").run()).toThrow();
   offline.close();
+});
+
+it("outside src/db, nothing opens a database read-only by itself", () => {
+  const sources = globSync("src/**/*.ts", { cwd: join(import.meta.dirname, "../..") });
+  expect(sources.length).toBeGreaterThan(100);
+  const own = sources.filter((file) => !file.startsWith("src/db/") &&
+    /new Database\([^;]*\breadonly\b/u.test(readFileSync(join(import.meta.dirname, "../..", file), "utf8")));
+  expect(own, "use openForReading (src/db/open-for-reading.ts)").toEqual([]);
 });
