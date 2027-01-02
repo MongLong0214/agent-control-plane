@@ -68,6 +68,7 @@ export class DiskLook {
   readonly #clean: (repositoryId: string) => readonly string[];
   readonly #ledger: Pick<WorkLedger, "add"> | null;
   readonly #now: () => number;
+  #looking: Promise<DiskView> | null = null;
 
   constructor({ db, ports, clean = () => [], ledger = null, now = Date.now }: {
     db: Pick<Db, "all">;
@@ -95,7 +96,13 @@ export class DiskLook {
     }
   }
 
-  async show(): Promise<DiskView> {
+  /** One look at a time: it goes on when its caller stops waiting, and whoever asks meanwhile gets the same one's answer. */
+  show(): Promise<DiskView> {
+    this.#looking ??= this.#look().finally(() => { this.#looking = null; });
+    return this.#looking;
+  }
+
+  async #look(): Promise<DiskView> {
     const projects = new Map<string, ProjectDisk>();
     for (const place of await this.#places()) {
       const project = projects.get(place.repo.project_id) ?? { projectId: place.repo.project_id, largest: [], named: [], skipped: [] };

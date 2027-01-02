@@ -79,6 +79,7 @@ const USAGE = `agentctl — Agent Control Plane operator CLI
   agentctl project create <file>          a project file's repository on GitHub, made once; no token
   agentctl cto create <file>              that repository's CTO: checkout, Buzz identity and room,
                                            conversation with its channel, made once; no token
+  agentctl disk --free [--json]           free space alone, at once and without the daemon
   agentctl disk [--json]                  free space, each project's largest folders and what it wrote under
                                            clean:; ACP deletes nothing and does not say what may go;
                                            through agentcpd.work.sock, no token
@@ -162,7 +163,7 @@ export const main = async (argv: string[]): Promise<number> => {
   if (command === "work") return runWorkCommand(rest, { socketPath: join(config.databasePath, "..", "agentcpd.work.sock"), stdout: process.stdout, stderr: process.stderr, readStdin: readAllStdin });
   if (command === "load") return runLoadCommand(rest, { socketPath: join(config.databasePath, "..", "agentcpd.work.sock"), stdout: process.stdout, stderr: process.stderr });
   if (command === "project" && rest[0] === "create") return runProjectCreate(rest.slice(1), { databasePath: config.databasePath, stdout: process.stdout, stderr: process.stderr });
-  if (command === "disk") return runDiskCommand(rest, { socketPath: join(config.databasePath, "..", "agentcpd.work.sock"), stdout: process.stdout, stderr: process.stderr });
+  if (command === "disk") return runDiskCommand(rest, { socketPath: join(config.databasePath, "..", "agentcpd.work.sock"), databasePath: config.databasePath, stdout: process.stdout, stderr: process.stderr });
   if (command === "board") return runBoardCommand(rest, { socketPath: join(config.databasePath, "..", "agentcpd.work.sock"), stdout: process.stdout, stderr: process.stderr });
   if (command === "exam") return (await import("./exam-command.ts")).runExamCommand(rest, { stateDir: join(config.databasePath, ".."), stdout: process.stdout, stderr: process.stderr });
 

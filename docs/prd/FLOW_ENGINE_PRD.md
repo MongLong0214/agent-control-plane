@@ -373,7 +373,8 @@ CTO마다 로드맵과 작업 현황이 하나씩 있다. 개발팀의 칸반 �
 
 **ACP는 아무것도 지우지 않고, 무엇을 지워도 되는지 말하지도 않는다.** 2026-12-30 정리의 첫 실행이 아무도 동의하지 않은 worktree 11개와 폴더 31개를 지웠다. 그 뒤 지워도 되는 것을 가려내려던 규칙은 리뷰마다 빠진 경우가 나왔다. 그래서 `src/disk`는 판단하지 않는다. 지우거나 쓰는 길이 없고, 시작하는 명령은 `git worktree list`, `git rev-parse`, `find`, `du`뿐이다.
 
-- **`agentctl disk [--json]`** 은 여유 공간과, 프로젝트마다 가장 큰 폴더 다섯 개를 보여 준다. 등록된 checkout과 그 worktree 바로 아래의 폴더를 `du`로 잰다(`.git` 빼고). git이 그 폴더 자체를 최상위로, 이 저장소의 git으로 답하는 곳만 보고, 아닌 곳은 그렇다고 적는다.
+- **`agentctl disk --free [--json]`** 은 여유 공간만 바로 답한다. 폴더를 재지 않고 daemon도 거치지 않는다.
+- **`agentctl disk [--json]`** 은 여유 공간과, 프로젝트마다 가장 큰 폴더 다섯 개를 보여 준다. 등록된 checkout과 그 worktree 바로 아래의 폴더를 `du`로 잰다(`.git` 빼고). git이 그 폴더 자체를 최상위로, 이 저장소의 git으로 답하는 곳만 보고, 아닌 곳은 그렇다고 적는다. 재는 동안 다시 부르면 새로 재지 않고 같은 답을 받는다.
 - **프로젝트가 `work.yaml`의 `clean:`에 적은 것은 그대로 되풀이한다.** 지금 읽은 설정의, 등록된 checkout 안의 경로를 크기와 함께 "프로젝트가 다시 만들 수 있다고 적은 것, ACP는 확인하지 않음"으로 따로 보인다. 지워도 된다는 뜻도, 얻을 수 있는 공간도 아니어서 더하지 않는다. 링크이거나 링크를 거치거나 checkout 밖이면 그렇게 적고 재지 않는다.
 - **여유가 10% 아래면 CTO에게 알린다.** daemon은 10분마다 여유 공간만 읽는다. 디스크 item은 이 Mac 전체에서 한 번에 하나다. 어느 디스크 item(예전 `disk-clean:` 것도)이 열려 있거나 예정되어 있으면 아무것도 재지 않는다. 아니면 여유가 가장 적은 곳(0.5% 안쪽으로 같은 곳들)의 폴더만 재서, 가장 큰 폴더를 가진 프로젝트의 CTO에게 경로와 크기를 적은 item을 하나 보낸다. 프로젝트마다 하루 한 번까지다. 무엇이 끝났는지는 CTO가 정하고, CEO가 동의한 것만 지운다.
 - 예전 정리 기록 `disk-clean.jsonl`은 증거로 남기고 코드는 읽지도 건드리지도 않는다.
@@ -501,7 +502,7 @@ agentctl cto create <파일>
 
 agentctl board <프로젝트>
 agentctl load [set|project|move|hold|release]
-agentctl disk
+agentctl disk [--free]
 agentctl work brief [--since <번호>]
 
 agentctl flow check <파일>
