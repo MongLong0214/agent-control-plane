@@ -7,6 +7,7 @@ import { runDiskCommand } from "../../src/cli/disk-command.ts";
 import { allow } from "../../src/core/errors.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
 import { startWorkSocket } from "../../src/daemon/agentcpd.ts";
+import { Db } from "../../src/db/database.ts";
 import { DELETES_NOTHING, DiskLook, diskPorts, NAMED, READS, startDiskLook, type DiskPorts, type DiskView } from "../../src/disk/disk-look.ts";
 import { FlowSource } from "../../src/flow/flow-source.ts";
 import { WorkLedger } from "../../src/flow/ledger.ts";
@@ -134,7 +135,7 @@ describe("ACP's disk module only looks", () => {
     const cp = { workService: { handle: () => allow(ReasonCode.OK, null) }, stepDelivery: { deliverOpenSteps: () => undefined }, bindings: { onSwitch: () => undefined } };
     const socket = await startWorkSocket(cp as unknown as Parameters<typeof startWorkSocket>[0], tempDir("acp-disk-state-"), { lock: { held: () => true } }, { disk });
     let out = "";
-    const io = { socketPath: socket.socketPath, stdout: { write: (text: string) => (out += text) }, stderr: { write: (text: string) => (out += text) } };
+    const io = { socketPath: socket.socketPath, databasePath: "", stdout: { write: (text: string) => (out += text) }, stderr: { write: (text: string) => (out += text) } };
     try {
       expect(await runDiskCommand([], io)).toBe(0);
       expect(out).toContain(`${DELETES_NOTHING}\np1\n  largest folders:\n`);
@@ -174,15 +175,21 @@ describe("ACP's disk module only looks", () => {
 
   it("answers --free by itself and at once, with no daemon and no folder measured", async () => {
     const state = tempDir("acp-disk-free-");
+    const checkout = realpathSync(makeRepo());
+    const databasePath = join(state, "state.sqlite");
+    const db = new Db(databasePath);
+    db.run("INSERT INTO projects (project_id, name, created_at) VALUES ('p1', 'p1', ?)", [NOW]);
+    db.run("INSERT INTO repositories (repository_id, identity, checkout_path, project_id, created_at) VALUES ('r1', 'local:test/r1', ?, 'p1', ?)", [checkout, NOW]);
+    db.close();
     let out = "";
-    const io = { socketPath: join(state, "no-daemon.sock"), stdout: { write: (text: string) => (out += text) }, stderr: { write: (text: string) => (out += text) } };
+    const io = { socketPath: join(state, "no-daemon.sock"), databasePath, stdout: { write: (text: string) => (out += text) }, stderr: { write: (text: string) => (out += text) } };
     expect(await runDiskCommand(["--free"], io)).toBe(0);
     expect(out).toMatch(/^free space: \S+ [KMGT]?B of \S+ [KMGT]?B \(\d+\.\d%\) at .+\n$/u);
     out = "";
     expect(await runDiskCommand(["--free", "--json"], io)).toBe(0);
-    expect(JSON.parse(out)).toEqual({ free: { path: state, free: expect.any(Number), total: expect.any(Number), ratio: expect.any(Number) } });
+    expect(JSON.parse(out)).toEqual({ free: { path: checkout, free: expect.any(Number), total: expect.any(Number), ratio: expect.any(Number) } });
     out = "";
-    expect(await runDiskCommand(["--free"], { ...io, socketPath: join(state, "gone", "no-daemon.sock") })).toBe(1);
+    expect(await runDiskCommand(["--free"], { ...io, databasePath: join(state, "gone.sqlite") })).toBe(1);
     expect(out).toBe("free space: cannot be read\n");
   });
 

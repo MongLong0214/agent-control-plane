@@ -163,7 +163,7 @@ export const main = async (argv: string[]): Promise<number> => {
   if (command === "work") return runWorkCommand(rest, { socketPath: join(config.databasePath, "..", "agentcpd.work.sock"), stdout: process.stdout, stderr: process.stderr, readStdin: readAllStdin });
   if (command === "load") return runLoadCommand(rest, { socketPath: join(config.databasePath, "..", "agentcpd.work.sock"), stdout: process.stdout, stderr: process.stderr });
   if (command === "project" && rest[0] === "create") return runProjectCreate(rest.slice(1), { databasePath: config.databasePath, stdout: process.stdout, stderr: process.stderr });
-  if (command === "disk") return runDiskCommand(rest, { socketPath: join(config.databasePath, "..", "agentcpd.work.sock"), stdout: process.stdout, stderr: process.stderr });
+  if (command === "disk") return runDiskCommand(rest, { socketPath: join(config.databasePath, "..", "agentcpd.work.sock"), databasePath: config.databasePath, stdout: process.stdout, stderr: process.stderr });
   if (command === "board") return runBoardCommand(rest, { socketPath: join(config.databasePath, "..", "agentcpd.work.sock"), stdout: process.stdout, stderr: process.stderr });
   if (command === "exam") return (await import("./exam-command.ts")).runExamCommand(rest, { stateDir: join(config.databasePath, ".."), stdout: process.stdout, stderr: process.stderr });
 

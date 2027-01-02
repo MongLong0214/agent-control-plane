@@ -1,11 +1,13 @@
 import { createConnection } from "node:net";
-import { dirname } from "node:path";
 
-import { DELETES_NOTHING, diskPorts, NAMED, size, type DiskView, type Folder, type Free } from "../disk/disk-look.ts";
+import Database from "better-sqlite3";
+
+import { DELETES_NOTHING, DiskLook, diskPorts, NAMED, size, type DiskView, type Folder, type Free } from "../disk/disk-look.ts";
 
 /**
  * `agentctl disk` (docs/prd/FLOW_ENGINE_PRD.md §9.4): free space, each project's largest folders, and what it wrote under
- * `clean:`, apart. `--free` reads free space alone, here and not through the daemon. The rest is one JSON line to `agentcpd.work.sock`, like `agentctl work`; no token is read.
+ * `clean:`, apart. `--free` reads free space alone, by the
+ * same rule but here and not through the daemon. The rest is one JSON line to `agentcpd.work.sock`, like `agentctl work`; no token is read.
  */
 
 export const DISK_USAGE = `agentctl disk --free [--json]  free space alone, at once and without the daemon
@@ -18,6 +20,7 @@ const DISK_TIMEOUT_MS = 60 * 60 * 1000;
 
 export interface DiskCommandIo {
   socketPath: string;
+  databasePath: string;
   stdout: { write(text: string): unknown };
   stderr: { write(text: string): unknown };
 }
@@ -77,6 +80,21 @@ const render = (view: DiskView): string => [
   ]),
 ].join("\n");
 
+/** Free space as the look and its warning read it, the least of the registered checkouts' filesystems, from the database read only. */
+const freeNow = async (databasePath: string): Promise<Free | null> => {
+  let db: Database.Database;
+  try {
+    db = new Database(databasePath, { readonly: true, fileMustExist: true });
+  } catch {
+    return null;
+  }
+  try {
+    return await new DiskLook({ db: { all: <T>(sql: string, params: readonly unknown[] = []): T[] => db.prepare(sql).all(...params) as T[] }, ports: diskPorts() }).free();
+  } finally {
+    db.close();
+  }
+};
+
 export const runDiskCommand = async (args: readonly string[], io: DiskCommandIo): Promise<number> => {
   const json = args.includes("--json");
   const freeOnly = args.includes("--free");
@@ -90,9 +108,7 @@ export const runDiskCommand = async (args: readonly string[], io: DiskCommandIo)
     return 2;
   }
   if (freeOnly) {
-    const path = dirname(io.socketPath);
-    const space = await diskPorts().free(path);
-    const free = space === null || space.total <= 0 ? null : { path, ...space, ratio: space.free / space.total };
+    const free = await freeNow(io.databasePath);
     io.stdout.write(`${json ? JSON.stringify({ free }, null, 2) : freeLine(free)}\n`);
     return free === null ? 1 : 0;
   }
