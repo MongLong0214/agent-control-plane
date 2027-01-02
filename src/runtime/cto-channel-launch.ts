@@ -24,7 +24,7 @@ export const CHANNEL_DEV_FLAG = "--dangerously-load-development-channels";
  * launch of the same CTO was given.
  */
 export const CTO_CLAUDE_MODEL = "claude-opus-5-6";
-export const CTO_CLAUDE_EFFORT = "xhigh";
+export const CTO_CLAUDE_EFFORT = "medium";
 export const ctoModelArgs = (): string[] => ["--model", CTO_CLAUDE_MODEL, "--effort", CTO_CLAUDE_EFFORT];
 
 /**

@@ -186,10 +186,10 @@ describe("the other CTO launches", () => {
     const launch = source.split("\n").filter((line) => line.includes("const args = ctoCommandLine(resolvedBinary('claude'),"));
     expect(launch).toHaveLength(1);
     const line = ctoCommandLine("/c/claude", { runtimeNode: "/n", runtimeCli: "/c.js", projectId: "p", keyFile: "/k", roomId: "r", stateDir: "/s" }, ["--resume", "x", "--model", "old", "--name", "p CTO"]);
-    expect(line.slice(line.indexOf("--resume"))).toEqual(["--resume", "x", "--model", "claude-opus-5-6", "--effort", "xhigh", "--name", "p CTO"]);
+    expect(line.slice(line.indexOf("--resume"))).toEqual(["--resume", "x", "--model", "claude-opus-5-6", "--effort", "medium", "--name", "p CTO"]);
     expect(line).toContain("--append-system-prompt");
     expect(source).not.toMatch(/'--model'|'--effort'/);
-    expect(ctoModelArgs()).toEqual(["--model", "claude-opus-5-6", "--effort", "xhigh"]);
+    expect(ctoModelArgs()).toEqual(["--model", "claude-opus-5-6", "--effort", "medium"]);
   });
 
 });
