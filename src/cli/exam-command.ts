@@ -2,8 +2,8 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-import Database from "better-sqlite3";
 
+import { openForReading } from "../db/open-for-reading.ts";
 import { defaultFlowsDir } from "../flow/flow-file.ts";
 import { addCase, readPull } from "../exam/add.ts";
 import { defaultCasesDir } from "../exam/case.ts";
@@ -68,7 +68,7 @@ const positiveInt = (values: Map<string, string>, name: string, fallback: number
 const registeredCheckout = (databasePath: string) => (repository: string): string | null => {
   if (!existsSync(databasePath)) return null;
   try {
-    const db = new Database(databasePath, { readonly: true, fileMustExist: true });
+    const db = openForReading(databasePath);
     try {
       const row = db.prepare(`SELECT checkout_path FROM repositories WHERE lower(identity) LIKE '%' || lower(?) AND retired_at IS NULL
         ORDER BY created_at DESC LIMIT 1`).get(repository) as { checkout_path: string } | undefined;
@@ -84,7 +84,7 @@ const registeredCheckout = (databasePath: string) => (repository: string): strin
 const readAudit = (databasePath: string): { problems: string[]; moves: string[] } => {
   if (!existsSync(databasePath)) return { problems: [], moves: [] };
   try {
-    const db = new Database(databasePath, { readonly: true, fileMustExist: true });
+    const db = openForReading(databasePath);
     try {
       const rows = db.prepare(`SELECT kind, evidence_json FROM audit_events WHERE kind IN ('WORK_PROBLEM', 'WORK_MOVED')
         ORDER BY event_id DESC LIMIT 200`).all() as { kind: string; evidence_json: string }[];
@@ -209,7 +209,7 @@ export const runExamCommand = async (args: string[], io: ExamIo): Promise<number
 const itemRequest = (databasePath: string, repository: string, pr: number): string | null => {
   if (!existsSync(databasePath)) return null;
   try {
-    const db = new Database(databasePath, { readonly: true, fileMustExist: true });
+    const db = openForReading(databasePath);
     try {
       const row = db.prepare(`SELECT w.request FROM work_items w JOIN repositories r ON r.repository_id = w.repository_id
         WHERE w.pr_number = ? AND lower(r.identity) LIKE '%' || lower(?) LIMIT 1`).get(pr, repository) as { request: string } | undefined;

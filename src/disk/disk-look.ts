@@ -59,7 +59,7 @@ const top = (folders: Folder[]): Folder[] => folders.sort((a, b) => (b.bytes ?? 
 export const size = (bytes: number | null): string => {
   let unit = 0;
   while (bytes !== null && bytes >= 1024 ** (unit + 1) && unit < 4) unit += 1;
-  return bytes === null ? "?" : `${(bytes / 1024 ** unit).toFixed(unit === 0 ? 0 : 1)} ${["B", "KB", "MB", "GB", "TB"][unit]!}`;
+  return bytes === null ? "?" : `${(bytes / 1024 ** unit).toFixed(unit === 0 ? 0 : 1)} ${["B", "KiB", "MiB", "GiB", "TiB"][unit]!}`;
 };
 
 export class DiskLook {

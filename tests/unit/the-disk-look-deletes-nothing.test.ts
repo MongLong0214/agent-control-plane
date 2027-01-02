@@ -8,7 +8,7 @@ import { allow } from "../../src/core/errors.ts";
 import { ReasonCode } from "../../src/core/reason-codes.ts";
 import { startWorkSocket } from "../../src/daemon/agentcpd.ts";
 import { Db } from "../../src/db/database.ts";
-import { DELETES_NOTHING, DiskLook, diskPorts, NAMED, READS, startDiskLook, type DiskPorts, type DiskView } from "../../src/disk/disk-look.ts";
+import { DELETES_NOTHING, DiskLook, diskPorts, NAMED, READS, startDiskLook, type DiskPorts, type DiskView, size } from "../../src/disk/disk-look.ts";
 import { FlowSource } from "../../src/flow/flow-source.ts";
 import { WorkLedger } from "../../src/flow/ledger.ts";
 import { ProjectSettings } from "../../src/flow/project-settings.ts";
@@ -168,7 +168,7 @@ describe("ACP's disk module only looks", () => {
     const item = w.ledger.get(first!)!;
     expect(item.open?.roleKey).toBe("PRIMARY_CTO:p1");
     expect(item.request).toContain(DELETES_NOTHING);
-    expect(item.request).toMatch(/- \d+(\.\d)? [KMG]?B {2}\S+merged\/node_modules\n/u);
+    expect(item.request).toMatch(/- \d+(\.\d)? (?:[KMG]i)?B {2}\S+merged\/node_modules\n/u);
 
     expect({ files: snapshot(parent), worktrees: gitSync(checkout, ["worktree", "list", "--porcelain"]) }).toEqual(before);
   });
@@ -184,7 +184,7 @@ describe("ACP's disk module only looks", () => {
     let out = "";
     const io = { socketPath: join(state, "no-daemon.sock"), databasePath, stdout: { write: (text: string) => (out += text) }, stderr: { write: (text: string) => (out += text) } };
     expect(await runDiskCommand(["--free"], io)).toBe(0);
-    expect(out).toMatch(/^free space: \S+ [KMGT]?B of \S+ [KMGT]?B \(\d+\.\d%\) at .+\n$/u);
+    expect(out).toMatch(/^free space: \S+ (?:[KMGT]i)?B of \S+ (?:[KMGT]i)?B \(\d+\.\d%\) at .+\n$/u);
     out = "";
     expect(await runDiskCommand(["--free", "--json"], io)).toBe(0);
     expect(JSON.parse(out)).toEqual({ free: { path: checkout, free: expect.any(Number), total: expect.any(Number), ratio: expect.any(Number) } });
@@ -328,4 +328,8 @@ describe("ACP's disk module only looks", () => {
       expect(source.match(/\bspawn\(/gu)?.length ?? 0, name).toBe(1);
     }
   });
+});
+
+it("names the unit it counts in: 1024 and not 1000", () => {
+  expect([size(70 * 1024 ** 3), size(70_000_000_000), size(1536), size(5), size(null)]).toEqual(["70.0 GiB", "65.2 GiB", "1.5 KiB", "5 B", "?"]);
 });
