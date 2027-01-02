@@ -172,6 +172,31 @@ describe("ACP's disk module only looks", () => {
     expect({ files: snapshot(parent), worktrees: gitSync(checkout, ["worktree", "list", "--porcelain"]) }).toEqual(before);
   });
 
+  it("answers --free by itself and at once, with no daemon and no folder measured", async () => {
+    const state = tempDir("acp-disk-free-");
+    let out = "";
+    const io = { socketPath: join(state, "no-daemon.sock"), stdout: { write: (text: string) => (out += text) }, stderr: { write: (text: string) => (out += text) } };
+    expect(await runDiskCommand(["--free"], io)).toBe(0);
+    expect(out).toMatch(/^free space: \S+ [KMGT]?B of \S+ [KMGT]?B \(\d+\.\d%\) at .+\n$/u);
+    out = "";
+    expect(await runDiskCommand(["--free", "--json"], io)).toBe(0);
+    expect(JSON.parse(out)).toEqual({ free: { path: state, free: expect.any(Number), total: expect.any(Number), ratio: expect.any(Number) } });
+    out = "";
+    expect(await runDiskCommand(["--free"], { ...io, socketPath: join(state, "gone", "no-daemon.sock") })).toBe(1);
+    expect(out).toBe("free space: cannot be read\n");
+  });
+
+  it("measures once for everyone who asks while a look runs, and anew after it", async () => {
+    const w = world(makeRepo());
+    const disk = w.made();
+    const [first, second] = await Promise.all([disk.show(), disk.show()]);
+    const once = w.commands.length;
+    expect(second).toBe(first);
+    expect(once).toBeGreaterThan(0);
+    await disk.show();
+    expect(w.commands).toHaveLength(2 * once);
+  });
+
   it("looks at a registered place only where git answers it as its own, and repeats what the project wrote, unchecked", async () => {
     const checkout = realpathSync(makeRepo({ ".gitignore": "cache/\n" }));
     const other = realpathSync(tempDir("acp-disk-other-"));

@@ -1,13 +1,16 @@
 import { createConnection } from "node:net";
+import { dirname } from "node:path";
 
-import { DELETES_NOTHING, NAMED, size, type DiskView, type Folder } from "../disk/disk-look.ts";
+import { DELETES_NOTHING, diskPorts, NAMED, size, type DiskView, type Folder, type Free } from "../disk/disk-look.ts";
 
 /**
  * `agentctl disk` (docs/prd/FLOW_ENGINE_PRD.md §9.4): free space, each project's largest folders, and what it wrote under
- * `clean:`, apart. One JSON line to `agentcpd.work.sock`, like `agentctl work`; no token is read.
+ * `clean:`, apart. `--free` reads free space alone, here and not through the daemon. The rest is one JSON line to `agentcpd.work.sock`, like `agentctl work`; no token is read.
  */
 
-export const DISK_USAGE = `agentctl disk [--json]  free space, each project's largest folders, and what it wrote under clean:
+export const DISK_USAGE = `agentctl disk --free [--json]  free space alone, at once and without the daemon
+agentctl disk [--json]  free space, each project's largest folders, and what it wrote under clean:; it measures every
+                        folder and can take longer than half an hour
 ${DELETES_NOTHING}`;
 
 // A look measures one folder at a time at low priority; it may take long.
@@ -59,9 +62,12 @@ const exchange = (socketPath: string): Promise<Answer | { unreachable: string }>
 const rows = (title: string, list: Folder[]): string[] =>
   list.length === 0 ? [`  ${title}: none`] : [`  ${title}:`, ...list.map((row) => `  ${(row.bytes === null ? "" : size(row.bytes)).padStart(9)}  ${row.path}  ${row.note ?? ""}`.trimEnd())];
 
+const freeLine = (free: Free | null): string =>
+  free === null ? "free space: cannot be read" : `free space: ${size(free.free)} of ${size(free.total)} (${(free.ratio * 100).toFixed(1)}%) at ${free.path}`;
+
 // What a project named stays apart from the largest folders and is never added up: it is the project's word, not space to be won.
 const render = (view: DiskView): string => [
-  view.free === null ? "free space: cannot be read" : `free space: ${size(view.free.free)} of ${size(view.free.total)} (${(view.free.ratio * 100).toFixed(1)}%) at ${view.free.path}`,
+  freeLine(view.free),
   DELETES_NOTHING,
   ...view.projects.flatMap((project) => [
     project.projectId,
@@ -73,7 +79,8 @@ const render = (view: DiskView): string => [
 
 export const runDiskCommand = async (args: readonly string[], io: DiskCommandIo): Promise<number> => {
   const json = args.includes("--json");
-  const rest = args.filter((arg) => arg !== "--json");
+  const freeOnly = args.includes("--free");
+  const rest = args.filter((arg) => arg !== "--json" && arg !== "--free");
   if (rest[0] === "help" || rest[0] === "--help") {
     io.stdout.write(`${DISK_USAGE}\n`);
     return 0;
@@ -81,6 +88,13 @@ export const runDiskCommand = async (args: readonly string[], io: DiskCommandIo)
   if (rest.length > 0) {
     io.stderr.write(`unknown disk arguments: ${rest.join(" ")}\n\n${DISK_USAGE}\n`);
     return 2;
+  }
+  if (freeOnly) {
+    const path = dirname(io.socketPath);
+    const space = await diskPorts().free(path);
+    const free = space === null || space.total <= 0 ? null : { path, ...space, ratio: space.free / space.total };
+    io.stdout.write(`${json ? JSON.stringify({ free }, null, 2) : freeLine(free)}\n`);
+    return free === null ? 1 : 0;
   }
   const answer = await exchange(io.socketPath);
   if ("unreachable" in answer) {

@@ -79,6 +79,7 @@ const USAGE = `agentctl — Agent Control Plane operator CLI
   agentctl project create <file>          a project file's repository on GitHub, made once; no token
   agentctl cto create <file>              that repository's CTO: checkout, Buzz identity and room,
                                            conversation with its channel, made once; no token
+  agentctl disk --free [--json]           free space alone, at once and without the daemon
   agentctl disk [--json]                  free space, each project's largest folders and what it wrote under
                                            clean:; ACP deletes nothing and does not say what may go;
                                            through agentcpd.work.sock, no token
