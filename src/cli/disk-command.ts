@@ -64,7 +64,7 @@ const exchange = (socketPath: string): Promise<Answer | { unreachable: string }>
   });
 
 const rows = (title: string, list: Folder[]): string[] =>
-  list.length === 0 ? [`  ${title}: none`] : [`  ${title}:`, ...list.map((row) => `  ${(row.bytes === null ? "" : size(row.bytes)).padStart(9)}  ${row.path}  ${row.note ?? ""}`.trimEnd())];
+  list.length === 0 ? [`  ${title}: none`] : [`  ${title}:`, ...list.map((row) => `  ${(row.bytes === null ? "" : size(row.bytes)).padStart(10)}  ${row.path}  ${row.note ?? ""}`.trimEnd())];
 
 const freeLine = (free: Free | null): string =>
   free === null ? "free space: cannot be read" : `free space: ${size(free.free)} of ${size(free.total)} (${(free.ratio * 100).toFixed(1)}%) at ${free.path}`;
