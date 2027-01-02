@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { createConnection } from "node:net";
 
 import Database from "better-sqlite3";
@@ -80,16 +81,23 @@ const render = (view: DiskView): string => [
   ]),
 ].join("\n");
 
-/** Free space as the look and its warning read it, the least of the registered checkouts' filesystems, from the database read only. */
+/**
+ * Free space as the look and its warning read it, the least of the registered checkouts' filesystems, from the database, which it never writes.
+ * With no daemon the database stands without its -wal and -shm files. A read-only connection would make them and leave them
+ * there, and `agentcpd-state` refuses such a database; one that may write takes them away again when it closes.
+ */
 const freeNow = async (databasePath: string): Promise<Free | null> => {
   let db: Database.Database;
   try {
-    db = new Database(databasePath, { readonly: true, fileMustExist: true });
+    db = new Database(databasePath, { readonly: existsSync(`${databasePath}-wal`), fileMustExist: true });
   } catch {
     return null;
   }
   try {
+    db.pragma("query_only = ON");
     return await new DiskLook({ db: { all: <T>(sql: string, params: readonly unknown[] = []): T[] => db.prepare(sql).all(...params) as T[] }, ports: diskPorts() }).free();
+  } catch {
+    return null;
   } finally {
     db.close();
   }
