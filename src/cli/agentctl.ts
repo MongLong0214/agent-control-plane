@@ -18,6 +18,7 @@ import { runBoardCommand } from "./board-command.ts";
 import { digestOf } from "../core/digest.ts";
 import { type Decision, deny, isAcpError } from "../core/errors.ts";
 import { ReasonCode } from "../core/reason-codes.ts";
+import { openForReading } from "../db/open-for-reading.ts";
 import { SingleInstanceLock } from "../db/single-instance.ts";
 import { loadFlow } from "../flow/flow-file.ts";
 
@@ -298,8 +299,7 @@ const claimCanonicalCtoSocketPath = (config: { databasePath: string }): string =
  * before it committed, and whether the previous binding may be replaced is its decision, not this read's.
  */
 const nextBindingGeneration = async (databasePath: string, projectId: string): Promise<number> => {
-  const { default: Database } = await import("better-sqlite3");
-  const db = new Database(databasePath, { readonly: true, fileMustExist: true });
+  const db = openForReading(databasePath);
   try {
     const row = db.prepare("SELECT MAX(binding_generation) AS n FROM assignments WHERE role_key = ?")
       .get(`PRIMARY_CTO:${projectId}`) as { n: number | null } | undefined;

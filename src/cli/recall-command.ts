@@ -4,6 +4,7 @@ import { basename, dirname, join } from "node:path";
 import type BetterSqlite3 from "better-sqlite3";
 
 import { transcriptFolderOf } from "../buzz/session-transcript.ts";
+import { openForReading } from "../db/open-for-reading.ts";
 import { WHO, echo, mask, parseRowId, readRow, recall, termsOf, transcriptOfRow, transcriptsOf, type RecallSources, type Who } from "../cto/recall.ts";
 
 /**
@@ -44,8 +45,7 @@ const readFacts = async (databasePath: string, projectId: string | null, cwd: st
   const facts: Facts = { projectId, conversations: [], transcripts: [], workdirs: [], foreign: new Set() };
   let db: BetterSqlite3.Database;
   try {
-    const { default: Database } = await import("better-sqlite3");
-    db = new Database(databasePath, { readonly: true, fileMustExist: true });
+    db = openForReading(databasePath);
   } catch {
     return facts;
   }

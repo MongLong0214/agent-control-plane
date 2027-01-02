@@ -2,8 +2,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 
-import Database from "better-sqlite3";
-
+import { openForReading } from "../db/open-for-reading.ts";
 import { issueMarker, prdOf, readmeOf, type ProjectFile } from "./project-file.ts";
 import { type Exec, ghApi, ghOk, StepFailed, writeWhole } from "./tools.ts";
 
@@ -115,7 +114,7 @@ export const createProject = async (file: ProjectFile, io: ProjectCreateIo): Pro
   // What this project answers to: its id and name in the ledger, else what the file named.
   let names = [project];
   if (io.databasePath !== undefined && existsSync(io.databasePath)) {
-    const db = new Database(io.databasePath, { readonly: true, fileMustExist: true });
+    const db = openForReading(io.databasePath);
     try {
       const ids = (io.project !== undefined
         ? db.prepare("SELECT project_id, name FROM projects WHERE project_id = ? AND retired_at IS NULL").all(io.project)

@@ -62,6 +62,13 @@ describe("#1032: a registered checkout disappears", () => {
     await daemon.stop();
   });
 
+  it("says nothing of a retired repository whose checkout is gone", async () => {
+    const { harness, identity } = await missingCheckout(true);
+    harness.cp.db.run("UPDATE repositories SET retired_at = '2027-01-01T00:00:00.000Z' WHERE identity = ?", [identity]);
+    const report = await harness.cp.doctor.run("system");
+    expect(report.findings.filter((finding) => finding.scope === `repository:${identity}`)).toEqual([]);
+  });
+
   it("keeps the finding blocking for an active project, and a start serves and records it as its stall", async () => {
     const { harness, identity } = await missingCheckout(false);
     const report = await harness.cp.doctor.run("system");

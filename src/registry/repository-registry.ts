@@ -444,9 +444,10 @@ export class RepositoryRegistry {
       .map(hydrate);
   }
 
+  /** Every repository still registered; a retired one is nobody's checkout any more, and nothing looks at it. */
   list(): RepositoryRecord[] {
     return this.db
-      .all<RawRepository>(`SELECT * FROM repositories ORDER BY created_at, repository_id`)
+      .all<RawRepository>(`SELECT * FROM repositories WHERE retired_at IS NULL ORDER BY created_at, repository_id`)
       .map(hydrate);
   }
 

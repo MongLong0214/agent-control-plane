@@ -1,7 +1,7 @@
-import { createRequire } from "node:module";
 import { join } from "node:path";
 
 import { channelStanding, movedAwayId, movedAwayText, switchUnfinished } from "../cto/handover-notices.ts";
+import { openForReading } from "../db/open-for-reading.ts";
 import { Role, roleKeyFor } from "../domain/types.ts";
 import { buzzMessageEventId, ownerMessagePointerOf } from "../ingress/buzz-message.ts";
 import { MessageKind } from "../outbox/envelope.ts";
@@ -10,7 +10,7 @@ import type { ChannelPrincipal, SignedEvent, WindowRow } from "./buzz-channel.ts
 
 /**
  * What a CTO's channel reads from the daemon's own database, read the way the daemon reads it. The channel server holds
- * no credential to the control plane: it opens `state.sqlite` read-only and writes nothing there (what it learns of
+ * no credential to the control plane: it opens `state.sqlite` to read and writes nothing there (what it learns of
  * delivery goes back through the receipt files).
  *
  * It also holds nothing between reads. A deploy stops the daemon and then needs zero processes holding the database, and a
@@ -33,11 +33,7 @@ export type DaemonDbOpener = (stateDir: string) => OpenedDaemonDb | null;
 
 export const openDaemonDb: DaemonDbOpener = (stateDir) => {
   try {
-    const Database = createRequire(import.meta.url)("better-sqlite3") as new (
-      path: string,
-      options: { readonly: boolean; fileMustExist: boolean },
-    ) => { prepare(sql: string): { get(...params: unknown[]): unknown; all(...params: unknown[]): unknown[] }; close(): void };
-    const db = new Database(join(stateDir, "state.sqlite"), { readonly: true, fileMustExist: true });
+    const db = openForReading(join(stateDir, "state.sqlite"));
     return {
       reads: {
         get: <T>(sql: string, params: unknown[] = []) => db.prepare(sql).get(...params) as T | undefined,

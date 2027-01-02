@@ -1,5 +1,6 @@
 import Database from "better-sqlite3";
 
+import { openForReading } from "../db/open-for-reading.ts";
 import { ExamError } from "./proc.ts";
 
 /**
@@ -35,7 +36,7 @@ export class HarnessLog {
 
   constructor(path: string, { readonly = false }: { readonly?: boolean } = {}) {
     try {
-      this.#db = new Database(path, { fileMustExist: true, readonly });
+      this.#db = readonly ? openForReading(path) : new Database(path, { fileMustExist: true });
     } catch (error) {
       throw new ExamError(`the database ${path} cannot be opened: ${error instanceof Error ? error.message : String(error)}`);
     }

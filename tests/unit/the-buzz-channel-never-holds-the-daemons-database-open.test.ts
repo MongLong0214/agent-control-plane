@@ -324,7 +324,7 @@ describe("no other path of the channel keeps the database", () => {
 
   it("opens SQLite in one place, the daemon-reads module, and nowhere else in the channel", () => {
     expect(channelSources.length).toBeGreaterThan(3);
-    const opening = channelSources.filter((file) => /better-sqlite3|new Database\(|node:sqlite|DatabaseSync/u.test(readFileSync(join(root, file), "utf8")));
+    const opening = channelSources.filter((file) => /better-sqlite3|new Database\(|openForReading\(|node:sqlite|DatabaseSync/u.test(readFileSync(join(root, file), "utf8")));
     expect(opening).toEqual([readsModule]);
   });
 

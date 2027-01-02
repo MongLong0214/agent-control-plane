@@ -5,7 +5,10 @@ import { createConnection } from "node:net";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import type BetterSqlite3 from "better-sqlite3";
+
 import type { Decision } from "../core/errors.ts";
+import { openForReading } from "../db/open-for-reading.ts";
 import { type LockInfo, SingleInstanceLock } from "../db/single-instance.ts";
 import {
   CTO_PROCESS_TABLE_UNREADABLE, assertNoOtherCtoProcess, ctoProcessesFor, ctoRoleScope, processStartToken, snapshotCtoProcesses, systemCtoProcessReader,
@@ -1733,12 +1736,11 @@ interface ProjectRow { project_id: string; name: string; retired_at: string | nu
 
 /** ACP's database, read only and opened for each read, so every answer is current. */
 export const openCtoState = async (databasePath: string): Promise<CtoStateReader> => {
-  const { default: Database } = await import("better-sqlite3");
-  const withDb = <T>(read: (db: InstanceType<typeof Database>) => T): T => {
-    const db = new Database(databasePath, { readonly: true, fileMustExist: true });
+  const withDb = <T>(read: (db: BetterSqlite3.Database) => T): T => {
+    const db = openForReading(databasePath);
     try { return read(db); } finally { db.close(); }
   };
-  const recordOf = (db: InstanceType<typeof Database>, p: ProjectRow): CtoRecord => {
+  const recordOf = (db: BetterSqlite3.Database, p: ProjectRow): CtoRecord => {
     const id = p.project_id;
     const get = <T>(sql: string, ...params: unknown[]): T | undefined => db.prepare(sql).get(...params) as T | undefined;
     const repositories = db.prepare(`SELECT repository_id AS repositoryId, identity, checkout_path AS checkoutPath FROM repositories WHERE project_id = ? ORDER BY repository_id`).all(id) as CtoRepository[];
